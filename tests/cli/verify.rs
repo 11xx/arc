@@ -7974,4 +7974,59 @@ fn proof_check_fails_closed_on_unreadable_or_unresolvable_journal_and_allows_abs
             .is_some_and(|msg| msg.contains("cannot resolve local project journal")),
         "expected resolve error, got: {resolve_err}"
     );
+
+    // 9. Malformed recognized event (corrupted timestamp on `item-linked`) fails closed with exit 23.
+    let corrupted_ts = String::from_utf8(original_bytes.clone())
+        .unwrap()
+        .lines()
+        .map(|line| {
+            if line.contains("\"event\":\"item-linked\"") {
+                let mut val: serde_json::Value = serde_json::from_str(line).unwrap();
+                val["ts"] = serde_json::json!("not-a-timestamp");
+                serde_json::to_string(&val).unwrap()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&events_path, corrupted_ts).unwrap();
+    let bad_link_out = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(23)
+        .get_output()
+        .stdout
+        .clone();
+    let bad_link: serde_json::Value = serde_json::from_slice(&bad_link_out).unwrap();
+    assert!(
+        bad_link["proof_check_error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("malformed 'item-linked' journal event")),
+        "expected malformed item-linked error, got: {bad_link}"
+    );
+    fs::write(&events_path, &original_bytes).unwrap();
+
+    // 10. Dangling symlink in a parent component of the journal path fails closed with exit 23.
+    let dangling_parent = repo.home.join("dangling-journal-parent");
+    std::os::unix::fs::symlink(repo.home.join("nonexistent-target"), &dangling_parent).unwrap();
+    let nested_under_dangling = dangling_parent.join("child-journal");
+    let dangling_out = repo
+        .arc(&repo.root)
+        .env("ARC_JOURNAL_DIR", &nested_under_dangling)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(23)
+        .get_output()
+        .stdout
+        .clone();
+    let dangling_json: serde_json::Value = serde_json::from_slice(&dangling_out).unwrap();
+    assert!(
+        dangling_json["proof_check_error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("dangling or inaccessible symlink")),
+        "expected dangling symlink error, got: {dangling_json}"
+    );
 }

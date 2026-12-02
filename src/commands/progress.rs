@@ -1024,9 +1024,9 @@ pub(crate) fn revalidate_begin_item(ctx: &Ctx, target: &ItemTarget) -> Result<()
 
 /// Link the item a `begin --item` named to the change it opened, using the
 /// item journal transition lock already held by `begin`.
-pub(crate) fn link_opened(
+pub(crate) fn link_opened_many(
     ctx: &Ctx,
-    target: &ItemTarget,
+    targets: &[ItemTarget],
     change_id: &str,
     item_lock: &crate::journal::JournalTransitionLock,
 ) -> Result<()> {
@@ -1034,17 +1034,20 @@ pub(crate) fn link_opened(
         project: None,
         change: change_id.to_string(),
     };
-    series::link_with_held_lock(
-        ctx,
-        &target.series,
-        &target.item,
-        &link,
-        target.expected.as_ref(),
-        Some(target.source.as_ref()),
-        target.replaceable,
-        item_lock,
-    )?;
-    println!("item: {}:{}", target.series, target.item);
+    let batch: Vec<series::HeldLinkTarget<'_>> = targets
+        .iter()
+        .map(|target| series::HeldLinkTarget {
+            series: target.series.as_str(),
+            item: target.item.as_str(),
+            expected: target.expected.as_ref(),
+            expected_source: Some(target.source.as_ref()),
+            replaceable: target.replaceable,
+        })
+        .collect();
+    series::link_many_with_held_lock(ctx, &batch, &link, item_lock)?;
+    for target in targets {
+        println!("item: {}:{}", target.series, target.item);
+    }
     Ok(())
 }
 

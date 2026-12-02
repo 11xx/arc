@@ -525,6 +525,7 @@ mod tests {
                     role: TrackRole::Critical,
                     label: Some("core".to_string()),
                     title: Some("Core".to_string()),
+                    proof: None,
                     retired: None,
                     unavailable: None,
                     counts: Some(MatrixCounts {
@@ -559,6 +560,7 @@ mod tests {
                     role: TrackRole::Critical,
                     label: Some("ui".to_string()),
                     title: None,
+                    proof: None,
                     retired: None,
                     unavailable: Some("journal unreadable".to_string()),
                     counts: None,
@@ -572,6 +574,7 @@ mod tests {
                     role: TrackRole::Sideband,
                     label: Some("cleanup".to_string()),
                     title: Some("Cleanup".to_string()),
+                    proof: None,
                     retired: None,
                     unavailable: None,
                     counts: Some(sideband_counts.clone()),

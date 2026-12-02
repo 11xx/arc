@@ -649,14 +649,17 @@ pub fn begin(
         let item_lock = transition_locks
             .item_lock()
             .expect("begin --item holds the item journal transition");
-        for target in &item_targets {
-            if let Err(error) = super::progress::link_opened(ctx, target, &change_id, item_lock) {
-                eprintln!(
-                    "warning: could not link the change to progress item {}:{}: {error:#}",
-                    target.series(),
-                    target.item()
-                );
-            }
+        if let Err(error) =
+            super::progress::link_opened_many(ctx, &item_targets, &change_id, item_lock)
+        {
+            let listed = item_targets
+                .iter()
+                .map(|target| format!("{}:{}", target.series(), target.item()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!(
+                "warning: could not link the change to progress item(s) ({listed}): {error:#}"
+            );
         }
     }
     drop(transition_locks);

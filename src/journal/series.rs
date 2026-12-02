@@ -2012,48 +2012,61 @@ pub(crate) fn link_many(
     open.append_batch(ctx, &events)
 }
 
-/// Link an item to a change while the caller already holds the item journal's
-/// transition lock (used by `arc begin --item` so validation, source promotion,
-/// and attachment execute under one continuous lock).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn link_with_held_lock(
+/// One item to attach inside an atomic `link_many_with_held_lock` batch.
+pub(crate) struct HeldLinkTarget<'a> {
+    pub(crate) series: &'a str,
+    pub(crate) item: &'a str,
+    pub(crate) expected: Option<&'a ItemLink>,
+    pub(crate) expected_source: Option<Option<&'a ItemSource>>,
+    pub(crate) replaceable: bool,
+}
+
+/// Link one or more items across one or more local series to a change atomically
+/// while the caller already holds the item journal's transition lock (used by
+/// `arc begin --item` so validation, source promotion, and attachment execute
+/// under one continuous lock and one atomic journal write).
+pub(crate) fn link_many_with_held_lock(
     ctx: &Ctx,
-    name: &str,
-    id: &str,
+    items: &[HeldLinkTarget<'_>],
     link: &ItemLink,
-    expected: Option<&ItemLink>,
-    expected_source: Option<Option<&ItemSource>>,
-    replaceable: bool,
     _held: &super::JournalTransitionLock,
 ) -> Result<()> {
     let dir = resolve_dir(&ctx.cwd)?;
     let events = super::read_events(&dir)?;
-    let file = resolve_name(&events, name, &dir)?;
-    let series = replay(&events, &file).with_context(|| format!("{file} was never started"))?;
-    if let Some(retired) = &series.retired {
-        bail!(
-            "{file} was retired{}; it is read-only",
-            retired
-                .by
-                .as_deref()
-                .map(|by| format!(" by {by}"))
-                .unwrap_or_default()
-        );
+    let mut seen = BTreeSet::new();
+    let mut records = Vec::with_capacity(items.len());
+    for target in items {
+        let file = resolve_name(&events, target.series, &dir)?;
+        if !seen.insert((file.clone(), target.item.to_string())) {
+            bail!("duplicate item {file}:{} in link request", target.item);
+        }
+        let series = replay(&events, &file).with_context(|| format!("{file} was never started"))?;
+        if let Some(retired) = &series.retired {
+            bail!(
+                "{file} was retired{}; it is read-only",
+                retired
+                    .by
+                    .as_deref()
+                    .map(|by| format!(" by {by}"))
+                    .unwrap_or_default()
+            );
+        }
+        let topic = parse_artifact_name(&file)
+            .map(|(_, topic, _)| topic)
+            .unwrap_or_default();
+        let event = validate_link_in_open(
+            ctx,
+            &series,
+            &topic,
+            target.item,
+            link,
+            target.expected,
+            target.expected_source,
+            target.replaceable,
+        )?;
+        records.push(event);
     }
-    let topic = parse_artifact_name(&file)
-        .map(|(_, topic, _)| topic)
-        .unwrap_or_default();
-    let event = validate_link_in_open(
-        ctx,
-        &series,
-        &topic,
-        id,
-        link,
-        expected,
-        expected_source,
-        replaceable,
-    )?;
-    append_event(ctx, &dir, &event)
+    super::append_events(ctx, &dir, &records)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -141,6 +141,8 @@ pub(crate) struct TrackReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) proof: Option<series::ProofMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) retired: Option<series::Retirement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) unavailable: Option<String>,
@@ -409,6 +411,7 @@ struct ReadTrack {
     meta: Track,
     project_label: Option<String>,
     title: Option<String>,
+    proof: Option<series::ProofMode>,
     retired: Option<series::Retirement>,
     unavailable: Option<String>,
     rows: Vec<ItemRow>,
@@ -603,6 +606,7 @@ fn build_one(
                 role: track.meta.role,
                 label: track.meta.label,
                 title: track.title,
+                proof: track.proof,
                 retired: track.retired,
                 unavailable: Some(reason),
                 counts: None,
@@ -710,6 +714,7 @@ fn build_one(
             role: track.meta.role,
             label: track.meta.label,
             title: track.title,
+            proof: track.proof,
             retired: track.retired,
             unavailable: None,
             counts: Some(track_counts),
@@ -763,12 +768,14 @@ fn read_track(
                 meta: track.clone(),
                 project_label: None,
                 title: None,
+                proof: None,
                 retired: None,
                 unavailable: Some(format!("no series {}", track.reference.file)),
                 rows: Vec::new(),
                 touched_projects: BTreeSet::new(),
             },
             Some(series) => {
+                let proof = (series.proof == series::ProofMode::Required).then_some(series.proof);
                 let result = local_reader.rows(&series);
                 let touched_projects = local_reader.take_touched_projects();
                 match result {
@@ -776,6 +783,7 @@ fn read_track(
                         meta: track.clone(),
                         project_label: None,
                         title: Some(series.title),
+                        proof,
                         retired: series.retired,
                         unavailable: None,
                         rows,
@@ -785,6 +793,7 @@ fn read_track(
                         meta: track.clone(),
                         project_label: None,
                         title: Some(series.title),
+                        proof,
                         retired: series.retired,
                         unavailable: Some(format!("{error:#}").replace(['\n', '\r'], " ")),
                         rows: Vec::new(),
@@ -801,6 +810,7 @@ fn read_track(
                     meta: track.clone(),
                     project_label: label,
                     title: None,
+                    proof: None,
                     retired: None,
                     unavailable: Some(format!("no journal is registered as {slug}")),
                     rows: Vec::new(),
@@ -814,6 +824,7 @@ fn read_track(
                         meta: track.clone(),
                         project_label: label,
                         title: None,
+                        proof: None,
                         retired: None,
                         unavailable: Some(reason.to_string()),
                         rows: Vec::new(),
@@ -826,12 +837,14 @@ fn read_track(
                     meta: track.clone(),
                     project_label: label,
                     title: None,
+                    proof: None,
                     retired: None,
                     unavailable: Some(format!("{slug} holds no series {}", track.reference.file)),
                     rows: Vec::new(),
                     touched_projects,
                 };
             };
+            let proof = (series.proof == series::ProofMode::Required).then_some(series.proof);
             let questions = PersonQuestions::new(&project.journal_dir, events);
             let reader = Reader::new(
                 &project.ledger,
@@ -849,6 +862,7 @@ fn read_track(
                     meta: track.clone(),
                     project_label: label,
                     title: Some(series.title),
+                    proof,
                     retired: series.retired,
                     unavailable: None,
                     rows,
@@ -858,6 +872,7 @@ fn read_track(
                     meta: track.clone(),
                     project_label: label,
                     title: Some(series.title),
+                    proof,
                     retired: series.retired,
                     unavailable: Some(format!("{error:#}").replace(['\n', '\r'], " ")),
                     rows: Vec::new(),

@@ -1311,6 +1311,7 @@ fn milestone_counts_multiple_items_on_one_change_and_proved_items() {
     assert_eq!(counts["percent"], 100);
 
     let core_track = &done["tracks"][0];
+    assert_eq!(core_track["proof"], "required");
     for idx in 0..2 {
         assert_eq!(core_track["items"][idx]["proof_required"], true);
         assert_eq!(core_track["items"][idx]["proved"], true);
@@ -1320,6 +1321,7 @@ fn milestone_counts_multiple_items_on_one_change_and_proved_items() {
         );
     }
     let docs_track = &done["tracks"][1];
+    assert!(docs_track.get("proof").is_none());
     assert!(docs_track["items"][0].get("proof_required").is_none());
     assert!(docs_track["items"][0].get("proved").is_none());
 
