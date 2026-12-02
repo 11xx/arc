@@ -1406,6 +1406,23 @@ RUN A CHANGE
   `final_budget`, and `arc show` (plus `probe_status` in `arc show --json`)
   displays them.
 
+  Probe-to-item binding links a probe to standing progress-series items in this
+  project's journal so it can discharge opt-in `proof = required` enforcement
+  (`arc guide progress`). On `arc brief`, repeatable
+  `--for [PROBE=]SERIES:ITEM` binds `SERIES:ITEM` to named probe `PROBE` (or
+  bare `SERIES:ITEM` when exactly one `--probe` is passed in the same call);
+  it conflicts with `--probes-json`, triggers a probe-only edit without
+  `--body-file` or `--scaffold` (requiring a cause from v2), and merges cleanly
+  onto existing probes without duplicating entries. `--probes-json` entries
+  accept optional `"items": ["<series>:<item>", ...]` and replace the full
+  probe array. Every reference is validated at brief write against this
+  project's journal (refusing unknown or retired series, unknown or
+  non-standing items, and cross-project `::` references because proof checking
+  is local-journal-only) and stored canonically as `<series-file>:<item>`.
+  Bindings carry forward on `--probe` updates and undischargeable-probe
+  redeclarations, and render as `for <topic>:<item>` on `arc brief`, `arc show`,
+  and `arc rescue` reads.
+
   An undischargeable probe is recovered by a later brief version with
   `--base` at the revision the work started from and a cause; `arc snapshot`
   then binds the patchset to that version, declaring
@@ -5573,6 +5590,13 @@ EXIT CODES
       requires rebasing; it shadows 14 when both are present.
     `arc check` exits 12 when a declared acceptance probe is not
       discriminating.
+    `arc check` exits 23 (`items-unproved`) when a standing item in an active
+      local progress series with effective `proof = required` is linked to the
+      change and lacks a covering discriminating acceptance probe on the
+      current patchset's brief, or when this project's journal cannot be
+      resolved or exists but cannot be read (`proof_check_error`); in
+      precedence it follows 12 (`acceptance-probes-not-green`) and precedes 4
+      (`hold-active`).
     `arc check` exits 13 while the change declares it is iterating.
     `arc check` exits 14 when the tree a merge would ship has no gate
       evidence; a `not-admitted` run is none.
@@ -7028,28 +7052,29 @@ SLOTS
 
 PROGRESS
   `arc progress` answers "where does this series of work stand?" for whoever
-  asks. It is pulled, never pushed: a command prints it only when asked
-  for it, and no status, check, catchup, advisory or hook carries a line of
-  it. The
+  asks. Reports are pulled, never pushed: `status`, `check`, `catchup`,
+  advisories and hooks never print series summaries; only opt-in
+  `proof = required` items in active local series surface in readiness as
+  `items-unproved` until covered by a discriminating probe. The
   journal's own history, read by name (`arc journal catchup` and
   `arc journal events`), lists item edits as the journal events they are.
 
   A series is a journal artifact of kind `progress`, written by
-  `arc progress start <topic> --title T [--follows <plan>] [--item T]...`.
+  `arc progress start <topic> --title T [--follows <plan>] [--proof required|none] [--item T]...`.
   It needs no plan; `--follows` records the one it follows. Its items are
   journal events on it, one per edit, each with its time; nothing is
   rewritten. Items have short ids (`i1`, `i2`, ...) that survive renames.
   Edits, each one call on `<series>`, named by filename or topic:
-    add <title> [--before|--after <item>] [--from [<project>::]<file>] [--wave W] [--on REF]...
+    add <title> [--before|--after <item>] [--from [<project>::]<file>] [--wave W] [--on REF]... [--proof required|none]
     rename <item> <title>                   move <item> --before|--after <item>
     drop <item> --reason R                  done <item> [--by <artifact|cp>] [--note N]
-    reopen <item> [--note N]                link <item> [<project>::]<change>
-    unlink <item>                           source <item> [<project>::]<file>
-    unsource <item>                         waves add|rename|move|remove ...
-    wave <item> <wave>                      unwave <item>
-    depend <item> --on <ref>                undepend <item> --on <ref>
-    wait <item> <discussion> --question Q   unwait <item>
-    split <item> --into T --into T... --reason R [--wave W]
+    reopen <item> [--note N]                link <item> [--item <item|series:item>]... [<project>::]<change>
+    unlink <item>                           proof [<item>] <required|none> [--item <item>]
+    source <item> [<project>::]<file>       unsource <item>
+    waves add|rename|move|remove ...        wave <item> <wave>
+    unwave <item>                           depend <item> --on <ref>
+    undepend <item> --on <ref>              wait <item> <discussion> --question Q
+    unwait <item>                           split <item> --into T --into T... --reason R [--wave W]
     transfer|defer <item> --to [<project>::]<target> [--wave W] --reason R
   Items take no generic correction; each edit has its reversal. `reopen`
   undoes `drop` and `done` alike, for any item; a reopened linked item reads
@@ -7072,25 +7097,52 @@ PROGRESS
   `open`, `consumed`, `archived`, `absent`, or `unknown` (unreadable foreign
   journal) and flags drift only when a `done` or `integrated` item's non-plan
   source filing remains live and `open`.
-  `arc begin <slug> --item <series>:<item>` links when the change
-  opens, checking the item before anything is written; `start` ends by
-  naming that call. When that item carries a `--from` source that is still
-  open and actionable, `begin` propagates it as `--from-journal` if none was
-  passed, or refuses if an explicit `--from-journal` names a different
-  artifact.
+  `arc begin <slug> --item <series>:<item>` (repeatable across one or more
+  series) links when the change opens, checking every item before anything is
+  written and refusing duplicates or items linked to open/integrated changes;
+  `start` ends by naming that call. When linked items carry open actionable
+  `--from` sources pointing to one artifact, `begin` propagates it as
+  `--from-journal` if none was passed; two or more distinct open actionable
+  sources refuse naming them so the caller chooses via `--from-journal`. An
+  explicit `--from-journal` must agree with the items' recorded sources.
   On an unlinked `open` item, the report surfaces live advisory pre-change
   ownership (`claimed`, with `◈` in the terminal view) when either a live
   `arc journal lane open --item <series>:<item>` targets the item or an active
   `arc claim` holds its `--from` source artifact; the `claimed` count overlaps
-  `open`. `link` names a change of this project, or
-  `<project>::<change>` one of another registered project by slug or label;
-  the link records that project's slug, and the item then reads that
-  project's ledger exactly as a local link reads this one's, the row naming
-  the project beside the change. An unregistered project, or a ledger of it
+  `open`. `link` attaches one or more items of a series to a change of this
+  project or `<project>::<change>` of another registered project (pass extra
+  items with repeatable `--item <item>`; comma-separated lists are refused;
+  every item validates before any event is written). Multiple items across one
+  or more series may link to the same change, and each derives its stage from
+  that ledger. An unregistered project, or a ledger of it
   that cannot be read, makes that item `unknown` and fails nothing. A link
   replaces an item's link only when that change closed without integrating,
   judged from the ledger holding it, and only while the link is still the
   one the command read.
+
+  Opt-in per-item proof enforcement. A series defaults to `proof = none` and
+  imposes no extra check unless opted in via `start --proof required`,
+  `add --proof required`, or `proof <series> [<item>] required|none`.
+  A standing item's effective mode is `item.proof.unwrap_or(series.proof)`:
+  an item on a `required` series may opt out with `--proof none`, and one on
+  a `none` series may opt in with `--proof required`. Proof checking is
+  local-journal-only: readiness inspects only active, unretired progress
+  series in this project's journal; items in other projects' series are never
+  proof-checked. When no local journal directory or `events.jsonl` exists yet,
+  no series exist and nothing changes; historical and as-of replays without a
+  live checkout skip the local-journal check. When the local journal cannot be
+  resolved or exists but cannot be read or parsed, readiness fails closed with
+  exit 23 (`items-unproved`) and records the reason in `proof_check_error`.
+  When an open change is linked to any standing local item
+  requiring proof, readiness requires at least one discriminating acceptance
+  probe on the current patchset's brief bound to that item (`arc brief --for`
+  or `--probes-json` `items`; `arc guide probes`). Until covered and
+  discharged, `arc check` and `arc integrate` refuse with exit 23
+  (`items-unproved`, after exit 12 and before exit 4), and `status`, `check
+  --json`, and `show --json` list `unproved_items`. After integration,
+  `arc progress` and `arc milestone` report `proof` (`required` on the series),
+  `proof_required`, `proved`, and `proved_by` in JSON, `[proof: required]` on
+  headers/overrides, and `proved by <probes>` in terminal and `--plain` output.
 
   An item waits on a person through a journal question: pose it on a
   discussion (`arc journal question`), then tie it to the item with
@@ -7781,6 +7833,7 @@ pub(crate) fn blocker_pointers(blockers: &[crate::blockers::Blocker]) -> String 
             Blocker::BlockingFindings => "repair",
             Blocker::NoValidApproval => "debt",
             Blocker::AcceptanceProbesNotGreen => "probes",
+            Blocker::ItemsUnproved => "progress",
             Blocker::Closed
             | Blocker::BranchMissing
             | Blocker::TargetUnreadable

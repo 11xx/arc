@@ -1168,3 +1168,163 @@ fn workspace_milestones_and_report_integration() {
         "{report_with}"
     );
 }
+
+/// Claim: `arc milestone` counts multiple items linked to one change accurately
+/// across waves/tracks and projects `proof_required`, `proved`, and `proved_by`
+/// in `arc-milestone/1` and `--plain` after integration.
+#[test]
+fn milestone_counts_multiple_items_on_one_change_and_proved_items() {
+    let repo = Repo::new();
+    let s1 = arc(
+        &repo,
+        &[
+            "progress",
+            "start",
+            "core",
+            "--title",
+            "Core",
+            "--proof",
+            "required",
+            "--wave",
+            "w0",
+            "--item",
+            "Core A",
+            "--item",
+            "Core B",
+            "--item-wave",
+            "i1=w0",
+            "--item-wave",
+            "i2=w0",
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let s2 = arc(
+        &repo,
+        &[
+            "progress",
+            "start",
+            "docs",
+            "--title",
+            "Docs",
+            "--wave",
+            "w0",
+            "--item",
+            "Doc note",
+            "--item-wave",
+            "i1=w0",
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let ms = arc(
+        &repo,
+        &[
+            "milestone",
+            "start",
+            "rc-proof",
+            "--title",
+            "RC Proof",
+            "--wave",
+            "w0=Delivery",
+        ],
+    )
+    .trim()
+    .to_string();
+    arc(
+        &repo,
+        &["milestone", "track", "add", &ms, &s1, "--label", "core"],
+    );
+    arc(
+        &repo,
+        &["milestone", "track", "add", &ms, &s2, "--label", "docs"],
+    );
+
+    // Link all three items across both tracks to ONE change.
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "combined-delivery",
+        "--no-worktree",
+        "--item",
+        "core:i1",
+        "--item",
+        "core:i2",
+        "--item",
+        "docs:i1",
+    ])));
+    let mid = report(&repo, &ms);
+    assert_eq!(mid["counts"]["critical"]["items"], 3);
+    assert_eq!(mid["counts"]["critical"]["in_flight"], 3);
+    assert_eq!(mid["counts"]["critical"]["complete"], 0);
+
+    // Bind probes covering core:i1 and core:i2 (docs:i1 has proof=none).
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &change_id,
+                "--body-file",
+                "-",
+                "--probe",
+                "check-core=test -f core.txt",
+                "--for",
+                "core:i1",
+                "--for",
+                "core:i2",
+            ])
+            .write_stdin("Combined contract\n"),
+    );
+    repo.arc(&repo.root)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "check-core",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .success();
+    repo.commit(&repo.root, "core.txt", "delivered\n", "feat: deliver core");
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    repo.arc(&repo.root)
+        .args(["verify", &change_id, "--probe", "check-core"])
+        .assert()
+        .success();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+    stdout(repo.arc(&repo.root).args(["integrate", &change_id]));
+
+    let done_doc = json_stdout(repo.arc(&repo.root).args(["milestone", &ms, "--json"]));
+    assert_eq!(done_doc["schema"], "arc-milestone/1");
+    let done = &done_doc["milestones"][0];
+    let counts = &done["counts"]["critical"];
+    assert_eq!(counts["items"], 3);
+    assert_eq!(counts["complete"], 3);
+    assert_eq!(counts["integrated"], 3);
+    assert_eq!(counts["percent"], 100);
+
+    let core_track = &done["tracks"][0];
+    assert_eq!(core_track["proof"], "required");
+    for idx in 0..2 {
+        assert_eq!(core_track["items"][idx]["proof_required"], true);
+        assert_eq!(core_track["items"][idx]["proved"], true);
+        assert_eq!(
+            core_track["items"][idx]["proved_by"],
+            serde_json::json!(["check-core"])
+        );
+    }
+    let docs_track = &done["tracks"][1];
+    assert!(docs_track.get("proof").is_none());
+    assert!(docs_track["items"][0].get("proof_required").is_none());
+    assert!(docs_track["items"][0].get("proved").is_none());
+
+    let plain = arc(&repo, &["milestone", &ms, "--plain"]);
+    assert!(plain.contains("[proved by check-core]"), "{plain}");
+}

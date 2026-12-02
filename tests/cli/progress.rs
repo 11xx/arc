@@ -3626,3 +3626,549 @@ fn transitive_foreign_transfer_reads_identically_single_or_all_and_retry_is_idem
         .assert()
         .success();
 }
+
+/// Claim: `arc begin` accepts repeatable `--item` across one or more series,
+/// refuses duplicate targets before writing anything, auto-promotes when all
+/// items share one open actionable `--from` source, refuses ambiguous distinct
+/// open actionable sources naming them until `--from-journal` is explicit, and
+/// refuses an explicit `--from-journal` disagreeing with every item's source.
+#[test]
+fn begin_repeatable_item_and_from_journal_disambiguation() {
+    let repo = Repo::new();
+    let (_, todo_a) = journal_artifact(&repo, "todo-a", "todo", "# Todo A\n\nFirst task.\n");
+    let (_, todo_b) = journal_artifact(&repo, "todo-b", "todo", "# Todo B\n\nSecond task.\n");
+    let (_, todo_c) = journal_artifact(&repo, "todo-c", "todo", "# Todo C\n\nUnrelated.\n");
+
+    let s1 = progress(
+        &repo,
+        &repo.root,
+        &[
+            "start",
+            "alpha",
+            "--title",
+            "Alpha",
+            "--item",
+            "First slice",
+            "--item",
+            "Second slice",
+            "--from",
+            &format!("i1={todo_a}"),
+            "--from",
+            &format!("i2={todo_b}"),
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let s2 = progress(
+        &repo,
+        &repo.root,
+        &[
+            "start",
+            "beta",
+            "--title",
+            "Beta",
+            "--item",
+            "Shared slice",
+            "--from",
+            &format!("i1={todo_a}"),
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+
+    // Duplicate --item targets (literal or alias by topic + filename) refuse with no change opened.
+    for dup in [
+        vec!["--item", "alpha:i1", "--item", "alpha:i1"],
+        vec!["--item", "alpha:i1", "--item", &format!("{s1}:i1")],
+    ] {
+        repo.arc(&repo.root)
+            .args(["begin", "dup-attempt", "--no-worktree"])
+            .args(&dup)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("duplicate --item"));
+    }
+
+    // Distinct open actionable --from sources without --from-journal refuse naming both.
+    repo.arc(&repo.root)
+        .args([
+            "begin",
+            "ambiguous",
+            "--no-worktree",
+            "--item",
+            "alpha:i1",
+            "--item",
+            "alpha:i2",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(&todo_a))
+        .stderr(predicates::str::contains(&todo_b))
+        .stderr(predicates::str::contains("--from-journal"));
+
+    // Explicit --from-journal disagreeing with all items' sources refuses.
+    repo.arc(&repo.root)
+        .args([
+            "begin",
+            "wrong-source",
+            "--no-worktree",
+            "--item",
+            "alpha:i1",
+            "--item",
+            "alpha:i2",
+            "--from-journal",
+            &todo_c,
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--from-journal"));
+
+    // Matching open actionable --from sources across two series auto-promote seamlessly.
+    let auto_out = stdout(repo.arc(&repo.root).args([
+        "begin",
+        "shared-work",
+        "--item",
+        "alpha:i1",
+        "--item",
+        "beta:i1",
+    ]));
+    assert!(auto_out.contains(&todo_a), "{auto_out}");
+    let shared_id = opened_change_id(&auto_out);
+
+    let rep = report(&repo, &repo.root, &[]);
+    assert_eq!(series(&rep, &s1)["items"][0]["change"], shared_id);
+    assert_eq!(series(&rep, &s1)["items"][0]["stage"], "opened");
+    assert_eq!(series(&rep, &s2)["items"][0]["change"], shared_id);
+    assert_eq!(series(&rep, &s2)["items"][0]["stage"], "opened");
+
+    // Passing explicit --from-journal resolves two distinct sources cleanly.
+    let s3 = progress(
+        &repo,
+        &repo.root,
+        &[
+            "start",
+            "gamma",
+            "--title",
+            "Gamma",
+            "--item",
+            "Item from B",
+            "--item",
+            "Item from C",
+            "--from",
+            &format!("i1={todo_b}"),
+            "--from",
+            &format!("i2={todo_c}"),
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let chosen_out = stdout(repo.arc(&repo.root).args([
+        "begin",
+        "chosen-source",
+        "--item",
+        "gamma:i1",
+        "--item",
+        "gamma:i2",
+        "--from-journal",
+        &todo_b,
+    ]));
+    let chosen_id = opened_change_id(&chosen_out);
+    let rep_gamma = report(&repo, &repo.root, &[&s3]);
+    assert_eq!(series(&rep_gamma, &s3)["items"][0]["change"], chosen_id);
+    assert_eq!(series(&rep_gamma, &s3)["items"][1]["change"], chosen_id);
+}
+
+/// Claim: `arc progress link` supports repeatable `--item` flags atomically,
+/// refuses comma-separated item lists and invalid items without writing any
+/// `item-linked` event, and derives stages cleanly across multiple series
+/// linked to one change.
+#[test]
+fn progress_link_repeatable_item_is_atomic_and_rejects_commas() {
+    let repo = Repo::new();
+    let s1 = start(&repo, &repo.root, "first", &["One", "Two", "Three"]);
+    let s2 = start(&repo, &repo.root, "second", &["Cross-series"]);
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "multi-link",
+        "--no-worktree",
+    ])));
+
+    // Comma-separated lists refuse without writing.
+    repo.arc(&repo.root)
+        .args(["progress", "link", &s1, "i1", "--item", "i2,i3", &change_id])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("comma-separated"));
+    repo.arc(&repo.root)
+        .args(["progress", "link", &s1, "i1,i2", &change_id])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("comma-separated"));
+
+    // Invalid second item refuses atomically: i1 stays unlinked.
+    repo.arc(&repo.root)
+        .args(["progress", "link", &s1, "i1", "--item", "i99", &change_id])
+        .assert()
+        .failure();
+    let before = report(&repo, &repo.root, &[&s1]);
+    assert!(series(&before, &s1)["items"][0].get("change").is_none());
+
+    // Repeatable --item links all three items in s1, plus s2:i1 to the same change.
+    let out = progress(
+        &repo,
+        &repo.root,
+        &[
+            "link", &s1, "i1", "--item", "i2", "--item", "i3", &change_id,
+        ],
+    );
+    assert!(out.contains("linked i1"), "{out}");
+    assert!(out.contains("linked i2"), "{out}");
+    assert!(out.contains("linked i3"), "{out}");
+    progress(&repo, &repo.root, &["link", &s2, "i1", &change_id]);
+
+    // Advancing the change updates every linked item across both series.
+    repo.commit(&repo.root, "work.txt", "done\n", "feat: shared change");
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+    let mid = report(&repo, &repo.root, &[]);
+    for idx in 0..3 {
+        assert_eq!(series(&mid, &s1)["items"][idx]["stage"], "reviewed");
+        assert_eq!(series(&mid, &s1)["items"][idx]["verdict"], "approved");
+    }
+    assert_eq!(series(&mid, &s2)["items"][0]["stage"], "reviewed");
+
+    stdout(repo.arc(&repo.root).args(["integrate", &change_id]));
+    let landed = report(&repo, &repo.root, &[]);
+    for idx in 0..3 {
+        assert_eq!(series(&landed, &s1)["items"][idx]["stage"], "integrated");
+    }
+    assert_eq!(series(&landed, &s2)["items"][0]["stage"], "integrated");
+}
+
+/// Claim: series and per-item proof modes (`start --proof`, `add --proof`,
+/// `progress proof`) replay cleanly, pass `journal doctor`, and project
+/// `proof`, `proof_required`, `proved`, and `proved_by` across JSON, `--plain`,
+/// and terminal views after integration.
+#[test]
+fn progress_proof_mode_and_proved_projection() {
+    let repo = Repo::new();
+    let req = progress(
+        &repo,
+        &repo.root,
+        &[
+            "start",
+            "proofs",
+            "--title",
+            "Proof Series",
+            "--proof",
+            "required",
+            "--item",
+            "Proved item",
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    // Per-item opt-out override on a proof-required series.
+    progress(
+        &repo,
+        &repo.root,
+        &["add", &req, "Exempt item", "--proof", "none"],
+    );
+    // Plain series with one item opted in via `progress proof`.
+    let plain_series = start(&repo, &repo.root, "plain-work", &["Opted in"]);
+    progress(
+        &repo,
+        &repo.root,
+        &["proof", &plain_series, "required", "--item", "i1"],
+    );
+    progress(&repo, &repo.root, &["proof", &plain_series, "required"]);
+    progress(&repo, &repo.root, &["proof", &plain_series, "none"]);
+
+    let events = stdout(repo.arc(&repo.root).args(["journal", "events"]));
+    assert!(events.contains("\"event\":\"item-proof\""), "{events}");
+    assert!(events.contains("\"event\":\"series-proof\""), "{events}");
+    let catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    assert!(catchup.contains("set proof mode of item i1"), "{catchup}");
+    assert!(catchup.contains("set series proof mode"), "{catchup}");
+    repo.arc(&repo.root)
+        .args(["journal", "doctor"])
+        .assert()
+        .success();
+
+    let before_json = report(&repo, &repo.root, &[]);
+    let req_s = series(&before_json, &req);
+    assert_eq!(req_s["proof"], "required");
+    assert_eq!(req_s["items"][0]["proof_required"], true);
+    assert!(req_s["items"][1].get("proof_required").is_none());
+    let plain_s = series(&before_json, &plain_series);
+    assert!(plain_s.get("proof").is_none());
+    assert_eq!(plain_s["items"][0]["proof_required"], true);
+
+    // Open change linked to proofs:i1, bind two probes, discharge both, integrate.
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "prove-it",
+        "--no-worktree",
+        "--item",
+        "proofs:i1",
+    ])));
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &change_id,
+                "--body-file",
+                "-",
+                "--probe",
+                "p1=test -f a.txt",
+                "--probe",
+                "p2=test -f b.txt",
+                "--for",
+                "p1=proofs:i1",
+                "--for",
+                "p2=proofs:i1",
+            ])
+            .write_stdin("Proof brief\n"),
+    );
+    for probe in ["p1", "p2"] {
+        repo.arc(&repo.root)
+            .args([
+                "verify",
+                &change_id,
+                "--probe",
+                probe,
+                "--probe-phase",
+                "baseline",
+            ])
+            .assert()
+            .success();
+    }
+    repo.commit(&repo.root, "a.txt", "a\n", "feat: add a");
+    repo.commit(&repo.root, "b.txt", "b\n", "feat: add b");
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    for probe in ["p1", "p2"] {
+        repo.arc(&repo.root)
+            .args(["verify", &change_id, "--probe", probe])
+            .assert()
+            .success();
+    }
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+    stdout(repo.arc(&repo.root).args(["integrate", &change_id]));
+
+    let after_json = report(&repo, &repo.root, &[&req]);
+    let item = &series(&after_json, &req)["items"][0];
+    assert_eq!(item["stage"], "integrated");
+    assert_eq!(item["proof_required"], true);
+    assert_eq!(item["proved"], true);
+    assert_eq!(item["proved_by"], serde_json::json!(["p1", "p2"]));
+
+    let term = progress(&repo, &repo.root, &[&req]);
+    assert!(term.contains("Proof Series [proof: required]"), "{term}");
+    assert!(term.contains("proved by p1, p2"), "{term}");
+    assert!(term.contains("[proof: none]"), "{term}");
+
+    let plain_out = progress(&repo, &repo.root, &[&req, "--plain"]);
+    assert!(plain_out.contains("[proof: required]"), "{plain_out}");
+    assert!(plain_out.contains("proved by p1, p2"), "{plain_out}");
+    assert!(plain_out.contains("[proof: none]"), "{plain_out}");
+}
+
+#[test]
+fn progress_link_supports_cross_series_items_and_positional_proof_override() {
+    let repo = Repo::new();
+    let first = start(&repo, &repo.root, "first", &["Alpha", "Beta"]);
+    let second = start(&repo, &repo.root, "second", &["Gamma"]);
+
+    // Positional item override on `progress proof` works alongside `--item`, and combining both fails.
+    let out = progress(&repo, &repo.root, &["proof", "first", "i1", "required"]);
+    assert!(out.contains("proof i1: required"), "{out}");
+    let after_on = report(&repo, &repo.root, &[&first]);
+    assert_eq!(
+        series(&after_on, &first)["items"][0]["proof_required"],
+        true
+    );
+    assert!(series(&after_on, &first)["items"][1]
+        .get("proof_required")
+        .is_none());
+
+    repo.arc(&repo.root)
+        .args([
+            "progress", "proof", "first", "i1", "required", "--item", "i2",
+        ])
+        .assert()
+        .failure();
+
+    let out_off = progress(&repo, &repo.root, &["proof", "first", "i1", "none"]);
+    assert!(out_off.contains("proof i1: none"), "{out_off}");
+
+    // Cross-series `progress link` atomically links items across multiple series and refuses canonical duplicates.
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "multi-link",
+        "--no-worktree",
+    ])));
+    repo.arc(&repo.root)
+        .args([
+            "progress",
+            "link",
+            "first",
+            "i1",
+            &change_id,
+            "--item",
+            &format!("{first}:i1"),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("duplicate item"));
+
+    let linked = progress(
+        &repo,
+        &repo.root,
+        &[
+            "link",
+            "first",
+            "i1",
+            &change_id,
+            "--item",
+            "i2",
+            "--item",
+            "second:i1",
+        ],
+    );
+    assert!(linked.contains("linked i1 to"), "{linked}");
+    assert!(linked.contains("linked i2 to"), "{linked}");
+    assert!(linked.contains("linked second:i1 to"), "{linked}");
+
+    let after_link = report(&repo, &repo.root, &[]);
+    assert_eq!(series(&after_link, &first)["items"][0]["change"], change_id);
+    assert_eq!(series(&after_link, &first)["items"][1]["change"], change_id);
+    assert_eq!(
+        series(&after_link, &second)["items"][0]["change"],
+        change_id
+    );
+}
+
+#[test]
+fn begin_item_fails_non_zero_with_recovery_guidance_when_link_batch_cannot_write() {
+    let repo = Repo::new();
+    let first = stdout(repo.arc(&repo.root).args([
+        "progress", "start", "first", "--title", "First", "--proof", "required", "--item", "One",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let second = stdout(repo.arc(&repo.root).args([
+        "progress", "start", "second", "--title", "Second", "--proof", "required", "--item", "Two",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+
+    // Control: normal cross-series batch succeeds.
+    let ok_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "batch-ok",
+        "--no-worktree",
+        "--item",
+        "first:i1",
+        "--item",
+        "second:i1",
+    ])));
+    let ok_report = report(&repo, &repo.root, &[]);
+    assert_eq!(series(&ok_report, &first)["items"][0]["change"], ok_id);
+    assert_eq!(series(&ok_report, &second)["items"][0]["change"], ok_id);
+    git(&repo.root, &["checkout", "master"]);
+
+    // Prepare two fresh unlinked items and fault-inject `<jdir>/exchange` as read-only
+    // (0555) so preflight recovery sees no pending file, the change opens, and `write_events`
+    // fails when staging the atomic `item-linked` batch.
+    use std::os::unix::fs::PermissionsExt;
+    progress(&repo, &repo.root, &["add", "first", "Three"]);
+    progress(&repo, &repo.root, &["add", "second", "Four"]);
+    let jdir = journal_dir(&repo, &repo.root);
+    let events_before = fs::read(jdir.join("events.jsonl")).unwrap();
+    let exchange = jdir.join("exchange");
+    fs::create_dir_all(&exchange).unwrap();
+    fs::set_permissions(&exchange, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = repo
+        .arc(&repo.root)
+        .args([
+            "begin",
+            "batch-fail",
+            "--no-worktree",
+            "--item",
+            "first:i2",
+            "--item",
+            "second:i2",
+        ])
+        .output()
+        .unwrap();
+    // Restore permissions immediately so tempdir cleanup succeeds.
+    fs::set_permissions(&exchange, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        !output.status.success(),
+        "expected `begin --item` to fail when linking fails; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("opened change"), "{stderr}");
+    assert!(stderr.contains("arc progress link"), "{stderr}");
+    assert!(stderr.contains("--abandoned"), "{stderr}");
+    // Journal event log remained byte-identical (neither item attached).
+    assert_eq!(fs::read(jdir.join("events.jsonl")).unwrap(), events_before);
+
+    // Execute BOTH printed recovery commands verbatim to prove each works as printed.
+    let backtick_cmds: Vec<&str> = stderr.split('`').skip(1).step_by(2).collect();
+    assert_eq!(
+        backtick_cmds.len(),
+        2,
+        "expected two recovery commands in stderr:\n{stderr}"
+    );
+    let link_args: Vec<&str> = backtick_cmds[0]
+        .strip_prefix("arc ")
+        .expect("link recovery starts with `arc `")
+        .split_whitespace()
+        .collect();
+    repo.arc(&repo.root).args(&link_args).assert().success();
+    let after_link = report(&repo, &repo.root, &[]);
+    let failed_change_id = backtick_cmds[1]
+        .strip_prefix("arc close ")
+        .and_then(|rest| rest.strip_suffix(" --abandoned"))
+        .expect("close recovery has `arc close <id> --abandoned`");
+    assert_eq!(
+        series(&after_link, &first)["items"][1]["change"],
+        failed_change_id
+    );
+    assert_eq!(
+        series(&after_link, &second)["items"][1]["change"],
+        failed_change_id
+    );
+
+    let close_args: Vec<&str> = backtick_cmds[1]
+        .strip_prefix("arc ")
+        .expect("close recovery starts with `arc `")
+        .split_whitespace()
+        .collect();
+    repo.arc(&repo.root).args(&close_args).assert().success();
+    let st_closed = json_stdout(repo.arc(&repo.root).args(["status", failed_change_id]));
+    assert_eq!(st_closed["state"], "closed");
+}

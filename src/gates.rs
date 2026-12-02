@@ -1788,6 +1788,7 @@ mod tests {
             command: "true".into(),
             budget_ms: Some(4_000),
             timeout_seconds: Some(20),
+            items: Vec::new(),
         };
         let bounds = target.effective_probe_bounds(&looser_brief);
         assert_eq!(bounds.budget_ms, Some(1_000));
@@ -1802,6 +1803,7 @@ mod tests {
             command: "true".into(),
             budget_ms: Some(500),
             timeout_seconds: Some(5),
+            items: Vec::new(),
         };
         let bounds = target.effective_probe_bounds(&tighter_brief);
         assert_eq!(bounds.budget_ms, Some(500));

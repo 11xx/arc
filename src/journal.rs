@@ -41,6 +41,7 @@ mod page;
 mod pins;
 mod private_text;
 pub(crate) mod series;
+pub use series::ProofMode;
 mod workbench;
 pub(crate) use workbench::{
     copy_for_sandbox as copy_workbenches_for_sandbox, copy_open as copy_open_file,
@@ -11230,13 +11231,15 @@ impl JournalEvent {
             | "item-transferred"
             | "item-waiting"
             | "item-unwaited"
+            | "item-proof"
             | "wave-declared"
             | "wave-renamed"
             | "wave-moved"
             | "wave-removed"
+            | "series-proof"
             | "series-related"
             | "series-unrelated" => series::well_formed(self),
-            kind if kind.starts_with("milestone-") => milestone::well_formed(self),
+            kind if milestone::is_known_event_name(kind) => milestone::well_formed(self),
             _ => false,
         }
     }
@@ -12138,6 +12141,212 @@ fn read_understood_records(dir: &Path) -> Result<Vec<JournalEvent>> {
         }));
     }
     Ok(events)
+}
+
+fn ensure_no_dangling_ancestor_symlink(path: &Path) -> Result<()> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    std::fs::metadata(ancestor).with_context(|| {
+                        format!(
+                            "dangling or inaccessible symlink {} in local journal path {}",
+                            ancestor.display(),
+                            path.display()
+                        )
+                    })?;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => bail!(
+                "cannot inspect ancestor {} of local journal path {}: {err}",
+                ancestor.display(),
+                path.display()
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn is_recognized_event_name(kind: &str) -> bool {
+    matches!(
+        kind,
+        "log"
+            | "source-attach"
+            | "note"
+            | "verified"
+            | "pinned"
+            | "unpinned"
+            | "published"
+            | "position"
+            | "evidence"
+            | "consumed"
+            | "reopened"
+            | "archived"
+            | "unarchived"
+            | "relocated"
+            | "redacted"
+            | "promoted"
+            | "storage-intent"
+            | "storage-completed"
+            | "question"
+            | "answer"
+            | "suggestion"
+            | "question-delivered"
+            | "capability"
+            | "correction"
+            | "retraction"
+            | "claim-set"
+            | "claim-renewed"
+            | "claim-stage"
+            | "claim-released"
+            | "checkpoint"
+            | "lane-opened"
+            | "lane-renewed"
+            | "lane-closed"
+            | "transition"
+            | "workbench-opened"
+            | "workbench-adopted"
+            | "workbench-linked"
+            | "workbench-closed"
+            | "workbench-archived"
+            | "workbench-unarchived"
+            | "item-added"
+            | "item-renamed"
+            | "item-moved"
+            | "item-dropped"
+            | "item-done"
+            | "item-reopened"
+            | "item-linked"
+            | "item-unlinked"
+            | "item-sourced"
+            | "item-unsourced"
+            | "item-waved"
+            | "item-unwaved"
+            | "item-depended"
+            | "item-undepended"
+            | "item-split"
+            | "item-transfer-pending"
+            | "item-transferred"
+            | "item-waiting"
+            | "item-unwaited"
+            | "item-proof"
+            | "wave-declared"
+            | "wave-renamed"
+            | "wave-moved"
+            | "wave-removed"
+            | "series-proof"
+            | "series-related"
+            | "series-unrelated"
+    ) || milestone::is_known_event_name(kind)
+}
+
+/// Strictly resolve and read this project's local journal for readiness proof
+/// enforcement.
+///
+/// Returns `Ok(None)` only when the journal directory or its `events.jsonl`
+/// genuinely does not exist yet (meaning no progress series exist here).
+/// Every resolution failure, dangling parent/leaf symlink, permission error,
+/// non-regular event log, torn tail, invalid UTF-8, or malformed JSON /
+/// recognized journal event returns `Err(...)` so proof enforcement fails
+/// closed rather than silently passing.
+pub(crate) fn read_events_for_proof_check(cwd: &Path) -> Result<Option<Vec<JournalEvent>>> {
+    if std::env::var_os("ARC_JOURNAL_DIR").is_some_and(|v| v.is_empty()) {
+        bail!("cannot resolve local project journal: ARC_JOURNAL_DIR is set but empty");
+    }
+    let dir = resolve_dir(cwd).context("cannot resolve local project journal")?;
+    match std::fs::symlink_metadata(&dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ensure_no_dangling_ancestor_symlink(&dir)?;
+            return Ok(None);
+        }
+        Err(err) => bail!(
+            "cannot inspect local journal directory {}: {err}",
+            dir.display()
+        ),
+        Ok(_) => {
+            let meta = std::fs::metadata(&dir).with_context(|| {
+                format!("cannot access local journal directory {}", dir.display())
+            })?;
+            if !meta.is_dir() {
+                bail!("local journal path {} is not a directory", dir.display());
+            }
+        }
+    }
+    let jsonl = dir.join("events.jsonl");
+    match std::fs::symlink_metadata(&jsonl) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ensure_no_dangling_ancestor_symlink(&jsonl)?;
+            return Ok(None);
+        }
+        Err(err) => bail!(
+            "cannot inspect local journal event log {}: {err}",
+            jsonl.display()
+        ),
+        Ok(_) => {
+            let meta = std::fs::metadata(&jsonl).with_context(|| {
+                format!("cannot access local journal event log {}", jsonl.display())
+            })?;
+            if !meta.is_file() {
+                bail!(
+                    "local journal event log {} is not a regular file",
+                    jsonl.display()
+                );
+            }
+        }
+    }
+    let bytes =
+        std::fs::read(&jsonl).with_context(|| format!("cannot read {}", jsonl.display()))?;
+    check_event_tail(&dir, &bytes)?;
+    let text =
+        String::from_utf8(bytes).with_context(|| format!("cannot read {}", jsonl.display()))?;
+    let mut events = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(line).with_context(|| {
+            format!("malformed JSON in {} at line {}", jsonl.display(), idx + 1)
+        })?;
+        let Some(obj) = value.as_object() else {
+            bail!(
+                "malformed journal record in {} at line {}: expected JSON object",
+                jsonl.display(),
+                idx + 1
+            );
+        };
+        let event_name = obj
+            .get("event")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let recognized = event_name.as_deref().is_some_and(is_recognized_event_name);
+        match serde_json::from_value::<JournalEvent>(value) {
+            Ok(event) => {
+                if event.known() {
+                    events.push(event);
+                } else if recognized {
+                    bail!(
+                        "malformed '{}' journal event in {} at line {}",
+                        event.event,
+                        jsonl.display(),
+                        idx + 1
+                    );
+                }
+            }
+            Err(err) if recognized || event_name.is_none() => {
+                bail!(
+                    "malformed journal event in {} at line {}: {err}",
+                    jsonl.display(),
+                    idx + 1
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(Some(replay_events(events)))
 }
 
 fn replay_events(events: Vec<JournalEvent>) -> Vec<JournalEvent> {

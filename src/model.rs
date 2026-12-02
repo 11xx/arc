@@ -157,10 +157,26 @@ pub struct AcceptanceProbe {
         deserialize_with = "deserialize_probe_timeout"
     )]
     pub timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<String>,
+}
+
+/// Format a canonical `<series-file>:<item>` probe item reference for human
+/// display as `<topic>:<item>`.
+pub fn short_probe_item_ref(reference: &str) -> String {
+    match reference.rsplit_once(':') {
+        Some((series, item)) => {
+            let topic = crate::journal::parse_artifact_name(series)
+                .map(|(_, topic, _)| topic)
+                .unwrap_or_else(|| series.to_string());
+            format!("{topic}:{item}")
+        }
+        None => reference.to_string(),
+    }
 }
 
 impl AcceptanceProbe {
-    pub fn bounds_suffix(&self) -> String {
+    pub fn display_suffix(&self) -> String {
         let mut parts = Vec::new();
         if let Some(ms) = self.budget_ms {
             parts.push(format!("budget {}", crate::gate_budget::duration(ms)));
@@ -170,6 +186,15 @@ impl AcceptanceProbe {
                 "timeout {}",
                 crate::commands::format_duration(seconds)
             ));
+        }
+        if !self.items.is_empty() {
+            let formatted = self
+                .items
+                .iter()
+                .map(|item| short_probe_item_ref(item))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("for {formatted}"));
         }
         if parts.is_empty() {
             String::new()
