@@ -2058,7 +2058,7 @@ deferred src/remote.rs -> foreign-siblings::remote-plan:i1
     let plain_read = json_stdout(repo.arc(&repo.root).args(["brief", &plain_id, "--json"]));
     assert!(plain_read["brief"].get("siblings").is_none());
 
-    // Literal `<!--` inside an inline code span must NOT hide a following siblings block.
+    // Literal `<!--` inside single-line or multiline inline code spans must NOT hide a following siblings block.
     let inline_bad = "Document the `<!--` opener.\n\n```siblings\nbogus file\n```\n";
     repo.arc(&repo.root)
         .args([
@@ -2073,6 +2073,65 @@ deferred src/remote.rs -> foreign-siblings::remote-plan:i1
         .assert()
         .failure()
         .stderr(predicates::str::contains("unknown siblings directive"));
+
+    let multiline_inline_bad = "Open `foo\n<!--\nbar` close.\n\n```siblings\nbogus file\n```\n";
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            &plain_id,
+            "--cause-note",
+            "test multiline inline code",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin(multiline_inline_bad)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unknown siblings directive"));
+
+    let bounded_multiline_second = "\
+## Ledger
+Item 1.
+
+## Siblings
+```siblings
+changed src/a.rs
+```
+
+## Scope
+Scope.
+
+## Out of scope
+None.
+
+## Acceptance
+Tests.
+
+Note `multiline
+<!--
+code` span.
+
+```siblings
+changed src/b.rs
+```
+";
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            &plain_id,
+            "--cause-note",
+            "test bounded duplicate block after multiline inline code",
+            "--scaffold",
+            "bounded",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin(bounded_multiline_second)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "multiple `siblings` fenced blocks",
+        ));
 
     let inline_good = "Document the `<!--` opener.\n\n```siblings\nchanged src/main.rs\n```\n";
     let inline_write = json_stdout(

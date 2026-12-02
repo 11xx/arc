@@ -122,15 +122,15 @@ fn find_closing_backticks(s: &str, run_len: usize) -> Option<usize> {
     None
 }
 
-/// Advance HTML comment state across `line`, reporting whether the entire line
-/// lies inside `<!-- ... -->` so commented-out fences are ignored while literal
-/// `<!--` tokens inside inline code spans or backslash escapes do not start a
+/// Advance HTML comment state across a paragraph or heading chunk, updating
+/// `in_comment` across `<!-- ... -->` regions while skipping CommonMark inline
+/// code spans (including multiline spans within one paragraph) and ASCII
+/// backslash escapes so literal `<!--` tokens inside code spans never start a
 /// comment.
-fn advance_html_comment(mut rest: &str, in_comment: &mut bool) -> bool {
+fn advance_html_comment(mut rest: &str, in_comment: &mut bool) {
     if !*in_comment && !rest.contains("<!--") {
-        return false;
+        return;
     }
-    let mut had_outside = false;
     while !rest.is_empty() {
         if *in_comment {
             match rest.find("-->") {
@@ -144,7 +144,6 @@ fn advance_html_comment(mut rest: &str, in_comment: &mut bool) -> bool {
             *in_comment = true;
             rest = &rest[4..];
         } else if let Some(after_slash) = rest.strip_prefix('\\') {
-            had_outside = true;
             if let Some(first) = after_slash.as_bytes().first().copied() {
                 if first.is_ascii_punctuation() {
                     rest = &after_slash[1..];
@@ -153,7 +152,6 @@ fn advance_html_comment(mut rest: &str, in_comment: &mut bool) -> bool {
             }
             rest = after_slash;
         } else if rest.starts_with('`') {
-            had_outside = true;
             let run_len = rest.bytes().take_while(|&b| b == b'`').count();
             let after_open = &rest[run_len..];
             if let Some(close_end) = find_closing_backticks(after_open, run_len) {
@@ -163,23 +161,54 @@ fn advance_html_comment(mut rest: &str, in_comment: &mut bool) -> bool {
             }
         } else {
             let ch = rest.chars().next().expect("non-empty");
-            if !ch.is_whitespace() {
-                had_outside = true;
-            }
             rest = &rest[ch.len_utf8()..];
         }
     }
-    !had_outside
+}
+
+fn is_atx_heading_line(line: &str) -> bool {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &line[leading_spaces..];
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return false;
+    }
+    rest.as_bytes()
+        .get(hashes)
+        .is_none_or(|b| b.is_ascii_whitespace())
+}
+
+fn is_indented_code_line(line: &str) -> bool {
+    let mut cols = 0;
+    for b in line.bytes() {
+        match b {
+            b' ' => cols += 1,
+            b'\t' => cols += 4 - (cols % 4),
+            _ => break,
+        }
+        if cols >= 4 {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_blocks(body: &str) -> Result<Vec<SiblingsBlock>> {
+    let lines: Vec<&str> = body
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
     let mut blocks = Vec::new();
     let mut active: Option<(OpenFence, Vec<(usize, String)>)> = None;
     let mut in_html_comment = false;
+    let mut i = 0;
 
-    for (idx, raw_line) in body.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    while i < lines.len() {
+        let line = lines[i];
+        let line_no = i + 1;
         if let Some((fence, mut collected)) = active.take() {
             if is_fence_close(line, fence.ch, fence.len) {
                 if fence.is_siblings {
@@ -194,10 +223,35 @@ fn extract_blocks(body: &str) -> Result<Vec<SiblingsBlock>> {
                 }
                 active = Some((fence, collected));
             }
+            i += 1;
             continue;
         }
         if in_html_comment {
-            advance_html_comment(line, &mut in_html_comment);
+            if let Some(end) = line.find("-->") {
+                in_html_comment = false;
+                let tail = &line[end + 3..];
+                if !tail.trim().is_empty() {
+                    let mut paragraph = String::from(tail);
+                    let mut j = i + 1;
+                    while j < lines.len()
+                        && !lines[j].trim().is_empty()
+                        && parse_fence_open(lines[j]).is_none()
+                        && !is_atx_heading_line(lines[j])
+                    {
+                        paragraph.push('\n');
+                        paragraph.push_str(lines[j]);
+                        j += 1;
+                    }
+                    advance_html_comment(&paragraph, &mut in_html_comment);
+                    i = j;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if line.trim().is_empty() || is_indented_code_line(line) {
+            i += 1;
             continue;
         }
         if let Some((ch, len, info)) = parse_fence_open(line) {
@@ -211,9 +265,29 @@ fn extract_blocks(body: &str) -> Result<Vec<SiblingsBlock>> {
                 },
                 Vec::new(),
             ));
+            i += 1;
             continue;
         }
-        advance_html_comment(line, &mut in_html_comment);
+        if is_atx_heading_line(line) {
+            advance_html_comment(line, &mut in_html_comment);
+            i += 1;
+            continue;
+        }
+        // Paragraph: inline code spans may cross line breaks within one
+        // paragraph (terminated by a blank line, fenced block, ATX heading, or EOF).
+        let mut paragraph = String::from(line);
+        let mut j = i + 1;
+        while j < lines.len()
+            && !lines[j].trim().is_empty()
+            && parse_fence_open(lines[j]).is_none()
+            && !is_atx_heading_line(lines[j])
+        {
+            paragraph.push('\n');
+            paragraph.push_str(lines[j]);
+            j += 1;
+        }
+        advance_html_comment(&paragraph, &mut in_html_comment);
+        i = j;
     }
 
     if let Some((fence, _)) = active {
@@ -853,6 +927,39 @@ changed src/main.rs
 
         let bad_after_inline_code = "Mention `<!--` inline.\n\n```siblings\nbogus file\n```\n";
         assert!(parse_entries(bad_after_inline_code, None, None).is_err());
+
+        // Multiline inline code spans within one paragraph must also not hide later fences.
+        let multiline_bad = "Open `foo\n<!--\nbar` close.\n\n```siblings\nbogus file\n```\n";
+        assert!(parse_entries(multiline_bad, None, None).is_err());
+
+        let multiline_two_blocks = "\
+```siblings
+changed src/a.rs
+```
+
+Note `multiline
+<!--
+code` span.
+
+```siblings
+changed src/b.rs
+```
+";
+        let err = parse_entries(
+            multiline_two_blocks,
+            Some(SiblingsMode::Enforce),
+            Some("bounded"),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("multiple `siblings` fenced blocks"),
+            "{err}"
+        );
+
+        // Indented code block containing `<!--` does not open an HTML comment.
+        let indented_code = "Example:\n\n    <!-- indented code\n\n```siblings\nbogus file\n```\n";
+        assert!(parse_entries(indented_code, None, None).is_err());
 
         // An actual unclosed HTML comment (or escaped backtick before `<!--`) still hides later blocks.
         let real_comment = "Escaped \\`<!-- starts real comment\n\n```siblings\nbogus file\n```\n";

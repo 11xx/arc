@@ -5637,7 +5637,8 @@ EXIT CODES
     `arc check` exits 22 (`siblings-unchanged`) when the current patchset's
       bound brief declares `siblings = "enforce"` and at least one declared
       `changed` path in its `siblings` fenced block was untouched between the
-      brief's base and the patchset head; in precedence it follows 12
+      brief's base and the patchset head, or when the enforced `siblings` block
+      or git diff cannot be evaluated; in precedence it follows 12
       (`acceptance-probes-not-green`) and precedes 23 (`items-unproved`) and 4
       (`hold-active`).
     `arc check` exits 23 (`items-unproved`) when a standing item in an active
