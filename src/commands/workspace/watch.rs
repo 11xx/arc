@@ -58,8 +58,8 @@ pub(super) fn watch(
         if ready.output_gone {
             return Ok(0);
         }
-        if ready.feed && feed.drain_wakeups() {
-            let (lines, lost) = feed.lines();
+        if ready.feed && feed.drain_wakeups()? {
+            let (lines, lost) = feed.lines()?;
             for line in lines {
                 watch.note(&line);
             }

@@ -301,7 +301,9 @@ pub(crate) enum WorkspaceCmd {
     /// once a writer creates it. When a feed generation cannot be proven
     /// contiguous, notices are lost, or the feed directory or an observed
     /// ancestor is moved or removed, the watch discards held reads, reloads
-    /// registrations, and reconciles every project once.
+    /// registrations, and reconciles every project once. If watch coverage of
+    /// the feed path cannot be established or reattached, the watch fails with
+    /// an error rather than continuing silently detached.
     ///
     /// Only arc's own writes reach the feed. A commit made outside arc, a
     /// moved branch, Git configuration change, or a vanished anchor shows at the next refresh, and

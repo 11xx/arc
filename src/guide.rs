@@ -312,7 +312,9 @@ FROM A WORKSPACE ROOT (outside a project)
                        watches the nearest existing searchable parent, and
                        attaches once a writer creates it; observed generation
                        loss or watch invalidation reconciles every project
-                       once. Requests on stdin compare with a previous
+                       once, and unwatchable path coverage fails the watch
+                       rather than staying silently detached. Requests on stdin
+                       compare with a previous
                        report or refresh every project; it ends when stdin
                        closes. --library retains each project's library beside
                        its row and reads it again only when that project is

@@ -2028,3 +2028,286 @@ fn watch_recovers_temporarily_dangling_feed_symlink_and_ignores_siblings() {
     assert_eq!(remaining, 0);
     assert!(stderr.is_empty(), "stderr={stderr}");
 }
+
+struct DirModeGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for DirModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+fn proc_inotify_watch_count(pid: u32) -> usize {
+    let mut total = 0usize;
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fdinfo")).unwrap() {
+        let entry = entry.unwrap();
+        if let Ok(text) = std::fs::read_to_string(entry.path()) {
+            total += text.matches("inotify wd:").count();
+        }
+    }
+    total
+}
+
+/// Claim: when an inner symlink along the feed route lives in an
+/// owner-searchable/writable, unreadable (`0300`) parent (and in the matching
+/// readable control), unrelated siblings stay quiet, atomic inner retargets
+/// leaving the old feed and directory intact deliver two genuine writes on the
+/// new route at fresh-report parity without manual refresh, and repeated
+/// retargets keep inotify watch descriptors bounded.
+/// Rejects a follower that skips the parent watch on EACCES without watching
+/// the symlink inode, silently detaches on retarget, or leaks descriptors.
+#[test]
+fn watch_reconciles_inner_symlink_retarget_in_search_only_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for search_only in [true, false] {
+        let label = if search_only {
+            "search-only-0300"
+        } else {
+            "readable-control"
+        };
+        let repo = Repo::new();
+        let projects = repo.home.join("projects");
+        let target = projects.join("target");
+        let sibling = projects.join("sibling");
+        for dir in [&target, &sibling] {
+            std::fs::create_dir_all(dir).unwrap();
+            for args in [
+                &["init", "-q", "-b", "master"][..],
+                &["config", "user.name", "Tester"],
+                &["config", "user.email", "tester@example.invalid"],
+                &["config", "commit.gpgsign", "false"],
+            ] {
+                git(dir, args);
+            }
+            git(dir, &["commit", "-qm", "Seed fixture", "--allow-empty"]);
+        }
+        let file_fr = |project: &Path, topic: &str, title: &str| {
+            repo.arc(project)
+                .args(["fr", topic, "--no-scaffold", "--body-file", "-"])
+                .write_stdin(format!("# {title}\n\nSynthetic witness.\n"))
+                .assert()
+                .success();
+        };
+        let fresh = || {
+            bare(json_stdout_any_status(repo.arc(&projects).args([
+                "workspace",
+                "report",
+                "--here",
+                "--library",
+                "--json",
+            ])))
+        };
+        let atomic_retarget = |link: &Path, dest: &Path| {
+            let swap = link.with_file_name("hop.swap");
+            let _ = std::fs::remove_file(&swap);
+            std::os::unix::fs::symlink(dest, &swap).unwrap();
+            std::fs::rename(&swap, link).unwrap();
+        };
+
+        file_fr(&target, "initial-target", "initial-target");
+        file_fr(&sibling, "initial-sibling", "initial-sibling");
+
+        let ai_dir = repo.home.join(".local/ai");
+        let outer = ai_dir.join("arc");
+        let logical = repo.home.join("logical");
+        let store = repo.home.join("store");
+        let arc_a = store.join("arc-a");
+        std::fs::create_dir_all(&logical).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::rename(&outer, &arc_a).unwrap();
+
+        let hop = logical.join("hop");
+        std::os::unix::fs::symlink(&arc_a, &hop).unwrap();
+        std::os::unix::fs::symlink(&hop, &outer).unwrap();
+        assert!(arc_a.join("feed/events.jsonl").is_file());
+
+        let _mode_guard = if search_only {
+            std::fs::set_permissions(&logical, std::fs::Permissions::from_mode(0o300)).unwrap();
+            Some(DirModeGuard {
+                path: logical.clone(),
+            })
+        } else {
+            None
+        };
+
+        let before = fresh();
+        let mut watch = RunningWatch(
+            repo.spawn_arc_piped(&projects, &["workspace", "watch", "--here", "--library"]),
+        );
+        let watch_pid = watch.0.id();
+        let (mut reader, _) = PipeReader::new(watch.0.stdout.take().unwrap(), None);
+        let initial = reader
+            .next_line(OWED)
+            .unwrap_or_else(|| panic!("{label}: initial report timed out"))
+            .unwrap_or_else(|e| panic!("{label}: unexpected EOF: {e:?}"));
+        assert_eq!(bare(initial), before, "{label}: initial parity mismatch");
+
+        let baseline_watches = proc_inotify_watch_count(watch_pid);
+        assert!(baseline_watches > 0, "{label}: expected active watches");
+
+        // Unrelated siblings inside and next to `logical` must stay quiet.
+        std::fs::write(logical.join("unrelated-inside"), b"noop").unwrap();
+        std::fs::write(repo.home.join("unrelated-outside"), b"noop").unwrap();
+        assert!(
+            reader.next_line(Duration::from_millis(700)).is_none(),
+            "{label}: unrelated siblings triggered a spurious report"
+        );
+        assert_eq!(
+            proc_inotify_watch_count(watch_pid),
+            baseline_watches,
+            "{label}: sibling activity changed watch descriptor count"
+        );
+
+        // Atomic inner retarget leaving old feed and directory intact.
+        let arc_b = store.join("arc-b");
+        std::fs::create_dir_all(&arc_b).unwrap();
+        atomic_retarget(&hop, &arc_b);
+        assert!(arc_a.join("feed/events.jsonl").is_file());
+
+        file_fr(&target, "after-retarget-1", "after-retarget-1");
+        let expected_1 = fresh();
+        let report_1 = reader
+            .next_line(Duration::from_secs(4))
+            .unwrap_or_else(|| panic!("{label}: missed first write after inner retarget"))
+            .unwrap_or_else(|e| panic!("{label}: unexpected EOF on first write: {e:?}"));
+        assert_eq!(
+            bare(report_1),
+            expected_1,
+            "{label}: first write parity mismatch"
+        );
+
+        file_fr(&sibling, "after-retarget-2", "after-retarget-2");
+        let expected_2 = fresh();
+        let report_2 = reader
+            .next_line(Duration::from_secs(4))
+            .unwrap_or_else(|| panic!("{label}: missed second write after inner retarget"))
+            .unwrap_or_else(|e| panic!("{label}: unexpected EOF on second write: {e:?}"));
+        assert_eq!(
+            bare(report_2),
+            expected_2,
+            "{label}: second write parity mismatch"
+        );
+        assert_eq!(
+            proc_inotify_watch_count(watch_pid),
+            baseline_watches,
+            "{label}: watch descriptors grew after first retarget"
+        );
+
+        // Repeated inner retargets must keep watch count flat and deliver.
+        for round in 2..=3 {
+            let arc_next = store.join(format!("arc-repeat-{round}"));
+            std::fs::create_dir_all(&arc_next).unwrap();
+            atomic_retarget(&hop, &arc_next);
+            let topic = format!("repeat-retarget-{round}");
+            file_fr(&target, &topic, &topic);
+            let expected = fresh();
+            let report = reader
+                .next_line(Duration::from_secs(4))
+                .unwrap_or_else(|| panic!("{label}: missed write on repeat retarget {round}"))
+                .unwrap_or_else(|e| {
+                    panic!("{label}: unexpected EOF on repeat retarget {round}: {e:?}")
+                });
+            assert_eq!(bare(report), expected, "{label}: repeat {round} mismatch");
+            assert_eq!(
+                proc_inotify_watch_count(watch_pid),
+                baseline_watches,
+                "{label}: watch descriptors grew on repeat retarget {round}"
+            );
+        }
+
+        let (status, remaining, stderr) = reader.finish(watch);
+        assert_eq!(status.code(), Some(0), "{label}: stderr={stderr}");
+        assert_eq!(remaining, 0, "{label}");
+        assert!(stderr.is_empty(), "{label}: stderr={stderr}");
+    }
+}
+
+/// Claim: when an inner symlink inside an unreadable (`0300`) parent is removed
+/// without replacement, reattachment cannot observe creation in the unreadable
+/// parent and `arc workspace watch` exits non-zero with an explicit watch error
+/// instead of remaining silently detached.
+#[test]
+fn watch_fails_explicitly_when_reattachment_loses_coverage() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let projects = repo.home.join("projects");
+    let target = projects.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    for args in [
+        &["init", "-q", "-b", "master"][..],
+        &["config", "user.name", "Tester"],
+        &["config", "user.email", "tester@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git(&target, args);
+    }
+    git(&target, &["commit", "-qm", "Seed fixture", "--allow-empty"]);
+    repo.arc(&target)
+        .args(["fr", "seed", "--no-scaffold", "--body-file", "-"])
+        .write_stdin("# seed\n\nSynthetic witness.\n")
+        .assert()
+        .success();
+
+    let ai_dir = repo.home.join(".local/ai");
+    let outer = ai_dir.join("arc");
+    let logical = repo.home.join("logical");
+    let arc_a = repo.home.join("store/arc-a");
+    std::fs::create_dir_all(&logical).unwrap();
+    std::fs::create_dir_all(arc_a.parent().unwrap()).unwrap();
+    std::fs::rename(&outer, &arc_a).unwrap();
+
+    let hop = logical.join("hop");
+    std::os::unix::fs::symlink(&arc_a, &hop).unwrap();
+    std::os::unix::fs::symlink(&hop, &outer).unwrap();
+
+    std::fs::set_permissions(&logical, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let _mode_guard = DirModeGuard {
+        path: logical.clone(),
+    };
+
+    let mut watch = RunningWatch(
+        repo.spawn_arc_piped(&projects, &["workspace", "watch", "--here", "--library"]),
+    );
+    let (mut reader, _) = PipeReader::new(watch.0.stdout.take().unwrap(), None);
+    let _initial = reader
+        .next_line(OWED)
+        .expect("initial report timed out")
+        .expect("unexpected EOF before initial report");
+
+    // Unlink `hop` inside unreadable `logical`: missing entry in a 0300 parent
+    // cannot be watched, so the running watch must surface the error and exit.
+    std::fs::remove_file(&hop).unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = watch.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "watch stayed alive silently after losing watch coverage"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let mut stderr = String::new();
+    watch
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        !status.success(),
+        "watch exited 0 after losing required coverage; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("cannot watch"),
+        "expected explicit watch error on stderr, got: {stderr}"
+    );
+}
