@@ -2194,3 +2194,340 @@ Tests.
         serde_json::json!([{"kind": "changed", "path": "src/main.rs"}])
     );
 }
+
+#[test]
+fn begin_item_inherits_milestone_scaffold_and_must_read_onto_first_brief() {
+    let repo = Repo::new();
+    let (_, plan) = journal_artifact(&repo, "bounded-plan", "plan", "# Bounded Plan\n");
+    repo.commit(
+        &repo.root,
+        "README.md",
+        "updated readme\n",
+        "docs: update readme",
+    );
+
+    // Create two local progress series.
+    let core_series = stdout(repo.arc(&repo.root).args([
+        "progress", "start", "core", "--title", "Core", "--item", "Slice A", "--item", "Slice B",
+        "--item", "Slice C",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let other_series = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "other",
+        "--title",
+        "Other",
+        "--item",
+        "Unrelated",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+
+    // Open milestone m1 declares bounded + plan must-read and attaches `core`.
+    let m1 = stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "start",
+        "m1",
+        "--title",
+        "Milestone 1",
+        "--follows",
+        &plan,
+        "--brief-scaffold",
+        "bounded",
+        "--must-read",
+        &plan,
+    ]))
+    .trim()
+    .to_string();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["milestone", "track", "add", &m1, &core_series]),
+    );
+
+    // Closed milestone with conflicting scaffold must NOT affect begin --item.
+    let m_closed = stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "start",
+        "m-closed",
+        "--title",
+        "Closed Milestone",
+        "--brief-scaffold",
+        "sol-low",
+        "--must-read",
+        "HEAD:README.md",
+    ]))
+    .trim()
+    .to_string();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["milestone", "track", "add", &m_closed, &core_series]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["milestone", "close", &m_closed, "--note", "superseded"]),
+    );
+
+    // Open milestone on an unrelated track must NOT conflict or contribute.
+    let m_unrelated = stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "start",
+        "m-unrelated",
+        "--title",
+        "Unrelated Milestone",
+        "--brief-scaffold",
+        "sol-low",
+    ]))
+    .trim()
+    .to_string();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["milestone", "track", "add", &m_unrelated, &other_series]),
+    );
+
+    // 1. Open change on core:i1 -> inherits `bounded` and `<plan>`.
+    let begin_out = stdout(repo.arc(&repo.root).args([
+        "begin",
+        "slice-a",
+        "--no-worktree",
+        "--item",
+        "core:i1",
+    ]));
+    assert!(begin_out.contains("brief-scaffold: bounded"), "{begin_out}");
+    assert!(
+        begin_out.contains(&format!("must-read: {plan}")),
+        "{begin_out}"
+    );
+
+    let shown = json_stdout(repo.arc(&repo.root).args(["show", "slice-a", "--json"]));
+    assert_eq!(shown["inherited_brief_scaffold"], "bounded");
+    assert_eq!(shown["inherited_must_read"], serde_json::json!([plan]));
+
+    // First brief without --scaffold enforces the inherited `bounded` scaffold.
+    repo.arc(&repo.root)
+        .args(["brief", "slice-a", "--body-file", "-"])
+        .write_stdin("## Scope\nMissing required sections.\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "brief is missing required section(s) for scaffold \"bounded\": Ledger, Siblings, Out of scope, Acceptance",
+        ));
+
+    // Complete bounded body succeeds, applies `bounded`, and merges/deduplicates must-read.
+    let full_bounded = "\
+## Ledger
+core:i1
+
+## Siblings
+```siblings
+unaffected README.md -- untouched
+```
+
+## Scope
+Deliver slice A.
+
+## Out of scope
+Unrelated work.
+
+## Acceptance
+Verified cleanly.
+";
+    let v1_json = json_stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                "slice-a",
+                "--body-file",
+                "-",
+                "--must-read",
+                &plan,
+                "--must-read",
+                "HEAD:README.md",
+                "--json",
+            ])
+            .write_stdin(full_bounded),
+    );
+    assert_eq!(v1_json["brief"]["scaffold"], "bounded");
+    assert_eq!(v1_json["brief"]["siblings_mode"], "enforce");
+    assert_eq!(
+        v1_json["brief"]["required_sections"],
+        serde_json::json!(["Ledger", "Siblings", "Scope", "Out of scope", "Acceptance"])
+    );
+    let v1_reads = v1_json["brief"]["must_read"].as_array().unwrap();
+    assert_eq!(
+        v1_reads.len(),
+        2,
+        "duplicate plan locator must be deduplicated: {v1_reads:?}"
+    );
+    assert_eq!(v1_reads[0]["file"], plan);
+    assert_eq!(v1_reads[1]["path"], "README.md");
+
+    // Probe-only edit preserves inherited scaffold and must_read.
+    let v2_json = json_stdout(repo.arc(&repo.root).args([
+        "brief",
+        "slice-a",
+        "--probe",
+        "smoke=true",
+        "--cause-note",
+        "add probe",
+        "--json",
+    ]));
+    assert_eq!(v2_json["brief"]["scaffold"], "bounded");
+    assert_eq!(v2_json["brief"]["must_read"].as_array().unwrap().len(), 2);
+
+    // Full v3 rewrite without flags does NOT silently re-inject inherited contract.
+    let v3_json = json_stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                "slice-a",
+                "--body-file",
+                "-",
+                "--cause-note",
+                "plain rewrite",
+                "--json",
+            ])
+            .write_stdin("Plain replacement contract.\n"),
+    );
+    assert!(v3_json["brief"].get("scaffold").is_none());
+    assert!(v3_json["brief"]["must_read"].as_array().unwrap().is_empty());
+
+    // 2. Explicit --scaffold on the first brief overrides the inherited scaffold,
+    //    while still inheriting must_read.
+    stdout(repo.arc(&repo.root).args([
+        "begin",
+        "slice-b",
+        "--target",
+        "master",
+        "--no-worktree",
+        "--item",
+        "core:i2",
+    ]));
+    let override_json = json_stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                "slice-b",
+                "--scaffold",
+                "sol-high",
+                "--body-file",
+                "-",
+                "--json",
+            ])
+            .write_stdin("Freeform body allowed under sol-high.\n"),
+    );
+    assert_eq!(override_json["brief"]["scaffold"], "sol-high");
+    assert!(override_json["brief"].get("siblings_mode").is_none());
+    let override_reads = override_json["brief"]["must_read"].as_array().unwrap();
+    assert_eq!(override_reads.len(), 1);
+    assert_eq!(override_reads[0]["file"], plan);
+
+    // 3. Two open milestones attaching `core` with different scaffolds refuse `begin --item`
+    //    at preflight without creating a change or branch.
+    let m_conflict = stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "start",
+        "m-conflict",
+        "--title",
+        "Conflicting Milestone",
+        "--brief-scaffold",
+        "sol-high",
+        "--must-read",
+        "HEAD:README.md",
+    ]))
+    .trim()
+    .to_string();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["milestone", "track", "add", &m_conflict, &core_series]),
+    );
+
+    let conflict_out = repo
+        .arc(&repo.root)
+        .args([
+            "begin",
+            "slice-conflict",
+            "--target",
+            "master",
+            "--no-worktree",
+            "--item",
+            "core:i3",
+        ])
+        .assert()
+        .failure();
+    let conflict_stderr = String::from_utf8_lossy(&conflict_out.get_output().stderr);
+    assert!(
+        conflict_stderr.contains("conflicting milestone brief scaffolds"),
+        "{conflict_stderr}"
+    );
+    assert!(conflict_stderr.contains(&m1), "{conflict_stderr}");
+    assert!(conflict_stderr.contains(&m_conflict), "{conflict_stderr}");
+    assert!(conflict_stderr.contains("bounded"), "{conflict_stderr}");
+    assert!(conflict_stderr.contains("sol-high"), "{conflict_stderr}");
+    // Confirm no change or branch was created.
+    repo.arc(&repo.root)
+        .args(["show", "slice-conflict"])
+        .assert()
+        .failure();
+
+    // 4. Agreeing open milestones union must_read locators without duplicates.
+    stdout(
+        repo.arc(&repo.root)
+            .args(["milestone", "close", &m_conflict, "--note", "retired"]),
+    );
+    let m_agree = stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "start",
+        "m-agree",
+        "--title",
+        "Agreeing Milestone",
+        "--brief-scaffold",
+        "bounded",
+        "--must-read",
+        "HEAD:README.md",
+    ]))
+    .trim()
+    .to_string();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["milestone", "track", "add", &m_agree, &core_series]),
+    );
+
+    let union_begin = stdout(repo.arc(&repo.root).args([
+        "begin",
+        "slice-c",
+        "--target",
+        "master",
+        "--no-worktree",
+        "--item",
+        "core:i3",
+    ]));
+    assert!(
+        union_begin.contains("brief-scaffold: bounded"),
+        "{union_begin}"
+    );
+    assert!(
+        union_begin.contains(&format!("must-read: {plan}")),
+        "{union_begin}"
+    );
+    assert!(
+        union_begin.contains("must-read: HEAD:README.md"),
+        "{union_begin}"
+    );
+
+    let union_brief = json_stdout(
+        repo.arc(&repo.root)
+            .args(["brief", "slice-c", "--body-file", "-", "--json"])
+            .write_stdin(full_bounded),
+    );
+    assert_eq!(union_brief["brief"]["scaffold"], "bounded");
+    let union_reads = union_brief["brief"]["must_read"].as_array().unwrap();
+    assert_eq!(union_reads.len(), 2);
+    assert_eq!(union_reads[0]["file"], plan);
+    assert_eq!(union_reads[1]["path"], "README.md");
+}

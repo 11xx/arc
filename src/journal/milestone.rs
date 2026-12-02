@@ -20,6 +20,10 @@ pub(crate) struct MilestoneFields {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     milestone_advisory_waves: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    milestone_brief_scaffold: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    milestone_must_read: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     milestone_wave: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     milestone_wave_title: Option<String>,
@@ -29,6 +33,8 @@ pub(crate) struct MilestoneFields {
     milestone_wave_after: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     milestone_wave_gated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    milestone_wave_after_question: Option<WaveQuestionGate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     milestone_track: Option<TrackRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +47,19 @@ pub(crate) struct MilestoneFields {
     milestone_track_after: Option<TrackRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) milestone_checkpoint: Option<MilestoneCheckpoint>,
+}
+
+/// A local journal question that must be answered before a gated milestone wave opens.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct WaveQuestionGate {
+    pub(crate) file: String,
+    pub(crate) question: String,
+}
+
+impl std::fmt::Display for WaveQuestionGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.file, self.question)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -89,6 +108,8 @@ pub(crate) struct Wave {
     pub(crate) title: Option<String>,
     /// A per-wave override of the milestone's default.
     pub(crate) gated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) after_question: Option<WaveQuestionGate>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -120,6 +141,10 @@ pub(crate) struct Milestone {
     pub(crate) title: String,
     pub(crate) follows: Option<String>,
     pub(crate) advisory_waves: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) brief_scaffold: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) must_read: Vec<String>,
     pub(crate) waves: Vec<Wave>,
     pub(crate) tracks: Vec<Track>,
     pub(crate) checkpoints: Vec<MilestoneCheckpoint>,
@@ -210,18 +235,31 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
             .into_iter()
             .all(|value| series::single_line(value))
     };
+    let question_gate = |gate: &WaveQuestionGate| {
+        series::bare_artifact_kind(&gate.file).as_deref() == Some("discussion")
+            && super::valid_question_id(&gate.question)
+    };
     match event.event.as_str() {
         "note" => {
             event.title.as_deref().is_none_or(series::single_line)
                 && f.milestone_follows
                     .as_deref()
                     .is_none_or(|file| series::bare_artifact_kind(file).as_deref() == Some("plan"))
+                && f.milestone_brief_scaffold
+                    .as_deref()
+                    .is_none_or(series::single_line)
+                && f.milestone_must_read
+                    .iter()
+                    .all(|locator| series::single_line(locator))
         }
         "milestone-wave-added" => {
             wave && wave_placed(false)
                 && f.milestone_wave_title
                     .as_deref()
                     .is_none_or(series::single_line)
+                && f.milestone_wave_after_question
+                    .as_ref()
+                    .is_none_or(|gate| question_gate(gate) && f.milestone_wave_gated != Some(false))
         }
         "milestone-wave-renamed" => {
             wave && f
@@ -423,6 +461,7 @@ impl Milestone {
                     id: id.to_string(),
                     title: f.milestone_wave_title.clone(),
                     gated: f.milestone_wave_gated,
+                    after_question: f.milestone_wave_after_question.clone(),
                 },
             );
         } else {
@@ -507,6 +546,8 @@ pub(crate) fn replay(events: &[JournalEvent], file: &str) -> Option<Milestone> {
             .unwrap_or_else(|| heading_from_topic(&topic)),
         follows: start.milestone.milestone_follows.clone(),
         advisory_waves: start.milestone.milestone_advisory_waves,
+        brief_scaffold: start.milestone.milestone_brief_scaffold.clone(),
+        must_read: start.milestone.milestone_must_read.clone(),
         waves: Vec::new(),
         tracks: Vec::new(),
         checkpoints: Vec::new(),
@@ -581,6 +622,7 @@ fn require_body(dir: &Path, file: &str) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     ctx: &Ctx,
     topic: &str,
@@ -588,9 +630,21 @@ pub(crate) fn start(
     follows: Option<&str>,
     waves: &[String],
     advisory_waves: bool,
+    brief_scaffold: Option<&str>,
+    must_read: &[String],
 ) -> Result<String> {
     ensure!(valid_topic(topic), "topic {topic:?} must be kebab-case");
     let title = series::one_line("--title", title)?;
+    let brief_scaffold = match brief_scaffold {
+        Some(raw) => {
+            let name = series::one_line("--brief-scaffold", raw)?;
+            let template = crate::commands::scaffold_resolve(ctx, &name)?;
+            crate::commands::scaffold::parse(&template)
+                .with_context(|| format!("invalid scaffold {name:?}"))?;
+            Some(name)
+        }
+        None => None,
+    };
     let mut ids = std::collections::HashSet::new();
     let waves = waves
         .iter()
@@ -613,6 +667,19 @@ pub(crate) fn start(
     if let Some(plan) = follows {
         series::named_artifact(&dir, plan, "plan", "--follows")?;
     }
+    let mut validated_must_read = Vec::new();
+    let mut seen_requirements = Vec::new();
+    for raw in must_read {
+        let locator = series::one_line("--must-read", raw)?;
+        let resolved =
+            crate::commands::selection::read_requirements(ctx, std::slice::from_ref(&locator))?;
+        if let Some(requirement) = resolved.into_iter().next() {
+            if !seen_requirements.contains(&requirement) {
+                seen_requirements.push(requirement);
+                validated_must_read.push(locator);
+            }
+        }
+    }
     if let Err(error) = super::ensure_bound(ctx, &dir) {
         eprintln!("warning: could not record this journal's project binding: {error:#}");
     }
@@ -634,6 +701,8 @@ pub(crate) fn start(
     note.title = Some(title);
     note.milestone.milestone_follows = follows.map(str::to_string);
     note.milestone.milestone_advisory_waves = advisory_waves;
+    note.milestone.milestone_brief_scaffold = brief_scaffold;
+    note.milestone.milestone_must_read = validated_must_read;
     let mut records = vec![note];
     for (id, title) in waves {
         let mut event = new_event("milestone-wave-added");
@@ -837,6 +906,160 @@ fn check_wave_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Inherited brief contract defaults collected across open local milestones
+/// whose local tracks include any targeted progress series.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InheritedContract {
+    pub(crate) brief_scaffold: Option<String>,
+    pub(crate) must_read: Vec<String>,
+}
+
+/// Inspect open local milestones in `events` whose local tracks attach any of
+/// `series_files`. Refuses when two matching open milestones declare different
+/// `brief_scaffold` names; unions `must_read` locators in milestone order,
+/// deduplicated preserving order.
+pub(crate) fn inherited_contract_in(
+    events: &[JournalEvent],
+    series_files: &[&str],
+) -> Result<InheritedContract> {
+    if series_files.is_empty() {
+        return Ok(InheritedContract::default());
+    }
+    let mut scaffold: Option<(String, String)> = None;
+    let mut must_read: Vec<String> = Vec::new();
+    for ms in active_in(events) {
+        let attaches_target = ms.tracks.iter().any(|track| {
+            track.reference.project.is_none()
+                && series_files.contains(&track.reference.file.as_str())
+        });
+        if !attaches_target {
+            continue;
+        }
+        if let Some(name) = &ms.brief_scaffold {
+            match &scaffold {
+                None => scaffold = Some((ms.file.clone(), name.clone())),
+                Some((_, existing)) if existing == name => {}
+                Some((other_ms, existing)) => bail!(
+                    "conflicting milestone brief scaffolds for targeted item(s): \
+                     {other_ms} declares {existing:?}, while {} declares {name:?}",
+                    ms.file
+                ),
+            }
+        }
+        for locator in &ms.must_read {
+            if !must_read.contains(locator) {
+                must_read.push(locator.clone());
+            }
+        }
+    }
+    Ok(InheritedContract {
+        brief_scaffold: scaffold.map(|(_, name)| name),
+        must_read,
+    })
+}
+
+/// Read this project's journal events and derive [`InheritedContract`] for the
+/// targeted local progress series files.
+pub(crate) fn inherited_contract_for_series(
+    ctx: &Ctx,
+    series_files: &[&str],
+) -> Result<InheritedContract> {
+    if series_files.is_empty() {
+        return Ok(InheritedContract::default());
+    }
+    let dir = resolve_dir(&ctx.cwd)?;
+    let events = super::read_events(&dir)?;
+    inherited_contract_in(&events, series_files)
+}
+
+fn resolve_wave_question_gate(
+    dir: &Path,
+    events: &[JournalEvent],
+    spec: &str,
+) -> Result<WaveQuestionGate> {
+    let Some((disc_spec, question_id)) = spec.rsplit_once(':') else {
+        bail!("--after-question takes <discussion>:<question>, such as ca1:q-01...; got {spec:?}");
+    };
+    let disc_spec = disc_spec.trim();
+    let question_id = question_id.trim();
+    ensure!(
+        !disc_spec.is_empty() && !question_id.is_empty(),
+        "--after-question takes <discussion>:<question>, such as ca1:q-01...; got {spec:?}"
+    );
+    ensure!(
+        super::valid_question_id(question_id),
+        "invalid question id {question_id:?} in --after-question {spec:?}"
+    );
+    ensure!(
+        !disc_spec.contains("::") && !disc_spec.contains(['/', '\\', '\0']),
+        "--after-question takes a discussion filename or topic in this journal, not a path or another journal's reference: {disc_spec:?}"
+    );
+
+    let file = if series::bare_artifact_kind(disc_spec).is_some() {
+        series::named_artifact(dir, disc_spec, "discussion", "--after-question")?;
+        disc_spec.to_string()
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        let discussion_files: Vec<String> = events
+            .iter()
+            .filter(|event| event.known())
+            .filter_map(|event| event.file.as_deref())
+            .filter(|file| {
+                series::bare_artifact_kind(file).as_deref() == Some("discussion")
+                    && seen.insert(*file)
+                    && artifact_body_path(dir, file).is_some()
+            })
+            .map(str::to_string)
+            .collect();
+
+        let match_topic = |wanted: &str| -> Vec<&String> {
+            discussion_files
+                .iter()
+                .filter(|file| {
+                    parse_artifact_name(file).is_some_and(|(_, topic, _)| topic == wanted)
+                })
+                .collect()
+        };
+
+        let mut matching = match_topic(disc_spec);
+        if matching.is_empty() {
+            if let Some(stripped) = disc_spec.strip_suffix("-discussion") {
+                matching = match_topic(stripped);
+            }
+        }
+        let active: Vec<&&String> = matching
+            .iter()
+            .filter(|file| !super::is_consumed(events, file))
+            .collect();
+        match (active.as_slice(), matching.as_slice()) {
+            ([one], _) => (**one).clone(),
+            ([], [one]) => (*one).clone(),
+            ([], []) => bail!("no discussion named {disc_spec:?} in {}", dir.display()),
+            _ => bail!(
+                "{disc_spec:?} names several discussions; name one by its file: {}",
+                matching
+                    .iter()
+                    .map(|file| file.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    };
+
+    let asked = events.iter().any(|event| {
+        event.event == "question"
+            && event.known()
+            && event.file.as_deref() == Some(file.as_str())
+            && event.question_id.as_deref() == Some(question_id)
+    });
+    ensure!(asked, "{file} holds no question {question_id}");
+
+    Ok(WaveQuestionGate {
+        file,
+        question: question_id.to_string(),
+    })
+}
+
 pub(crate) fn wave_add(
     ctx: &Ctx,
     name: &str,
@@ -844,6 +1067,7 @@ pub(crate) fn wave_add(
     title: Option<&str>,
     placement: Placement<&str>,
     gated: Option<bool>,
+    after_question: Option<&str>,
 ) -> Result<()> {
     let open = Open::read(ctx, name)?;
     check_wave_id(id)?;
@@ -853,6 +1077,22 @@ pub(crate) fn wave_add(
             Ok(anchor.to_string())
         })?
         .fields();
+    let question_gate = match after_question {
+        Some(spec) => {
+            if gated == Some(false) {
+                bail!("--after-question requires a gated wave; drop --soft");
+            }
+            let effective_gated = gated.unwrap_or(!open.milestone.advisory_waves);
+            if !effective_gated {
+                bail!(
+                    "milestone {} uses advisory waves; pass --gated with --after-question",
+                    open.milestone.file
+                );
+            }
+            Some(resolve_wave_question_gate(&open.dir, &open.events, spec)?)
+        }
+        None => None,
+    };
     open.append(
         ctx,
         "milestone-wave-added",
@@ -864,6 +1104,7 @@ pub(crate) fn wave_add(
             milestone_wave_before: before,
             milestone_wave_after: after,
             milestone_wave_gated: gated,
+            milestone_wave_after_question: question_gate,
             ..Default::default()
         },
     )
@@ -1100,5 +1341,248 @@ mod tests {
         );
         assert_eq!(milestone.closure.unwrap().outcome, "done");
         assert!(active_in(&events).is_empty());
+    }
+
+    #[test]
+    fn milestone_contract_defaults_and_wave_question_gate_replay_and_validate() {
+        let file = "20261202T030000Z-bp7-milestone.md";
+        let disc = "20261202T025000Z-ca1-discussion.md";
+        let make = |event: &str, fields: serde_json::Value| -> JournalEvent {
+            let mut value = serde_json::json!({
+                "schema": super::super::JOURNAL_SCHEMA,
+                "ts": "2026-12-02T03:00:00Z",
+                "topic": "bp7",
+                "event": event,
+                "file": file,
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            serde_json::from_value(value).unwrap()
+        };
+
+        let start = make(
+            "note",
+            serde_json::json!({
+                "title": "BP7",
+                "milestone_brief_scaffold": "bounded",
+                "milestone_must_read": ["20261202T023411Z-plan-plan.md", "HEAD:AGENTS.md"],
+            }),
+        );
+        assert!(start.known());
+
+        let gated_wave = make(
+            "milestone-wave-added",
+            serde_json::json!({
+                "milestone_wave": "w0",
+                "milestone_wave_gated": true,
+                "milestone_wave_after_question": {
+                    "file": disc,
+                    "question": "q-01abc",
+                },
+            }),
+        );
+        assert!(gated_wave.known());
+
+        let ms = replay(&[start, gated_wave], file).unwrap();
+        assert_eq!(ms.brief_scaffold.as_deref(), Some("bounded"));
+        assert_eq!(
+            ms.must_read,
+            vec!["20261202T023411Z-plan-plan.md", "HEAD:AGENTS.md"]
+        );
+        assert_eq!(
+            ms.waves[0].after_question,
+            Some(WaveQuestionGate {
+                file: disc.to_string(),
+                question: "q-01abc".to_string(),
+            })
+        );
+
+        // Malformed defaults and question gates must fail `known()`.
+        for bad in [
+            make(
+                "note",
+                serde_json::json!({ "milestone_brief_scaffold": "" }),
+            ),
+            make(
+                "note",
+                serde_json::json!({ "milestone_brief_scaffold": "a\nb" }),
+            ),
+            make("note", serde_json::json!({ "milestone_must_read": ["  "] })),
+            make(
+                "milestone-wave-added",
+                serde_json::json!({
+                    "milestone_wave": "w1",
+                    "milestone_wave_gated": false,
+                    "milestone_wave_after_question": { "file": disc, "question": "q-01abc" },
+                }),
+            ),
+            make(
+                "milestone-wave-added",
+                serde_json::json!({
+                    "milestone_wave": "w1",
+                    "milestone_wave_after_question": {
+                        "file": "20261202T023411Z-plan-plan.md",
+                        "question": "q-01abc",
+                    },
+                }),
+            ),
+            make(
+                "milestone-wave-added",
+                serde_json::json!({
+                    "milestone_wave": "w1",
+                    "milestone_wave_after_question": { "file": disc, "question": "bad-id" },
+                }),
+            ),
+        ] {
+            assert!(
+                !bad.known(),
+                "expected malformed event to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inherited_contract_unions_must_read_and_refuses_conflicting_scaffolds() {
+        let series = "20261202T020000Z-core-progress.md";
+        let other_series = "20261202T020000Z-other-progress.md";
+        let make = |file: &str, event: &str, fields: serde_json::Value| -> JournalEvent {
+            let mut value = serde_json::json!({
+                "schema": super::super::JOURNAL_SCHEMA,
+                "ts": "2026-12-02T03:00:00Z",
+                "topic": "ms",
+                "event": event,
+                "file": file,
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let parsed: JournalEvent = serde_json::from_value(value).unwrap();
+            assert!(parsed.known());
+            parsed
+        };
+
+        let m1 = "20261202T030001Z-m1-milestone.md";
+        let m2 = "20261202T030002Z-m2-milestone.md";
+        let m_closed = "20261202T030003Z-closed-milestone.md";
+        let m_foreign = "20261202T030004Z-foreign-milestone.md";
+        let m_unrelated = "20261202T030005Z-unrelated-milestone.md";
+
+        let base_events = vec![
+            make(
+                m1,
+                "note",
+                serde_json::json!({
+                    "title": "M1",
+                    "milestone_brief_scaffold": "bounded",
+                    "milestone_must_read": ["20261202T020000Z-a-plan.md", "HEAD:README.md"],
+                }),
+            ),
+            make(
+                m1,
+                "milestone-track-added",
+                serde_json::json!({ "milestone_track": { "file": series } }),
+            ),
+            make(
+                m2,
+                "note",
+                serde_json::json!({
+                    "title": "M2",
+                    "milestone_must_read": ["HEAD:README.md", "20261202T020000Z-b-plan.md"],
+                }),
+            ),
+            make(
+                m2,
+                "milestone-track-added",
+                serde_json::json!({ "milestone_track": { "file": series } }),
+            ),
+            // Closed milestone with a different scaffold is ignored.
+            make(
+                m_closed,
+                "note",
+                serde_json::json!({
+                    "title": "Closed",
+                    "milestone_brief_scaffold": "sol-low",
+                    "milestone_must_read": ["20261202T020000Z-stale-plan.md"],
+                }),
+            ),
+            make(
+                m_closed,
+                "milestone-track-added",
+                serde_json::json!({ "milestone_track": { "file": series } }),
+            ),
+            make(
+                m_closed,
+                "consumed",
+                serde_json::json!({ "outcome": "done" }),
+            ),
+            // Foreign track sharing the same filename is ignored.
+            make(
+                m_foreign,
+                "note",
+                serde_json::json!({
+                    "title": "Foreign",
+                    "milestone_brief_scaffold": "sol-low",
+                }),
+            ),
+            make(
+                m_foreign,
+                "milestone-track-added",
+                serde_json::json!({
+                    "milestone_track": { "project": "elsewhere", "file": series },
+                }),
+            ),
+            // Unrelated local track is ignored.
+            make(
+                m_unrelated,
+                "note",
+                serde_json::json!({
+                    "title": "Unrelated",
+                    "milestone_brief_scaffold": "sol-high",
+                }),
+            ),
+            make(
+                m_unrelated,
+                "milestone-track-added",
+                serde_json::json!({ "milestone_track": { "file": other_series } }),
+            ),
+        ];
+
+        let inherited = inherited_contract_in(&base_events, &[series]).unwrap();
+        assert_eq!(inherited.brief_scaffold.as_deref(), Some("bounded"));
+        assert_eq!(
+            inherited.must_read,
+            vec![
+                "20261202T020000Z-a-plan.md",
+                "HEAD:README.md",
+                "20261202T020000Z-b-plan.md",
+            ]
+        );
+
+        // Two open milestones with different scaffolds on the same targeted series refuse.
+        let mut conflicting = base_events;
+        let m_conflict = "20261202T030006Z-conflict-milestone.md";
+        conflicting.push(make(
+            m_conflict,
+            "note",
+            serde_json::json!({
+                "title": "Conflict",
+                "milestone_brief_scaffold": "sol-high",
+            }),
+        ));
+        conflicting.push(make(
+            m_conflict,
+            "milestone-track-added",
+            serde_json::json!({ "milestone_track": { "file": series } }),
+        ));
+        let err = inherited_contract_in(&conflicting, &[series])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(m1), "{err}");
+        assert!(err.contains("bounded"), "{err}");
+        assert!(err.contains(m_conflict), "{err}");
+        assert!(err.contains("sol-high"), "{err}");
     }
 }

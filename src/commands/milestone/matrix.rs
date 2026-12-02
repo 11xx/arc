@@ -11,7 +11,9 @@ use crate::commands::progress::reader::{
 use crate::commands::Ctx;
 use crate::journal::{
     self,
-    milestone::{self, Closure, Milestone, MilestoneCheckpoint, Track, TrackRole},
+    milestone::{
+        self, Closure, Milestone, MilestoneCheckpoint, Track, TrackRole, WaveQuestionGate,
+    },
     series, JournalEvent,
 };
 use anyhow::Result;
@@ -114,6 +116,12 @@ pub(crate) struct WaveReport {
     pub(crate) gated: Option<bool>,
     /// Effective barrier state after applying milestone default and `--ignore-waves`.
     pub(crate) effective_gated: bool,
+    /// Local journal question that must be answered before this gated wave opens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) after_question: Option<WaveQuestionGate>,
+    /// Whether `after_question` currently has a standing answer in this project's journal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) question_answered: Option<bool>,
     pub(crate) critical: MatrixCounts,
     pub(crate) sideband: MatrixCounts,
 }
@@ -192,6 +200,10 @@ pub(crate) struct MilestoneReport {
     pub(crate) title: String,
     pub(crate) follows: Option<String>,
     pub(crate) advisory_waves: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) brief_scaffold: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) must_read: Vec<String>,
     pub(crate) waves: Vec<WaveReport>,
     pub(crate) tracks: Vec<TrackReport>,
     pub(crate) counts: MilestoneCounts,
@@ -460,12 +472,30 @@ fn build_one(
         }
     }
 
-    // 3. Apply cross-track critical wave barriers across milestone waves.
+    // 3. Apply cross-track critical wave barriers across milestone waves,
+    //    including question gates on any gated wave (wave 0 included).
     let wave_index: BTreeMap<&str, usize> = ms
         .waves
         .iter()
         .enumerate()
         .map(|(idx, wave)| (wave.id.as_str(), idx))
+        .collect();
+
+    let answered_questions = ms
+        .waves
+        .iter()
+        .any(|w| w.after_question.is_some())
+        .then(|| journal::answered_questions_in(local_events));
+    let wave_question_answered: Vec<Option<bool>> = ms
+        .waves
+        .iter()
+        .map(|w| {
+            w.after_question.as_ref().map(|gate| {
+                answered_questions
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&(gate.file.as_str(), gate.question.as_str())))
+            })
+        })
         .collect();
 
     if !ignore_waves && !ms.waves.is_empty() {
@@ -516,6 +546,32 @@ fn build_one(
             }
         }
 
+        let wave_question_blockers: Vec<Option<Blocker>> = ms
+            .waves
+            .iter()
+            .enumerate()
+            .map(|(idx, wave)| {
+                let effective_gated = wave.gated.unwrap_or(!ms.advisory_waves);
+                if !effective_gated || wave_question_answered[idx] != Some(false) {
+                    return None;
+                }
+                let gate = wave.after_question.as_ref()?;
+                Some(Blocker {
+                    kind: "wave",
+                    project: None,
+                    project_slug: None,
+                    series: None,
+                    item: None,
+                    wave: Some(wave.id.clone()),
+                    stage: "waiting",
+                    reason: Some(format!(
+                        "waiting on question {}:{}",
+                        gate.file, gate.question
+                    )),
+                })
+            })
+            .collect();
+
         for track in &mut tracks {
             if track.meta.role != TrackRole::Critical || track.unavailable.is_some() {
                 continue;
@@ -537,36 +593,44 @@ fn build_one(
                     continue;
                 };
                 let effective_gated = ms.waves[idx].gated.unwrap_or(!ms.advisory_waves);
-                if !effective_gated || idx == 0 {
+                if !effective_gated {
                     continue;
                 }
                 let mut changed = false;
-                for earlier_blockers in &incomplete_by_wave[..idx] {
-                    for candidate in earlier_blockers {
-                        let same_series = candidate.project_slug.as_deref() == track_proj
-                            && candidate.series.as_deref() == Some(track_file);
-                        let duplicate = row.blocked_by.iter().any(|existing| {
-                            existing.kind == "wave"
-                                && existing.wave == candidate.wave
-                                && existing.item == candidate.item
-                                && (existing.series == candidate.series
-                                    || (same_series && existing.series.is_none()))
-                        });
-                        if !duplicate {
-                            let mut blocker = candidate.clone();
-                            if same_series {
-                                blocker.project = None;
-                                blocker.project_slug = None;
-                                blocker.series = None;
+                if idx > 0 {
+                    for earlier_blockers in &incomplete_by_wave[..idx] {
+                        for candidate in earlier_blockers {
+                            let same_series = candidate.project_slug.as_deref() == track_proj
+                                && candidate.series.as_deref() == Some(track_file);
+                            let duplicate = row.blocked_by.iter().any(|existing| {
+                                existing.kind == "wave"
+                                    && existing.wave == candidate.wave
+                                    && existing.item == candidate.item
+                                    && (existing.series == candidate.series
+                                        || (same_series && existing.series.is_none()))
+                            });
+                            if !duplicate {
+                                let mut blocker = candidate.clone();
+                                if same_series {
+                                    blocker.project = None;
+                                    blocker.project_slug = None;
+                                    blocker.series = None;
+                                }
+                                row.blocked_by.push(blocker);
+                                changed = true;
                             }
-                            row.blocked_by.push(blocker);
+                        }
+                    }
+                    for unavail in &unavailable_critical {
+                        if !row.blocked_by.contains(unavail) {
+                            row.blocked_by.push(unavail.clone());
                             changed = true;
                         }
                     }
                 }
-                for unavail in &unavailable_critical {
-                    if !row.blocked_by.contains(unavail) {
-                        row.blocked_by.push(unavail.clone());
+                for q_blocker in wave_question_blockers[..=idx].iter().flatten() {
+                    if !row.blocked_by.contains(q_blocker) {
+                        row.blocked_by.push(q_blocker.clone());
                         changed = true;
                     }
                 }
@@ -582,11 +646,14 @@ fn build_one(
     let mut wave_reports: Vec<WaveReport> = ms
         .waves
         .iter()
-        .map(|w| WaveReport {
+        .enumerate()
+        .map(|(idx, w)| WaveReport {
             id: w.id.clone(),
             title: w.title.clone(),
             gated: w.gated,
             effective_gated: !ignore_waves && w.gated.unwrap_or(!ms.advisory_waves),
+            after_question: w.after_question.clone(),
+            question_answered: wave_question_answered[idx],
             critical: MatrixCounts::default(),
             sideband: MatrixCounts::default(),
         })
@@ -733,6 +800,8 @@ fn build_one(
         title: ms.title.clone(),
         follows: ms.follows.clone(),
         advisory_waves: ms.advisory_waves,
+        brief_scaffold: ms.brief_scaffold.clone(),
+        must_read: ms.must_read.clone(),
         waves: wave_reports,
         tracks: track_reports,
         counts: ms_counts,

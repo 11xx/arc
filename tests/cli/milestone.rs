@@ -1328,3 +1328,537 @@ fn milestone_counts_multiple_items_on_one_change_and_proved_items() {
     let plain = arc(&repo, &["milestone", &ms, "--plain"]);
     assert!(plain.contains("[proved by check-core]"), "{plain}");
 }
+
+fn ask_discussion_question(repo: &Repo, topic: &str) -> (String, String) {
+    let (_, file) = journal_artifact(repo, topic, "discussion", &format!("# {topic}\n"));
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "question",
+            &file,
+            "--placement",
+            "opening",
+            "--option",
+            "proceed",
+            "--option",
+            "hold",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Approve opening the next wave?\n")
+        .assert()
+        .success();
+    let summary =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &file, "--json"]),
+        );
+    let qid = summary["questions"][0]["id"].as_str().unwrap().to_string();
+    (file, qid)
+}
+
+fn answer_discussion_question(repo: &Repo, file: &str, qid: &str) {
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "answer",
+                file,
+                "--question",
+                qid,
+                "--option",
+                "proceed",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Approved.\n"),
+    );
+}
+
+#[test]
+fn milestone_start_contract_defaults_validate_render_and_pass_doctor() {
+    let repo = Repo::new();
+    let (_, plan) = journal_artifact(&repo, "bp-plan", "plan", "# Bounded plan\n");
+    repo.commit(&repo.root, "AGENTS.md", "# Rules\n", "docs: add rules");
+
+    // Invalid scaffold refuses without writing a milestone.
+    refuses(
+        &repo,
+        &[
+            "milestone",
+            "start",
+            "bad-scaffold",
+            "--title",
+            "Bad scaffold",
+            "--brief-scaffold",
+            "does-not-exist",
+        ],
+        "unknown scaffold",
+    );
+
+    // Malformed repo-local scaffold front-matter refuses without writing.
+    fs::create_dir_all(repo.root.join(".arc/templates")).unwrap();
+    fs::write(
+        repo.root.join(".arc/templates/broken.md"),
+        "+++\nunknown_key = true\n+++\n> Broken\n",
+    )
+    .unwrap();
+    refuses(
+        &repo,
+        &[
+            "milestone",
+            "start",
+            "broken-scaffold",
+            "--title",
+            "Broken scaffold",
+            "--brief-scaffold",
+            "broken",
+        ],
+        "invalid scaffold",
+    );
+
+    // Invalid --must-read locator refuses without writing.
+    refuses(
+        &repo,
+        &[
+            "milestone",
+            "start",
+            "bad-must-read",
+            "--title",
+            "Bad must-read",
+            "--must-read",
+            "20261202T000000Z-missing-plan.md",
+        ],
+        "unknown-locator",
+    );
+    assert!(
+        json_stdout(repo.arc(&repo.root).args(["milestone", "--json"]))["milestones"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "refused starts must write no milestones"
+    );
+
+    // Valid start deduplicates equivalent --must-read locators and persists cleanly.
+    let ms = arc(
+        &repo,
+        &[
+            "milestone",
+            "start",
+            "playbook",
+            "--title",
+            "Playbook Milestone",
+            "--follows",
+            &plan,
+            "--brief-scaffold",
+            "bounded",
+            "--must-read",
+            &plan,
+            "--must-read",
+            &plan,
+            "--must-read",
+            "HEAD:AGENTS.md",
+        ],
+    )
+    .trim()
+    .to_string();
+
+    let json = report(&repo, &ms);
+    assert_eq!(json["brief_scaffold"], "bounded");
+    assert_eq!(
+        json["must_read"],
+        serde_json::json!([plan, "HEAD:AGENTS.md"])
+    );
+
+    let plain = arc(&repo, &["milestone", &ms, "--plain"]);
+    assert!(plain.contains("Brief scaffold: bounded"), "{plain}");
+    assert!(plain.contains(&format!("Must read: {plan}")), "{plain}");
+    assert!(plain.contains("Must read: HEAD:AGENTS.md"), "{plain}");
+
+    let view = arc(&repo, &["milestone", &ms]);
+    assert!(view.contains("brief-scaffold bounded"), "{view}");
+    assert!(
+        view.contains(&format!("must-read {plan}, HEAD:AGENTS.md")),
+        "{view}"
+    );
+
+    // Milestones without contract defaults omit both JSON keys.
+    let plain_ms = arc(
+        &repo,
+        &["milestone", "start", "plain-ms", "--title", "Plain"],
+    )
+    .trim()
+    .to_string();
+    let plain_json = report(&repo, &plain_ms);
+    assert!(plain_json.get("brief_scaffold").is_none());
+    assert!(plain_json.get("must_read").is_none());
+
+    // Journal doctor reports clean state.
+    repo.arc(&repo.root)
+        .args(["journal", "doctor"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn milestone_wave_after_question_gates_wave_zero_and_later_waves_until_answered() {
+    let repo = Repo::new();
+    let (disc0, q0) = ask_discussion_question(&repo, "ca0-gate");
+    let (disc1, q1) = ask_discussion_question(&repo, "ca1-gate");
+    let (disc_done, q_done) = ask_discussion_question(&repo, "already-settled");
+    answer_discussion_question(&repo, &disc_done, &q_done);
+    let (_, plan) = journal_artifact(&repo, "not-a-disc", "plan", "# Plan\n");
+
+    let crit = arc(
+        &repo,
+        &[
+            "progress",
+            "start",
+            "core",
+            "--title",
+            "Core",
+            "--wave",
+            "w0",
+            "--wave",
+            "w1",
+            "--wave",
+            "w2",
+            "--item",
+            "Wave 0 task",
+            "--item",
+            "Wave 1 task",
+            "--item",
+            "Wave 2 task",
+            "--item-wave",
+            "i1=w0",
+            "--item-wave",
+            "i2=w1",
+            "--item-wave",
+            "i3=w2",
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let side = arc(
+        &repo,
+        &[
+            "progress",
+            "start",
+            "cleanup",
+            "--title",
+            "Cleanup",
+            "--wave",
+            "w0",
+            "--item",
+            "Sideband task",
+            "--item-wave",
+            "i1=w0",
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+
+    let ms = arc(
+        &repo,
+        &["milestone", "start", "gated-run", "--title", "Gated Run"],
+    )
+    .trim()
+    .to_string();
+
+    // Refusals: --soft, missing/non-discussion/unknown question, malformed spec.
+    refuses(
+        &repo,
+        &[
+            "milestone",
+            "wave",
+            "add",
+            &ms,
+            "bad-soft",
+            "--soft",
+            "--after-question",
+            &format!("{disc0}:{q0}"),
+        ],
+        "cannot be used with",
+    );
+    refuses(
+        &repo,
+        &[
+            "milestone",
+            "wave",
+            "add",
+            &ms,
+            "bad-disc",
+            "--after-question",
+            &format!("no-such-disc:{q0}"),
+        ],
+        "no discussion named",
+    );
+    refuses(
+        &repo,
+        &[
+            "milestone",
+            "wave",
+            "add",
+            &ms,
+            "bad-kind",
+            "--after-question",
+            &format!("{plan}:{q0}"),
+        ],
+        "discussion artifact",
+    );
+    refuses(
+        &repo,
+        &[
+            "milestone",
+            "wave",
+            "add",
+            &ms,
+            "bad-qid",
+            "--after-question",
+            &format!("{disc0}:q-nonexistent"),
+        ],
+        "holds no question",
+    );
+    refuses(
+        &repo,
+        &[
+            "milestone",
+            "wave",
+            "add",
+            &ms,
+            "bad-format",
+            "--after-question",
+            "missing-colon",
+        ],
+        "<discussion>:<question>",
+    );
+
+    // Advisory-waves milestone refuses --after-question without --gated, accepts with --gated.
+    let adv_ms = arc(
+        &repo,
+        &[
+            "milestone",
+            "start",
+            "adv-run",
+            "--title",
+            "Advisory Run",
+            "--advisory-waves",
+        ],
+    )
+    .trim()
+    .to_string();
+    refuses(
+        &repo,
+        &[
+            "milestone",
+            "wave",
+            "add",
+            &adv_ms,
+            "w0",
+            "--after-question",
+            &format!("{disc0}:{q0}"),
+        ],
+        "pass --gated",
+    );
+    arc(
+        &repo,
+        &[
+            "milestone",
+            "wave",
+            "add",
+            &adv_ms,
+            "w0",
+            "--gated",
+            "--after-question",
+            &format!("ca0-gate:{q0}"),
+        ],
+    );
+    assert_eq!(
+        report(&repo, &adv_ms)["waves"][0]["after_question"],
+        serde_json::json!({ "file": disc0, "question": q0 })
+    );
+
+    // Add wave 0 by topic (ca0-gate-discussion suffix form too!) and wave 1 by bare filename,
+    // plus wave 2 with an already-answered question.
+    arc(
+        &repo,
+        &[
+            "milestone",
+            "wave",
+            "add",
+            &ms,
+            "w0",
+            "--title",
+            "Phase 0",
+            "--after-question",
+            &format!("ca0-gate-discussion:{q0}"),
+        ],
+    );
+    arc(
+        &repo,
+        &[
+            "milestone",
+            "wave",
+            "add",
+            &ms,
+            "w1",
+            "--title",
+            "Phase 1",
+            "--after-question",
+            &format!("{disc1}:{q1}"),
+        ],
+    );
+    arc(
+        &repo,
+        &[
+            "milestone",
+            "wave",
+            "add",
+            &ms,
+            "w2",
+            "--title",
+            "Phase 2",
+            "--after-question",
+            &format!("{disc_done}:{q_done}"),
+        ],
+    );
+    arc(
+        &repo,
+        &["milestone", "track", "add", &ms, &crit, "--label", "core"],
+    );
+    arc(
+        &repo,
+        &[
+            "milestone",
+            "track",
+            "add",
+            &ms,
+            &side,
+            "--role",
+            "sideband",
+            "--label",
+            "cleanup",
+        ],
+    );
+
+    // Before q0 is answered: wave 0 critical item is blocked; sideband item is still ready.
+    let before = report(&repo, &ms);
+    assert_eq!(
+        before["waves"][0]["after_question"],
+        serde_json::json!({ "file": disc0, "question": q0 })
+    );
+    assert_eq!(before["waves"][0]["question_answered"], false);
+    assert_eq!(before["waves"][1]["question_answered"], false);
+    assert_eq!(before["waves"][2]["question_answered"], true);
+    let crit_items = before["tracks"][0]["items"].as_array().unwrap();
+    assert_eq!(crit_items[0]["readiness"], "blocked");
+    assert!(
+        crit_items[0]["blocked_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["kind"] == "wave"
+                && b["wave"] == "w0"
+                && b["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains(&format!("waiting on question {disc0}:{q0}")))),
+        "expected wave 0 question blocker: {:?}",
+        crit_items[0]["blocked_by"]
+    );
+    assert_eq!(crit_items[1]["readiness"], "blocked");
+    assert_eq!(crit_items[2]["readiness"], "blocked");
+    assert_eq!(
+        before["counts"]["critical"]["ready"],
+        serde_json::Value::Null
+    );
+    assert_eq!(before["counts"]["critical"]["blocked"], 3);
+    // Only sideband is ready in --ready output.
+    let ready_only = arc(&repo, &["milestone", &ms, "--ready"]);
+    assert!(!ready_only.contains("Wave 0 task"), "{ready_only}");
+    assert!(ready_only.contains("Sideband task"), "{ready_only}");
+
+    let plain = arc(&repo, &["milestone", &ms, "--plain"]);
+    assert!(
+        plain.contains(&format!("(after {disc0}:{q0}, waiting)")),
+        "{plain}"
+    );
+    let view = arc(&repo, &["milestone", &ms]);
+    assert!(
+        view.contains(&format!("after {disc0}:{q0} (waiting)")),
+        "{view}"
+    );
+
+    // --ignore-waves bypasses question gates as well as wave ordering barriers.
+    let ignored =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["milestone", &ms, "--ignore-waves", "--json"]),
+        )["milestones"][0]
+            .clone();
+    assert_eq!(ignored["counts"]["critical"]["ready"], 3);
+    assert_eq!(ignored["waves"][0]["effective_gated"], false);
+    assert_eq!(ignored["waves"][0]["question_answered"], false);
+
+    // Answering q0 opens wave 0 immediately; wave 1 remains blocked.
+    answer_discussion_question(&repo, &disc0, &q0);
+    let after_q0 = report(&repo, &ms);
+    assert_eq!(after_q0["waves"][0]["question_answered"], true);
+    assert_eq!(after_q0["tracks"][0]["items"][0]["readiness"], "ready");
+    assert_eq!(after_q0["tracks"][0]["items"][1]["readiness"], "blocked");
+    let ready_after_q0 = arc(&repo, &["milestone", &ms, "--ready"]);
+    assert!(ready_after_q0.contains("Wave 0 task"), "{ready_after_q0}");
+    assert!(!ready_after_q0.contains("Wave 1 task"), "{ready_after_q0}");
+
+    // Completing wave 0 still leaves wave 1 blocked until q1 is answered.
+    arc(
+        &repo,
+        &[
+            "progress",
+            "done",
+            "core",
+            "i1",
+            "--note",
+            "finished wave 0",
+        ],
+    );
+    let after_w0_done = report(&repo, &ms);
+    assert_eq!(
+        after_w0_done["tracks"][0]["items"][1]["readiness"],
+        "blocked"
+    );
+    assert_eq!(
+        after_w0_done["tracks"][0]["items"][2]["readiness"],
+        "blocked"
+    );
+
+    // Answering q1 opens wave 1; once wave 1 finishes, wave 2 (already-answered q_done) opens.
+    answer_discussion_question(&repo, &disc1, &q1);
+    let after_q1 = report(&repo, &ms);
+    assert_eq!(after_q1["waves"][1]["question_answered"], true);
+    assert_eq!(after_q1["tracks"][0]["items"][1]["readiness"], "ready");
+    assert_eq!(after_q1["tracks"][0]["items"][2]["readiness"], "blocked");
+
+    arc(
+        &repo,
+        &[
+            "progress",
+            "done",
+            "core",
+            "i2",
+            "--note",
+            "finished wave 1",
+        ],
+    );
+    let after_w1_done = report(&repo, &ms);
+    assert_eq!(after_w1_done["tracks"][0]["items"][2]["readiness"], "ready");
+
+    // Journal doctor stays clean.
+    repo.arc(&repo.root)
+        .args(["journal", "doctor"])
+        .assert()
+        .success();
+}

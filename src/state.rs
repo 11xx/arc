@@ -1796,6 +1796,15 @@ pub struct ChangeState {
     /// crosses it, and the fork survives the promotion untouched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_fork: Option<crate::model::ForkProvenance>,
+    /// Default brief scaffold inherited from matching open local milestone(s)
+    /// at `begin --item`, applied to the change's first brief when `--scaffold`
+    /// is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_brief_scaffold: Option<String>,
+    /// Default `--must-read` locators inherited from matching open local
+    /// milestone(s) at `begin --item`, merged into the change's first brief.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited_must_read: Vec<String>,
     pub blocked_by: Vec<String>,
     pub tags: Vec<String>,
     pub assigned_to: Option<String>,
@@ -2527,6 +2536,8 @@ pub fn reduce_with_repository(
                 journal_ref_digest,
                 from_fork,
                 dangerous,
+                inherited_brief_scaffold,
+                inherited_must_read,
             } => (
                 ChangeState {
                     budget_raises: Vec::new(),
@@ -2565,6 +2576,8 @@ pub fn reduce_with_repository(
                     journal_ref: journal_ref.clone(),
                     journal_ref_digest: journal_ref_digest.clone(),
                     from_fork: from_fork.clone(),
+                    inherited_brief_scaffold: inherited_brief_scaffold.clone(),
+                    inherited_must_read: inherited_must_read.clone(),
                     blocked_by: blocked_by.clone(),
                     tags: tags.clone(),
                     assigned_to: None,
@@ -6647,6 +6660,8 @@ mod tests {
                 journal_ref: None,
                 journal_ref_digest: None,
                 from_fork: None,
+                inherited_brief_scaffold: None,
+                inherited_must_read: Vec::new(),
             },
         )
     }

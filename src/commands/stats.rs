@@ -2363,6 +2363,8 @@ mod tests {
                     journal_ref: None,
                     journal_ref_digest: None,
                     from_fork: None,
+                    inherited_brief_scaffold: None,
+                    inherited_must_read: Vec::new(),
                 },
             ),
             event(
@@ -2725,6 +2727,8 @@ mod tests {
                 journal_ref: None,
                 journal_ref_digest: None,
                 from_fork: None,
+                inherited_brief_scaffold: None,
+                inherited_must_read: Vec::new(),
             },
         );
         ev.change_id = change_id.into();

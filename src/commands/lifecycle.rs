@@ -153,6 +153,12 @@ pub fn begin(
     for target in &item_targets {
         super::progress::revalidate_begin_item(ctx, target)?;
     }
+    let targeted_series: Vec<&str> = item_targets
+        .iter()
+        .map(super::progress::ItemTarget::series)
+        .collect();
+    let inherited_contract =
+        crate::journal::milestone::inherited_contract_for_series(ctx, &targeted_series)?;
     // Validate the journal source before writing anything: a bad
     // --from-journal must fail cleanly with no branch, worktree, or event.
     let journal_kind = from_journal
@@ -546,6 +552,8 @@ pub fn begin(
             journal_ref_digest,
             from_fork: fork_provenance.clone(),
             dangerous,
+            inherited_brief_scaffold: inherited_contract.brief_scaffold.clone(),
+            inherited_must_read: inherited_contract.must_read.clone(),
         },
     )?;
     store.append_local_event(&mut ev)?;
@@ -701,6 +709,12 @@ pub fn begin(
     println!("branch: {branch_name}");
     if let Some(wt) = worktree_path {
         println!("worktree: {wt}");
+    }
+    if let Some(scaffold) = &inherited_contract.brief_scaffold {
+        println!("brief-scaffold: {scaffold}");
+    }
+    for locator in &inherited_contract.must_read {
+        println!("must-read: {locator}");
     }
     if let Some(warning) = stale_target {
         eprint!("{warning}");
@@ -1141,7 +1155,20 @@ pub fn brief(
         // that has none; --scaffold with no --body-file records the template
         // alone unless the scaffold's front-matter requires caller sections.
         let replaces_contract = body_file.is_some() || scaffold.is_some();
-        let parsed_scaffold = match &scaffold {
+        let content = match &body_file {
+            Some(path) => read_body_file_verbatim(path)?,
+            None => String::new(),
+        };
+        let store = ctx.store()?;
+        let (change_id, _transition, state) = locked_state(&store, reference)?;
+        let previous = state.latest_brief();
+        let is_first_brief = state.briefs.is_empty();
+        let effective_scaffold = if is_first_brief && replaces_contract {
+            scaffold.or_else(|| state.inherited_brief_scaffold.clone())
+        } else {
+            scaffold
+        };
+        let parsed_scaffold = match &effective_scaffold {
             Some(name) => {
                 let raw = super::scaffold::resolve(ctx, name)?;
                 let parsed = super::scaffold::parse(&raw)
@@ -1149,10 +1176,6 @@ pub fn brief(
                 Some((name.clone(), parsed))
             }
             None => None,
-        };
-        let content = match &body_file {
-            Some(path) => read_body_file_verbatim(path)?,
-            None => String::new(),
         };
         if let Some((name, parsed)) = &parsed_scaffold {
             if let Err(err) =
@@ -1193,10 +1216,18 @@ pub fn brief(
             } else {
                 (String::new(), None, Vec::new(), None, Vec::new())
             };
-        let must_read = super::selection::read_requirements(ctx, &must_read)?;
-        let store = ctx.store()?;
-        let (change_id, _transition, state) = locked_state(&store, reference)?;
-        let previous = state.latest_brief();
+        let effective_must_read_locators = if is_first_brief && replaces_contract {
+            let mut merged = state.inherited_must_read.clone();
+            for locator in &must_read {
+                if !merged.contains(locator) {
+                    merged.push(locator.clone());
+                }
+            }
+            merged
+        } else {
+            must_read
+        };
+        let must_read = super::selection::read_requirements(ctx, &effective_must_read_locators)?;
         let (
             body,
             title,

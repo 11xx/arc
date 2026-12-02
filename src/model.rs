@@ -1392,6 +1392,14 @@ pub enum Payload {
         /// change turns out to touch. One-way: nothing lowers it later.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dangerous: bool,
+        /// Default brief scaffold inherited from matching open local
+        /// milestone(s) at `begin --item`. Additive: absent when none applied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inherited_brief_scaffold: Option<String>,
+        /// Default `--must-read` locators inherited from matching open local
+        /// milestone(s) at `begin --item`. Additive: absent when none applied.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inherited_must_read: Vec<String>,
     },
     ChangeCheckoutBound {
         branch: String,

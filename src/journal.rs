@@ -9926,6 +9926,21 @@ fn open_questions(dir: &Path) -> Result<Vec<OpenQuestion>> {
     questions_from(dir, &events, false)
 }
 
+/// Every `(discussion_file, question_id)` pair whose settlement currently
+/// stands in `events` (i.e., an `answer` event exists and has not been
+/// retracted).
+pub(crate) fn answered_questions_in(events: &[JournalEvent]) -> HashSet<(&str, &str)> {
+    let by_file = Amendments::collect_by_file(events);
+    let unamended = Amendments::default();
+    let amendments = |file: &str| by_file.get(file).unwrap_or(&unamended);
+    events
+        .iter()
+        .filter(|event| event.event == "answer" && event.known())
+        .filter_map(|event| Some((event.file.as_deref()?, event.question_id.as_deref()?)))
+        .filter(|(file, question)| amendments(file).answer_stands(question))
+        .collect()
+}
+
 fn questions_from(
     dir: &Path,
     events: &[JournalEvent],
@@ -9934,12 +9949,7 @@ fn questions_from(
     let by_file = Amendments::collect_by_file(events);
     let unamended = Amendments::default();
     let amendments = |file: &str| by_file.get(file).unwrap_or(&unamended);
-    let answered: HashSet<(&str, &str)> = events
-        .iter()
-        .filter(|event| event.event == "answer" && event.known())
-        .filter_map(|event| Some((event.file.as_deref()?, event.question_id.as_deref()?)))
-        .filter(|(file, question)| amendments(file).answer_stands(question))
-        .collect();
+    let answered = answered_questions_in(events);
     let marker = capability(events, QUESTION_DELIVERY_CAPABILITY);
     let mut open = Vec::new();
     for (posed_at, event) in events

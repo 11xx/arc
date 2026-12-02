@@ -454,7 +454,10 @@ enum Cmd {
         /// `<series>:<item>` (repeatable; see `arc progress link`). Checked
         /// from the journal before anything is written, the ledger included;
         /// duplicate targets or any item linked to an open or integrated
-        /// change are refused
+        /// change are refused. Inherits `--brief-scaffold` and `--must-read`
+        /// defaults from open local milestones attaching any targeted series
+        /// as a local track onto the change's first brief, refusing when two
+        /// matching open milestones declare different scaffolds
         #[arg(long = "item", value_name = "SERIES:ITEM")]
         items: Vec<String>,
         /// Open by promoting a fork's work onto a new branch, recording the
@@ -955,7 +958,10 @@ enum Cmd {
         /// required heading must appear in the caller's body with substantive
         /// content (blank lines and HTML comments alone are refused).
         /// `bounded` requires Ledger, Siblings, Scope, Out of scope, and
-        /// Acceptance with `siblings = "enforce"`
+        /// Acceptance with `siblings = "enforce"`. When omitted on a change's
+        /// first brief, defaults to any `--brief-scaffold` inherited from open
+        /// local milestones via `arc begin --item`; an explicit flag overrides
+        /// the inherited default
         #[arg(long)]
         scaffold: Option<String>,
         /// Journal plan artifact implemented by this brief: a filename in
@@ -1040,7 +1046,9 @@ enum Cmd {
         /// select` meets a requirement only with a tool read at that version
         /// covering that extent. An artifact requirement is met by digest
         /// equality with the text a tool returned, so a tool that decorates
-        /// what it returns, like a line-numbered `Read`, never meets one
+        /// what it returns, like a line-numbered `Read`, never meets one. On a
+        /// change's first brief, merged (deduplicated) with any `--must-read`
+        /// locators inherited from open local milestones via `arc begin --item`
         #[arg(long = "must-read")]
         must_read: Vec<String>,
         /// Emit the versioned structured brief projection.

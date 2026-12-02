@@ -71,6 +71,12 @@ enum MilestoneCmd {
         /// Make waves advisory by default. The default is gated for critical tracks.
         #[arg(long)]
         advisory_waves: bool,
+        /// Default brief scaffold inherited by `arc begin --item` on local tracks
+        #[arg(long = "brief-scaffold", value_name = "SCAFFOLD")]
+        brief_scaffold: Option<String>,
+        /// Default `--must-read` locator inherited by `arc begin --item` on local tracks (repeatable)
+        #[arg(long = "must-read", value_name = "LOCATOR")]
+        must_read: Vec<String>,
     },
     /// Edit the milestone's ordered waves
     #[command(subcommand)]
@@ -134,6 +140,13 @@ enum WaveCmd {
         /// Gate critical tracks in this wave
         #[arg(long)]
         gated: bool,
+        /// Open this gated wave only after `<discussion>:<question>` in this journal is answered
+        #[arg(
+            long = "after-question",
+            value_name = "DISCUSSION:QUESTION",
+            conflicts_with = "soft"
+        )]
+        after_question: Option<String>,
     },
     /// Change a wave's title
     Rename {
@@ -225,6 +238,8 @@ pub fn run(ctx: &Ctx, args: MilestoneArgs) -> Result<i32> {
             follows,
             waves,
             advisory_waves,
+            brief_scaffold,
+            must_read,
         }) => {
             println!(
                 "{}",
@@ -234,7 +249,9 @@ pub fn run(ctx: &Ctx, args: MilestoneArgs) -> Result<i32> {
                     &title,
                     follows.as_deref(),
                     &waves,
-                    advisory_waves
+                    advisory_waves,
+                    brief_scaffold.as_deref(),
+                    &must_read,
                 )?
             );
         }
@@ -247,6 +264,7 @@ pub fn run(ctx: &Ctx, args: MilestoneArgs) -> Result<i32> {
                 after,
                 soft,
                 gated,
+                after_question,
             } => {
                 let override_gating = (soft || gated).then_some(gated);
                 milestone::wave_add(
@@ -256,6 +274,7 @@ pub fn run(ctx: &Ctx, args: MilestoneArgs) -> Result<i32> {
                     title.as_deref(),
                     Placement::from_fields(before.as_deref(), after.as_deref()),
                     override_gating,
+                    after_question.as_deref(),
                 )?;
                 println!("added wave {id}");
             }
@@ -629,6 +648,12 @@ fn print_plain(milestone: &MilestoneReport, ready_only: bool) {
     if let Some(plan) = &milestone.follows {
         println!("  Follows {plan}");
     }
+    if let Some(scaffold) = &milestone.brief_scaffold {
+        println!("  Brief scaffold: {scaffold}");
+    }
+    for locator in &milestone.must_read {
+        println!("  Must read: {locator}");
+    }
     println!("  Critical: {}", format_counts(&milestone.counts.critical));
     if milestone.counts.sideband.items > 0 {
         println!("  Sideband: {}", format_counts(&milestone.counts.sideband));
@@ -639,8 +664,14 @@ fn print_plain(milestone: &MilestoneReport, ready_only: bool) {
         } else {
             "advisory"
         };
+        let gate = match (&wave.after_question, wave.question_answered) {
+            (Some(q), Some(true)) => format!(" (after {q}, answered)"),
+            (Some(q), Some(false)) => format!(" (after {q}, waiting)"),
+            (Some(q), None) => format!(" (after {q})"),
+            (None, _) => String::new(),
+        };
         println!(
-            "  Wave {} [{policy}] {}",
+            "  Wave {} [{policy}] {}{gate}",
             wave.id,
             wave.title.as_deref().unwrap_or_default()
         );

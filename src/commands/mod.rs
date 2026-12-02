@@ -1745,6 +1745,8 @@ mod tests {
             journal_ref: None,
             journal_ref_digest: None,
             from_fork: None,
+            inherited_brief_scaffold: None,
+            inherited_must_read: Vec::new(),
             blocked_by: blocked_by.iter().map(|id| (*id).into()).collect(),
             tags: Vec::new(),
             assigned_to: None,

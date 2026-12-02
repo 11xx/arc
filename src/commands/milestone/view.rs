@@ -77,6 +77,12 @@ impl View {
         if let Some(plan) = &ms.follows {
             facts.push(format!("follows {plan}"));
         }
+        if let Some(scaffold) = &ms.brief_scaffold {
+            facts.push(format!("brief-scaffold {scaffold}"));
+        }
+        if !ms.must_read.is_empty() {
+            facts.push(format!("must-read {}", ms.must_read.join(", ")));
+        }
         if ms.advisory_waves {
             facts.push("advisory waves".to_string());
         }
@@ -135,8 +141,19 @@ impl View {
                 } else {
                     ratio
                 };
+            let gate_suffix = match (&wave.after_question, wave.question_answered) {
+                (Some(q), Some(true)) => {
+                    format!("  {}", self.dim(&format!("after {q} (answered)")))
+                }
+                (Some(q), Some(false)) => format!(
+                    "  {}",
+                    self.look.paint(YELLOW, &format!("after {q} (waiting)"))
+                ),
+                (Some(q), None) => format!("  {}", self.dim(&format!("after {q}"))),
+                (None, _) => String::new(),
+            };
             self.lines.push(format!(
-                "  Wave {} [{}]{title}  critical {ratio_styled}",
+                "  Wave {} [{}]{title}  critical {ratio_styled}{gate_suffix}",
                 self.look.paint(BOLD, &wave.id),
                 self.look.paint(policy_style, policy)
             ));
@@ -499,12 +516,16 @@ mod tests {
             title: "Release Candidate 3".to_string(),
             follows: Some("20261123T110000Z-roadmap-plan.md".to_string()),
             advisory_waves: false,
+            brief_scaffold: None,
+            must_read: Vec::new(),
             waves: vec![
                 WaveReport {
                     id: "w0".to_string(),
                     title: Some("Baseline".to_string()),
                     gated: None,
                     effective_gated: true,
+                    after_question: None,
+                    question_answered: None,
                     critical: w0_crit.clone(),
                     sideband: sideband_counts.clone(),
                 },
@@ -513,6 +534,8 @@ mod tests {
                     title: Some("Cuts".to_string()),
                     gated: None,
                     effective_gated: true,
+                    after_question: None,
+                    question_answered: None,
                     critical: w1_crit.clone(),
                     sideband: MatrixCounts::default(),
                 },
@@ -715,5 +738,59 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("(unassigned)"), "{out}");
+    }
+
+    /// Claim: milestone contract defaults and wave question-gate states render
+    /// in both painted and unpainted views without layout drift.
+    #[test]
+    fn contract_defaults_and_wave_question_gates_render_identically_painted() {
+        let now: DateTime<Utc> = "2026-12-02T03:30:00Z".parse().unwrap();
+        let mut report = sample_report();
+        report.brief_scaffold = Some("bounded".to_string());
+        report.must_read = vec!["20261202T023411Z-plan-plan.md".to_string()];
+        report.waves[0].after_question = Some(crate::journal::milestone::WaveQuestionGate {
+            file: "20261202T025000Z-ca0-discussion.md".to_string(),
+            question: "q-01done".to_string(),
+        });
+        report.waves[0].question_answered = Some(true);
+        report.waves[1].after_question = Some(crate::journal::milestone::WaveQuestionGate {
+            file: "20261202T025500Z-ca1-discussion.md".to_string(),
+            question: "q-01wait".to_string(),
+        });
+        report.waves[1].question_answered = Some(false);
+
+        let mut plain = View::new(
+            Look {
+                color: false,
+                width: None,
+            },
+            now,
+        );
+        plain.milestones(std::slice::from_ref(&report), false);
+        let unpainted = plain.finish();
+        assert!(unpainted.contains("brief-scaffold bounded"), "{unpainted}");
+        assert!(
+            unpainted.contains("must-read 20261202T023411Z-plan-plan.md"),
+            "{unpainted}"
+        );
+        assert!(
+            unpainted.contains("after 20261202T025000Z-ca0-discussion.md:q-01done (answered)"),
+            "{unpainted}"
+        );
+        assert!(
+            unpainted.contains("after 20261202T025500Z-ca1-discussion.md:q-01wait (waiting)"),
+            "{unpainted}"
+        );
+
+        let mut painted = View::new(
+            Look {
+                color: true,
+                width: None,
+            },
+            now,
+        );
+        painted.milestones(std::slice::from_ref(&report), false);
+        let colored = painted.finish();
+        assert_eq!(strip_ansi(&colored), unpainted);
     }
 }
