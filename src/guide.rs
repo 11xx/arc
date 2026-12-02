@@ -297,11 +297,12 @@ FROM A WORKSPACE ROOT (outside a project)
                        nothing and never create the feed directory. A notice
                        follows its write: failing to append fails nothing.
                        Writers serialize open, append, size check, and rotation
-                       past 1 MiB to `events.jsonl.1`, replacing it. Followers
-                       drain a finalized generation before switching and
-                       reconcile every project when a generation transition
-                       cannot be proven contiguous or the watched directory is
-                       moved or removed.
+                       past 1 MiB to `events.jsonl.1`, replacing it, and drop
+                       the notice if the feed lock stays busy past its bound.
+                       Followers drain a finalized generation before switching
+                       and reconcile every project when a generation transition
+                       cannot be proven contiguous or the feed directory or an
+                       observed ancestor is moved or removed.
   arc workspace watch [--previous FILE] [--library] [--progress] [--milestones]
                        The report as one JSON line, then again each time a
                        notice changes it: only the projects the feed names are

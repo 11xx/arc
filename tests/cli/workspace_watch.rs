@@ -1390,3 +1390,370 @@ fn watch_starts_read_only_without_feed_dir_and_wakes_on_first_writer() {
         }
     }
 }
+
+/// Claim: a stalled feed `rotate.lock` bounds best-effort notice publication so
+/// an already-committed Arc command returns cleanly while the lock stays held,
+/// whereas brief healthy lock contention still publishes its notice and wakes
+/// a running `workspace watch`.
+/// Rejects an unbounded blocking feed lock that stalls committed commands, and
+/// rejects a lock change that drops routine notices under brief contention.
+#[test]
+fn stalled_feed_lock_bounds_writer_while_brief_contention_delivers() {
+    use std::os::fd::AsRawFd;
+
+    let repo = Repo::new();
+    let projects = repo.home.join("projects");
+    let target = projects.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    for args in [
+        &["init", "-q", "-b", "master"][..],
+        &["config", "user.name", "Tester"],
+        &["config", "user.email", "tester@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git(&target, args);
+    }
+    git(&target, &["commit", "-qm", "Seed fixture", "--allow-empty"]);
+    repo.arc(&target)
+        .args(["fr", "initial-target", "--no-scaffold", "--body-file", "-"])
+        .write_stdin("# initial-target\n\nSynthetic witness.\n")
+        .assert()
+        .success();
+
+    let feed_dir = repo.home.join(".local/ai/arc/feed");
+    let lock_path = feed_dir.join("rotate.lock");
+    assert!(feed_dir.is_dir(), "initial write should create feed dir");
+
+    let fresh = || {
+        bare(json_stdout_any_status(repo.arc(&projects).args([
+            "workspace",
+            "report",
+            "--here",
+            "--library",
+            "--json",
+        ])))
+    };
+    let acquire_lock = || {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        // SAFETY: `file` owns the descriptor until dropped.
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "failed to lock private rotate.lock"
+        );
+        file
+    };
+
+    // Stalled lock: hold rotate.lock past the writer bound and require a real
+    // `arc fr` to finish cleanly while the lock remains held.
+    let stalled_lock = acquire_lock();
+    let mut stalled_child = RunningWatch(repo.spawn_arc_piped(
+        &target,
+        &["fr", "stalled-lock-fr", "--no-scaffold", "--body-file", "-"],
+    ));
+    {
+        let mut child_stdin = stalled_child.0.stdin.take().unwrap();
+        child_stdin
+            .write_all(b"# stalled-lock-fr\n\nCommitted while feed lock is stalled.\n")
+            .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = stalled_child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "committed `arc fr` stalled past 3s while rotate.lock remained held"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let mut stderr = String::new();
+    stalled_child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        status.success(),
+        "committed `arc fr` failed under stalled feed lock: {status}, stderr={stderr}"
+    );
+    // Lock must still be held when the command returned; verify by attempting a
+    // second non-blocking flock on a separate open file description.
+    let probe = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    // SAFETY: `probe` owns the descriptor.
+    assert_ne!(
+        unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0,
+        "test expected rotate.lock to still be held"
+    );
+    drop(probe);
+    drop(stalled_lock);
+
+    let after_stalled = fresh();
+    let library = after_stalled["projects"][0]["library"].as_array().unwrap();
+    assert!(
+        library.iter().any(|row| row["title"] == "stalled-lock-fr"),
+        "fresh report missing committed FR written while feed lock was stalled: {library:?}"
+    );
+
+    // Healthy brief contention control: hold rotate.lock briefly (well within
+    // the writer bound), launch a real `arc fr`, release the lock, and verify
+    // the running watch delivers the update matching a fresh report.
+    let mut watch = RunningWatch(
+        repo.spawn_arc_piped(&projects, &["workspace", "watch", "--here", "--library"]),
+    );
+    let (mut reader, _) = PipeReader::new(watch.0.stdout.take().unwrap(), None);
+    let initial = reader
+        .next_line(OWED)
+        .expect("initial report timed out")
+        .expect("unexpected EOF on initial report");
+    assert_eq!(bare(initial), after_stalled);
+
+    let brief_lock = acquire_lock();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        drop(brief_lock);
+    });
+    repo.arc(&target)
+        .args([
+            "fr",
+            "healthy-contention-fr",
+            "--no-scaffold",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("# healthy-contention-fr\n\nBrief healthy lock contention.\n")
+        .assert()
+        .success();
+    releaser.join().unwrap();
+
+    let after_brief = fresh();
+    let updated = reader
+        .next_line(Duration::from_secs(10))
+        .expect("watch missed notice published after brief healthy lock contention")
+        .expect("unexpected EOF waiting for brief-contention report");
+    assert_eq!(
+        bare(updated),
+        after_brief,
+        "brief-contention watch report differs from fresh report"
+    );
+
+    let (watch_status, remaining, watch_stderr) = reader.finish(watch);
+    assert_eq!(watch_status.code(), Some(0), "stderr={watch_stderr}");
+    assert_eq!(remaining, 0, "unexpected trailing stdout bytes");
+    assert!(watch_stderr.is_empty(), "unexpected stderr: {watch_stderr}");
+}
+
+/// Claim: when the feed directory is initially absent and the watch observes an
+/// ancestor while initial output is held under backpressure, moving and
+/// recreating that ancestor after a target write reconciles to full
+/// fresh-report parity without manual refresh, rather than treating a sibling
+/// write in the recreated path as sufficient.
+/// Rejects an invalidation handler that only marks loss when the watched path
+/// is the feed directory itself.
+#[test]
+fn watch_reconciles_missing_feed_ancestor_move_without_refresh() {
+    let repo = Repo::new();
+    let projects = repo.home.join("projects");
+    let target = projects.join("target");
+    let sibling = projects.join("sibling");
+    for dir in [&target, &sibling] {
+        std::fs::create_dir_all(dir).unwrap();
+        for args in [
+            &["init", "-q", "-b", "master"][..],
+            &["config", "user.name", "Tester"],
+            &["config", "user.email", "tester@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git(dir, args);
+        }
+        git(dir, &["commit", "-qm", "Seed fixture", "--allow-empty"]);
+    }
+    let file_fr = |project: &Path, topic: &str, title: &str| {
+        repo.arc(project)
+            .args(["fr", topic, "--no-scaffold", "--body-file", "-"])
+            .write_stdin(format!("# {title}\n\nSynthetic witness.\n"))
+            .assert()
+            .success();
+    };
+    let fresh = || {
+        bare(json_stdout_any_status(repo.arc(&projects).args([
+            "workspace",
+            "report",
+            "--here",
+            "--library",
+            "--json",
+        ])))
+    };
+
+    file_fr(&target, "initial-target", "initial-target");
+    file_fr(&sibling, "initial-sibling", "initial-sibling");
+    file_fr(&target, "large-initial-report", &"x".repeat(65536));
+    let before = fresh();
+
+    let arc_dir = repo.home.join(".local/ai/arc");
+    let feed_dir = arc_dir.join("feed");
+    std::fs::remove_dir_all(&feed_dir).unwrap();
+    assert!(!feed_dir.exists());
+
+    let mut watch = RunningWatch(
+        repo.spawn_arc_piped(&projects, &["workspace", "watch", "--here", "--library"]),
+    );
+    let (mut reader, capacity) = PipeReader::new(watch.0.stdout.take().unwrap(), Some(4096));
+    let min_bytes = serde_json::to_vec(&before).unwrap().len();
+    assert!(
+        min_bytes > capacity + 64,
+        "initial report ({min_bytes} B) must exceed pipe ({capacity} B)"
+    );
+    reader.hold_initial(OWED);
+
+    file_fr(&target, "before-ancestor-move", "before-ancestor-move");
+    assert!(feed_dir.join("events.jsonl").is_file());
+
+    let moved_arc = repo.home.join(".local/ai/arc.moved");
+    std::fs::rename(&arc_dir, &moved_arc).unwrap();
+    assert!(!arc_dir.exists());
+
+    file_fr(&sibling, "after-ancestor-move", "after-ancestor-move");
+    assert!(feed_dir.join("events.jsonl").is_file());
+    let after = fresh();
+
+    let initial = reader
+        .next_line(OWED)
+        .expect("initial report timed out")
+        .expect("unexpected EOF before initial report");
+    assert_eq!(bare(initial), before, "missing-feed move: initial mismatch");
+
+    let updated = reader
+        .next_line(Duration::from_secs(10))
+        .expect("missing-feed move: watch missed update after observed ancestor moved")
+        .expect("missing-feed move: unexpected EOF waiting for updated report");
+    assert_eq!(
+        bare(updated),
+        after,
+        "missing-feed move: updated report omitted target write before ancestor move"
+    );
+
+    let (status, remaining, stderr) = reader.finish(watch);
+    assert_eq!(status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(remaining, 0);
+    assert!(stderr.is_empty(), "stderr={stderr}");
+}
+
+/// Claim: when already attached to an existing feed, unrelated sibling files
+/// and directories in observed ancestors keep the watch quiet, while moving and
+/// recreating a containing ancestor wakes the watch, reattaches to the new
+/// lineage, and delivers fresh-report parity without manual refresh.
+/// Rejects a follower that watches only the feed directory inode and stays
+/// asleep when an ancestor above it is moved and recreated.
+#[test]
+fn watch_reconciles_attached_feed_containing_ancestor_move_without_refresh() {
+    let repo = Repo::new();
+    let projects = repo.home.join("projects");
+    let target = projects.join("target");
+    let sibling = projects.join("sibling");
+    for dir in [&target, &sibling] {
+        std::fs::create_dir_all(dir).unwrap();
+        for args in [
+            &["init", "-q", "-b", "master"][..],
+            &["config", "user.name", "Tester"],
+            &["config", "user.email", "tester@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git(dir, args);
+        }
+        git(dir, &["commit", "-qm", "Seed fixture", "--allow-empty"]);
+    }
+    let file_fr = |project: &Path, topic: &str, title: &str| {
+        repo.arc(project)
+            .args(["fr", topic, "--no-scaffold", "--body-file", "-"])
+            .write_stdin(format!("# {title}\n\nSynthetic witness.\n"))
+            .assert()
+            .success();
+    };
+    let fresh = || {
+        bare(json_stdout_any_status(repo.arc(&projects).args([
+            "workspace",
+            "report",
+            "--here",
+            "--library",
+            "--json",
+        ])))
+    };
+
+    file_fr(&target, "initial-target", "initial-target");
+    let before = fresh();
+    let ai_dir = repo.home.join(".local/ai");
+    let arc_dir = ai_dir.join("arc");
+    let feed_dir = arc_dir.join("feed");
+    assert!(feed_dir.join("events.jsonl").is_file());
+
+    let mut watch = RunningWatch(
+        repo.spawn_arc_piped(&projects, &["workspace", "watch", "--here", "--library"]),
+    );
+    let (mut reader, _) = PipeReader::new(watch.0.stdout.take().unwrap(), None);
+    let initial = reader
+        .next_line(OWED)
+        .expect("attached move: initial report timed out")
+        .expect("attached move: unexpected EOF");
+    assert_eq!(bare(initial), before);
+
+    // Unrelated sibling control: creating files and directories in ancestors
+    // above the attached feed must not trigger any spurious report.
+    std::fs::write(arc_dir.join("unrelated-in-arc"), b"noop").unwrap();
+    std::fs::create_dir(arc_dir.join("unrelated-dir")).unwrap();
+    std::fs::write(ai_dir.join("unrelated-in-ai"), b"noop").unwrap();
+    assert!(
+        reader.next_line(Duration::from_millis(700)).is_none(),
+        "unrelated ancestor files caused a spurious watch report"
+    );
+
+    let moved_arc = ai_dir.join("arc.moved");
+    std::fs::rename(&arc_dir, &moved_arc).unwrap();
+    file_fr(
+        &target,
+        "after-attached-ancestor-move",
+        "after-attached-ancestor-move",
+    );
+    let after_move = fresh();
+
+    let updated = reader
+        .next_line(Duration::from_secs(4))
+        .expect("attached move: watch stayed asleep after containing ancestor moved")
+        .expect("attached move: unexpected EOF waiting for post-move report");
+    assert_eq!(
+        bare(updated),
+        after_move,
+        "attached move: post-move report differs from fresh report"
+    );
+
+    // Follow-up write confirms the watch cleanly reattached to the new feed.
+    file_fr(
+        &sibling,
+        "follow-up-after-reattach",
+        "follow-up-after-reattach",
+    );
+    let after_followup = fresh();
+    let followup = reader
+        .next_line(Duration::from_secs(10))
+        .expect("attached move: watch missed follow-up write after reattaching")
+        .expect("attached move: unexpected EOF on follow-up report");
+    assert_eq!(bare(followup), after_followup);
+
+    let (status, remaining, stderr) = reader.finish(watch);
+    assert_eq!(status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(remaining, 0);
+    assert!(stderr.is_empty(), "stderr={stderr}");
+}
