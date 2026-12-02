@@ -4685,27 +4685,39 @@ fn progress_add_from_tsv_refuses_empty_bad_headers_retired_series_and_flag_confl
             .stderr(predicates::str::contains("TSV contains no item rows"));
     }
 
-    // Malformed headers are refused.
+    // Malformed headers are refused, and unambiguous row errors on later lines
+    // are reported alongside the header diagnostics in the same pass.
     for (name, content, expected) in [
         (
             "no-title.tsv",
             "wave\tproof\nw0\trequired\n",
-            "missing required column \"title\"",
+            vec!["missing required column \"title\""],
         ),
         (
             "dup-col.tsv",
             "title\twave\twave\nA\tw0\tw0\n",
-            "duplicate header column \"wave\"",
+            vec!["duplicate header column \"wave\""],
         ),
         (
             "bad-col.tsv",
             "title\tsource\twave\tdeps\tproof\nA\t\tw0\t\t\n",
-            "unknown header column \"deps\"",
+            vec!["unknown header column \"deps\""],
+        ),
+        (
+            "bad-header-and-row.tsv",
+            "title\twave\tproof\tunknown\nSecond\tundeclared\tbad\tx\n",
+            vec![
+                "line 1: unknown header column \"unknown\"",
+                "line 2:",
+                "has no declared wave \"undeclared\"",
+                "line 2: invalid proof \"bad\"",
+            ],
         ),
     ] {
         let p = repo.home.join(name);
         fs::write(&p, content).unwrap();
-        repo.arc(&repo.root)
+        let output = repo
+            .arc(&repo.root)
             .args([
                 "progress",
                 "add",
@@ -4713,9 +4725,16 @@ fn progress_add_from_tsv_refuses_empty_bad_headers_retired_series_and_flag_confl
                 "--from-tsv",
                 p.to_str().unwrap(),
             ])
-            .assert()
-            .failure()
-            .stderr(predicates::str::contains(expected));
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "expected refusal for {name}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for needle in expected {
+            assert!(
+                stderr.contains(needle),
+                "missing {needle:?} in stderr for {name}:\n{stderr}"
+            );
+        }
     }
     assert_eq!(fs::read(jdir.join("events.jsonl")).unwrap(), events_before);
 
@@ -4777,4 +4796,26 @@ fn progress_add_from_tsv_refuses_empty_bad_headers_retired_series_and_flag_confl
             .failure()
             .stderr(predicates::str::contains("retired"));
     }
+
+    // Valid positional rows whose title and wave happen to match column names
+    // (with empty source in column 1) are imported as data, never mistaken for a header.
+    let named = stdout(repo.arc(&repo.root).args([
+        "progress", "start", "ledger", "--title", "Ledger", "--wave", "proof",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let imported = stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "add", "ledger", "--from-tsv", "-"])
+            .write_stdin("wave\t\tproof\n"),
+    );
+    assert!(imported.contains("added i1: wave"), "{imported}");
+    assert!(imported.contains("[wave proof]"), "{imported}");
+    let after_named = report(&repo, &repo.root, &[&named]);
+    let items = series(&after_named, &named)["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["title"], "wave");
+    assert_eq!(items[0]["wave"], "proof");
 }

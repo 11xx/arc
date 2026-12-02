@@ -1909,6 +1909,13 @@ struct RawTsvRow<'a> {
     proof: &'a str,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedTsv<'a> {
+    header_errors: Vec<String>,
+    has_title_col: bool,
+    rows: Vec<RawTsvRow<'a>>,
+}
+
 fn format_tsv_errors(errors: &[String]) -> String {
     let noun = if errors.len() == 1 { "error" } else { "errors" };
     let mut out = format!("refusing TSV import ({} {noun}):", errors.len());
@@ -1920,8 +1927,10 @@ fn format_tsv_errors(errors: &[String]) -> String {
 }
 
 /// Parse UTF-8 TSV text into raw data rows, skipping blank lines and `#`
-/// comments and recognizing an optional header row.
-fn parse_tsv_rows(content: &str) -> Result<Vec<RawTsvRow<'_>>> {
+/// comments and recognizing an optional header row. Malformed headers retain
+/// their diagnostics alongside any unambiguous recognized column positions so
+/// row validation reports header and data errors together.
+fn parse_tsv_rows(content: &str) -> Result<ParsedTsv<'_>> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut lines = content
         .lines()
@@ -1945,18 +1954,26 @@ fn parse_tsv_rows(content: &str) -> Result<Vec<RawTsvRow<'_>>> {
         .iter()
         .filter(|field| TsvColumn::parse(field).is_some())
         .count();
+    // In a valid positional row `[title, source, wave, depends, proof]`,
+    // column 1 (`source`) is always empty or a `.md` journal artifact name, so
+    // never treat rows with an empty or `.md` second field as a header.
     let looks_like_header = lowered.as_slice() == ["title"]
-        || (lowered.len() >= 2 && known_count >= 2)
         || (lowered.len() >= 2
-            && lowered[0] == "title"
             && !lowered[1].is_empty()
-            && !lowered[1].ends_with(".md"));
+            && !lowered[1].ends_with(".md")
+            && (known_count >= 2 || lowered[0] == "title"));
 
-    let schema: Vec<TsvColumn> = if looks_like_header {
+    let mut header_errors = Vec::new();
+    let schema: Vec<Option<TsvColumn>> = if looks_like_header {
         lines.next();
+        let mut counts: BTreeMap<TsvColumn, usize> = BTreeMap::new();
+        for lower in &lowered {
+            if let Some(col) = TsvColumn::parse(lower) {
+                *counts.entry(col).or_default() += 1;
+            }
+        }
         let mut seen = BTreeSet::new();
         let mut cols = Vec::with_capacity(first_fields.len());
-        let mut header_errors = Vec::new();
         for (raw, lower) in first_fields.iter().zip(lowered.iter()) {
             match TsvColumn::parse(lower) {
                 Some(col) => {
@@ -1965,15 +1982,19 @@ fn parse_tsv_rows(content: &str) -> Result<Vec<RawTsvRow<'_>>> {
                             "line {first_line_no}: duplicate header column {:?}",
                             col.as_str()
                         ));
-                    } else {
-                        cols.push(col);
                     }
+                    // Only bind columns that appear once in the header so
+                    // duplicate columns stay ambiguous during row validation.
+                    cols.push((counts[&col] == 1).then_some(col));
                 }
-                None => header_errors.push(format!(
-                    "line {first_line_no}: unknown header column {:?} \
-                     (expected: title, source, wave, depends, proof)",
-                    raw.trim()
-                )),
+                None => {
+                    header_errors.push(format!(
+                        "line {first_line_no}: unknown header column {:?} \
+                         (expected: title, source, wave, depends, proof)",
+                        raw.trim()
+                    ));
+                    cols.push(None);
+                }
             }
         }
         if !seen.contains(&TsvColumn::Title) {
@@ -1981,13 +2002,11 @@ fn parse_tsv_rows(content: &str) -> Result<Vec<RawTsvRow<'_>>> {
                 "line {first_line_no}: header is missing required column \"title\""
             ));
         }
-        if !header_errors.is_empty() {
-            bail!("{}", format_tsv_errors(&header_errors));
-        }
         cols
     } else {
-        DEFAULT_TSV_COLUMNS.to_vec()
+        DEFAULT_TSV_COLUMNS.iter().copied().map(Some).collect()
     };
+    let has_title_col = schema.contains(&Some(TsvColumn::Title));
 
     let mut rows = Vec::new();
     for (line_no, line) in lines {
@@ -1997,7 +2016,10 @@ fn parse_tsv_rows(content: &str) -> Result<Vec<RawTsvRow<'_>>> {
         let mut wave = "";
         let mut depends = "";
         let mut proof = "";
-        for (index, &column) in schema.iter().enumerate() {
+        for (index, column) in schema.iter().enumerate() {
+            let Some(column) = column else {
+                continue;
+            };
             let value = fields.get(index).copied().unwrap_or("");
             match column {
                 TsvColumn::Title => title = value,
@@ -2019,9 +2041,17 @@ fn parse_tsv_rows(content: &str) -> Result<Vec<RawTsvRow<'_>>> {
         });
     }
     if rows.is_empty() {
-        bail!("TSV contains no item rows");
+        if header_errors.is_empty() {
+            bail!("TSV contains no item rows");
+        }
+        header_errors.push("TSV contains no item rows".to_string());
+        bail!("{}", format_tsv_errors(&header_errors));
     }
-    Ok(rows)
+    Ok(ParsedTsv {
+        header_errors,
+        has_title_col,
+        rows,
+    })
 }
 
 /// Resolve a prerequisite reference during bulk TSV import, accepting
@@ -2075,20 +2105,21 @@ fn resolve_batch_prereq(
 }
 
 /// Validate every parsed TSV row against the live series and journal,
-/// collecting all row and cycle errors before returning.
+/// collecting all header, row, and cycle errors before returning.
 fn validate_tsv_rows(
     dir: &Path,
     events: &[JournalEvent],
     series: &Series,
-    rows: &[RawTsvRow<'_>],
+    parsed: &ParsedTsv<'_>,
 ) -> Result<Vec<TsvAddedItem>> {
+    let rows = &parsed.rows;
     let first_id = series.next_id();
     let prospective_ids: Vec<String> = (0..rows.len())
         .map(|offset| format!("i{}", first_id + offset as u64))
         .collect();
     let batch_ids: BTreeSet<String> = prospective_ids.iter().cloned().collect();
 
-    let mut errors: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = parsed.header_errors.clone();
     let mut staged: Vec<(usize, TsvAddedItem)> = Vec::with_capacity(rows.len());
 
     for (row, id) in rows.iter().zip(prospective_ids.iter()) {
@@ -2104,12 +2135,16 @@ fn validate_tsv_rows(
             ));
         }
 
-        let title = match one_line("title", row.title) {
-            Ok(title) => title,
-            Err(err) => {
-                errors.push(format!("line {}: {err:#}", row.line_no));
-                String::new()
+        let title = if parsed.has_title_col {
+            match one_line("title", row.title) {
+                Ok(title) => title,
+                Err(err) => {
+                    errors.push(format!("line {}: {err:#}", row.line_no));
+                    String::new()
+                }
             }
+        } else {
+            String::new()
         };
 
         let source_raw = row.source.trim();
@@ -2262,7 +2297,7 @@ pub(crate) fn add_from_tsv(
     content: &str,
     dry_run: bool,
 ) -> Result<TsvImportOutcome> {
-    let rows = parse_tsv_rows(content)?;
+    let parsed = parse_tsv_rows(content)?;
     if dry_run {
         let dir = resolve_dir(&ctx.cwd)?;
         let events = super::read_events(&dir)?;
@@ -2278,14 +2313,15 @@ pub(crate) fn add_from_tsv(
                     .unwrap_or_default()
             );
         }
-        let items = validate_tsv_rows(&dir, &events, &series, &rows)?;
+        let items = validate_tsv_rows(&dir, &events, &series, &parsed)?;
         return Ok(TsvImportOutcome {
             series_file: series.file,
             items,
         });
     }
 
-    let has_depends = rows.iter().any(|row| !row.depends.trim().is_empty());
+    let has_depends = parsed.header_errors.is_empty()
+        && parsed.rows.iter().any(|row| !row.depends.trim().is_empty());
     let local_dir = resolve_dir(&ctx.cwd)?;
     let _graph_lock = if has_depends {
         Some(super::lock_depend_graph(&local_dir)?)
@@ -2293,7 +2329,7 @@ pub(crate) fn add_from_tsv(
         None
     };
     let open = open_for_write(ctx, name)?;
-    let items = validate_tsv_rows(&open.dir, &open.events, &open.series, &rows)?;
+    let items = validate_tsv_rows(&open.dir, &open.events, &open.series, &parsed)?;
 
     let dep_count: usize = items.iter().map(|item| item.depends_on.len()).sum();
     let mut records = Vec::with_capacity(items.len() + dep_count);
@@ -3836,7 +3872,9 @@ mod tsv_tests {
     #[test]
     fn parse_tsv_rows_skips_blanks_comments_bom_and_handles_crlf() {
         let input = "\u{feff}\n# leading comment\r\n   # indented comment\r\n\r\nFirst item\t\tw0\r\n\t\r\nSecond item\t\tw0\ti1\trequired\r\n";
-        let rows = parse_tsv_rows(input).unwrap();
+        let parsed = parse_tsv_rows(input).unwrap();
+        assert!(parsed.header_errors.is_empty());
+        let rows = &parsed.rows;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].line_no, 5);
         assert_eq!(rows[0].title, "First item");
@@ -3854,7 +3892,9 @@ mod tsv_tests {
     #[test]
     fn parse_tsv_rows_supports_optional_reordered_and_subset_headers() {
         let full = "TITLE\tSource\tWAVE\tDepends\tProof\nItem A\t\tw0\ti1\trequired\n";
-        let rows = parse_tsv_rows(full).unwrap();
+        let parsed = parse_tsv_rows(full).unwrap();
+        assert!(parsed.header_errors.is_empty());
+        let rows = &parsed.rows;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].line_no, 2);
         assert_eq!(rows[0].title, "Item A");
@@ -3863,7 +3903,9 @@ mod tsv_tests {
         assert_eq!(rows[0].proof, "required");
 
         let reordered = "# comment before header\nwave\ttitle\tproof\nw0\tItem B\tnone\n";
-        let rows = parse_tsv_rows(reordered).unwrap();
+        let parsed = parse_tsv_rows(reordered).unwrap();
+        assert!(parsed.header_errors.is_empty());
+        let rows = &parsed.rows;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].line_no, 3);
         assert_eq!(rows[0].max_cols, 3);
@@ -3872,68 +3914,122 @@ mod tsv_tests {
         assert_eq!(rows[0].proof, "none");
 
         let single_col = "title\nOnly one\n";
-        let rows = parse_tsv_rows(single_col).unwrap();
+        let parsed = parse_tsv_rows(single_col).unwrap();
+        assert!(parsed.header_errors.is_empty());
+        let rows = &parsed.rows;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].max_cols, 1);
         assert_eq!(rows[0].title, "Only one");
 
-        // Headerless rows whose title happens to be "title" with empty or `.md` source are kept as data.
+        // Headerless positional rows whose fields happen to match column names
+        // (with empty or `.md` source in column 1) are kept as data rows.
         let literal_empty_src = "title\t\tw0\n";
-        let rows = parse_tsv_rows(literal_empty_src).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].line_no, 1);
-        assert_eq!(rows[0].title, "title");
-        assert_eq!(rows[0].wave, "w0");
+        let parsed = parse_tsv_rows(literal_empty_src).unwrap();
+        assert!(parsed.header_errors.is_empty());
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].line_no, 1);
+        assert_eq!(parsed.rows[0].title, "title");
+        assert_eq!(parsed.rows[0].wave, "w0");
+
+        let literal_wave_proof = "wave\t\tproof\n";
+        let parsed = parse_tsv_rows(literal_wave_proof).unwrap();
+        assert!(parsed.header_errors.is_empty());
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].line_no, 1);
+        assert_eq!(parsed.rows[0].title, "wave");
+        assert_eq!(parsed.rows[0].source, "");
+        assert_eq!(parsed.rows[0].wave, "proof");
 
         let literal_md_src = "title\t20261202T000000Z-a-todo.md\tw0\n";
-        let rows = parse_tsv_rows(literal_md_src).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].line_no, 1);
-        assert_eq!(rows[0].source, "20261202T000000Z-a-todo.md");
+        let parsed = parse_tsv_rows(literal_md_src).unwrap();
+        assert!(parsed.header_errors.is_empty());
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].line_no, 1);
+        assert_eq!(parsed.rows[0].source, "20261202T000000Z-a-todo.md");
+
+        let literal_wave_md_proof = "wave\t20261202T000000Z-a-todo.md\tproof\n";
+        let parsed = parse_tsv_rows(literal_wave_md_proof).unwrap();
+        assert!(parsed.header_errors.is_empty());
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].line_no, 1);
+        assert_eq!(parsed.rows[0].title, "wave");
+        assert_eq!(parsed.rows[0].wave, "proof");
     }
 
     #[test]
     fn parse_tsv_rows_refuses_empty_and_malformed_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let series = sample_series();
+
         for empty in ["", "   \n# comment\n\n", "title\twave\n# none\n"] {
             let err = parse_tsv_rows(empty).unwrap_err().to_string();
             assert!(err.contains("TSV contains no item rows"), "{err}");
         }
 
-        let missing_title = parse_tsv_rows("wave\tproof\nw0\trequired\n")
-            .unwrap_err()
-            .to_string();
+        let missing_title = validate_tsv_rows(
+            dir.path(),
+            &[],
+            &series,
+            &parse_tsv_rows("wave\tproof\nw0\trequired\n").unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             missing_title.contains("missing required column \"title\""),
             "{missing_title}"
         );
+        assert!(
+            !missing_title.contains("title must be one non-empty line"),
+            "missing title column should not emit empty-title row noise:\n{missing_title}"
+        );
 
-        let duplicate = parse_tsv_rows("title\twave\twave\nA\tw0\tw0\n")
-            .unwrap_err()
-            .to_string();
+        let duplicate = validate_tsv_rows(
+            dir.path(),
+            &[],
+            &series,
+            &parse_tsv_rows("title\twave\twave\nA\tw0\tw0\n").unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             duplicate.contains("duplicate header column \"wave\""),
             "{duplicate}"
         );
 
-        let unknown = parse_tsv_rows("title\tsource\twave\tdeps\tproof\nA\t\tw0\t\t\n")
-            .unwrap_err()
-            .to_string();
+        let unknown = validate_tsv_rows(
+            dir.path(),
+            &[],
+            &series,
+            &parse_tsv_rows("title\tsource\twave\tdeps\tproof\nA\t\tw0\t\t\n").unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             unknown.contains("unknown header column \"deps\""),
             "{unknown}"
         );
 
-        let unknown_two_col = parse_tsv_rows("title\towner\nA\tme\n")
-            .unwrap_err()
-            .to_string();
+        let unknown_two_col = validate_tsv_rows(
+            dir.path(),
+            &[],
+            &series,
+            &parse_tsv_rows("title\towner\nA\tme\n").unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             unknown_two_col.contains("unknown header column \"owner\""),
             "{unknown_two_col}"
         );
 
-        let multi = parse_tsv_rows("wave\tfoo\twave\nA\tB\tC\n")
-            .unwrap_err()
-            .to_string();
+        let multi = validate_tsv_rows(
+            dir.path(),
+            &[],
+            &series,
+            &parse_tsv_rows("wave\tfoo\twave\nA\tB\tC\n").unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(multi.contains("unknown header column \"foo\""), "{multi}");
         assert!(
             multi.contains("duplicate header column \"wave\""),
@@ -3943,6 +4039,27 @@ mod tsv_tests {
             multi.contains("missing required column \"title\""),
             "{multi}"
         );
+
+        // Malformed header still collects unambiguous row errors in the same pass.
+        let header_and_rows = validate_tsv_rows(
+            dir.path(),
+            &[],
+            &series,
+            &parse_tsv_rows("title\twave\tproof\tunknown\nSecond\tundeclared\tbad\tx\n").unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
+        for needle in [
+            "line 1: unknown header column \"unknown\"",
+            "line 2:",
+            "has no declared wave \"undeclared\"",
+            "line 2: invalid proof \"bad\"",
+        ] {
+            assert!(
+                header_and_rows.contains(needle),
+                "missing {needle:?} in:\n{header_and_rows}"
+            );
+        }
     }
 
     #[test]
@@ -3960,8 +4077,8 @@ mod tsv_tests {
              Second batch item\t\tw0\ti1\tnone\n\
              Third batch item\t\t\t\t\n"
         );
-        let rows = parse_tsv_rows(&ok_tsv).unwrap();
-        let validated = validate_tsv_rows(dir.path(), &[], &series, &rows).unwrap();
+        let parsed = parse_tsv_rows(&ok_tsv).unwrap();
+        let validated = validate_tsv_rows(dir.path(), &[], &series, &parsed).unwrap();
         assert_eq!(validated.len(), 3);
         assert_eq!(validated[0].id, "i2");
         assert_eq!(validated[0].proof, Some(ProofMode::Required));
@@ -3997,8 +4114,8 @@ Bad proof\t\tw0\t\tstrict\n\
 Self dep\t\tw0\ti8\t\n\
 Cycle A\t\tw0\ti10\t\n\
 Cycle B\t\tw0\ti9\t\n";
-        let bad_rows = parse_tsv_rows(bad_tsv).unwrap();
-        let err = validate_tsv_rows(dir.path(), &[], &series, &bad_rows)
+        let bad_parsed = parse_tsv_rows(bad_tsv).unwrap();
+        let err = validate_tsv_rows(dir.path(), &[], &series, &bad_parsed)
             .unwrap_err()
             .to_string();
         for needle in [
