@@ -1000,6 +1000,8 @@ pub fn brief(
     probes_json: Option<String>,
     probes: Vec<String>,
     withdraw_probes: Vec<String>,
+    probe_budgets: Vec<String>,
+    probe_timeouts: Vec<String>,
     caused_by: Vec<String>,
     cause_note: Option<String>,
     must_read: Vec<String>,
@@ -1007,13 +1009,14 @@ pub fn brief(
     planned_by: Vec<String>,
 ) -> Result<i32> {
     let contribution_roles = super::roles::assertions(ctx, planned_by, Vec::new())?;
-    if !contribution_roles.is_empty()
-        && body_file.is_none()
-        && scaffold.is_none()
-        && probes_json.is_none()
-        && probes.is_empty()
-        && withdraw_probes.is_empty()
-    {
+    let writing = body_file.is_some()
+        || scaffold.is_some()
+        || probes_json.is_some()
+        || !probes.is_empty()
+        || !withdraw_probes.is_empty()
+        || !probe_budgets.is_empty()
+        || !probe_timeouts.is_empty();
+    if !contribution_roles.is_empty() && !writing {
         bail!("--planned-by requires a brief write; use arc roles to assert roles directly");
     }
     if plan_ref.is_some() != plan_slice.is_some() {
@@ -1022,12 +1025,7 @@ pub fn brief(
     if body_file.as_deref() == Some("-") && probes_json.as_deref() == Some("-") {
         bail!("--body-file - and --probes-json - cannot both read stdin");
     }
-    if body_file.is_some()
-        || scaffold.is_some()
-        || probes_json.is_some()
-        || !probes.is_empty()
-        || !withdraw_probes.is_empty()
-    {
+    if writing {
         if role != ExecutionRole::Lead {
             eprintln!(
                 "role refusal: {} may not brief (requires lead)",
@@ -1149,6 +1147,8 @@ pub fn brief(
                     .unwrap_or_default(),
                 &probes,
                 &withdraw_probes,
+                &probe_budgets,
+                &probe_timeouts,
             )?,
         };
         let base_revision = Some(gitio::rev_parse(
@@ -1335,7 +1335,12 @@ pub fn brief(
         }
     }
     for probe in &selected.acceptance_probes {
-        println!("acceptance-probe: {} = {}", probe.name, probe.command);
+        println!(
+            "acceptance-probe: {} = {}{}",
+            probe.name,
+            probe.command,
+            probe.bounds_suffix()
+        );
     }
     for requirement in &selected.must_read {
         println!("must-read: {requirement}");
@@ -1395,9 +1400,12 @@ fn edit_acceptance_probes(
     previous: &[AcceptanceProbe],
     declarations: &[String],
     withdrawals: &[String],
+    budgets: &[String],
+    timeouts: &[String],
 ) -> Result<Vec<AcceptanceProbe>> {
     let mut probes = previous.to_vec();
     let mut names = BTreeSet::new();
+    let mut declared_names = Vec::new();
     for declaration in declarations {
         let (name, command) = declaration
             .split_once('=')
@@ -1412,14 +1420,16 @@ fn edit_acceptance_probes(
         if withdrawals.iter().any(|withdrawn| withdrawn == name) {
             bail!("acceptance probe {name:?} cannot be declared and withdrawn together");
         }
-        let declaration = AcceptanceProbe {
-            name: name.to_string(),
-            command: command.to_string(),
-        };
+        declared_names.push(name.to_string());
         if let Some(existing) = probes.iter_mut().find(|probe| probe.name == name) {
-            *existing = declaration;
+            existing.command = command.to_string();
         } else {
-            probes.push(declaration);
+            probes.push(AcceptanceProbe {
+                name: name.to_string(),
+                command: command.to_string(),
+                budget_ms: None,
+                timeout_seconds: None,
+            });
         }
     }
     for name in withdrawals {
@@ -1428,6 +1438,50 @@ fn edit_acceptance_probes(
             .position(|probe| &probe.name == name)
             .with_context(|| format!("unknown acceptance probe {name:?}"))?;
         probes.remove(index);
+    }
+    let parse_bound = |spec: &'static str, raw: &str| -> Result<(String, String)> {
+        if let Some((name, duration)) = raw.split_once('=') {
+            crate::ids::validate_slug(name)?;
+            Ok((name.to_string(), duration.to_string()))
+        } else if declared_names.len() == 1 {
+            Ok((declared_names[0].clone(), raw.to_string()))
+        } else {
+            bail!("{spec} requires NAME=DURATION unless exactly one --probe is passed")
+        }
+    };
+    let mut seen_budgets = BTreeSet::new();
+    for entry in budgets {
+        let (name, raw_duration) = parse_bound("--probe-budget", entry)?;
+        if !seen_budgets.insert(name.clone()) {
+            bail!("duplicate --probe-budget for acceptance probe {name:?}");
+        }
+        if withdrawals.iter().any(|withdrawn| withdrawn == &name) {
+            bail!("acceptance probe {name:?} cannot be budgeted and withdrawn together");
+        }
+        let budget_ms = super::parse_duration_ms(&raw_duration)
+            .with_context(|| format!("invalid --probe-budget for acceptance probe {name:?}"))?;
+        let probe = probes
+            .iter_mut()
+            .find(|probe| probe.name == name)
+            .with_context(|| format!("unknown acceptance probe {name:?}"))?;
+        probe.budget_ms = Some(budget_ms);
+    }
+    let mut seen_timeouts = BTreeSet::new();
+    for entry in timeouts {
+        let (name, raw_duration) = parse_bound("--probe-timeout", entry)?;
+        if !seen_timeouts.insert(name.clone()) {
+            bail!("duplicate --probe-timeout for acceptance probe {name:?}");
+        }
+        if withdrawals.iter().any(|withdrawn| withdrawn == &name) {
+            bail!("acceptance probe {name:?} cannot set a timeout and be withdrawn together");
+        }
+        let timeout_seconds = super::parse_duration(&raw_duration)
+            .with_context(|| format!("invalid --probe-timeout for acceptance probe {name:?}"))?;
+        let probe = probes
+            .iter_mut()
+            .find(|probe| probe.name == name)
+            .with_context(|| format!("unknown acceptance probe {name:?}"))?;
+        probe.timeout_seconds = Some(timeout_seconds);
     }
     Ok(probes)
 }
@@ -1790,6 +1844,7 @@ fn show(
         } {
             Ok(report) => {
                 value["gate_status"] = serde_json::to_value(&report.gates)?;
+                value["probe_status"] = serde_json::to_value(&report.probes)?;
                 value["budget_raise_status"] = serde_json::to_value(&report.budget_raises)?;
                 value["budget_errors"] = serde_json::to_value(&report.budget_errors)?;
                 value["budget_rules"] = serde_json::to_value(&report.budget_rules)?;
@@ -1890,6 +1945,7 @@ fn show_tagged(ctx: &Ctx, tags: Vec<String>, json: bool) -> Result<()> {
                 match ctx.report(&store, state) {
                     Ok(report) => {
                         value["gate_status"] = serde_json::to_value(&report.gates)?;
+                        value["probe_status"] = serde_json::to_value(&report.probes)?;
                         value["budget_raise_status"] = serde_json::to_value(&report.budget_raises)?;
                         value["budget_errors"] = serde_json::to_value(&report.budget_errors)?;
                         value["budget_rules"] = serde_json::to_value(&report.budget_rules)?;

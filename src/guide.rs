@@ -1376,6 +1376,36 @@ RUN A CHANGE
   (`arc-journal-scaffolds/2`) expose each scaffold's `required` and `siblings`
   metadata.
 
+  Probe cost bounds are opt-in and separate from `[budget] total`. An optional
+  `[probes]` table in `.arc/gates.toml` or operator policy declares default
+  `budget` (positive ms, s, m, or h duration) and `timeout` (positive s, m, or h
+  duration). On a brief, repeatable `--probe-budget NAME=DURATION` and
+  `--probe-timeout NAME=DURATION` (or bare `DURATION` when one `--probe` is
+  passed in the same call) set per-probe bounds; both conflict with
+  `--probes-json`, refuse unknown names, duplicates, and non-positive durations,
+  and trigger probe-only edits without `--body-file` or `--scaffold` (requiring
+  a cause from v2). `--probes-json` entries accept optional `budget` /
+  `budget_ms` and `timeout` / `timeout_seconds` fields.
+
+  The effective probe budget is the minimum across project `.arc/gates.toml`
+  (destination and change head), operator policy, and the brief (`brief`);
+  effective timeout is the minimum across `[probes].timeout` and the brief's
+  `timeout_seconds`. Absence never loosens a bound. Without a timeout, a
+  budgeted probe uses a ten-times-budget execution limit; a timed-out baseline
+  or final probe exits 1 and never discharges. When neither `[probes]` nor the
+  brief declares a budget or timeout, no bound applies.
+
+  Both baseline and final runs are judged under the single gate budget judge
+  and busy-host rule (`arc guide gate-costs`); unmeasured runs, including
+  attested evidence, do not satisfy a declared budget. An over-budget or
+  unmeasured baseline or final run does not discharge the probe: `arc verify`
+  exits 1 (baseline exits 0 only on Fail within budget, final only on Pass
+  within budget), `arc check` exits 12, `arc status` sets
+  `discriminating_at_head: false` with `budget_ms`, `budget_sources`,
+  `timeout_seconds`, `baseline_run_ms`, `baseline_budget`, `final_run_ms`, and
+  `final_budget`, and `arc show` (plus `probe_status` in `arc show --json`)
+  displays them.
+
   An undischargeable probe is recovered by a later brief version with
   `--base` at the revision the work started from and a cause; `arc snapshot`
   then binds the patchset to that version, declaring
@@ -5920,6 +5950,7 @@ GATES
   A `bypass` key has no effect: doctor reports it and check warns to remove it.
   Unknown `.arc/gates.toml` keys refuse. `interface_budget` requires `>= budget`;
   `invariants` reads target's list and binds reuse (`arc guide contributions`).
+  Optional `[probes]` sets default probe bounds (`arc guide probes`).
 
   Budget durations accept positive whole milliseconds with ms, s, m or h
   units, including decimal forms such as 2.5s and 0.001s. Overflow and precision

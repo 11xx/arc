@@ -143,6 +143,60 @@ pub enum BriefCause {
 pub struct AcceptanceProbe {
     pub name: String,
     pub command: String,
+    #[serde(
+        default,
+        alias = "budget",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::gate_budget::deserialize_ms"
+    )]
+    pub budget_ms: Option<u64>,
+    #[serde(
+        default,
+        alias = "timeout",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_probe_timeout"
+    )]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl AcceptanceProbe {
+    pub fn bounds_suffix(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ms) = self.budget_ms {
+            parts.push(format!("budget {}", crate::gate_budget::duration(ms)));
+        }
+        if let Some(seconds) = self.timeout_seconds {
+            parts.push(format!(
+                "timeout {}",
+                crate::commands::format_duration(seconds)
+            ));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", parts.join(", "))
+        }
+    }
+}
+
+fn deserialize_probe_timeout<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<u64>, D::Error> {
+    use serde::de::Error;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Seconds(u64),
+    }
+    Option::<Value>::deserialize(de)?
+        .map(|value| match value {
+            Value::Text(raw) => crate::commands::parse_duration(&raw).map_err(D::Error::custom),
+            Value::Seconds(seconds) if seconds > 0 && seconds <= i64::MAX as u64 => Ok(seconds),
+            Value::Seconds(0) => Err(D::Error::custom("timeout must be positive")),
+            Value::Seconds(_) => Err(D::Error::custom("timeout is too large")),
+        })
+        .transpose()
 }
 
 /// Policy mode for sibling-site verification declared by a brief scaffold.

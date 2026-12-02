@@ -81,6 +81,32 @@ impl Identity {
     }
 }
 
+pub fn probe_work_key(probe: &crate::model::ProbeEvidenceRef) -> String {
+    let phase = match probe.phase {
+        crate::model::ProbePhase::Baseline => "baseline",
+        crate::model::ProbePhase::Final => "final",
+    };
+    format!("probe:{}:{phase}", probe.name)
+}
+
+pub fn probe_declaration_identity(
+    probe: &crate::model::ProbeEvidenceRef,
+    command: &str,
+    timeout_seconds: Option<u64>,
+    confine: Option<&crate::confinement::Declaration>,
+) -> String {
+    let mut value = serde_json::json!({
+        "probe": probe.name,
+        "phase": probe.phase,
+        "command": command,
+        "timeout": timeout_seconds,
+    });
+    if let Some(confine) = confine {
+        value["confine"] = serde_json::json!(confine);
+    }
+    crate::base_pass::digest(&value)
+}
+
 /// Recorded thresholds belong to the rule that produced the receipt.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Rule {
@@ -296,7 +322,7 @@ pub fn excuse(timing: &VerificationTiming, budget: u64) -> Option<Excuse> {
 }
 
 /// Direct runs only: copied, attested and excused observations cannot establish work.
-fn observations(event: &Event) -> Vec<(&str, &VerificationTiming)> {
+fn observations(event: &Event) -> Vec<(std::borrow::Cow<'_, str>, &VerificationTiming)> {
     match &event.payload {
         Payload::VerificationRecorded {
             gate: Some(gate),
@@ -324,7 +350,48 @@ fn observations(event: &Event) -> Vec<(&str, &VerificationTiming)> {
                             .is_some_and(|t| tested_tree.as_ref() == Some(&t.tree))))
         }) =>
         {
-            vec![(gate, timing)]
+            vec![(std::borrow::Cow::Borrowed(gate.as_str()), timing)]
+        }
+        Payload::VerificationRecorded {
+            gate: None,
+            probe: Some(probe),
+            declaration,
+            hostname,
+            timing,
+            result,
+            exit_code,
+            attested: false,
+            timed_out: false,
+            tested_tree,
+            worktree_dirty,
+            tree_moved,
+            ..
+        } if {
+            let expected_outcome = match probe.phase {
+                crate::model::ProbePhase::Final => {
+                    *result == VerifyResult::Pass && *exit_code == Some(0)
+                }
+                crate::model::ProbePhase::Baseline => {
+                    *result == VerifyResult::Fail && exit_code.is_some_and(|code| code != 0)
+                }
+            };
+            let key = probe_work_key(probe);
+            expected_outcome
+                && timing.work_identity.as_ref().is_some_and(|id| {
+                    id.gate == key
+                        && declaration.as_ref().is_none_or(|d| id.declaration == *d)
+                        && id.hostname == *hostname
+                        && (id.host.is_none()
+                            || (*worktree_dirty == Some(false)
+                                && !*tree_moved
+                                && timing
+                                    .work_tree
+                                    .as_ref()
+                                    .is_some_and(|t| tested_tree.as_ref() == Some(&t.tree))))
+                })
+        } =>
+        {
+            vec![(std::borrow::Cow::Owned(probe_work_key(probe)), timing)]
         }
         Payload::CandidateVerified {
             gate,
@@ -339,7 +406,7 @@ fn observations(event: &Event) -> Vec<(&str, &VerificationTiming)> {
             .as_ref()
             .is_some_and(|id| id.gate == *gate && id.hostname == *hostname) =>
         {
-            vec![(gate, timing)]
+            vec![(std::borrow::Cow::Borrowed(gate.as_str()), timing)]
         }
         Payload::PublicationVerified { gates, .. } => gates
             .iter()
@@ -349,7 +416,7 @@ fn observations(event: &Event) -> Vec<(&str, &VerificationTiming)> {
                         id.gate == **gate && Some(&id.hostname) == receipt.hostname.as_ref()
                     })
             })
-            .map(|(gate, receipt)| (gate.as_str(), &receipt.timing))
+            .map(|(gate, receipt)| (std::borrow::Cow::Borrowed(gate.as_str()), &receipt.timing))
             .collect(),
         _ => Vec::new(),
     }
@@ -357,7 +424,7 @@ fn observations(event: &Event) -> Vec<(&str, &VerificationTiming)> {
 
 fn reference_timing<'a>(event: &'a Event, identity: &Identity) -> Option<&'a VerificationTiming> {
     observations(event).into_iter().find_map(|(gate, timing)| {
-        (gate == identity.gate
+        (gate.as_ref() == identity.gate.as_str()
             && timing.work_identity.as_deref() == Some(identity)
             && !was_excused(timing)
             && !crate::gate_suspension::was_suspended(timing)
@@ -507,6 +574,7 @@ pub fn validate_timing(
     event_id: &str,
     created_at: chrono::DateTime<chrono::Utc>,
     gate: Option<&str>,
+    probe: Option<&crate::model::ProbeEvidenceRef>,
     declaration: Option<&str>,
     hostname: Option<&str>,
     timing: &VerificationTiming,
@@ -522,8 +590,11 @@ pub fn validate_timing(
         );
     }
     if let Some(identity) = &timing.work_identity {
+        let expected_subject = gate
+            .map(std::borrow::Cow::Borrowed)
+            .or_else(|| probe.map(|p| std::borrow::Cow::Owned(probe_work_key(p))));
         ensure!(
-            gate == Some(identity.gate.as_str())
+            expected_subject.as_deref() == Some(identity.gate.as_str())
                 && declaration.is_none_or(|d| d == identity.declaration)
                 && hostname.is_some_and(|h| h == identity.hostname)
                 && crate::base_pass::valid_digest(&identity.declaration),
@@ -652,11 +723,12 @@ pub fn validate_timing(
 }
 
 pub fn validate_event(event: &Event) -> Result<()> {
-    let validate = |gate, declaration, hostname, timing| {
+    let validate = |gate, probe, declaration, hostname, timing| {
         validate_timing(
             &event.event_id,
             event.created_at,
             gate,
+            probe,
             declaration,
             hostname,
             timing,
@@ -665,6 +737,7 @@ pub fn validate_event(event: &Event) -> Result<()> {
     match &event.payload {
         Payload::VerificationRecorded {
             gate,
+            probe,
             declaration,
             hostname,
             timing,
@@ -694,6 +767,7 @@ pub fn validate_event(event: &Event) -> Result<()> {
             );
             validate(
                 gate.as_deref(),
+                probe.as_ref(),
                 declaration.as_deref(),
                 Some(hostname),
                 timing,
@@ -714,7 +788,7 @@ pub fn validate_event(event: &Event) -> Result<()> {
                 !timing.work_copied,
                 "candidate execution marked as copied work"
             );
-            validate(Some(gate), None, Some(hostname), timing)?;
+            validate(Some(gate), None, None, Some(hostname), timing)?;
         }
         Payload::PublicationVerified { gates, tree, .. } => {
             for (gate, receipt) in gates {
@@ -732,6 +806,7 @@ pub fn validate_event(event: &Event) -> Result<()> {
                 );
                 validate(
                     Some(gate),
+                    None,
                     None,
                     receipt.hostname.as_deref(),
                     &receipt.timing,

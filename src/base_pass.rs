@@ -232,6 +232,7 @@ impl Baseline {
                 &execution.event_id,
                 execution.created_at,
                 execution.gate.as_deref(),
+                None,
                 execution.declaration.as_deref(),
                 Some(&execution.hostname),
                 &execution.timing,

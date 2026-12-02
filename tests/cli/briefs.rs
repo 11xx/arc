@@ -1369,3 +1369,178 @@ fn brief_repo_local_frontmatter_scaffolds_and_opt_in_built_ins() {
         .failure()
         .stderr(predicates::str::contains("invalid scaffold"));
 }
+
+#[test]
+fn brief_probe_budget_and_timeout_flags_shorthand_json_and_refusals() {
+    let repo = Repo::new();
+    begin(&repo, "probe-bounds");
+
+    // Shorthand bare duration with a single --probe sets budget and timeout.
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                "probe-bounds",
+                "--body-file",
+                "-",
+                "--probe",
+                "smoke=test -f marker.txt",
+                "--probe-budget",
+                "5s",
+                "--probe-timeout",
+                "30s",
+            ])
+            .write_stdin("Contract body\n"),
+    );
+    let text = stdout(repo.arc(&repo.root).args(["brief", "probe-bounds"]));
+    assert!(
+        text.contains("acceptance-probe: smoke = test -f marker.txt (budget 5s, timeout 30s)"),
+        "{text}"
+    );
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["brief", "probe-bounds", "--json"]),
+    );
+    assert_eq!(
+        json["brief"]["acceptance_probes"],
+        serde_json::json!([{
+            "name": "smoke",
+            "command": "test -f marker.txt",
+            "budget_ms": 5000,
+            "timeout_seconds": 30
+        }])
+    );
+
+    // Probe-only budget/timeout edit preserves contract and requires a cause on v2+.
+    repo.arc(&repo.root)
+        .args(["brief", "probe-bounds", "--probe-budget", "smoke=2.5s"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("requires at least one cause"));
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        "probe-bounds",
+        "--probe-budget",
+        "smoke=2.5s",
+        "--probe-timeout",
+        "smoke=15s",
+        "--cause-note",
+        "tighten probe bounds",
+    ]));
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["brief", "probe-bounds", "--json"]),
+    );
+    assert_eq!(json["brief"]["body"], "Contract body\n");
+    assert_eq!(
+        json["brief"]["acceptance_probes"],
+        serde_json::json!([{
+            "name": "smoke",
+            "command": "test -f marker.txt",
+            "budget_ms": 2500,
+            "timeout_seconds": 15
+        }])
+    );
+
+    // Validation refusals leave brief version unchanged.
+    for flags in [
+        vec!["--probe-budget", "unknown=5s"],
+        vec!["--probe-timeout", "unknown=10s"],
+        vec!["--probe-budget", "smoke=0s"],
+        vec!["--probe-timeout", "smoke=0s"],
+        vec!["--probe-budget", "smoke=-1s"],
+        vec!["--probe-timeout", "smoke=500ms"],
+        vec!["--probe-budget", "5s"], // bare duration with 0 --probe flags
+        vec!["--probe-timeout", "10s"],
+        vec![
+            "--probe",
+            "a=true",
+            "--probe",
+            "b=false",
+            "--probe-budget",
+            "5s", // bare duration with >1 --probe flags
+        ],
+        vec![
+            "--probe",
+            "a=true",
+            "--probe-budget",
+            "5s",
+            "--probe-budget",
+            "a=3s", // duplicate budget
+        ],
+        vec![
+            "--probe",
+            "a=true",
+            "--probe-timeout",
+            "10s",
+            "--probe-timeout",
+            "a=20s", // duplicate timeout
+        ],
+        vec!["--withdraw-probe", "smoke", "--probe-budget", "smoke=1s"],
+        vec!["--probes-json", "[]", "--probe-budget", "smoke=1s"],
+        vec!["--probes-json", "[]", "--probe-timeout", "smoke=10s"],
+        vec![
+            "--probes-json",
+            r#"[{"name":"smoke","command":"true","budget":"0s"}]"#,
+        ],
+        vec![
+            "--probes-json",
+            r#"[{"name":"smoke","command":"true","timeout":"0s"}]"#,
+        ],
+    ] {
+        repo.arc(&repo.root)
+            .args(["brief", "probe-bounds", "--cause-note", "bad edit"])
+            .args(flags)
+            .assert()
+            .failure();
+    }
+
+    // --probes-json accepts string durations and numeric ms/seconds.
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        "probe-bounds",
+        "--cause-note",
+        "json bounds",
+        "--probes-json",
+        r#"[
+            {"name":"from-strings","command":"true","budget":"1.5s","timeout":"45s"},
+            {"name":"from-numbers","command":"false","budget_ms":750,"timeout_seconds":20},
+            {"name":"unbounded","command":"true"}
+        ]"#,
+    ]));
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["brief", "probe-bounds", "--json"]),
+    );
+    assert_eq!(
+        json["brief"]["acceptance_probes"],
+        serde_json::json!([
+            {"name": "from-strings", "command": "true", "budget_ms": 1500, "timeout_seconds": 45},
+            {"name": "from-numbers", "command": "false", "budget_ms": 750, "timeout_seconds": 20},
+            {"name": "unbounded", "command": "true"}
+        ])
+    );
+    let text = stdout(repo.arc(&repo.root).args(["brief", "probe-bounds"]));
+    assert!(
+        text.contains("acceptance-probe: from-strings = true (budget 1.5s, timeout 45s)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("acceptance-probe: unbounded = true\n"),
+        "{text}"
+    );
+
+    // Probe-only budget/timeout edit refuses when no preceding brief exists.
+    begin(&repo, "no-prior-brief");
+    for flags in [
+        vec!["--probe-budget", "smoke=5s"],
+        vec!["--probe-timeout", "smoke=10s"],
+    ] {
+        repo.arc(&repo.root)
+            .args(["brief", "no-prior-brief"])
+            .args(flags)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("require a preceding brief"));
+    }
+}

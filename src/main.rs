@@ -965,8 +965,10 @@ enum Cmd {
         #[arg(long)]
         plan_slice: Option<String>,
         /// Named acceptance probes bound to this brief: a JSON array inline, a
-        /// path to one, or '-' for stdin. Replaces the complete probe array;
-        /// without a body or scaffold, preserves the preceding contract
+        /// path to one, or '-' for stdin. Entries require `name` and `command`
+        /// and accept optional `budget` / `budget_ms` and `timeout` /
+        /// `timeout_seconds`. Replaces the complete probe array; without a body
+        /// or scaffold, preserves the preceding contract
         #[arg(long)]
         probes_json: Option<String>,
         /// Add or update a named acceptance probe (repeatable NAME=COMMAND).
@@ -980,6 +982,18 @@ enum Cmd {
         /// Without a body or scaffold, preserves the preceding contract
         #[arg(long, conflicts_with = "probes_json")]
         withdraw_probe: Vec<String>,
+        /// Command wall-time budget for a named probe (repeatable
+        /// NAME=DURATION, or bare DURATION when one --probe is passed; ms, s,
+        /// m, or h). Mutually exclusive with --probes-json. Without a body or
+        /// scaffold, preserves the preceding contract
+        #[arg(long, conflicts_with = "probes_json", value_name = "NAME=DURATION")]
+        probe_budget: Vec<String>,
+        /// Execution timeout for a named probe (repeatable NAME=DURATION, or
+        /// bare DURATION when one --probe is passed; s, m, or h). Mutually
+        /// exclusive with --probes-json. Without a body or scaffold, preserves
+        /// the preceding contract
+        #[arg(long, conflicts_with = "probes_json", value_name = "NAME=DURATION")]
+        probe_timeout: Vec<String>,
         /// Earlier ledger fact that caused this version (repeatable):
         /// finding:<id>, verdict:<event> naming a changes-requested verdict,
         /// blocked-on:<event>, or forge:<observation>:<generation>, each on this change.
@@ -7536,6 +7550,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             probes_json,
             probe,
             withdraw_probe,
+            probe_budget,
+            probe_timeout,
             caused_by,
             cause_note,
             must_read,
@@ -7556,6 +7572,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 probes_json,
                 probe,
                 withdraw_probe,
+                probe_budget,
+                probe_timeout,
                 caused_by,
                 cause_note,
                 must_read,

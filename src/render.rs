@@ -747,7 +747,13 @@ pub fn markdown(
         if !brief.acceptance_probes.is_empty() {
             let _ = writeln!(w, "- Acceptance probes:");
             for probe in &brief.acceptance_probes {
-                let _ = writeln!(w, "  - `{}`: `{}`", probe.name, probe.command);
+                let _ = writeln!(
+                    w,
+                    "  - `{}`: `{}`{}",
+                    probe.name,
+                    probe.command,
+                    probe.bounds_suffix()
+                );
             }
             let _ = writeln!(w);
         }
@@ -1020,14 +1026,28 @@ pub fn markdown(
     if !report.probes.is_empty() {
         let _ = writeln!(w, "\n## Acceptance probes\n");
         for probe in &report.probes {
+            let bounds = probe_bounds_suffix(probe.budget_ms, probe.timeout_seconds);
+            let baseline = probe_phase_detail(
+                &probe.baseline_result,
+                probe.baseline_run_ms,
+                probe.baseline_timed_out,
+                probe.baseline_budget.as_ref(),
+            );
+            let final_detail = probe_phase_detail(
+                &probe.final_result,
+                probe.final_run_ms,
+                probe.final_timed_out,
+                probe.final_budget.as_ref(),
+            );
             let _ = writeln!(
                 w,
-                "- `{}` (brief v{}): baseline {} at `{}`; final {} at `{}` — {}",
+                "- `{}` (brief v{}){}: baseline {} at `{}`; final {} at `{}` — {}",
                 probe.name,
                 probe.brief_version,
-                probe.baseline_result,
+                bounds,
+                baseline,
                 probe.baseline_revision,
-                probe.final_result,
+                final_detail,
                 probe.final_revision,
                 if probe.discriminating_at_head {
                     "discriminating at head"
@@ -1812,11 +1832,7 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                         );
                         continue;
                     }
-                    let _ = writeln!(
-                        out,
-                        "  - Probe `{}` needs Fail at `{}` and Pass at `{}`",
-                        probe.name, probe.baseline_revision, probe.final_revision
-                    );
+                    let _ = writeln!(out, "  - {}", probe_blocker_line(probe, true));
                 }
             }
             Blocker::HoldActive => {
@@ -1923,10 +1939,19 @@ pub fn next_step(report: &StatusReport) -> String {
         ("verify_against", target) => format!("arc verify {change} --against {target}"),
         ("run_probe", name) => match report.probes.iter().find(|probe| probe.name == name) {
             Some(probe) if probe.undischargeable => undischargeable_probe_step(report, probe),
-            Some(probe) if probe.baseline_result != "fail" => format!(
-                "with {} checked out in the change's worktree: arc verify {change} --probe {name} --probe-phase baseline",
-                probe.baseline_revision
-            ),
+            Some(probe)
+                if probe.baseline_result != "fail"
+                    || probe.baseline_timed_out
+                    || probe
+                        .baseline_budget
+                        .as_ref()
+                        .is_some_and(|budget| !budget.accepted()) =>
+            {
+                format!(
+                    "with {} checked out in the change's worktree: arc verify {change} --probe {name} --probe-phase baseline",
+                    probe.baseline_revision
+                )
+            }
             _ => format!("arc verify {change} --probe {name}"),
         },
         ("declare_debt", _) => {
@@ -2053,6 +2078,8 @@ fn redeclared_probes(report: &StatusReport) -> String {
         .map(|probe| crate::model::AcceptanceProbe {
             name: probe.name.clone(),
             command: probe.command.clone(),
+            budget_ms: probe.declared_budget_ms,
+            timeout_seconds: probe.declared_timeout_seconds,
         })
         .collect();
     let json = serde_json::to_string(&probes).unwrap_or_default();
@@ -2429,6 +2456,158 @@ fn undischargeable_reason(probe: &crate::status::ProbeStatus) -> &'static str {
     } else {
         "its brief's base is the head under review, so no run produces both a Fail and a Pass"
     }
+}
+
+fn probe_bounds_suffix(budget_ms: Option<u64>, timeout_seconds: Option<u64>) -> String {
+    let mut parts = Vec::new();
+    if let Some(ms) = budget_ms {
+        parts.push(format!("budget {}", crate::gate_budget::duration(ms)));
+    }
+    if let Some(seconds) = timeout_seconds {
+        parts.push(format!(
+            "timeout {}",
+            crate::commands::format_duration(seconds)
+        ));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join(", "))
+    }
+}
+
+fn probe_phase_detail(
+    result: &str,
+    run_ms: Option<u64>,
+    timed_out: bool,
+    budget: Option<&crate::gate_budget::BudgetJudgement>,
+) -> String {
+    if timed_out {
+        return match run_ms {
+            Some(ms) => format!(
+                "{result} (timed out, ran {})",
+                crate::gate_budget::duration(ms)
+            ),
+            None => format!("{result} (timed out)"),
+        };
+    }
+    match budget {
+        Some(judgement) => match judgement.verdict {
+            crate::gate_budget::BudgetVerdict::OverBudget => {
+                let ran = judgement
+                    .run_ms
+                    .or(run_ms)
+                    .map(crate::gate_budget::duration)
+                    .unwrap_or_else(|| "?".into());
+                let limit = judgement
+                    .budget_ms
+                    .map(crate::gate_budget::duration)
+                    .unwrap_or_else(|| "?".into());
+                format!("{result} (over budget, ran {ran} of {limit})")
+            }
+            crate::gate_budget::BudgetVerdict::Unmeasured => {
+                let limit = judgement
+                    .budget_ms
+                    .map(crate::gate_budget::duration)
+                    .unwrap_or_else(|| "?".into());
+                format!("{result} (unmeasured for budget {limit})")
+            }
+            crate::gate_budget::BudgetVerdict::Excused => {
+                let ran = judgement
+                    .run_ms
+                    .or(run_ms)
+                    .map(crate::gate_budget::duration)
+                    .unwrap_or_else(|| "?".into());
+                let note = crate::gate_budget::acceptance_line(judgement)
+                    .unwrap_or_else(|| "accepted over budget".into());
+                format!("{result} ({ran}; {note})")
+            }
+            _ => match run_ms {
+                Some(ms) => format!("{result} ({})", crate::gate_budget::duration(ms)),
+                None => result.to_string(),
+            },
+        },
+        None => match run_ms {
+            Some(ms) => format!("{result} ({})", crate::gate_budget::duration(ms)),
+            None => result.to_string(),
+        },
+    }
+}
+
+fn probe_budget_failure(
+    phase: &str,
+    judgement: Option<&crate::gate_budget::BudgetJudgement>,
+) -> Option<String> {
+    let judgement = judgement?;
+    if judgement.accepted() {
+        return None;
+    }
+    let limit = judgement
+        .budget_ms
+        .map(crate::gate_budget::duration)
+        .unwrap_or_else(|| "?".into());
+    Some(match judgement.verdict {
+        crate::gate_budget::BudgetVerdict::OverBudget => {
+            let ran = judgement
+                .run_ms
+                .map(crate::gate_budget::duration)
+                .unwrap_or_else(|| "?".into());
+            format!("{phase} over budget (ran {ran} of {limit})")
+        }
+        crate::gate_budget::BudgetVerdict::Unmeasured => {
+            format!("{phase} unmeasured for budget {limit}")
+        }
+        _ => format!("{phase} budget refused"),
+    })
+}
+
+fn probe_blocker_line(probe: &crate::status::ProbeStatus, capitalized: bool) -> String {
+    let label = if capitalized { "Probe" } else { "probe" };
+    let mut specific_issues = Vec::new();
+    if probe.baseline_timed_out {
+        specific_issues.push(format!(
+            "baseline timed out at `{}`",
+            probe.baseline_revision
+        ));
+    } else if probe.baseline_result == "fail" {
+        if let Some(reason) = probe_budget_failure("baseline", probe.baseline_budget.as_ref()) {
+            specific_issues.push(reason);
+        }
+    }
+    if probe.final_timed_out {
+        specific_issues.push(format!("final timed out at `{}`", probe.final_revision));
+    } else if probe.final_result == "pass" {
+        if let Some(reason) = probe_budget_failure("final", probe.final_budget.as_ref()) {
+            specific_issues.push(reason);
+        }
+    }
+    if specific_issues.is_empty() {
+        return format!(
+            "{label} `{}` needs {} at `{}` and {} at `{}`",
+            probe.name,
+            if capitalized { "Fail" } else { "fail" },
+            probe.baseline_revision,
+            if capitalized { "Pass" } else { "pass" },
+            probe.final_revision
+        );
+    }
+    let mut parts = Vec::new();
+    if probe.baseline_result != "fail" && !probe.baseline_timed_out {
+        parts.push(format!(
+            "needs {} at `{}`",
+            if capitalized { "Fail" } else { "fail" },
+            probe.baseline_revision
+        ));
+    }
+    if probe.final_result != "pass" && !probe.final_timed_out {
+        parts.push(format!(
+            "needs {} at `{}`",
+            if capitalized { "Pass" } else { "pass" },
+            probe.final_revision
+        ));
+    }
+    parts.extend(specific_issues);
+    format!("{label} `{}`: {}", probe.name, parts.join("; "))
 }
 
 /// Flatten stored free text into one line, for surfaces whose structure a
@@ -3483,10 +3662,7 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
                         undischargeable_reason(probe)
                     );
                 }
-                format!(
-                    "probe `{}` needs fail at `{}` and pass at `{}`",
-                    probe.name, probe.baseline_revision, probe.final_revision
-                )
+                probe_blocker_line(probe, false)
             })
             .collect::<Vec<_>>()
             .join("\n"),

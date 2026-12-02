@@ -404,6 +404,28 @@ pub struct ProbeStatus {
     /// `arc-status/6`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub undischargeable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub budget_sources: Vec<crate::gate_budget::BudgetSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_run_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_budget: Option<crate::gate_budget::BudgetJudgement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_run_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_budget: Option<crate::gate_budget::BudgetJudgement>,
+    #[serde(skip)]
+    pub declared_budget_ms: Option<u64>,
+    #[serde(skip)]
+    pub declared_timeout_seconds: Option<u64>,
+    #[serde(skip)]
+    pub baseline_timed_out: bool,
+    #[serde(skip)]
+    pub final_timed_out: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -2970,6 +2992,32 @@ fn build_report(
                             brief.base_revision.as_deref(),
                             &patchset.head,
                         );
+                        let bounds = gates.effective_probe_bounds(probe);
+                        let baseline_budget = baseline.and_then(|entry| {
+                            bounds.budget_ms.map(|_| {
+                                crate::gate_budget::judge(
+                                    bounds.budget_ms,
+                                    &bounds.budget_sources,
+                                    None,
+                                    &entry.timing,
+                                )
+                            })
+                        });
+                        let final_budget = final_evidence.and_then(|entry| {
+                            bounds.budget_ms.map(|_| {
+                                crate::gate_budget::judge(
+                                    bounds.budget_ms,
+                                    &bounds.budget_sources,
+                                    None,
+                                    &entry.timing,
+                                )
+                            })
+                        });
+                        let baseline_budget_ok =
+                            baseline_budget.as_ref().is_none_or(|b| b.accepted());
+                        let final_budget_ok = final_budget.as_ref().is_none_or(|b| b.accepted());
+                        let baseline_timed_out = baseline.is_some_and(|entry| entry.timed_out);
+                        let final_timed_out = final_evidence.is_some_and(|entry| entry.timed_out);
                         ProbeStatus {
                             name: probe.name.clone(),
                             command: probe.command.clone(),
@@ -2988,10 +3036,26 @@ fn build_report(
                             // contradictory evidence, not a discharged probe,
                             // so an undischargeable probe is never green.
                             discriminating_at_head: !undischargeable
-                                && baseline.is_some_and(|entry| entry.result == VerifyResult::Fail)
-                                && final_evidence
-                                    .is_some_and(|entry| entry.result == VerifyResult::Pass),
+                                && baseline.is_some_and(|entry| {
+                                    entry.result == VerifyResult::Fail && !entry.timed_out
+                                })
+                                && baseline_budget_ok
+                                && final_evidence.is_some_and(|entry| {
+                                    entry.result == VerifyResult::Pass && !entry.timed_out
+                                })
+                                && final_budget_ok,
                             undischargeable,
+                            budget_ms: bounds.budget_ms,
+                            budget_sources: bounds.budget_sources,
+                            timeout_seconds: bounds.timeout_seconds,
+                            baseline_run_ms: baseline.and_then(|entry| entry.timing.run_ms),
+                            baseline_budget,
+                            final_run_ms: final_evidence.and_then(|entry| entry.timing.run_ms),
+                            final_budget,
+                            declared_budget_ms: probe.budget_ms,
+                            declared_timeout_seconds: probe.timeout_seconds,
+                            baseline_timed_out,
+                            final_timed_out,
                         }
                     })
                     .collect::<Vec<_>>(),

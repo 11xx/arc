@@ -52,6 +52,8 @@ pub struct GatesFile {
     pub dangerous: Vec<String>,
     #[serde(default)]
     pub budget: Option<crate::gate_budget::BudgetRules>,
+    #[serde(default)]
+    pub probes: Option<ProbeDefaults>,
     #[serde(skip)]
     pub landing_budget_ms: Option<u64>,
     /// The budget suspensions in force for judgements made with these
@@ -73,6 +75,17 @@ pub struct GatesFile {
     pub conflicts: Vec<GateConflict>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeDefaults {
+    #[serde(default, deserialize_with = "crate::gate_budget::deserialize_ms")]
+    pub budget: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_timeout")]
+    pub timeout: Option<u64>,
+    #[serde(skip)]
+    pub budget_sources: Vec<crate::gate_budget::BudgetSource>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GateDeclarations {
@@ -80,6 +93,7 @@ struct GateDeclarations {
     #[serde(default)]
     selection: PathSelection,
     budget: Option<BudgetDeclaration>,
+    probes: Option<ProbeDefaults>,
     #[serde(default)]
     gates: BTreeMap<String, Gate>,
 }
@@ -92,6 +106,7 @@ struct OperatorGateDeclarations {
     #[serde(default)]
     selection: PathSelection,
     budget: Option<BudgetDeclaration>,
+    probes: Option<ProbeDefaults>,
     #[serde(default)]
     gates: BTreeMap<String, Gate>,
 }
@@ -135,6 +150,7 @@ impl From<GateDeclarations> for GatesFile {
             confine: declared.confine,
             gates: declared.gates,
             budget,
+            probes: declared.probes,
             landing_budget_ms,
             ..Default::default()
         }
@@ -151,6 +167,7 @@ impl From<OperatorGateDeclarations> for GatesFile {
             confine: declared.confine,
             gates: declared.gates,
             budget,
+            probes: declared.probes,
             landing_budget_ms,
             ..Default::default()
         }
@@ -729,7 +746,8 @@ const OPERATOR_SOURCE: &str = "<git-common-dir>/arc/operator-policy.toml";
 
 /// Parse the gate portion of an operator-policy document, ignoring non-gate
 /// top-level tables (`[policy]`, `[danger]`, etc.) while still rejecting
-/// unknown fields inside `[gates.*]`, `[budget]`, `[selection]`, and `[confine]`.
+/// unknown fields inside `[gates.*]`, `[budget]`, `[probes]`, `[selection]`,
+/// and `[confine]`.
 pub fn parse_operator_text(text: &str) -> Result<GatesFile> {
     toml::from_str::<OperatorGateDeclarations>(text)
         .map(GatesFile::from)
@@ -808,6 +826,7 @@ fn layered(repo: &Path, project: Option<(String, String)>) -> Result<GatesFile> 
             .chain(layer.landing_budget_ms)
             .min();
         crate::gate_budget::merge_rules(&mut merged.budget, layer.budget.take());
+        crate::gate_budget::merge_probes(&mut merged.probes, layer.probes.take());
 
         if source == PROJECT_SOURCE {
             merged.selection.base_passes = layer.selection.base_passes;
@@ -1148,6 +1167,7 @@ impl GatesFile {
             self.concurrent_measurement = own.concurrent_measurement;
         }
         crate::gate_budget::merge_rules(&mut self.budget, own.budget);
+        crate::gate_budget::merge_probes(&mut self.probes, own.probes);
         let mut divergences = Vec::new();
         for (name, gate) in own.gates {
             match self.gates.get_mut(&name) {
@@ -1702,6 +1722,113 @@ mod tests {
             });
         let inv_b = declaration_identity(&inv.gates["unit"]);
         assert_ne!(inv_a, inv_b);
+    }
+
+    #[test]
+    fn probes_table_parses_refuses_unknown_fields_and_layers_by_minimum() {
+        let mut target = declared(
+            "[probes]\nbudget = \"5s\"\ntimeout = \"30s\"\n[gates.unit]\ncommand = \"true\"\n",
+        );
+        target.name_budget_sources("target");
+        assert!(!target.has_budgets());
+        assert!(target.budget_errors().is_empty());
+        assert_eq!(target.probes.as_ref().unwrap().budget, Some(5_000));
+        assert_eq!(target.probes.as_ref().unwrap().timeout, Some(30));
+
+        // Unknown fields in [probes] are rejected in both project and operator declarations.
+        assert!(toml::from_str::<GatesFile>("[probes]\nunknown = \"1s\"\n").is_err());
+        assert!(parse_operator_text(
+            "[policy]\nforbid_self_approval = true\n[probes]\nunknown = \"1s\"\n"
+        )
+        .is_err());
+        assert!(toml::from_str::<GatesFile>("[probes]\nbudget = \"0s\"\n").is_err());
+        assert!(toml::from_str::<GatesFile>("[probes]\ntimeout = \"0s\"\n").is_err());
+
+        // Operator policy accepts [probes] alongside policy tables.
+        let mut operator = parse_operator_text(
+            "[policy]\nforbid_self_approval = true\n[probes]\nbudget = \"2.5s\"\ntimeout = \"45s\"\n",
+        )
+        .unwrap();
+        operator.name_budget_sources("operator");
+        assert_eq!(operator.probes.as_ref().unwrap().budget, Some(2_500));
+        assert_eq!(operator.probes.as_ref().unwrap().timeout, Some(45));
+
+        // Layering takes the minimum of budget and timeout; absence never loosens.
+        target.owe_also(operator, "target", "operator");
+        assert_eq!(target.probes.as_ref().unwrap().budget, Some(2_500));
+        assert_eq!(target.probes.as_ref().unwrap().timeout, Some(30));
+        assert_eq!(target.probes.as_ref().unwrap().budget_sources.len(), 2);
+
+        let mut looser_change = declared("[probes]\nbudget = \"10s\"\ntimeout = \"60s\"\n");
+        looser_change.name_budget_sources("change");
+        target.owe_also(looser_change, "target", "change");
+        assert_eq!(target.probes.as_ref().unwrap().budget, Some(2_500));
+        assert_eq!(target.probes.as_ref().unwrap().timeout, Some(30));
+
+        let absent = declared("[gates.unit]\ncommand = \"true\"\n");
+        target.owe_also(absent, "target", "absent");
+        assert_eq!(target.probes.as_ref().unwrap().budget, Some(2_500));
+        assert_eq!(target.probes.as_ref().unwrap().timeout, Some(30));
+
+        let mut tighter_change = declared("[probes]\nbudget = \"1s\"\ntimeout = \"10s\"\n");
+        tighter_change.name_budget_sources("tight");
+        target.owe_also(tighter_change, "target", "tight");
+        assert_eq!(target.probes.as_ref().unwrap().budget, Some(1_000));
+        assert_eq!(target.probes.as_ref().unwrap().timeout, Some(10));
+
+        // [probes] stays separate from [budget] total validation.
+        let with_total = declared(
+            "[budget]\ntotal = \"10s\"\n[probes]\nbudget = \"8s\"\n[gates.unit]\ncommand = \"true\"\nbudget = \"10s\"\n",
+        );
+        assert!(with_total.budget_errors().is_empty());
+
+        // Brief probe bounds combine by minimum and record "brief" provenance.
+        let looser_brief = crate::model::AcceptanceProbe {
+            name: "p".into(),
+            command: "true".into(),
+            budget_ms: Some(4_000),
+            timeout_seconds: Some(20),
+        };
+        let bounds = target.effective_probe_bounds(&looser_brief);
+        assert_eq!(bounds.budget_ms, Some(1_000));
+        assert_eq!(bounds.timeout_seconds, Some(10));
+        assert!(bounds
+            .budget_sources
+            .iter()
+            .any(|s| s.source == "brief" && s.milliseconds == 4_000));
+
+        let tighter_brief = crate::model::AcceptanceProbe {
+            name: "p".into(),
+            command: "true".into(),
+            budget_ms: Some(500),
+            timeout_seconds: Some(5),
+        };
+        let bounds = target.effective_probe_bounds(&tighter_brief);
+        assert_eq!(bounds.budget_ms, Some(500));
+        assert_eq!(bounds.timeout_seconds, Some(5));
+
+        // Project and operator files layer by minimum through `layered`.
+        let dir = tempfile::tempdir().unwrap();
+        crate::gitio::git(dir.path(), &["init"]).unwrap();
+        let operator_path = crate::policy::operator_path(dir.path()).unwrap();
+        fs::create_dir_all(operator_path.parent().unwrap()).unwrap();
+        fs::write(
+            &operator_path,
+            "[probes]\nbudget = \"2s\"\ntimeout = \"60s\"\n",
+        )
+        .unwrap();
+        let merged = layered(
+            dir.path(),
+            Some((
+                PROJECT_SOURCE.into(),
+                "[probes]\nbudget = \"4s\"\ntimeout = \"20s\"\n".into(),
+            )),
+        )
+        .unwrap();
+        let probes = merged.probes.as_ref().unwrap();
+        assert_eq!(probes.budget, Some(2_000));
+        assert_eq!(probes.timeout, Some(20));
+        assert_eq!(probes.budget_sources.len(), 2);
     }
 }
 

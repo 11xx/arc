@@ -536,29 +536,47 @@ fn verify_with_landing(
             _ => None,
         };
         let command_cwd = scratch.as_deref().unwrap_or(&run_ctx.cwd);
-        let result = record_verification_at(
+        let probe_bounds = declared
+            .as_ref()
+            .map(|d| d.gates.effective_probe_bounds(declaration))
+            .unwrap_or_else(|| gates::GatesFile::default().effective_probe_bounds(declaration));
+        let probe_budget = probe_bounds
+            .budget_ms
+            .map(|budget_ms| crate::gate_budget::Declared {
+                budget_ms: Some(budget_ms),
+                sources: probe_bounds.budget_sources.clone(),
+                suspension: None,
+            });
+        let probe_ref = ProbeEvidenceRef {
+            brief_event_id: brief.event_id.clone(),
+            name: declaration.name.clone(),
+            phase,
+        };
+        let probe_work_declaration = crate::gate_work::probe_declaration_identity(
+            &probe_ref,
+            &declaration.command,
+            probe_bounds.timeout_seconds,
+            confinement.as_ref(),
+        );
+        let result = record_verification_outcome_at(
             ctx,
             command_cwd,
             &store,
             &change_id,
             VerificationInput {
-                work_declaration: None,
+                work_declaration: Some(probe_work_declaration),
                 confine: confinement.clone(),
                 timings: None,
                 declaration: None,
-                budget: None,
+                budget: probe_budget,
                 exclusive: None,
                 env: Default::default(),
                 preparation_ms: 0,
                 run_id: None,
-                probe: Some(ProbeEvidenceRef {
-                    brief_event_id: brief.event_id.clone(),
-                    name: declaration.name.clone(),
-                    phase,
-                }),
+                probe: Some(probe_ref),
                 gate: None,
                 command: declaration.command.clone(),
-                timeout_seconds: None,
+                timeout_seconds: probe_bounds.timeout_seconds,
                 attested_result,
                 tested_revision,
                 execution_host,
@@ -580,13 +598,14 @@ fn verify_with_landing(
                 );
             }
         }
-        let code = result?;
-        let observed = if code == 0 {
-            VerifyResult::Pass
-        } else {
-            VerifyResult::Fail
-        };
-        return Ok(if observed == expected { 0 } else { 1 });
+        let outcome = result?;
+        return Ok(
+            if outcome.result == expected && !outcome.timed_out && outcome.budget_accepted {
+                0
+            } else {
+                1
+            },
+        );
     }
     // Evidence for a merge is counted at its tree rather than at the change's
     // head, so the head check below is not the question this path answers.
@@ -4434,9 +4453,7 @@ fn attach_work_reference(
                 revision: Some(item.revision.clone()),
                 clean: item.worktree_dirty == Some(false),
                 unmoved: !item.tree_moved,
-                parallel_probe: item.parallel_batch
-                    || item.worktree_dirty.is_none()
-                    || item.probe.is_some(),
+                parallel_probe: item.parallel_batch || item.worktree_dirty.is_none(),
             })
         });
         references.attach(
@@ -4458,22 +4475,35 @@ fn attach_work_reference(
     Ok(())
 }
 
+struct RecordedOutcome {
+    result: VerifyResult,
+    budget_accepted: bool,
+    timed_out: bool,
+}
+
 fn record_verification(
     ctx: &Ctx,
     store: &Store,
     change_id: &str,
     input: VerificationInput,
 ) -> Result<i32> {
-    record_verification_at(ctx, &ctx.cwd, store, change_id, input)
+    let outcome = record_verification_outcome_at(ctx, &ctx.cwd, store, change_id, input)?;
+    Ok(
+        if outcome.result == VerifyResult::Pass && outcome.budget_accepted {
+            0
+        } else {
+            1
+        },
+    )
 }
 
-fn record_verification_at(
+fn record_verification_outcome_at(
     ctx: &Ctx,
     command_cwd: &Path,
     store: &Store,
     change_id: &str,
     input: VerificationInput,
-) -> Result<i32> {
+) -> Result<RecordedOutcome> {
     if input.budget.as_ref().is_some_and(|b| b.budget_ms.is_some()) {
         store.adopt_budgets()?;
     }
@@ -4555,17 +4585,20 @@ fn record_verification_at(
     completed.display_budget = budget.clone();
     let accepted = budget.as_ref().is_none_or(|b| b.accepted());
     if let Some(reason) = budget.and_then(|b| b.reason(&completed.timing, &completed.hostname)) {
-        println!(
-            "gate {}: {reason}",
-            completed.gate.as_deref().unwrap_or("command")
-        );
+        let subject = match (&completed.gate, &completed.probe) {
+            (Some(gate), _) => format!("gate {gate}"),
+            (None, Some(probe)) => format!("probe {}", probe.name),
+            (None, None) => "gate command".to_string(),
+        };
+        println!("{subject}: {reason}");
     }
     let result = completed.result;
+    let timed_out = completed.timed_out;
     append_verifications(ctx, store, change_id, vec![completed])?;
-    Ok(if result == VerifyResult::Pass && accepted {
-        0
-    } else {
-        1
+    Ok(RecordedOutcome {
+        result,
+        budget_accepted: accepted,
+        timed_out,
     })
 }
 
@@ -4680,9 +4713,12 @@ fn execute_verification(
         timing.execution_limit_origin = origin;
     }
     if timing.instructions.is_some() {
-        if let (Some(gate), Some(declaration)) = (&gate, work_declaration) {
+        let subject_key = gate
+            .clone()
+            .or_else(|| probe.as_ref().map(crate::gate_work::probe_work_key));
+        if let (Some(subject_key), Some(declaration)) = (subject_key, work_declaration) {
             timing.work_identity = Some(Box::new(crate::gate_work::Identity::new(
-                gate.clone(),
+                subject_key,
                 declaration,
                 hostname.clone(),
                 &timing,
@@ -4749,9 +4785,10 @@ fn append_verifications(
 }
 
 fn observed_result(item: &CompletedVerification) -> String {
-    let subject = match &item.gate {
-        Some(gate) => format!("gate {gate}"),
-        None => format!("command {}", item.command),
+    let subject = match (&item.gate, &item.probe) {
+        (Some(gate), _) => format!("gate {gate}"),
+        (None, Some(probe)) => format!("probe {}", probe.name),
+        (None, None) => format!("command {}", item.command),
     };
     let exit = item
         .exit_code
@@ -4780,13 +4817,18 @@ fn record_verifications(
         let result = item.result;
         let revision = item.revision.clone();
         let attested = item.attested;
+        let budget_applies_to_outcome = !item.timed_out
+            && match &item.probe {
+                Some(probe) if probe.phase == ProbePhase::Baseline => result == VerifyResult::Fail,
+                _ => result == VerifyResult::Pass,
+            };
         let budget_marker = match item
             .display_budget
             .as_deref()
             .or(item.timing.budget_at_run.as_deref())
         {
             Some(budget)
-                if result == VerifyResult::Pass
+                if budget_applies_to_outcome
                     && budget.verdict == crate::gate_budget::BudgetVerdict::OverBudget =>
             {
                 format!(
@@ -4795,7 +4837,7 @@ fn record_verifications(
                     crate::gate_budget::duration(budget.budget_ms.expect("declared budget"))
                 )
             }
-            Some(budget) if result == VerifyResult::Pass => {
+            Some(budget) if budget_applies_to_outcome => {
                 crate::gate_budget::acceptance_line(budget)
                     .map(|line| format!(" ({line})"))
                     .unwrap_or_default()
@@ -4812,6 +4854,8 @@ fn record_verifications(
                         .rev()
                         .filter(|e| {
                             e.gate == item.gate
+                                && e.probe.as_ref().map(|p| (&p.name, p.phase))
+                                    == item.probe.as_ref().map(|p| (&p.name, p.phase))
                                 && e.delta.is_none()
                                 && !e.attested
                                 && e.result != VerifyResult::NotAdmitted
@@ -4828,9 +4872,13 @@ fn record_verifications(
             recent.sort_unstable();
             if let Some(median) = recent.get(recent.len().saturating_sub(1) / 2) {
                 if u128::from(*median) * 100 > u128::from(budget) * 80 {
+                    let subject = match (&item.gate, &item.probe) {
+                        (Some(gate), _) => format!("gate {gate}"),
+                        (None, Some(probe)) => format!("probe {}", probe.name),
+                        (None, None) => "gate command".to_string(),
+                    };
                     eprintln!(
-                        "gate {}: recent command median {} exceeds 80% of budget {}",
-                        item.gate.as_deref().unwrap_or("command"),
+                        "{subject}: recent command median {} exceeds 80% of budget {}",
                         crate::gate_budget::duration(*median),
                         crate::gate_budget::duration(budget)
                     );

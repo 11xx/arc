@@ -6889,3 +6889,564 @@ fn an_interrupted_verify_stops_its_gate_and_records_nothing() {
         assert!(events.trim().is_empty(), "recorded: {events}");
     }
 }
+
+#[test]
+fn probe_cost_bounds_minimum_of_sources_and_over_budget_non_discharge() {
+    let repo = Repo::new();
+    // Declare a project-level [probes] cap alongside an unbudgeted gate so we
+    // also confirm [probes] does not interfere with gate budget validation.
+    repo.redeclare_gates("[probes]\nbudget = \"1s\"\n[gates.unit]\ncommand = \"true\"\n");
+
+    let change_id = opened_change_id(&stdout(
+        repo.arc(&repo.root).args(["begin", "probe-cost-cap"]),
+    ));
+    let worktree = repo.home.join(".worktrees/repo-probe-cost-cap");
+
+    // Brief tries to declare a looser 2s budget; project's 1s cap must win.
+    stdout(
+        repo.arc(&worktree)
+            .args([
+                "brief",
+                &change_id,
+                "--body-file",
+                "-",
+                "--probe",
+                "marker=test -f probe-marker.txt",
+                "--probe-budget",
+                "2s",
+            ])
+            .write_stdin("Probe cost cap contract\n"),
+    );
+
+    repo.commit(
+        &worktree,
+        "probe-marker.txt",
+        "present\n",
+        "feat: satisfy probe",
+    );
+    stdout(repo.arc(&worktree).args(["snapshot", &change_id]));
+    stdout(repo.arc(&worktree).args(["verify", &change_id, "--all"]));
+    stdout(
+        repo.arc(&worktree)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+
+    // Over-budget baseline failure must exit 1 (not masquerade as a valid baseline Fail)
+    // and must not discharge the probe.
+    let baseline_over = repo
+        .arc(&worktree)
+        .env("ARC_TEST_COMMAND_RUN_MS", "1500")
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "marker",
+            "--probe-phase",
+            "baseline",
+        ])
+        .output()
+        .unwrap();
+    let baseline_over_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&baseline_over.stdout),
+        String::from_utf8_lossy(&baseline_over.stderr)
+    );
+    assert_eq!(baseline_over.status.code(), Some(1), "{baseline_over_text}");
+    assert!(
+        baseline_over_text.contains("probe marker: over budget, ran 1.5s of 1s"),
+        "{baseline_over_text}"
+    );
+    assert!(
+        baseline_over_text.contains("Fail (over budget, ran 1.5s of 1s)"),
+        "{baseline_over_text}"
+    );
+
+    // Even with a within-budget final pass, the over-budget baseline blocks check (exit 12).
+    repo.arc(&worktree)
+        .env("ARC_TEST_COMMAND_RUN_MS", "400")
+        .args(["verify", &change_id, "--probe", "marker"])
+        .assert()
+        .success();
+    let check_baseline = repo
+        .arc(&worktree)
+        .args(["check", &change_id])
+        .output()
+        .unwrap();
+    assert_eq!(check_baseline.status.code(), Some(12));
+    let check_baseline_text = String::from_utf8_lossy(&check_baseline.stdout);
+    assert!(
+        check_baseline_text.contains("baseline over budget (ran 1.5s of 1s)"),
+        "{check_baseline_text}"
+    );
+    let status = json_stdout(repo.arc(&worktree).args(["status", &change_id]));
+    assert_eq!(status["probes"][0]["discriminating_at_head"], false);
+    assert_eq!(status["probes"][0]["budget_ms"], 1000);
+    assert_eq!(status["probes"][0]["baseline_run_ms"], 1500);
+    assert_eq!(
+        status["probes"][0]["baseline_budget"]["verdict"],
+        "over-budget"
+    );
+    assert_eq!(status["probes"][0]["final_run_ms"], 400);
+    assert_eq!(
+        status["probes"][0]["final_budget"]["verdict"],
+        "within-budget"
+    );
+    let sources = status["probes"][0]["budget_sources"].as_array().unwrap();
+    assert!(
+        sources
+            .iter()
+            .any(|s| s["source"] == "brief" && s["milliseconds"] == 2000),
+        "{sources:?}"
+    );
+    assert!(
+        sources.iter().any(|s| s["source"]
+            .as_str()
+            .is_some_and(|n| n.contains(".arc/gates.toml"))
+            && s["milliseconds"] == 1000),
+        "{sources:?}"
+    );
+
+    // Re-run baseline within budget, then record an over-budget final run.
+    repo.arc(&worktree)
+        .env("ARC_TEST_COMMAND_RUN_MS", "400")
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "marker",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .success();
+    let final_over = repo
+        .arc(&worktree)
+        .env("ARC_TEST_COMMAND_RUN_MS", "1500")
+        .args(["verify", &change_id, "--probe", "marker"])
+        .output()
+        .unwrap();
+    let final_over_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&final_over.stdout),
+        String::from_utf8_lossy(&final_over.stderr)
+    );
+    assert_eq!(final_over.status.code(), Some(1), "{final_over_text}");
+    assert!(
+        final_over_text.contains("probe marker: over budget, ran 1.5s of 1s"),
+        "{final_over_text}"
+    );
+    assert!(
+        final_over_text.contains("Pass (over budget, ran 1.5s of 1s)"),
+        "{final_over_text}"
+    );
+
+    let check_final = repo
+        .arc(&worktree)
+        .args(["check", &change_id])
+        .output()
+        .unwrap();
+    assert_eq!(check_final.status.code(), Some(12));
+    let check_final_text = String::from_utf8_lossy(&check_final.stdout);
+    assert!(
+        check_final_text.contains("final over budget (ran 1.5s of 1s)"),
+        "{check_final_text}"
+    );
+    let status = json_stdout(repo.arc(&worktree).args(["status", &change_id]));
+    assert_eq!(status["probes"][0]["discriminating_at_head"], false);
+    assert_eq!(status["probes"][0]["final_run_ms"], 1500);
+    assert_eq!(
+        status["probes"][0]["final_budget"]["verdict"],
+        "over-budget"
+    );
+
+    // `arc show` markdown and `--json` surface effective budget and run_ms.
+    let show_md = stdout(repo.arc(&worktree).args(["show", &change_id]));
+    assert!(show_md.contains("[budget 1s]"), "{show_md}");
+    assert!(show_md.contains("0.4s"), "{show_md}");
+    assert!(show_md.contains("over budget, ran 1.5s of 1s"), "{show_md}");
+    let show_json = json_stdout(repo.arc(&worktree).args(["show", &change_id, "--json"]));
+    assert_eq!(show_json["probe_status"][0]["budget_ms"], 1000);
+    assert_eq!(show_json["probe_status"][0]["baseline_run_ms"], 400);
+    assert_eq!(show_json["probe_status"][0]["final_run_ms"], 1500);
+    assert_eq!(
+        show_json["probe_status"][0]["final_budget"]["verdict"],
+        "over-budget"
+    );
+    stdout(
+        repo.arc(&worktree)
+            .args(["metadata", &change_id, "--tag", "probe-tag"]),
+    );
+    let tagged_json =
+        json_stdout(
+            repo.arc(&worktree)
+                .args(["show", "--tag", "probe-tag", "--json"]),
+        );
+    assert_eq!(tagged_json[0]["probe_status"][0]["budget_ms"], 1000);
+    assert_eq!(tagged_json[0]["probe_status"][0]["final_run_ms"], 1500);
+
+    // Brief tightening the cap below the project default (500ms < 1s) takes effect.
+    stdout(repo.arc(&worktree).args([
+        "brief",
+        &change_id,
+        "--probe-budget",
+        "marker=500ms",
+        "--cause-note",
+        "tighten probe cap",
+    ]));
+    stdout(repo.arc(&worktree).args(["snapshot", &change_id]));
+    stdout(repo.arc(&worktree).args(["verify", &change_id, "--all"]));
+    stdout(
+        repo.arc(&worktree)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+    repo.arc(&worktree)
+        .env("ARC_TEST_COMMAND_RUN_MS", "300")
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "marker",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .success();
+    // 600ms fits the 1s project default but exceeds the 500ms brief cap.
+    repo.arc(&worktree)
+        .env("ARC_TEST_COMMAND_RUN_MS", "600")
+        .args(["verify", &change_id, "--probe", "marker"])
+        .assert()
+        .code(1);
+    let status = json_stdout(repo.arc(&worktree).args(["status", &change_id]));
+    assert_eq!(status["probes"][0]["budget_ms"], 500);
+    assert_eq!(status["probes"][0]["discriminating_at_head"], false);
+    assert_eq!(
+        status["probes"][0]["final_budget"]["verdict"],
+        "over-budget"
+    );
+
+    // Passing within 500ms discharges the probe and makes check green.
+    repo.arc(&worktree)
+        .env("ARC_TEST_COMMAND_RUN_MS", "300")
+        .args(["verify", &change_id, "--probe", "marker"])
+        .assert()
+        .success();
+    let status = json_stdout(repo.arc(&worktree).args(["status", &change_id]));
+    assert_eq!(status["probes"][0]["discriminating_at_head"], true);
+    assert_eq!(
+        status["probes"][0]["final_budget"]["verdict"],
+        "within-budget"
+    );
+    repo.arc(&worktree)
+        .args(["check", &change_id])
+        .assert()
+        .success();
+}
+
+#[test]
+fn probe_cost_bounds_busy_host_excuse_discharges_baseline_and_final() {
+    let repo = Repo::new();
+    repo.redeclare_gates("[probes]\nbudget = \"1s\"\n");
+    let change_id = opened_change_id(&stdout(
+        repo.arc(&repo.root).args(["begin", "probe-busy-host"]),
+    ));
+    let worktree = repo.home.join(".worktrees/repo-probe-busy-host");
+
+    stdout(
+        repo.arc(&worktree)
+            .args([
+                "brief",
+                &change_id,
+                "--body-file",
+                "-",
+                "--probe",
+                "marker=test -f probe-marker.txt",
+            ])
+            .write_stdin("Busy host probe contract\n"),
+    );
+    repo.commit(
+        &worktree,
+        "probe-marker.txt",
+        "present\n",
+        "feat: satisfy probe",
+    );
+    stdout(repo.arc(&worktree).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&worktree)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+
+    let readings = |instructions: u64, other: u64| {
+        serde_json::json!({
+            "instructions": instructions,
+            "host_busy_ms": other + 100,
+            "host_capacity_ms": 10000,
+            "cpu_user_ms": 90,
+            "cpu_system_ms": 10,
+            "prior": {"busy_ms": 2600, "capacity_ms": 10000, "arc_cpu_ms": 100, "elapsed_ms": 1000},
+            "host": {"logical_cpus": 10, "cpu_model": "fixture cpu", "unrestricted": true},
+            "rule": {
+                "version": 2,
+                "instruction_ceiling_basis_points": 10300,
+                "minimum_instruction_rate_basis_points": 1000,
+                "minimum_other_basis_points": 2500,
+                "wall_slack_basis_points": 12500,
+                "minimum_prior_window_ms": 100,
+                "clock_coverage_slack_basis_points": 500
+            }
+        })
+        .to_string()
+    };
+
+    // Establish clean fitting references for both baseline and final phases.
+    repo.arc(&worktree)
+        .env("ARC_TEST_COMMAND_RUN_MS", "900")
+        .env("ARC_TEST_GATE_WORK", readings(1000, 1000))
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "marker",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .success();
+    repo.arc(&worktree)
+        .env("ARC_TEST_COMMAND_RUN_MS", "900")
+        .env("ARC_TEST_GATE_WORK", readings(1000, 1000))
+        .args(["verify", &change_id, "--probe", "marker"])
+        .assert()
+        .success();
+
+    // Over-budget runs on a busy host with matching work are excused and discharge.
+    let baseline_excused = stdout(
+        repo.arc(&worktree)
+            .env("ARC_TEST_COMMAND_RUN_MS", "1100")
+            .env("ARC_TEST_GATE_WORK", readings(1020, 3000))
+            .args([
+                "verify",
+                &change_id,
+                "--probe",
+                "marker",
+                "--probe-phase",
+                "baseline",
+            ]),
+    );
+    assert!(
+        baseline_excused.contains("accepted over budget"),
+        "{baseline_excused}"
+    );
+    let final_excused = stdout(
+        repo.arc(&worktree)
+            .env("ARC_TEST_COMMAND_RUN_MS", "1100")
+            .env("ARC_TEST_GATE_WORK", readings(1020, 3000))
+            .args(["verify", &change_id, "--probe", "marker"]),
+    );
+    assert!(
+        final_excused.contains("accepted over budget"),
+        "{final_excused}"
+    );
+
+    let status = json_stdout(repo.arc(&worktree).args(["status", &change_id]));
+    assert_eq!(status["probes"][0]["discriminating_at_head"], true);
+    assert_eq!(status["probes"][0]["baseline_budget"]["verdict"], "excused");
+    assert_eq!(status["probes"][0]["final_budget"]["verdict"], "excused");
+    let show_md = stdout(repo.arc(&worktree).args(["show", &change_id]));
+    assert!(show_md.contains("accepted over budget"), "{show_md}");
+    repo.arc(&worktree)
+        .args(["check", &change_id])
+        .assert()
+        .success();
+
+    // Lowering the live budget via operator policy below the reference retires the excuse.
+    repo.declare_gates_locally("[probes]\nbudget = \"800ms\"\n");
+    let status = json_stdout(repo.arc(&worktree).args(["status", &change_id]));
+    assert_eq!(status["probes"][0]["discriminating_at_head"], false);
+    assert_eq!(
+        status["probes"][0]["final_budget"]["verdict"],
+        "over-budget"
+    );
+    repo.arc(&worktree)
+        .args(["check", &change_id])
+        .assert()
+        .code(12);
+}
+
+#[test]
+fn probe_timeout_kills_runaway_probe_and_refuses_discharge() {
+    let repo = Repo::new();
+    let change_id = opened_change_id(&stdout(
+        repo.arc(&repo.root).args(["begin", "probe-timeout"]),
+    ));
+    let worktree = repo.home.join(".worktrees/repo-probe-timeout");
+
+    stdout(
+        repo.arc(&worktree)
+            .args([
+                "brief",
+                &change_id,
+                "--body-file",
+                "-",
+                "--probe",
+                "hang=sleep 30",
+                "--probe-timeout",
+                "1s",
+            ])
+            .write_stdin("Timeout probe contract\n"),
+    );
+    repo.commit(&worktree, "work.txt", "change\n", "feat: commit");
+    stdout(repo.arc(&worktree).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&worktree)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+
+    // Baseline timeout kills runaway probe and exits 1 (does not discharge baseline).
+    let started = Instant::now();
+    repo.arc(&worktree)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "hang",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .code(1);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "baseline probe timeout did not kill runaway command promptly"
+    );
+
+    // Final timeout kills runaway probe and exits 1.
+    let started = Instant::now();
+    repo.arc(&worktree)
+        .args(["verify", &change_id, "--probe", "hang"])
+        .assert()
+        .code(1);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "final probe timeout did not kill runaway command promptly"
+    );
+
+    let show_json = json_stdout(repo.arc(&worktree).args(["show", &change_id, "--json"]));
+    let verifications = show_json["verifications"].as_array().unwrap();
+    assert_eq!(verifications.len(), 2);
+    assert!(verifications
+        .iter()
+        .all(|entry| entry["timed_out"] == true && entry["result"] == "fail"));
+
+    let status = json_stdout(repo.arc(&worktree).args(["status", &change_id]));
+    assert_eq!(status["probes"][0]["timeout_seconds"], 1);
+    assert_eq!(status["probes"][0]["discriminating_at_head"], false);
+    repo.arc(&worktree)
+        .args(["check", &change_id])
+        .assert()
+        .code(12);
+}
+
+#[test]
+fn undeclared_probes_remain_unaffected_without_cost_bounds() {
+    let repo = Repo::new();
+    let change_id = opened_change_id(&stdout(
+        repo.arc(&repo.root).args(["begin", "probe-unbounded"]),
+    ));
+    let worktree = repo.home.join(".worktrees/repo-probe-unbounded");
+
+    stdout(
+        repo.arc(&worktree)
+            .args([
+                "brief",
+                &change_id,
+                "--body-file",
+                "-",
+                "--probe",
+                "marker=test -f probe-marker.txt",
+            ])
+            .write_stdin("Unbounded probe contract\n"),
+    );
+    repo.commit(
+        &worktree,
+        "probe-marker.txt",
+        "present\n",
+        "feat: satisfy probe",
+    );
+    stdout(repo.arc(&worktree).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&worktree)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+
+    repo.arc(&worktree)
+        .env("ARC_TEST_COMMAND_RUN_MS", "60000")
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "marker",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .success();
+    repo.arc(&worktree)
+        .env("ARC_TEST_COMMAND_RUN_MS", "60000")
+        .args(["verify", &change_id, "--probe", "marker"])
+        .assert()
+        .success();
+
+    let status = json_stdout(repo.arc(&worktree).args(["status", &change_id]));
+    let probe = status["probes"][0].as_object().unwrap();
+    assert_eq!(probe["discriminating_at_head"], true);
+    for omitted in [
+        "budget_ms",
+        "budget_sources",
+        "timeout_seconds",
+        "baseline_budget",
+        "final_budget",
+    ] {
+        assert!(
+            !probe.contains_key(omitted),
+            "unexpected {omitted} on unbounded probe: {probe:?}"
+        );
+    }
+    repo.arc(&worktree)
+        .args(["check", &change_id])
+        .assert()
+        .success();
+}
+
+#[test]
+fn undischargeable_probe_recovery_preserves_budget_and_timeout() {
+    let repo = Repo::new();
+    let change_id = opened_change_id(&stdout(
+        repo.arc(&repo.root).args(["begin", "probe-redeclare"]),
+    ));
+    let worktree = repo.home.join(".worktrees/repo-probe-redeclare");
+    repo.commit(&worktree, "done.txt", "done\n", "feat: commit first");
+    stdout(
+        repo.arc(&worktree)
+            .args([
+                "brief",
+                &change_id,
+                "--body-file",
+                "-",
+                "--probe",
+                "marker=test -f done.txt",
+                "--probe-budget",
+                "2.5s",
+                "--probe-timeout",
+                "45s",
+            ])
+            .write_stdin("Late brief\n"),
+    );
+    stdout(repo.arc(&worktree).args(["snapshot", &change_id]));
+    let check_text = stdout_any_status(repo.arc(&worktree).args(["check", &change_id]));
+    assert!(check_text.contains("\"budget_ms\":2500"), "{check_text}");
+    assert!(
+        check_text.contains("\"timeout_seconds\":45"),
+        "{check_text}"
+    );
+}

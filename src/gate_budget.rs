@@ -101,6 +101,29 @@ pub fn removal_error(gate: Option<&str>) -> String {
     }
 }
 
+pub fn merge_probes(
+    into: &mut Option<crate::gates::ProbeDefaults>,
+    other: Option<crate::gates::ProbeDefaults>,
+) {
+    if let Some(other) = other {
+        let current = into.get_or_insert_with(crate::gates::ProbeDefaults::default);
+        current.budget = minimum(current.budget, other.budget);
+        current.timeout = minimum(current.timeout, other.timeout);
+        current.budget_sources.extend(other.budget_sources);
+        current
+            .budget_sources
+            .sort_by(|a, b| (&a.source, a.milliseconds).cmp(&(&b.source, b.milliseconds)));
+        current.budget_sources.dedup();
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffectiveProbeBounds {
+    pub budget_ms: Option<u64>,
+    pub budget_sources: Vec<BudgetSource>,
+    pub timeout_seconds: Option<u64>,
+}
+
 pub fn merge_rules(into: &mut Option<BudgetRules>, other: Option<BudgetRules>) {
     if let Some(other) = other {
         let current = into.get_or_insert_with(BudgetRules::default);
@@ -241,6 +264,46 @@ impl GatesFile {
                     source: origin.into(),
                 });
             }
+        }
+        if let Some(probes) = &mut self.probes {
+            probes.budget_sources.clear();
+            if let Some(milliseconds) = probes.budget {
+                probes.budget_sources.push(BudgetSource {
+                    milliseconds,
+                    source: origin.into(),
+                });
+            }
+        }
+    }
+
+    pub fn effective_probe_bounds(
+        &self,
+        probe: &crate::model::AcceptanceProbe,
+    ) -> EffectiveProbeBounds {
+        let mut budget_ms = self.probes.as_ref().and_then(|p| p.budget);
+        let mut budget_sources = self
+            .probes
+            .as_ref()
+            .map(|p| p.budget_sources.clone())
+            .unwrap_or_default();
+        if let Some(milliseconds) = probe.budget_ms {
+            budget_ms = minimum(budget_ms, Some(milliseconds));
+            budget_sources.push(BudgetSource {
+                milliseconds,
+                source: "brief".into(),
+            });
+        }
+        budget_sources
+            .sort_by(|a, b| (&a.source, a.milliseconds).cmp(&(&b.source, b.milliseconds)));
+        budget_sources.dedup();
+        let timeout_seconds = minimum(
+            self.probes.as_ref().and_then(|p| p.timeout),
+            probe.timeout_seconds,
+        );
+        EffectiveProbeBounds {
+            budget_ms,
+            budget_sources,
+            timeout_seconds,
         }
     }
 
