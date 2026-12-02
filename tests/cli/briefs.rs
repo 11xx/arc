@@ -2530,4 +2530,102 @@ Verified cleanly.
     assert_eq!(union_reads.len(), 2);
     assert_eq!(union_reads[0]["file"], plan);
     assert_eq!(union_reads[1]["path"], "README.md");
+
+    // 5. Distinct `--must-read` locators (`HEAD:README.md` and `<pinned_sha>:README.md`)
+    //    are both preserved at `milestone start` even when `HEAD == <pinned_sha>`, so
+    //    advancing `HEAD` later causes the first brief to require both revisions while
+    //    resolving before `HEAD` moves still deduplicates at brief-write time.
+    let pinned_rev = repo.head(&repo.root);
+    let pinned_locator = format!("{pinned_rev}:README.md");
+    let pin_series = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "pinned-track",
+        "--title",
+        "Pinned Track",
+        "--item",
+        "Before HEAD moves",
+        "--item",
+        "After HEAD moves",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let m_pin = stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "start",
+        "m-pin",
+        "--title",
+        "Pinned Milestone",
+        "--must-read",
+        "HEAD:README.md",
+        "--must-read",
+        &pinned_locator,
+    ]))
+    .trim()
+    .to_string();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["milestone", "track", "add", &m_pin, &pin_series]),
+    );
+    let m_pin_json = json_stdout(repo.arc(&repo.root).args(["milestone", &m_pin, "--json"]));
+    assert_eq!(
+        m_pin_json["milestones"][0]["must_read"],
+        serde_json::json!(["HEAD:README.md", pinned_locator])
+    );
+
+    // Before HEAD moves, brief deduplicates the two identically resolved requirements to 1.
+    stdout(repo.arc(&repo.root).args([
+        "begin",
+        "pin-same",
+        "--target",
+        "master",
+        "--no-worktree",
+        "--item",
+        "pinned-track:i1",
+    ]));
+    let same_brief = json_stdout(
+        repo.arc(&repo.root)
+            .args(["brief", "pin-same", "--body-file", "-", "--json"])
+            .write_stdin("Before move.\n"),
+    );
+    assert_eq!(
+        same_brief["brief"]["must_read"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(same_brief["brief"]["must_read"][0]["revision"], pinned_rev);
+
+    // Advance master HEAD; next change's first brief must require BOTH the new HEAD and the pinned revision.
+    git(&repo.root, &["checkout", "master"]);
+    repo.commit(
+        &repo.root,
+        "README.md",
+        "advanced readme\n",
+        "docs: advance readme",
+    );
+    let advanced_rev = repo.head(&repo.root);
+    assert_ne!(advanced_rev, pinned_rev);
+    stdout(repo.arc(&repo.root).args([
+        "begin",
+        "pin-moved",
+        "--target",
+        "master",
+        "--no-worktree",
+        "--item",
+        "pinned-track:i2",
+    ]));
+    let moved_brief = json_stdout(
+        repo.arc(&repo.root)
+            .args(["brief", "pin-moved", "--body-file", "-", "--json"])
+            .write_stdin("After move.\n"),
+    );
+    let moved_reads = moved_brief["brief"]["must_read"].as_array().unwrap();
+    assert_eq!(
+        moved_reads.len(),
+        2,
+        "expected both HEAD and pinned rev: {moved_reads:?}"
+    );
+    assert_eq!(moved_reads[0]["revision"], advanced_rev);
+    assert_eq!(moved_reads[1]["revision"], pinned_rev);
 }

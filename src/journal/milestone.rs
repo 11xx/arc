@@ -668,16 +668,11 @@ pub(crate) fn start(
         series::named_artifact(&dir, plan, "plan", "--follows")?;
     }
     let mut validated_must_read = Vec::new();
-    let mut seen_requirements = Vec::new();
     for raw in must_read {
         let locator = series::one_line("--must-read", raw)?;
-        let resolved =
-            crate::commands::selection::read_requirements(ctx, std::slice::from_ref(&locator))?;
-        if let Some(requirement) = resolved.into_iter().next() {
-            if !seen_requirements.contains(&requirement) {
-                seen_requirements.push(requirement);
-                validated_must_read.push(locator);
-            }
+        crate::commands::selection::read_requirements(ctx, std::slice::from_ref(&locator))?;
+        if !validated_must_read.contains(&locator) {
+            validated_must_read.push(locator);
         }
     }
     if let Err(error) = super::ensure_bound(ctx, &dir) {
