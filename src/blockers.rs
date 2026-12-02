@@ -30,12 +30,13 @@ pub enum Blocker {
     NoValidApproval,
     GatesNotGreen,
     AcceptanceProbesNotGreen,
+    SiblingsUnchanged,
     ItemsUnproved,
     HoldActive,
 }
 
 /// Every blocker, highest precedence first.
-pub const PRIORITY: [Blocker; 18] = [
+pub const PRIORITY: [Blocker; 19] = [
     Blocker::IntegrationMode,
     Blocker::Closed,
     Blocker::BranchMissing,
@@ -52,6 +53,7 @@ pub const PRIORITY: [Blocker; 18] = [
     Blocker::NoValidApproval,
     Blocker::GatesNotGreen,
     Blocker::AcceptanceProbesNotGreen,
+    Blocker::SiblingsUnchanged,
     Blocker::ItemsUnproved,
     Blocker::HoldActive,
 ];
@@ -73,6 +75,7 @@ impl Blocker {
             Blocker::NoValidApproval => 3,
             Blocker::GatesNotGreen => 5,
             Blocker::AcceptanceProbesNotGreen => 12,
+            Blocker::SiblingsUnchanged => 22,
             Blocker::ItemsUnproved => 23,
             Blocker::HoldActive => 4,
         }
@@ -96,6 +99,7 @@ impl Blocker {
             Blocker::NoValidApproval => "no-valid-approval",
             Blocker::GatesNotGreen => "gates-not-green",
             Blocker::AcceptanceProbesNotGreen => "acceptance-probes-not-green",
+            Blocker::SiblingsUnchanged => "siblings-unchanged",
             Blocker::ItemsUnproved => "items-unproved",
             Blocker::HoldActive => "hold-active",
         }
@@ -143,6 +147,9 @@ pub struct BlockerFacts {
     pub waiver_satisfies_approval: bool,
     /// Whether each acceptance probe discriminates at the head.
     pub probes_discriminating: Vec<bool>,
+    /// Whether the bound brief enforces checked siblings and at least one
+    /// declared `changed` path was untouched between brief base and head.
+    pub siblings_unchanged: bool,
     /// Whether any standing local progress item linked to this change requires
     /// proof and lacks a covering, discriminating acceptance probe at head.
     pub unproved_items: bool,
@@ -183,6 +190,7 @@ impl BlockerFacts {
             Blocker::AcceptanceProbesNotGreen => {
                 self.probes_discriminating.iter().any(|probe| !probe)
             }
+            Blocker::SiblingsUnchanged => self.siblings_unchanged,
             Blocker::ItemsUnproved => self.unproved_items,
             Blocker::HoldActive => self.hold_active,
         }
@@ -252,6 +260,7 @@ mod tests {
             approval_valid: true,
             waiver_satisfies_approval: false,
             probes_discriminating: Vec::new(),
+            siblings_unchanged: false,
             unproved_items: false,
             hold_active: false,
         }
@@ -271,7 +280,7 @@ mod tests {
 
     #[test]
     fn each_fact_alone_raises_its_blocker() {
-        let cases: [(Raise, Blocker); 18] = [
+        let cases: [(Raise, Blocker); 19] = [
             (|f| f.mode_refused = true, Blocker::IntegrationMode),
             (|f| f.closed = true, Blocker::Closed),
             (|f| f.branch_missing = true, Blocker::BranchMissing),
@@ -314,6 +323,7 @@ mod tests {
                 |f| f.probes_discriminating = vec![true, false],
                 Blocker::AcceptanceProbesNotGreen,
             ),
+            (|f| f.siblings_unchanged = true, Blocker::SiblingsUnchanged),
             (|f| f.unproved_items = true, Blocker::ItemsUnproved),
             (|f| f.hold_active = true, Blocker::HoldActive),
         ];
@@ -348,6 +358,7 @@ mod tests {
             approval_valid: false,
             waiver_satisfies_approval: false,
             probes_discriminating: vec![false],
+            siblings_unchanged: true,
             unproved_items: true,
             hold_active: true,
         };
@@ -376,7 +387,32 @@ mod tests {
         seen.sort_by_key(|blocker| blocker.as_str());
         seen.dedup();
         assert_eq!(seen.len(), PRIORITY.len());
-        assert_eq!(PRIORITY.len(), 18);
+        assert_eq!(PRIORITY.len(), 19);
+    }
+
+    #[test]
+    fn probes_siblings_items_hold_precedence_is_12_22_23_4() {
+        let all_four = BlockerFacts {
+            probes_discriminating: vec![false],
+            siblings_unchanged: true,
+            unproved_items: true,
+            hold_active: true,
+            ..clear()
+        };
+        let derived = derive(&all_four);
+        assert_eq!(
+            derived,
+            vec![
+                Blocker::AcceptanceProbesNotGreen,
+                Blocker::SiblingsUnchanged,
+                Blocker::ItemsUnproved,
+                Blocker::HoldActive,
+            ]
+        );
+        assert_eq!(exit_code(&derived), 12);
+        assert_eq!(exit_code(&derived[1..]), 22);
+        assert_eq!(exit_code(&derived[2..]), 23);
+        assert_eq!(exit_code(&derived[3..]), 4);
     }
 
     #[test]

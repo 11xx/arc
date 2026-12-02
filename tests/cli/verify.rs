@@ -8170,3 +8170,674 @@ fn brief_refuses_duplicate_canonical_probe_item_bindings_via_for_and_probes_json
         .assert()
         .success();
 }
+
+/// Invariant I5 (integration cannot weaken the target's required evidence).
+/// Claim: a change whose current patchset binds a brief with `siblings = "enforce"`
+/// (such as the built-in `bounded` scaffold) blocks `check` and `integrate` with
+/// exit 22 (`siblings-unchanged`) until every declared `changed` path is touched
+/// between the brief's base revision and the patchset head; changing the missing
+/// sibling, snapshotting, and approving clears `check` to exit 0.
+/// Rejected bad state: an enforced-siblings change with an untouched declared
+/// `changed` sibling passing `check` (exit 0) or integrating.
+#[test]
+fn enforced_siblings_block_until_declared_paths_change() {
+    let repo = Repo::new();
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "enforced-siblings",
+        "--no-worktree",
+    ])));
+    let brief_body = "\
+## Ledger
+Bounded-plan witness slice.
+
+## Siblings
+```siblings
+changed first.txt
+changed second.txt
+```
+
+## Scope
+Update both declared sibling paths.
+
+## Out of scope
+Unrelated files.
+
+## Acceptance
+Both declared sibling paths change between base and patchset head.
+";
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &change_id,
+                "--scaffold",
+                "bounded",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(brief_body),
+    );
+
+    // Touch only one of the two declared `changed` siblings.
+    repo.commit(
+        &repo.root,
+        "first.txt",
+        "one\n",
+        "feat: touch first sibling",
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+
+    let output = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(22)
+        .get_output()
+        .stdout
+        .clone();
+    let check: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(check["ready"], false);
+    assert_eq!(check["exit_code"], 22);
+    assert!(check["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["blocker"] == "siblings-unchanged" && b["exit_code"] == 22));
+    assert_eq!(check["siblings"]["enforced"], true);
+    assert_eq!(
+        check["siblings"]["missing_changed"],
+        serde_json::json!(["second.txt"])
+    );
+    repo.arc(&repo.root)
+        .args(["integrate", &change_id])
+        .assert()
+        .code(22);
+
+    // Touch the missing sibling, snapshot, and approve: check clears to exit 0.
+    repo.commit(
+        &repo.root,
+        "second.txt",
+        "two\n",
+        "feat: touch second sibling",
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+    repo.arc(&repo.root)
+        .args(["check", &change_id])
+        .assert()
+        .success();
+}
+
+/// Claim: deletions count as touched, renames count both old and new paths as
+/// touched (`--no-renames`), and directory prefixes match nested paths under
+/// `siblings = "enforce"`.
+#[test]
+fn enforced_siblings_match_deletions_renames_and_directory_prefixes() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join("dir/nested")).unwrap();
+    fs::create_dir_all(repo.root.join("keep")).unwrap();
+    fs::write(repo.root.join("to_delete.txt"), "delete me\n").unwrap();
+    fs::write(repo.root.join("old_name.txt"), "rename me with same body\n").unwrap();
+    fs::write(repo.root.join("dir/nested/file.txt"), "v1\n").unwrap();
+    fs::write(repo.root.join("keep/stable.txt"), "stable\n").unwrap();
+    git(&repo.root, &["add", "."]);
+    git(&repo.root, &["commit", "-m", "chore: seed sibling files"]);
+
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "siblings-diff-rules",
+        "--no-worktree",
+    ])));
+    let brief_body = "\
+## Ledger
+CA0 diff matching test.
+
+## Siblings
+```siblings
+changed to_delete.txt
+changed old_name.txt
+changed new_name.txt
+changed dir/
+unaffected keep/stable.txt -- untouched
+```
+
+## Scope
+Delete, rename, and edit beneath dir/.
+
+## Out of scope
+keep/stable.txt.
+
+## Acceptance
+Diff check matches deletion, both rename sides, and directory prefix.
+";
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &change_id,
+                "--scaffold",
+                "bounded",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(brief_body),
+    );
+
+    git(&repo.root, &["rm", "to_delete.txt"]);
+    git(&repo.root, &["mv", "old_name.txt", "new_name.txt"]);
+    fs::write(repo.root.join("dir/nested/file.txt"), "v2\n").unwrap();
+    git(&repo.root, &["add", "dir/nested/file.txt"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "feat: delete, rename, and edit nested path"],
+    );
+
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+
+    let check = json_stdout(repo.arc(&repo.root).args(["check", &change_id, "--json"]));
+    assert_eq!(check["ready"], true);
+    assert_eq!(check["exit_code"], 0);
+    assert_eq!(check["siblings"]["enforced"], true);
+    assert_eq!(check["siblings"]["missing_changed"], serde_json::json!([]));
+    assert_eq!(check["siblings"]["undeclared_scope"], serde_json::json!([]));
+}
+
+/// Claim: advisory siblings mode, plain briefs with a `siblings` block, and
+/// `undeclared_scope` (even under `siblings = "enforce"`) never block readiness
+/// and emit advisories; plain briefs without a `siblings` block omit `siblings`
+/// from JSON and remain completely unaffected.
+#[test]
+fn siblings_advisory_undeclared_scope_and_opt_in_isolation() {
+    let repo = Repo::new();
+
+    // 1. Plain brief without a `siblings` block is completely unaffected.
+    let plain_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "plain-brief",
+        "--no-worktree",
+    ])));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["brief", &plain_id, "--body-file", "-"])
+            .write_stdin("Ordinary contract without siblings block.\n"),
+    );
+    repo.commit(&repo.root, "plain.txt", "ok\n", "feat: plain change");
+    stdout(repo.arc(&repo.root).args(["snapshot", &plain_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &plain_id, "--verdict", "approved"]),
+    );
+    let plain_check = json_stdout(repo.arc(&repo.root).args(["check", &plain_id, "--json"]));
+    assert_eq!(plain_check["ready"], true);
+    assert!(plain_check.get("siblings").is_none());
+    let plain_status = json_stdout(repo.arc(&repo.root).args(["status", &plain_id]));
+    assert!(plain_status.get("siblings").is_none());
+    let plain_show = json_stdout(repo.arc(&repo.root).args(["show", &plain_id, "--json"]));
+    assert!(plain_show.get("siblings").is_none());
+
+    // Reset back to master for next changes.
+    git(&repo.root, &["switch", "master"]);
+
+    // 2. Plain brief WITH a `siblings` block runs in advisory mode (exit 0 + advisories).
+    let adv_plain_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "plain-with-siblings",
+        "--no-worktree",
+    ])));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["brief", &adv_plain_id, "--body-file", "-"])
+            .write_stdin("```siblings\nchanged missing.txt\n```\n"),
+    );
+    repo.commit(&repo.root, "extra.txt", "extra\n", "feat: touch extra");
+    stdout(repo.arc(&repo.root).args(["snapshot", &adv_plain_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &adv_plain_id, "--verdict", "approved"]),
+    );
+    let adv_check = json_stdout(
+        repo.arc(&repo.root)
+            .args(["check", &adv_plain_id, "--json"]),
+    );
+    assert_eq!(adv_check["ready"], true);
+    assert_eq!(adv_check["exit_code"], 0);
+    assert_eq!(adv_check["siblings"]["enforced"], false);
+    assert_eq!(
+        adv_check["siblings"]["missing_changed"],
+        serde_json::json!(["missing.txt"])
+    );
+    assert_eq!(
+        adv_check["siblings"]["undeclared_scope"],
+        serde_json::json!(["extra.txt"])
+    );
+    let adv_codes: Vec<&str> = adv_check["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["code"].as_str())
+        .collect();
+    assert!(adv_codes.contains(&"siblings-unchanged"), "{adv_codes:?}");
+    assert!(adv_codes.contains(&"undeclared-scope"), "{adv_codes:?}");
+
+    let adv_explain = stdout(
+        repo.arc(&repo.root)
+            .args(["check", &adv_plain_id, "--explain"]),
+    );
+    assert!(adv_explain.contains("missing.txt"), "{adv_explain}");
+    assert!(adv_explain.contains("extra.txt"), "{adv_explain}");
+    assert!(
+        adv_explain.contains("Ready to integrate (exit 0)"),
+        "{adv_explain}"
+    );
+
+    let adv_show_text = stdout(repo.arc(&repo.root).args(["show", &adv_plain_id]));
+    assert!(
+        adv_show_text.contains("## Siblings (advisory)"),
+        "{adv_show_text}"
+    );
+    assert!(adv_show_text.contains("missing.txt"), "{adv_show_text}");
+    assert!(adv_show_text.contains("extra.txt"), "{adv_show_text}");
+    let adv_show_json = json_stdout(repo.arc(&repo.root).args(["show", &adv_plain_id, "--json"]));
+    assert_eq!(adv_show_json["siblings"]["enforced"], false);
+
+    // 3. Repo template with `siblings = "advisory"` allows omitting block and evaluates present block advisory.
+    git(&repo.root, &["switch", "master"]);
+    fs::create_dir_all(repo.root.join(".arc/templates")).unwrap();
+    fs::write(
+        repo.root.join(".arc/templates/adv.md"),
+        "+++\nsiblings = \"advisory\"\n+++\n\n{{body}}\n",
+    )
+    .unwrap();
+    git(&repo.root, &["add", ".arc/templates/adv.md"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "chore: add advisory scaffold"],
+    );
+
+    let adv_scaf_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "advisory-scaffold",
+        "--no-worktree",
+    ])));
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &adv_scaf_id,
+                "--scaffold",
+                "adv",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("No siblings block needed in advisory mode.\n"),
+    );
+    repo.commit(&repo.root, "adv.txt", "ok\n", "feat: advisory work");
+    stdout(repo.arc(&repo.root).args(["snapshot", &adv_scaf_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &adv_scaf_id, "--verdict", "approved"]),
+    );
+    let adv_scaf_check = json_stdout(repo.arc(&repo.root).args(["check", &adv_scaf_id, "--json"]));
+    assert_eq!(adv_scaf_check["ready"], true);
+    assert!(adv_scaf_check.get("siblings").is_none());
+
+    // 4. Enforced (`bounded`) brief where all `changed` paths ARE touched plus an undeclared file: exit 0 + undeclared-scope advisory.
+    git(&repo.root, &["switch", "master"]);
+    let enforced_extra_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "enforced-undeclared",
+        "--no-worktree",
+    ])));
+    let enforced_body = "\
+## Ledger
+Slice.
+
+## Siblings
+```siblings
+changed declared.txt
+```
+
+## Scope
+Update declared.txt.
+
+## Out of scope
+Bonus files.
+
+## Acceptance
+Check exits 0 with undeclared_scope advisory.
+";
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &enforced_extra_id,
+                "--scaffold",
+                "bounded",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(enforced_body),
+    );
+    fs::write(repo.root.join("declared.txt"), "ok\n").unwrap();
+    fs::write(repo.root.join("bonus.txt"), "extra\n").unwrap();
+    git(&repo.root, &["add", "declared.txt", "bonus.txt"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "feat: touch declared plus bonus"],
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &enforced_extra_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &enforced_extra_id, "--verdict", "approved"]),
+    );
+    let enf_check = json_stdout(
+        repo.arc(&repo.root)
+            .args(["check", &enforced_extra_id, "--json"]),
+    );
+    assert_eq!(enf_check["ready"], true);
+    assert_eq!(enf_check["exit_code"], 0);
+    assert_eq!(enf_check["siblings"]["enforced"], true);
+    assert_eq!(
+        enf_check["siblings"]["missing_changed"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        enf_check["siblings"]["undeclared_scope"],
+        serde_json::json!(["bonus.txt"])
+    );
+    assert!(enf_check["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["code"] == "undeclared-scope"));
+}
+
+/// Claim: blocker precedence strictly obeys 12 (`acceptance-probes-not-green`) >
+/// 22 (`siblings-unchanged`) > 23 (`items-unproved`) > 4 (`hold-active`), and
+/// `status`, `check --explain`, `show`, and `integrate` surface missing siblings
+/// and `touch_sibling:<path>` cleanly.
+#[test]
+fn siblings_blocker_precedence_12_22_23_4_and_rendering() {
+    let repo = Repo::new();
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "prec",
+        "--title",
+        "Precedence",
+        "--proof",
+        "required",
+        "--item",
+        "Proved item",
+        "--item",
+        "Unproved item",
+    ]));
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "precedence-check",
+        "--no-worktree",
+        "--item",
+        "prec:i1",
+        "--item",
+        "prec:i2",
+    ])));
+    let base_rev = repo.head(&repo.root);
+    let body = "\
+## Ledger
+Precedence test.
+
+## Siblings
+```siblings
+changed missing.txt
+```
+
+## Scope
+Touch missing.txt and satisfy probe.
+
+## Out of scope
+Other files.
+
+## Acceptance
+Probe discriminates and sibling changes.
+";
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &change_id,
+                "--scaffold",
+                "bounded",
+                "--body-file",
+                "-",
+                "--probe",
+                "marker=test -f marker.txt",
+                "--for",
+                "prec:i1",
+            ])
+            .write_stdin(body),
+    );
+    // Baseline probe run at base before committing.
+    repo.arc(&repo.root)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "marker",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .success();
+
+    // Commit marker.txt (undeclared) without touching missing.txt.
+    repo.commit(&repo.root, "marker.txt", "present\n", "feat: add marker");
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["hold", &change_id, "--reason", "operator pause"]),
+    );
+
+    // 1. All four active: 12 > 22 > 23 > 4.
+    let out12 = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(12)
+        .get_output()
+        .stdout
+        .clone();
+    let j12: serde_json::Value = serde_json::from_slice(&out12).unwrap();
+    let blockers12: Vec<&str> = j12["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["blocker"].as_str())
+        .collect();
+    assert_eq!(
+        blockers12,
+        vec![
+            "acceptance-probes-not-green",
+            "siblings-unchanged",
+            "items-unproved",
+            "hold-active",
+        ]
+    );
+
+    // 2. Discharge probe `marker` at head -> 22 > 23 > 4.
+    repo.arc(&repo.root)
+        .args(["verify", &change_id, "--probe", "marker"])
+        .assert()
+        .success();
+    let out22 = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(22)
+        .get_output()
+        .stdout
+        .clone();
+    let j22: serde_json::Value = serde_json::from_slice(&out22).unwrap();
+    let blockers22: Vec<&str> = j22["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["blocker"].as_str())
+        .collect();
+    assert_eq!(
+        blockers22,
+        vec!["siblings-unchanged", "items-unproved", "hold-active"]
+    );
+    assert_eq!(j22["siblings"]["enforced"], true);
+    assert_eq!(
+        j22["siblings"]["missing_changed"],
+        serde_json::json!(["missing.txt"])
+    );
+    assert_eq!(
+        j22["siblings"]["undeclared_scope"],
+        serde_json::json!(["marker.txt"])
+    );
+
+    // Check status, show, check --explain, and integrate refusal while blocked on 22.
+    let st22 = json_stdout(repo.arc(&repo.root).args(["status", &change_id]));
+    assert_eq!(st22["siblings"]["enforced"], true);
+    assert_eq!(
+        st22["siblings"]["missing_changed"],
+        serde_json::json!(["missing.txt"])
+    );
+    assert!(st22.get("review_options").is_none());
+
+    let explain22 =
+        stdout_any_status(
+            repo.arc(&repo.root)
+                .args(["check", &change_id, "--explain"]),
+        );
+    assert!(
+        explain22.contains("declared changed siblings touched"),
+        "{explain22}"
+    );
+    assert!(explain22.contains("missing.txt"), "{explain22}");
+    assert!(
+        explain22.contains("undeclared scope: marker.txt"),
+        "{explain22}"
+    );
+    assert!(
+        explain22.contains("Exit code: 22 (siblings-unchanged)"),
+        "{explain22}"
+    );
+    assert!(explain22.contains("arc guide probes"), "{explain22}");
+
+    let show_text = stdout(repo.arc(&repo.root).args(["show", &change_id]));
+    assert!(show_text.contains("## Siblings (enforced)"), "{show_text}");
+    assert!(show_text.contains("missing.txt"), "{show_text}");
+    assert!(show_text.contains("marker.txt"), "{show_text}");
+
+    let show_json = json_stdout(repo.arc(&repo.root).args(["show", &change_id, "--json"]));
+    assert_eq!(
+        show_json["siblings"]["missing_changed"],
+        serde_json::json!(["missing.txt"])
+    );
+
+    let int_out = repo
+        .arc(&repo.root)
+        .args(["integrate", &change_id])
+        .assert()
+        .code(22)
+        .get_output()
+        .clone();
+    let int_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&int_out.stdout),
+        String::from_utf8_lossy(&int_out.stderr)
+    );
+    assert!(int_combined.contains("missing.txt"), "{int_combined}");
+
+    // Also confirm next_action is `touch_sibling:missing.txt` when hold is released while siblings block.
+    let hold_id = st22["holds"][0]["hold_event_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["release-hold", &change_id, &hold_id]),
+    );
+    let st_touch = json_stdout(repo.arc(&repo.root).args(["status", &change_id]));
+    assert_eq!(st_touch["next_action"], "touch_sibling:missing.txt");
+    // Re-add hold to verify 23 > 4 once missing.txt is touched.
+    stdout(
+        repo.arc(&repo.root)
+            .args(["hold", &change_id, "--reason", "operator pause 2"]),
+    );
+
+    // 3. Touch missing.txt, snapshot, approve, re-verify probe at new head -> 23 > 4.
+    repo.commit(
+        &repo.root,
+        "missing.txt",
+        "touched\n",
+        "feat: touch missing",
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+    let _ = base_rev;
+    repo.arc(&repo.root)
+        .args(["verify", &change_id, "--probe", "marker"])
+        .assert()
+        .success();
+
+    let out23 = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(23)
+        .get_output()
+        .stdout
+        .clone();
+    let j23: serde_json::Value = serde_json::from_slice(&out23).unwrap();
+    let blockers23: Vec<&str> = j23["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["blocker"].as_str())
+        .collect();
+    assert_eq!(blockers23, vec!["items-unproved", "hold-active"]);
+
+    // 4. Opt out prec:i2 -> only exit 4 (`hold-active`) remains.
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "proof", "prec", "none", "--item", "i2"]),
+    );
+    let out4 = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(4)
+        .get_output()
+        .stdout
+        .clone();
+    let j4: serde_json::Value = serde_json::from_slice(&out4).unwrap();
+    let blockers4: Vec<&str> = j4["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["blocker"].as_str())
+        .collect();
+    assert_eq!(blockers4, vec!["hold-active"]);
+}

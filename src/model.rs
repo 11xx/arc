@@ -232,6 +232,26 @@ pub enum SiblingsMode {
     Advisory,
 }
 
+/// One sibling-site disposition declared in a brief's `siblings` fenced block.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum SiblingEntry {
+    Changed { path: String },
+    Unaffected { path: String, reason: String },
+    Deferred { path: String, target: String },
+}
+
+impl SiblingEntry {
+    #[allow(dead_code)]
+    pub fn path(&self) -> &str {
+        match self {
+            SiblingEntry::Changed { path }
+            | SiblingEntry::Unaffected { path, .. }
+            | SiblingEntry::Deferred { path, .. } => path,
+        }
+    }
+}
+
 /// A planner coordinate carried by a portable plan header and its typed
 /// journal event. Missing coordinates are genuinely unavailable and are
 /// omitted rather than replaced with an invented identity.
@@ -1457,6 +1477,9 @@ pub enum Payload {
         /// Sibling-site verification mode declared by the scaffold, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         siblings_mode: Option<SiblingsMode>,
+        /// Parsed sibling-site entries from the brief's `siblings` fenced block.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        siblings: Vec<SiblingEntry>,
     },
     /// The change's release copy, or the record that it needs none.
     ChangelogRecorded {

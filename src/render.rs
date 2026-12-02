@@ -1073,6 +1073,37 @@ pub fn markdown(
         );
     }
 
+    if let Some(siblings) = &report.siblings {
+        let mode = if siblings.enforced {
+            "enforced"
+        } else {
+            "advisory"
+        };
+        let _ = writeln!(w, "\n## Siblings ({mode})\n");
+        if siblings.missing_changed.is_empty() {
+            let _ = writeln!(
+                w,
+                "- All declared `changed` siblings touched between brief base and patchset head."
+            );
+        } else {
+            let label = if siblings.enforced {
+                "Missing `changed` siblings (blocking)"
+            } else {
+                "Missing `changed` siblings (advisory)"
+            };
+            let _ = writeln!(w, "- {label}:");
+            for path in &siblings.missing_changed {
+                let _ = writeln!(w, "  - `{path}`");
+            }
+        }
+        if !siblings.undeclared_scope.is_empty() {
+            let _ = writeln!(w, "- Undeclared scope (advisory):");
+            for path in &siblings.undeclared_scope {
+                let _ = writeln!(w, "  - `{path}`");
+            }
+        }
+    }
+
     if !report.unproved_items.is_empty() || report.proof_check_error.is_some() {
         let _ = writeln!(w, "\n## Unproved items\n");
         if let Some(error) = &report.proof_check_error {
@@ -1862,6 +1893,18 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                     let _ = writeln!(out, "  - {}", probe_blocker_line(probe, true));
                 }
             }
+            Blocker::SiblingsUnchanged => {
+                if let Some(siblings) = &report.siblings {
+                    for path in &siblings.missing_changed {
+                        let _ = writeln!(
+                            out,
+                            "  - declared `changed` sibling `{path}` was not touched between the \
+                             brief's base and the current patchset head; touch `{path}` and \
+                             snapshot, or update the brief's `siblings` block with a cause"
+                        );
+                    }
+                }
+            }
             Blocker::ItemsUnproved => {
                 if let Some(error) = &report.proof_check_error {
                     let _ = writeln!(
@@ -2000,6 +2043,10 @@ pub fn next_step(report: &StatusReport) -> String {
             }
             _ => format!("arc verify {change} --probe {name}"),
         },
+        ("touch_sibling", path) => format!(
+            "touch declared `changed` sibling `{path}` and run arc snapshot {change}, \
+             or update the brief's `siblings` block with a cause"
+        ),
         ("repair_journal", _) => {
             "repair or restore read access to this project's journal so proof-required items can be checked (try `arc journal doctor`)".into()
         }
@@ -2210,6 +2257,7 @@ fn blocker_title(blocker: Blocker) -> &'static str {
         Blocker::NoValidApproval => "missing or stale approval",
         Blocker::GatesNotGreen => "required gates not green",
         Blocker::AcceptanceProbesNotGreen => "acceptance probes not discriminating",
+        Blocker::SiblingsUnchanged => "declared changed siblings untouched",
         Blocker::ItemsUnproved => "proof-required progress items unproved",
         Blocker::HoldActive => "hold active",
     }
@@ -3735,6 +3783,44 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
             item.topic, item.item, item.title, state.change_id, item.topic, item.item
         )
     }));
+    condition(
+        &mut out,
+        Blocker::SiblingsUnchanged,
+        "declared changed siblings touched",
+        report
+            .siblings
+            .as_ref()
+            .filter(|siblings| siblings.enforced)
+            .map(|siblings| {
+                siblings
+                    .missing_changed
+                    .iter()
+                    .map(|path| {
+                        format!(
+                            "declared `changed` sibling `{path}` was not touched between brief base and patchset head"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default(),
+    );
+    if let Some(siblings) = &report.siblings {
+        if !siblings.enforced && !siblings.missing_changed.is_empty() {
+            let _ = writeln!(
+                out,
+                "        advisory: missing declared `changed` sibling(s): {}",
+                siblings.missing_changed.join(", ")
+            );
+        }
+        if !siblings.undeclared_scope.is_empty() {
+            let _ = writeln!(
+                out,
+                "        advisory: undeclared scope: {}",
+                siblings.undeclared_scope.join(", ")
+            );
+        }
+    }
     condition(
         &mut out,
         Blocker::ItemsUnproved,

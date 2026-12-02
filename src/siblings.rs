@@ -1,0 +1,786 @@
+//! Checked `siblings` fenced blocks on briefs and diff-based readiness evaluation.
+//!
+//! A brief may carry at most one fenced code block whose trimmed info string is
+//! `siblings` (backtick `` ``` `` or tilde `~~~`, following CommonMark closing-fence
+//! rules). Scaffolds declaring `siblings = "enforce"` require that block; all other
+//! briefs allow omitting it, and when present validate and evaluate it identically.
+
+use crate::commands::Ctx;
+use crate::model::{SiblingEntry, SiblingsMode};
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+const EXPECTED_SYNTAX: &str =
+    "`changed <PATH>`, `unaffected <PATH> -- <REASON>`, or `deferred <PATH> -> <[PROJECT::]SERIES:ITEM>`";
+
+/// Diff-derived status of a brief's `siblings` block between the brief's base
+/// revision and the current patchset's head.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SiblingsStatus {
+    /// True when the bound brief's scaffold declared `siblings = "enforce"`.
+    pub enforced: bool,
+    /// Declared `changed` paths not matched by any touched path in the diff, in
+    /// declaration order and deduplicated.
+    pub missing_changed: Vec<String>,
+    /// Touched paths in the diff not matched by any declared `changed` entry,
+    /// sorted and deduplicated. Always advisory.
+    pub undeclared_scope: Vec<String>,
+}
+
+/// One parsed entry before journal validation of `deferred` targets, carrying
+/// its 1-based line numbers for diagnostic messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedSibling {
+    pub(crate) body_line: usize,
+    pub(crate) block_line: usize,
+    pub(crate) entry: SiblingEntry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SiblingsBlock {
+    open_line: usize,
+    lines: Vec<(usize, String)>,
+}
+
+#[derive(Clone, Copy)]
+struct OpenFence {
+    ch: u8,
+    len: usize,
+    is_siblings: bool,
+    open_line: usize,
+}
+
+fn parse_fence_open(line: &str) -> Option<(u8, usize, &str)> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let bytes = rest.as_bytes();
+    let first = *bytes.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = bytes.iter().take_while(|&&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &rest[len..];
+    // Backtick fences cannot carry backticks in their info string (CommonMark 4.5).
+    if first == b'`' && info.as_bytes().contains(&b'`') {
+        return None;
+    }
+    Some((first, len, info))
+}
+
+fn is_fence_close(line: &str, ch: u8, min_len: usize) -> bool {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &line.as_bytes()[leading_spaces..];
+    let len = rest.iter().take_while(|&&b| b == ch).count();
+    if len < min_len {
+        return false;
+    }
+    rest[len..].iter().all(|&b| b == b' ' || b == b'\t')
+}
+
+/// Advance HTML comment state across `line`, reporting whether the entire line
+/// lies inside `<!-- ... -->` so commented-out fences are ignored.
+fn advance_html_comment(mut rest: &str, in_comment: &mut bool) -> bool {
+    if !*in_comment && !rest.contains("<!--") {
+        return false;
+    }
+    let mut had_outside = false;
+    while !rest.is_empty() {
+        if *in_comment {
+            match rest.find("-->") {
+                Some(end) => {
+                    *in_comment = false;
+                    rest = &rest[end + 3..];
+                }
+                None => break,
+            }
+        } else {
+            match rest.find("<!--") {
+                Some(start) => {
+                    if !rest[..start].trim().is_empty() {
+                        had_outside = true;
+                    }
+                    *in_comment = true;
+                    rest = &rest[start + 4..];
+                }
+                None => {
+                    if !rest.trim().is_empty() {
+                        had_outside = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    !had_outside
+}
+
+fn extract_blocks(body: &str) -> Result<Vec<SiblingsBlock>> {
+    let mut blocks = Vec::new();
+    let mut active: Option<(OpenFence, Vec<(usize, String)>)> = None;
+    let mut in_html_comment = false;
+
+    for (idx, raw_line) in body.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((fence, mut collected)) = active.take() {
+            if is_fence_close(line, fence.ch, fence.len) {
+                if fence.is_siblings {
+                    blocks.push(SiblingsBlock {
+                        open_line: fence.open_line,
+                        lines: collected,
+                    });
+                }
+            } else {
+                if fence.is_siblings {
+                    collected.push((line_no, line.to_string()));
+                }
+                active = Some((fence, collected));
+            }
+            continue;
+        }
+        if in_html_comment {
+            advance_html_comment(line, &mut in_html_comment);
+            continue;
+        }
+        if let Some((ch, len, info)) = parse_fence_open(line) {
+            let is_siblings = info.trim() == "siblings";
+            active = Some((
+                OpenFence {
+                    ch,
+                    len,
+                    is_siblings,
+                    open_line: line_no,
+                },
+                Vec::new(),
+            ));
+            continue;
+        }
+        advance_html_comment(line, &mut in_html_comment);
+    }
+
+    if let Some((fence, _)) = active {
+        if fence.is_siblings {
+            bail!(
+                "unclosed `siblings` fenced block opened at line {}",
+                fence.open_line
+            );
+        }
+    }
+
+    Ok(blocks)
+}
+
+/// Normalize and validate a sibling path under DA5:
+/// repo-relative file or directory prefix, no leading `/`, no `.` or `..`
+/// segments, no empty segments, no glob metacharacters (`*`, `?`, `[`, `]`),
+/// no backslashes (`\`), no NUL, and no whitespace. A single trailing `/` is
+/// stripped so directory prefixes match consistently.
+pub(crate) fn normalize_path(raw: &str) -> Result<String> {
+    if raw.is_empty() {
+        bail!("sibling path cannot be empty");
+    }
+    if raw.chars().any(char::is_whitespace) {
+        bail!("sibling path {raw:?} cannot contain whitespace");
+    }
+    if raw.contains('\0') {
+        bail!("sibling path {raw:?} cannot contain NUL bytes");
+    }
+    if raw.contains('\\') {
+        bail!("sibling path {raw:?} cannot contain backslashes; use `/` separators");
+    }
+    if raw.chars().any(|c| matches!(c, '*' | '?' | '[' | ']')) {
+        bail!(
+            "sibling path {raw:?} cannot contain glob metacharacters (`*`, `?`, `[`, `]`); \
+             declare exact repo-relative files or directory prefixes"
+        );
+    }
+    if raw.starts_with('/') {
+        bail!("sibling path {raw:?} must be repo-relative (leading `/` is not allowed)");
+    }
+    let normalized = raw.strip_suffix('/').unwrap_or(raw);
+    if normalized.is_empty() {
+        bail!("sibling path {raw:?} must be a repo-relative file or directory prefix");
+    }
+    for segment in normalized.split('/') {
+        if segment.is_empty() {
+            bail!("sibling path {raw:?} cannot contain empty path segments (`//`)");
+        }
+        if segment == "." || segment == ".." {
+            bail!("sibling path {raw:?} cannot contain `.` or `..` segments");
+        }
+    }
+    Ok(normalized.to_string())
+}
+
+/// Split `rest` on the first occurrence of `token` bounded by ASCII whitespace
+/// on the left and either ASCII whitespace or end-of-string on the right.
+fn split_token_separator<'a>(rest: &'a str, token: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = rest.as_bytes();
+    let tok = token.as_bytes();
+    if bytes.len() < tok.len() + 1 {
+        return None;
+    }
+    for i in 1..=bytes.len() - tok.len() {
+        if &bytes[i..i + tok.len()] == tok
+            && bytes[i - 1].is_ascii_whitespace()
+            && (i + tok.len() == bytes.len() || bytes[i + tok.len()].is_ascii_whitespace())
+        {
+            return Some((rest[..i].trim(), rest[i + tok.len()..].trim()));
+        }
+    }
+    None
+}
+
+fn parse_line(body_line: usize, block_line: usize, raw: &str) -> Result<SiblingEntry> {
+    let trimmed = raw.trim();
+    let loc = format!("siblings block line {block_line} (line {body_line})");
+    let Some((keyword, rest)) = trimmed.split_once(|c: char| c.is_whitespace()) else {
+        bail!("malformed entry at {loc}: {trimmed:?}; expected {EXPECTED_SYNTAX}");
+    };
+    let rest = rest.trim();
+    match keyword {
+        "changed" => {
+            if rest.is_empty() {
+                bail!(
+                    "malformed `changed` entry at {loc}: missing path; expected `changed <PATH>`"
+                );
+            }
+            let path = normalize_path(rest).with_context(|| {
+                format!("invalid `changed` entry at {loc}; expected `changed <PATH>`")
+            })?;
+            Ok(SiblingEntry::Changed { path })
+        }
+        "unaffected" => {
+            let Some((raw_path, reason)) = split_token_separator(rest, "--") else {
+                bail!(
+                    "malformed `unaffected` entry at {loc}: missing ` -- <REASON>`; \
+                     expected `unaffected <PATH> -- <REASON>`"
+                );
+            };
+            let path = normalize_path(raw_path).with_context(|| {
+                format!(
+                    "invalid `unaffected` entry at {loc}; expected `unaffected <PATH> -- <REASON>`"
+                )
+            })?;
+            if reason.is_empty() {
+                bail!(
+                    "malformed `unaffected` entry at {loc}: reason after `--` cannot be empty; \
+                     expected `unaffected <PATH> -- <REASON>`"
+                );
+            }
+            Ok(SiblingEntry::Unaffected {
+                path,
+                reason: reason.to_string(),
+            })
+        }
+        "deferred" => {
+            let Some((raw_path, raw_target)) = split_token_separator(rest, "->") else {
+                bail!(
+                    "malformed `deferred` entry at {loc}: missing ` -> <[PROJECT::]SERIES:ITEM>`; \
+                     expected `deferred <PATH> -> <[PROJECT::]SERIES:ITEM>`"
+                );
+            };
+            let path = normalize_path(raw_path).with_context(|| {
+                format!(
+                    "invalid `deferred` entry at {loc}; \
+                     expected `deferred <PATH> -> <[PROJECT::]SERIES:ITEM>`"
+                )
+            })?;
+            if raw_target.is_empty() || raw_target.chars().any(char::is_whitespace) {
+                bail!(
+                    "malformed `deferred` entry at {loc}: target {raw_target:?} must be a single \
+                     `<[PROJECT::]SERIES:ITEM>` token; \
+                     expected `deferred <PATH> -> <[PROJECT::]SERIES:ITEM>`"
+                );
+            }
+            Ok(SiblingEntry::Deferred {
+                path,
+                target: raw_target.to_string(),
+            })
+        }
+        other => bail!("unknown siblings directive {other:?} at {loc}; expected {EXPECTED_SYNTAX}"),
+    }
+}
+
+/// Pure parser for a brief body's `siblings` fenced block (without journal IO).
+pub(crate) fn parse_entries(
+    body: &str,
+    mode: Option<SiblingsMode>,
+    scaffold: Option<&str>,
+) -> Result<Vec<ParsedSibling>> {
+    let blocks = extract_blocks(body)?;
+    if blocks.len() > 1 {
+        let lines = blocks
+            .iter()
+            .map(|b| b.open_line.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "brief contains multiple `siblings` fenced blocks (lines {lines}); declare at most one"
+        );
+    }
+    let Some(block) = blocks.into_iter().next() else {
+        if mode == Some(SiblingsMode::Enforce) {
+            match scaffold {
+                Some(name) => bail!(
+                    "brief is missing a required `siblings` fenced block for scaffold {name:?} \
+                     (`siblings = \"enforce\"`)"
+                ),
+                None => bail!(
+                    "brief is missing a required `siblings` fenced block (`siblings = \"enforce\"`)"
+                ),
+            }
+        }
+        return Ok(Vec::new());
+    };
+
+    let mut entries = Vec::new();
+    for (idx, (body_line, line)) in block.lines.into_iter().enumerate() {
+        let block_line = idx + 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry = parse_line(body_line, block_line, &line)?;
+        entries.push(ParsedSibling {
+            body_line,
+            block_line,
+            entry,
+        });
+    }
+    if entries.is_empty() {
+        bail!(
+            "`siblings` fenced block at line {} is empty; declare at least one entry ({EXPECTED_SYNTAX})",
+            block.open_line
+        );
+    }
+    Ok(entries)
+}
+
+fn same_dir(left: &Path, right: &Path) -> bool {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    canonical(left) == canonical(right)
+}
+
+/// Lazily loads local and registered foreign project journals to validate
+/// `deferred <PATH> -> <[PROJECT::]SERIES:ITEM>` targets at brief write time.
+struct DeferredTargetResolver<'a> {
+    ctx: &'a Ctx,
+    local: Option<(PathBuf, Vec<crate::journal::JournalEvent>)>,
+    foreign: BTreeMap<String, (PathBuf, String, Vec<crate::journal::JournalEvent>)>,
+}
+
+impl<'a> DeferredTargetResolver<'a> {
+    fn new(ctx: &'a Ctx) -> Self {
+        Self {
+            ctx,
+            local: None,
+            foreign: BTreeMap::new(),
+        }
+    }
+
+    fn local_journal(&mut self) -> Result<&(PathBuf, Vec<crate::journal::JournalEvent>)> {
+        if self.local.is_none() {
+            let dir = crate::journal::resolve_dir(&self.ctx.cwd)?;
+            let events = crate::journal::read_events(&dir)?;
+            self.local = Some((dir, events));
+        }
+        Ok(self.local.as_ref().expect("just loaded"))
+    }
+
+    fn resolve(&mut self, raw: &str) -> Result<String> {
+        let (project_prefix, rest) = match raw.split_once(crate::journal::REFERENCE_SEPARATOR) {
+            Some((prefix, rest)) => {
+                if prefix.trim().is_empty() || rest.contains(crate::journal::REFERENCE_SEPARATOR) {
+                    bail!(
+                        "deferred target takes <[PROJECT::]SERIES:ITEM>, such as my-series:i1 or \
+                         other::my-series:i1; got {raw:?}"
+                    );
+                }
+                (Some(prefix), rest)
+            }
+            None => (None, raw),
+        };
+        let Some((series_name, item_id)) = rest.rsplit_once(':') else {
+            bail!(
+                "deferred target takes <[PROJECT::]SERIES:ITEM>, such as my-series:i1 or \
+                 other::my-series:i1; got {raw:?}"
+            );
+        };
+        if series_name.trim().is_empty() || !crate::journal::series::valid_item_id(item_id) {
+            bail!(
+                "deferred target takes <[PROJECT::]SERIES:ITEM>, such as my-series:i1 or \
+                 other::my-series:i1; got {raw:?}"
+            );
+        }
+
+        if let Some(prefix) = project_prefix {
+            let project = crate::journal::registered_project(prefix)?;
+            let local_dir = crate::journal::resolve_dir(&self.ctx.cwd).ok();
+            let is_local = local_dir
+                .as_deref()
+                .is_some_and(|dir| same_dir(&project.journal_dir, dir));
+            if is_local {
+                return self.resolve_local(series_name, item_id);
+            }
+            if !self.foreign.contains_key(&project.slug) {
+                let events =
+                    crate::journal::read_events(&project.journal_dir).with_context(|| {
+                        format!("cannot read journal of project {}", project.label())
+                    })?;
+                self.foreign.insert(
+                    project.slug.clone(),
+                    (project.journal_dir.clone(), project.label(), events),
+                );
+            }
+            let (dir, label, events) = self.foreign.get(&project.slug).expect("just inserted");
+            let series = crate::journal::series::named_in(events, dir, series_name)
+                .with_context(|| format!("cannot read series {series_name:?} in {label}"))?;
+            if series.retired.is_some() {
+                bail!(
+                    "series {} in {label} was retired; cannot defer a sibling to a retired series",
+                    series.file
+                );
+            }
+            let item = series
+                .item(item_id)
+                .with_context(|| format!("{} in {label} has no item {item_id}", series.file))?;
+            if !item.stands() {
+                bail!(
+                    "item {item_id} of {} in {label} no longer stands in the list; \
+                     cannot defer a sibling to it",
+                    series.file
+                );
+            }
+            return Ok(format!("{}::{}:{}", project.slug, series.file, item.id));
+        }
+
+        self.resolve_local(series_name, item_id)
+    }
+
+    fn resolve_local(&mut self, series_name: &str, item_id: &str) -> Result<String> {
+        let (dir, events) = self.local_journal()?;
+        let series = crate::journal::series::named_in(events, dir, series_name)?;
+        if series.retired.is_some() {
+            bail!(
+                "series {} was retired; cannot defer a sibling to a retired series",
+                series.file
+            );
+        }
+        let item = series
+            .item(item_id)
+            .with_context(|| format!("{} has no item {item_id}", series.file))?;
+        if !item.stands() {
+            bail!(
+                "item {item_id} of {} no longer stands in the list; cannot defer a sibling to it",
+                series.file
+            );
+        }
+        Ok(format!("{}:{}", series.file, item.id))
+    }
+}
+
+/// Parse a brief body's `siblings` fenced block and validate any `deferred`
+/// progress-item targets against this project's or registered foreign projects'
+/// journals.
+pub(crate) fn parse_and_validate(
+    ctx: &Ctx,
+    body: &str,
+    mode: Option<SiblingsMode>,
+    scaffold: Option<&str>,
+) -> Result<Vec<SiblingEntry>> {
+    let parsed = parse_entries(body, mode, scaffold)?;
+    if parsed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut resolver = DeferredTargetResolver::new(ctx);
+    let mut validated = Vec::with_capacity(parsed.len());
+    for item in parsed {
+        let entry = match item.entry {
+            SiblingEntry::Deferred { path, target } => {
+                let canonical = resolver.resolve(&target).with_context(|| {
+                    format!(
+                        "invalid `deferred` target at siblings block line {} (line {})",
+                        item.block_line, item.body_line
+                    )
+                })?;
+                SiblingEntry::Deferred {
+                    path,
+                    target: canonical,
+                }
+            }
+            other => other,
+        };
+        validated.push(entry);
+    }
+    Ok(validated)
+}
+
+/// Report whether a repo-relative `touched` path matches a normalized `declared`
+/// file or directory-prefix path.
+pub(crate) fn path_matches(declared: &str, touched: &str) -> bool {
+    touched == declared
+        || touched
+            .strip_prefix(declared)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Evaluate declared `siblings` entries against the touched paths between a
+/// brief's base revision and the current patchset's head.
+pub(crate) fn evaluate(
+    entries: &[SiblingEntry],
+    enforced: bool,
+    touched_paths: &[String],
+) -> SiblingsStatus {
+    let mut declared_changed: Vec<&str> = Vec::new();
+    for entry in entries {
+        if let SiblingEntry::Changed { path } = entry {
+            if !declared_changed.contains(&path.as_str()) {
+                declared_changed.push(path.as_str());
+            }
+        }
+    }
+
+    let missing_changed = declared_changed
+        .iter()
+        .filter(|declared| {
+            !touched_paths
+                .iter()
+                .any(|touched| path_matches(declared, touched))
+        })
+        .map(|path| (*path).to_string())
+        .collect();
+
+    let undeclared_scope = touched_paths
+        .iter()
+        .filter(|touched| {
+            !declared_changed
+                .iter()
+                .any(|declared| path_matches(declared, touched))
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    SiblingsStatus {
+        enforced,
+        missing_changed,
+        undeclared_scope,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_backtick_and_tilde_siblings_blocks_respecting_nesting_and_fences() {
+        let backtick = "\
+## Siblings
+```siblings
+changed src/main.rs
+unaffected src/guide.rs -- no contract change
+deferred src/other.rs -> work:i2
+```
+";
+        let parsed = parse_entries(backtick, Some(SiblingsMode::Enforce), Some("bounded")).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed[0].entry,
+            SiblingEntry::Changed {
+                path: "src/main.rs".into()
+            }
+        );
+        assert_eq!(
+            parsed[1].entry,
+            SiblingEntry::Unaffected {
+                path: "src/guide.rs".into(),
+                reason: "no contract change".into()
+            }
+        );
+        assert_eq!(
+            parsed[2].entry,
+            SiblingEntry::Deferred {
+                path: "src/other.rs".into(),
+                target: "work:i2".into()
+            }
+        );
+
+        // Tilde fence with outer 4-backtick example that must not count as a second block.
+        let tilde_with_example = "\
+````markdown
+```siblings
+changed ignored.rs
+```
+````
+
+~~~ siblings
+changed src/commands/
+~~~
+";
+        let parsed = parse_entries(tilde_with_example, None, None).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].entry,
+            SiblingEntry::Changed {
+                path: "src/commands".into()
+            }
+        );
+    }
+
+    #[test]
+    fn enforces_multiplicity_and_opt_in_rules() {
+        // Missing block allowed when undeclared or advisory.
+        assert!(parse_entries("plain body\n", None, None)
+            .unwrap()
+            .is_empty());
+        assert!(
+            parse_entries("plain body\n", Some(SiblingsMode::Advisory), Some("adv"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Missing block refused under enforce.
+        let err = parse_entries("plain body\n", Some(SiblingsMode::Enforce), Some("bounded"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("missing a required `siblings` fenced block"),
+            "{err}"
+        );
+        assert!(err.contains("\"bounded\""), "{err}");
+
+        // Multiple blocks refused even when mode is None.
+        let two = "```siblings\nchanged a.rs\n```\n\n~~~siblings\nchanged b.rs\n~~~\n";
+        let err = parse_entries(two, None, None).unwrap_err().to_string();
+        assert!(err.contains("multiple `siblings` fenced blocks"), "{err}");
+
+        // Empty block refused.
+        let empty = "```siblings\n\n   \n```\n";
+        let err = parse_entries(empty, Some(SiblingsMode::Enforce), Some("bounded"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is empty"), "{err}");
+
+        // Unclosed siblings block refused.
+        let unclosed = "```siblings\nchanged a.rs\n";
+        let err = parse_entries(unclosed, None, None).unwrap_err().to_string();
+        assert!(err.contains("unclosed `siblings` fenced block"), "{err}");
+    }
+
+    #[test]
+    fn rejects_malformed_lines_and_da5_path_violations() {
+        for (line, expected_fragment) in [
+            ("unknown src/a.rs", "unknown siblings directive"),
+            ("changed", "malformed entry"),
+            ("changed /abs/path.rs", "leading `/`"),
+            ("changed /", "leading `/`"),
+            ("changed ./a.rs", "`.` or `..`"),
+            ("changed ../a.rs", "`.` or `..`"),
+            ("changed src/../a.rs", "`.` or `..`"),
+            ("changed src//a.rs", "empty path segments"),
+            ("changed src/a.rs//", "empty path segments"),
+            ("changed src/*.rs", "glob metacharacters"),
+            ("changed src/?.rs", "glob metacharacters"),
+            ("changed src/[ab].rs", "glob metacharacters"),
+            ("changed src\\a.rs", "backslashes"),
+            ("changed src/a b.rs", "whitespace"),
+            ("unaffected src/a.rs", "missing ` -- <REASON>`"),
+            ("unaffected src/a.rs --", "cannot be empty"),
+            ("unaffected src/a.rs --   ", "cannot be empty"),
+            (
+                "deferred src/a.rs",
+                "missing ` -> <[PROJECT::]SERIES:ITEM>`",
+            ),
+            ("deferred src/a.rs ->", "single `<[PROJECT::]SERIES:ITEM>`"),
+            (
+                "deferred src/a.rs -> a:i1 extra",
+                "single `<[PROJECT::]SERIES:ITEM>`",
+            ),
+        ] {
+            let body = format!("```siblings\n\n{line}\n```\n");
+            let err =
+                parse_entries(&body, None, None).expect_err(&format!("expected {line:?} to fail"));
+            let full = format!("{err:#}");
+            assert!(
+                full.contains("line 2") && full.contains(expected_fragment),
+                "line {line:?} gave unexpected error: {full}"
+            );
+        }
+
+        // Valid paths with dotfiles, double-dash filenames, and trailing slash normalization.
+        let body = "\
+```siblings
+changed .arc/gates.toml
+changed src/commands/
+unaffected src/foo--bar.rs -- keeps -- verbatim in reason
+deferred src/baz.rs -> other::series:i1
+```
+";
+        let parsed = parse_entries(body, None, None).unwrap();
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].entry.path(), ".arc/gates.toml");
+        assert_eq!(parsed[1].entry.path(), "src/commands");
+        assert_eq!(
+            parsed[2].entry,
+            SiblingEntry::Unaffected {
+                path: "src/foo--bar.rs".into(),
+                reason: "keeps -- verbatim in reason".into(),
+            }
+        );
+        assert_eq!(
+            parsed[3].entry,
+            SiblingEntry::Deferred {
+                path: "src/baz.rs".into(),
+                target: "other::series:i1".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn evaluates_prefix_matching_deduplication_and_undeclared_scope() {
+        let entries = vec![
+            SiblingEntry::Changed {
+                path: "src/commands".into(),
+            },
+            SiblingEntry::Changed {
+                path: "src/missing.rs".into(),
+            },
+            SiblingEntry::Changed {
+                path: "src/missing.rs".into(),
+            },
+            SiblingEntry::Unaffected {
+                path: "src/unaffected.rs".into(),
+                reason: "unchanged by design".into(),
+            },
+            SiblingEntry::Deferred {
+                path: "src/deferred.rs".into(),
+                target: "s:i1".into(),
+            },
+        ];
+        let touched = vec![
+            "src/commands/lifecycle.rs".to_string(),
+            "src/commands_extra/other.rs".to_string(),
+            "src/unaffected.rs".to_string(),
+            "src/commands/lifecycle.rs".to_string(),
+        ];
+        let status = evaluate(&entries, true, &touched);
+        assert!(status.enforced);
+        assert_eq!(status.missing_changed, vec!["src/missing.rs"]);
+        assert_eq!(
+            status.undeclared_scope,
+            vec!["src/commands_extra/other.rs", "src/unaffected.rs"]
+        );
+    }
+}

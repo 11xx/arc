@@ -1114,7 +1114,12 @@ const VALID_BOUNDED_BODY: &str = "\
 Plan slice 1.
 
 ## Siblings
-Checked peer call sites; all accounted for (changed).
+Checked peer call sites; all accounted for.
+
+```siblings
+changed src/commands/scaffold.rs
+unaffected src/guide.rs -- no unrelated changes
+```
 
 ## Scope
 Implement required brief sections.
@@ -1194,10 +1199,15 @@ Run tests.
     );
     let expected_required =
         serde_json::json!(["Ledger", "Siblings", "Scope", "Out of scope", "Acceptance"]);
+    let expected_siblings = serde_json::json!([
+        {"kind": "changed", "path": "src/commands/scaffold.rs"},
+        {"kind": "unaffected", "path": "src/guide.rs", "reason": "no unrelated changes"},
+    ]);
     assert_eq!(write_json["schema"], "arc-brief/2");
     assert_eq!(write_json["brief"]["scaffold"], "bounded");
     assert_eq!(write_json["brief"]["required_sections"], expected_required);
     assert_eq!(write_json["brief"]["siblings_mode"], "enforce");
+    assert_eq!(write_json["brief"]["siblings"], expected_siblings);
 
     let read_json = json_stdout(
         repo.arc(&repo.root)
@@ -1207,6 +1217,7 @@ Run tests.
     assert_eq!(read_json["brief"]["scaffold"], "bounded");
     assert_eq!(read_json["brief"]["required_sections"], expected_required);
     assert_eq!(read_json["brief"]["siblings_mode"], "enforce");
+    assert_eq!(read_json["brief"]["siblings"], expected_siblings);
     let body = read_json["brief"]["body"].as_str().unwrap();
     assert!(!body.contains("+++"), "raw front-matter leaked:\n{body}");
     assert!(body.contains("Bounded-plan slice brief."), "{body}");
@@ -1224,6 +1235,7 @@ Run tests.
     assert_eq!(shown["briefs"][0]["scaffold"], "bounded");
     assert_eq!(shown["briefs"][0]["required_sections"], expected_required);
     assert_eq!(shown["briefs"][0]["siblings_mode"], "enforce");
+    assert_eq!(shown["briefs"][0]["siblings"], expected_siblings);
 
     let status = json_stdout(
         repo.arc(&repo.root)
@@ -1233,8 +1245,9 @@ Run tests.
     assert_eq!(status["brief"]["scaffold"], "bounded");
     assert_eq!(status["brief"]["required_sections"], expected_required);
     assert_eq!(status["brief"]["siblings_mode"], "enforce");
+    assert_eq!(status["brief"]["siblings"], expected_siblings);
 
-    // Probe-only follow-up edit preserves scaffold metadata.
+    // Probe-only follow-up edit preserves scaffold metadata and parsed siblings.
     let edited_write = json_stdout(repo.arc(&repo.root).args([
         "brief",
         "bounded-brief",
@@ -1250,6 +1263,7 @@ Run tests.
         expected_required
     );
     assert_eq!(edited_write["brief"]["siblings_mode"], "enforce");
+    assert_eq!(edited_write["brief"]["siblings"], expected_siblings);
 
     let edited_read = json_stdout(
         repo.arc(&repo.root)
@@ -1258,6 +1272,7 @@ Run tests.
     assert_eq!(edited_read["brief"]["scaffold"], "bounded");
     assert_eq!(edited_read["brief"]["required_sections"], expected_required);
     assert_eq!(edited_read["brief"]["siblings_mode"], "enforce");
+    assert_eq!(edited_read["brief"]["siblings"], expected_siblings);
     assert_eq!(edited_read["brief"]["body"], read_json["brief"]["body"]);
 }
 
@@ -1744,4 +1759,302 @@ fn brief_probe_item_binding_and_validation() {
         check_text.contains(&format!("\"items\":[\"{series_file}:i1\"]")),
         "redeclared_probes must preserve items: {check_text}"
     );
+}
+
+#[test]
+fn brief_siblings_block_parsing_refusals_and_deferred_journal_validation() {
+    let repo = Repo::new();
+    let change_id = begin(&repo, "siblings-parse");
+
+    // Local progress series: standing i1, dropped i2, split i3, transferred i4, plus a retired series.
+    let local_out = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "local-plan",
+        "--title",
+        "Local Plan",
+        "--item",
+        "Standing item",
+        "--item",
+        "Dropped item",
+        "--item",
+        "Split item",
+        "--item",
+        "Transferred item",
+    ]));
+    let local_series = local_out.lines().next().unwrap().trim().to_string();
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "drop",
+        "local-plan",
+        "i2",
+        "--reason",
+        "obsolete",
+    ]));
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "split",
+        "local-plan",
+        "i3",
+        "--into",
+        "Part A",
+        "--into",
+        "Part B",
+        "--reason",
+        "split for testing",
+    ]));
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "dest-series",
+        "--title",
+        "Destination",
+        "--item",
+        "Initial",
+    ]));
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "transfer",
+        "local-plan",
+        "i4",
+        "--to",
+        "dest-series",
+        "--reason",
+        "moved",
+    ]));
+
+    // Retired local series.
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "retired-plan",
+        "--title",
+        "Retired",
+        "--item",
+        "Old item",
+    ]));
+    let conclusion_file = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "conclusion",
+                "retired-plan-done",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Done\n"),
+    );
+    let conclusion_name = Path::new(conclusion_file.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "retire",
+        "retired-plan",
+        "--by",
+        &conclusion_name,
+    ]));
+
+    // Registered foreign project with a standing item and a dropped item.
+    let foreign = repo.home.join("foreign-siblings");
+    fs::create_dir_all(&foreign).unwrap();
+    git(&foreign, &["init", "-b", "master"]);
+    git(&foreign, &["config", "user.name", "Tester"]);
+    git(&foreign, &["config", "user.email", "tester@arc.local"]);
+    fs::write(foreign.join("README.md"), "# Foreign\n").unwrap();
+    git(&foreign, &["add", "README.md"]);
+    git(&foreign, &["commit", "-m", "chore: init foreign"]);
+    let foreign_out = stdout(repo.arc(&foreign).args([
+        "progress",
+        "start",
+        "remote-plan",
+        "--title",
+        "Remote Plan",
+        "--item",
+        "Remote standing",
+        "--item",
+        "Remote dropped",
+    ]));
+    let foreign_series = foreign_out.lines().next().unwrap().trim().to_string();
+    stdout(repo.arc(&foreign).args([
+        "progress",
+        "drop",
+        "remote-plan",
+        "i2",
+        "--reason",
+        "dropped remotely",
+    ]));
+    // Opening a change in foreign registers it in the shared workspace registry.
+    stdout(repo.arc(&foreign).args(["begin", "reg", "--no-worktree"]));
+    let foreign_dir = stdout(repo.arc(&foreign).args(["journal", "dir"]));
+    let foreign_slug = Path::new(foreign_dir.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    let before = event_count(&repo, &change_id);
+
+    // 1. Missing `siblings` block under `bounded` (`siblings = "enforce"`) refuses.
+    let bounded_no_block = "\
+## Ledger
+Plan slice.
+
+## Siblings
+Prose only, no fenced siblings block.
+
+## Scope
+Something.
+
+## Out of scope
+Nothing.
+
+## Acceptance
+Tests.
+";
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            &change_id,
+            "--scaffold",
+            "bounded",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin(bounded_no_block)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "missing a required `siblings` fenced block",
+        ));
+
+    // 2. Two `siblings` blocks refuse even without a scaffold.
+    let two_blocks = "```siblings\nchanged a.rs\n```\n\n~~~siblings\nchanged b.rs\n~~~\n";
+    repo.arc(&repo.root)
+        .args(["brief", &change_id, "--body-file", "-"])
+        .write_stdin(two_blocks)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "multiple `siblings` fenced blocks",
+        ));
+
+    // 3. Syntax, DA5 path, and deferred target refusals all reject without writing events.
+    for (body, expected) in [
+        ("```siblings\n   \n```\n", "is empty"),
+        ("```siblings\nchanged a.rs\n", "unclosed `siblings`"),
+        (
+            "```siblings\nbogus src/a.rs\n```\n",
+            "unknown siblings directive",
+        ),
+        (
+            "```siblings\nunaffected src/a.rs\n```\n",
+            "missing ` -- <REASON>`",
+        ),
+        (
+            "```siblings\nunaffected src/a.rs --   \n```\n",
+            "cannot be empty",
+        ),
+        ("```siblings\nchanged /abs.rs\n```\n", "leading `/`"),
+        ("```siblings\nchanged /\n```\n", "leading `/`"),
+        ("```siblings\nchanged ../up.rs\n```\n", "`.` or `..`"),
+        ("```siblings\nchanged ./dot.rs\n```\n", "`.` or `..`"),
+        (
+            "```siblings\nchanged src/*.rs\n```\n",
+            "glob metacharacters",
+        ),
+        (
+            "```siblings\nchanged src/?.rs\n```\n",
+            "glob metacharacters",
+        ),
+        (
+            "```siblings\nchanged src/[ab].rs\n```\n",
+            "glob metacharacters",
+        ),
+        ("```siblings\nchanged src\\a.rs\n```\n", "backslashes"),
+        ("```siblings\nchanged src/a b.rs\n```\n", "whitespace"),
+        (
+            "```siblings\ndeferred src/a.rs -> no-such-series:i1\n```\n",
+            "no series named",
+        ),
+        (
+            "```siblings\ndeferred src/a.rs -> retired-plan:i1\n```\n",
+            "was retired",
+        ),
+        (
+            "```siblings\ndeferred src/a.rs -> local-plan:i99\n```\n",
+            "has no item i99",
+        ),
+        (
+            "```siblings\ndeferred src/a.rs -> local-plan:i2\n```\n",
+            "no longer stands",
+        ),
+        (
+            "```siblings\ndeferred src/a.rs -> local-plan:i3\n```\n",
+            "no longer stands",
+        ),
+        (
+            "```siblings\ndeferred src/a.rs -> local-plan:i4\n```\n",
+            "no longer stands",
+        ),
+        (
+            "```siblings\ndeferred src/a.rs -> unknown-project::remote-plan:i1\n```\n",
+            "unknown-project",
+        ),
+        (
+            "```siblings\ndeferred src/a.rs -> foreign-siblings::remote-plan:i2\n```\n",
+            "no longer stands",
+        ),
+    ] {
+        repo.arc(&repo.root)
+            .args(["brief", &change_id, "--body-file", "-"])
+            .write_stdin(body)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(expected));
+    }
+    assert_eq!(event_count(&repo, &change_id), before);
+
+    // 4. Valid tilde fence with normalized trailing slash, unaffected reason, local deferred, and cross-project deferred.
+    let valid_body = "\
+Contract with checked siblings.
+
+~~~siblings
+changed src/commands/
+unaffected src/guide.rs -- docs unchanged
+deferred src/local.rs -> local-plan:i1
+deferred src/remote.rs -> foreign-siblings::remote-plan:i1
+~~~
+";
+    let write_json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["brief", &change_id, "--body-file", "-", "--json"])
+            .write_stdin(valid_body),
+    );
+    let expected_siblings = serde_json::json!([
+        {"kind": "changed", "path": "src/commands"},
+        {"kind": "unaffected", "path": "src/guide.rs", "reason": "docs unchanged"},
+        {"kind": "deferred", "path": "src/local.rs", "target": format!("{local_series}:i1")},
+        {"kind": "deferred", "path": "src/remote.rs", "target": format!("{foreign_slug}::{foreign_series}:i1")},
+    ]);
+    assert_eq!(write_json["brief"]["siblings"], expected_siblings);
+
+    let read_json = json_stdout(repo.arc(&repo.root).args(["brief", &change_id, "--json"]));
+    assert_eq!(read_json["brief"]["siblings"], expected_siblings);
+
+    let show_json = json_stdout(repo.arc(&repo.root).args(["show", &change_id, "--json"]));
+    assert_eq!(show_json["briefs"][0]["siblings"], expected_siblings);
+
+    // Plain brief without a siblings block omits `siblings` everywhere.
+    let plain_id = begin(&repo, "plain-no-siblings");
+    let plain_write = json_stdout(
+        repo.arc(&repo.root)
+            .args(["brief", &plain_id, "--body-file", "-", "--json"])
+            .write_stdin("Just prose.\n"),
+    );
+    assert!(plain_write["brief"].get("siblings").is_none());
+    let plain_read = json_stdout(repo.arc(&repo.root).args(["brief", &plain_id, "--json"]));
+    assert!(plain_read["brief"].get("siblings").is_none());
 }

@@ -47,6 +47,8 @@ struct CheckOutput<'a> {
     ready: bool,
     exit_code: i32,
     blockers: Vec<CheckBlocker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    siblings: Option<&'a crate::status::SiblingsStatus>,
     #[serde(skip_serializing_if = "<[crate::status::UnprovedItem]>::is_empty")]
     unproved_items: &'a [crate::status::UnprovedItem],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6002,6 +6004,7 @@ fn queue_dry_run(
                     | status::Blocker::HoldActive
                     | status::Blocker::NoValidApproval
                     | status::Blocker::AcceptanceProbesNotGreen
+                    | status::Blocker::SiblingsUnchanged
                     | status::Blocker::ItemsUnproved
             )
         }) {
@@ -8805,6 +8808,7 @@ fn check(
                     exit_code: blocker.exit_code(),
                 })
                 .collect(),
+            siblings: report.siblings.as_ref(),
             unproved_items: &report.unproved_items,
             proof_check_error: report.proof_check_error.as_deref(),
             advisories: &report.advisories,

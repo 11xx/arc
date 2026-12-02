@@ -155,6 +155,9 @@ pub struct Brief {
     /// Sibling-site verification mode declared by the scaffold, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub siblings_mode: Option<crate::model::SiblingsMode>,
+    /// Parsed sibling-site entries from the brief's `siblings` fenced block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<crate::model::SiblingEntry>,
 }
 
 /// The change's latest changelog record: its release copy, or the record
@@ -2802,6 +2805,7 @@ pub fn reduce_with_repository(
                 scaffold,
                 required_sections,
                 siblings_mode,
+                siblings,
             } => state.briefs.push(Brief {
                 event_id: ev.event_id.clone(),
                 ts: ev.created_at,
@@ -2823,6 +2827,7 @@ pub fn reduce_with_repository(
                 scaffold: scaffold.clone(),
                 required_sections: required_sections.clone(),
                 siblings_mode: *siblings_mode,
+                siblings: siblings.clone(),
             }),
             Payload::ChangelogRecorded {
                 category,

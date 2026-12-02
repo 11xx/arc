@@ -1350,9 +1350,10 @@ RUN A CHANGE
   These flags are mutually exclusive with `--probes-json`.
   Probe edits without `--body-file` or `--scaffold` require a preceding brief
   and preserve its body, title, plan reference, slice, captured plan provenance,
-  mandatory reads, and scaffold metadata (`scaffold`, `required_sections`,
-  `siblings_mode`). Explicit title, plan, or read inputs replace those
-  fields. A body or scaffold records a replacement contract.
+  mandatory reads, scaffold metadata (`scaffold`, `required_sections`,
+  `siblings_mode`), and parsed `siblings` entries. Explicit title, plan, or
+  read inputs replace those fields. A body or scaffold records a replacement
+  contract.
 
   A brief scaffold (`.arc/templates/<name>.md` or a built-in: `sol-low`,
   `sol-high`, `reviewer`, `bounded`, `discussion`, `feedback`) may open with
@@ -1375,6 +1376,48 @@ RUN A CHANGE
   `arc journal scaffolds --json` and `--show <name> --json`
   (`arc-journal-scaffolds/2`) expose each scaffold's `required` and `siblings`
   metadata.
+
+  Checked `siblings` blocks declare peer sites in one fenced code block whose
+  trimmed info string is `siblings` (backtick or tilde fences, following
+  CommonMark closing-fence rules). At most one `siblings` block may appear in a
+  brief body; multiple blocks, unclosed blocks, and empty blocks are refused.
+  Scaffolds declaring `siblings = "enforce"` (such as built-in `bounded`)
+  require a `siblings` block at brief write; undeclared or `siblings = "advisory"`
+  briefs allow omitting it, and when present validate and evaluate it in
+  advisory mode. Inside the block, blank lines are ignored and every other line
+  must be one of:
+    - `changed <PATH>`
+    - `unaffected <PATH> -- <REASON>` (non-empty reason required)
+    - `deferred <PATH> -> <[PROJECT::]SERIES:ITEM>` (validated at brief write
+      against this project's or a registered foreign project's journal: must
+      name a standing item in a non-retired progress series, refusing unknown
+      projects, unknown or retired series, unknown items, and dropped, split,
+      or transferred items)
+  Paths must be repo-relative files or directory prefixes: empty paths, leading
+  `/`, `.` or `..` segments, empty segments (`//`), glob metacharacters
+  (`*`, `?`, `[`, `]`), backslashes, and whitespace are refused; a single
+  trailing `/` is normalized.
+
+  At readiness for an open change whose current patchset binds a brief carrying
+  parsed `siblings` entries, arc diffs the tree from the brief's `base_revision`
+  (falling back to the patchset's base) to the patchset head without rename
+  detection. Deleted paths count as touched; renamed paths count both old and
+  new paths as touched; a directory prefix `P` is touched when any touched path
+  equals `P` or starts with `P/`. `missing_changed` lists every declared
+  `changed` path not matched by the diff (in declaration order, deduplicated).
+  `undeclared_scope` lists every touched path not matched by any declared
+  `changed` entry (sorted, deduplicated) and is always advisory. When
+  `siblings = "enforce"` and `missing_changed` is non-empty, `arc check` and
+  `arc integrate` block with exit 22 (`siblings-unchanged`), between 12
+  (`acceptance-probes-not-green`) and 23 (`items-unproved`). In advisory mode,
+  untouched `changed` paths emit an advisory without blocking. `arc brief --json`,
+  `arc show --json`, `arc status`, and `arc check --json` expose `siblings`
+  when declared and omit it for briefs with no `siblings` block. Historical
+  and as-of readiness reads skip the siblings check when no checkout is
+  available to diff against. Enforcement belongs to each brief version: a
+  later version written without the enforcing template drops `siblings =
+  "enforce"`, and from v2 onward must record its cause (`--caused-by` or
+  `--cause-note`).
 
   Probe cost bounds are opt-in and separate from `[budget] total`. An optional
   `[probes]` table in `.arc/gates.toml` or operator policy declares default
@@ -5590,12 +5633,18 @@ EXIT CODES
       requires rebasing; it shadows 14 when both are present.
     `arc check` exits 12 when a declared acceptance probe is not
       discriminating.
+    `arc check` exits 22 (`siblings-unchanged`) when the current patchset's
+      bound brief declares `siblings = "enforce"` and at least one declared
+      `changed` path in its `siblings` fenced block was untouched between the
+      brief's base and the patchset head; in precedence it follows 12
+      (`acceptance-probes-not-green`) and precedes 23 (`items-unproved`) and 4
+      (`hold-active`).
     `arc check` exits 23 (`items-unproved`) when a standing item in an active
       local progress series with effective `proof = required` is linked to the
       change and lacks a covering discriminating acceptance probe on the
       current patchset's brief, or when this project's journal cannot be
       resolved or exists but cannot be read (`proof_check_error`); in
-      precedence it follows 12 (`acceptance-probes-not-green`) and precedes 4
+      precedence it follows 22 (`siblings-unchanged`) and precedes 4
       (`hold-active`).
     `arc check` exits 13 while the change declares it is iterating.
     `arc check` exits 14 when the tree a merge would ship has no gate
@@ -7832,7 +7881,7 @@ pub(crate) fn blocker_pointers(blockers: &[crate::blockers::Blocker]) -> String 
             Blocker::MergedTreeUnevaluated | Blocker::GatesNotGreen => "rules-evidence",
             Blocker::BlockingFindings => "repair",
             Blocker::NoValidApproval => "debt",
-            Blocker::AcceptanceProbesNotGreen => "probes",
+            Blocker::AcceptanceProbesNotGreen | Blocker::SiblingsUnchanged => "probes",
             Blocker::ItemsUnproved => "progress",
             Blocker::Closed
             | Blocker::BranchMissing

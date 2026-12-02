@@ -10,8 +10,10 @@ siblings = "enforce"
 > - **Ledger**: IDs and sources this slice answers (plan artifact and slice,
 >   journal artifacts, findings, issues, or prior decisions).
 > - **Siblings**: Peer sites checked by searching and reading the tree
->   (callers, parallel paths, schemas, help/guide surfaces, tests), each marked
->   `changed`, `unaffected` (with reason), or `deferred` (with tracking target).
+>   (callers, parallel paths, schemas, help/guide surfaces, tests), declared in
+>   one fenced `siblings` block (```` ```siblings ````) using `changed PATH`,
+>   `unaffected PATH -- REASON`, or `deferred PATH -> SERIES:ITEM` (or
+>   `PROJECT::SERIES:ITEM`).
 > - **Scope**: Exact deliverables — files, surfaces, contracts, and behavior —
 >   this slice produces and nothing beyond them.
 > - **Out of scope**: Explicit exclusions and adjacent work deliberately left

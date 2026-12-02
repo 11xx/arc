@@ -76,6 +76,7 @@ mod review_ladder;
 mod rewrite;
 mod selection;
 mod session_store;
+mod siblings;
 mod slots;
 mod state;
 mod status;
@@ -908,9 +909,15 @@ enum Cmd {
     ///
     /// Probe edits without --body-file or --scaffold require a preceding
     /// brief and preserve its body and omitted title, plan provenance,
-    /// mandatory reads, and scaffold metadata. Explicit metadata replaces the
-    /// corresponding fields. A body or scaffold records a replacement contract.
-    /// Forbidden planner coordinates grant no credit in text or JSON reads.
+    /// mandatory reads, scaffold metadata, and parsed `siblings` entries.
+    /// Explicit metadata replaces the corresponding fields. A body or scaffold
+    /// records a replacement contract. At most one `siblings` fenced block may
+    /// appear in a brief body (`changed <PATH>`, `unaffected <PATH> -- <REASON>`,
+    /// or `deferred <PATH> -> <[PROJECT::]SERIES:ITEM>`); scaffolds declaring
+    /// `siblings = "enforce"` (such as `bounded`) require that block at write
+    /// and block readiness (exit 22) when any declared `changed` path is
+    /// untouched. Forbidden planner coordinates grant no credit in text or
+    /// JSON reads.
     Brief {
         /// Assert a planner on the change when writing a brief (repeatable).
         /// Value: harness:model[#effort] or Name <email>. Without a value,

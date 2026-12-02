@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub use crate::blockers::Blocker;
+pub use crate::siblings::SiblingsStatus;
 
 pub const STATUS_SCHEMA: &str = "arc-status/27";
 pub const BLOCKER_STATUS_SCHEMA: &str = "arc-blocker-status/1";
@@ -1814,6 +1815,11 @@ pub struct StatusReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub declaration_notes: Vec<String>,
     pub probes: Vec<ProbeStatus>,
+    /// Diff-derived status of the current patchset's bound brief `siblings`
+    /// fenced block; absent when no `siblings` block was declared or no live
+    /// repository diff is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub siblings: Option<SiblingsStatus>,
     /// Standing local progress-series items linked to this change that require
     /// proof and are not covered by a discriminating acceptance probe at head.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1923,6 +1929,8 @@ pub struct BriefStatus {
     pub required_sections: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub siblings_mode: Option<crate::model::SiblingsMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<crate::model::SiblingEntry>,
     pub recorded_at: DateTime<Utc>,
 }
 
@@ -3101,6 +3109,35 @@ fn build_report(
         })
         .unwrap_or_default();
 
+    let siblings = if state.is_closed() {
+        None
+    } else {
+        siblings_status_for_change(cwd, state, latest_patchset.as_ref())
+    };
+    if let Some(siblings_status) = &siblings {
+        if !siblings_status.enforced && !siblings_status.missing_changed.is_empty() {
+            advisories.push(Advisory {
+                code: "siblings-unchanged",
+                detail: format!(
+                    "declared `changed` sibling path(s) not touched between brief base and patchset head: {}",
+                    siblings_status.missing_changed.join(", ")
+                ),
+            });
+        }
+        if !siblings_status.undeclared_scope.is_empty() {
+            advisories.push(Advisory {
+                code: "undeclared-scope",
+                detail: format!(
+                    "touched path(s) not covered by any `changed` entry in the brief's `siblings` block: {}",
+                    siblings_status.undeclared_scope.join(", ")
+                ),
+            });
+        }
+    }
+    let siblings_unchanged = siblings
+        .as_ref()
+        .is_some_and(|status| status.enforced && !status.missing_changed.is_empty());
+
     let (unproved_items, proof_check_error) = if state.is_closed() {
         (Vec::new(), None)
     } else {
@@ -3145,6 +3182,7 @@ fn build_report(
             .iter()
             .map(|probe| probe.discriminating_at_head)
             .collect(),
+        siblings_unchanged,
         unproved_items: !unproved_items.is_empty() || proof_check_error.is_some(),
         hold_active: !state.holds.is_empty(),
     });
@@ -3237,6 +3275,12 @@ fn build_report(
             .find(|probe| !probe.discriminating_at_head)
         {
             format!("run_probe:{}", probe.name)
+        } else if let Some(path) = siblings
+            .as_ref()
+            .filter(|siblings| siblings.enforced)
+            .and_then(|siblings| siblings.missing_changed.first())
+        {
+            format!("touch_sibling:{path}")
         } else if proof_check_error.is_some() {
             "repair_journal".into()
         } else if let Some(item) = unproved_items.first() {
@@ -3311,6 +3355,7 @@ fn build_report(
         || probe_statuses
             .iter()
             .any(|probe| !probe.discriminating_at_head)
+        || siblings_unchanged
         || !unproved_items.is_empty()
         || proof_check_error.is_some();
     let review_options: Vec<&'static str> = if higher_priority_work
@@ -3429,6 +3474,7 @@ fn build_report(
             scaffold: brief.scaffold.clone(),
             required_sections: brief.required_sections.clone(),
             siblings_mode: brief.siblings_mode,
+            siblings: brief.siblings.clone(),
             recorded_at: brief.ts,
         }),
         head_matches_latest_patchset: head_matches,
@@ -3452,6 +3498,7 @@ fn build_report(
         budget_rules: gates.budget.clone(),
         declaration_notes: Vec::new(),
         probes: probe_statuses,
+        siblings,
         unproved_items,
         proof_check_error,
         blocker_summary,
@@ -3529,6 +3576,46 @@ pub fn claim_status_at(
             )
         }),
     })
+}
+
+/// Evaluate the current patchset's bound brief `siblings` block against the
+/// raw tree diff between the brief's base revision (falling back to the
+/// patchset's base) and the patchset head. Deleted paths and both sides of a
+/// rename count as touched because `raw_tree_diff_between` runs with
+/// `--no-renames`.
+fn siblings_status_for_change(
+    cwd: Option<&Path>,
+    state: &ChangeState,
+    latest_patchset: Option<&crate::state::Patchset>,
+) -> Option<SiblingsStatus> {
+    let cwd = cwd?;
+    let patchset = latest_patchset?;
+    let brief_ref = patchset.brief_ref.as_ref()?;
+    let brief = state
+        .briefs
+        .iter()
+        .find(|brief| brief.event_id == brief_ref.event_id)?;
+    if brief.siblings.is_empty() {
+        return None;
+    }
+    let enforced = brief.siblings_mode == Some(crate::model::SiblingsMode::Enforce);
+    let base = brief
+        .base_revision
+        .as_deref()
+        .unwrap_or(patchset.base.as_str());
+    let touched_paths: Vec<String> = match gitio::raw_tree_diff_between(cwd, base, &patchset.head) {
+        Ok(diff) => diff
+            .into_iter()
+            .map(|entry| String::from_utf8_lossy(&entry.path).into_owned())
+            .collect(),
+        Err(_) if enforced => Vec::new(),
+        Err(_) => return None,
+    };
+    Some(crate::siblings::evaluate(
+        &brief.siblings,
+        enforced,
+        &touched_paths,
+    ))
 }
 
 /// Active, unretired progress series in this project's journal whose standing
@@ -4236,6 +4323,7 @@ mod tests {
             Blocker::NoValidApproval,
             Blocker::GatesNotGreen,
             Blocker::AcceptanceProbesNotGreen,
+            Blocker::SiblingsUnchanged,
             Blocker::ItemsUnproved,
             Blocker::HoldActive,
         ];
@@ -4261,6 +4349,11 @@ mod tests {
             Blocker::AcceptanceProbesNotGreen.exit_code(),
             12,
             "the probe blocker must keep its own code"
+        );
+        assert_eq!(
+            Blocker::SiblingsUnchanged.exit_code(),
+            22,
+            "the siblings-unchanged blocker must keep its own code"
         );
         assert_eq!(
             Blocker::ItemsUnproved.exit_code(),

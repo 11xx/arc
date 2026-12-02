@@ -634,6 +634,7 @@ pub fn begin(
                         scaffold: None,
                         required_sections: Vec::new(),
                         siblings_mode: None,
+                        siblings: Vec::new(),
                     },
                 )?;
                 if let Err(error) = store.append_local_event(&mut event) {
@@ -1164,15 +1165,34 @@ pub fn brief(
                 bail!("brief is missing required section(s) for scaffold {name:?}: {detail}");
             }
         }
-        let (body, recorded_scaffold, required_sections, siblings_mode) = match parsed_scaffold {
-            Some((name, parsed)) => (
-                super::scaffold::filled(&parsed.body, &content),
-                Some(name),
-                parsed.meta.required,
-                parsed.meta.siblings,
-            ),
-            None => (content, None, Vec::new(), None),
-        };
+        let (body, recorded_scaffold, required_sections, siblings_mode, siblings) =
+            if replaces_contract {
+                let (body, recorded_scaffold, required_sections, siblings_mode) =
+                    match parsed_scaffold {
+                        Some((name, parsed)) => (
+                            super::scaffold::filled(&parsed.body, &content),
+                            Some(name),
+                            parsed.meta.required,
+                            parsed.meta.siblings,
+                        ),
+                        None => (content.clone(), None, Vec::new(), None),
+                    };
+                let siblings = crate::siblings::parse_and_validate(
+                    ctx,
+                    &content,
+                    siblings_mode,
+                    recorded_scaffold.as_deref(),
+                )?;
+                (
+                    body,
+                    recorded_scaffold,
+                    required_sections,
+                    siblings_mode,
+                    siblings,
+                )
+            } else {
+                (String::new(), None, Vec::new(), None, Vec::new())
+            };
         let must_read = super::selection::read_requirements(ctx, &must_read)?;
         let store = ctx.store()?;
         let (change_id, _transition, state) = locked_state(&store, reference)?;
@@ -1187,6 +1207,7 @@ pub fn brief(
             recorded_scaffold,
             required_sections,
             siblings_mode,
+            siblings,
         ) = if !replaces_contract {
             let previous = previous.ok_or_else(|| {
                 anyhow::anyhow!(
@@ -1212,6 +1233,7 @@ pub fn brief(
                 previous.scaffold.clone(),
                 previous.required_sections.clone(),
                 previous.siblings_mode,
+                previous.siblings.clone(),
             )
         } else {
             (
@@ -1224,6 +1246,7 @@ pub fn brief(
                 recorded_scaffold,
                 required_sections,
                 siblings_mode,
+                siblings,
             )
         };
         let acceptance_probes = match probes_json.as_deref() {
@@ -1269,6 +1292,7 @@ pub fn brief(
             scaffold: recorded_scaffold.clone(),
             required_sections: required_sections.clone(),
             siblings_mode,
+            siblings: siblings.clone(),
         };
         ensure_append_allowed(&state, &payload)?;
         // A first brief renegotiates nothing, so non-forge causes are refused
@@ -1329,6 +1353,9 @@ pub fn brief(
             }
             if let Some(mode) = siblings_mode {
                 brief_json["siblings_mode"] = serde_json::json!(mode);
+            }
+            if !siblings.is_empty() {
+                brief_json["siblings"] = serde_json::json!(siblings);
             }
             println!(
                 "{}",
@@ -2033,6 +2060,9 @@ fn show(
             Ok(report) => {
                 value["gate_status"] = serde_json::to_value(&report.gates)?;
                 value["probe_status"] = serde_json::to_value(&report.probes)?;
+                if let Some(siblings) = &report.siblings {
+                    value["siblings"] = serde_json::to_value(siblings)?;
+                }
                 if !report.unproved_items.is_empty() {
                     value["unproved_items"] = serde_json::to_value(&report.unproved_items)?;
                 }
@@ -2140,6 +2170,9 @@ fn show_tagged(ctx: &Ctx, tags: Vec<String>, json: bool) -> Result<()> {
                     Ok(report) => {
                         value["gate_status"] = serde_json::to_value(&report.gates)?;
                         value["probe_status"] = serde_json::to_value(&report.probes)?;
+                        if let Some(siblings) = &report.siblings {
+                            value["siblings"] = serde_json::to_value(siblings)?;
+                        }
                         if !report.unproved_items.is_empty() {
                             value["unproved_items"] = serde_json::to_value(&report.unproved_items)?;
                         }
