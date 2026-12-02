@@ -196,6 +196,21 @@ fn is_indented_code_line(line: &str) -> bool {
     false
 }
 
+fn is_html_comment_block_start(line: &str) -> bool {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    leading_spaces <= 3 && line[leading_spaces..].starts_with("<!--")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommentState {
+    None,
+    /// CommonMark Type 2 HTML comment block (`^ {0,3}<!--`), which interrupts a
+    /// paragraph and ends at the end of the first line containing `-->`.
+    Block,
+    /// Inline HTML comment opened mid-line inside prose.
+    Inline,
+}
+
 fn extract_blocks(body: &str) -> Result<Vec<SiblingsBlock>> {
     let lines: Vec<&str> = body
         .lines()
@@ -203,7 +218,7 @@ fn extract_blocks(body: &str) -> Result<Vec<SiblingsBlock>> {
         .collect();
     let mut blocks = Vec::new();
     let mut active: Option<(OpenFence, Vec<(usize, String)>)> = None;
-    let mut in_html_comment = false;
+    let mut comment_state = CommentState::None;
     let mut i = 0;
 
     while i < lines.len() {
@@ -226,31 +241,53 @@ fn extract_blocks(body: &str) -> Result<Vec<SiblingsBlock>> {
             i += 1;
             continue;
         }
-        if in_html_comment {
-            if let Some(end) = line.find("-->") {
-                in_html_comment = false;
-                let tail = &line[end + 3..];
-                if !tail.trim().is_empty() {
-                    let mut paragraph = String::from(tail);
-                    let mut j = i + 1;
-                    while j < lines.len()
-                        && !lines[j].trim().is_empty()
-                        && parse_fence_open(lines[j]).is_none()
-                        && !is_atx_heading_line(lines[j])
-                    {
-                        paragraph.push('\n');
-                        paragraph.push_str(lines[j]);
-                        j += 1;
-                    }
-                    advance_html_comment(&paragraph, &mut in_html_comment);
-                    i = j;
-                    continue;
+        match comment_state {
+            CommentState::Block => {
+                if line.contains("-->") {
+                    comment_state = CommentState::None;
                 }
+                i += 1;
+                continue;
             }
+            CommentState::Inline => {
+                if let Some(end) = line.find("-->") {
+                    comment_state = CommentState::None;
+                    let tail = &line[end + 3..];
+                    if !tail.trim().is_empty() {
+                        let mut paragraph = String::from(tail);
+                        let mut j = i + 1;
+                        while j < lines.len()
+                            && !lines[j].trim().is_empty()
+                            && !is_html_comment_block_start(lines[j])
+                            && parse_fence_open(lines[j]).is_none()
+                            && !is_atx_heading_line(lines[j])
+                        {
+                            paragraph.push('\n');
+                            paragraph.push_str(lines[j]);
+                            j += 1;
+                        }
+                        let mut in_inline = false;
+                        advance_html_comment(&paragraph, &mut in_inline);
+                        if in_inline {
+                            comment_state = CommentState::Inline;
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            CommentState::None => {}
+        }
+        if line.trim().is_empty() || is_indented_code_line(line) {
             i += 1;
             continue;
         }
-        if line.trim().is_empty() || is_indented_code_line(line) {
+        if is_html_comment_block_start(line) {
+            if !line.contains("-->") {
+                comment_state = CommentState::Block;
+            }
             i += 1;
             continue;
         }
@@ -269,16 +306,22 @@ fn extract_blocks(body: &str) -> Result<Vec<SiblingsBlock>> {
             continue;
         }
         if is_atx_heading_line(line) {
-            advance_html_comment(line, &mut in_html_comment);
+            let mut in_inline = false;
+            advance_html_comment(line, &mut in_inline);
+            if in_inline {
+                comment_state = CommentState::Inline;
+            }
             i += 1;
             continue;
         }
         // Paragraph: inline code spans may cross line breaks within one
-        // paragraph (terminated by a blank line, fenced block, ATX heading, or EOF).
+        // paragraph (terminated by a blank line, HTML comment block start,
+        // fenced block, ATX heading, or EOF).
         let mut paragraph = String::from(line);
         let mut j = i + 1;
         while j < lines.len()
             && !lines[j].trim().is_empty()
+            && !is_html_comment_block_start(lines[j])
             && parse_fence_open(lines[j]).is_none()
             && !is_atx_heading_line(lines[j])
         {
@@ -286,7 +329,11 @@ fn extract_blocks(body: &str) -> Result<Vec<SiblingsBlock>> {
             paragraph.push_str(lines[j]);
             j += 1;
         }
-        advance_html_comment(&paragraph, &mut in_html_comment);
+        let mut in_inline = false;
+        advance_html_comment(&paragraph, &mut in_inline);
+        if in_inline {
+            comment_state = CommentState::Inline;
+        }
         i = j;
     }
 
@@ -928,8 +975,9 @@ changed src/main.rs
         let bad_after_inline_code = "Mention `<!--` inline.\n\n```siblings\nbogus file\n```\n";
         assert!(parse_entries(bad_after_inline_code, None, None).is_err());
 
-        // Multiline inline code spans within one paragraph must also not hide later fences.
-        let multiline_bad = "Open `foo\n<!--\nbar` close.\n\n```siblings\nbogus file\n```\n";
+        // Genuine multiline inline code spans (with prose before literal `<!--`, not a
+        // line-start HTML comment block) must not hide later fences.
+        let multiline_bad = "Open `foo\nprose <!--\nbar` close.\n\n```siblings\nbogus file\n```\n";
         assert!(parse_entries(multiline_bad, None, None).is_err());
 
         let multiline_two_blocks = "\
@@ -938,7 +986,7 @@ changed src/a.rs
 ```
 
 Note `multiline
-<!--
+prose <!--
 code` span.
 
 ```siblings
@@ -954,6 +1002,24 @@ changed src/b.rs
         assert!(
             err.to_string()
                 .contains("multiple `siblings` fenced blocks"),
+            "{err}"
+        );
+
+        // An unmatched backtick in prose MUST NOT pair across a line-start `<!--`
+        // HTML comment block boundary to unhide a commented-out siblings fence.
+        let commented_only = "\
+Prose ending in unmatched `
+<!-- comment with ` backtick
+```siblings
+unaffected base -- stable
+```
+-->
+";
+        let err = parse_entries(commented_only, Some(SiblingsMode::Enforce), Some("bounded"))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing a required `siblings` fenced block"),
             "{err}"
         );
 

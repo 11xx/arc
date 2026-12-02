@@ -2074,7 +2074,8 @@ deferred src/remote.rs -> foreign-siblings::remote-plan:i1
         .failure()
         .stderr(predicates::str::contains("unknown siblings directive"));
 
-    let multiline_inline_bad = "Open `foo\n<!--\nbar` close.\n\n```siblings\nbogus file\n```\n";
+    let multiline_inline_bad =
+        "Open `foo\nprose <!--\nbar` close.\n\n```siblings\nbogus file\n```\n";
     repo.arc(&repo.root)
         .args([
             "brief",
@@ -2108,7 +2109,7 @@ None.
 Tests.
 
 Note `multiline
-<!--
+prose <!--
 code` span.
 
 ```siblings
@@ -2131,6 +2132,47 @@ changed src/b.rs
         .failure()
         .stderr(predicates::str::contains(
             "multiple `siblings` fenced blocks",
+        ));
+
+    // Unmatched backtick before a line-start `<!--` HTML comment block must NOT
+    // pair across the block boundary and accept a commented-out siblings block.
+    let bounded_commented_only = "\
+## Ledger
+Item 1.
+
+## Siblings
+Prose ending in unmatched `
+<!-- comment with ` backtick
+```siblings
+unaffected base -- stable
+```
+-->
+
+## Scope
+Scope.
+
+## Out of scope
+None.
+
+## Acceptance
+Tests.
+";
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            &plain_id,
+            "--cause-note",
+            "test commented-only siblings rejected",
+            "--scaffold",
+            "bounded",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin(bounded_commented_only)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "missing a required `siblings` fenced block",
         ));
 
     let inline_good = "Document the `<!--` opener.\n\n```siblings\nchanged src/main.rs\n```\n";
