@@ -50,6 +50,8 @@ struct CheckOutput<'a> {
     #[serde(skip_serializing_if = "<[crate::status::UnprovedItem]>::is_empty")]
     unproved_items: &'a [crate::status::UnprovedItem],
     #[serde(skip_serializing_if = "Option::is_none")]
+    proof_check_error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     changelog_none: Option<&'a str>,
     /// What a lead should know and arc will not refuse for. Never affects
     /// `ready` or the exit code; a change may legitimately ship with one
@@ -8804,6 +8806,7 @@ fn check(
                 })
                 .collect(),
             unproved_items: &report.unproved_items,
+            proof_check_error: report.proof_check_error.as_deref(),
             advisories: &report.advisories,
             changelog_none: changelog_none.as_deref(),
             bypassed: report

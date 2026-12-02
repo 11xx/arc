@@ -12143,6 +12143,96 @@ fn read_understood_records(dir: &Path) -> Result<Vec<JournalEvent>> {
     Ok(events)
 }
 
+/// Strictly resolve and read this project's local journal for readiness proof
+/// enforcement.
+///
+/// Returns `Ok(None)` only when the journal directory or its `events.jsonl`
+/// genuinely does not exist yet (meaning no progress series exist here).
+/// Every resolution failure, permission error, non-regular event log, torn
+/// tail, invalid UTF-8, or malformed JSON record returns `Err(...)` so proof
+/// enforcement fails closed rather than silently passing.
+pub(crate) fn read_events_for_proof_check(cwd: &Path) -> Result<Option<Vec<JournalEvent>>> {
+    if std::env::var_os("ARC_JOURNAL_DIR").is_some_and(|v| v.is_empty()) {
+        bail!("cannot resolve local project journal: ARC_JOURNAL_DIR is set but empty");
+    }
+    let dir = resolve_dir(cwd).context("cannot resolve local project journal")?;
+    match std::fs::symlink_metadata(&dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => bail!(
+            "cannot inspect local journal directory {}: {err}",
+            dir.display()
+        ),
+        Ok(_) => {
+            let meta = std::fs::metadata(&dir).with_context(|| {
+                format!("cannot access local journal directory {}", dir.display())
+            })?;
+            if !meta.is_dir() {
+                bail!("local journal path {} is not a directory", dir.display());
+            }
+        }
+    }
+    let jsonl = dir.join("events.jsonl");
+    match std::fs::symlink_metadata(&jsonl) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => bail!(
+            "cannot inspect local journal event log {}: {err}",
+            jsonl.display()
+        ),
+        Ok(_) => {
+            let meta = std::fs::metadata(&jsonl).with_context(|| {
+                format!("cannot access local journal event log {}", jsonl.display())
+            })?;
+            if !meta.is_file() {
+                bail!(
+                    "local journal event log {} is not a regular file",
+                    jsonl.display()
+                );
+            }
+        }
+    }
+    let bytes =
+        std::fs::read(&jsonl).with_context(|| format!("cannot read {}", jsonl.display()))?;
+    check_event_tail(&dir, &bytes)?;
+    let text =
+        String::from_utf8(bytes).with_context(|| format!("cannot read {}", jsonl.display()))?;
+    let mut events = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(line).with_context(|| {
+            format!("malformed JSON in {} at line {}", jsonl.display(), idx + 1)
+        })?;
+        let Some(obj) = value.as_object() else {
+            bail!(
+                "malformed journal record in {} at line {}: expected JSON object",
+                jsonl.display(),
+                idx + 1
+            );
+        };
+        let known_schema = matches!(
+            obj.get("schema").and_then(serde_json::Value::as_str),
+            None | Some("journal-events/1" | "journal-events/2")
+        );
+        match serde_json::from_value::<JournalEvent>(value) {
+            Ok(event) => {
+                if event.known() {
+                    events.push(event);
+                }
+            }
+            Err(err) if known_schema => {
+                bail!(
+                    "malformed journal event in {} at line {}: {err}",
+                    jsonl.display(),
+                    idx + 1
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(Some(replay_events(events)))
+}
+
 fn replay_events(events: Vec<JournalEvent>) -> Vec<JournalEvent> {
     let mut machine = QuestionMachine::default();
     events

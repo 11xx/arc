@@ -7792,3 +7792,186 @@ fn proof_enforcement_respects_budget_opt_in_and_local_scope() {
         .assert()
         .success();
 }
+
+/// Claim: proof checking leaves repositories without a local journal (or with an
+/// empty journal directory lacking `events.jsonl`) unaffected, and fails closed
+/// with exit 23 (`items-unproved`) and a named `proof_check_error` whenever an
+/// existing local journal is unreadable, corrupt, or cannot be resolved.
+#[test]
+fn proof_check_fails_closed_on_unreadable_or_unresolvable_journal_and_allows_absent_journal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "journal-fail-closed",
+        "--no-worktree",
+    ])));
+    repo.commit(&repo.root, "work.txt", "ok\n", "feat: deliver work");
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+
+    // 1. Journal directory does not exist -> unaffected (exit 0, no proof_check_error).
+    let jdir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+    if jdir.exists() {
+        fs::remove_dir_all(&jdir).unwrap();
+    }
+    assert!(!jdir.exists(), "journal dir should be absent for case 1");
+    let absent_check = json_stdout(repo.arc(&repo.root).args(["check", &change_id, "--json"]));
+    assert_eq!(absent_check["ready"], true);
+    assert!(absent_check.get("proof_check_error").is_none());
+
+    // 2. Journal directory exists without events.jsonl -> still unaffected (exit 0).
+    fs::create_dir_all(&jdir).unwrap();
+    let empty_dir_check = json_stdout(repo.arc(&repo.root).args(["check", &change_id, "--json"]));
+    assert_eq!(empty_dir_check["ready"], true);
+    assert!(empty_dir_check.get("proof_check_error").is_none());
+
+    // 3. Create a proof-required series linked to this change, then make events.jsonl unreadable.
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "req-series",
+        "--title",
+        "Required Series",
+        "--proof",
+        "required",
+        "--item",
+        "Must be proved",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "req-series", "i1", &change_id]),
+    );
+    let events_path = jdir.join("events.jsonl");
+    let original_bytes = fs::read(&events_path).unwrap();
+    fs::set_permissions(&events_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let unreadable_out = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(23)
+        .get_output()
+        .stdout
+        .clone();
+    let unreadable: serde_json::Value = serde_json::from_slice(&unreadable_out).unwrap();
+    assert_eq!(unreadable["ready"], false);
+    assert_eq!(unreadable["exit_code"], 23);
+    assert!(unreadable["proof_check_error"]
+        .as_str()
+        .is_some_and(|msg| msg.contains("events.jsonl")));
+    let st_unreadable = json_stdout(repo.arc(&repo.root).args(["status", &change_id]));
+    assert_eq!(st_unreadable["next_action"], "repair_journal");
+    assert!(st_unreadable["proof_check_error"].is_string());
+    let show_unreadable = json_stdout(repo.arc(&repo.root).args(["show", &change_id, "--json"]));
+    assert!(show_unreadable["proof_check_error"].is_string());
+    let explain = stdout_any_status(
+        repo.arc(&repo.root)
+            .args(["check", &change_id, "--explain"]),
+    );
+    assert!(
+        explain.contains("local journal unreadable")
+            && explain.contains("Exit code: 23 (items-unproved)"),
+        "{explain}"
+    );
+    repo.arc(&repo.root)
+        .args(["integrate", &change_id])
+        .assert()
+        .code(23);
+
+    // Restore permissions so subsequent cases and cleanup work cleanly.
+    fs::set_permissions(&events_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // 4. Corrupt non-JSON line in events.jsonl fails closed with exit 23 and line number.
+    fs::write(&events_path, "{not valid json\n").unwrap();
+    let corrupt_out = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(23)
+        .get_output()
+        .stdout
+        .clone();
+    let corrupt: serde_json::Value = serde_json::from_slice(&corrupt_out).unwrap();
+    assert!(corrupt["proof_check_error"]
+        .as_str()
+        .is_some_and(|msg| msg.contains("malformed JSON") && msg.contains("line 1")));
+
+    // 5. Torn trailing line without newline fails closed with exit 23.
+    let mut torn = original_bytes.clone();
+    torn.extend_from_slice(b"{\"schema\":\"journal-events/2\"");
+    fs::write(&events_path, &torn).unwrap();
+    let torn_out = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(23)
+        .get_output()
+        .stdout
+        .clone();
+    let torn_json: serde_json::Value = serde_json::from_slice(&torn_out).unwrap();
+    assert!(torn_json["proof_check_error"]
+        .as_str()
+        .is_some_and(|msg| msg.contains("torn trailing event")));
+
+    // Restore valid journal bytes.
+    fs::write(&events_path, &original_bytes).unwrap();
+
+    // 6. Unresolvable journal (ARC_JOURNAL_DIR pointing at a regular file) fails closed with exit 23.
+    let bogus_file = repo.home.join("not-a-journal-dir");
+    fs::write(&bogus_file, "file\n").unwrap();
+    let bogus_out = repo
+        .arc(&repo.root)
+        .env("ARC_JOURNAL_DIR", &bogus_file)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(23)
+        .get_output()
+        .stdout
+        .clone();
+    let bogus_json: serde_json::Value = serde_json::from_slice(&bogus_out).unwrap();
+    assert!(bogus_json["proof_check_error"]
+        .as_str()
+        .is_some_and(|msg| msg.contains("is not a directory")));
+
+    // 7. Unreadable journal directory (chmod 000) fails closed with exit 23.
+    fs::set_permissions(&jdir, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable_dir_out = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(23)
+        .get_output()
+        .stdout
+        .clone();
+    let unreadable_dir: serde_json::Value = serde_json::from_slice(&unreadable_dir_out).unwrap();
+    assert!(
+        unreadable_dir["proof_check_error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("events.jsonl")),
+        "expected unreadable journal dir error, got: {unreadable_dir}"
+    );
+    fs::set_permissions(&jdir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 8. Empty ARC_JOURNAL_DIR makes resolve_dir fail -> fails closed with exit 23.
+    let resolve_err_out = repo
+        .arc(&repo.root)
+        .env("ARC_JOURNAL_DIR", "")
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(23)
+        .get_output()
+        .stdout
+        .clone();
+    let resolve_err: serde_json::Value = serde_json::from_slice(&resolve_err_out).unwrap();
+    assert!(
+        resolve_err["proof_check_error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("cannot resolve local project journal")),
+        "expected resolve error, got: {resolve_err}"
+    );
+}

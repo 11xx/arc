@@ -1073,8 +1073,14 @@ pub fn markdown(
         );
     }
 
-    if !report.unproved_items.is_empty() {
+    if !report.unproved_items.is_empty() || report.proof_check_error.is_some() {
         let _ = writeln!(w, "\n## Unproved items\n");
+        if let Some(error) = &report.proof_check_error {
+            let _ = writeln!(
+                w,
+                "- local journal unreadable — proof-required items could not be verified: {error}"
+            );
+        }
         for item in &report.unproved_items {
             let _ = writeln!(
                 w,
@@ -1857,6 +1863,14 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                 }
             }
             Blocker::ItemsUnproved => {
+                if let Some(error) = &report.proof_check_error {
+                    let _ = writeln!(
+                        out,
+                        "  - local journal could not be resolved or read, so proof-required \
+                         progress items cannot be verified: {error}; repair or restore read \
+                         access (try `arc journal doctor`)"
+                    );
+                }
                 for item in &report.unproved_items {
                     let _ = writeln!(
                         out,
@@ -1986,6 +2000,9 @@ pub fn next_step(report: &StatusReport) -> String {
             }
             _ => format!("arc verify {change} --probe {name}"),
         },
+        ("repair_journal", _) => {
+            "repair or restore read access to this project's journal so proof-required items can be checked (try `arc journal doctor`)".into()
+        }
         ("prove_item", target) => format!(
             "bind and discharge a discriminating probe for `{target}`: \
              arc brief {change} --probe <name>=<command> --for {target}"
@@ -3705,22 +3722,24 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
     );
+    let mut item_proof_details: Vec<String> = Vec::new();
+    if let Some(error) = &report.proof_check_error {
+        item_proof_details.push(format!(
+            "local journal unreadable — cannot verify proof-required items: {error}"
+        ));
+    }
+    item_proof_details.extend(report.unproved_items.iter().map(|item| {
+        format!(
+            "`{}:{}` ({}) lacks a covering discriminating probe; run \
+             `arc brief {} --probe <name>=<command> --for {}:{}`",
+            item.topic, item.item, item.title, state.change_id, item.topic, item.item
+        )
+    }));
     condition(
         &mut out,
         Blocker::ItemsUnproved,
         "proof-required progress items covered by discriminating probes",
-        report
-            .unproved_items
-            .iter()
-            .map(|item| {
-                format!(
-                    "`{}:{}` ({}) lacks a covering discriminating probe; run \
-                     `arc brief {} --probe <name>=<command> --for {}:{}`",
-                    item.topic, item.item, item.title, state.change_id, item.topic, item.item
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+        item_proof_details.join("\n"),
     );
     condition(
         &mut out,

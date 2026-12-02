@@ -5593,8 +5593,10 @@ EXIT CODES
     `arc check` exits 23 (`items-unproved`) when a standing item in an active
       local progress series with effective `proof = required` is linked to the
       change and lacks a covering discriminating acceptance probe on the
-      current patchset's brief; in precedence it follows 12
-      (`acceptance-probes-not-green`) and precedes 4 (`hold-active`).
+      current patchset's brief, or when this project's journal cannot be
+      resolved or exists but cannot be read (`proof_check_error`); in
+      precedence it follows 12 (`acceptance-probes-not-green`) and precedes 4
+      (`hold-active`).
     `arc check` exits 13 while the change declares it is iterating.
     `arc check` exits 14 when the tree a merge would ship has no gate
       evidence; a `not-admitted` run is none.
@@ -7126,7 +7128,12 @@ PROGRESS
   a `none` series may opt in with `--proof required`. Proof checking is
   local-journal-only: readiness inspects only active, unretired progress
   series in this project's journal; items in other projects' series are never
-  proof-checked. When an open change is linked to any standing local item
+  proof-checked. When no local journal directory or `events.jsonl` exists yet,
+  no series exist and nothing changes; historical and as-of replays without a
+  live checkout skip the local-journal check. When the local journal cannot be
+  resolved or exists but cannot be read or parsed, readiness fails closed with
+  exit 23 (`items-unproved`) and records the reason in `proof_check_error`.
+  When an open change is linked to any standing local item
   requiring proof, readiness requires at least one discriminating acceptance
   probe on the current patchset's brief bound to that item (`arc brief --for`
   or `--probes-json` `items`; `arc guide probes`). Until covered and

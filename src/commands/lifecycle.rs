@@ -2012,6 +2012,9 @@ fn show(
                 if !report.unproved_items.is_empty() {
                     value["unproved_items"] = serde_json::to_value(&report.unproved_items)?;
                 }
+                if let Some(error) = &report.proof_check_error {
+                    value["proof_check_error"] = serde_json::to_value(error)?;
+                }
                 value["budget_raise_status"] = serde_json::to_value(&report.budget_raises)?;
                 value["budget_errors"] = serde_json::to_value(&report.budget_errors)?;
                 value["budget_rules"] = serde_json::to_value(&report.budget_rules)?;
@@ -2115,6 +2118,9 @@ fn show_tagged(ctx: &Ctx, tags: Vec<String>, json: bool) -> Result<()> {
                         value["probe_status"] = serde_json::to_value(&report.probes)?;
                         if !report.unproved_items.is_empty() {
                             value["unproved_items"] = serde_json::to_value(&report.unproved_items)?;
+                        }
+                        if let Some(error) = &report.proof_check_error {
+                            value["proof_check_error"] = serde_json::to_value(error)?;
                         }
                         value["budget_raise_status"] = serde_json::to_value(&report.budget_raises)?;
                         value["budget_errors"] = serde_json::to_value(&report.budget_errors)?;
