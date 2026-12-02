@@ -1858,6 +1858,12 @@ pub struct BriefStatus {
     pub plan_slice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_source: Option<crate::model::PlanSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scaffold: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub required_sections: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub siblings_mode: Option<crate::model::SiblingsMode>,
     pub recorded_at: DateTime<Utc>,
 }
 
@@ -3305,6 +3311,9 @@ fn build_report(
             plan_ref: brief.plan_ref.clone(),
             plan_slice: brief.plan_slice.clone(),
             plan_source: brief.plan_source.clone(),
+            scaffold: brief.scaffold.clone(),
+            required_sections: brief.required_sections.clone(),
+            siblings_mode: brief.siblings_mode,
             recorded_at: brief.ts,
         }),
         head_matches_latest_patchset: head_matches,

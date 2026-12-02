@@ -906,9 +906,9 @@ enum Cmd {
     /// Record or read a change-scoped implementation contract
     ///
     /// Probe edits without --body-file or --scaffold require a preceding
-    /// brief and preserve its body and omitted title, plan provenance, and
-    /// mandatory reads. Explicit metadata replaces the corresponding fields.
-    /// A body or scaffold records a replacement contract.
+    /// brief and preserve its body and omitted title, plan provenance,
+    /// mandatory reads, and scaffold metadata. Explicit metadata replaces the
+    /// corresponding fields. A body or scaffold records a replacement contract.
     /// Forbidden planner coordinates grant no credit in text or JSON reads.
     Brief {
         /// Assert a planner on the change when writing a brief (repeatable).
@@ -938,9 +938,16 @@ enum Cmd {
         #[arg(long)]
         version: Option<usize>,
         /// Scaffold template around the body: .arc/templates/<name>.md, or a
-        /// built-in (sol-low, sol-high, reviewer, discussion). The body takes
-        /// the place of the template's `{{body}}` line, or follows a template
-        /// without one
+        /// built-in (sol-low, sol-high, reviewer, bounded, discussion,
+        /// feedback). The body takes the place of the template's `{{body}}`
+        /// line, or follows a template without one. A template may open with
+        /// `+++`-delimited TOML front-matter declaring `required = [...]`
+        /// section headings and optional `siblings = "enforce" | "advisory"`;
+        /// front-matter is stripped from the rendered brief, and every
+        /// required heading must appear in the caller's body with substantive
+        /// content (blank lines and HTML comments alone are refused).
+        /// `bounded` requires Ledger, Siblings, Scope, Out of scope, and
+        /// Acceptance with `siblings = "enforce"`
         #[arg(long)]
         scaffold: Option<String>,
         /// Journal plan artifact implemented by this brief: a filename in

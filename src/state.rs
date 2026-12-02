@@ -146,6 +146,15 @@ pub struct Brief {
     /// Reads the contract requires of whoever answers it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub must_read: Vec<crate::model::ReadRequirement>,
+    /// Scaffold name applied when recording this contract, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scaffold: Option<String>,
+    /// Required section names enforced by the scaffold, in declared order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_sections: Vec<String>,
+    /// Sibling-site verification mode declared by the scaffold, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub siblings_mode: Option<crate::model::SiblingsMode>,
 }
 
 /// The change's latest changelog record: its release copy, or the record
@@ -2790,6 +2799,9 @@ pub fn reduce_with_repository(
                 plan_slice,
                 plan_source,
                 must_read,
+                scaffold,
+                required_sections,
+                siblings_mode,
             } => state.briefs.push(Brief {
                 event_id: ev.event_id.clone(),
                 ts: ev.created_at,
@@ -2808,6 +2820,9 @@ pub fn reduce_with_repository(
                 plan_slice: plan_slice.clone(),
                 plan_source: plan_source.as_ref().map(PlanSource::validated),
                 must_read: must_read.clone(),
+                scaffold: scaffold.clone(),
+                required_sections: required_sections.clone(),
+                siblings_mode: *siblings_mode,
             }),
             Payload::ChangelogRecorded {
                 category,

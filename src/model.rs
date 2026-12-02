@@ -145,6 +145,14 @@ pub struct AcceptanceProbe {
     pub command: String,
 }
 
+/// Policy mode for sibling-site verification declared by a brief scaffold.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SiblingsMode {
+    Enforce,
+    Advisory,
+}
+
 /// A planner coordinate carried by a portable plan header and its typed
 /// journal event. Missing coordinates are genuinely unavailable and are
 /// omitted rather than replaced with an invented identity.
@@ -1361,6 +1369,15 @@ pub enum Payload {
         /// Reads the contract requires of whoever answers it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         must_read: Vec<ReadRequirement>,
+        /// Scaffold name applied when recording this contract, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scaffold: Option<String>,
+        /// Required section names enforced by the scaffold, in declared order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        required_sections: Vec<String>,
+        /// Sibling-site verification mode declared by the scaffold, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        siblings_mode: Option<SiblingsMode>,
     },
     /// The change's release copy, or the record that it needs none.
     ChangelogRecorded {

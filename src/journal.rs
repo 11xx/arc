@@ -769,9 +769,9 @@ pub struct KindWrite {
     #[arg(long)]
     pub title: Option<String>,
     /// Scaffold template around the body (.arc/templates/<name>.md or a
-    /// built-in: sol-low, sol-high, reviewer, discussion, feedback). The body
-    /// takes the place of the template's `{{body}}` line, or follows a
-    /// template without one; a heading the body opens with stays the
+    /// built-in: sol-low, sol-high, reviewer, bounded, discussion, feedback).
+    /// The body takes the place of the template's `{{body}}` line, or follows
+    /// a template without one; a heading the body opens with stays the
     /// artifact's first line
     #[arg(long, conflicts_with = "no_scaffold")]
     pub scaffold: Option<String>,
@@ -6802,7 +6802,12 @@ pub(crate) fn feedback_file(ctx: &Ctx, write: &FeedbackWrite<'_>) -> Result<Feed
     };
     let template_dir = write.anchor.filter(|path| path.is_dir());
     let template = match scaffold_name {
-        Some(name) => crate::commands::scaffold::resolve_in(template_dir, name)?,
+        Some(name) => {
+            let raw = crate::commands::scaffold::resolve_in(template_dir, name)?;
+            crate::commands::scaffold::parse(&raw)
+                .with_context(|| format!("invalid scaffold {name:?}"))?
+                .body
+        }
         None => String::new(),
     };
     let content = match write.body_file {
@@ -7367,7 +7372,12 @@ fn note(ctx: &Ctx, kind: JournalKind, write: &KindWrite, prelude: Option<&str>) 
     let scanner = privacy_scanner_for_journal(ctx, &dir);
     let loaded_attachments = attachments::load_sources(&write.attach, &scanner)?;
     let template = match scaffold {
-        Some(name) => crate::commands::scaffold::resolve(ctx, name)?,
+        Some(name) => {
+            let raw = crate::commands::scaffold::resolve(ctx, name)?;
+            crate::commands::scaffold::parse(&raw)
+                .with_context(|| format!("invalid scaffold {name:?}"))?
+                .body
+        }
         None => String::new(),
     };
     let content = match write.body_file.as_deref() {
@@ -9813,18 +9823,24 @@ fn question_text(
 /// something it could not undo.
 fn scaffolds(ctx: &Ctx, show: Option<&str>, json: bool) -> Result<i32> {
     if let Some(name) = show {
-        let body = crate::commands::scaffold_resolve(ctx, name)?;
+        let raw = crate::commands::scaffold_resolve(ctx, name)?;
+        let parsed = crate::commands::scaffold::parse(&raw)
+            .with_context(|| format!("invalid scaffold {name:?}"))?;
         if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "schema": "arc-journal-scaffolds/1",
-                    "scaffold": name,
-                    "body": body,
-                }))?
-            );
+            let mut value = serde_json::json!({
+                "schema": "arc-journal-scaffolds/2",
+                "scaffold": name,
+                "body": parsed.body,
+            });
+            if !parsed.meta.required.is_empty() {
+                value["required"] = serde_json::json!(parsed.meta.required);
+            }
+            if let Some(siblings) = parsed.meta.siblings {
+                value["siblings"] = serde_json::json!(siblings);
+            }
+            println!("{}", serde_json::to_string_pretty(&value)?);
         } else {
-            print!("{body}");
+            print!("{}", parsed.body);
         }
         return Ok(0);
     }
@@ -9839,20 +9855,31 @@ fn scaffolds(ctx: &Ctx, show: Option<&str>, json: bool) -> Result<i32> {
         let rows: Vec<serde_json::Value> = available
             .iter()
             .map(|(name, from_repo)| {
-                serde_json::json!({
+                let meta = crate::commands::scaffold_resolve(ctx, name)
+                    .and_then(|raw| crate::commands::scaffold::parse(&raw))
+                    .map(|parsed| parsed.meta)
+                    .unwrap_or_default();
+                let mut row = serde_json::json!({
                     "name": name,
                     "source": if *from_repo { "repository" } else { "built-in" },
                     "purpose": crate::commands::SCAFFOLD_BUILT_IN
                         .iter()
                         .find(|(known, _)| known == name)
                         .map(|(_, purpose)| *purpose),
-                })
+                });
+                if !meta.required.is_empty() {
+                    row["required"] = serde_json::json!(meta.required);
+                }
+                if let Some(siblings) = meta.siblings {
+                    row["siblings"] = serde_json::json!(siblings);
+                }
+                row
             })
             .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "schema": "arc-journal-scaffolds/1",
+                "schema": "arc-journal-scaffolds/2",
                 "scaffolds": rows,
                 "kind_defaults": defaults
                     .iter()

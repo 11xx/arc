@@ -1108,3 +1108,264 @@ fn brief_probe_only_explicit_metadata_replaces_selected_fields() {
     assert_eq!(brief["brief"]["must_read"].as_array().unwrap().len(), 1);
     assert_eq!(brief["brief"]["must_read"][0]["path"], "OTHER.md");
 }
+
+const VALID_BOUNDED_BODY: &str = "\
+## Ledger
+Plan slice 1.
+
+## Siblings
+Checked peer call sites; all accounted for (changed).
+
+## Scope
+Implement required brief sections.
+
+## Out of scope
+No unrelated refactors.
+
+## Acceptance
+Run area tests and gates.
+";
+
+#[test]
+fn brief_bounded_scaffold_enforces_required_sections_and_records_metadata() {
+    let repo = Repo::new();
+    let change_id = begin(&repo, "bounded-brief");
+    let before = event_count(&repo, &change_id);
+
+    // Without --body-file, the caller body is empty and every required section
+    // is named in declared order.
+    repo.arc(&repo.root)
+        .args(["brief", "bounded-brief", "--scaffold", "bounded"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "brief is missing required section(s) for scaffold \"bounded\": \
+             Ledger, Siblings, Scope, Out of scope, Acceptance",
+        ));
+    assert_eq!(event_count(&repo, &change_id), before);
+
+    // Missing and empty/comment-only sections are both reported cleanly.
+    let incomplete = "\
+## Ledger
+Plan slice 1.
+
+## Scope
+
+## Out of scope
+<!-- placeholder -->
+
+## Acceptance
+Run tests.
+";
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            "bounded-brief",
+            "--scaffold",
+            "bounded",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin(incomplete)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "brief is missing required section(s) for scaffold \"bounded\": \
+             Siblings, Scope (empty), Out of scope (empty)",
+        ));
+    assert_eq!(event_count(&repo, &change_id), before);
+
+    // Complete five-section body succeeds, strips front-matter, and records
+    // scaffold metadata on write JSON, read JSON, text read, show, and status.
+    let write_json = json_stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                "bounded-brief",
+                "--scaffold",
+                "bounded",
+                "--body-file",
+                "-",
+                "--probe",
+                "smoke=true",
+                "--json",
+            ])
+            .write_stdin(VALID_BOUNDED_BODY),
+    );
+    let expected_required =
+        serde_json::json!(["Ledger", "Siblings", "Scope", "Out of scope", "Acceptance"]);
+    assert_eq!(write_json["schema"], "arc-brief/2");
+    assert_eq!(write_json["brief"]["scaffold"], "bounded");
+    assert_eq!(write_json["brief"]["required_sections"], expected_required);
+    assert_eq!(write_json["brief"]["siblings_mode"], "enforce");
+
+    let read_json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["brief", "bounded-brief", "--json"]),
+    );
+    assert_eq!(read_json["schema"], "arc-brief/2");
+    assert_eq!(read_json["brief"]["scaffold"], "bounded");
+    assert_eq!(read_json["brief"]["required_sections"], expected_required);
+    assert_eq!(read_json["brief"]["siblings_mode"], "enforce");
+    let body = read_json["brief"]["body"].as_str().unwrap();
+    assert!(!body.contains("+++"), "raw front-matter leaked:\n{body}");
+    assert!(body.contains("Bounded-plan slice brief."), "{body}");
+    assert!(body.contains("## Ledger\nPlan slice 1."), "{body}");
+
+    let text = stdout(repo.arc(&repo.root).args(["brief", "bounded-brief"]));
+    assert!(text.contains("scaffold: bounded\n"), "{text}");
+    assert!(!text.contains("+++"), "{text}");
+
+    let shown = json_stdout(
+        repo.arc(&repo.root)
+            .args(["show", "bounded-brief", "--json"]),
+    );
+    assert_eq!(shown["schema"], "arc-state/3");
+    assert_eq!(shown["briefs"][0]["scaffold"], "bounded");
+    assert_eq!(shown["briefs"][0]["required_sections"], expected_required);
+    assert_eq!(shown["briefs"][0]["siblings_mode"], "enforce");
+
+    let status = json_stdout(
+        repo.arc(&repo.root)
+            .args(["status", "bounded-brief", "--json"]),
+    );
+    assert_eq!(status["schema"], "arc-status/27");
+    assert_eq!(status["brief"]["scaffold"], "bounded");
+    assert_eq!(status["brief"]["required_sections"], expected_required);
+    assert_eq!(status["brief"]["siblings_mode"], "enforce");
+
+    // Probe-only follow-up edit preserves scaffold metadata.
+    let edited_write = json_stdout(repo.arc(&repo.root).args([
+        "brief",
+        "bounded-brief",
+        "--probe",
+        "second=true",
+        "--cause-note",
+        "add probe",
+        "--json",
+    ]));
+    assert_eq!(edited_write["brief"]["scaffold"], "bounded");
+    assert_eq!(
+        edited_write["brief"]["required_sections"],
+        expected_required
+    );
+    assert_eq!(edited_write["brief"]["siblings_mode"], "enforce");
+
+    let edited_read = json_stdout(
+        repo.arc(&repo.root)
+            .args(["brief", "bounded-brief", "--json"]),
+    );
+    assert_eq!(edited_read["brief"]["scaffold"], "bounded");
+    assert_eq!(edited_read["brief"]["required_sections"], expected_required);
+    assert_eq!(edited_read["brief"]["siblings_mode"], "enforce");
+    assert_eq!(edited_read["brief"]["body"], read_json["brief"]["body"]);
+}
+
+#[test]
+fn brief_repo_local_frontmatter_scaffolds_and_opt_in_built_ins() {
+    let repo = Repo::new();
+    begin(&repo, "custom-scaffold");
+    fs::create_dir_all(repo.root.join(".arc/templates")).unwrap();
+    fs::write(
+        repo.root.join(".arc/templates/custom.md"),
+        "+++\nrequired = [\"Summary\", \"Checks\"]\nsiblings = \"advisory\"\n+++\n\n> Custom brief.\n\n{{body}}\n",
+    )
+    .unwrap();
+
+    // Missing section on custom template refuses.
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            "custom-scaffold",
+            "--scaffold",
+            "custom",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("## Summary\nAll good.\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "brief is missing required section(s) for scaffold \"custom\": Checks",
+        ));
+
+    // Satisfying custom template succeeds and strips front-matter.
+    let write_json = json_stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                "custom-scaffold",
+                "--scaffold",
+                "custom",
+                "--body-file",
+                "-",
+                "--json",
+            ])
+            .write_stdin("## Summary\nAll good.\n\n## Checks\nTests pass.\n"),
+    );
+    assert_eq!(write_json["brief"]["scaffold"], "custom");
+    assert_eq!(
+        write_json["brief"]["required_sections"],
+        serde_json::json!(["Summary", "Checks"])
+    );
+    assert_eq!(write_json["brief"]["siblings_mode"], "advisory");
+
+    // Shadowing built-in `bounded` uses the repo-local rules.
+    fs::write(
+        repo.root.join(".arc/templates/bounded.md"),
+        "+++\nrequired = [\"Only\"]\n+++\n\n> Local bounded override.\n\n{{body}}\n",
+    )
+    .unwrap();
+    begin(&repo, "shadow-bounded");
+    let shadow = json_stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                "shadow-bounded",
+                "--scaffold",
+                "bounded",
+                "--body-file",
+                "-",
+                "--json",
+            ])
+            .write_stdin("## Only\nSatisfies local override.\n"),
+    );
+    assert_eq!(shadow["brief"]["scaffold"], "bounded");
+    assert_eq!(
+        shadow["brief"]["required_sections"],
+        serde_json::json!(["Only"])
+    );
+    assert!(shadow["brief"]["siblings_mode"].is_null());
+
+    // Existing built-ins without front-matter keep their opt-in behavior.
+    begin(&repo, "plain-sol-high");
+    let sol = json_stdout(repo.arc(&repo.root).args([
+        "brief",
+        "plain-sol-high",
+        "--scaffold",
+        "sol-high",
+        "--json",
+    ]));
+    assert_eq!(sol["brief"]["scaffold"], "sol-high");
+    assert!(sol["brief"].get("required_sections").is_none());
+    assert!(sol["brief"].get("siblings_mode").is_none());
+
+    // Malformed front-matter refuses cleanly.
+    fs::write(
+        repo.root.join(".arc/templates/broken.md"),
+        "+++\nunknown_key = true\n+++\n> Broken\n",
+    )
+    .unwrap();
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            "plain-sol-high",
+            "--scaffold",
+            "broken",
+            "--cause-note",
+            "try broken",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("invalid scaffold"));
+}

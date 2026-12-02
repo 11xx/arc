@@ -8874,7 +8874,7 @@ fn journal_show_given_a_topic_points_at_latest() {
 fn journal_scaffolds_lists_names_kind_defaults_and_prints_one() {
     let repo = Repo::new();
     let text = stdout(repo.arc(&repo.root).args(["journal", "scaffolds"]));
-    for name in ["sol-low", "sol-high", "reviewer", "discussion"] {
+    for name in ["sol-low", "sol-high", "reviewer", "bounded", "discussion"] {
         assert!(text.contains(name), "missing {name}:\n{text}");
     }
     assert!(text.contains("--kind discussion"), "{text}");
@@ -8920,8 +8920,112 @@ fn journal_scaffolds_lists_names_kind_defaults_and_prints_one() {
         repo.arc(&repo.root)
             .args(["journal", "scaffolds", "--json"]),
     );
-    assert_eq!(value["schema"], "arc-journal-scaffolds/1");
+    assert_eq!(value["schema"], "arc-journal-scaffolds/2");
     assert_eq!(value["kind_defaults"][0]["kind"], "discussion");
+
+    let bounded_row = value["scaffolds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "bounded")
+        .expect("bounded scaffold listed");
+    assert_eq!(
+        bounded_row["required"],
+        serde_json::json!(["Ledger", "Siblings", "Scope", "Out of scope", "Acceptance"])
+    );
+    assert_eq!(bounded_row["siblings"], "enforce");
+
+    let sol_row = value["scaffolds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "sol-low")
+        .expect("sol-low scaffold listed");
+    assert!(sol_row.get("required").is_none());
+    assert!(sol_row.get("siblings").is_none());
+
+    let shown_bounded = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "scaffolds",
+        "--show",
+        "bounded",
+        "--json",
+    ]));
+    assert_eq!(shown_bounded["schema"], "arc-journal-scaffolds/2");
+    assert_eq!(shown_bounded["scaffold"], "bounded");
+    assert_eq!(
+        shown_bounded["required"],
+        serde_json::json!(["Ledger", "Siblings", "Scope", "Out of scope", "Acceptance"])
+    );
+    assert_eq!(shown_bounded["siblings"], "enforce");
+    let bounded_body = shown_bounded["body"].as_str().unwrap();
+    assert!(!bounded_body.contains("+++"), "{bounded_body}");
+    assert!(bounded_body.contains("{{body}}"), "{bounded_body}");
+}
+
+#[test]
+fn journal_scaffolds_strips_frontmatter_and_handles_malformed_repo_templates() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc/templates")).unwrap();
+    fs::write(
+        repo.root.join(".arc/templates/custom.md"),
+        "+++\nrequired = [\"Summary\"]\nsiblings = \"advisory\"\n+++\n\n> Custom note.\n\n{{body}}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.root.join(".arc/templates/broken.md"),
+        "+++\nrequired = [\"Unclosed\"\n> Broken\n",
+    )
+    .unwrap();
+
+    // Listing stays healthy even when a repo template has malformed front-matter.
+    let listed = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "scaffolds", "--json"]),
+    );
+    assert_eq!(listed["schema"], "arc-journal-scaffolds/2");
+    let custom = listed["scaffolds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "custom")
+        .expect("custom scaffold listed");
+    assert_eq!(custom["required"], serde_json::json!(["Summary"]));
+    assert_eq!(custom["siblings"], "advisory");
+    assert!(listed["scaffolds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["name"] == "broken"));
+
+    // `--show` surfaces a clean error for malformed front-matter.
+    repo.arc(&repo.root)
+        .args(["journal", "scaffolds", "--show", "broken", "--json"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("invalid scaffold"));
+
+    // Rendering a journal write through a front-matter template strips `+++`.
+    let path = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "note",
+                "frontmatter-strip",
+                "--scaffold",
+                "custom",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Custom\n\nBody text.\n"),
+    );
+    let written = fs::read_to_string(path.trim()).unwrap();
+    assert!(
+        !written.contains("+++"),
+        "raw front-matter leaked:\n{written}"
+    );
+    assert!(written.contains("> Custom note."), "{written}");
+    assert!(written.contains("Body text."), "{written}");
 }
 
 /// A repository template shadows a built-in of the same name, and the listing

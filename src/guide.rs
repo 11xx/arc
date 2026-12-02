@@ -1350,8 +1350,31 @@ RUN A CHANGE
   These flags are mutually exclusive with `--probes-json`.
   Probe edits without `--body-file` or `--scaffold` require a preceding brief
   and preserve its body, title, plan reference, slice, captured plan provenance,
-  and mandatory reads. Explicit title, plan, or read inputs replace those
+  mandatory reads, and scaffold metadata (`scaffold`, `required_sections`,
+  `siblings_mode`). Explicit title, plan, or read inputs replace those
   fields. A body or scaffold records a replacement contract.
+
+  A brief scaffold (`.arc/templates/<name>.md` or a built-in: `sol-low`,
+  `sol-high`, `reviewer`, `bounded`, `discussion`, `feedback`) may open with
+  leading TOML front-matter delimited by `+++` lines. Recognized keys are
+  `required = [...]` (non-empty Markdown section names) and optional
+  `siblings = "enforce" | "advisory"`; unclosed `+++`, invalid TOML, unknown
+  keys, and empty `required` entries are refused. Front-matter and at most one
+  following blank line are stripped before rendering so they never enter a
+  brief or journal body. Required sections are validated against the caller's
+  body (not the template preamble) before recording: ATX headings (`#`..`######`
+  outside fenced code blocks, optional trailing `#` stripped) match
+  case-insensitively, and each must contain at least one substantive
+  non-whitespace line outside HTML comments before the next ATX heading at any
+  level or EOF. Every missing or empty section is named in declared order and
+  refused. Built-in `bounded` declares `required = ["Ledger", "Siblings",
+  "Scope", "Out of scope", "Acceptance"]` and `siblings = "enforce"`, with a
+  heading-free preamble naming what belongs in each section. `arc brief --json`,
+  `arc show --json`, and `arc status` expose `scaffold`, `required_sections`,
+  and `siblings_mode` when set; `arc brief` text reads print `scaffold: <name>`.
+  `arc journal scaffolds --json` and `--show <name> --json`
+  (`arc-journal-scaffolds/2`) expose each scaffold's `required` and `siblings`
+  metadata.
 
   An undischargeable probe is recovered by a later brief version with
   `--base` at the revision the work started from and a cause; `arc snapshot`
@@ -7315,7 +7338,7 @@ SCHEMAS
     `journal-source/2`               arc journal source --json
     `arc-journal-filed/1`            arc journal filed --json
     `arc-journal-latest/1`           arc journal latest --json
-    `arc-journal-scaffolds/1`        arc journal scaffolds --json
+    `arc-journal-scaffolds/2`        arc journal scaffolds --json
     `arc-checkpoint/1`               arc checkpoint show --json
     `arc-checkpoint-list/1`          arc checkpoint list --json
 

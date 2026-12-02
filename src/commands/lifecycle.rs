@@ -563,6 +563,9 @@ pub fn begin(
                         plan_slice: None,
                         plan_source: None,
                         must_read: Vec::new(),
+                        scaffold: None,
+                        required_sections: Vec::new(),
+                        siblings_mode: None,
                     },
                 )?;
                 if let Err(error) = store.append_local_event(&mut event) {
@@ -1050,22 +1053,56 @@ pub fn brief(
         }
         // The body fills the scaffold template's slot, or follows a template
         // that has none; --scaffold with no --body-file records the template
-        // alone.
+        // alone unless the scaffold's front-matter requires caller sections.
         let replaces_contract = body_file.is_some() || scaffold.is_some();
-        let template = match &scaffold {
-            Some(name) => super::scaffold::resolve(ctx, name)?,
-            None => String::new(),
+        let parsed_scaffold = match &scaffold {
+            Some(name) => {
+                let raw = super::scaffold::resolve(ctx, name)?;
+                let parsed = super::scaffold::parse(&raw)
+                    .with_context(|| format!("invalid scaffold {name:?}"))?;
+                Some((name.clone(), parsed))
+            }
+            None => None,
         };
         let content = match &body_file {
             Some(path) => read_body_file_verbatim(path)?,
             None => String::new(),
         };
-        let body = super::scaffold::filled(&template, &content);
+        if let Some((name, parsed)) = &parsed_scaffold {
+            if let Err(err) =
+                super::scaffold::validate_required_sections(&content, &parsed.meta.required)
+            {
+                let detail = err.to_string();
+                let detail = detail
+                    .strip_prefix("missing required section(s): ")
+                    .unwrap_or(&detail);
+                bail!("brief is missing required section(s) for scaffold {name:?}: {detail}");
+            }
+        }
+        let (body, recorded_scaffold, required_sections, siblings_mode) = match parsed_scaffold {
+            Some((name, parsed)) => (
+                super::scaffold::filled(&parsed.body, &content),
+                Some(name),
+                parsed.meta.required,
+                parsed.meta.siblings,
+            ),
+            None => (content, None, Vec::new(), None),
+        };
         let must_read = super::selection::read_requirements(ctx, &must_read)?;
         let store = ctx.store()?;
         let (change_id, _transition, state) = locked_state(&store, reference)?;
         let previous = state.latest_brief();
-        let (body, title, plan_ref, plan_slice, plan_source, must_read) = if !replaces_contract {
+        let (
+            body,
+            title,
+            plan_ref,
+            plan_slice,
+            plan_source,
+            must_read,
+            recorded_scaffold,
+            required_sections,
+            siblings_mode,
+        ) = if !replaces_contract {
             let previous = previous.ok_or_else(|| {
                 anyhow::anyhow!(
                     "probe-only edits require a preceding brief; supply --body-file or --scaffold"
@@ -1087,9 +1124,22 @@ pub fn brief(
                 } else {
                     must_read
                 },
+                previous.scaffold.clone(),
+                previous.required_sections.clone(),
+                previous.siblings_mode,
             )
         } else {
-            (body, title, plan_ref, plan_slice, plan_source, must_read)
+            (
+                body,
+                title,
+                plan_ref,
+                plan_slice,
+                plan_source,
+                must_read,
+                recorded_scaffold,
+                required_sections,
+                siblings_mode,
+            )
         };
         let acceptance_probes = match probes_json.as_deref() {
             Some(source) => read_acceptance_probes(source)?,
@@ -1127,6 +1177,9 @@ pub fn brief(
             plan_slice,
             plan_source: plan_source.clone(),
             must_read: must_read.clone(),
+            scaffold: recorded_scaffold.clone(),
+            required_sections: required_sections.clone(),
+            siblings_mode,
         };
         ensure_append_allowed(&state, &payload)?;
         // A first brief renegotiates nothing, so non-forge causes are refused
@@ -1170,25 +1223,38 @@ pub fn brief(
         }
         drop(journal_lock);
         if json {
+            let mut brief_json = serde_json::json!({
+                "version": next_version,
+                "event_id": event_id,
+                "base_revision": output_base_revision,
+                "plan_ref": output_plan_ref,
+                "plan_slice": output_plan_slice,
+                "plan_source": event_plan_source,
+                "must_read": must_read,
+            });
+            if let Some(name) = &recorded_scaffold {
+                brief_json["scaffold"] = serde_json::json!(name);
+            }
+            if !required_sections.is_empty() {
+                brief_json["required_sections"] = serde_json::json!(required_sections);
+            }
+            if let Some(mode) = siblings_mode {
+                brief_json["siblings_mode"] = serde_json::json!(mode);
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "schema": BRIEF_SCHEMA,
-                    "brief": {
-                        "version": next_version,
-                        "event_id": event_id,
-                        "base_revision": output_base_revision,
-                        "plan_ref": output_plan_ref,
-                        "plan_slice": output_plan_slice,
-                        "plan_source": event_plan_source,
-                        "must_read": must_read,
-                    }
+                    "brief": brief_json,
                 }))?
             );
         } else {
             println!("brief: v{next_version}");
             if let Some(base) = output_base_revision {
                 println!("base-revision: {base}");
+            }
+            if let Some(name) = &recorded_scaffold {
+                println!("scaffold: {name}");
             }
             for requirement in &must_read {
                 println!("must-read: {requirement}");
@@ -1246,6 +1312,9 @@ pub fn brief(
             .and_then(status::BriefBaseDrift::annotation)
             .unwrap_or_default();
         println!("base-revision: {base_revision}{drift}");
+    }
+    if let Some(scaffold) = &selected.scaffold {
+        println!("scaffold: {scaffold}");
     }
     if let (Some(plan_ref), Some(plan_slice)) = (&selected.plan_ref, &selected.plan_slice) {
         println!("plan-ref: {plan_ref}");
