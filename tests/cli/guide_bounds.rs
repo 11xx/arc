@@ -80,3 +80,64 @@ fn gate_round_method_is_indexed_and_names_its_commands() {
         "the order of work has more than one home"
     );
 }
+
+/// Claim: `arc guide bounded-plans` is indexed without enlarging the 80-line
+/// capability map, fits the 16,384-byte topic ceiling, maps each bounded-plan
+/// mechanism to its owning Arc topic, and receives back-references from cited
+/// topics whose ceilings allow.
+#[test]
+fn bounded_plans_topic_is_indexed_within_ceiling_and_back_referenced() {
+    let repo = Repo::new();
+    let index = stdout(repo.arc(&repo.home).arg("guide"));
+    assert!(
+        index
+            .lines()
+            .any(|line| line.trim_start().starts_with("arc guide bounded-plans ")),
+        "{index}"
+    );
+    let topic = stdout(repo.arc(&repo.home).args(["guide", "bounded-plans"]));
+    assert!(
+        topic.len() <= 16_384,
+        "bounded-plans exceeds 16,384 bytes: {}",
+        topic.len()
+    );
+    for needle in [
+        "`arc guide progress`",
+        "`arc guide milestones`",
+        "`arc guide questions`",
+        "`arc guide probes`",
+        "`arc guide gates`",
+        "`arc guide gate-rounds`",
+        "`arc guide exit-codes`",
+        "`arc guide debt-review`",
+        "`arc guide debt-clearance`",
+        "--from-tsv",
+        "--after-question",
+        "--brief-scaffold",
+        "--must-read",
+        "--scaffold bounded",
+        "siblings-unchanged",
+        "items-unproved",
+    ] {
+        assert!(topic.contains(needle), "bounded-plans omits {needle}");
+    }
+    for referring in [
+        "milestones",
+        "probes",
+        "questions",
+        "gate-rounds",
+        "exit-codes",
+        "change-commands",
+    ] {
+        let text = stdout(repo.arc(&repo.home).args(["guide", referring]));
+        assert!(
+            text.len() <= 16_384,
+            "{referring} exceeds 16,384 bytes: {}",
+            text.len()
+        );
+        assert!(
+            text.contains("`arc guide bounded-plans`"),
+            "{referring} does not point at `arc guide bounded-plans`"
+        );
+    }
+}

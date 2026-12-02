@@ -917,6 +917,7 @@ SETTLE A QUESTION (before it is work)
   branch was skipped. Refusing it would measure the typed binding rather than
   the arguing, and is satisfied most cheaply by a thin position under each
   losing branch — the labels this exists to avoid.
+  For using questions as bounded-plan checkpoints, see `arc guide bounded-plans`.
 
 RUN A CHANGE
   arc begin <slug> --profile <p>     Open a change: branch + checkout + record.
@@ -1082,6 +1083,8 @@ RUN A CHANGE
                                      summary describe the prospective effect.
                                      arc accept --json carries the same custody
                                      summary from its latest import step.
+  For executing a bounded multi-slice plan across these verbs, see
+  `arc guide bounded-plans`.
 
   Change history checksums hash compact JSON with recursively sorted object
   keys and a newline after each event. The checksum names the same prefix
@@ -1478,6 +1481,8 @@ RUN A CHANGE
   discharge at exists. Each contributor is its own `--contributors=`
   argument; one the flag cannot spell exactly, because it holds a comma or
   edge whitespace, is left as a placeholder the line names.
+  For how probes, checked siblings, and per-item proof combine in bounded plans,
+  see `arc guide bounded-plans`.
 
   `snapshot` and `integrate` refuse a patchset containing a commit whose raw
   author or committer address uses .invalid, .example, .test, .localhost,
@@ -5726,6 +5731,8 @@ EXIT CODES
     A repeat of a recorded source item writes nothing, prints the existing
       entry, and exits 0.
     A spooled write prints `spooled: <path>` and exits 0.
+  For how exits 12, 22, and 23 gate bounded-plan slices, see
+  `arc guide bounded-plans`.
 
 FILES
   User config is `<ai-home>/arc/config.toml`. The AI home defaults to
@@ -6682,6 +6689,8 @@ GATE ROUNDS
   - A fix that needs a second session is filed as its own work, with the
     measurement that justifies it, by
     `arc journal todo <topic> --body-file <path>`.
+  For how landing witnesses sit alongside slice acceptance probes and on-demand
+  area suites in bounded plans, see `arc guide bounded-plans`.
 
 GATES TOGETHER
   A gate declaring concurrent = true may share a batch with other consenting
@@ -7415,6 +7424,100 @@ MILESTONES
   milestones in the same three forms (`arc-workspace-milestones/1`);
   `arc workspace report` and `arc workspace watch`, given `--milestones`,
   carry each project's active milestones as `projects[].milestones`.
+  For using milestones as a bounded-plan runtime, see `arc guide bounded-plans`.
+
+BOUNDED PLANS
+  Bounded multi-slice plans map onto existing Arc surfaces with no new journal
+  kind or top-level verb. Each owning topic holds its full contract; this topic
+  connects the pieces for a lead running a sliced plan from intake to close.
+
+  Ledger as a progress series (`arc guide progress`, `arc progress --help`):
+    Start a series linked to the plan with
+    `arc progress start <topic> --title <title> --follows <plan>`
+    (adding `--gated-waves`, `--wave <id=title>`, and `--proof required|none`
+    as needed). Import a planner's ledger table atomically with
+    `arc progress add <series> --from-tsv <file>` (or `-` for stdin; preview
+    without writing via `--dry-run`). Any invalid row or dependency cycle
+    refuses the whole import with all errors collected and leaves
+    `events.jsonl` unchanged. Order slices with `arc progress waves` and
+    `arc progress depend`; inspect claimable work with `arc progress --ready`.
+    Close every item explicitly: linked changes integrate, non-code work closes
+    with `arc progress done`, superseded work closes with `arc progress drop`,
+    deferred work moves with `arc progress transfer`, and the completed series
+    closes with `arc journal conclusion <topic> --body-file <file>` and
+    `arc progress retire`.
+
+  Checkpoints as questions (`arc guide questions`, `arc guide milestones`):
+    Pose a bounded checkpoint packet on a discussion with
+    `arc journal question <file> --placement opening|closing --option <opt> --body-file <file>`
+    and record delivery with `arc journal delivered <file> --question <id> --to person`.
+    Hold waiting slices individually with `arc progress wait`, or gate an entire
+    milestone wave (including wave 0) with
+    `arc milestone wave add <milestone> <id> --after-question <discussion>:<question>`.
+    Answering the question (`arc journal answer`) opens the gate. A skipped
+    checkpoint is never recorded as passed; record owed follow-up explicitly.
+
+  Milestones as multi-track runtime (`arc guide milestones`, `arc milestone --help`, `arc begin --help`):
+    Compose one or more progress series under
+    `arc milestone start <topic> --title <title> --follows <plan> --wave <id=title> --brief-scaffold bounded --must-read <locator>`
+    and attach series with `arc milestone track add`. Critical-track waves are
+    gated by default; `--ready` lists claimable work across tracks. Opening a
+    change with `arc begin <slug> --item <series>:<item>` (repeatable across
+    one or more local series) inherits the enclosing open local milestone's
+    `--brief-scaffold` and `--must-read` locators onto the change's first brief
+    (explicit `--scaffold` overrides the default; `--must-read` merges and
+    deduplicates). Defer unfinished slices across milestones with
+    `arc milestone defer` and close with `arc milestone close`.
+
+  Bounded briefs, checked siblings, and per-item proof (`arc brief --help`, `arc guide probes`, `arc guide progress`, `arc guide exit-codes`):
+    Enforcement is opt-in per scaffold or per series/item; undeclared projects
+    are unaffected. Inspect the built-in contract with
+    `arc journal scaffolds --show bounded`.
+    - Required sections: `arc brief <change> --scaffold bounded --body-file <file>`
+      validates that the caller's body supplies non-empty `Ledger`, `Siblings`,
+      `Scope`, `Out of scope`, and `Acceptance` sections outside HTML comments.
+    - Checked siblings: a brief may include at most one fenced `siblings` block
+      (`changed <path>`, `unaffected <path> -- <reason>`, or
+      `deferred <path> -> <[project::]series:item>`, using literal files or
+      directory prefixes, no globs). Under `siblings = "enforce"` (including
+      `bounded`), the block is required at write time and any declared `changed`
+      path untouched between the brief base and patchset head blocks readiness
+      with exit 22 (`siblings-unchanged`); undeclared touched paths remain
+      advisory.
+    - Per-item proof: opt in on a local series (`--proof required`) or per item
+      with `arc progress proof`. Bind acceptance probes to covered items with
+      `--probe <name=cmd> --for <name=series:item>` or `--probes-json`. Each
+      linked standing item in an active local proof-required series must be
+      covered by a discriminating probe (failing at base, passing at head); any
+      uncovered item blocks readiness with exit 23 (`items-unproved`). Proof
+      scope is this project's journal only. Integrated items surface `proved`
+      and `proved_by` in `arc progress`.
+    - Readiness precedence: `acceptance-probes-not-green` (12) ->
+      `siblings-unchanged` (22) -> `items-unproved` (23) -> `hold-active` (4).
+
+  Offline proof cost, budgets, and verification (`arc guide probes`, `arc guide gates`, `arc guide gate-costs`, `arc guide gate-rounds`, `arc verify --help`):
+    Match check cost to what it protects:
+    1. Slice acceptance and bug fixes -> offline acceptance probes bounded by
+       `--probe-budget`, `--probe-timeout`, and layered `[probes]` policy
+       (minimum effective bound wins; live tightening invalidates slower or
+       unmeasured receipts; judged with the same budget and busy-host model as
+       gates).
+    2. Area behavior -> module or area test suites run on demand outside
+       integration gates.
+    3. Named invariants -> integration gate witnesses inside fixed gate budgets,
+       proven to fail in the bad state first; trim or replace weaker checks
+       before raising a budget.
+    Run verification with explicit selectors (`arc verify <change> --all`,
+    `--gate`, or `--probe`; bare `arc verify` selects nothing).
+
+  Execution, review, and debt (`arc guide change-commands`, `arc guide debt-review`, `arc guide debt-clearance`, `arc guide contributions`):
+    Record checked premises with `arc keep`, snapshot reviewable heads with
+    `arc snapshot`, inspect readiness with `arc check`, record user-visible
+    changes with `arc changelog`, and land with `arc integrate --cleanup` (or
+    `arc land` for atomic multi-change landings). Defer review-debt clearance
+    eligibility to Arc's clearance policy and `agent-routing assess` rather than
+    hard-coding blanket model rules; declare `arc debt` whenever independent
+    review is skipped, deferred, or ineligible.
 
 SCHEMAS
   Every structured surface carries a `schema` string `<name>/<n>`. A shape
@@ -8065,6 +8168,7 @@ const SECTIONS: &[Section] = &[
     Section { name: "slots", family: "slots", title: "Leased fixed-path checkouts kept across changes", start: "SLOTS" },
     Section { name: "progress", family: "progress", title: "Where a series of work stands, read on request", start: "PROGRESS" },
     Section { name: "milestones", family: "milestones", title: "Tracks, waves, readiness and deferral above progress series", start: "MILESTONES" },
+    Section { name: "bounded-plans", family: "milestones", title: "Bounded multi-slice plans across series, milestones, briefs and proofs", start: "BOUNDED PLANS" },
     Section { name: "schemas", family: "schemas", title: "Versioned surfaces", start: "SCHEMAS" },
     Section { name: "boundaries", family: "boundaries", title: "Authority and effect boundaries", start: "WHAT ARC WILL NOT DO" },
 ];
