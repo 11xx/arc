@@ -4278,3 +4278,503 @@ fn progress_invalidates_integrated_probe_proof_when_live_policy_tightens_timeout
     assert_eq!(restored_item["proved"], true);
     assert_eq!(restored_item["proved_by"], serde_json::json!(["marker"]));
 }
+
+#[test]
+fn progress_add_from_tsv_imports_atomically_with_dry_run_metadata_deps_and_claims() {
+    let repo = Repo::new();
+    let todo = write_journal_artifact(&repo, &repo.root, "todo", "bp5-source", "# BP5 source\n");
+    let plan = write_journal_artifact(&repo, &repo.root, "plan", "bp5-plan", "# BP5 plan\n");
+
+    let other = sibling_project(&repo, "other");
+    let remote_todo =
+        write_journal_artifact(&repo, &other, "todo", "remote-ledger", "# Remote ledger\n");
+    let remote_series = start(&repo, &other, "remote", &["Remote gate"]);
+    let other_slug = journal_dir(&repo, &other)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    let other_local = start(&repo, &repo.root, "aux", &["Aux prerequisite"]);
+    let file = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "ledger",
+        "--title",
+        "Ledger",
+        "--gated-waves",
+        "--wave",
+        "w0=Foundation",
+        "--wave",
+        "w1=Followup",
+        "--item",
+        "Seed item",
+        "--item-wave",
+        "i1=w0",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+
+    let tsv_path = repo.home.join("ledger.tsv");
+    let tsv_body = format!(
+        "# Bulk ledger import\r\n\
+         \r\n\
+         title\tsource\twave\tdepends\tproof\r\n\
+         First imported\t{todo}\tw0\ti1\trequired\r\n\
+         \r\n\
+         # Intra-file and local cross-series deps\r\n\
+         Second imported\t\tw0\ti2, aux:i1\tnone\r\n\
+         Third imported\tother::{remote_todo}\tw1\ti5, other::remote:i1\t\r\n\
+         Fourth imported\t{plan}\tw1\t\t\r\n"
+    );
+    fs::write(&tsv_path, &tsv_body).unwrap();
+
+    let jdir = journal_dir(&repo, &repo.root);
+    let events_before = fs::read(jdir.join("events.jsonl")).unwrap();
+
+    // 1. `--dry-run` validates and prints prospective items while leaving events.jsonl untouched.
+    let dry = progress(
+        &repo,
+        &repo.root,
+        &[
+            "add",
+            "ledger",
+            "--from-tsv",
+            tsv_path.to_str().unwrap(),
+            "--dry-run",
+        ],
+    );
+    assert!(
+        dry.contains(&format!(
+            "dry-run: would add 4 items to {file} (no events written):"
+        )),
+        "{dry}"
+    );
+    assert!(
+        dry.contains(&format!(
+            "  i2: First imported  [wave w0; from {todo}; depends on i1; proof required]"
+        )),
+        "{dry}"
+    );
+    assert!(
+        dry.contains(&format!(
+            "  i3: Second imported  [wave w0; depends on i2, {other_local}:i1; proof none]"
+        )),
+        "{dry}"
+    );
+    assert!(
+        dry.contains(&format!(
+            "  i4: Third imported  [wave w1; from {other_slug}::{remote_todo}; depends on i5, {other_slug}::{remote_series}:i1]"
+        )),
+        "{dry}"
+    );
+    assert!(
+        dry.contains(&format!("  i5: Fourth imported  [wave w1; from {plan}]")),
+        "{dry}"
+    );
+    assert_eq!(fs::read(jdir.join("events.jsonl")).unwrap(), events_before);
+
+    // 2. Real import appends standard `item-added` + `item-depended` events atomically.
+    let log_before = journal_event_log(&jdir);
+    let added = progress(
+        &repo,
+        &repo.root,
+        &["add", "ledger", "--from-tsv", tsv_path.to_str().unwrap()],
+    );
+    assert!(added.contains("added i2: First imported"), "{added}");
+    assert!(added.contains("added i3: Second imported"), "{added}");
+    assert!(added.contains("added i4: Third imported"), "{added}");
+    assert!(added.contains("added i5: Fourth imported"), "{added}");
+
+    let log_after = journal_event_log(&jdir);
+    let new_events = &log_after[log_before.len()..];
+    let added_events = new_events
+        .iter()
+        .filter(|e| e["event"] == "item-added")
+        .count();
+    let depended_events = new_events
+        .iter()
+        .filter(|e| e["event"] == "item-depended")
+        .count();
+    assert_eq!(added_events, 4, "{new_events:?}");
+    assert_eq!(depended_events, 5, "{new_events:?}");
+    assert_eq!(
+        new_events.len(),
+        9,
+        "only standard item-added/item-depended events"
+    );
+
+    // 3. `arc journal doctor` accepts all emitted events cleanly.
+    let doctor = repo
+        .arc(&repo.root)
+        .args(["journal", "doctor"])
+        .output()
+        .unwrap();
+    assert!(
+        doctor.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+
+    // 4. `arc progress --json` and `--ready` derive full state accurately.
+    let full = report(&repo, &repo.root, &[&file]);
+    let s = series(&full, &file);
+    assert_eq!(s["counts"]["items"], 5);
+    assert_eq!(s["counts"]["since_start"]["added"], 4);
+    let i2 = stage(&repo, &file, "i2");
+    assert_eq!(i2["title"], "First imported");
+    assert_eq!(i2["wave"], "w0");
+    assert_eq!(i2["source"]["file"], todo);
+    assert_eq!(i2["depends_on"], serde_json::json!(["i1"]));
+    assert_eq!(i2["proof_required"], true);
+    assert_eq!(i2["readiness"], "blocked");
+
+    let i3 = stage(&repo, &file, "i3");
+    assert!(i3.get("proof_required").is_none());
+    assert_eq!(
+        i3["depends_on"],
+        serde_json::json!(["i2", format!("{other_local}:i1")])
+    );
+
+    let i4 = stage(&repo, &file, "i4");
+    assert_eq!(i4["source"]["project"], "other");
+    assert_eq!(i4["source"]["file"], remote_todo);
+    assert_eq!(
+        i4["depends_on"],
+        serde_json::json!(["i5", format!("{other_slug}::{remote_series}:i1")])
+    );
+
+    let ready = report(&repo, &repo.root, &[&file, "--ready"]);
+    let ready_ids: Vec<&str> = series(&ready, &file)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ready_ids, vec!["i1"]);
+
+    // Completing i1 unblocks i2 while i3..i5 stay blocked.
+    progress(&repo, &repo.root, &["done", "ledger", "i1"]);
+    let ready_after = report(&repo, &repo.root, &[&file, "--ready"]);
+    let ready_ids_after: Vec<&str> = series(&ready_after, &file)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ready_ids_after, vec!["i2"]);
+
+    // 5. Claims and live lanes work seamlessly on imported items.
+    stdout(repo.arc(&repo.root).args([
+        "claim",
+        &todo,
+        "--session",
+        "sess-tsv-claim",
+        "--harness",
+        "codex",
+    ]));
+    assert_eq!(
+        stage(&repo, &file, "i2")["claimed"]["via"],
+        "artifact-claim"
+    );
+    stdout(repo.arc(&repo.root).args([
+        "journal",
+        "lane",
+        "open",
+        "tsv-lane",
+        "--item",
+        "ledger:i2",
+        "--session",
+        "sess-tsv-lane",
+        "--harness",
+        "claude",
+        "--status",
+        "working",
+    ]));
+    assert_eq!(stage(&repo, &file, "i2")["claimed"]["via"], "lane");
+
+    // 6. Headerless TSV with omitted trailing columns and reordered header subset both work.
+    let headerless = repo.home.join("headerless.tsv");
+    fs::write(
+        &headerless,
+        "Headerless row\t\tw1\ti5\trequired\nMinimal row\n",
+    )
+    .unwrap();
+    let out_hl = progress(
+        &repo,
+        &repo.root,
+        &["add", "ledger", "--from-tsv", headerless.to_str().unwrap()],
+    );
+    assert!(out_hl.contains("added i6: Headerless row"), "{out_hl}");
+    assert!(out_hl.contains("added i7: Minimal row"), "{out_hl}");
+    assert_eq!(stage(&repo, &file, "i6")["proof_required"], true);
+    assert_eq!(stage(&repo, &file, "i6")["wave"], "w1");
+    assert_eq!(stage(&repo, &file, "i7")["title"], "Minimal row");
+
+    let reordered = repo.home.join("reordered.tsv");
+    fs::write(
+        &reordered,
+        "wave\ttitle\tproof\nw0\tReordered row\trequired\n",
+    )
+    .unwrap();
+    let out_ro = progress(
+        &repo,
+        &repo.root,
+        &["add", "ledger", "--from-tsv", reordered.to_str().unwrap()],
+    );
+    assert!(out_ro.contains("added i8: Reordered row"), "{out_ro}");
+    assert_eq!(stage(&repo, &file, "i8")["wave"], "w0");
+    assert_eq!(stage(&repo, &file, "i8")["proof_required"], true);
+}
+
+#[test]
+fn progress_add_from_tsv_reads_stdin_and_dry_run_is_read_only() {
+    let repo = Repo::new();
+    let file = stdout(repo.arc(&repo.root).args([
+        "progress", "start", "pipe", "--title", "Pipe", "--wave", "w0",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+
+    let jdir = journal_dir(&repo, &repo.root);
+    let events_before = fs::read(jdir.join("events.jsonl")).unwrap();
+    let stdin_tsv = "title\twave\tdepends\nFirst from stdin\tw0\t\nSecond from stdin\tw0\ti1\n";
+
+    // Dry run via stdin works even without write identity and leaves events.jsonl untouched.
+    git(&repo.root, &["config", "--unset", "user.name"]);
+    let mut dry_cmd = super::absent_actor::without_actor(&repo, &repo.root);
+    dry_cmd
+        .args(["progress", "add", "pipe", "--from-tsv", "-", "--dry-run"])
+        .write_stdin(stdin_tsv);
+    let dry_out = stdout(&mut dry_cmd);
+    git(&repo.root, &["config", "user.name", "Tester"]);
+    assert!(dry_out.contains("dry-run: would add 2 items"), "{dry_out}");
+    assert!(
+        dry_out.contains("i1: First from stdin  [wave w0]"),
+        "{dry_out}"
+    );
+    assert!(
+        dry_out.contains("i2: Second from stdin  [wave w0; depends on i1]"),
+        "{dry_out}"
+    );
+    assert_eq!(fs::read(jdir.join("events.jsonl")).unwrap(), events_before);
+
+    // Live import from stdin succeeds and passes journal doctor.
+    let mut import_cmd = repo.arc(&repo.root);
+    import_cmd
+        .args(["progress", "add", "pipe", "--from-tsv", "-"])
+        .write_stdin(stdin_tsv);
+    let added = stdout(&mut import_cmd);
+    assert!(added.contains("added i1: First from stdin"), "{added}");
+    assert!(added.contains("added i2: Second from stdin"), "{added}");
+    assert_eq!(
+        stage(&repo, &file, "i2")["depends_on"],
+        serde_json::json!(["i1"])
+    );
+    repo.arc(&repo.root)
+        .args(["journal", "doctor"])
+        .assert()
+        .success();
+
+    // Nonexistent series with `--from-tsv -` fails immediately.
+    repo.arc(&repo.root)
+        .args(["progress", "add", "no-such-series", "--from-tsv", "-"])
+        .write_stdin("")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no series named"));
+}
+
+#[test]
+fn progress_add_from_tsv_refuses_invalid_rows_atomically_naming_all_errors() {
+    let repo = Repo::new();
+    stdout(repo.arc(&repo.root).args([
+        "progress", "start", "strict", "--title", "Strict", "--wave", "w0", "--item", "Existing",
+    ]));
+
+    let jdir = journal_dir(&repo, &repo.root);
+    let events_before = fs::read(jdir.join("events.jsonl")).unwrap();
+
+    let bad_path = repo.home.join("bad.tsv");
+    let bad_tsv = "\
+title\tsource\twave\tdepends\tproof\n\
+Extra col\t\tw0\t\t\ttoo-many\n\
+\t\tw0\t\t\n\
+Bad source\tnot-a-journal-file.txt\tw0\t\t\n\
+Bad wave\t\tunknown-wave\t\t\n\
+Bad dep\t\tw0\ti99\t\n\
+Bad proof\t\tw0\t\tmaybe\n\
+Self dep\t\tw0\ti8\t\n\
+Cycle A\t\tw0\ti10\t\n\
+Cycle B\t\tw0\ti9\t\n";
+    fs::write(&bad_path, bad_tsv).unwrap();
+
+    for extra_args in [&[][..], &["--dry-run"][..]] {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.args([
+            "progress",
+            "add",
+            "strict",
+            "--from-tsv",
+            bad_path.to_str().unwrap(),
+        ])
+        .args(extra_args);
+        let output = cmd.output().unwrap();
+        assert!(
+            !output.status.success(),
+            "expected refusal for {extra_args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for needle in [
+            "refusing TSV import",
+            "line 2: expected at most 5 columns, got 6",
+            "line 3: title must be one non-empty line",
+            "line 4:",
+            "line 5:",
+            "unknown-wave",
+            "line 6:",
+            "has no item i99",
+            "line 7: invalid proof \"maybe\"",
+            "line 8: item i8 cannot depend on itself",
+            "line 9: adding prerequisite i10 on i9 would introduce a dependency cycle",
+            "line 10: adding prerequisite i9 on i10 would introduce a dependency cycle",
+        ] {
+            assert!(stderr.contains(needle), "missing {needle:?} in:\n{stderr}");
+        }
+        assert_eq!(fs::read(jdir.join("events.jsonl")).unwrap(), events_before);
+    }
+}
+
+#[test]
+fn progress_add_from_tsv_refuses_empty_bad_headers_retired_series_and_flag_conflicts() {
+    let repo = Repo::new();
+    let todo = write_journal_artifact(&repo, &repo.root, "todo", "conflict-src", "# Conflict\n");
+    let file = stdout(repo.arc(&repo.root).args([
+        "progress", "start", "guard", "--title", "Guard", "--wave", "w0", "--item", "Initial",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+
+    let jdir = journal_dir(&repo, &repo.root);
+    let events_before = fs::read(jdir.join("events.jsonl")).unwrap();
+
+    // Empty, comments-only, and header-only TSVs are refused.
+    for (name, content) in [
+        ("empty.tsv", ""),
+        ("comments.tsv", "# only comments\n\n   \n"),
+        ("header-only.tsv", "title\tsource\twave\tdepends\tproof\n"),
+    ] {
+        let p = repo.home.join(name);
+        fs::write(&p, content).unwrap();
+        repo.arc(&repo.root)
+            .args([
+                "progress",
+                "add",
+                "guard",
+                "--from-tsv",
+                p.to_str().unwrap(),
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("TSV contains no item rows"));
+    }
+
+    // Malformed headers are refused.
+    for (name, content, expected) in [
+        (
+            "no-title.tsv",
+            "wave\tproof\nw0\trequired\n",
+            "missing required column \"title\"",
+        ),
+        (
+            "dup-col.tsv",
+            "title\twave\twave\nA\tw0\tw0\n",
+            "duplicate header column \"wave\"",
+        ),
+        (
+            "bad-col.tsv",
+            "title\tsource\twave\tdeps\tproof\nA\t\tw0\t\t\n",
+            "unknown header column \"deps\"",
+        ),
+    ] {
+        let p = repo.home.join(name);
+        fs::write(&p, content).unwrap();
+        repo.arc(&repo.root)
+            .args([
+                "progress",
+                "add",
+                "guard",
+                "--from-tsv",
+                p.to_str().unwrap(),
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(expected));
+    }
+    assert_eq!(fs::read(jdir.join("events.jsonl")).unwrap(), events_before);
+
+    // Flag conflicts and missing required inputs are refused cleanly by clap.
+    let valid_tsv = repo.home.join("valid.tsv");
+    fs::write(&valid_tsv, "Valid row\n").unwrap();
+    let v = valid_tsv.to_str().unwrap();
+
+    for bad_args in [
+        vec!["progress", "add", "guard"],
+        vec!["progress", "add", "guard", "Inline title", "--from-tsv", v],
+        vec!["progress", "add", "guard", "--from-tsv", v, "--wave", "w0"],
+        vec![
+            "progress",
+            "add",
+            "guard",
+            "--from-tsv",
+            v,
+            "--proof",
+            "required",
+        ],
+        vec!["progress", "add", "guard", "--from-tsv", v, "--from", &todo],
+        vec![
+            "progress",
+            "add",
+            "guard",
+            "--from-tsv",
+            v,
+            "--before",
+            "i1",
+        ],
+        vec!["progress", "add", "guard", "--from-tsv", v, "--after", "i1"],
+        vec!["progress", "add", "guard", "--from-tsv", v, "--on", "i1"],
+        vec!["progress", "add", "guard", "Inline title", "--dry-run"],
+        vec!["progress", "add", "guard", "--dry-run"],
+    ] {
+        repo.arc(&repo.root).args(&bad_args).assert().failure();
+    }
+    assert_eq!(fs::read(jdir.join("events.jsonl")).unwrap(), events_before);
+
+    // Existing single-item `add` remains unchanged.
+    let single = progress(
+        &repo,
+        &repo.root,
+        &["add", "guard", "Single item", "--wave", "w0"],
+    );
+    assert_eq!(single.trim(), "added i2: Single item");
+    assert_eq!(stage(&repo, &file, "i2")["wave"], "w0");
+
+    // Retired series refuses both live import and `--dry-run`.
+    let conclusion =
+        write_journal_artifact(&repo, &repo.root, "conclusion", "guard-done", "# Done\n");
+    progress(&repo, &repo.root, &["retire", "guard", "--by", &conclusion]);
+    for extra in [&[][..], &["--dry-run"][..]] {
+        repo.arc(&repo.root)
+            .args(["progress", "add", "guard", "--from-tsv", v])
+            .args(extra)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("retired"));
+    }
+}

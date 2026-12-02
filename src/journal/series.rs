@@ -1838,6 +1838,492 @@ pub(crate) fn add(
     Ok(id)
 }
 
+/// One validated item imported (or previewed via `--dry-run`) from a TSV file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TsvAddedItem {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) source: Option<ItemSource>,
+    pub(crate) wave: Option<String>,
+    pub(crate) depends_on: Vec<ItemPrereq>,
+    pub(crate) proof: Option<ProofMode>,
+}
+
+/// Outcome of `add_from_tsv`: the resolved target series filename and the
+/// validated items in row order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TsvImportOutcome {
+    pub(crate) series_file: String,
+    pub(crate) items: Vec<TsvAddedItem>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TsvColumn {
+    Title,
+    Source,
+    Wave,
+    Depends,
+    Proof,
+}
+
+impl TsvColumn {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "title" => Some(Self::Title),
+            "source" => Some(Self::Source),
+            "wave" => Some(Self::Wave),
+            "depends" => Some(Self::Depends),
+            "proof" => Some(Self::Proof),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Source => "source",
+            Self::Wave => "wave",
+            Self::Depends => "depends",
+            Self::Proof => "proof",
+        }
+    }
+}
+
+const DEFAULT_TSV_COLUMNS: [TsvColumn; 5] = [
+    TsvColumn::Title,
+    TsvColumn::Source,
+    TsvColumn::Wave,
+    TsvColumn::Depends,
+    TsvColumn::Proof,
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RawTsvRow<'a> {
+    line_no: usize,
+    col_count: usize,
+    max_cols: usize,
+    title: &'a str,
+    source: &'a str,
+    wave: &'a str,
+    depends: &'a str,
+    proof: &'a str,
+}
+
+fn format_tsv_errors(errors: &[String]) -> String {
+    let noun = if errors.len() == 1 { "error" } else { "errors" };
+    let mut out = format!("refusing TSV import ({} {noun}):", errors.len());
+    for err in errors {
+        out.push_str("\n  ");
+        out.push_str(err);
+    }
+    out
+}
+
+/// Parse UTF-8 TSV text into raw data rows, skipping blank lines and `#`
+/// comments and recognizing an optional header row.
+fn parse_tsv_rows(content: &str) -> Result<Vec<RawTsvRow<'_>>> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut lines = content
+        .lines()
+        .enumerate()
+        .map(|(index, line)| (index + 1, line))
+        .filter(|(_, line)| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+        .peekable();
+    let Some(&(first_line_no, first_line)) = lines.peek() else {
+        bail!("TSV contains no item rows");
+    };
+
+    let first_fields: Vec<&str> = first_line.split('\t').collect();
+    let lowered: Vec<String> = first_fields
+        .iter()
+        .map(|field| field.trim().to_ascii_lowercase())
+        .collect();
+    let known_count = lowered
+        .iter()
+        .filter(|field| TsvColumn::parse(field).is_some())
+        .count();
+    let looks_like_header = lowered.as_slice() == ["title"]
+        || (lowered.len() >= 2 && known_count >= 2)
+        || (lowered.len() >= 2
+            && lowered[0] == "title"
+            && !lowered[1].is_empty()
+            && !lowered[1].ends_with(".md"));
+
+    let schema: Vec<TsvColumn> = if looks_like_header {
+        lines.next();
+        let mut seen = BTreeSet::new();
+        let mut cols = Vec::with_capacity(first_fields.len());
+        let mut header_errors = Vec::new();
+        for (raw, lower) in first_fields.iter().zip(lowered.iter()) {
+            match TsvColumn::parse(lower) {
+                Some(col) => {
+                    if !seen.insert(col) {
+                        header_errors.push(format!(
+                            "line {first_line_no}: duplicate header column {:?}",
+                            col.as_str()
+                        ));
+                    } else {
+                        cols.push(col);
+                    }
+                }
+                None => header_errors.push(format!(
+                    "line {first_line_no}: unknown header column {:?} \
+                     (expected: title, source, wave, depends, proof)",
+                    raw.trim()
+                )),
+            }
+        }
+        if !seen.contains(&TsvColumn::Title) {
+            header_errors.push(format!(
+                "line {first_line_no}: header is missing required column \"title\""
+            ));
+        }
+        if !header_errors.is_empty() {
+            bail!("{}", format_tsv_errors(&header_errors));
+        }
+        cols
+    } else {
+        DEFAULT_TSV_COLUMNS.to_vec()
+    };
+
+    let mut rows = Vec::new();
+    for (line_no, line) in lines {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let mut title = "";
+        let mut source = "";
+        let mut wave = "";
+        let mut depends = "";
+        let mut proof = "";
+        for (index, &column) in schema.iter().enumerate() {
+            let value = fields.get(index).copied().unwrap_or("");
+            match column {
+                TsvColumn::Title => title = value,
+                TsvColumn::Source => source = value,
+                TsvColumn::Wave => wave = value,
+                TsvColumn::Depends => depends = value,
+                TsvColumn::Proof => proof = value,
+            }
+        }
+        rows.push(RawTsvRow {
+            line_no,
+            col_count: fields.len(),
+            max_cols: schema.len(),
+            title,
+            source,
+            wave,
+            depends,
+            proof,
+        });
+    }
+    if rows.is_empty() {
+        bail!("TSV contains no item rows");
+    }
+    Ok(rows)
+}
+
+/// Resolve a prerequisite reference during bulk TSV import, accepting
+/// existing items in `current`, prospective item ids in `batch_ids`, other
+/// local series (`<series>:<item>`), and registered foreign projects
+/// (`<project>::<series>:<item>`).
+fn resolve_batch_prereq(
+    dir: &Path,
+    events: &[JournalEvent],
+    current: &Series,
+    batch_ids: &BTreeSet<String>,
+    spec: &str,
+) -> Result<ItemPrereq> {
+    if spec.contains(super::REFERENCE_SEPARATOR) {
+        return resolve_prereq(dir, events, current, spec);
+    }
+    if let Some((series_name, item_id)) = spec.rsplit_once(':') {
+        let target = named_in(events, dir, series_name)?;
+        if target.file == current.file {
+            if !valid_item_id(item_id)
+                || (current.item(item_id).is_none() && !batch_ids.contains(item_id))
+            {
+                bail!("{} has no item {item_id}", current.file);
+            }
+            return Ok(ItemPrereq {
+                project: None,
+                series: None,
+                item: item_id.to_string(),
+            });
+        }
+        target.require_item(item_id)?;
+        return Ok(ItemPrereq {
+            project: None,
+            series: Some(target.file),
+            item: item_id.to_string(),
+        });
+    }
+    if !valid_item_id(spec) {
+        bail!(
+            "prerequisite takes <item>, <series>:<item>, or <project>::<series>:<item>; got {spec:?}"
+        );
+    }
+    if current.item(spec).is_none() && !batch_ids.contains(spec) {
+        bail!("{} has no item {spec}", current.file);
+    }
+    Ok(ItemPrereq {
+        project: None,
+        series: None,
+        item: spec.to_string(),
+    })
+}
+
+/// Validate every parsed TSV row against the live series and journal,
+/// collecting all row and cycle errors before returning.
+fn validate_tsv_rows(
+    dir: &Path,
+    events: &[JournalEvent],
+    series: &Series,
+    rows: &[RawTsvRow<'_>],
+) -> Result<Vec<TsvAddedItem>> {
+    let first_id = series.next_id();
+    let prospective_ids: Vec<String> = (0..rows.len())
+        .map(|offset| format!("i{}", first_id + offset as u64))
+        .collect();
+    let batch_ids: BTreeSet<String> = prospective_ids.iter().cloned().collect();
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut staged: Vec<(usize, TsvAddedItem)> = Vec::with_capacity(rows.len());
+
+    for (row, id) in rows.iter().zip(prospective_ids.iter()) {
+        if row.col_count > row.max_cols {
+            let noun = if row.max_cols == 1 {
+                "column"
+            } else {
+                "columns"
+            };
+            errors.push(format!(
+                "line {}: expected at most {} {noun}, got {}",
+                row.line_no, row.max_cols, row.col_count
+            ));
+        }
+
+        let title = match one_line("title", row.title) {
+            Ok(title) => title,
+            Err(err) => {
+                errors.push(format!("line {}: {err:#}", row.line_no));
+                String::new()
+            }
+        };
+
+        let source_raw = row.source.trim();
+        let source = if source_raw.is_empty() {
+            None
+        } else {
+            match resolve_source(dir, source_raw, "source") {
+                Ok(source) => Some(source),
+                Err(err) => {
+                    errors.push(format!("line {}: {err:#}", row.line_no));
+                    None
+                }
+            }
+        };
+
+        let wave_raw = row.wave.trim();
+        let wave = if wave_raw.is_empty() {
+            None
+        } else {
+            match series.require_wave(wave_raw) {
+                Ok(_) => Some(wave_raw.to_string()),
+                Err(err) => {
+                    errors.push(format!("line {}: {err:#}", row.line_no));
+                    None
+                }
+            }
+        };
+
+        let proof_raw = row.proof.trim();
+        let proof = match proof_raw {
+            "" => None,
+            "required" => Some(ProofMode::Required),
+            "none" => Some(ProofMode::None),
+            other => {
+                errors.push(format!(
+                    "line {}: invalid proof {other:?}: expected empty, `required`, or `none`",
+                    row.line_no
+                ));
+                None
+            }
+        };
+
+        let depends_raw = row.depends.trim();
+        let mut prereqs = Vec::new();
+        if !depends_raw.is_empty() {
+            for raw_part in depends_raw.split(',') {
+                let dep = raw_part.trim();
+                if dep.is_empty() {
+                    errors.push(format!(
+                        "line {}: empty dependency entry in {depends_raw:?}",
+                        row.line_no
+                    ));
+                    continue;
+                }
+                match resolve_batch_prereq(dir, events, series, &batch_ids, dep) {
+                    Ok(prereq) => {
+                        if !prereqs.contains(&prereq) {
+                            prereqs.push(prereq);
+                        }
+                    }
+                    Err(err) => errors.push(format!("line {}: {err:#}", row.line_no)),
+                }
+            }
+        }
+
+        staged.push((
+            row.line_no,
+            TsvAddedItem {
+                id: id.clone(),
+                title,
+                source,
+                wave,
+                depends_on: prereqs,
+                proof,
+            },
+        ));
+    }
+
+    if staged.iter().any(|(_, item)| !item.depends_on.is_empty()) {
+        let batch_edges: BTreeMap<&str, &[ItemPrereq]> = staged
+            .iter()
+            .map(|(_, item)| (item.id.as_str(), item.depends_on.as_slice()))
+            .collect();
+        let known = crate::config::load()
+            .ok()
+            .and_then(|cfg| crate::registry::known_journals(&cfg).ok())
+            .unwrap_or_default();
+        let c = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let here_canon = c(dir);
+        let local_slug = known
+            .iter()
+            .find(|(_, journal)| c(journal) == here_canon)
+            .map(|(slug, _)| slug.as_str())
+            .filter(|slug| unique_journal_by_slug(&known, slug).is_some());
+        for (line_no, item) in &staged {
+            for prereq in &item.depends_on {
+                if let Err(err) = check_no_cycle_with_batch(
+                    dir,
+                    events,
+                    local_slug,
+                    &known,
+                    &series.file,
+                    &item.id,
+                    prereq,
+                    &batch_edges,
+                ) {
+                    errors.push(format!("line {line_no}: {err:#}"));
+                }
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("{}", format_tsv_errors(&errors));
+    }
+
+    Ok(staged.into_iter().map(|(_, item)| item).collect())
+}
+
+/// Verify a series exists and is not retired before reading a caller's input
+/// (such as `--from-tsv -`), without acquiring any write lock.
+pub(crate) fn preflight_writable(ctx: &Ctx, name: &str) -> Result<String> {
+    let dir = resolve_dir(&ctx.cwd)?;
+    let events = super::read_events(&dir)?;
+    let file = resolve_name(&events, name, &dir)?;
+    let series = replay(&events, &file).with_context(|| format!("{file} was never started"))?;
+    if let Some(retired) = &series.retired {
+        bail!(
+            "{file} was retired{}; it is read-only",
+            retired
+                .by
+                .as_deref()
+                .map(|by| format!(" by {by}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(file)
+}
+
+/// Validate and (unless `dry_run` is true) atomically append items from UTF-8
+/// TSV text onto a progress series.
+///
+/// Every row and dependency cycle is validated before any event is written.
+/// Any error refuses the entire file with all errors listed and leaves
+/// `events.jsonl` unchanged. Emits standard `item-added` and `item-depended`
+/// events in one atomic batch write.
+pub(crate) fn add_from_tsv(
+    ctx: &Ctx,
+    name: &str,
+    content: &str,
+    dry_run: bool,
+) -> Result<TsvImportOutcome> {
+    let rows = parse_tsv_rows(content)?;
+    if dry_run {
+        let dir = resolve_dir(&ctx.cwd)?;
+        let events = super::read_events(&dir)?;
+        let file = resolve_name(&events, name, &dir)?;
+        let series = replay(&events, &file).with_context(|| format!("{file} was never started"))?;
+        if let Some(retired) = &series.retired {
+            bail!(
+                "{file} was retired{}; it is read-only",
+                retired
+                    .by
+                    .as_deref()
+                    .map(|by| format!(" by {by}"))
+                    .unwrap_or_default()
+            );
+        }
+        let items = validate_tsv_rows(&dir, &events, &series, &rows)?;
+        return Ok(TsvImportOutcome {
+            series_file: series.file,
+            items,
+        });
+    }
+
+    let has_depends = rows.iter().any(|row| !row.depends.trim().is_empty());
+    let local_dir = resolve_dir(&ctx.cwd)?;
+    let _graph_lock = if has_depends {
+        Some(super::lock_depend_graph(&local_dir)?)
+    } else {
+        None
+    };
+    let open = open_for_write(ctx, name)?;
+    let items = validate_tsv_rows(&open.dir, &open.events, &open.series, &rows)?;
+
+    let dep_count: usize = items.iter().map(|item| item.depends_on.len()).sum();
+    let mut records = Vec::with_capacity(items.len() + dep_count);
+    let now = Utc::now();
+    for item in &items {
+        let mut event = JournalEvent::base(ctx, now, &open.topic, "item-added");
+        event.file = Some(open.series.file.clone());
+        event.title = Some(item.title.clone());
+        event.series.item = Some(item.id.clone());
+        event.series.item_source = item.source.clone();
+        event.series.wave = item.wave.clone();
+        event.series.proof = item.proof;
+        records.push(event);
+    }
+    for item in &items {
+        for prereq in &item.depends_on {
+            let mut dep = JournalEvent::base(ctx, now, &open.topic, "item-depended");
+            dep.file = Some(open.series.file.clone());
+            dep.series.item = Some(item.id.clone());
+            dep.series.depends_on = Some(prereq.clone());
+            records.push(dep);
+        }
+    }
+    open.append_batch(ctx, &records)?;
+    Ok(TsvImportOutcome {
+        series_file: open.series.file,
+        items,
+    })
+}
+
 /// Set the proof requirement on a series default (`item == None`) or override
 /// a single standing item (`item == Some(id)`). Returns `true` when an event
 /// was written and `false` when the requested mode was already explicitly set.
@@ -2402,6 +2888,32 @@ fn check_no_cycle(
     source_item: &str,
     target: &ItemPrereq,
 ) -> Result<()> {
+    let empty = BTreeMap::new();
+    check_no_cycle_with_batch(
+        dir,
+        local_events,
+        local_slug,
+        known,
+        source_series,
+        source_item,
+        target,
+        &empty,
+    )
+}
+
+/// [`check_no_cycle`] extended with an overlay of prospective edges from a
+/// bulk TSV import batch on `source_series`.
+#[allow(clippy::too_many_arguments)]
+fn check_no_cycle_with_batch(
+    dir: &Path,
+    local_events: &[JournalEvent],
+    local_slug: Option<&str>,
+    known: &[(String, std::path::PathBuf)],
+    source_series: &str,
+    source_item: &str,
+    target: &ItemPrereq,
+    batch_edges: &BTreeMap<&str, &[ItemPrereq]>,
+) -> Result<()> {
     type Node = (Option<String>, String, String);
     let normalize_project = |project: Option<&str>| -> Option<String> {
         project
@@ -2433,6 +2945,16 @@ fn check_no_cycle(
             continue;
         }
         let (proj, series_file, item_id) = &node;
+        if proj.is_none() && series_file == source_series {
+            if let Some(deps) = batch_edges.get(item_id.as_str()) {
+                for dep in *deps {
+                    let next_proj = normalize_project(dep.project.as_deref());
+                    let next_series = dep.series.clone().unwrap_or_else(|| series_file.clone());
+                    stack.push((next_proj, next_series, dep.item.clone()));
+                }
+                continue;
+            }
+        }
         let events_slice: Option<&[JournalEvent]> = match proj {
             None => Some(local_events),
             Some(slug) => cache
@@ -3260,5 +3782,240 @@ mod tests {
         assert_ne!(d1, d2);
         // Same canonical directory produces identical digest.
         assert_eq!(d1, destination_series_digest(&raw_parent, &[], file));
+    }
+}
+
+#[cfg(test)]
+mod tsv_tests {
+    use super::{
+        parse_tsv_rows, validate_tsv_rows, Item, ItemPrereq, ItemState, ProofMode, Series, Wave,
+    };
+
+    fn sample_series() -> Series {
+        Series {
+            file: "20261202T000000Z-bp-progress.md".to_string(),
+            title: "Bounded Plans".to_string(),
+            follows: None,
+            started_at: Some("2026-12-02T00:00:00Z".to_string()),
+            retired: None,
+            gated_waves: false,
+            proof: ProofMode::None,
+            waves: vec![Wave {
+                id: "w0".to_string(),
+                title: Some("Foundation".to_string()),
+                gated: false,
+            }],
+            items: vec![Item {
+                id: "i1".to_string(),
+                title: "Existing item".to_string(),
+                state: ItemState::Open,
+                change: None,
+                project: None,
+                waits_on: None,
+                source: None,
+                resolved_by: None,
+                wave: Some("w0".to_string()),
+                depends_on: Vec::new(),
+                note: None,
+                state_at: None,
+                split_into: Vec::new(),
+                transferred_to: None,
+                transferred_from: None,
+                transfer_key: None,
+                pending_transfer_key: None,
+                pending_transfer_target: None,
+                pending_transfer_target_digest: None,
+                proof: None,
+                initial: true,
+            }],
+            related: Vec::new(),
+            added: 0,
+        }
+    }
+
+    #[test]
+    fn parse_tsv_rows_skips_blanks_comments_bom_and_handles_crlf() {
+        let input = "\u{feff}\n# leading comment\r\n   # indented comment\r\n\r\nFirst item\t\tw0\r\n\t\r\nSecond item\t\tw0\ti1\trequired\r\n";
+        let rows = parse_tsv_rows(input).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].line_no, 5);
+        assert_eq!(rows[0].title, "First item");
+        assert_eq!(rows[0].wave, "w0");
+        assert_eq!(rows[0].depends, "");
+        assert_eq!(rows[0].proof, "");
+        assert_eq!(rows[0].col_count, 3);
+        assert_eq!(rows[0].max_cols, 5);
+        assert_eq!(rows[1].line_no, 7);
+        assert_eq!(rows[1].title, "Second item");
+        assert_eq!(rows[1].depends, "i1");
+        assert_eq!(rows[1].proof, "required");
+    }
+
+    #[test]
+    fn parse_tsv_rows_supports_optional_reordered_and_subset_headers() {
+        let full = "TITLE\tSource\tWAVE\tDepends\tProof\nItem A\t\tw0\ti1\trequired\n";
+        let rows = parse_tsv_rows(full).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line_no, 2);
+        assert_eq!(rows[0].title, "Item A");
+        assert_eq!(rows[0].wave, "w0");
+        assert_eq!(rows[0].depends, "i1");
+        assert_eq!(rows[0].proof, "required");
+
+        let reordered = "# comment before header\nwave\ttitle\tproof\nw0\tItem B\tnone\n";
+        let rows = parse_tsv_rows(reordered).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line_no, 3);
+        assert_eq!(rows[0].max_cols, 3);
+        assert_eq!(rows[0].title, "Item B");
+        assert_eq!(rows[0].wave, "w0");
+        assert_eq!(rows[0].proof, "none");
+
+        let single_col = "title\nOnly one\n";
+        let rows = parse_tsv_rows(single_col).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].max_cols, 1);
+        assert_eq!(rows[0].title, "Only one");
+
+        // Headerless rows whose title happens to be "title" with empty or `.md` source are kept as data.
+        let literal_empty_src = "title\t\tw0\n";
+        let rows = parse_tsv_rows(literal_empty_src).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line_no, 1);
+        assert_eq!(rows[0].title, "title");
+        assert_eq!(rows[0].wave, "w0");
+
+        let literal_md_src = "title\t20261202T000000Z-a-todo.md\tw0\n";
+        let rows = parse_tsv_rows(literal_md_src).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line_no, 1);
+        assert_eq!(rows[0].source, "20261202T000000Z-a-todo.md");
+    }
+
+    #[test]
+    fn parse_tsv_rows_refuses_empty_and_malformed_headers() {
+        for empty in ["", "   \n# comment\n\n", "title\twave\n# none\n"] {
+            let err = parse_tsv_rows(empty).unwrap_err().to_string();
+            assert!(err.contains("TSV contains no item rows"), "{err}");
+        }
+
+        let missing_title = parse_tsv_rows("wave\tproof\nw0\trequired\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_title.contains("missing required column \"title\""),
+            "{missing_title}"
+        );
+
+        let duplicate = parse_tsv_rows("title\twave\twave\nA\tw0\tw0\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            duplicate.contains("duplicate header column \"wave\""),
+            "{duplicate}"
+        );
+
+        let unknown = parse_tsv_rows("title\tsource\twave\tdeps\tproof\nA\t\tw0\t\t\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown.contains("unknown header column \"deps\""),
+            "{unknown}"
+        );
+
+        let unknown_two_col = parse_tsv_rows("title\towner\nA\tme\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown_two_col.contains("unknown header column \"owner\""),
+            "{unknown_two_col}"
+        );
+
+        let multi = parse_tsv_rows("wave\tfoo\twave\nA\tB\tC\n")
+            .unwrap_err()
+            .to_string();
+        assert!(multi.contains("unknown header column \"foo\""), "{multi}");
+        assert!(
+            multi.contains("duplicate header column \"wave\""),
+            "{multi}"
+        );
+        assert!(
+            multi.contains("missing required column \"title\""),
+            "{multi}"
+        );
+    }
+
+    #[test]
+    fn validate_tsv_rows_handles_valid_forward_deps_and_collects_all_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let todo = "20261202T000000Z-spec-todo.md";
+        std::fs::write(dir.path().join(todo), "# Spec\n").unwrap();
+        let series = sample_series();
+
+        // Valid batch with forward intra-file dep (i2 -> i3), existing dep (i3 -> i1),
+        // duplicate dep deduplication, source, wave, and proof modes.
+        let ok_tsv = format!(
+            "title\tsource\twave\tdepends\tproof\n\
+             First batch item\t{todo}\tw0\ti3, i1, i1\trequired\n\
+             Second batch item\t\tw0\ti1\tnone\n\
+             Third batch item\t\t\t\t\n"
+        );
+        let rows = parse_tsv_rows(&ok_tsv).unwrap();
+        let validated = validate_tsv_rows(dir.path(), &[], &series, &rows).unwrap();
+        assert_eq!(validated.len(), 3);
+        assert_eq!(validated[0].id, "i2");
+        assert_eq!(validated[0].proof, Some(ProofMode::Required));
+        assert_eq!(
+            validated[0].depends_on,
+            vec![
+                ItemPrereq {
+                    project: None,
+                    series: None,
+                    item: "i3".to_string()
+                },
+                ItemPrereq {
+                    project: None,
+                    series: None,
+                    item: "i1".to_string()
+                }
+            ]
+        );
+        assert_eq!(validated[1].id, "i3");
+        assert_eq!(validated[1].proof, Some(ProofMode::None));
+        assert_eq!(validated[2].id, "i4");
+        assert_eq!(validated[2].proof, None);
+
+        // Invalid batch exercising every row error and cycle error in one pass.
+        let bad_tsv = "\
+title\tsource\twave\tdepends\tproof\n\
+Extra cols\t\tw0\t\t\textra\n\
+\t\tw0\t\t\n\
+Bad source\tnot-valid.txt\tw0\t\t\n\
+Bad wave\t\tmissing-wave\t\t\n\
+Bad dep\t\tw0\ti99, \t\n\
+Bad proof\t\tw0\t\tstrict\n\
+Self dep\t\tw0\ti8\t\n\
+Cycle A\t\tw0\ti10\t\n\
+Cycle B\t\tw0\ti9\t\n";
+        let bad_rows = parse_tsv_rows(bad_tsv).unwrap();
+        let err = validate_tsv_rows(dir.path(), &[], &series, &bad_rows)
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "line 2: expected at most 5 columns, got 6",
+            "line 3: title must be one non-empty line",
+            "line 4:",
+            "line 5:",
+            "missing-wave",
+            "line 6:",
+            "has no item i99",
+            "empty dependency entry",
+            "line 7: invalid proof \"strict\"",
+            "line 8: item i8 cannot depend on itself",
+            "line 9: adding prerequisite i10 on i9 would introduce a dependency cycle",
+            "line 10: adding prerequisite i9 on i10 would introduce a dependency cycle",
+        ] {
+            assert!(err.contains(needle), "missing {needle:?} in:\n{err}");
+        }
     }
 }

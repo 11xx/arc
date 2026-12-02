@@ -6753,10 +6753,15 @@ fn parse_cli() -> Result<(Cli, bool), clap::Error> {
     let feedback_list = matches
         .subcommand_matches("feedback")
         .is_some_and(|feedback| feedback.get_flag("list"));
+    let progress_add_dry_run = matches
+        .subcommand_matches("progress")
+        .and_then(|progress| progress.subcommand_matches("add"))
+        .is_some_and(|add| add.get_flag("dry_run"));
     let reads_only = (commands::READ_ONLY_COMMANDS.contains(&path.as_str())
         && !concurrent_measurement)
         || forge_observe_example
-        || feedback_list;
+        || feedback_list
+        || progress_add_dry_run;
     if reads_only && commands::SHARED_READ_COMMANDS.contains(&path.as_str()) {
         store::share_reads();
     }

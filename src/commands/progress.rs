@@ -116,12 +116,24 @@ pub enum ProgressCmd {
         #[arg(long, value_enum)]
         proof: Option<crate::journal::ProofMode>,
     },
-    /// Add an item, at the end unless placed; prints its id
+    /// Add one item (or bulk-import many atomically with `--from-tsv`); prints assigned ids
+    ///
+    /// Adds a single item at the end (or placed with `--before`/`--after`), or
+    /// imports many items atomically from a UTF-8 tab-separated file (or `-`
+    /// for stdin) with `--from-tsv`. TSV columns are `title`, `source`,
+    /// `wave`, `depends` (comma-separated item references in the file, series,
+    /// or another series), and `proof` (`required`, `none`, or empty); blank
+    /// lines and `#` comments are skipped, and an optional header row maps
+    /// columns by name. Every row and dependency cycle is validated before any
+    /// event is written; any error refuses the whole file. Pass `--dry-run`
+    /// with `--from-tsv` to validate and print prospective items without
+    /// writing.
     Add {
         /// Series filename or topic
         series: String,
-        /// The item's title, one line
-        title: String,
+        /// The item's title, one line (required unless `--from-tsv` is passed)
+        #[arg(required_unless_present = "from_tsv")]
+        title: Option<String>,
         /// Place the new item directly before this item
         #[arg(long, conflicts_with = "after")]
         before: Option<String>,
@@ -142,6 +154,21 @@ pub enum ProgressCmd {
         /// Override the series proof mode for this item (`required` or `none`)
         #[arg(long, value_enum)]
         proof: Option<crate::journal::ProofMode>,
+        /// Import items atomically from a UTF-8 TSV file (or `-` for stdin)
+        #[arg(
+            long = "from-tsv",
+            value_name = "FILE",
+            conflicts_with_all = ["title", "before", "after", "from", "wave", "depends_on", "proof"]
+        )]
+        from_tsv: Option<String>,
+        /// Validate `--from-tsv` against the live series and print prospective
+        /// items without writing any journal events
+        #[arg(
+            long,
+            requires = "from_tsv",
+            conflicts_with_all = ["title", "before", "after", "from", "wave", "depends_on", "proof"]
+        )]
+        dry_run: bool,
     },
     /// Rename an item; its id stays
     Rename {
@@ -541,18 +568,59 @@ pub fn run(ctx: &Ctx, args: ProgressArgs) -> Result<i32> {
             wave,
             depends_on,
             proof,
+            from_tsv,
+            dry_run,
         } => {
-            let id = series::add(
-                ctx,
-                &name,
-                &title,
-                placement(&before, &after),
-                from.as_deref(),
-                wave.as_deref(),
-                &depends_on,
-                proof,
-            )?;
-            println!("added {id}: {}", title.trim());
+            if let Some(tsv_path) = from_tsv {
+                series::preflight_writable(ctx, &name)?;
+                let content = read_tsv_input(&tsv_path)?;
+                let outcome = series::add_from_tsv(ctx, &name, &content, dry_run)?;
+                if dry_run {
+                    let noun = if outcome.items.len() == 1 {
+                        "item"
+                    } else {
+                        "items"
+                    };
+                    println!(
+                        "dry-run: would add {} {noun} to {} (no events written):",
+                        outcome.items.len(),
+                        outcome.series_file
+                    );
+                    for item in &outcome.items {
+                        println!(
+                            "  {}: {}{}",
+                            item.id,
+                            item.title,
+                            format_tsv_item_detail(item)
+                        );
+                    }
+                } else {
+                    for item in &outcome.items {
+                        println!(
+                            "added {}: {}{}",
+                            item.id,
+                            item.title,
+                            format_tsv_item_detail(item)
+                        );
+                    }
+                }
+            } else {
+                if dry_run {
+                    bail!("--dry-run requires --from-tsv <FILE>");
+                }
+                let title = title.context("provide an item title or `--from-tsv <FILE>`")?;
+                let id = series::add(
+                    ctx,
+                    &name,
+                    &title,
+                    placement(&before, &after),
+                    from.as_deref(),
+                    wave.as_deref(),
+                    &depends_on,
+                    proof,
+                )?;
+                println!("added {id}: {}", title.trim());
+            }
         }
         ProgressCmd::Rename {
             series: name,
@@ -864,6 +932,39 @@ pub fn run(ctx: &Ctx, args: ProgressArgs) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn read_tsv_input(path: &str) -> Result<String> {
+    if path == "-" {
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+            .context("cannot read TSV from stdin")?;
+        Ok(buf)
+    } else {
+        std::fs::read_to_string(path).with_context(|| format!("cannot read TSV file {path:?}"))
+    }
+}
+
+fn format_tsv_item_detail(item: &series::TsvAddedItem) -> String {
+    let mut detail = Vec::new();
+    if let Some(wave) = &item.wave {
+        detail.push(format!("wave {wave}"));
+    }
+    if let Some(source) = &item.source {
+        detail.push(format!("from {source}"));
+    }
+    if !item.depends_on.is_empty() {
+        let deps: Vec<String> = item.depends_on.iter().map(ToString::to_string).collect();
+        detail.push(format!("depends on {}", deps.join(", ")));
+    }
+    if let Some(proof) = item.proof {
+        detail.push(format!("proof {proof}"));
+    }
+    if detail.is_empty() {
+        String::new()
+    } else {
+        format!("  [{}]", detail.join("; "))
+    }
 }
 
 fn parse_start_waves(specs: &[String]) -> Result<Vec<series::WaveSpec>> {

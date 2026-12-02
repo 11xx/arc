@@ -7119,6 +7119,7 @@ PROGRESS
   rewritten. Items have short ids (`i1`, `i2`, ...) that survive renames.
   Edits, each one call on `<series>`, named by filename or topic:
     add <title> [--before|--after <item>] [--from [<project>::]<file>] [--wave W] [--on REF]... [--proof required|none]
+    add --from-tsv <file|-> [--dry-run]
     rename <item> <title>                   move <item> --before|--after <item>
     drop <item> --reason R                  done <item> [--by <artifact|cp>] [--note N]
     reopen <item> [--note N]                link <item> [--item <item|series:item>]... [<project>::]<change>
@@ -7143,6 +7144,19 @@ PROGRESS
   ledger's. Optional `--by <target>` on `done` cites the resolving bare
   `conclusion` or `decision` filename of this journal, or a recorded
   checkpoint name of this repository's ledger.
+
+  Bulk import. `arc progress add <series> --from-tsv <file|-> [--dry-run]`
+  adds items atomically from UTF-8 tab-separated rows (skipping blank lines
+  and `#` comments; `-` reads stdin). Columns are `title`, `source`
+  (`[project::]file`), `wave` (declared), `depends` (comma-separated
+  existing, intra-file `i<N>`, `<series>:<item>`, or
+  `<project>::<series>:<item>` refs), and `proof` (empty, `required`, or
+  `none`); an optional header row maps columns by name (requiring `title`),
+  and omitted trailing columns default to empty. Every row and dependency
+  cycle is validated before writing; any error or empty file refuses the
+  whole import naming each error. `--dry-run` validates without writing and
+  prints prospective ids and attributes. Imports emit standard `item-added`
+  and `item-depended` events.
   `source` (and `--from` on `add` or `start`) binds an item to its originating
   journal artifact (`todo`, `feature-request`, `plan`, or `handoff`), either a
   bare filename in this journal or `<project>::<file>` in another registered
