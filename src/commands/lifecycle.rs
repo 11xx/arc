@@ -670,7 +670,7 @@ pub fn begin(
             bail!(
                 "opened change {change_id} on branch {branch_name}, but failed to link progress \
                  item(s) ({listed}): {error:#}; link them explicitly with `{recovery}` or \
-                 abandon the change with `arc abandon {change_id} --reason \"...\"`"
+                 abandon the change with `arc close {change_id} --abandoned`"
             );
         }
     }

@@ -4132,7 +4132,43 @@ fn begin_item_fails_non_zero_with_recovery_guidance_when_link_batch_cannot_write
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("opened change"), "{stderr}");
     assert!(stderr.contains("arc progress link"), "{stderr}");
-    assert!(stderr.contains("arc abandon"), "{stderr}");
+    assert!(stderr.contains("--abandoned"), "{stderr}");
     // Journal event log remained byte-identical (neither item attached).
     assert_eq!(fs::read(jdir.join("events.jsonl")).unwrap(), events_before);
+
+    // Execute BOTH printed recovery commands verbatim to prove each works as printed.
+    let backtick_cmds: Vec<&str> = stderr.split('`').skip(1).step_by(2).collect();
+    assert_eq!(
+        backtick_cmds.len(),
+        2,
+        "expected two recovery commands in stderr:\n{stderr}"
+    );
+    let link_args: Vec<&str> = backtick_cmds[0]
+        .strip_prefix("arc ")
+        .expect("link recovery starts with `arc `")
+        .split_whitespace()
+        .collect();
+    repo.arc(&repo.root).args(&link_args).assert().success();
+    let after_link = report(&repo, &repo.root, &[]);
+    let failed_change_id = backtick_cmds[1]
+        .strip_prefix("arc close ")
+        .and_then(|rest| rest.strip_suffix(" --abandoned"))
+        .expect("close recovery has `arc close <id> --abandoned`");
+    assert_eq!(
+        series(&after_link, &first)["items"][1]["change"],
+        failed_change_id
+    );
+    assert_eq!(
+        series(&after_link, &second)["items"][1]["change"],
+        failed_change_id
+    );
+
+    let close_args: Vec<&str> = backtick_cmds[1]
+        .strip_prefix("arc ")
+        .expect("close recovery starts with `arc `")
+        .split_whitespace()
+        .collect();
+    repo.arc(&repo.root).args(&close_args).assert().success();
+    let st_closed = json_stdout(repo.arc(&repo.root).args(["status", failed_change_id]));
+    assert_eq!(st_closed["state"], "closed");
 }
