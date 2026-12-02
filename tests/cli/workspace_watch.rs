@@ -1757,3 +1757,274 @@ fn watch_reconciles_attached_feed_containing_ancestor_move_without_refresh() {
     assert_eq!(remaining, 0);
     assert!(stderr.is_empty(), "stderr={stderr}");
 }
+
+/// Claim: when the feed directory lies behind a directory symlink (including a
+/// relative symlink), atomically retargeting the link delivers subsequent
+/// genuine writes, and moving and recreating a physical containing directory of
+/// the link target while leaving the symlink unchanged wakes the watch,
+/// reconciles to full fresh-report parity without manual refresh, and delivers
+/// subsequent genuine writes automatically.
+/// Rejects a follower that watches only lexical ancestors of the symlink and
+/// remains stuck on old physical inodes after a target ancestor moves.
+#[test]
+fn watch_reconciles_symlinked_feed_physical_parent_move_and_retarget() {
+    let repo = Repo::new();
+    let projects = repo.home.join("projects");
+    let target = projects.join("target");
+    let sibling = projects.join("sibling");
+    for dir in [&target, &sibling] {
+        std::fs::create_dir_all(dir).unwrap();
+        for args in [
+            &["init", "-q", "-b", "master"][..],
+            &["config", "user.name", "Tester"],
+            &["config", "user.email", "tester@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git(dir, args);
+        }
+        git(dir, &["commit", "-qm", "Seed fixture", "--allow-empty"]);
+    }
+    let file_fr = |project: &Path, topic: &str, title: &str| {
+        repo.arc(project)
+            .args(["fr", topic, "--no-scaffold", "--body-file", "-"])
+            .write_stdin(format!("# {title}\n\nSynthetic witness.\n"))
+            .assert()
+            .success();
+    };
+    let fresh = || {
+        bare(json_stdout_any_status(repo.arc(&projects).args([
+            "workspace",
+            "report",
+            "--here",
+            "--library",
+            "--json",
+        ])))
+    };
+
+    file_fr(&target, "initial-target", "initial-target");
+    file_fr(&sibling, "initial-sibling", "initial-sibling");
+
+    // Place `.local/ai/arc` behind a relative symlink pointing to a physical
+    // storage directory while keeping registered journals untouched.
+    let ai_dir = repo.home.join(".local/ai");
+    let arc_link = ai_dir.join("arc");
+    let storage = ai_dir.join("storage");
+    let v1_parent = storage.join("v1");
+    let v1_arc = v1_parent.join("arc");
+    std::fs::create_dir_all(&v1_parent).unwrap();
+    std::fs::rename(&arc_link, &v1_arc).unwrap();
+    std::os::unix::fs::symlink(Path::new("storage/v1/arc"), &arc_link).unwrap();
+    assert!(arc_link.join("feed/events.jsonl").is_file());
+
+    let before = fresh();
+    let mut watch = RunningWatch(
+        repo.spawn_arc_piped(&projects, &["workspace", "watch", "--here", "--library"]),
+    );
+    let (mut reader, _) = PipeReader::new(watch.0.stdout.take().unwrap(), None);
+    let initial = reader
+        .next_line(OWED)
+        .expect("symlink physical move: initial report timed out")
+        .expect("symlink physical move: unexpected EOF");
+    assert_eq!(bare(initial), before);
+
+    // Healthy control: atomically retargeting the symlink delivers the next two
+    // genuine writes automatically.
+    let v2_parent = storage.join("v2");
+    let v2_arc = v2_parent.join("arc");
+    std::fs::create_dir_all(&v2_arc).unwrap();
+    let tmp_link = ai_dir.join("arc.next");
+    std::os::unix::fs::symlink(Path::new("storage/v2/arc"), &tmp_link).unwrap();
+    std::fs::rename(&tmp_link, &arc_link).unwrap();
+
+    file_fr(&target, "after-retarget-one", "after-retarget-one");
+    let after_retarget_one = fresh();
+    let retarget_one = reader
+        .next_line(Duration::from_secs(4))
+        .expect("direct link retarget: watch missed first write after retarget")
+        .expect("direct link retarget: unexpected EOF on first write");
+    assert_eq!(bare(retarget_one), after_retarget_one);
+
+    file_fr(&sibling, "after-retarget-two", "after-retarget-two");
+    let after_retarget_two = fresh();
+    let retarget_two = reader
+        .next_line(Duration::from_secs(4))
+        .expect("direct link retarget: watch missed second write after retarget")
+        .expect("direct link retarget: unexpected EOF on second write");
+    assert_eq!(bare(retarget_two), after_retarget_two);
+
+    // Move and recreate the physical directory containing the symlink target
+    // while leaving the symlink itself unchanged.
+    let v2_moved = storage.join("v2.old");
+    std::fs::rename(&v2_parent, &v2_moved).unwrap();
+    std::fs::create_dir_all(&v2_arc).unwrap();
+    file_fr(
+        &target,
+        "after-physical-parent-move",
+        "after-physical-parent-move",
+    );
+    let after_physical_move = fresh();
+    let physical_updated = reader
+        .next_line(Duration::from_secs(4))
+        .expect("physical parent move: watch stayed silent after target ancestor moved")
+        .expect("physical parent move: unexpected EOF");
+    assert_eq!(
+        bare(physical_updated),
+        after_physical_move,
+        "physical parent move: watch report differs from fresh report"
+    );
+
+    // Subsequent genuine write without manual refresh proves clean reattachment
+    // to the replacement physical feed directory.
+    file_fr(
+        &sibling,
+        "followup-after-physical-move",
+        "followup-after-physical-move",
+    );
+    let after_followup = fresh();
+    let followup = reader
+        .next_line(Duration::from_secs(4))
+        .expect("physical parent move: watch missed subsequent write without manual refresh")
+        .expect("physical parent move: unexpected EOF on follow-up");
+    assert_eq!(bare(followup), after_followup);
+
+    let (status, remaining, stderr) = reader.finish(watch);
+    assert_eq!(status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(remaining, 0);
+    assert!(stderr.is_empty(), "stderr={stderr}");
+}
+
+/// Claim: when the target directory behind an unchanged feed symlink is moved
+/// away (leaving the link temporarily dangling), unrelated sibling creations in
+/// either the symlink's parent or the missing target's parent stay quiet and do
+/// not trigger repeated loss rereads; recreating the target behind the same
+/// symlink reconciles to full fresh-report parity without manual refresh and
+/// restores automatic delivery for subsequent genuine writes.
+/// Rejects a follower that fails to watch the missing target's physical parent,
+/// retries loss on unrelated siblings while dangling, or fails to reattach when
+/// the target returns.
+#[test]
+fn watch_recovers_temporarily_dangling_feed_symlink_and_ignores_siblings() {
+    let repo = Repo::new();
+    let projects = repo.home.join("projects");
+    let target = projects.join("target");
+    let sibling = projects.join("sibling");
+    for dir in [&target, &sibling] {
+        std::fs::create_dir_all(dir).unwrap();
+        for args in [
+            &["init", "-q", "-b", "master"][..],
+            &["config", "user.name", "Tester"],
+            &["config", "user.email", "tester@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git(dir, args);
+        }
+        git(dir, &["commit", "-qm", "Seed fixture", "--allow-empty"]);
+    }
+    let file_fr = |project: &Path, topic: &str, title: &str| {
+        repo.arc(project)
+            .args(["fr", topic, "--no-scaffold", "--body-file", "-"])
+            .write_stdin(format!("# {title}\n\nSynthetic witness.\n"))
+            .assert()
+            .success();
+    };
+    let fresh = || {
+        bare(json_stdout_any_status(repo.arc(&projects).args([
+            "workspace",
+            "report",
+            "--here",
+            "--library",
+            "--json",
+        ])))
+    };
+
+    file_fr(&target, "initial-target", "initial-target");
+    file_fr(&sibling, "initial-sibling", "initial-sibling");
+
+    let ai_dir = repo.home.join(".local/ai");
+    let arc_link = ai_dir.join("arc");
+    let target_parent = ai_dir.join("physical/real");
+    let target_arc = target_parent.join("arc");
+    std::fs::create_dir_all(&target_parent).unwrap();
+    std::fs::rename(&arc_link, &target_arc).unwrap();
+    std::os::unix::fs::symlink(&target_arc, &arc_link).unwrap();
+    assert!(arc_link.join("feed/events.jsonl").is_file());
+
+    let before = fresh();
+    let mut watch = RunningWatch(
+        repo.spawn_arc_piped(&projects, &["workspace", "watch", "--here", "--library"]),
+    );
+    let (mut reader, _) = PipeReader::new(watch.0.stdout.take().unwrap(), None);
+    let initial = reader
+        .next_line(OWED)
+        .expect("dangling symlink: initial report timed out")
+        .expect("dangling symlink: unexpected EOF");
+    assert_eq!(bare(initial), before);
+
+    // Move the symlink target away so the symlink becomes temporarily dangling,
+    // and let the watch process the invalidation while reports are unchanged.
+    let target_moved = target_parent.join("arc.moved");
+    std::fs::rename(&target_arc, &target_moved).unwrap();
+    assert!(
+        reader.next_line(Duration::from_millis(500)).is_none(),
+        "moving target away with unchanged projects emitted a spurious report"
+    );
+
+    // Commit a genuine write while the feed symlink is dangling (feed append
+    // fails best-effort), then create unrelated sibling files and directories
+    // in both the symlink's parent and the missing target's physical parent.
+    // None of those unrelated siblings may trigger a reread or emission.
+    file_fr(&target, "written-while-dangling", "written-while-dangling");
+    std::fs::create_dir(ai_dir.join("unrelated-logical-dir-1")).unwrap();
+    std::fs::write(ai_dir.join("unrelated-logical-file-1"), b"noop").unwrap();
+    std::fs::create_dir(target_parent.join("unrelated-physical-dir-1")).unwrap();
+    std::fs::write(target_parent.join("unrelated-physical-file-1"), b"noop").unwrap();
+    assert!(
+        reader.next_line(Duration::from_millis(800)).is_none(),
+        "unrelated sibling creates while symlink was dangling triggered a spurious report"
+    );
+    std::fs::create_dir(ai_dir.join("unrelated-logical-dir-2")).unwrap();
+    std::fs::create_dir(target_parent.join("unrelated-physical-dir-2")).unwrap();
+    assert!(
+        reader.next_line(Duration::from_millis(800)).is_none(),
+        "repeated unrelated sibling creates while symlink was dangling triggered a spurious report"
+    );
+
+    // Recreate the target directory behind the unchanged symlink and write a
+    // genuine FR; the watch must reattach and reconcile both writes without
+    // manual refresh.
+    std::fs::create_dir(&target_arc).unwrap();
+    file_fr(
+        &target,
+        "after-dangling-recovery",
+        "after-dangling-recovery",
+    );
+    let after_recovery = fresh();
+    let recovered = reader
+        .next_line(Duration::from_secs(4))
+        .expect("dangling symlink: watch did not recover when target was recreated")
+        .expect("dangling symlink: unexpected EOF after recovery");
+    assert_eq!(
+        bare(recovered),
+        after_recovery,
+        "dangling symlink: recovered report differs from fresh report"
+    );
+
+    // Subsequent genuine write without manual refresh proves clean reattachment
+    // to the recreated feed behind the symlink.
+    file_fr(
+        &sibling,
+        "followup-after-dangling-recovery",
+        "followup-after-dangling-recovery",
+    );
+    let after_followup = fresh();
+    let followup = reader
+        .next_line(Duration::from_secs(4))
+        .expect("dangling symlink: watch missed subsequent write without manual refresh")
+        .expect("dangling symlink: unexpected EOF on follow-up");
+    assert_eq!(bare(followup), after_followup);
+
+    let (status, remaining, stderr) = reader.finish(watch);
+    assert_eq!(status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(remaining, 0);
+    assert!(stderr.is_empty(), "stderr={stderr}");
+}

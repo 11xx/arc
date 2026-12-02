@@ -13,12 +13,13 @@
 //! parent and attach once a writer creates it.
 
 use anyhow::{Context, Result};
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub(crate) const SCHEMA: &str = "arc-workspace-feed/1";
@@ -61,6 +62,10 @@ const ANCESTOR_LINEAGE_EVENTS: u32 = libc::IN_ONLYDIR | libc::IN_DELETE_SELF | l
 /// Upper bound on generation handoffs in one `Feed::lines` call so continuous
 /// external rotation cannot spin a follower forever.
 const MAX_HANDOFFS_PER_DRAIN: usize = 64;
+
+/// Maximum symbolic links expanded while resolving the feed path, matching
+/// Linux's `MAXSYMLINKS` bound.
+const MAX_SYMLINK_EXPANSIONS: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileId {
@@ -331,17 +336,349 @@ fn append_line_at(
     written
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChildWatch {
+    name: OsString,
+    /// True for an existing symlink or blocked non-directory entry so any
+    /// change to that entry invalidates the resolved lineage.
+    invalidates_lineage: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedSymlink {
+    path: PathBuf,
+    id: FileId,
+    target: PathBuf,
+}
+
 struct WatchEntry {
     wd: libc::c_int,
     path: PathBuf,
     id: FileId,
     is_dir: bool,
-    /// When watching an ancestor for a missing child or symlink replacement,
-    /// the exact child entry name we care about.
-    expected_child: Option<OsString>,
-    /// True when `expected_child` is an existing symlink rather than a missing
-    /// directory, so any change to that name invalidates the path lineage.
-    child_is_symlink: bool,
+    /// Exact child entry names watched on this directory inode.
+    children: Vec<ChildWatch>,
+}
+
+struct WatchPlan {
+    path: PathBuf,
+    id: FileId,
+    mask: u32,
+    is_dir: bool,
+    children: Vec<ChildWatch>,
+    /// True for the resolved feed directory itself or the waiting parent of the
+    /// terminal missing/blocked component, where EACCES must fail rather than
+    /// be skipped.
+    required: bool,
+}
+
+enum TerminalCheck {
+    Attached,
+    Missing(PathBuf),
+    BlockedNonDir { path: PathBuf, id: FileId },
+    BrokenOther,
+}
+
+struct ResolvedPath {
+    verified_dirs: Vec<(PathBuf, FileId)>,
+    verified_symlinks: Vec<VerifiedSymlink>,
+    plans: Vec<WatchPlan>,
+    terminal: TerminalCheck,
+    lineage_broken: bool,
+}
+
+enum ResolveOutcome {
+    Raced,
+    Resolved(ResolvedPath),
+}
+
+enum PathStep {
+    Root,
+    Parent,
+    Normal(OsString),
+}
+
+fn push_path_steps(path: &Path, out: &mut Vec<PathStep>) {
+    for component in path.components() {
+        match component {
+            Component::RootDir => out.push(PathStep::Root),
+            Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => out.push(PathStep::Parent),
+            Component::Normal(name) => out.push(PathStep::Normal(name.to_os_string())),
+        }
+    }
+}
+
+fn upsert_plan(
+    plans: &mut Vec<WatchPlan>,
+    path: &Path,
+    id: FileId,
+    mask: u32,
+    is_dir: bool,
+    child: Option<ChildWatch>,
+    required: bool,
+) {
+    if let Some(plan) = plans.iter_mut().find(|plan| plan.id == id) {
+        plan.mask |= mask;
+        plan.is_dir |= is_dir;
+        plan.required |= required;
+        if is_dir {
+            plan.path = path.to_path_buf();
+        }
+        if let Some(child) = child {
+            if let Some(existing) = plan.children.iter_mut().find(|c| c.name == child.name) {
+                existing.invalidates_lineage |= child.invalidates_lineage;
+            } else {
+                plan.children.push(child);
+            }
+        }
+    } else {
+        let mut children = Vec::new();
+        if let Some(child) = child {
+            children.push(child);
+        }
+        plans.push(WatchPlan {
+            path: path.to_path_buf(),
+            id,
+            mask,
+            is_dir,
+            children,
+            required,
+        });
+    }
+}
+
+fn record_verified_dir(
+    verified_dirs: &mut Vec<(PathBuf, FileId)>,
+    path: &Path,
+    id: FileId,
+) -> bool {
+    if let Some((_, existing_id)) = verified_dirs.iter().find(|(p, _)| p == path) {
+        *existing_id == id
+    } else {
+        verified_dirs.push((path.to_path_buf(), id));
+        true
+    }
+}
+
+/// Walk `dir` component by component from `/`, expanding symlinks as Linux
+/// path lookup does, and consolidate per-inode watch requirements covering
+/// both symlink entries and the physical ancestor route of every resolved hop.
+fn resolve_watch_path(dir: &Path, allow_non_dir_fallback: bool) -> Result<ResolveOutcome> {
+    anyhow::ensure!(
+        dir.is_absolute(),
+        "cannot watch {}: path is not absolute",
+        dir.display()
+    );
+    let root = PathBuf::from("/");
+    let root_meta = std::fs::symlink_metadata(&root)
+        .with_context(|| format!("cannot watch {}", root.display()))?;
+    let root_id = FileId {
+        dev: root_meta.dev(),
+        ino: root_meta.ino(),
+    };
+
+    let mut cur_stack: Vec<(PathBuf, FileId)> = vec![(root.clone(), root_id)];
+    let mut verified_dirs: Vec<(PathBuf, FileId)> = vec![(root, root_id)];
+    let mut verified_symlinks: Vec<VerifiedSymlink> = Vec::new();
+    let mut plans: Vec<WatchPlan> = Vec::new();
+
+    let mut initial_steps = Vec::new();
+    push_path_steps(dir, &mut initial_steps);
+    let mut queue: VecDeque<PathStep> = initial_steps.into();
+    let mut target_rem = 0usize;
+    let mut symlink_expansions = 0usize;
+    let mut terminal = TerminalCheck::Attached;
+    let mut lineage_broken = false;
+
+    while let Some(step) = queue.pop_front() {
+        let in_target = target_rem > 0;
+        target_rem = target_rem.saturating_sub(1);
+        match step {
+            PathStep::Root => {
+                cur_stack.truncate(1);
+            }
+            PathStep::Parent => {
+                if cur_stack.len() > 1 {
+                    cur_stack.pop();
+                }
+            }
+            PathStep::Normal(name) => {
+                let (cur_path, cur_id) = cur_stack.last().unwrap().clone();
+                let next_path = cur_path.join(&name);
+                match std::fs::symlink_metadata(&next_path) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        upsert_plan(
+                            &mut plans,
+                            &cur_path,
+                            cur_id,
+                            ANCESTOR_CHILD_EVENTS,
+                            false,
+                            Some(ChildWatch {
+                                name,
+                                invalidates_lineage: false,
+                            }),
+                            true,
+                        );
+                        terminal = TerminalCheck::Missing(next_path);
+                        lineage_broken = in_target;
+                        break;
+                    }
+                    Err(error)
+                        if allow_non_dir_fallback
+                            && error.raw_os_error() == Some(libc::ENOTDIR) =>
+                    {
+                        upsert_plan(
+                            &mut plans,
+                            &cur_path,
+                            cur_id,
+                            ANCESTOR_CHILD_EVENTS,
+                            false,
+                            Some(ChildWatch {
+                                name,
+                                invalidates_lineage: true,
+                            }),
+                            true,
+                        );
+                        terminal = TerminalCheck::BrokenOther;
+                        lineage_broken = true;
+                        break;
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("cannot watch {}", next_path.display()));
+                    }
+                    Ok(lmeta) if lmeta.file_type().is_symlink() => {
+                        let lstat_id = FileId {
+                            dev: lmeta.dev(),
+                            ino: lmeta.ino(),
+                        };
+                        symlink_expansions += 1;
+                        let loop_exceeded = symlink_expansions > MAX_SYMLINK_EXPANSIONS;
+                        if loop_exceeded && !allow_non_dir_fallback {
+                            anyhow::bail!(
+                                "cannot watch {}: too many levels of symbolic links",
+                                next_path.display()
+                            );
+                        }
+                        upsert_plan(
+                            &mut plans,
+                            &cur_path,
+                            cur_id,
+                            ANCESTOR_CHILD_EVENTS,
+                            false,
+                            Some(ChildWatch {
+                                name,
+                                invalidates_lineage: true,
+                            }),
+                            loop_exceeded,
+                        );
+                        if loop_exceeded {
+                            terminal = TerminalCheck::BrokenOther;
+                            lineage_broken = true;
+                            break;
+                        }
+                        let target = match std::fs::read_link(&next_path) {
+                            Ok(target) => target,
+                            Err(error)
+                                if error.kind() == ErrorKind::NotFound
+                                    || error.raw_os_error() == Some(libc::EINVAL) =>
+                            {
+                                return Ok(ResolveOutcome::Raced);
+                            }
+                            Err(error) => {
+                                return Err(error).with_context(|| {
+                                    format!("cannot watch {}", next_path.display())
+                                });
+                            }
+                        };
+                        let sym = VerifiedSymlink {
+                            path: next_path,
+                            id: lstat_id,
+                            target: target.clone(),
+                        };
+                        if let Some(existing) = verified_symlinks
+                            .iter()
+                            .find(|entry| entry.path == sym.path)
+                        {
+                            if existing != &sym {
+                                return Ok(ResolveOutcome::Raced);
+                            }
+                        } else {
+                            verified_symlinks.push(sym);
+                        }
+                        let mut target_steps = Vec::new();
+                        push_path_steps(&target, &mut target_steps);
+                        target_rem += target_steps.len();
+                        for target_step in target_steps.into_iter().rev() {
+                            queue.push_front(target_step);
+                        }
+                    }
+                    Ok(lmeta) if lmeta.is_dir() => {
+                        let id = FileId {
+                            dev: lmeta.dev(),
+                            ino: lmeta.ino(),
+                        };
+                        if !record_verified_dir(&mut verified_dirs, &next_path, id) {
+                            return Ok(ResolveOutcome::Raced);
+                        }
+                        upsert_plan(
+                            &mut plans,
+                            &next_path,
+                            id,
+                            ANCESTOR_LINEAGE_EVENTS,
+                            false,
+                            None,
+                            false,
+                        );
+                        cur_stack.push((next_path, id));
+                    }
+                    Ok(lmeta) => {
+                        if !allow_non_dir_fallback {
+                            anyhow::bail!("cannot watch {}: not a directory", next_path.display());
+                        }
+                        let id = FileId {
+                            dev: lmeta.dev(),
+                            ino: lmeta.ino(),
+                        };
+                        upsert_plan(
+                            &mut plans,
+                            &cur_path,
+                            cur_id,
+                            ANCESTOR_CHILD_EVENTS,
+                            false,
+                            Some(ChildWatch {
+                                name,
+                                invalidates_lineage: true,
+                            }),
+                            true,
+                        );
+                        terminal = TerminalCheck::BlockedNonDir {
+                            path: next_path,
+                            id,
+                        };
+                        lineage_broken = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if matches!(terminal, TerminalCheck::Attached) {
+        let (leaf_path, leaf_id) = cur_stack.last().unwrap();
+        upsert_plan(
+            &mut plans, leaf_path, *leaf_id, DIR_EVENTS, true, None, true,
+        );
+    }
+
+    Ok(ResolveOutcome::Resolved(ResolvedPath {
+        verified_dirs,
+        verified_symlinks,
+        plans,
+        terminal,
+        lineage_broken,
+    }))
 }
 
 fn inotify_event_name(bytes: &[u8]) -> Option<&OsStr> {
@@ -356,11 +693,15 @@ fn inotify_event_name(bytes: &[u8]) -> Option<&OsStr> {
 }
 
 /// The feed file, followed from where the watch started across rotation,
-/// deferred directory creation, and ancestor lineage moves.
+/// deferred directory creation, and logical or physical ancestor moves.
 pub(crate) struct Feed {
     dir: PathBuf,
     inotify: OwnedFd,
     watches: Vec<WatchEntry>,
+    tracked_symlinks: Vec<VerifiedSymlink>,
+    /// True when the resolved path is blocked by a dangling symlink,
+    /// non-directory, or symlink loop so a writer cannot initialize the feed.
+    lineage_broken: bool,
     /// The feed file being read together with its opened `(dev, ino)` identity,
     /// or `None` when no active generation is currently held.
     file: Option<(std::fs::File, FileId)>,
@@ -448,6 +789,8 @@ impl Feed {
             dir,
             inotify,
             watches: Vec::new(),
+            tracked_symlinks: Vec::new(),
+            lineage_broken: false,
             file: None,
             known_previous: None,
             carry: Vec::new(),
@@ -474,173 +817,45 @@ impl Feed {
         Ok(feed)
     }
 
-    /// Attach inotify to `self.dir` (or its nearest existing searchable
-    /// ancestor when absent) together with every readable ancestor along the
-    /// path, verifying each watched identity after attachment so moves or
-    /// creations racing with attachment cannot silently detach the follower.
+    /// Attach inotify to the consolidated physical and symlink-parent watches
+    /// for `self.dir`, verifying every watched directory, symlink, and terminal
+    /// state after attachment so races cannot silently detach the follower.
     fn attach_watch(&mut self, allow_non_dir_fallback: bool) -> Result<()> {
-        struct ExistingComponent<'a> {
-            path: &'a Path,
-            id: FileId,
-            is_symlink: bool,
-        }
-
-        let dir = self.dir.clone();
-        let mut chain: Vec<&Path> = dir
-            .ancestors()
-            .filter(|path| !path.as_os_str().is_empty())
-            .collect();
-        chain.reverse();
+        let cleanup_temporary =
+            |inotify: RawFd, existing_watches: &[WatchEntry], temp: &[WatchEntry]| {
+                for entry in temp {
+                    if !existing_watches.iter().any(|old| old.wd == entry.wd) {
+                        remove_inotify_watch(inotify, entry.wd);
+                    }
+                }
+            };
 
         let mut lineage_raced = false;
         for _ in 0..16 {
-            let mut existing: Vec<ExistingComponent<'_>> = Vec::with_capacity(chain.len());
-            let mut missing_child: Option<&Path> = None;
-            let mut blocked_non_dir = false;
-
-            for &component in &chain {
-                match std::fs::symlink_metadata(component) {
-                    Err(error) if error.kind() == ErrorKind::NotFound => {
-                        missing_child = Some(component);
-                        break;
-                    }
-                    Err(error)
-                        if allow_non_dir_fallback
-                            && error.raw_os_error() == Some(libc::ENOTDIR) =>
-                    {
-                        self.mark_lineage_lost();
-                        missing_child = Some(component);
-                        blocked_non_dir = true;
-                        break;
-                    }
-                    Err(error) => {
-                        return Err(error)
-                            .with_context(|| format!("cannot watch {}", component.display()));
-                    }
-                    Ok(lmeta) => {
-                        let is_symlink = lmeta.file_type().is_symlink();
-                        let meta = if is_symlink {
-                            match std::fs::metadata(component) {
-                                Ok(meta) => meta,
-                                Err(error) if error.kind() == ErrorKind::NotFound => {
-                                    if allow_non_dir_fallback {
-                                        self.mark_lineage_lost();
-                                        missing_child = Some(component);
-                                        blocked_non_dir = true;
-                                        break;
-                                    }
-                                    anyhow::bail!(
-                                        "cannot watch {}: dangling symlink",
-                                        component.display()
-                                    );
-                                }
-                                Err(error)
-                                    if allow_non_dir_fallback
-                                        && error.raw_os_error() == Some(libc::ENOTDIR) =>
-                                {
-                                    self.mark_lineage_lost();
-                                    missing_child = Some(component);
-                                    blocked_non_dir = true;
-                                    break;
-                                }
-                                Err(error) => {
-                                    return Err(error).with_context(|| {
-                                        format!("cannot watch {}", component.display())
-                                    });
-                                }
-                            }
-                        } else {
-                            lmeta
-                        };
-                        if !meta.is_dir() {
-                            if allow_non_dir_fallback {
-                                self.mark_lineage_lost();
-                                missing_child = Some(component);
-                                blocked_non_dir = true;
-                                break;
-                            }
-                            anyhow::bail!("cannot watch {}: not a directory", component.display());
-                        }
-                        existing.push(ExistingComponent {
-                            path: component,
-                            id: FileId {
-                                dev: meta.dev(),
-                                ino: meta.ino(),
-                            },
-                            is_symlink,
-                        });
-                    }
-                }
-            }
-
-            if existing.is_empty() {
-                anyhow::bail!(
-                    "cannot watch {}: no existing parent directory",
-                    self.dir.display()
-                );
-            }
-
-            let deepest = existing.len() - 1;
-            let watching_dir = existing[deepest].path == self.dir;
-            let mut new_watches: Vec<WatchEntry> = Vec::with_capacity(existing.len());
-            let mut raced = false;
-
-            let cleanup_temporary =
-                |inotify: RawFd, existing_watches: &[WatchEntry], temp: &[WatchEntry]| {
-                    for entry in temp {
-                        if !existing_watches.iter().any(|old| old.wd == entry.wd) {
-                            remove_inotify_watch(inotify, entry.wd);
-                        }
-                    }
-                };
-
-            for i in 0..=deepest {
-                let is_deepest = i == deepest;
-                let (mask, expected_child, child_is_symlink) = if is_deepest {
-                    if watching_dir {
-                        (DIR_EVENTS, None, false)
-                    } else {
-                        let child_name = missing_child
-                            .and_then(|child| child.file_name().map(OsStr::to_os_string));
-                        (ANCESTOR_CHILD_EVENTS, child_name, false)
-                    }
-                } else if existing[i + 1].is_symlink {
-                    let child_name = existing[i + 1].path.file_name().map(OsStr::to_os_string);
-                    (ANCESTOR_CHILD_EVENTS, child_name, true)
-                } else if existing[i].path.parent().is_none() {
+            let resolved = match resolve_watch_path(&self.dir, allow_non_dir_fallback)? {
+                ResolveOutcome::Raced => {
+                    lineage_raced = true;
                     continue;
-                } else {
-                    (ANCESTOR_LINEAGE_EVENTS, None, false)
-                };
+                }
+                ResolveOutcome::Resolved(resolved) => resolved,
+            };
 
-                let effective_mask = if new_watches.iter().any(|entry| entry.id == existing[i].id) {
-                    mask | libc::IN_MASK_ADD
-                } else {
-                    mask
-                };
-
-                match add_inotify_watch(self.inotify.as_raw_fd(), existing[i].path, effective_mask)
-                {
+            let mut new_watches: Vec<WatchEntry> = Vec::with_capacity(resolved.plans.len());
+            let mut raced = false;
+            for plan in &resolved.plans {
+                match add_inotify_watch(self.inotify.as_raw_fd(), &plan.path, plan.mask) {
                     Ok(wd) => {
-                        if let Some(existing_entry) =
-                            new_watches.iter_mut().find(|entry| entry.wd == wd)
-                        {
-                            if is_deepest {
-                                existing_entry.path = existing[i].path.to_path_buf();
-                                existing_entry.is_dir = watching_dir;
-                                existing_entry.expected_child = expected_child;
-                                existing_entry.child_is_symlink = child_is_symlink;
-                            }
-                        } else {
-                            new_watches.push(WatchEntry {
-                                wd,
-                                path: existing[i].path.to_path_buf(),
-                                id: existing[i].id,
-                                is_dir: is_deepest && watching_dir,
-                                expected_child,
-                                child_is_symlink,
-                            });
+                        if new_watches.iter().any(|entry| entry.wd == wd) {
+                            raced = true;
+                            break;
                         }
+                        new_watches.push(WatchEntry {
+                            wd,
+                            path: plan.path.clone(),
+                            id: plan.id,
+                            is_dir: plan.is_dir,
+                            children: plan.children.clone(),
+                        });
                     }
                     Err(error)
                         if error.kind() == ErrorKind::NotFound
@@ -649,14 +864,13 @@ impl Feed {
                         raced = true;
                         break;
                     }
-                    Err(error) if !is_deepest && error.kind() == ErrorKind::PermissionDenied => {
+                    Err(error) if !plan.required && error.kind() == ErrorKind::PermissionDenied => {
                         continue;
                     }
                     Err(error) => {
                         cleanup_temporary(self.inotify.as_raw_fd(), &self.watches, &new_watches);
-                        return Err(error).with_context(|| {
-                            format!("cannot watch {}", existing[i].path.display())
-                        });
+                        return Err(error)
+                            .with_context(|| format!("cannot watch {}", plan.path.display()));
                     }
                 }
             }
@@ -667,26 +881,37 @@ impl Feed {
                 continue;
             }
 
-            let identities_stable = existing.iter().all(|comp| {
-                let Ok(live_lmeta) = std::fs::symlink_metadata(comp.path) else {
-                    return false;
-                };
-                if live_lmeta.file_type().is_symlink() != comp.is_symlink {
-                    return false;
-                }
-                stat_id(comp.path) == Some(comp.id)
+            let dirs_stable = resolved.verified_dirs.iter().all(|(path, id)| {
+                std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                    !meta.file_type().is_symlink()
+                        && meta.is_dir()
+                        && FileId {
+                            dev: meta.dev(),
+                            ino: meta.ino(),
+                        } == *id
+                })
             });
-            if !identities_stable {
+            let symlinks_stable = resolved.verified_symlinks.iter().all(|sym| {
+                std::fs::symlink_metadata(&sym.path).is_ok_and(|meta| {
+                    meta.file_type().is_symlink()
+                        && FileId {
+                            dev: meta.dev(),
+                            ino: meta.ino(),
+                        } == sym.id
+                }) && std::fs::read_link(&sym.path).is_ok_and(|target| target == sym.target)
+            });
+            if !dirs_stable || !symlinks_stable {
                 cleanup_temporary(self.inotify.as_raw_fd(), &self.watches, &new_watches);
                 lineage_raced = true;
                 continue;
             }
 
-            if !watching_dir && !blocked_non_dir {
-                if let Some(child) = missing_child {
-                    match std::fs::metadata(child) {
+            match &resolved.terminal {
+                TerminalCheck::Attached | TerminalCheck::BrokenOther => {}
+                TerminalCheck::Missing(missing_path) => {
+                    match std::fs::symlink_metadata(missing_path) {
                         Err(error) if error.kind() == ErrorKind::NotFound => {}
-                        Ok(metadata) if metadata.is_dir() => {
+                        Ok(_) => {
                             cleanup_temporary(
                                 self.inotify.as_raw_fd(),
                                 &self.watches,
@@ -694,22 +919,17 @@ impl Feed {
                             );
                             continue;
                         }
-                        Ok(_) if allow_non_dir_fallback => {
-                            self.mark_lineage_lost();
-                        }
-                        Ok(_) => {
+                        Err(error)
+                            if allow_non_dir_fallback
+                                && error.raw_os_error() == Some(libc::ENOTDIR) =>
+                        {
                             cleanup_temporary(
                                 self.inotify.as_raw_fd(),
                                 &self.watches,
                                 &new_watches,
                             );
-                            anyhow::bail!("cannot watch {}: not a directory", child.display());
-                        }
-                        Err(error)
-                            if allow_non_dir_fallback
-                                && error.raw_os_error() == Some(libc::ENOTDIR) =>
-                        {
-                            self.mark_lineage_lost();
+                            lineage_raced = true;
+                            continue;
                         }
                         Err(error) => {
                             cleanup_temporary(
@@ -717,20 +937,50 @@ impl Feed {
                                 &self.watches,
                                 &new_watches,
                             );
-                            return Err(error)
-                                .with_context(|| format!("cannot watch {}", child.display()));
+                            return Err(error).with_context(|| {
+                                format!("cannot watch {}", missing_path.display())
+                            });
                         }
+                    }
+                }
+                TerminalCheck::BlockedNonDir { path, id } => {
+                    let still_blocked = std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                        !meta.file_type().is_symlink()
+                            && !meta.is_dir()
+                            && FileId {
+                                dev: meta.dev(),
+                                ino: meta.ino(),
+                            } == *id
+                    });
+                    if !still_blocked {
+                        cleanup_temporary(self.inotify.as_raw_fd(), &self.watches, &new_watches);
+                        lineage_raced = true;
+                        continue;
                     }
                 }
             }
 
-            let replaced_or_removed = self.watches.iter().any(|old| {
-                match existing.iter().find(|comp| comp.path == old.path) {
-                    Some(comp) => comp.id != old.id,
+            let had_watches = !self.watches.is_empty();
+            let dir_replaced_or_removed = self.watches.iter().any(|old| {
+                match resolved
+                    .verified_dirs
+                    .iter()
+                    .find(|(path, _)| path == &old.path)
+                {
+                    Some((_, id)) => *id != old.id,
                     None => true,
                 }
             });
-            if replaced_or_removed || (lineage_raced && !self.watches.is_empty()) {
+            let symlink_changed = self
+                .tracked_symlinks
+                .iter()
+                .any(|old| !resolved.verified_symlinks.contains(old));
+            let broken_transition = had_watches && (self.lineage_broken != resolved.lineage_broken);
+            if dir_replaced_or_removed
+                || symlink_changed
+                || broken_transition
+                || (lineage_raced && had_watches)
+            {
                 self.mark_lineage_lost();
             }
 
@@ -740,6 +990,8 @@ impl Feed {
                 }
             }
             self.watches = new_watches;
+            self.tracked_symlinks = resolved.verified_symlinks;
+            self.lineage_broken = resolved.lineage_broken;
             return Ok(());
         }
         anyhow::bail!("cannot stabilize watch on {}", self.dir.display())
@@ -800,8 +1052,12 @@ impl Feed {
                 let Some(idx) = self.watches.iter().position(|entry| entry.wd == wd) else {
                     continue;
                 };
-                let invalidated =
-                    mask & (libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0;
+                let invalidated = mask
+                    & (libc::IN_IGNORED
+                        | libc::IN_UNMOUNT
+                        | libc::IN_DELETE_SELF
+                        | libc::IN_MOVE_SELF)
+                    != 0;
                 if invalidated {
                     let removed = self.watches.swap_remove(idx);
                     if mask & libc::IN_IGNORED == 0 {
@@ -812,23 +1068,32 @@ impl Feed {
                     reattach = true;
                     continue;
                 }
-                let entry = &self.watches[idx];
-                if entry.is_dir {
-                    woke = true;
-                } else {
-                    let matches_child = match (name, entry.expected_child.as_deref()) {
-                        (Some(event_name), Some(expected)) => event_name == expected,
-                        (None, Some(_)) => true,
-                        (_, None) => false,
+                let (is_dir, matched_child, child_invalidates) = {
+                    let entry = &self.watches[idx];
+                    let (matched, invalidates) = if entry.children.is_empty() {
+                        (false, false)
+                    } else {
+                        match name {
+                            Some(event_name) => entry
+                                .children
+                                .iter()
+                                .find(|child| child.name.as_os_str() == event_name)
+                                .map_or((false, false), |child| (true, child.invalidates_lineage)),
+                            None => (
+                                true,
+                                entry.children.iter().any(|child| child.invalidates_lineage),
+                            ),
+                        }
                     };
-                    if !matches_child {
-                        continue;
-                    }
+                    (entry.is_dir, matched, invalidates)
+                };
+                if is_dir {
+                    woke = true;
+                }
+                if matched_child {
                     woke = true;
                     reattach = true;
-                    if entry.child_is_symlink
-                        || (mask & (libc::IN_MOVED_FROM | libc::IN_DELETE) != 0)
-                    {
+                    if child_invalidates || (mask & (libc::IN_MOVED_FROM | libc::IN_DELETE) != 0) {
                         self.mark_lineage_lost();
                     }
                 }
@@ -837,7 +1102,7 @@ impl Feed {
         if reattach || self.watches.is_empty() {
             self.reattach_best_effort();
         }
-        woke
+        woke || self.lost
     }
 
     /// Every whole line appended since the last call, and whether a line or
@@ -1446,5 +1711,248 @@ mod tests {
             Feed::open_in(feed_path).is_err(),
             "regular file at feed path must fail Feed::open_in"
         );
+    }
+
+    /// Claim: a symlink resolving to a regular file is still refused at open.
+    #[test]
+    fn symlink_to_regular_file_refused_at_open() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("regular");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let link = tmp.path().join("feed");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(
+            Feed::open_in(link).is_err(),
+            "symlink to regular file must fail Feed::open_in"
+        );
+    }
+
+    /// Claim: moving and recreating a physical containing directory behind an
+    /// unchanged directory symlink (relative or absolute) wakes the follower,
+    /// cleans up stale watches so descriptor count stays bounded, and delivers
+    /// subsequent notices automatically.
+    #[test]
+    fn symlink_physical_parent_move_reattaches_and_bounds_watches() {
+        for relative in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let ai_dir = tmp.path().join("ai");
+            let storage = tmp.path().join("storage");
+            let physical_parent = storage.join("slot");
+            let target_arc = physical_parent.join("arc");
+            let feed_dir = ai_dir.join("arc/feed");
+            std::fs::create_dir_all(&ai_dir).unwrap();
+            std::fs::create_dir_all(&target_arc).unwrap();
+            let link_target: PathBuf = if relative {
+                PathBuf::from("../storage/slot/arc")
+            } else {
+                target_arc.clone()
+            };
+            std::os::unix::fs::symlink(&link_target, ai_dir.join("arc")).unwrap();
+            assert!(append_test_line(&feed_dir, b"seed\n", ROTATE_AT, || {}));
+
+            let mut feed = Feed::open_in(feed_dir.clone()).unwrap();
+            let baseline_watches = feed.watches.len();
+            assert!(feed.watching_dir());
+
+            // Unrelated siblings in the physical parent must not wake an
+            // attached feed.
+            std::fs::write(physical_parent.join("unrelated"), b"noop").unwrap();
+            assert!(
+                !wait_readable(&feed, Duration::from_millis(120)),
+                "unrelated physical-parent file woke attached symlinked feed"
+            );
+
+            for round in 0..3 {
+                let moved = storage.join(format!("slot.old.{round}"));
+                std::fs::rename(&physical_parent, &moved).unwrap();
+                std::fs::create_dir_all(&target_arc).unwrap();
+                let write_one = format!("round-{round}-first\n");
+                assert!(append_test_line(
+                    &feed_dir,
+                    write_one.as_bytes(),
+                    ROTATE_AT,
+                    || {},
+                ));
+
+                assert!(
+                    wait_readable(&feed, Duration::from_secs(2)),
+                    "round {round} (relative={relative}): moving physical parent did not wake feed"
+                );
+                assert!(feed.drain_wakeups());
+                let (_, lost) = feed.lines();
+                assert!(
+                    lost,
+                    "round {round} (relative={relative}): physical parent move must report loss"
+                );
+                assert!(feed.watching_dir());
+                assert_eq!(
+                    feed.watches.len(),
+                    baseline_watches,
+                    "round {round} (relative={relative}): stale watches leaked after physical move"
+                );
+
+                let write_two = format!("round-{round}-followup\n");
+                assert!(append_test_line(
+                    &feed_dir,
+                    write_two.as_bytes(),
+                    ROTATE_AT,
+                    || {},
+                ));
+                assert!(wait_readable(&feed, Duration::from_secs(2)));
+                assert!(feed.drain_wakeups());
+                let (lines, lost_after) = feed.lines();
+                assert!(!lost_after);
+                assert_eq!(lines, vec![format!("round-{round}-followup").into_bytes()]);
+            }
+        }
+    }
+
+    /// Claim: when a feed symlink becomes temporarily dangling, stale target
+    /// watches are removed, unrelated siblings in both logical and physical
+    /// parents stay quiet without re-signaling loss, and recreating the target
+    /// behind the unchanged symlink reattaches cleanly with bounded watches.
+    #[test]
+    fn dangling_symlink_ignores_siblings_and_recovers_on_target_recreation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ai_dir = tmp.path().join("ai");
+        let target_parent = tmp.path().join("physical/real");
+        let target_arc = target_parent.join("arc");
+        let feed_dir = ai_dir.join("arc/feed");
+        std::fs::create_dir_all(&ai_dir).unwrap();
+        std::fs::create_dir_all(&target_arc).unwrap();
+        std::os::unix::fs::symlink(&target_arc, ai_dir.join("arc")).unwrap();
+        assert!(append_test_line(&feed_dir, b"seed\n", ROTATE_AT, || {}));
+
+        let mut feed = Feed::open_in(feed_dir.clone()).unwrap();
+        let attached_watches = feed.watches.len();
+        assert!(feed.watching_dir());
+
+        // Move target away so the symlink becomes dangling.
+        std::fs::rename(&target_arc, target_parent.join("arc.moved")).unwrap();
+        assert!(wait_readable(&feed, Duration::from_secs(2)));
+        assert!(feed.drain_wakeups());
+        let (_, lost_on_break) = feed.lines();
+        assert!(lost_on_break, "becoming dangling must report loss once");
+        assert!(!feed.watching_dir());
+        assert!(
+            feed.watches.len() < attached_watches,
+            "stale target watches should be removed while dangling"
+        );
+
+        // Drain any asynchronous IN_IGNORED events from watch removal, then
+        // verify unrelated siblings in both logical and physical parents stay
+        // quiet and direct `lines()` calls do not re-trigger loss.
+        let _ = feed.drain_wakeups();
+        std::fs::create_dir(ai_dir.join("unrelated-logical")).unwrap();
+        std::fs::create_dir(target_parent.join("unrelated-physical")).unwrap();
+        assert!(wait_readable(&feed, Duration::from_secs(2)));
+        assert!(
+            !feed.drain_wakeups(),
+            "unrelated siblings while dangling must not report a relevant wakeup"
+        );
+        let (lines, lost_again) = feed.lines();
+        assert!(lines.is_empty());
+        assert!(
+            !lost_again,
+            "staying in the same dangling state must not re-report loss"
+        );
+
+        // Recreate target behind the unchanged symlink and publish a notice.
+        std::fs::create_dir(&target_arc).unwrap();
+        assert!(append_test_line(
+            &feed_dir,
+            b"recovered\n",
+            ROTATE_AT,
+            || {}
+        ));
+        assert!(wait_readable(&feed, Duration::from_secs(2)));
+        assert!(feed.drain_wakeups());
+        let (lines, lost_on_recover) = feed.lines();
+        assert!(
+            lost_on_recover,
+            "recovering from a dangling symlink must reconcile once"
+        );
+        assert_eq!(lines, vec![b"recovered".to_vec()]);
+        assert!(feed.watching_dir());
+        assert_eq!(feed.watches.len(), attached_watches);
+
+        // Subsequent write delivers without loss.
+        assert!(append_test_line(&feed_dir, b"steady\n", ROTATE_AT, || {}));
+        assert!(wait_readable(&feed, Duration::from_secs(2)));
+        assert!(feed.drain_wakeups());
+        let (lines, lost_steady) = feed.lines();
+        assert!(!lost_steady);
+        assert_eq!(lines, vec![b"steady".to_vec()]);
+    }
+
+    /// Claim: when a relative symlink and its missing target share the same
+    /// parent directory inode, one watch preserves exact child-name filtering
+    /// for both names, ignores unrelated siblings, and wakes on either target
+    /// creation or link retargeting.
+    #[test]
+    fn shared_inode_relative_symlink_preserves_exact_child_filtering() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ai_dir = tmp.path().join("ai");
+        std::fs::create_dir_all(&ai_dir).unwrap();
+        let arc_link = ai_dir.join("arc");
+        let real_arc = ai_dir.join("real_arc");
+        let feed_dir = arc_link.join("feed");
+        std::os::unix::fs::symlink(Path::new("real_arc"), &arc_link).unwrap();
+
+        let mut feed = Feed::open_in(feed_dir.clone()).unwrap();
+        assert!(!feed.watching_dir());
+        let ai_id = stat_id(&ai_dir).unwrap();
+        let ai_entries: Vec<_> = feed.watches.iter().filter(|w| w.id == ai_id).collect();
+        assert_eq!(
+            ai_entries.len(),
+            1,
+            "shared parent inode must consolidate into one watch entry"
+        );
+        assert_eq!(ai_entries[0].children.len(), 2);
+
+        // Unrelated sibling in the shared parent stays quiet.
+        std::fs::write(ai_dir.join("unrelated"), b"noop").unwrap();
+        assert!(wait_readable(&feed, Duration::from_secs(2)));
+        assert!(!feed.drain_wakeups());
+        let (lines, lost) = feed.lines();
+        assert!(lines.is_empty() && !lost);
+
+        // Creating the missing target wakes on `real_arc` and attaches.
+        std::fs::create_dir(&real_arc).unwrap();
+        assert!(append_test_line(
+            &feed_dir,
+            b"from-real-arc\n",
+            ROTATE_AT,
+            || {},
+        ));
+        assert!(wait_readable(&feed, Duration::from_secs(2)));
+        assert!(feed.drain_wakeups());
+        let (lines, lost) = feed.lines();
+        assert!(
+            lost,
+            "recovering from dangling startup link reconciles once"
+        );
+        assert_eq!(lines, vec![b"from-real-arc".to_vec()]);
+        assert!(feed.watching_dir());
+
+        // Retargeting the symlink within the same shared parent wakes and
+        // delivers from the new target.
+        let other_arc = ai_dir.join("other_arc");
+        std::fs::create_dir(&other_arc).unwrap();
+        let tmp_link = ai_dir.join("arc.next");
+        std::os::unix::fs::symlink(Path::new("other_arc"), &tmp_link).unwrap();
+        std::fs::rename(&tmp_link, &arc_link).unwrap();
+        assert!(append_test_line(
+            &feed_dir,
+            b"from-other-arc\n",
+            ROTATE_AT,
+            || {},
+        ));
+        assert!(wait_readable(&feed, Duration::from_secs(2)));
+        assert!(feed.drain_wakeups());
+        let (lines, lost) = feed.lines();
+        assert!(lost);
+        assert_eq!(lines, vec![b"from-other-arc".to_vec()]);
+        assert!(feed.watching_dir());
     }
 }
