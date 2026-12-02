@@ -1180,7 +1180,30 @@ impl Feed {
             self.mark_lineage_lost();
         }
 
-        self.inotify = new_inotify;
+        // Atomically replace the underlying inotify file description on the
+        // existing descriptor number so `Feed::fd()` stays stable across
+        // reattachments and external `/proc/<pid>/fdinfo` inspection never sees
+        // the descriptor vanish.
+        loop {
+            // SAFETY: both descriptors are valid and distinct because
+            // `new_inotify` was just opened while `self.inotify` remains open.
+            if unsafe {
+                libc::dup3(
+                    new_inotify.as_raw_fd(),
+                    self.inotify.as_raw_fd(),
+                    libc::O_CLOEXEC,
+                )
+            } >= 0
+            {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != ErrorKind::Interrupted {
+                return Err(error).context("cannot replace workspace feed descriptor");
+            }
+        }
+        drop(new_inotify);
+
         self.watches = new_watches;
         self.tracked_dirs = resolved.verified_dirs;
         self.tracked_symlinks = resolved.verified_symlinks;
@@ -1203,6 +1226,7 @@ impl Feed {
         let mut buffer = [0u8; 4096];
         let mut woke = false;
         let mut reattach = false;
+        let mut stale_wds: Vec<libc::c_int> = Vec::new();
         loop {
             // SAFETY: the buffer is valid for its length; the descriptor is
             // non-blocking, so the loop ends when the queue is empty.
@@ -1254,7 +1278,7 @@ impl Feed {
                 if invalidated {
                     let removed = self.watches.swap_remove(idx);
                     if mask & libc::IN_IGNORED == 0 {
-                        remove_inotify_watch(self.inotify.as_raw_fd(), removed.wd);
+                        stale_wds.push(removed.wd);
                     }
                     self.mark_lineage_lost();
                     woke = true;
@@ -1293,7 +1317,12 @@ impl Feed {
             }
         }
         if reattach || self.watches.is_empty() {
-            self.reattach()?;
+            if let Err(error) = self.reattach() {
+                for wd in stale_wds {
+                    remove_inotify_watch(self.inotify.as_raw_fd(), wd);
+                }
+                return Err(error);
+            }
         }
         Ok(woke || self.lost)
     }
@@ -1315,7 +1344,7 @@ impl Feed {
                 self.mark_lineage_lost();
                 self.reattach()?;
             }
-        } else {
+        } else if self.watches.is_empty() || stat_id(&self.dir).is_some() {
             self.reattach()?;
         }
         let mut read = Vec::new();
@@ -2213,6 +2242,7 @@ mod tests {
         let _guard = set_mode(&logical, 0o300);
 
         let mut feed = Feed::open_in(feed_dir.clone()).unwrap();
+        let initial_fd = feed.fd();
         assert!(feed.watching_dir());
         assert!(
             feed.watches
@@ -2339,6 +2369,11 @@ mod tests {
         assert!(lost);
         assert_eq!(lines, vec![b"after-0300-parent-move".to_vec()]);
         assert_eq!(feed.watches.len(), baseline_watches);
+        assert_eq!(
+            feed.fd(),
+            initial_fd,
+            "reattachment must keep Feed::fd() stable"
+        );
     }
 
     /// Claim: truly unwatchable layouts (missing entry in an unreadable parent,
