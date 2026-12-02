@@ -27,6 +27,18 @@ pub struct SiblingsStatus {
     /// Touched paths in the diff not matched by any declared `changed` entry,
     /// sorted and deduplicated. Always advisory.
     pub undeclared_scope: Vec<String>,
+    /// Present when an enforced `siblings` contract could not be evaluated
+    /// (for example, a git diff failure or a pre-BP3 enforcing brief lacking a
+    /// valid `siblings` block). Blocks readiness under `Blocker::SiblingsUnchanged`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SiblingsStatus {
+    /// Whether this status blocks readiness under `Blocker::SiblingsUnchanged`.
+    pub fn blocks(&self) -> bool {
+        self.enforced && (!self.missing_changed.is_empty() || self.error.is_some())
+    }
 }
 
 /// One parsed entry before journal validation of `deferred` targets, carrying
@@ -88,8 +100,32 @@ fn is_fence_close(line: &str, ch: u8, min_len: usize) -> bool {
     rest[len..].iter().all(|&b| b == b' ' || b == b'\t')
 }
 
+/// Find the end byte offset (just after the matching closing backtick run) of
+/// a CommonMark inline code span opened with `run_len` backticks. Backslashes
+/// are literal inside code spans and never escape closing backticks.
+fn find_closing_backticks(s: &str, run_len: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == run_len {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 /// Advance HTML comment state across `line`, reporting whether the entire line
-/// lies inside `<!-- ... -->` so commented-out fences are ignored.
+/// lies inside `<!-- ... -->` so commented-out fences are ignored while literal
+/// `<!--` tokens inside inline code spans or backslash escapes do not start a
+/// comment.
 fn advance_html_comment(mut rest: &str, in_comment: &mut bool) -> bool {
     if !*in_comment && !rest.contains("<!--") {
         return false;
@@ -104,22 +140,33 @@ fn advance_html_comment(mut rest: &str, in_comment: &mut bool) -> bool {
                 }
                 None => break,
             }
-        } else {
-            match rest.find("<!--") {
-                Some(start) => {
-                    if !rest[..start].trim().is_empty() {
-                        had_outside = true;
-                    }
-                    *in_comment = true;
-                    rest = &rest[start + 4..];
-                }
-                None => {
-                    if !rest.trim().is_empty() {
-                        had_outside = true;
-                    }
-                    break;
+        } else if rest.starts_with("<!--") {
+            *in_comment = true;
+            rest = &rest[4..];
+        } else if let Some(after_slash) = rest.strip_prefix('\\') {
+            had_outside = true;
+            if let Some(first) = after_slash.as_bytes().first().copied() {
+                if first.is_ascii_punctuation() {
+                    rest = &after_slash[1..];
+                    continue;
                 }
             }
+            rest = after_slash;
+        } else if rest.starts_with('`') {
+            had_outside = true;
+            let run_len = rest.bytes().take_while(|&b| b == b'`').count();
+            let after_open = &rest[run_len..];
+            if let Some(close_end) = find_closing_backticks(after_open, run_len) {
+                rest = &after_open[close_end..];
+            } else {
+                rest = after_open;
+            }
+        } else {
+            let ch = rest.chars().next().expect("non-empty");
+            if !ch.is_whitespace() {
+                had_outside = true;
+            }
+            rest = &rest[ch.len_utf8()..];
         }
     }
     !had_outside
@@ -526,21 +573,21 @@ pub(crate) fn parse_and_validate(
     Ok(validated)
 }
 
-/// Report whether a repo-relative `touched` path matches a normalized `declared`
-/// file or directory-prefix path.
-pub(crate) fn path_matches(declared: &str, touched: &str) -> bool {
-    touched == declared
-        || touched
-            .strip_prefix(declared)
-            .is_some_and(|rest| rest.starts_with('/'))
+/// Report whether a raw repo-relative Git `touched` path matches a normalized
+/// UTF-8 `declared` file or directory-prefix path by exact bytes (never via
+/// lossy UTF-8 conversion).
+pub(crate) fn path_matches_bytes(declared: &str, touched: &[u8]) -> bool {
+    let decl = declared.as_bytes();
+    touched == decl
+        || (touched.len() > decl.len() && touched.starts_with(decl) && touched[decl.len()] == b'/')
 }
 
-/// Evaluate declared `siblings` entries against the touched paths between a
-/// brief's base revision and the current patchset's head.
+/// Evaluate declared `siblings` entries against the raw touched Git paths
+/// between a brief's base revision and the current patchset's head.
 pub(crate) fn evaluate(
     entries: &[SiblingEntry],
     enforced: bool,
-    touched_paths: &[String],
+    touched_paths: &[Vec<u8>],
 ) -> SiblingsStatus {
     let mut declared_changed: Vec<&str> = Vec::new();
     for entry in entries {
@@ -556,7 +603,7 @@ pub(crate) fn evaluate(
         .filter(|declared| {
             !touched_paths
                 .iter()
-                .any(|touched| path_matches(declared, touched))
+                .any(|touched| path_matches_bytes(declared, touched))
         })
         .map(|path| (*path).to_string())
         .collect();
@@ -566,9 +613,9 @@ pub(crate) fn evaluate(
         .filter(|touched| {
             !declared_changed
                 .iter()
-                .any(|declared| path_matches(declared, touched))
+                .any(|declared| path_matches_bytes(declared, touched))
         })
-        .cloned()
+        .map(|touched| String::from_utf8_lossy(touched).into_owned())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -577,6 +624,7 @@ pub(crate) fn evaluate(
         enforced,
         missing_changed,
         undeclared_scope,
+        error: None,
     }
 }
 
@@ -769,18 +817,57 @@ deferred src/baz.rs -> other::series:i1
                 target: "s:i1".into(),
             },
         ];
-        let touched = vec![
-            "src/commands/lifecycle.rs".to_string(),
-            "src/commands_extra/other.rs".to_string(),
-            "src/unaffected.rs".to_string(),
-            "src/commands/lifecycle.rs".to_string(),
+        let touched: Vec<Vec<u8>> = vec![
+            b"src/commands/lifecycle.rs".to_vec(),
+            b"src/commands_extra/other.rs".to_vec(),
+            b"src/unaffected.rs".to_vec(),
+            b"src/commands/lifecycle.rs".to_vec(),
         ];
         let status = evaluate(&entries, true, &touched);
         assert!(status.enforced);
+        assert!(status.error.is_none());
         assert_eq!(status.missing_changed, vec!["src/missing.rs"]);
         assert_eq!(
             status.undeclared_scope,
             vec!["src/commands_extra/other.rs", "src/unaffected.rs"]
         );
+    }
+
+    #[test]
+    fn inline_code_comment_opener_does_not_hide_following_siblings_block() {
+        let body = "\
+Document the `<!--` opener (and `` `<!--` `` and \\<!--).
+
+```siblings
+changed src/main.rs
+```
+";
+        let parsed = parse_entries(body, Some(SiblingsMode::Enforce), Some("bounded")).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].entry,
+            SiblingEntry::Changed {
+                path: "src/main.rs".into()
+            }
+        );
+
+        let bad_after_inline_code = "Mention `<!--` inline.\n\n```siblings\nbogus file\n```\n";
+        assert!(parse_entries(bad_after_inline_code, None, None).is_err());
+
+        // An actual unclosed HTML comment (or escaped backtick before `<!--`) still hides later blocks.
+        let real_comment = "Escaped \\`<!-- starts real comment\n\n```siblings\nbogus file\n```\n";
+        assert!(parse_entries(real_comment, None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn raw_non_utf8_git_path_does_not_satisfy_utf8_replacement_char_declaration() {
+        let entries = vec![SiblingEntry::Changed {
+            path: "file\u{FFFD}".into(),
+        }];
+        let touched = vec![b"file\xff".to_vec()];
+        let status = evaluate(&entries, true, &touched);
+        assert!(status.blocks());
+        assert_eq!(status.missing_changed, vec!["file\u{FFFD}"]);
+        assert_eq!(status.undeclared_scope, vec!["file\u{FFFD}"]);
     }
 }

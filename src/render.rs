@@ -1080,7 +1080,9 @@ pub fn markdown(
             "advisory"
         };
         let _ = writeln!(w, "\n## Siblings ({mode})\n");
-        if siblings.missing_changed.is_empty() {
+        if let Some(error) = &siblings.error {
+            let _ = writeln!(w, "- Siblings check failed (blocking): {error}");
+        } else if siblings.missing_changed.is_empty() {
             let _ = writeln!(
                 w,
                 "- All declared `changed` siblings touched between brief base and patchset head."
@@ -1895,6 +1897,13 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
             }
             Blocker::SiblingsUnchanged => {
                 if let Some(siblings) = &report.siblings {
+                    if let Some(error) = &siblings.error {
+                        let _ = writeln!(
+                            out,
+                            "  - enforced `siblings` contract could not be evaluated: {error}; \
+                             repair the git repository or update the brief's `siblings` block with a cause"
+                        );
+                    }
                     for path in &siblings.missing_changed {
                         let _ = writeln!(
                             out,
@@ -2043,6 +2052,10 @@ pub fn next_step(report: &StatusReport) -> String {
             }
             _ => format!("arc verify {change} --probe {name}"),
         },
+        ("repair_siblings", _) => format!(
+            "repair the git diff or update the brief's `siblings` block with a cause: \
+             arc brief {change} --cause-note \"...\" --body-file <file>"
+        ),
         ("touch_sibling", path) => format!(
             "touch declared `changed` sibling `{path}` and run arc snapshot {change}, \
              or update the brief's `siblings` block with a cause"
@@ -3792,16 +3805,16 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
             .as_ref()
             .filter(|siblings| siblings.enforced)
             .map(|siblings| {
-                siblings
-                    .missing_changed
-                    .iter()
-                    .map(|path| {
-                        format!(
-                            "declared `changed` sibling `{path}` was not touched between brief base and patchset head"
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                let mut lines = Vec::new();
+                if let Some(error) = &siblings.error {
+                    lines.push(error.clone());
+                }
+                lines.extend(siblings.missing_changed.iter().map(|path| {
+                    format!(
+                        "declared `changed` sibling `{path}` was not touched between brief base and patchset head"
+                    )
+                }));
+                lines.join("\n")
             })
             .unwrap_or_default(),
     );

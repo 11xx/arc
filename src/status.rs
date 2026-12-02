@@ -3134,9 +3134,7 @@ fn build_report(
             });
         }
     }
-    let siblings_unchanged = siblings
-        .as_ref()
-        .is_some_and(|status| status.enforced && !status.missing_changed.is_empty());
+    let siblings_unchanged = siblings.as_ref().is_some_and(SiblingsStatus::blocks);
 
     let (unproved_items, proof_check_error) = if state.is_closed() {
         (Vec::new(), None)
@@ -3275,6 +3273,11 @@ fn build_report(
             .find(|probe| !probe.discriminating_at_head)
         {
             format!("run_probe:{}", probe.name)
+        } else if siblings
+            .as_ref()
+            .is_some_and(|siblings| siblings.enforced && siblings.error.is_some())
+        {
+            "repair_siblings".into()
         } else if let Some(path) = siblings
             .as_ref()
             .filter(|siblings| siblings.enforced)
@@ -3595,24 +3598,55 @@ fn siblings_status_for_change(
         .briefs
         .iter()
         .find(|brief| brief.event_id == brief_ref.event_id)?;
-    if brief.siblings.is_empty() {
-        return None;
-    }
     let enforced = brief.siblings_mode == Some(crate::model::SiblingsMode::Enforce);
+    let entries: std::borrow::Cow<'_, [crate::model::SiblingEntry]> = if !brief.siblings.is_empty()
+    {
+        std::borrow::Cow::Borrowed(&brief.siblings)
+    } else {
+        match crate::siblings::parse_entries(
+            &brief.body,
+            brief.siblings_mode,
+            brief.scaffold.as_deref(),
+        ) {
+            Ok(parsed) if !parsed.is_empty() => {
+                std::borrow::Cow::Owned(parsed.into_iter().map(|p| p.entry).collect())
+            }
+            Ok(_) => return None,
+            Err(err) if enforced => {
+                return Some(SiblingsStatus {
+                    enforced: true,
+                    missing_changed: Vec::new(),
+                    undeclared_scope: Vec::new(),
+                    error: Some(format!(
+                        "enforced brief `siblings` block could not be evaluated: {err:#}"
+                    )),
+                });
+            }
+            Err(_) => return None,
+        }
+    };
     let base = brief
         .base_revision
         .as_deref()
         .unwrap_or(patchset.base.as_str());
-    let touched_paths: Vec<String> = match gitio::raw_tree_diff_between(cwd, base, &patchset.head) {
-        Ok(diff) => diff
-            .into_iter()
-            .map(|entry| String::from_utf8_lossy(&entry.path).into_owned())
-            .collect(),
-        Err(_) if enforced => Vec::new(),
+    let touched_paths: Vec<Vec<u8>> = match gitio::raw_tree_diff_between(cwd, base, &patchset.head)
+    {
+        Ok(diff) => diff.into_iter().map(|entry| entry.path).collect(),
+        Err(err) if enforced => {
+            return Some(SiblingsStatus {
+                enforced: true,
+                missing_changed: Vec::new(),
+                undeclared_scope: Vec::new(),
+                error: Some(format!(
+                    "cannot diff brief base {base} against patchset head {}: {err:#}",
+                    patchset.head
+                )),
+            });
+        }
         Err(_) => return None,
     };
     Some(crate::siblings::evaluate(
-        &brief.siblings,
+        &entries,
         enforced,
         &touched_paths,
     ))

@@ -2057,4 +2057,39 @@ deferred src/remote.rs -> foreign-siblings::remote-plan:i1
     assert!(plain_write["brief"].get("siblings").is_none());
     let plain_read = json_stdout(repo.arc(&repo.root).args(["brief", &plain_id, "--json"]));
     assert!(plain_read["brief"].get("siblings").is_none());
+
+    // Literal `<!--` inside an inline code span must NOT hide a following siblings block.
+    let inline_bad = "Document the `<!--` opener.\n\n```siblings\nbogus file\n```\n";
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            &plain_id,
+            "--cause-note",
+            "test inline code",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin(inline_bad)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unknown siblings directive"));
+
+    let inline_good = "Document the `<!--` opener.\n\n```siblings\nchanged src/main.rs\n```\n";
+    let inline_write = json_stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &plain_id,
+                "--cause-note",
+                "valid after inline code",
+                "--body-file",
+                "-",
+                "--json",
+            ])
+            .write_stdin(inline_good),
+    );
+    assert_eq!(
+        inline_write["brief"]["siblings"],
+        serde_json::json!([{"kind": "changed", "path": "src/main.rs"}])
+    );
 }

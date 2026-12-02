@@ -1407,8 +1407,9 @@ RUN A CHANGE
   `changed` path not matched by the diff (in declaration order, deduplicated).
   `undeclared_scope` lists every touched path not matched by any declared
   `changed` entry (sorted, deduplicated) and is always advisory. When
-  `siblings = "enforce"` and `missing_changed` is non-empty, `arc check` and
-  `arc integrate` block with exit 22 (`siblings-unchanged`), between 12
+  `siblings = "enforce"` and `missing_changed` is non-empty (or the enforced
+  block or git diff cannot be evaluated), `arc check` and `arc integrate` block
+  with exit 22 (`siblings-unchanged`), between 12
   (`acceptance-probes-not-green`) and 23 (`items-unproved`). In advisory mode,
   untouched `changed` paths emit an advisory without blocking. `arc brief --json`,
   `arc show --json`, `arc status`, and `arc check --json` expose `siblings`

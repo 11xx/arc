@@ -1233,7 +1233,18 @@ pub fn brief(
                 previous.scaffold.clone(),
                 previous.required_sections.clone(),
                 previous.siblings_mode,
-                previous.siblings.clone(),
+                if previous.siblings.is_empty()
+                    && previous.siblings_mode == Some(crate::model::SiblingsMode::Enforce)
+                {
+                    crate::siblings::parse_and_validate(
+                        ctx,
+                        &previous.body,
+                        previous.siblings_mode,
+                        previous.scaffold.as_deref(),
+                    )?
+                } else {
+                    previous.siblings.clone()
+                },
             )
         } else {
             (

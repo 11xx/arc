@@ -8841,3 +8841,250 @@ Probe discriminates and sibling changes.
         .collect();
     assert_eq!(blockers4, vec!["hold-active"]);
 }
+
+#[test]
+fn siblings_enforced_hardening_diff_failure_raw_bytes_and_legacy_enforcing_briefs() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // 1. Enforced brief with ONLY `unaffected` entries fails closed with exit 22
+    // when git diff between brief base and head fails (no `changed` entries needed).
+    let repo1 = Repo::new();
+    let base_before = repo1.head(&repo1.root);
+    // Create a detached orphan commit to use as a brief base, then prune it so diff fails.
+    git(&repo1.root, &["checkout", "--detach", "HEAD"]);
+    repo1.commit(&repo1.root, "temp.txt", "temp\n", "temp base");
+    let vanished_base = repo1.head(&repo1.root);
+    git(&repo1.root, &["checkout", "master"]);
+    assert_eq!(repo1.head(&repo1.root), base_before);
+
+    let cid1 = opened_change_id(&stdout(repo1.arc(&repo1.root).args([
+        "begin",
+        "diff-fail",
+        "--no-worktree",
+    ])));
+    let unaffected_only = "\
+## Ledger
+Item 1.
+
+## Siblings
+```siblings
+unaffected README.md -- stable
+```
+
+## Scope
+Work.
+
+## Out of scope
+None.
+
+## Acceptance
+Tests.
+";
+    stdout(
+        repo1
+            .arc(&repo1.root)
+            .args([
+                "brief",
+                &cid1,
+                "--scaffold",
+                "bounded",
+                "--base",
+                &vanished_base,
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(unaffected_only),
+    );
+    repo1.commit(&repo1.root, "work.txt", "ok\n", "feat: work");
+    stdout(repo1.arc(&repo1.root).args(["snapshot", &cid1]));
+    stdout(
+        repo1
+            .arc(&repo1.root)
+            .args(["review", &cid1, "--verdict", "approved"]),
+    );
+    // Prune the detached commit object so `git diff-tree <vanished_base> <head>` fails.
+    git(&repo1.root, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&repo1.root, &["gc", "--prune=now"]);
+    let out1 = repo1
+        .arc(&repo1.root)
+        .args(["check", &cid1, "--json"])
+        .assert()
+        .code(22)
+        .get_output()
+        .stdout
+        .clone();
+    let j1: serde_json::Value = serde_json::from_slice(&out1).unwrap();
+    assert_eq!(j1["siblings"]["enforced"], true);
+    assert!(
+        j1["siblings"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("cannot diff brief base")),
+        "expected diff error, got: {j1}"
+    );
+    let st1 = json_stdout(repo1.arc(&repo1.root).args(["status", &cid1]));
+    assert_eq!(st1["next_action"], "repair_siblings");
+
+    // 2. Non-UTF-8 raw Git path (`file\xff`) must NOT satisfy UTF-8 `changed file\u{FFFD}`.
+    let repo2 = Repo::new();
+    let cid2 = opened_change_id(&stdout(repo2.arc(&repo2.root).args([
+        "begin",
+        "raw-bytes",
+        "--no-worktree",
+    ])));
+    let replacement_brief = "\
+## Ledger
+Item 1.
+
+## Siblings
+```siblings
+changed file\u{FFFD}
+```
+
+## Scope
+Raw bytes test.
+
+## Out of scope
+None.
+
+## Acceptance
+Tests.
+";
+    stdout(
+        repo2
+            .arc(&repo2.root)
+            .args(["brief", &cid2, "--scaffold", "bounded", "--body-file", "-"])
+            .write_stdin(replacement_brief),
+    );
+    let non_utf8_name = OsStr::from_bytes(b"file\xff");
+    fs::write(repo2.root.join(non_utf8_name), b"bytes\n").unwrap();
+    git(&repo2.root, &["add", "--all"]);
+    git(&repo2.root, &["commit", "-m", "feat: non-utf8 file"]);
+    stdout(repo2.arc(&repo2.root).args(["snapshot", &cid2]));
+    stdout(
+        repo2
+            .arc(&repo2.root)
+            .args(["review", &cid2, "--verdict", "approved"]),
+    );
+    let out2 = repo2
+        .arc(&repo2.root)
+        .args(["check", &cid2, "--json"])
+        .assert()
+        .code(22)
+        .get_output()
+        .stdout
+        .clone();
+    let j2: serde_json::Value = serde_json::from_slice(&out2).unwrap();
+    assert_eq!(
+        j2["siblings"]["missing_changed"],
+        serde_json::json!(["file\u{FFFD}"])
+    );
+
+    // 3. Pre-BP3 legacy enforcing brief (empty persisted `siblings`, `siblings_mode: "enforce"`)
+    // is still evaluated from `brief.body`, and probe-only brief updates persist parsed entries.
+    let repo3 = Repo::new();
+    let cid3 = opened_change_id(&stdout(repo3.arc(&repo3.root).args([
+        "begin",
+        "legacy-enforce",
+        "--no-worktree",
+    ])));
+    let legacy_brief = "\
+## Ledger
+Item 1.
+
+## Siblings
+```siblings
+changed untouched.rs
+```
+
+## Scope
+Legacy test.
+
+## Out of scope
+None.
+
+## Acceptance
+Tests.
+";
+    stdout(
+        repo3
+            .arc(&repo3.root)
+            .args(["brief", &cid3, "--scaffold", "bounded", "--body-file", "-"])
+            .write_stdin(legacy_brief),
+    );
+    // Strip `"siblings"` from the recorded brief_recorded event file to simulate a pre-BP3 brief.
+    let events_dir = repo3
+        .root
+        .join(".git/arc/changes")
+        .join(&cid3)
+        .join("events");
+    let mut stripped = false;
+    for entry in fs::read_dir(&events_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let mut event: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        if event.get("type").and_then(|t| t.as_str()) == Some("brief_recorded")
+            || event
+                .get("payload")
+                .and_then(|p| p.get("kind"))
+                .and_then(|k| k.as_str())
+                == Some("brief_recorded")
+            || event.get("siblings").is_some()
+        {
+            if let Some(obj) = event.as_object_mut() {
+                if obj.remove("siblings").is_some() {
+                    stripped = true;
+                }
+            }
+            if let Some(payload) = event.get_mut("payload").and_then(|p| p.as_object_mut()) {
+                if payload.remove("siblings").is_some() {
+                    stripped = true;
+                }
+            }
+            fs::write(&path, serde_json::to_vec_pretty(&event).unwrap()).unwrap();
+        }
+    }
+    assert!(
+        stripped,
+        "expected to find and strip siblings field on brief_recorded event"
+    );
+
+    repo3.commit(&repo3.root, "other.rs", "other\n", "feat: other");
+    stdout(repo3.arc(&repo3.root).args(["snapshot", &cid3]));
+    stdout(
+        repo3
+            .arc(&repo3.root)
+            .args(["review", &cid3, "--verdict", "approved"]),
+    );
+    let out3 = repo3
+        .arc(&repo3.root)
+        .args(["check", &cid3, "--json"])
+        .assert()
+        .code(22)
+        .get_output()
+        .stdout
+        .clone();
+    let j3: serde_json::Value = serde_json::from_slice(&out3).unwrap();
+    assert_eq!(
+        j3["siblings"]["missing_changed"],
+        serde_json::json!(["untouched.rs"])
+    );
+
+    // Probe-only update on that legacy brief re-parses and persists `siblings`.
+    let v2 = json_stdout(repo3.arc(&repo3.root).args([
+        "brief",
+        &cid3,
+        "--cause-note",
+        "add probe",
+        "--probe",
+        "smoke=true",
+        "--json",
+    ]));
+    assert_eq!(
+        v2["brief"]["siblings"],
+        serde_json::json!([{"kind": "changed", "path": "untouched.rs"}])
+    );
+}
