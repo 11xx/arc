@@ -1386,6 +1386,120 @@ fn brief_repo_local_frontmatter_scaffolds_and_opt_in_built_ins() {
 }
 
 #[test]
+fn brief_required_sections_reject_empty_atx_headings_and_handle_inline_code_and_plus_body() {
+    let repo = Repo::new();
+    begin(&repo, "parser-edges");
+
+    // Empty ATX headings must close the section and never satisfy it.
+    for empty_heading in ["###", "## ", "## ###"] {
+        let body = format!(
+            "## Ledger\nSlice 1.\n\n## Siblings\nChecked: unaffected.\n\n## Scope\n{empty_heading}\n\n## Out of scope\nNone.\n\n## Acceptance\nTests.\n"
+        );
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                "parser-edges",
+                "--scaffold",
+                "bounded",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(body)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("Scope (empty)"));
+    }
+
+    // Non-headings like `###notheading`, literal `<!--` inside single-line or
+    // multiline inline code spans, and backslash-escaped `\<!--` count as
+    // substantive prose and do not hide subsequent required headings.
+    let valid_edge_body = "\
+## Ledger
+Document the `<!--` opener and \\<!-- escape.
+
+Open `multiline
+prose <!--
+code` span.
+
+## Siblings
+Checked callers: `` `<!--` `` and `foo\\` unaffected.
+
+```siblings
+unaffected src/guide.rs -- docs unchanged
+```
+
+## Scope
+###notheading
+
+## Out of scope
+None.
+
+## Acceptance
+Run tests.
+";
+    let written = json_stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                "parser-edges",
+                "--scaffold",
+                "bounded",
+                "--body-file",
+                "-",
+                "--json",
+            ])
+            .write_stdin(valid_edge_body),
+    );
+    assert_eq!(written["brief"]["scaffold"], "bounded");
+    let read_edges = json_stdout(
+        repo.arc(&repo.root)
+            .args(["brief", "parser-edges", "--json"]),
+    );
+    assert!(
+        read_edges["brief"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("###notheading"),
+        "{read_edges}"
+    );
+
+    // A repo template whose parsed body itself begins with a `+++` block retains
+    // that body verbatim when rendered (front-matter is stripped only once).
+    fs::create_dir_all(repo.root.join(".arc/templates")).unwrap();
+    fs::write(
+        repo.root.join(".arc/templates/plus-body.md"),
+        "+++\nrequired = [\"Scope\"]\n+++\n\n+++\nRetain this scaffold text.\n+++\n\n{{body}}\n",
+    )
+    .unwrap();
+    begin(&repo, "plus-body-brief");
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                "plus-body-brief",
+                "--scaffold",
+                "plus-body",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("## Scope\nKeep literal plus delimiters.\n"),
+    );
+    let plus_json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["brief", "plus-body-brief", "--json"]),
+    );
+    let plus_body = plus_json["brief"]["body"].as_str().unwrap();
+    assert!(
+        plus_body.starts_with("+++\nRetain this scaffold text.\n+++\n"),
+        "body lost literal +++ block:\n{plus_body}"
+    );
+    assert!(
+        plus_body.contains("## Scope\nKeep literal plus delimiters.\n"),
+        "{plus_body}"
+    );
+}
+
+#[test]
 fn brief_probe_budget_and_timeout_flags_shorthand_json_and_refusals() {
     let repo = Repo::new();
     begin(&repo, "probe-bounds");

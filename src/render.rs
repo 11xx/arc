@@ -1041,13 +1041,13 @@ pub fn markdown(
             let baseline = probe_phase_detail(
                 &probe.baseline_result,
                 probe.baseline_run_ms,
-                probe.baseline_timed_out,
+                probe.baseline_timeout_failure,
                 probe.baseline_budget.as_ref(),
             );
             let final_detail = probe_phase_detail(
                 &probe.final_result,
                 probe.final_run_ms,
-                probe.final_timed_out,
+                probe.final_timeout_failure,
                 probe.final_budget.as_ref(),
             );
             let _ = writeln!(
@@ -2039,7 +2039,7 @@ pub fn next_step(report: &StatusReport) -> String {
             Some(probe) if probe.undischargeable => undischargeable_probe_step(report, probe),
             Some(probe)
                 if probe.baseline_result != "fail"
-                    || probe.baseline_timed_out
+                    || probe.baseline_timeout_failure.is_some()
                     || probe
                         .baseline_budget
                         .as_ref()
@@ -2595,16 +2595,32 @@ fn probe_bounds_suffix(budget_ms: Option<u64>, timeout_seconds: Option<u64>) -> 
 fn probe_phase_detail(
     result: &str,
     run_ms: Option<u64>,
-    timed_out: bool,
+    timeout_failure: Option<crate::status::ProbeTimeoutFailure>,
     budget: Option<&crate::gate_budget::BudgetJudgement>,
 ) -> String {
-    if timed_out {
-        return match run_ms {
-            Some(ms) => format!(
-                "{result} (timed out, ran {})",
-                crate::gate_budget::duration(ms)
+    if let Some(failure) = timeout_failure {
+        return match failure {
+            crate::status::ProbeTimeoutFailure::TimedOut => match run_ms {
+                Some(ms) => format!(
+                    "{result} (timed out, ran {})",
+                    crate::gate_budget::duration(ms)
+                ),
+                None => format!("{result} (timed out)"),
+            },
+            crate::status::ProbeTimeoutFailure::ExceededLiveTimeout {
+                run_ms,
+                timeout_seconds,
+            } => format!(
+                "{result} (exceeded timeout, ran {} of {})",
+                crate::gate_budget::duration(run_ms),
+                crate::commands::format_duration(timeout_seconds)
             ),
-            None => format!("{result} (timed out)"),
+            crate::status::ProbeTimeoutFailure::UnmeasuredForTimeout { timeout_seconds } => {
+                format!(
+                    "{result} (unmeasured for timeout {})",
+                    crate::commands::format_duration(timeout_seconds)
+                )
+            }
         };
     }
     match budget {
@@ -2677,23 +2693,62 @@ fn probe_budget_failure(
     })
 }
 
+fn probe_timeout_blocker_reason(
+    phase: &str,
+    failure: crate::status::ProbeTimeoutFailure,
+) -> Option<String> {
+    match failure {
+        crate::status::ProbeTimeoutFailure::TimedOut => None,
+        crate::status::ProbeTimeoutFailure::ExceededLiveTimeout {
+            run_ms,
+            timeout_seconds,
+        } => Some(format!(
+            "{phase} exceeded timeout (ran {} of {})",
+            crate::gate_budget::duration(run_ms),
+            crate::commands::format_duration(timeout_seconds)
+        )),
+        crate::status::ProbeTimeoutFailure::UnmeasuredForTimeout { timeout_seconds } => {
+            Some(format!(
+                "{phase} unmeasured for timeout {}",
+                crate::commands::format_duration(timeout_seconds)
+            ))
+        }
+    }
+}
+
 fn probe_blocker_line(probe: &crate::status::ProbeStatus, capitalized: bool) -> String {
     let label = if capitalized { "Probe" } else { "probe" };
+    let baseline_killed = matches!(
+        probe.baseline_timeout_failure,
+        Some(crate::status::ProbeTimeoutFailure::TimedOut)
+    );
+    let final_killed = matches!(
+        probe.final_timeout_failure,
+        Some(crate::status::ProbeTimeoutFailure::TimedOut)
+    );
     let mut specific_issues = Vec::new();
-    if probe.baseline_timed_out {
+    if baseline_killed {
         specific_issues.push(format!(
             "baseline timed out at `{}`",
             probe.baseline_revision
         ));
     } else if probe.baseline_result == "fail" {
-        if let Some(reason) = probe_budget_failure("baseline", probe.baseline_budget.as_ref()) {
+        if let Some(reason) = probe
+            .baseline_timeout_failure
+            .and_then(|failure| probe_timeout_blocker_reason("baseline", failure))
+            .or_else(|| probe_budget_failure("baseline", probe.baseline_budget.as_ref()))
+        {
             specific_issues.push(reason);
         }
     }
-    if probe.final_timed_out {
+    if final_killed {
         specific_issues.push(format!("final timed out at `{}`", probe.final_revision));
     } else if probe.final_result == "pass" {
-        if let Some(reason) = probe_budget_failure("final", probe.final_budget.as_ref()) {
+        if let Some(reason) = probe
+            .final_timeout_failure
+            .and_then(|failure| probe_timeout_blocker_reason("final", failure))
+            .or_else(|| probe_budget_failure("final", probe.final_budget.as_ref()))
+        {
             specific_issues.push(reason);
         }
     }
@@ -2708,14 +2763,14 @@ fn probe_blocker_line(probe: &crate::status::ProbeStatus, capitalized: bool) -> 
         );
     }
     let mut parts = Vec::new();
-    if probe.baseline_result != "fail" && !probe.baseline_timed_out {
+    if probe.baseline_result != "fail" && !baseline_killed {
         parts.push(format!(
             "needs {} at `{}`",
             if capitalized { "Fail" } else { "fail" },
             probe.baseline_revision
         ));
     }
-    if probe.final_result != "pass" && !probe.final_timed_out {
+    if probe.final_result != "pass" && !final_killed {
         parts.push(format!(
             "needs {} at `{}`",
             if capitalized { "Pass" } else { "pass" },

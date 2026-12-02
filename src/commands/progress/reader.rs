@@ -630,6 +630,15 @@ fn proved_by_probes(state: &ChangeState, series_file: &str, item_id: &str) -> Ve
             }),
         }
     };
+    let entry_timeout_ok = |probe: &crate::model::AcceptanceProbe,
+                            entry: &crate::state::VerificationEntry| {
+        let timeout_seconds = match (probe.timeout_seconds, entry.timeout_seconds) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        crate::status::probe_timeout_failure(entry.timed_out, entry.timing.run_ms, timeout_seconds)
+            .is_none()
+    };
     brief
         .acceptance_probes
         .iter()
@@ -651,11 +660,11 @@ fn proved_by_probes(state: &ChangeState, series_file: &str, item_id: &str) -> Ve
             let final_ev = latest_for(crate::model::ProbePhase::Final, &patchset.head);
             baseline.is_some_and(|entry| {
                 entry.result == crate::model::VerifyResult::Fail
-                    && !entry.timed_out
+                    && entry_timeout_ok(probe, entry)
                     && entry_budget_ok(probe, entry)
             }) && final_ev.is_some_and(|entry| {
                 entry.result == crate::model::VerifyResult::Pass
-                    && !entry.timed_out
+                    && entry_timeout_ok(probe, entry)
                     && entry_budget_ok(probe, entry)
             })
         })

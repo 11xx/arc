@@ -427,9 +427,44 @@ pub struct ProbeStatus {
     #[serde(skip)]
     pub declared_timeout_seconds: Option<u64>,
     #[serde(skip)]
-    pub baseline_timed_out: bool,
+    pub baseline_timeout_failure: Option<ProbeTimeoutFailure>,
     #[serde(skip)]
-    pub final_timed_out: bool,
+    pub final_timeout_failure: Option<ProbeTimeoutFailure>,
+}
+
+/// Why a recorded probe run fails the timeout constraint in effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeTimeoutFailure {
+    /// The command itself timed out when executed.
+    TimedOut,
+    /// The recorded duration exceeds the live effective `timeout_seconds`.
+    ExceededLiveTimeout { run_ms: u64, timeout_seconds: u64 },
+    /// A live effective `timeout_seconds` applies, and the receipt has no measured duration.
+    UnmeasuredForTimeout { timeout_seconds: u64 },
+}
+
+/// Judge a probe run's recorded timeout flag and duration against the live
+/// effective `timeout_seconds`. A timed-out run never discharges, and under a
+/// live timeout a receipt requires a measured `run_ms <= timeout_seconds * 1000`.
+pub(crate) fn probe_timeout_failure(
+    timed_out: bool,
+    run_ms: Option<u64>,
+    timeout_seconds: Option<u64>,
+) -> Option<ProbeTimeoutFailure> {
+    if timed_out {
+        return Some(ProbeTimeoutFailure::TimedOut);
+    }
+    let timeout_seconds = timeout_seconds?;
+    match run_ms {
+        Some(run_ms) if u128::from(run_ms) > u128::from(timeout_seconds) * 1000 => {
+            Some(ProbeTimeoutFailure::ExceededLiveTimeout {
+                run_ms,
+                timeout_seconds,
+            })
+        }
+        Some(_) => None,
+        None => Some(ProbeTimeoutFailure::UnmeasuredForTimeout { timeout_seconds }),
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -3061,8 +3096,20 @@ fn build_report(
                         let baseline_budget_ok =
                             baseline_budget.as_ref().is_none_or(|b| b.accepted());
                         let final_budget_ok = final_budget.as_ref().is_none_or(|b| b.accepted());
-                        let baseline_timed_out = baseline.is_some_and(|entry| entry.timed_out);
-                        let final_timed_out = final_evidence.is_some_and(|entry| entry.timed_out);
+                        let baseline_timeout_failure = baseline.and_then(|entry| {
+                            probe_timeout_failure(
+                                entry.timed_out,
+                                entry.timing.run_ms,
+                                bounds.timeout_seconds,
+                            )
+                        });
+                        let final_timeout_failure = final_evidence.and_then(|entry| {
+                            probe_timeout_failure(
+                                entry.timed_out,
+                                entry.timing.run_ms,
+                                bounds.timeout_seconds,
+                            )
+                        });
                         ProbeStatus {
                             name: probe.name.clone(),
                             command: probe.command.clone(),
@@ -3081,13 +3128,12 @@ fn build_report(
                             // contradictory evidence, not a discharged probe,
                             // so an undischargeable probe is never green.
                             discriminating_at_head: !undischargeable
-                                && baseline.is_some_and(|entry| {
-                                    entry.result == VerifyResult::Fail && !entry.timed_out
-                                })
+                                && baseline.is_some_and(|entry| entry.result == VerifyResult::Fail)
+                                && baseline_timeout_failure.is_none()
                                 && baseline_budget_ok
-                                && final_evidence.is_some_and(|entry| {
-                                    entry.result == VerifyResult::Pass && !entry.timed_out
-                                })
+                                && final_evidence
+                                    .is_some_and(|entry| entry.result == VerifyResult::Pass)
+                                && final_timeout_failure.is_none()
                                 && final_budget_ok,
                             undischargeable,
                             budget_ms: bounds.budget_ms,
@@ -3100,8 +3146,8 @@ fn build_report(
                             items: probe.items.clone(),
                             declared_budget_ms: probe.budget_ms,
                             declared_timeout_seconds: probe.timeout_seconds,
-                            baseline_timed_out,
-                            final_timed_out,
+                            baseline_timeout_failure,
+                            final_timeout_failure,
                         }
                     })
                     .collect::<Vec<_>>(),
@@ -4455,5 +4501,31 @@ mod tests {
         assert!(!advisory.detail.contains("--drop"), "{}", advisory.detail);
         assert!(!advisory.detail.contains("c1"), "{}", advisory.detail);
         assert!(placeholder_role_trailers_advisory(&messages[..1]).is_none());
+    }
+
+    #[test]
+    fn probe_timeout_failure_judges_timed_out_exceeded_and_unmeasured() {
+        assert_eq!(
+            probe_timeout_failure(true, Some(100), None),
+            Some(ProbeTimeoutFailure::TimedOut)
+        );
+        assert_eq!(
+            probe_timeout_failure(true, None, Some(1)),
+            Some(ProbeTimeoutFailure::TimedOut)
+        );
+        assert_eq!(probe_timeout_failure(false, None, None), None);
+        assert_eq!(probe_timeout_failure(false, Some(60_000), None), None);
+        assert_eq!(probe_timeout_failure(false, Some(1000), Some(1)), None);
+        assert_eq!(
+            probe_timeout_failure(false, Some(1001), Some(1)),
+            Some(ProbeTimeoutFailure::ExceededLiveTimeout {
+                run_ms: 1001,
+                timeout_seconds: 1,
+            })
+        );
+        assert_eq!(
+            probe_timeout_failure(false, None, Some(1)),
+            Some(ProbeTimeoutFailure::UnmeasuredForTimeout { timeout_seconds: 1 })
+        );
     }
 }

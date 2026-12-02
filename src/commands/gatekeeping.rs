@@ -605,8 +605,36 @@ fn verify_with_landing(
             }
         }
         let outcome = result?;
+        let timeout_failure = status::probe_timeout_failure(
+            outcome.timed_out,
+            outcome.run_ms,
+            probe_bounds.timeout_seconds,
+        );
+        if let Some(failure) = timeout_failure {
+            match failure {
+                status::ProbeTimeoutFailure::TimedOut => {}
+                status::ProbeTimeoutFailure::ExceededLiveTimeout {
+                    run_ms,
+                    timeout_seconds,
+                } => {
+                    println!(
+                        "probe {}: exceeded timeout, ran {} of {}",
+                        declaration.name,
+                        crate::gate_budget::duration(run_ms),
+                        super::format_duration(timeout_seconds),
+                    );
+                }
+                status::ProbeTimeoutFailure::UnmeasuredForTimeout { timeout_seconds } => {
+                    println!(
+                        "probe {}: unmeasured for timeout {}",
+                        declaration.name,
+                        super::format_duration(timeout_seconds),
+                    );
+                }
+            }
+        }
         return Ok(
-            if outcome.result == expected && !outcome.timed_out && outcome.budget_accepted {
+            if outcome.result == expected && timeout_failure.is_none() && outcome.budget_accepted {
                 0
             } else {
                 1
@@ -4485,6 +4513,7 @@ struct RecordedOutcome {
     result: VerifyResult,
     budget_accepted: bool,
     timed_out: bool,
+    run_ms: Option<u64>,
 }
 
 fn record_verification(
@@ -4600,11 +4629,13 @@ fn record_verification_outcome_at(
     }
     let result = completed.result;
     let timed_out = completed.timed_out;
+    let run_ms = completed.timing.run_ms;
     append_verifications(ctx, store, change_id, vec![completed])?;
     Ok(RecordedOutcome {
         result,
         budget_accepted: accepted,
         timed_out,
+        run_ms,
     })
 }
 

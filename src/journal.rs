@@ -1319,7 +1319,7 @@ pub enum JournalCmd {
     /// wrong guess permanent
     /// Records no events; ledger reads do not require a parseable append policy.
     Scaffolds {
-        /// Print this scaffold's body instead of listing the names
+        /// Print this scaffold's declared requirements (if any) and body instead of listing the names
         #[arg(long, value_name = "NAME")]
         show: Option<String>,
         /// Emit the machine-readable JSON view instead of text
@@ -9841,6 +9841,16 @@ fn scaffolds(ctx: &Ctx, show: Option<&str>, json: bool) -> Result<i32> {
             }
             println!("{}", serde_json::to_string_pretty(&value)?);
         } else {
+            let has_meta = !parsed.meta.required.is_empty() || parsed.meta.siblings.is_some();
+            if !parsed.meta.required.is_empty() {
+                println!("required: {}", parsed.meta.required.join(", "));
+            }
+            if let Some(siblings) = parsed.meta.siblings {
+                println!("siblings: {}", siblings.as_str());
+            }
+            if has_meta && !parsed.body.is_empty() {
+                println!();
+            }
             print!("{}", parsed.body);
         }
         return Ok(0);

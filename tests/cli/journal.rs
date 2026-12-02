@@ -9026,6 +9026,72 @@ fn journal_scaffolds_strips_frontmatter_and_handles_malformed_repo_templates() {
     );
     assert!(written.contains("> Custom note."), "{written}");
     assert!(written.contains("Body text."), "{written}");
+
+    // Text `--show` prints declared requirements/siblings header for metadata-bearing
+    // templates, while metadata-free templates remain unchanged.
+    let bounded_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "scaffolds", "--show", "bounded"]),
+        );
+    assert!(
+        bounded_text.starts_with(
+            "required: Ledger, Siblings, Scope, Out of scope, Acceptance\nsiblings: enforce\n\n> Bounded-plan slice brief."
+        ),
+        "bounded text --show must display declared metadata:\n{bounded_text}"
+    );
+    assert!(!bounded_text.contains("+++"), "{bounded_text}");
+
+    fs::write(
+        repo.root.join(".arc/templates/caller-only.md"),
+        "+++\nrequired = [\"Caller Only\"]\n+++\n\n> Guidance\n\n{{body}}\n",
+    )
+    .unwrap();
+    let caller_only_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "scaffolds", "--show", "caller-only"]),
+        );
+    assert_eq!(
+        caller_only_text,
+        "required: Caller Only\n\n> Guidance\n\n{{body}}\n"
+    );
+
+    // Metadata-free built-in and repo templates keep byte-for-byte legacy output.
+    let sol_low_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "scaffolds", "--show", "sol-low"]),
+        );
+    assert!(!sol_low_text.starts_with("required:"), "{sol_low_text}");
+    assert!(!sol_low_text.starts_with("siblings:"), "{sol_low_text}");
+
+    // A template with valid leading front-matter followed by a literal `+++` body
+    // block keeps that body verbatim when rendered into a journal note.
+    fs::write(
+        repo.root.join(".arc/templates/plus-body.md"),
+        "+++\nrequired = [\"Scope\"]\n+++\n\n+++\nRetain this scaffold text.\n+++\n\n{{body}}\n",
+    )
+    .unwrap();
+    let plus_path = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "note",
+                "keep-plus-body",
+                "--scaffold",
+                "plus-body",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Plus Body\n\nAuthored content.\n"),
+    );
+    let plus_written = fs::read_to_string(plus_path.trim()).unwrap();
+    assert!(
+        plus_written.contains("+++\nRetain this scaffold text.\n+++\n"),
+        "journal scaffold dropped literal +++ body block:\n{plus_written}"
+    );
+    assert!(plus_written.contains("Authored content."), "{plus_written}");
 }
 
 /// A repository template shadows a built-in of the same name, and the listing

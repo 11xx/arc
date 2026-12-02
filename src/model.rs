@@ -232,6 +232,15 @@ pub enum SiblingsMode {
     Advisory,
 }
 
+impl SiblingsMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enforce => "enforce",
+            Self::Advisory => "advisory",
+        }
+    }
+}
+
 /// One sibling-site disposition declared in a brief's `siblings` fenced block.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]

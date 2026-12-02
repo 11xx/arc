@@ -7348,6 +7348,204 @@ fn probe_timeout_kills_runaway_probe_and_refuses_discharge() {
 }
 
 #[test]
+fn tighter_live_probe_timeout_invalidates_slower_and_unmeasured_receipts() {
+    let repo = Repo::new();
+    let change_id = opened_change_id(&stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "probe-timeout-tighten"]),
+    ));
+    let worktree = repo.home.join(".worktrees/repo-probe-timeout-tighten");
+
+    // Baseline fails after >1s via real wall-clock sleep; final passes immediately.
+    stdout(
+        repo.arc(&worktree)
+            .args([
+                "brief",
+                &change_id,
+                "--body-file",
+                "-",
+                "--probe",
+                "marker=sh -c 'if test -f probe-marker.txt; then true; else sleep 1.2; exit 1; fi'",
+            ])
+            .write_stdin("Policy-tightened timeout contract\n"),
+    );
+    repo.commit(
+        &worktree,
+        "probe-marker.txt",
+        "present\n",
+        "feat: satisfy probe",
+    );
+    stdout(repo.arc(&worktree).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&worktree)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+
+    // Unbounded baseline (>1s) and final discharge the probe and check exits 0.
+    repo.arc(&worktree)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "marker",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .success();
+    repo.arc(&worktree)
+        .args(["verify", &change_id, "--probe", "marker"])
+        .assert()
+        .success();
+    let status = json_stdout(repo.arc(&worktree).args(["status", &change_id]));
+    assert_eq!(status["probes"][0]["discriminating_at_head"], true);
+    assert!(
+        status["probes"][0]["baseline_run_ms"].as_u64().unwrap_or(0) > 1000,
+        "expected real baseline sleep > 1000ms: {status}"
+    );
+    repo.arc(&worktree)
+        .args(["check", &change_id])
+        .assert()
+        .success();
+
+    // Tightening operator policy [probes] timeout = "1s" invalidates the slower baseline receipt.
+    repo.declare_gates_locally("[probes]\ntimeout = \"1s\"\n");
+    let status = json_stdout(repo.arc(&worktree).args(["status", &change_id]));
+    assert_eq!(status["probes"][0]["timeout_seconds"], 1);
+    assert_eq!(status["probes"][0]["discriminating_at_head"], false);
+    let check = repo
+        .arc(&worktree)
+        .args(["check", &change_id])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(12));
+    let check_text = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        check_text.contains("baseline exceeded timeout"),
+        "{check_text}"
+    );
+    assert!(
+        check_text.contains("--probe-phase baseline"),
+        "{check_text}"
+    );
+    let show_md = stdout(repo.arc(&worktree).args(["show", &change_id]));
+    assert!(show_md.contains("[timeout 1s]"), "{show_md}");
+    assert!(show_md.contains("exceeded timeout"), "{show_md}");
+
+    // Test final receipt exceeding live timeout and unmeasured attested receipt under live timeout.
+    let change2 = opened_change_id(&stdout(
+        repo.arc(&repo.root).args(["begin", "probe-timeout-final"]),
+    ));
+    let wt2 = repo.home.join(".worktrees/repo-probe-timeout-final");
+    // Remove local operator policy while recording unbounded receipts.
+    repo.declare_gates_locally("");
+    stdout(
+        repo.arc(&wt2)
+            .args([
+                "brief",
+                &change2,
+                "--body-file",
+                "-",
+                "--probe",
+                "marker=test -f probe-marker.txt",
+            ])
+            .write_stdin("Final timeout tightening contract\n"),
+    );
+    repo.commit(&wt2, "probe-marker.txt", "present\n", "feat: add marker");
+    let head2 = repo.head(&wt2);
+    stdout(repo.arc(&wt2).args(["snapshot", &change2]));
+    stdout(
+        repo.arc(&wt2)
+            .args(["review", &change2, "--verdict", "approved"]),
+    );
+    repo.arc(&wt2)
+        .env("ARC_TEST_COMMAND_RUN_MS", "200")
+        .args([
+            "verify",
+            &change2,
+            "--probe",
+            "marker",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .success();
+    repo.arc(&wt2)
+        .env("ARC_TEST_COMMAND_RUN_MS", "1311")
+        .args(["verify", &change2, "--probe", "marker"])
+        .assert()
+        .success();
+    repo.arc(&wt2).args(["check", &change2]).assert().success();
+
+    // Tightening timeout to 1s invalidates the 1311ms final receipt until rerun within 1s.
+    repo.declare_gates_locally("[probes]\ntimeout = \"1s\"\n");
+    let status2 = json_stdout(repo.arc(&wt2).args(["status", &change2]));
+    assert_eq!(status2["probes"][0]["timeout_seconds"], 1);
+    assert_eq!(status2["probes"][0]["discriminating_at_head"], false);
+    let check2 = repo.arc(&wt2).args(["check", &change2]).output().unwrap();
+    assert_eq!(check2.status.code(), Some(12));
+    let check2_text = String::from_utf8_lossy(&check2.stdout);
+    assert!(
+        check2_text.contains("final exceeded timeout (ran 1.311s of 1s)"),
+        "{check2_text}"
+    );
+    assert!(
+        !check2_text.contains("--probe-phase baseline"),
+        "next_action should point to final phase when baseline fits timeout:\n{check2_text}"
+    );
+    let show2 = stdout(repo.arc(&wt2).args(["show", &change2]));
+    assert!(
+        show2.contains("exceeded timeout, ran 1.311s of 1s"),
+        "{show2}"
+    );
+
+    // An unmeasured attested final receipt also fails to discharge under a live timeout.
+    let attested = repo
+        .arc(&wt2)
+        .args([
+            "verify",
+            &change2,
+            "--probe",
+            "marker",
+            "--attest",
+            "--result",
+            "pass",
+            "--tested-revision",
+            &head2,
+            "--execution-host",
+            "remote",
+            "--runner",
+            "ci",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(attested.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&attested.stdout).contains("unmeasured for timeout 1s"),
+        "{}",
+        String::from_utf8_lossy(&attested.stdout)
+    );
+    let check2_unmeasured = repo.arc(&wt2).args(["check", &change2]).output().unwrap();
+    assert_eq!(check2_unmeasured.status.code(), Some(12));
+    assert!(
+        String::from_utf8_lossy(&check2_unmeasured.stdout)
+            .contains("final unmeasured for timeout 1s"),
+        "{}",
+        String::from_utf8_lossy(&check2_unmeasured.stdout)
+    );
+
+    // Rerunning final within 1s discharges the probe and makes check green again.
+    repo.arc(&wt2)
+        .env("ARC_TEST_COMMAND_RUN_MS", "250")
+        .args(["verify", &change2, "--probe", "marker"])
+        .assert()
+        .success();
+    let status2_ok = json_stdout(repo.arc(&wt2).args(["status", &change2]));
+    assert_eq!(status2_ok["probes"][0]["discriminating_at_head"], true);
+    repo.arc(&wt2).args(["check", &change2]).assert().success();
+}
+
+#[test]
 fn undeclared_probes_remain_unaffected_without_cost_bounds() {
     let repo = Repo::new();
     let change_id = opened_change_id(&stdout(

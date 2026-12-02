@@ -1373,9 +1373,9 @@ RUN A CHANGE
   heading-free preamble naming what belongs in each section. `arc brief --json`,
   `arc show --json`, and `arc status` expose `scaffold`, `required_sections`,
   and `siblings_mode` when set; `arc brief` text reads print `scaffold: <name>`.
-  `arc journal scaffolds --json` and `--show <name> --json`
-  (`arc-journal-scaffolds/2`) expose each scaffold's `required` and `siblings`
-  metadata.
+  `arc journal scaffolds --show <name>` prints declared `required` and
+  `siblings` metadata before the body when present; `--json` and
+  `--show <name> --json` (`arc-journal-scaffolds/2`) expose them in JSON.
 
   Checked `siblings` blocks declare peer sites in one fenced code block whose
   trimmed info string is `siblings` (backtick or tilde fences, following
@@ -1436,8 +1436,10 @@ RUN A CHANGE
   effective timeout is the minimum across `[probes].timeout` and the brief's
   `timeout_seconds`. Absence never loosens a bound. Without a timeout, a
   budgeted probe uses a ten-times-budget execution limit; a timed-out baseline
-  or final probe exits 1 and never discharges. When neither `[probes]` nor the
-  brief declares a budget or timeout, no bound applies.
+  or final probe exits 1 and never discharges, and a recorded run exceeding or
+  unmeasured under the live effective timeout does not discharge until rerun
+  within it. When neither `[probes]` nor the brief declares a budget or
+  timeout, no bound applies.
 
   Both baseline and final runs are judged under the single gate budget judge
   and busy-host rule (`arc guide gate-costs`); unmeasured runs, including

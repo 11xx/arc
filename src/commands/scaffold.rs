@@ -253,9 +253,10 @@ fn is_fence_close(line: &str, fence: Fence) -> bool {
     rest[len..].iter().all(|b| b.is_ascii_whitespace())
 }
 
-/// Recognize a Markdown ATX heading (`#`..`######` followed by ASCII whitespace
-/// and non-empty text), stripping optional trailing whitespace and closing `#`
-/// sequences preceded by whitespace.
+/// Recognize a Markdown ATX heading (`#`..`######` followed by end of line or
+/// ASCII whitespace), returning the trimmed heading text (`""` for an empty ATX
+/// heading such as `###`, `## `, or `## ###`). Strips an optional closing `#`
+/// sequence preceded by whitespace or occupying the entire remainder.
 fn parse_atx_heading(line: &str) -> Option<&str> {
     let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
     if leading_spaces > 3 {
@@ -267,19 +268,18 @@ fn parse_atx_heading(line: &str) -> Option<&str> {
         return None;
     }
     let after_hashes = &rest[hashes..];
-    if !after_hashes
+    if after_hashes
         .as_bytes()
         .first()
-        .is_some_and(|b| b.is_ascii_whitespace())
+        .is_some_and(|b| !b.is_ascii_whitespace())
     {
         return None;
     }
     let mut text = after_hashes.trim();
     let without_hashes = text.trim_end_matches('#');
     if without_hashes.is_empty() {
-        return None;
-    }
-    if without_hashes.len() < text.len()
+        text = "";
+    } else if without_hashes.len() < text.len()
         && without_hashes
             .as_bytes()
             .last()
@@ -287,45 +287,111 @@ fn parse_atx_heading(line: &str) -> Option<&str> {
     {
         text = without_hashes.trim_end();
     }
-    if text.is_empty() {
-        return None;
-    }
     Some(text)
+}
+
+/// Find the end offset (exclusive) of a CommonMark closing backtick run of
+/// exact length `run_len` starting at or after `start`. Backslashes inside code
+/// spans are literal and never escape closing backticks.
+fn find_closing_backtick_run(bytes: &[u8], start: usize, run_len: usize) -> Option<usize> {
+    let mut j = start;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            let len = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+            if len == run_len {
+                return Some(j + len);
+            }
+            j += len;
+        } else {
+            j += 1;
+        }
+    }
+    None
 }
 
 /// Report whether `line` has non-whitespace text outside HTML comments,
 /// updating `in_comment` across single-line and multi-line `<!-- ... -->`
-/// regions.
-fn line_has_substantive_content(mut rest: &str, in_comment: &mut bool) -> bool {
+/// regions. Recognizes CommonMark inline code spans (exact backtick run
+/// lengths; literal backslashes inside code spans; unmatched runs treated as
+/// literal text) and ASCII punctuation backslash escapes outside code spans so
+/// literal `<!--` sequences inside code spans or escapes count as substantive
+/// content and never enter HTML comment state.
+fn line_has_substantive_content(line: &str, in_comment: &mut bool) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
     let mut has_content = false;
-    while !rest.is_empty() {
+    while i < bytes.len() {
         if *in_comment {
-            match rest.find("-->") {
-                Some(end) => {
+            match line[i..].find("-->") {
+                Some(rel) => {
                     *in_comment = false;
-                    rest = &rest[end + 3..];
+                    i += rel + 3;
                 }
                 None => break,
             }
-        } else {
-            match rest.find("<!--") {
-                Some(start) => {
-                    if !rest[..start].trim().is_empty() {
-                        has_content = true;
-                    }
-                    *in_comment = true;
-                    rest = &rest[start + 4..];
-                }
-                None => {
-                    if !rest.trim().is_empty() {
-                        has_content = true;
-                    }
-                    break;
-                }
-            }
+            continue;
         }
+        if bytes[i] == b'\\' {
+            has_content = true;
+            if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let open_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            has_content = true;
+            if let Some(end) = find_closing_backtick_run(bytes, i + open_len, open_len) {
+                i = end;
+            } else {
+                i += open_len;
+            }
+            continue;
+        }
+        if line[i..].starts_with("<!--") {
+            *in_comment = true;
+            i += 4;
+            continue;
+        }
+        let ch = line[i..].chars().next().expect("valid UTF-8 boundary");
+        if !ch.is_whitespace() {
+            has_content = true;
+        }
+        i += ch.len_utf8();
     }
     has_content
+}
+
+fn is_html_comment_block_start(line: &str) -> bool {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    leading_spaces <= 3 && line[leading_spaces..].starts_with("<!--")
+}
+
+fn is_indented_code_line(line: &str) -> bool {
+    let mut cols = 0;
+    for b in line.bytes() {
+        match b {
+            b' ' => cols += 1,
+            b'\t' => cols += 4 - (cols % 4),
+            _ => break,
+        }
+        if cols >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HtmlCommentState {
+    None,
+    /// CommonMark Type 2 HTML comment block (`^ {0,3}<!--`), which interrupts a
+    /// paragraph and ends at the end of the first line containing `-->`.
+    Block,
+    /// Inline HTML comment opened mid-line inside prose.
+    Inline,
 }
 
 /// Verify that `body` supplies every heading named in `required` (matched
@@ -336,14 +402,20 @@ pub(crate) fn validate_required_sections(body: &str, required: &[String]) -> Res
     if required.is_empty() {
         return Ok(());
     }
+    let lines: Vec<&str> = body
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
     let required_lower: Vec<String> = required.iter().map(|s| s.trim().to_lowercase()).collect();
     let mut seen = vec![false; required.len()];
     let mut substantive = vec![false; required.len()];
     let mut active_indices: Vec<usize> = Vec::new();
     let mut active_fence: Option<Fence> = None;
-    let mut in_html_comment = false;
+    let mut comment_state = HtmlCommentState::None;
+    let mut i = 0;
 
-    for line in body.lines() {
+    while i < lines.len() {
+        let line = lines[i];
         if let Some(fence) = active_fence {
             if is_fence_close(line, fence) {
                 active_fence = None;
@@ -352,36 +424,121 @@ pub(crate) fn validate_required_sections(body: &str, required: &[String]) -> Res
                     substantive[idx] = true;
                 }
             }
+            i += 1;
             continue;
         }
-        if in_html_comment {
-            if line_has_substantive_content(line, &mut in_html_comment) {
-                for &idx in &active_indices {
-                    substantive[idx] = true;
+        match comment_state {
+            HtmlCommentState::Block => {
+                if line.contains("-->") {
+                    comment_state = HtmlCommentState::None;
+                }
+                i += 1;
+                continue;
+            }
+            HtmlCommentState::Inline => {
+                if let Some(end) = line.find("-->") {
+                    comment_state = HtmlCommentState::None;
+                    let tail = &line[end + 3..];
+                    if !tail.trim().is_empty() {
+                        let mut paragraph = String::from(tail);
+                        let mut j = i + 1;
+                        while j < lines.len()
+                            && !lines[j].trim().is_empty()
+                            && !is_html_comment_block_start(lines[j])
+                            && parse_fence_open(lines[j]).is_none()
+                            && parse_atx_heading(lines[j]).is_none()
+                        {
+                            paragraph.push('\n');
+                            paragraph.push_str(lines[j]);
+                            j += 1;
+                        }
+                        let mut in_inline = false;
+                        if line_has_substantive_content(&paragraph, &mut in_inline) {
+                            for &idx in &active_indices {
+                                substantive[idx] = true;
+                            }
+                        }
+                        if in_inline {
+                            comment_state = HtmlCommentState::Inline;
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            HtmlCommentState::None => {}
+        }
+        if line.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        if is_indented_code_line(line) {
+            for &idx in &active_indices {
+                substantive[idx] = true;
+            }
+            i += 1;
+            continue;
+        }
+        if is_html_comment_block_start(line) {
+            if !line.contains("-->") {
+                comment_state = HtmlCommentState::Block;
+            } else {
+                let mut in_inline = false;
+                if line_has_substantive_content(line, &mut in_inline) {
+                    for &idx in &active_indices {
+                        substantive[idx] = true;
+                    }
+                }
+                if in_inline {
+                    comment_state = HtmlCommentState::Inline;
                 }
             }
+            i += 1;
             continue;
         }
         if let Some(fence) = parse_fence_open(line) {
             active_fence = Some(fence);
+            i += 1;
             continue;
         }
         if let Some(heading) = parse_atx_heading(line) {
-            let lower = heading.to_lowercase();
             active_indices.clear();
-            for (idx, req) in required_lower.iter().enumerate() {
-                if *req == lower {
-                    seen[idx] = true;
-                    active_indices.push(idx);
+            if !heading.is_empty() {
+                let lower = heading.to_lowercase();
+                for (idx, req) in required_lower.iter().enumerate() {
+                    if *req == lower {
+                        seen[idx] = true;
+                        active_indices.push(idx);
+                    }
                 }
             }
+            i += 1;
             continue;
         }
-        if line_has_substantive_content(line, &mut in_html_comment) {
+        let mut paragraph = String::from(line);
+        let mut j = i + 1;
+        while j < lines.len()
+            && !lines[j].trim().is_empty()
+            && !is_html_comment_block_start(lines[j])
+            && parse_fence_open(lines[j]).is_none()
+            && parse_atx_heading(lines[j]).is_none()
+        {
+            paragraph.push('\n');
+            paragraph.push_str(lines[j]);
+            j += 1;
+        }
+        let mut in_inline = false;
+        if line_has_substantive_content(&paragraph, &mut in_inline) {
             for &idx in &active_indices {
                 substantive[idx] = true;
             }
         }
+        if in_inline {
+            comment_state = HtmlCommentState::Inline;
+        }
+        i = j;
     }
 
     let mut problems = Vec::new();
@@ -398,17 +555,13 @@ pub(crate) fn validate_required_sections(body: &str, required: &[String]) -> Res
     Ok(())
 }
 
-/// A body recorded through a scaffold template. Any leading `+++` TOML
-/// front-matter is stripped before rendering. The body takes the place of
-/// the template's first `{{body}}` line, so a template can keep sections below
-/// it; a template without one is [`prepended`]. A scaffold with no body
-/// records the template alone, its slot line and the blank line after it
-/// dropped.
+/// A body recorded through a parsed scaffold template body. Callers strip
+/// optional leading `+++` front-matter once via [`parse`]; `filled` renders
+/// `template` verbatim around `{{body}}`. The body takes the place of the
+/// template's first `{{body}}` line, so a template can keep sections below it;
+/// a template without one is [`prepended`]. A scaffold with no body records the
+/// template alone, its slot line and the blank line after it dropped.
 pub(crate) fn filled(template: &str, body: &str) -> String {
-    let template = match split_frontmatter(template) {
-        Ok(Some((_, body_part))) => body_part,
-        _ => template,
-    };
     let Some((before, after)) = split_at_slot(template) else {
         return prepended(template, body);
     };
@@ -576,22 +729,41 @@ mod tests {
     }
 
     #[test]
-    fn filled_strips_leading_frontmatter_before_rendering() {
+    fn filled_renders_parsed_body_without_stripping_second_plus_block() {
         let raw =
             "+++\nrequired = [\"Scope\"]\nsiblings = \"enforce\"\n+++\n\n> rules\n\n{{body}}\n";
+        let parsed = parse(raw).unwrap();
         assert_eq!(
-            filled(raw, "## Scope\nDo the work.\n"),
+            filled(&parsed.body, "## Scope\nDo the work.\n"),
             "> rules\n\n## Scope\nDo the work.\n"
         );
-        let no_slot = "+++\nrequired = [\"Scope\"]\n+++\n\n> rules\n";
+        let no_slot = parse("+++\nrequired = [\"Scope\"]\n+++\n\n> rules\n").unwrap();
         assert_eq!(
-            filled(no_slot, "## Scope\nDo the work.\n"),
+            filled(&no_slot.body, "## Scope\nDo the work.\n"),
             "> rules\n\n## Scope\nDo the work.\n"
         );
-        let frontmatter_only = "+++\nrequired = [\"Scope\"]\n+++\n";
+        let frontmatter_only = parse("+++\nrequired = [\"Scope\"]\n+++\n").unwrap();
         assert_eq!(
-            filled(frontmatter_only, "## Scope\nDo the work.\n"),
+            filled(&frontmatter_only.body, "## Scope\nDo the work.\n"),
             "## Scope\nDo the work.\n"
+        );
+
+        let with_plus_body = "+++\nrequired = [\"Scope\"]\n+++\n\n+++\nRetain this scaffold text.\n+++\n\n{{body}}\n";
+        let parsed_plus = parse(with_plus_body).unwrap();
+        assert_eq!(
+            parsed_plus.body,
+            "+++\nRetain this scaffold text.\n+++\n\n{{body}}\n"
+        );
+        assert_eq!(
+            filled(&parsed_plus.body, "## Scope\nDo the work.\n"),
+            "+++\nRetain this scaffold text.\n+++\n\n## Scope\nDo the work.\n"
+        );
+        assert_eq!(
+            filled(
+                "+++\nRetain this scaffold text.\n+++\n",
+                "## Scope\nDo the work.\n"
+            ),
+            "+++\nRetain this scaffold text.\n+++\n\n## Scope\nDo the work.\n"
         );
     }
 
@@ -721,5 +893,184 @@ Content sits only under child heading.
             .unwrap_err()
             .to_string();
         assert_eq!(err, "missing required section(s): Parent (empty)");
+    }
+
+    #[test]
+    fn parse_atx_heading_recognizes_empty_headings_and_rejects_non_headings() {
+        for empty in [
+            "#",
+            "###",
+            "## ",
+            "## \t ",
+            "## ###",
+            "###   ###   ",
+            "   #",
+            "###### ###",
+        ] {
+            assert_eq!(
+                parse_atx_heading(empty),
+                Some(""),
+                "expected empty ATX heading for {empty:?}"
+            );
+        }
+        for non_heading in ["###notheading", "#hashtag", "####### seven", "    ###"] {
+            assert_eq!(
+                parse_atx_heading(non_heading),
+                None,
+                "expected non-heading for {non_heading:?}"
+            );
+        }
+        assert_eq!(parse_atx_heading("## Scope"), Some("Scope"));
+        assert_eq!(parse_atx_heading("## C#"), Some("C#"));
+        assert_eq!(parse_atx_heading("## C# ##"), Some("C#"));
+        assert_eq!(parse_atx_heading("## foo###"), Some("foo###"));
+    }
+
+    #[test]
+    fn validate_required_sections_rejects_empty_atx_headings_as_section_content() {
+        let required = vec!["Scope".to_string(), "Out of scope".to_string()];
+        for empty_heading in ["###", "## ", "## ###", "###   ###"] {
+            let body = format!("## Scope\n{empty_heading}\n## Out of scope\nNo extras.\n");
+            let err = validate_required_sections(&body, &required)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err, "missing required section(s): Scope (empty)",
+                "empty heading {empty_heading:?} must not satisfy Scope"
+            );
+        }
+
+        // An empty ATX heading closes the prior section so text after it does
+        // not retroactively fill the closed section.
+        let closed_body =
+            "## Scope\n###\nOrphan text under empty heading.\n## Out of scope\nNo extras.\n";
+        let err = validate_required_sections(closed_body, &required)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "missing required section(s): Scope (empty)");
+
+        // Non-headings without whitespace after `#` remain ordinary prose.
+        let prose_body = "## Scope\n###notheading\n## Out of scope\nNo extras.\n";
+        validate_required_sections(prose_body, &required).unwrap();
+    }
+
+    #[test]
+    fn validate_required_sections_ignores_html_comment_openers_in_code_spans_and_escapes() {
+        let required = vec!["Ledger".to_string(), "Scope".to_string()];
+
+        // Single, double, and triple backtick code spans containing `<!--`.
+        let code_span_body = "\
+## Ledger
+Document the `<!--` opener, plus ``<!--`` and ```<!--``` and `` `<!--` ``.
+
+## Scope
+Deliver parser hardening.
+";
+        validate_required_sections(code_span_body, &required).unwrap();
+
+        // Backslash inside a code span is literal and never escapes the closing backtick.
+        let backslash_in_span = "\
+## Ledger
+Code span `foo\\` followed by <!-- real comment -->.
+
+## Scope
+Deliver parser hardening.
+";
+        validate_required_sections(backslash_in_span, &required).unwrap();
+
+        // Backslash escape outside a code span prevents `<!--` from starting a comment.
+        let escaped_opener = "\
+## Ledger
+Document \\<!-- literally.
+
+## Scope
+Deliver parser hardening.
+";
+        validate_required_sections(escaped_opener, &required).unwrap();
+
+        // Escaped backslash before a real code span preserves the code span.
+        let escaped_backslash_before_span = "\
+## Ledger
+Literal backslash before span: \\\\`<!--`.
+
+## Scope
+Deliver parser hardening.
+";
+        validate_required_sections(escaped_backslash_before_span, &required).unwrap();
+
+        // Unmatched double backtick run is literal text; following single-backtick span still matches.
+        let unmatched_then_span = "\
+## Ledger
+Unmatched `` followed by `<!--` span.
+
+## Scope
+Deliver parser hardening.
+";
+        validate_required_sections(unmatched_then_span, &required).unwrap();
+
+        // Escaped backtick before `<!--` leaves `<!--` outside code spans, starting a comment.
+        let escaped_backtick_comment = "\
+## Ledger
+Escaped backtick \\`<!-- starts comment
+## Scope
+Hidden inside comment.
+-->
+";
+        let err = validate_required_sections(escaped_backtick_comment, &required)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "missing required section(s): Scope");
+
+        // Unmatched single backtick before `<!--` leaves `<!--` outside code spans, starting a comment.
+        let unmatched_backtick_comment = "\
+## Ledger
+Unmatched ` <!-- starts comment
+## Scope
+Hidden inside comment.
+-->
+";
+        let err = validate_required_sections(unmatched_backtick_comment, &required)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "missing required section(s): Scope");
+
+        // Backticks inside an actual HTML comment do not count as substantive content.
+        let comment_with_backticks = "\
+## Ledger
+<!-- `still comment only` -->
+
+## Scope
+Deliver parser hardening.
+";
+        let err = validate_required_sections(comment_with_backticks, &required)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "missing required section(s): Ledger (empty)");
+
+        // Genuine multiline inline code span (prose before literal `<!--`) does not hide later headings.
+        let multiline_span = "\
+## Ledger
+Open `foo
+prose <!--
+bar` close.
+
+## Scope
+Deliver parser hardening.
+";
+        validate_required_sections(multiline_span, &required).unwrap();
+
+        // Unmatched backtick in prose MUST NOT pair across a line-start `<!--` Type 2 comment block.
+        let block_comment_after_backtick = "\
+## Ledger
+Prose ending in unmatched `
+<!-- comment with ` backtick
+## Scope
+Hidden inside block comment.
+-->
+";
+        let err = validate_required_sections(block_comment_after_backtick, &required)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "missing required section(s): Scope");
     }
 }
