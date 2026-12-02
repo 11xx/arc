@@ -437,10 +437,12 @@ type Opener = Box<dyn Fn() -> Result<Option<Store>> + Send + Sync>;
 
 /// One project's ledger as a report reads it: opened only when an item is
 /// linked into it, and then read one linked change at a time. A stage is what
-/// the ledger last recorded for the change; nothing here judges the change
-/// live, runs Git, or reads gate declarations.
+/// the ledger last recorded for the change; only integrated proof-required
+/// items with covering acceptance probes load the change's effective probe
+/// bounds so `proved` agrees with `arc status`.
 pub(crate) struct Ledger {
     label: String,
+    repo: Option<PathBuf>,
     opener: Opener,
     store: OnceLock<std::result::Result<Option<Store>, String>>,
     /// Each change's newest dispatch with no recorded end, gathered once
@@ -452,7 +454,7 @@ impl Ledger {
     /// The ledger of the checkout `ctx` stands in.
     pub(crate) fn local(ctx: &Ctx) -> Self {
         let cwd = ctx.cwd.clone();
-        Self::new(&ctx.cwd, move || {
+        Self::new(&ctx.cwd, Some(ctx.cwd.clone()), move || {
             if crate::gitio::toplevel(&cwd).is_err() {
                 return Ok(None);
             }
@@ -464,7 +466,7 @@ impl Ledger {
     /// keeps it.
     pub(crate) fn at(anchor: &Path) -> Self {
         let path = anchor.to_path_buf();
-        Self::new(anchor, move || {
+        Self::new(anchor, Some(anchor.to_path_buf()), move || {
             if !path.is_dir() {
                 return Ok(None);
             }
@@ -478,15 +480,17 @@ impl Ledger {
 
     /// A project with no ledger to read.
     pub(crate) fn none(place: &Path) -> Self {
-        Self::new(place, || Ok(None))
+        Self::new(place, None, || Ok(None))
     }
 
     fn new(
         place: &Path,
+        repo: Option<PathBuf>,
         opener: impl Fn() -> Result<Option<Store>> + Send + Sync + 'static,
     ) -> Self {
         Self {
             label: place.display().to_string(),
+            repo,
             opener: Box::new(opener),
             store: OnceLock::new(),
             dispatches: OnceLock::new(),
@@ -577,7 +581,7 @@ impl Ledger {
         row.stage = recorded_stage(&state, &mut row);
         if row.stage == "integrated" && row.proof_required {
             if let Some((series_file, _)) = proof_item {
-                let probes = proved_by_probes(&state, series_file, &item.id);
+                let probes = self.proved_by_probes(&state, series_file, &item.id);
                 if !probes.is_empty() {
                     row.proved = true;
                     row.proved_by = probes;
@@ -589,87 +593,104 @@ impl Ledger {
         }
         Ok(row)
     }
-}
 
-/// Covering acceptance probes on the shipped (or latest) patchset's bound brief
-/// whose baseline failed at the brief base and final passed at the patchset
-/// head (honoring recorded or brief-declared budgets and rejecting timeouts).
-fn proved_by_probes(state: &ChangeState, series_file: &str, item_id: &str) -> Vec<String> {
-    let patchset = state
-        .closure
-        .as_ref()
-        .and_then(|closure| closure.source_patchset_id.as_deref())
-        .and_then(|id| state.patchsets.iter().find(|p| p.id == id))
-        .or_else(|| state.latest_patchset());
-    let Some(patchset) = patchset else {
-        return Vec::new();
-    };
-    let Some(brief_ref) = patchset.brief_ref.as_ref() else {
-        return Vec::new();
-    };
-    let Some(brief) = state
-        .briefs
-        .iter()
-        .find(|brief| brief.event_id == brief_ref.event_id)
-    else {
-        return Vec::new();
-    };
-    if !crate::status::probe_base_dischargeable(brief.base_revision.as_deref(), &patchset.head) {
-        return Vec::new();
-    }
-    let baseline_revision = brief.base_revision.as_deref().unwrap_or("");
-    let topic = crate::journal::parse_artifact_name(series_file)
-        .map(|(_, topic, _)| topic)
-        .unwrap_or_else(|| series_file.to_string());
-    let entry_budget_ok = |probe: &crate::model::AcceptanceProbe,
-                           entry: &crate::state::VerificationEntry| {
-        match entry.timing.budget_at_run.as_deref() {
-            Some(judgement) => judgement.accepted(),
-            None => probe.budget_ms.is_none_or(|budget_ms| {
-                crate::gate_budget::judge(Some(budget_ms), &[], None, &entry.timing).accepted()
-            }),
-        }
-    };
-    let entry_timeout_ok = |probe: &crate::model::AcceptanceProbe,
-                            entry: &crate::state::VerificationEntry| {
-        let timeout_seconds = match (probe.timeout_seconds, entry.timeout_seconds) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+    /// Covering acceptance probes on the shipped (or latest) patchset's bound
+    /// brief whose baseline failed at the brief base and final passed at the
+    /// patchset head under the change's live effective probe bounds.
+    fn proved_by_probes(
+        &self,
+        state: &ChangeState,
+        series_file: &str,
+        item_id: &str,
+    ) -> Vec<String> {
+        let patchset = state
+            .closure
+            .as_ref()
+            .and_then(|closure| closure.source_patchset_id.as_deref())
+            .and_then(|id| state.patchsets.iter().find(|p| p.id == id))
+            .or_else(|| state.latest_patchset());
+        let Some(patchset) = patchset else {
+            return Vec::new();
         };
-        crate::status::probe_timeout_failure(entry.timed_out, entry.timing.run_ms, timeout_seconds)
-            .is_none()
-    };
-    brief
-        .acceptance_probes
-        .iter()
-        .filter(|probe| {
-            if !crate::status::probe_covers_item(&probe.items, series_file, &topic, item_id) {
-                return false;
-            }
-            let latest_for = |phase, revision: &str| {
-                state.verifications.iter().rev().find(|entry| {
-                    entry.revision == revision
-                        && entry.probe.as_ref().is_some_and(|evidence| {
-                            evidence.brief_event_id == brief.event_id
-                                && evidence.name == probe.name
-                                && evidence.phase == phase
-                        })
-                })
-            };
-            let baseline = latest_for(crate::model::ProbePhase::Baseline, baseline_revision);
-            let final_ev = latest_for(crate::model::ProbePhase::Final, &patchset.head);
-            baseline.is_some_and(|entry| {
-                entry.result == crate::model::VerifyResult::Fail
-                    && entry_timeout_ok(probe, entry)
-                    && entry_budget_ok(probe, entry)
-            }) && final_ev.is_some_and(|entry| {
-                entry.result == crate::model::VerifyResult::Pass
-                    && entry_timeout_ok(probe, entry)
-                    && entry_budget_ok(probe, entry)
+        let Some(brief_ref) = patchset.brief_ref.as_ref() else {
+            return Vec::new();
+        };
+        let Some(brief) = state
+            .briefs
+            .iter()
+            .find(|brief| brief.event_id == brief_ref.event_id)
+        else {
+            return Vec::new();
+        };
+        if !crate::status::probe_base_dischargeable(brief.base_revision.as_deref(), &patchset.head)
+        {
+            return Vec::new();
+        }
+        let baseline_revision = brief.base_revision.as_deref().unwrap_or("");
+        let topic = crate::journal::parse_artifact_name(series_file)
+            .map(|(_, topic, _)| topic)
+            .unwrap_or_else(|| series_file.to_string());
+        let covering: Vec<&crate::model::AcceptanceProbe> = brief
+            .acceptance_probes
+            .iter()
+            .filter(|probe| {
+                crate::status::probe_covers_item(&probe.items, series_file, &topic, item_id)
             })
-        })
-        .map(|probe| probe.name.clone())
-        .collect()
+            .collect();
+        if covering.is_empty() {
+            return Vec::new();
+        }
+        let Some(repo) = self.repo.as_deref() else {
+            return Vec::new();
+        };
+        let Ok(declarations) = crate::declarations::for_change(repo, state) else {
+            return Vec::new();
+        };
+        let gates = &declarations.gates;
+        let entry_ok = |probe: &crate::model::AcceptanceProbe,
+                        entry: &crate::state::VerificationEntry| {
+            let bounds = gates.effective_probe_bounds(probe);
+            let budget_ok = bounds.budget_ms.is_none_or(|_| {
+                crate::gate_budget::judge(
+                    bounds.budget_ms,
+                    &bounds.budget_sources,
+                    None,
+                    &entry.timing,
+                )
+                .accepted()
+            });
+            let timeout_ok = crate::status::probe_timeout_failure(
+                entry.timed_out,
+                entry.timing.run_ms,
+                bounds.timeout_seconds,
+            )
+            .is_none();
+            budget_ok && timeout_ok
+        };
+        covering
+            .into_iter()
+            .filter(|probe| {
+                let latest_for = |phase, revision: &str| {
+                    state.verifications.iter().rev().find(|entry| {
+                        entry.revision == revision
+                            && entry.probe.as_ref().is_some_and(|evidence| {
+                                evidence.brief_event_id == brief.event_id
+                                    && evidence.name == probe.name
+                                    && evidence.phase == phase
+                            })
+                    })
+                };
+                let baseline = latest_for(crate::model::ProbePhase::Baseline, baseline_revision);
+                let final_ev = latest_for(crate::model::ProbePhase::Final, &patchset.head);
+                baseline.is_some_and(|entry| {
+                    entry.result == crate::model::VerifyResult::Fail && entry_ok(probe, entry)
+                }) && final_ev.is_some_and(|entry| {
+                    entry.result == crate::model::VerifyResult::Pass && entry_ok(probe, entry)
+                })
+            })
+            .map(|probe| probe.name.clone())
+            .collect()
+    }
 }
 
 /// Each change's newest dispatch that no recorded end closes, in the order

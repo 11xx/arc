@@ -484,16 +484,6 @@ pub(crate) fn validate_required_sections(body: &str, required: &[String]) -> Res
         if is_html_comment_block_start(line) {
             if !line.contains("-->") {
                 comment_state = HtmlCommentState::Block;
-            } else {
-                let mut in_inline = false;
-                if line_has_substantive_content(line, &mut in_inline) {
-                    for &idx in &active_indices {
-                        substantive[idx] = true;
-                    }
-                }
-                if in_inline {
-                    comment_state = HtmlCommentState::Inline;
-                }
             }
             i += 1;
             continue;
@@ -880,7 +870,7 @@ commented out
         let required = vec!["C#".to_string(), "Notes".to_string(), "Parent".to_string()];
         let body = "\
 ## C#
-<!-- lead comment --> Actual content.
+Lead <!-- inline comment --> actual content.
 
 ## Notes ##
 Real note <!-- trailing comment -->
@@ -1072,5 +1062,29 @@ Hidden inside block comment.
             .unwrap_err()
             .to_string();
         assert_eq!(err, "missing required section(s): Scope");
+
+        // A Type 2 HTML comment block that closes on its opening line ends at
+        // the end of that line: a trailing `<!--` on the same line does not
+        // open a new block, and trailing text on that line is part of the HTML
+        // block rather than substantive Markdown content.
+        let same_line_block_then_prose = "\
+## Ledger
+<!-- closed --> <!--
+Real ledger text.
+## Scope
+Run tests.
+";
+        validate_required_sections(same_line_block_then_prose, &required).unwrap();
+
+        let same_line_block_with_tail_only = "\
+## Ledger
+<!-- closed --> stray
+## Scope
+Run tests.
+";
+        let err = validate_required_sections(same_line_block_with_tail_only, &required)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "missing required section(s): Ledger (empty)");
     }
 }

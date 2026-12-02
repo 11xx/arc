@@ -1497,6 +1497,42 @@ Run tests.
         plus_body.contains("## Scope\nKeep literal plus delimiters.\n"),
         "{plus_body}"
     );
+
+    // A Type 2 HTML comment block that closes on its opening line ends at the
+    // end of that line: trailing `<!--` on the same line must not hide later
+    // lines, and trailing text on that line must not satisfy an empty section.
+    fs::write(
+        repo.root.join(".arc/templates/two-sec.md"),
+        "+++\nrequired = [\"Scope\", \"Acceptance\"]\n+++\n\n{{body}}\n",
+    )
+    .unwrap();
+    begin(&repo, "same-line-html-block");
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            "same-line-html-block",
+            "--scaffold",
+            "two-sec",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("## Scope\n<!-- closed --> stray\n## Acceptance\nRun tests.\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("Scope (empty)"));
+
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            "same-line-html-block",
+            "--scaffold",
+            "two-sec",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("## Scope\n<!-- closed --> <!--\nReal scope.\n## Acceptance\nRun tests.\n")
+        .assert()
+        .success();
 }
 
 #[test]

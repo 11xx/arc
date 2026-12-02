@@ -4172,3 +4172,109 @@ fn begin_item_fails_non_zero_with_recovery_guidance_when_link_batch_cannot_write
     let st_closed = json_stdout(repo.arc(&repo.root).args(["status", failed_change_id]));
     assert_eq!(st_closed["state"], "closed");
 }
+
+#[test]
+fn progress_invalidates_integrated_probe_proof_when_live_policy_tightens_timeout_or_budget() {
+    let repo = Repo::new();
+    let req = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "live-bounds",
+        "--title",
+        "Live Bounds",
+        "--proof",
+        "required",
+        "--item",
+        "Deliver marker",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "marker-fix",
+        "--no-worktree",
+        "--item",
+        "live-bounds:i1",
+    ])));
+    // Baseline fails after >1s (~1.15s); final passes quickly once `marker.txt` exists.
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &change_id,
+                "--body-file",
+                "-",
+                "--probe",
+                "marker=sh -c 'test -f marker.txt || { sleep 1.15; exit 1; }'",
+                "--for",
+                "marker=live-bounds:i1",
+            ])
+            .write_stdin("Add marker file\n"),
+    );
+    repo.arc(&repo.root)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "marker",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .success();
+    repo.commit(&repo.root, "marker.txt", "ok\n", "feat: add marker");
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    repo.arc(&repo.root)
+        .args(["verify", &change_id, "--probe", "marker"])
+        .assert()
+        .success();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+    stdout(repo.arc(&repo.root).args(["integrate", &change_id]));
+
+    let before_policy = report(&repo, &repo.root, &[&req]);
+    let before_item = &series(&before_policy, &req)["items"][0];
+    assert_eq!(before_item["stage"], "integrated");
+    assert_eq!(before_item["proved"], true);
+    assert_eq!(before_item["proved_by"], serde_json::json!(["marker"]));
+
+    // Tighten live operator probe timeout below the recorded baseline duration.
+    let operator_policy = repo.root.join(".git/arc/operator-policy.toml");
+    fs::create_dir_all(operator_policy.parent().unwrap()).unwrap();
+    fs::write(&operator_policy, "[probes]\ntimeout = \"1s\"\n").unwrap();
+
+    let st_timeout = json_stdout(repo.arc(&repo.root).args(["status", &change_id]));
+    assert_eq!(st_timeout["probes"][0]["timeout_seconds"], 1);
+    assert_eq!(st_timeout["probes"][0]["discriminating_at_head"], false);
+
+    let after_timeout = report(&repo, &repo.root, &[&req]);
+    let timeout_item = &series(&after_timeout, &req)["items"][0];
+    assert_eq!(timeout_item["stage"], "integrated");
+    assert!(timeout_item.get("proved").is_none(), "{timeout_item}");
+    assert!(timeout_item.get("proved_by").is_none(), "{timeout_item}");
+    let timeout_text = progress(&repo, &repo.root, &[&req]);
+    assert!(!timeout_text.contains("proved by marker"), "{timeout_text}");
+
+    // Tightening live operator probe budget below the recorded baseline duration
+    // likewise invalidates `proved` in lockstep with `arc status`.
+    fs::write(&operator_policy, "[probes]\nbudget = \"1s\"\n").unwrap();
+    let st_budget = json_stdout(repo.arc(&repo.root).args(["status", &change_id]));
+    assert_eq!(st_budget["probes"][0]["discriminating_at_head"], false);
+    let after_budget = report(&repo, &repo.root, &[&req]);
+    let budget_item = &series(&after_budget, &req)["items"][0];
+    assert_eq!(budget_item["stage"], "integrated");
+    assert!(budget_item.get("proved").is_none(), "{budget_item}");
+    assert!(budget_item.get("proved_by").is_none(), "{budget_item}");
+
+    // Loosening policy above the recorded baseline duration restores proof.
+    fs::write(&operator_policy, "[probes]\ntimeout = \"5s\"\n").unwrap();
+    let restored = report(&repo, &repo.root, &[&req]);
+    let restored_item = &series(&restored, &req)["items"][0];
+    assert_eq!(restored_item["proved"], true);
+    assert_eq!(restored_item["proved_by"], serde_json::json!(["marker"]));
+}
