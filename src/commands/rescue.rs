@@ -385,7 +385,7 @@ fn render(output: &RescueOutput<'_>) {
                     "  - `{}`: `{}`{}",
                     probe.name,
                     probe.command,
-                    probe.bounds_suffix()
+                    probe.display_suffix()
                 );
             }
             println!();

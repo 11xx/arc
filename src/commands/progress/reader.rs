@@ -118,6 +118,17 @@ pub(crate) struct ItemRow {
     /// Origin item when this item arrived via transfer from another series.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) transferred_from: Option<series::ItemRef>,
+    /// Whether this standing item requires a covering, discriminating acceptance
+    /// probe before its linked change can integrate.
+    #[serde(skip_serializing_if = "is_false")]
+    pub(crate) proof_required: bool,
+    /// Whether an integrated proof-required item was proved by at least one
+    /// covering discriminating probe on the shipped patchset's bound brief.
+    #[serde(skip_serializing_if = "is_false")]
+    pub(crate) proved: bool,
+    /// Names of covering probes on the shipped brief that proved this item.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) proved_by: Vec<String>,
 }
 
 /// One unsatisfied prerequisite or wave barrier blocking an item.
@@ -228,6 +239,10 @@ fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl ItemRow {
     /// The item as its series leaves it, before any ledger is read.
     pub(crate) fn of(item: &series::Item) -> Self {
@@ -266,6 +281,9 @@ impl ItemRow {
             split_into: item.split_into.clone(),
             transferred_to: item.transferred_to.clone(),
             transferred_from: item.transferred_from.clone(),
+            proof_required: false,
+            proved: false,
+            proved_by: Vec::new(),
         }
     }
 
@@ -346,6 +364,8 @@ pub(crate) struct SeriesReport {
     pub(crate) retired: Option<series::Retirement>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) gated_waves: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) proof: Option<series::ProofMode>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) waves: Vec<series::Wave>,
     pub(crate) related: Vec<Relation>,
@@ -525,8 +545,15 @@ impl Ledger {
 
     /// The item as this ledger leaves it. An unlinked item's stage is what
     /// the series recorded; a linked one's is what the change last recorded.
-    pub(crate) fn row(&self, item: &series::Item, now: DateTime<Utc>) -> Result<ItemRow> {
+    pub(crate) fn row(
+        &self,
+        item: &series::Item,
+        proof_item: Option<(&str, bool)>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemRow> {
         let mut row = ItemRow::of(item);
+        let proof_required = proof_item.is_some_and(|(_, required)| item.stands() && required);
+        row.proof_required = proof_required;
         let Some(change) = item.change.as_deref() else {
             return Ok(row);
         };
@@ -548,11 +575,92 @@ impl Ledger {
                 .then(|| format!("{} via {}", claim.owner.actor, claim.owner.harness))
         });
         row.stage = recorded_stage(&state, &mut row);
+        if row.stage == "integrated" && row.proof_required {
+            if let Some((series_file, _)) = proof_item {
+                let probes = proved_by_probes(&state, series_file, &item.id);
+                if !probes.is_empty() {
+                    row.proved = true;
+                    row.proved_by = probes;
+                }
+            }
+        }
         if row.in_flight() {
             row.dispatch = self.open_dispatch(change)?;
         }
         Ok(row)
     }
+}
+
+/// Covering acceptance probes on the shipped (or latest) patchset's bound brief
+/// whose baseline failed at the brief base and final passed at the patchset
+/// head (honoring recorded or brief-declared budgets and rejecting timeouts).
+fn proved_by_probes(state: &ChangeState, series_file: &str, item_id: &str) -> Vec<String> {
+    let patchset = state
+        .closure
+        .as_ref()
+        .and_then(|closure| closure.source_patchset_id.as_deref())
+        .and_then(|id| state.patchsets.iter().find(|p| p.id == id))
+        .or_else(|| state.latest_patchset());
+    let Some(patchset) = patchset else {
+        return Vec::new();
+    };
+    let Some(brief_ref) = patchset.brief_ref.as_ref() else {
+        return Vec::new();
+    };
+    let Some(brief) = state
+        .briefs
+        .iter()
+        .find(|brief| brief.event_id == brief_ref.event_id)
+    else {
+        return Vec::new();
+    };
+    if !crate::status::probe_base_dischargeable(brief.base_revision.as_deref(), &patchset.head) {
+        return Vec::new();
+    }
+    let baseline_revision = brief.base_revision.as_deref().unwrap_or("");
+    let topic = crate::journal::parse_artifact_name(series_file)
+        .map(|(_, topic, _)| topic)
+        .unwrap_or_else(|| series_file.to_string());
+    let entry_budget_ok = |probe: &crate::model::AcceptanceProbe,
+                           entry: &crate::state::VerificationEntry| {
+        match entry.timing.budget_at_run.as_deref() {
+            Some(judgement) => judgement.accepted(),
+            None => probe.budget_ms.is_none_or(|budget_ms| {
+                crate::gate_budget::judge(Some(budget_ms), &[], None, &entry.timing).accepted()
+            }),
+        }
+    };
+    brief
+        .acceptance_probes
+        .iter()
+        .filter(|probe| {
+            if !crate::status::probe_covers_item(&probe.items, series_file, &topic, item_id) {
+                return false;
+            }
+            let latest_for = |phase, revision: &str| {
+                state.verifications.iter().rev().find(|entry| {
+                    entry.revision == revision
+                        && entry.probe.as_ref().is_some_and(|evidence| {
+                            evidence.brief_event_id == brief.event_id
+                                && evidence.name == probe.name
+                                && evidence.phase == phase
+                        })
+                })
+            };
+            let baseline = latest_for(crate::model::ProbePhase::Baseline, baseline_revision);
+            let final_ev = latest_for(crate::model::ProbePhase::Final, &patchset.head);
+            baseline.is_some_and(|entry| {
+                entry.result == crate::model::VerifyResult::Fail
+                    && !entry.timed_out
+                    && entry_budget_ok(probe, entry)
+            }) && final_ev.is_some_and(|entry| {
+                entry.result == crate::model::VerifyResult::Pass
+                    && !entry.timed_out
+                    && entry_budget_ok(probe, entry)
+            })
+        })
+        .map(|probe| probe.name.clone())
+        .collect()
 }
 
 /// Each change's newest dispatch that no recorded end closes, in the order
@@ -944,18 +1052,26 @@ impl<'a> Reader<'a> {
     /// One item, read from the ledger that holds its change. A change of
     /// another project whose ledger is not registered or cannot be read is
     /// `unknown` and fails nothing.
-    pub(crate) fn row(&self, series_file: &str, item: &series::Item) -> Result<ItemRow> {
+    pub(crate) fn row(&self, series: &Series, item: &series::Item) -> Result<ItemRow> {
+        let series_file = series.file.as_str();
+        let proof_required = item.stands() && series.item_requires_proof(item);
         let foreign = self.foreign_slug(item.project.as_deref());
         let mut row = match foreign {
-            None => self.home.row(item, self.now)?,
+            None => self
+                .home
+                .row(item, Some((series_file, proof_required)), self.now)?,
             Some(slug) => match self
                 .registry
                 .get(slug)
-                .map(|project| project.ledger.row(item, self.now))
+                .map(|project| project.ledger.row(item, None, self.now))
             {
-                Some(Ok(row)) => row,
+                Some(Ok(mut row)) => {
+                    row.proof_required = proof_required;
+                    row
+                }
                 _ => {
                     let mut row = ItemRow::of(item);
+                    row.proof_required = proof_required;
                     if item.stands() {
                         row.stage = "unknown";
                     }
@@ -1003,7 +1119,7 @@ impl<'a> Reader<'a> {
         let mut rows: Vec<ItemRow> = series
             .items
             .iter()
-            .map(|item| self.row(&series.file, item))
+            .map(|item| self.row(series, item))
             .collect::<Result<Vec<_>>>()?;
         self.apply_readiness(series, &mut rows);
         Ok(rows)
@@ -1358,14 +1474,14 @@ impl<'a> Reader<'a> {
             None => self.foreign_slug(item.project.as_deref()),
         };
         match foreign {
-            None => match home.row(item, self.now) {
+            None => match home.row(item, None, self.now) {
                 Ok(row) => row.stage,
                 Err(_) => "unknown",
             },
             Some(slug) => match self
                 .registry
                 .get(slug)
-                .map(|project| project.ledger.row(item, self.now))
+                .map(|project| project.ledger.row(item, None, self.now))
             {
                 Some(Ok(row)) => row.stage,
                 _ if item.stands() => "unknown",
@@ -1502,6 +1618,7 @@ pub(crate) fn series_report(
         started_at: series.started_at.clone(),
         retired: series.retired.clone(),
         gated_waves: series.gated_waves,
+        proof: (series.proof == series::ProofMode::Required).then_some(series.proof),
         waves: series.waves.clone(),
         related: relations,
         counts: counts(series, &rows),

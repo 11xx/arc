@@ -449,12 +449,13 @@ enum Cmd {
         /// given --journal-ref
         #[arg(long = "from-journal")]
         from_journal: Option<String>,
-        /// Link the opened change to an item of a progress series,
-        /// `<series>:<item>` (see `arc progress link`). Checked from the
-        /// journal before anything is written, the ledger included; an item
-        /// linked to an open or integrated change is refused
-        #[arg(long, value_name = "SERIES:ITEM")]
-        item: Option<String>,
+        /// Link the opened change to one or more items of progress series,
+        /// `<series>:<item>` (repeatable; see `arc progress link`). Checked
+        /// from the journal before anything is written, the ledger included;
+        /// duplicate targets or any item linked to an open or integrated
+        /// change are refused
+        #[arg(long = "item", value_name = "SERIES:ITEM")]
+        items: Vec<String>,
         /// Open by promoting a fork's work onto a new branch, recording the
         /// fork slug and the source base, head, and tree. Recovery adoption
         /// requires an explicit --base. The fork keeps its
@@ -966,8 +967,9 @@ enum Cmd {
         plan_slice: Option<String>,
         /// Named acceptance probes bound to this brief: a JSON array inline, a
         /// path to one, or '-' for stdin. Entries require `name` and `command`
-        /// and accept optional `budget` / `budget_ms` and `timeout` /
-        /// `timeout_seconds`. Replaces the complete probe array; without a body
+        /// and accept optional `budget` / `budget_ms`, `timeout` /
+        /// `timeout_seconds`, and `items` (`["<series>:<item>", ...]` in this
+        /// project's journal). Replaces the complete probe array; without a body
         /// or scaffold, preserves the preceding contract
         #[arg(long)]
         probes_json: Option<String>,
@@ -994,6 +996,17 @@ enum Cmd {
         /// the preceding contract
         #[arg(long, conflicts_with = "probes_json", value_name = "NAME=DURATION")]
         probe_timeout: Vec<String>,
+        /// Bind a named probe to a standing progress series item in this
+        /// project's journal (repeatable `[PROBE=]SERIES:ITEM`; omit `PROBE=`
+        /// when exactly one `--probe` is passed in the same call). Mutually
+        /// exclusive with --probes-json. Without a body or scaffold, preserves
+        /// the preceding contract
+        #[arg(
+            long = "for",
+            conflicts_with = "probes_json",
+            value_name = "[PROBE=]SERIES:ITEM"
+        )]
+        probe_for: Vec<String>,
         /// Earlier ledger fact that caused this version (repeatable):
         /// finding:<id>, verdict:<event> naming a changes-requested verdict,
         /// blocked-on:<event>, or forge:<observation>:<generation>, each on this change.
@@ -3745,14 +3758,16 @@ enum Cmd {
     /// creation). Triage with `arc journal transition` or `arc journal consume
     /// --outcome discarded`.
     Feedback(commands::feedback::FeedbackArgs),
-    /// Where each series of work stands: its items, their stages, and what
-    /// waits on a person. Read on request; nothing else prints it.
+    /// Where each series of work stands: its items, their stages, proof
+    /// status, and what waits on a person.
     ///
     /// A series is a `progress` journal artifact whose items are journal
     /// events, one per edit. A linked item's stage is what its change's
     /// events in the ledger holding it record, this project's or another
-    /// registered project's; `arc status` is the live reading. Without an
-    /// argument, every series not
+    /// registered project's; `arc status` is the live reading. Multiple items
+    /// may link to one change, and opt-in `proof = required` items block
+    /// local readiness until covered by a discriminating brief probe. Without
+    /// an argument, every series not
     /// retired, each in full, then each related series of another project in
     /// compact form. The default is a view for a person, painted when
     /// standard output is a terminal; `--plain` prints every recorded fact
@@ -7292,7 +7307,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             blocked_by,
             tag,
             from_journal,
-            item,
+            items,
             from_fork,
             dangerous,
             iterating,
@@ -7312,7 +7327,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 blocked_by,
                 tag,
                 from_journal,
-                item,
+                items,
                 from_fork,
                 dangerous,
                 iterating,
@@ -7552,6 +7567,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             withdraw_probe,
             probe_budget,
             probe_timeout,
+            probe_for,
             caused_by,
             cause_note,
             must_read,
@@ -7574,6 +7590,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 withdraw_probe,
                 probe_budget,
                 probe_timeout,
+                probe_for,
                 caused_by,
                 cause_note,
                 must_read,
@@ -9618,6 +9635,7 @@ mod tests {
             "progress reopen",
             "progress link",
             "progress unlink",
+            "progress proof",
             "progress source",
             "progress unsource",
             "progress waves add",

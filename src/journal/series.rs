@@ -29,6 +29,31 @@ pub(crate) const KIND: &str = "progress";
 /// Artifact kinds an item may record as its originating source (`--from`).
 pub(crate) const SOURCE_KINDS: [&str; 4] = ["todo", "feature-request", "plan", "handoff"];
 
+/// Whether standing items in a progress series require a covering,
+/// discriminating acceptance probe before their linked change can integrate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProofMode {
+    Required,
+    #[default]
+    None,
+}
+
+impl ProofMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ProofMode::Required => "required",
+            ProofMode::None => "none",
+        }
+    }
+}
+
+impl std::fmt::Display for ProofMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Fields only progress-series events carry, flattened into the journal
 /// event. Every one is optional, so every event written without them remains
 /// valid input.
@@ -37,6 +62,10 @@ pub(crate) struct SeriesFields {
     /// On the `note` event that started a series: the plan it follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     follows: Option<String>,
+    /// Opt-in proof enforcement mode on a series `note` event, `series-proof`,
+    /// `item-added`, or `item-proof` event. Absent means inherited or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<ProofMode>,
     /// The item an `item-*` event acts on, by its id within the series.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     item: Option<String>,
@@ -340,11 +369,13 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
         && fields.transfer_key.is_none()
         && fields.transfer_target.is_none()
         && fields.transfer_target_digest.is_none();
-    let bare = no_link_or_wait
+    let no_proof = fields.proof.is_none();
+    let bare_without_proof = no_link_or_wait
         && no_wave_or_dep
         && no_transfer
         && fields.item_source.is_none()
         && fields.resolved_by.is_none();
+    let bare = bare_without_proof && no_proof;
     if !on_series {
         return false;
     }
@@ -386,6 +417,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && placements.is_empty()
                 && no_link_or_wait
                 && no_wave_or_dep
+                && no_proof
                 && fields.item_source.is_none()
                 && fields.resolved_by.is_none()
                 && fields.transferred_to.is_none()
@@ -406,6 +438,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && placements.is_empty()
                 && no_link_or_wait
                 && no_wave_or_dep
+                && no_proof
                 && fields.item_source.is_none()
                 && fields.resolved_by.is_none()
                 && fields.transferred_from.is_none()
@@ -421,6 +454,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && no_link_or_wait
                 && no_wave_or_dep
                 && no_transfer
+                && no_proof
                 && fields.item_source.is_none()
                 && fields.resolved_by.as_ref().is_none_or(valid_resolved_by)
         }
@@ -437,6 +471,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && no_link_or_wait
                 && no_wave_or_dep
                 && no_transfer
+                && no_proof
                 && fields.resolved_by.is_none()
                 && fields.item_source.as_ref().is_some_and(valid_item_source)
         }
@@ -446,6 +481,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && placements.is_empty()
                 && no_link_or_wait
                 && no_transfer
+                && no_proof
                 && fields.item_source.is_none()
                 && fields.resolved_by.is_none()
                 && fields.wave_title.is_none()
@@ -461,6 +497,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && placements.is_empty()
                 && no_link_or_wait
                 && no_transfer
+                && no_proof
                 && fields.item_source.is_none()
                 && fields.resolved_by.is_none()
                 && fields.wave.is_none()
@@ -475,6 +512,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && placements.is_empty()
                 && no_link_or_wait
                 && no_transfer
+                && no_proof
                 && fields.item_source.is_none()
                 && fields.resolved_by.is_none()
                 && fields.depends_on.is_none()
@@ -488,6 +526,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && placements.is_empty()
                 && no_link_or_wait
                 && no_transfer
+                && no_proof
                 && fields.item_source.is_none()
                 && fields.resolved_by.is_none()
                 && fields.depends_on.is_none()
@@ -501,6 +540,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && placements.is_empty()
                 && no_link_or_wait
                 && no_transfer
+                && no_proof
                 && fields.item_source.is_none()
                 && fields.resolved_by.is_none()
                 && fields.depends_on.is_none()
@@ -515,6 +555,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && placements.is_empty()
                 && no_link_or_wait
                 && no_transfer
+                && no_proof
                 && fields.item_source.is_none()
                 && fields.resolved_by.is_none()
                 && fields.depends_on.is_none()
@@ -534,6 +575,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && fields.resolved_by.is_none()
                 && no_wave_or_dep
                 && no_transfer
+                && no_proof
                 && fields.related.is_none()
         }
         "item-waiting" => {
@@ -547,6 +589,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && fields.resolved_by.is_none()
                 && no_wave_or_dep
                 && no_transfer
+                && no_proof
                 && fields.related.is_none()
                 && fields.waits_on.as_ref().is_some_and(|wait| {
                     bare_artifact_kind(&wait.file).is_some() && single_line(&wait.question)
@@ -572,8 +615,23 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && fields.wave_gated.is_none()
                 && fields.depends_on.is_none()
                 && no_transfer
+                && no_proof
                 && fields.wave.as_deref().is_none_or(valid_wave_id)
                 && fields.related.is_none()
+        }
+        "series-proof" => {
+            fields.item.is_none()
+                && event.note.is_none()
+                && placements.is_empty()
+                && bare_without_proof
+                && fields.proof.is_some()
+        }
+        "item-proof" => {
+            names_item
+                && event.note.is_none()
+                && placements.is_empty()
+                && bare_without_proof
+                && fields.proof.is_some()
         }
         "series-related" | "series-unrelated" => {
             fields.item.is_none()
@@ -586,6 +644,7 @@ pub(super) fn well_formed(event: &JournalEvent) -> bool {
                 && fields.resolved_by.is_none()
                 && no_wave_or_dep
                 && no_transfer
+                && no_proof
                 && fields.related.as_ref().is_some_and(|related| {
                     single_line(&related.project) && is_series_file(&related.file)
                 })
@@ -699,6 +758,14 @@ pub(super) fn event_message(event: &JournalEvent) -> String {
                 .as_ref()
                 .map_or_else(String::new, ToString::to_string)
         ),
+        "series-proof" => format!(
+            "set series proof mode of {file} to {}",
+            fields.proof.map_or("", ProofMode::as_str)
+        ),
+        "item-proof" => format!(
+            "set proof mode of item {item} of {file} to {}",
+            fields.proof.map_or("", ProofMode::as_str)
+        ),
         "series-related" | "series-unrelated" => {
             let related = fields.related.as_ref();
             format!(
@@ -775,6 +842,8 @@ pub(crate) struct Item {
     /// Durable digest of the intended destination journal directory and series
     /// creation event for an in-flight transfer.
     pub(crate) pending_transfer_target_digest: Option<String>,
+    /// Optional per-item override of the series proof requirement.
+    pub(crate) proof: Option<ProofMode>,
     initial: bool,
 }
 
@@ -814,6 +883,8 @@ pub(crate) struct Series {
     pub(crate) retired: Option<Retirement>,
     /// Whether waves declared on this series act as barriers by default.
     pub(crate) gated_waves: bool,
+    /// Series-level default proof requirement for standing items.
+    pub(crate) proof: ProofMode,
     /// Ordered waves declared on this series.
     pub(crate) waves: Vec<Wave>,
     pub(crate) items: Vec<Item>,
@@ -859,6 +930,18 @@ impl Series {
 
     pub(crate) fn item(&self, id: &str) -> Option<&Item> {
         self.items.iter().find(|item| item.id == id)
+    }
+
+    /// Effective proof mode for an item: its per-item override if declared,
+    /// otherwise the series default.
+    pub(crate) fn effective_proof(&self, item: &Item) -> ProofMode {
+        item.proof.unwrap_or(self.proof)
+    }
+
+    /// Whether an item requires a covering, discriminating acceptance probe
+    /// before its linked change can integrate.
+    pub(crate) fn item_requires_proof(&self, item: &Item) -> bool {
+        self.effective_proof(item) == ProofMode::Required
     }
 
     pub(crate) fn wave(&self, id: &str) -> Option<&Wave> {
@@ -951,6 +1034,7 @@ pub(crate) fn replay(events: &[JournalEvent], file: &str) -> Option<Series> {
                 started_at: Some(event.ts.clone()),
                 retired: None,
                 gated_waves: event.series.gated_waves,
+                proof: event.series.proof.unwrap_or(ProofMode::None),
                 waves: Vec::new(),
                 items: Vec::new(),
                 related: Vec::new(),
@@ -1041,6 +1125,7 @@ pub(crate) fn replay(events: &[JournalEvent], file: &str) -> Option<Series> {
                     pending_transfer_key: None,
                     pending_transfer_target: None,
                     pending_transfer_target_digest: None,
+                    proof: fields.proof,
                     initial: fields.initial,
                 };
                 place(
@@ -1079,6 +1164,7 @@ pub(crate) fn replay(events: &[JournalEvent], file: &str) -> Option<Series> {
                     .collect();
                 let original = &mut current.items[index];
                 let inherited_wave = fields.wave.clone().or_else(|| original.wave.clone());
+                let inherited_proof = original.proof;
                 original.state = ItemState::Split;
                 original.note = event.note.clone();
                 original.state_at = at.clone();
@@ -1106,9 +1192,15 @@ pub(crate) fn replay(events: &[JournalEvent], file: &str) -> Option<Series> {
                             pending_transfer_key: None,
                             pending_transfer_target: None,
                             pending_transfer_target_digest: None,
+                            proof: inherited_proof,
                             initial: false,
                         },
                     );
+                }
+            }
+            "series-proof" => {
+                if let Some(mode) = fields.proof {
+                    current.proof = mode;
                 }
             }
             "series-related" => {
@@ -1228,6 +1320,11 @@ pub(crate) fn replay(events: &[JournalEvent], file: &str) -> Option<Series> {
                     }
                     "item-waiting" => item.waits_on = fields.waits_on.clone(),
                     "item-unwaited" => item.waits_on = None,
+                    "item-proof" => {
+                        if let Some(mode) = fields.proof {
+                            item.proof = Some(mode);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1599,6 +1696,7 @@ pub(crate) fn start(
     gated_waves: bool,
     waves: &[WaveSpec],
     item_waves: &BTreeMap<usize, String>,
+    proof: Option<ProofMode>,
 ) -> Result<String> {
     if !valid_topic(topic) {
         bail!("topic {topic:?} is not kebab-case-safe (use lowercase a-z, 0-9, single hyphens)");
@@ -1673,6 +1771,7 @@ pub(crate) fn start(
     note.title = Some(title);
     note.series.follows = follows.map(str::to_string);
     note.series.gated_waves = gated_waves;
+    note.series.proof = proof.filter(|mode| *mode != ProofMode::None);
     append_event(ctx, &dir, &note)?;
     for (wave_id, wave_title, wave_gated) in validated_waves {
         let mut event = JournalEvent::base(ctx, now, topic, "wave-declared");
@@ -1696,6 +1795,7 @@ pub(crate) fn start(
 }
 
 /// Add an item; returns its id.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn add(
     ctx: &Ctx,
     name: &str,
@@ -1704,6 +1804,7 @@ pub(crate) fn add(
     from: Option<&str>,
     wave: Option<&str>,
     depends_on: &[String],
+    proof: Option<ProofMode>,
 ) -> Result<String> {
     let open = open_for_write(ctx, name)?;
     let source = from
@@ -1724,6 +1825,7 @@ pub(crate) fn add(
     event.title = Some(one_line("the title", title)?);
     event.series.item_source = source;
     event.series.wave = wave.map(str::to_string);
+    event.series.proof = proof;
     placement.apply(&open.series, &mut event, None)?;
     let mut records = Vec::with_capacity(1 + prereqs.len());
     records.push(event);
@@ -1734,6 +1836,39 @@ pub(crate) fn add(
     }
     open.append_batch(ctx, &records)?;
     Ok(id)
+}
+
+/// Set the proof requirement on a series default (`item == None`) or override
+/// a single standing item (`item == Some(id)`). Returns `true` when an event
+/// was written and `false` when the requested mode was already explicitly set.
+pub(crate) fn set_proof(
+    ctx: &Ctx,
+    name: &str,
+    item: Option<&str>,
+    mode: ProofMode,
+) -> Result<bool> {
+    let open = open_for_write(ctx, name)?;
+    match item {
+        Some(id) => {
+            let existing = open.standing(id)?;
+            if existing.proof == Some(mode) {
+                return Ok(false);
+            }
+            let mut event = open.event(ctx, "item-proof", Some(id));
+            event.series.proof = Some(mode);
+            open.append(ctx, &event)?;
+            Ok(true)
+        }
+        None => {
+            if open.series.proof == mode {
+                return Ok(false);
+            }
+            let mut event = open.event(ctx, "series-proof", None);
+            event.series.proof = Some(mode);
+            open.append(ctx, &event)?;
+            Ok(true)
+        }
+    }
 }
 
 pub(crate) fn rename(ctx: &Ctx, name: &str, id: &str, title: &str) -> Result<()> {
@@ -1846,31 +1981,35 @@ pub(crate) fn linkable(
     Ok((file, item.link(), item.source.clone()))
 }
 
-/// Link an item to a change. `expected` is the link the caller read before
-/// taking the journal's lock, and `replaceable` whether the ledger lets that
-/// link be replaced. A link that changed in between is refused, so a
-/// concurrent link is never replaced on a stale reading.
-pub(crate) fn link(
+/// Link one or more items of a single series to the same change atomically
+/// under one transition lock. Every item is validated before any `item-linked`
+/// event is written so an invalid or conflicting item leaves the log unchanged.
+pub(crate) fn link_many(
     ctx: &Ctx,
     name: &str,
-    id: &str,
+    items: &[(&str, Option<&ItemLink>, bool)],
     link: &ItemLink,
-    expected: Option<&ItemLink>,
-    expected_source: Option<Option<&ItemSource>>,
-    replaceable: bool,
 ) -> Result<()> {
     let open = open_for_write(ctx, name)?;
-    link_in_open(
-        ctx,
-        &open.dir,
-        &open.series,
-        &open.topic,
-        id,
-        link,
-        expected,
-        expected_source,
-        replaceable,
-    )
+    let mut seen = BTreeSet::new();
+    let mut events = Vec::with_capacity(items.len());
+    for &(id, expected, replaceable) in items {
+        if !seen.insert(id) {
+            bail!("duplicate item {id} in link request");
+        }
+        let event = validate_link_in_open(
+            ctx,
+            &open.series,
+            &open.topic,
+            id,
+            link,
+            expected,
+            None,
+            replaceable,
+        )?;
+        events.push(event);
+    }
+    open.append_batch(ctx, &events)
 }
 
 /// Link an item to a change while the caller already holds the item journal's
@@ -1904,9 +2043,8 @@ pub(crate) fn link_with_held_lock(
     let topic = parse_artifact_name(&file)
         .map(|(_, topic, _)| topic)
         .unwrap_or_default();
-    link_in_open(
+    let event = validate_link_in_open(
         ctx,
-        &dir,
         &series,
         &topic,
         id,
@@ -1914,13 +2052,13 @@ pub(crate) fn link_with_held_lock(
         expected,
         expected_source,
         replaceable,
-    )
+    )?;
+    append_event(ctx, &dir, &event)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn link_in_open(
+fn validate_link_in_open(
     ctx: &Ctx,
-    dir: &Path,
     series: &Series,
     topic: &str,
     id: &str,
@@ -1928,7 +2066,7 @@ fn link_in_open(
     expected: Option<&ItemLink>,
     expected_source: Option<Option<&ItemSource>>,
     replaceable: bool,
-) -> Result<()> {
+) -> Result<JournalEvent> {
     let item = series.require_item(id)?;
     if !item.stands() {
         bail!(
@@ -1972,7 +2110,7 @@ fn link_in_open(
     event.series.item = Some(id.to_string());
     event.series.change = Some(link.change.clone());
     event.series.change_project = link.project.clone();
-    append_event(ctx, dir, &event)
+    Ok(event)
 }
 
 pub(crate) fn unlink(ctx: &Ctx, name: &str, id: &str) -> Result<ItemLink> {
@@ -2781,6 +2919,7 @@ pub(crate) fn transfer_from_journal(
             add_event.series.item = Some(new_id.clone());
             add_event.series.wave = dest_wave.clone();
             add_event.series.item_source = carried_source;
+            add_event.series.proof = source_item.proof;
             add_event.series.transferred_from = Some(provenance);
             records.push(add_event);
 
@@ -2920,6 +3059,7 @@ pub(crate) fn transfer_from_journal(
                 add_event.series.item = Some(new_id.clone());
                 add_event.series.wave = dest_wave.clone();
                 add_event.series.item_source = carried_source;
+                add_event.series.proof = source_item.proof;
                 add_event.series.transferred_from = Some(provenance);
                 add_event.series.transfer_key = Some(expected_key);
                 dest_records.push(add_event);

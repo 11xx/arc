@@ -110,6 +110,11 @@ pub enum ProgressCmd {
         /// `i1=w0`); repeatable
         #[arg(long = "item-wave")]
         item_waves: Vec<String>,
+        /// Default proof mode for standing items in this series (`required`
+        /// enforces a covering, discriminating acceptance probe before
+        /// integration; `none` leaves proof off by default)
+        #[arg(long, value_enum)]
+        proof: Option<crate::journal::ProofMode>,
     },
     /// Add an item, at the end unless placed; prints its id
     Add {
@@ -134,6 +139,9 @@ pub enum ProgressCmd {
         /// `<project>::<series>:<item>`); repeatable
         #[arg(long = "on")]
         depends_on: Vec<String>,
+        /// Override the series proof mode for this item (`required` or `none`)
+        #[arg(long, value_enum)]
+        proof: Option<crate::journal::ProofMode>,
     },
     /// Rename an item; its id stays
     Rename {
@@ -199,18 +207,26 @@ pub enum ProgressCmd {
         #[arg(long)]
         note: Option<String>,
     },
-    /// Link an item to a change, of this project's ledger or another's
+    /// Link one or more items of a series to a change, of this project's
+    /// ledger or another's
     ///
-    /// The item's stage then follows the change, read from the ledger that
-    /// holds it. An item already linked takes a new link only when its
-    /// change closed without integrating, and only while its link is still
-    /// the one this command read. `arc begin <slug> --item <series>:<item>`
-    /// links at the moment a change of this project is opened.
+    /// Each item's stage then follows the change, read from the ledger that
+    /// holds it. Pass additional items in the same series with repeatable
+    /// `--item <ITEM>` flags (never comma-separated lists); every item is
+    /// validated before any event is written. An item already linked takes a
+    /// new link only when its change closed without integrating, and only
+    /// while its link is still the one this command read. `arc begin <slug>
+    /// --item <series>:<item>` (repeatable) links at the moment a change of
+    /// this project is opened.
     Link {
         /// Series filename or topic
         series: String,
         /// Item id, such as i3
         item: String,
+        /// Additional item id in the same series to link to the change
+        /// (repeatable; comma-separated lists are refused)
+        #[arg(long = "item", value_name = "ITEM")]
+        extra_items: Vec<String>,
         /// Change ID or unique prefix; `<project>::<change>` names a change
         /// of another registered project, by slug or label
         change: String,
@@ -221,6 +237,23 @@ pub enum ProgressCmd {
         series: String,
         /// Item id, such as i3
         item: String,
+    },
+    /// Set the proof requirement on a series default or a single standing item
+    ///
+    /// Without `--item`, sets the series' default proof mode (`required` or
+    /// `none`). With `--item <ITEM>`, overrides that item's proof mode
+    /// independently of the series default. Proof enforcement is local-journal-only:
+    /// only active, unretired progress series in this project's journal block
+    /// readiness when a linked standing item requires proof.
+    Proof {
+        /// Series filename or topic
+        series: String,
+        /// Proof mode: `required` or `none`
+        #[arg(value_enum)]
+        mode: crate::journal::ProofMode,
+        /// Override a single item's proof mode instead of the series default
+        #[arg(long)]
+        item: Option<String>,
     },
     /// Bind an item to its originating journal artifact (`todo`,
     /// `feature-request`, `plan`, or `handoff`)
@@ -470,6 +503,7 @@ pub fn run(ctx: &Ctx, args: ProgressArgs) -> Result<i32> {
             gated_waves,
             waves,
             item_waves,
+            proof,
         } => {
             let sources = parse_start_sources(&from, items.len())?;
             let wave_specs = parse_start_waves(&waves)?;
@@ -484,6 +518,7 @@ pub fn run(ctx: &Ctx, args: ProgressArgs) -> Result<i32> {
                 gated_waves,
                 &wave_specs,
                 &mapped_waves,
+                proof,
             )?;
             println!("{file}");
             for (index, item) in items.iter().enumerate() {
@@ -499,6 +534,7 @@ pub fn run(ctx: &Ctx, args: ProgressArgs) -> Result<i32> {
             from,
             wave,
             depends_on,
+            proof,
         } => {
             let id = series::add(
                 ctx,
@@ -508,6 +544,7 @@ pub fn run(ctx: &Ctx, args: ProgressArgs) -> Result<i32> {
                 from.as_deref(),
                 wave.as_deref(),
                 &depends_on,
+                proof,
             )?;
             println!("added {id}: {}", title.trim());
         }
@@ -563,24 +600,59 @@ pub fn run(ctx: &Ctx, args: ProgressArgs) -> Result<i32> {
         ProgressCmd::Link {
             series: name,
             item,
+            extra_items,
             change,
         } => {
-            let target = preflight_item(ctx, &name, &item)?;
+            let mut item_ids = Vec::with_capacity(1 + extra_items.len());
+            item_ids.push(item);
+            item_ids.extend(extra_items);
+            let mut seen = std::collections::BTreeSet::new();
+            for id in &item_ids {
+                if id.contains(',') {
+                    bail!(
+                        "comma-separated item lists are not accepted ({id:?}); pass each \
+                         additional item with its own repeatable `--item <ITEM>` flag"
+                    );
+                }
+                if !seen.insert(id.as_str()) {
+                    bail!("duplicate item {id} in `arc progress link`");
+                }
+            }
+            let targets: Vec<ItemTarget> = item_ids
+                .iter()
+                .map(|id| preflight_item(ctx, &name, id))
+                .collect::<Result<Vec<_>>>()?;
             let (link, shown) = resolve_link(ctx, &change)?;
-            series::link(
-                ctx,
-                &target.series,
-                &target.item,
-                &link,
-                target.expected.as_ref(),
-                None,
-                target.replaceable,
-            )?;
-            println!("linked {item} to {shown}");
+            let batch: Vec<(&str, Option<&ItemLink>, bool)> = targets
+                .iter()
+                .map(|target| {
+                    (
+                        target.item.as_str(),
+                        target.expected.as_ref(),
+                        target.replaceable,
+                    )
+                })
+                .collect();
+            series::link_many(ctx, &targets[0].series, &batch, &link)?;
+            for id in &item_ids {
+                println!("linked {id} to {shown}");
+            }
         }
         ProgressCmd::Unlink { series: name, item } => {
             let link = series::unlink(ctx, &name, &item)?;
             println!("unlinked {item} from {link}");
+        }
+        ProgressCmd::Proof {
+            series: name,
+            mode,
+            item,
+        } => {
+            let changed = series::set_proof(ctx, &name, item.as_deref(), mode)?;
+            let suffix = if changed { "" } else { " (unchanged)" };
+            match item {
+                Some(id) => println!("proof {id}: {mode}{suffix}"),
+                None => println!("proof {name}: {mode}{suffix}"),
+            }
         }
         ProgressCmd::Source {
             series: name,
@@ -841,6 +913,14 @@ pub(crate) struct ItemTarget {
 }
 
 impl ItemTarget {
+    pub(crate) fn series(&self) -> &str {
+        &self.series
+    }
+
+    pub(crate) fn item(&self) -> &str {
+        &self.item
+    }
+
     pub(crate) fn source_spec(&self) -> Option<&ItemSource> {
         self.source.as_ref()
     }
@@ -903,6 +983,22 @@ pub(crate) fn preflight_begin_item(ctx: &Ctx, spec: &str) -> Result<ItemTarget> 
         );
     }
     Ok(target)
+}
+
+/// Check every `--item` passed to `arc begin` before anything is written,
+/// refusing duplicates that resolve to the same `(series_file, item_id)`.
+pub(crate) fn preflight_begin_items(ctx: &Ctx, specs: &[String]) -> Result<Vec<ItemTarget>> {
+    let mut targets = Vec::with_capacity(specs.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for spec in specs {
+        let target = preflight_begin_item(ctx, spec)?;
+        let key = (target.series.clone(), target.item.clone());
+        if !seen.insert(key) {
+            bail!("duplicate --item target {}:{}", target.series, target.item);
+        }
+        targets.push(target);
+    }
+    Ok(targets)
 }
 
 /// Revalidate that the item's recorded link and source still match `target`
@@ -1128,7 +1224,13 @@ fn render_report(report: &ProgressReport) {
 }
 
 fn render_series(series: &SeriesReport) {
-    println!("== {} ({})", series.title, series.file);
+    let series_proof_required = series.proof == Some(crate::journal::ProofMode::Required);
+    let proof_tag = if series_proof_required {
+        " [proof: required]"
+    } else {
+        ""
+    };
+    println!("== {} ({}){proof_tag}", series.title, series.file);
     if !series.related.is_empty() {
         let named: Vec<String> = series
             .related
@@ -1186,13 +1288,13 @@ fn render_series(series: &SeriesReport) {
         .max()
         .unwrap_or(0);
     for row in &series.items {
-        render_row(row, width);
+        render_row(row, width, series_proof_required);
     }
     render_counts(&series.counts, true);
     render_last_integration(series.last_integration.as_ref());
 }
 
-fn render_row(row: &ItemRow, width: usize) {
+fn render_row(row: &ItemRow, width: usize, series_proof_required: bool) {
     let mut detail = Vec::new();
     if let Some(change) = &row.change {
         match (&row.project, &row.project_slug) {
@@ -1227,6 +1329,16 @@ fn render_row(row: &ItemRow, width: usize) {
                 .map(|revision| format!(" at {}", &revision[..revision.len().min(12)]))
                 .unwrap_or_default()
         ));
+    }
+    if row.proved && !row.proved_by.is_empty() {
+        detail.push(format!("proved by {}", row.proved_by.join(", ")));
+    }
+    if !matches!(row.stage, "dropped" | "split" | "transferred") {
+        if row.proof_required && !series_proof_required {
+            detail.push("[proof: required]".to_string());
+        } else if !row.proof_required && series_proof_required {
+            detail.push("[proof: none]".to_string());
+        }
     }
     if let Some(dispatch) = &row.dispatch {
         detail.push(format!(
@@ -1406,7 +1518,7 @@ fn render_related(related: &RelatedReport) {
         .max()
         .unwrap_or(0);
     for row in &related.in_flight {
-        render_row(row, width);
+        render_row(row, width, false);
     }
 }
 

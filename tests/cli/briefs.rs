@@ -1544,3 +1544,204 @@ fn brief_probe_budget_and_timeout_flags_shorthand_json_and_refusals() {
             .stderr(predicates::str::contains("require a preceding brief"));
     }
 }
+
+/// Claim: `arc brief --for` and `--probes-json` `items` bind probes to standing
+/// local progress items, canonicalize stored refs to `<series-file>:<item>`,
+/// display `for <topic>:<item>` on `brief`, `show`, and `rescue` reads, carry
+/// items across redeclarations, and refuse invalid, non-standing, retired, or
+/// cross-project references.
+#[test]
+fn brief_probe_item_binding_and_validation() {
+    let repo = Repo::new();
+    let series_file = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "widgets",
+        "--title",
+        "Widgets",
+        "--item",
+        "Build widget",
+        "--item",
+        "Test widget",
+        "--item",
+        "Dropped widget",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "drop",
+        "widgets",
+        "i3",
+        "--reason",
+        "out of scope",
+    ]));
+
+    // Start and retire a second series to test retired-series refusal.
+    let retired_series = stdout(repo.arc(&repo.root).args([
+        "progress", "start", "old-work", "--title", "Old", "--item", "Old item",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    let (_, conclusion) = journal_artifact(&repo, "old-done", "conclusion", "# Done\n\nRetired.\n");
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "retire", &retired_series, "--by", &conclusion]),
+    );
+
+    let change_id = begin(&repo, "bind-probes");
+    // Probe-only --for refuses when no preceding brief exists.
+    repo.arc(&repo.root)
+        .args(["brief", &change_id, "--for", "smoke=widgets:i1"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("require a preceding brief"));
+
+    // v1: shorthand bare `--for widgets:i1` with a single `--probe`.
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &change_id,
+                "--body-file",
+                "-",
+                "--probe",
+                "smoke=true",
+                "--for",
+                "widgets:i1",
+            ])
+            .write_stdin("Widget contract\n"),
+    );
+    let v1 = json_stdout(repo.arc(&repo.root).args(["brief", &change_id, "--json"]));
+    assert_eq!(
+        v1["brief"]["acceptance_probes"],
+        serde_json::json!([{
+            "name": "smoke",
+            "command": "true",
+            "items": [format!("{series_file}:i1")]
+        }])
+    );
+
+    // v2: probe-only `--for smoke=widgets:i2` merges and deduplicates cleanly.
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--for",
+        "smoke=widgets:i2",
+        "--for",
+        "smoke=widgets:i1",
+        "--cause-note",
+        "cover i2 too",
+    ]));
+    let v2 = json_stdout(repo.arc(&repo.root).args(["brief", &change_id, "--json"]));
+    assert_eq!(
+        v2["brief"]["acceptance_probes"][0]["items"],
+        serde_json::json!([format!("{series_file}:i1"), format!("{series_file}:i2")])
+    );
+
+    // Display `for widgets:i1, widgets:i2` on `brief`, `show`, and `rescue`.
+    let brief_text = stdout(repo.arc(&repo.root).args(["brief", &change_id]));
+    assert!(
+        brief_text.contains("acceptance-probe: smoke = true (for widgets:i1, widgets:i2)"),
+        "{brief_text}"
+    );
+    let show_text = stdout(repo.arc(&repo.root).args(["show", &change_id]));
+    assert!(
+        show_text.contains("for widgets:i1, widgets:i2"),
+        "{show_text}"
+    );
+    let rescue_text = stdout(repo.arc(&repo.root).args(["rescue", &change_id]));
+    assert!(
+        rescue_text.contains("for widgets:i1, widgets:i2"),
+        "{rescue_text}"
+    );
+
+    // Invalid references refuse before writing.
+    for bad_flags in [
+        vec!["--for", "smoke=nonexistent:i1"],
+        vec!["--for", "smoke=widgets:i99"],
+        vec!["--for", "smoke=widgets:i3"],        // dropped item
+        vec!["--for", "smoke=old-work:i1"],       // retired series
+        vec!["--for", "smoke=other::widgets:i1"], // cross-project
+        vec!["--for", "widgets:i1"],              // bare without single --probe
+        vec![
+            "--probe",
+            "a=true",
+            "--probe",
+            "b=true",
+            "--for",
+            "widgets:i1",
+        ],
+        vec!["--withdraw-probe", "smoke", "--for", "smoke=widgets:i1"],
+        vec!["--probes-json", "[]", "--for", "smoke=widgets:i1"],
+        vec![
+            "--probes-json",
+            r#"[{"name":"x","command":"true","items":["other::widgets:i1"]}]"#,
+        ],
+        vec![
+            "--probes-json",
+            r#"[{"name":"x","command":"true","items":["widgets:i3"]}]"#,
+        ],
+    ] {
+        repo.arc(&repo.root)
+            .args(["brief", &change_id, "--cause-note", "bad ref"])
+            .args(&bad_flags)
+            .assert()
+            .failure();
+    }
+
+    // --probes-json replaces items and canonicalizes refs.
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--cause-note",
+        "replace via json",
+        "--probes-json",
+        r#"[{"name":"json-probe","command":"true","items":["widgets:i2"]}]"#,
+    ]));
+    let v3 = json_stdout(repo.arc(&repo.root).args(["brief", &change_id, "--json"]));
+    assert_eq!(
+        v3["brief"]["acceptance_probes"],
+        serde_json::json!([{
+            "name": "json-probe",
+            "command": "true",
+            "items": [format!("{series_file}:i2")]
+        }])
+    );
+
+    // Undischargeable probe recovery recipe preserves `items` in `--probes-json`.
+    let late_id = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "late-bind"])));
+    let late_wt = repo.home.join(".worktrees/repo-late-bind");
+    repo.commit(
+        &late_wt,
+        "late.txt",
+        "late\n",
+        "feat: commit before late brief",
+    );
+    stdout(
+        repo.arc(&late_wt)
+            .args([
+                "brief",
+                &late_id,
+                "--body-file",
+                "-",
+                "--probe",
+                "late-probe=test -f late.txt",
+                "--for",
+                "widgets:i1",
+            ])
+            .write_stdin("Late base brief\n"),
+    );
+    stdout(repo.arc(&late_wt).args(["snapshot", &late_id]));
+    let check_text = stdout_any_status(repo.arc(&late_wt).args(["check", &late_id]));
+    assert!(
+        check_text.contains(&format!("\"items\":[\"{series_file}:i1\"]")),
+        "redeclared_probes must preserve items: {check_text}"
+    );
+}

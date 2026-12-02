@@ -30,11 +30,12 @@ pub enum Blocker {
     NoValidApproval,
     GatesNotGreen,
     AcceptanceProbesNotGreen,
+    ItemsUnproved,
     HoldActive,
 }
 
 /// Every blocker, highest precedence first.
-pub const PRIORITY: [Blocker; 17] = [
+pub const PRIORITY: [Blocker; 18] = [
     Blocker::IntegrationMode,
     Blocker::Closed,
     Blocker::BranchMissing,
@@ -51,6 +52,7 @@ pub const PRIORITY: [Blocker; 17] = [
     Blocker::NoValidApproval,
     Blocker::GatesNotGreen,
     Blocker::AcceptanceProbesNotGreen,
+    Blocker::ItemsUnproved,
     Blocker::HoldActive,
 ];
 
@@ -71,6 +73,7 @@ impl Blocker {
             Blocker::NoValidApproval => 3,
             Blocker::GatesNotGreen => 5,
             Blocker::AcceptanceProbesNotGreen => 12,
+            Blocker::ItemsUnproved => 23,
             Blocker::HoldActive => 4,
         }
     }
@@ -93,6 +96,7 @@ impl Blocker {
             Blocker::NoValidApproval => "no-valid-approval",
             Blocker::GatesNotGreen => "gates-not-green",
             Blocker::AcceptanceProbesNotGreen => "acceptance-probes-not-green",
+            Blocker::ItemsUnproved => "items-unproved",
             Blocker::HoldActive => "hold-active",
         }
     }
@@ -139,6 +143,9 @@ pub struct BlockerFacts {
     pub waiver_satisfies_approval: bool,
     /// Whether each acceptance probe discriminates at the head.
     pub probes_discriminating: Vec<bool>,
+    /// Whether any standing local progress item linked to this change requires
+    /// proof and lacks a covering, discriminating acceptance probe at head.
+    pub unproved_items: bool,
     pub hold_active: bool,
 }
 
@@ -176,6 +183,7 @@ impl BlockerFacts {
             Blocker::AcceptanceProbesNotGreen => {
                 self.probes_discriminating.iter().any(|probe| !probe)
             }
+            Blocker::ItemsUnproved => self.unproved_items,
             Blocker::HoldActive => self.hold_active,
         }
     }
@@ -244,6 +252,7 @@ mod tests {
             approval_valid: true,
             waiver_satisfies_approval: false,
             probes_discriminating: Vec::new(),
+            unproved_items: false,
             hold_active: false,
         }
     }
@@ -262,7 +271,7 @@ mod tests {
 
     #[test]
     fn each_fact_alone_raises_its_blocker() {
-        let cases: [(Raise, Blocker); 17] = [
+        let cases: [(Raise, Blocker); 18] = [
             (|f| f.mode_refused = true, Blocker::IntegrationMode),
             (|f| f.closed = true, Blocker::Closed),
             (|f| f.branch_missing = true, Blocker::BranchMissing),
@@ -305,6 +314,7 @@ mod tests {
                 |f| f.probes_discriminating = vec![true, false],
                 Blocker::AcceptanceProbesNotGreen,
             ),
+            (|f| f.unproved_items = true, Blocker::ItemsUnproved),
             (|f| f.hold_active = true, Blocker::HoldActive),
         ];
         for (raise, expected) in cases {
@@ -338,6 +348,7 @@ mod tests {
             approval_valid: false,
             waiver_satisfies_approval: false,
             probes_discriminating: vec![false],
+            unproved_items: true,
             hold_active: true,
         };
         // Iterating suspends the approval requirement, so the two cannot be
@@ -365,7 +376,7 @@ mod tests {
         seen.sort_by_key(|blocker| blocker.as_str());
         seen.dedup();
         assert_eq!(seen.len(), PRIORITY.len());
-        assert_eq!(PRIORITY.len(), 17);
+        assert_eq!(PRIORITY.len(), 18);
     }
 
     #[test]

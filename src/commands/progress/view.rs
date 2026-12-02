@@ -120,7 +120,16 @@ impl View {
     }
 
     fn series(&mut self, series: &SeriesReport) {
-        self.lines.push(self.look.paint(BOLD, &series.title));
+        let series_proof_required = series.proof == Some(crate::journal::ProofMode::Required);
+        if series_proof_required {
+            self.lines.push(format!(
+                "{} {}",
+                self.look.paint(BOLD, &series.title),
+                self.dim("[proof: required]")
+            ));
+        } else {
+            self.lines.push(self.look.paint(BOLD, &series.title));
+        }
         self.lines.push(self.bar(&series.counts, None));
         if !series.related.is_empty() {
             let named: Vec<String> = series
@@ -169,7 +178,7 @@ impl View {
         self.facts(&facts);
         if !series.items.is_empty() {
             self.blank();
-            self.rows(&series.items);
+            self.rows(&series.items, series_proof_required);
         }
     }
 
@@ -213,7 +222,7 @@ impl View {
             facts.push(format!("related to {}", ours.join(", ")));
         }
         self.facts(&facts);
-        self.rows(&related.in_flight);
+        self.rows(&related.in_flight, false);
     }
 
     /// The bar and the counts it draws, each count in its cells' colour.
@@ -281,7 +290,7 @@ impl View {
     /// and an open item that waits on a question reads `waiting`. A title
     /// wider than its column continues under itself, and the question an
     /// item waits on and a note each take lines of their own there.
-    fn rows(&mut self, rows: &[ItemRow]) {
+    fn rows(&mut self, rows: &[ItemRow], series_proof_required: bool) {
         let ids = rows.iter().map(|row| row.id.len()).max().unwrap_or(0);
         let indent = ids + 6;
         let staged = || rows.iter().filter(|row| shown(row) != "open");
@@ -296,9 +305,22 @@ impl View {
             .max()
             .unwrap_or(0)
             .min(column);
+        let proof_override = |row: &ItemRow| -> Option<&'static str> {
+            if matches!(row.stage, "dropped" | "split" | "transferred") {
+                return None;
+            }
+            if row.proof_required && !series_proof_required {
+                Some("[proof: required]")
+            } else if !row.proof_required && series_proof_required {
+                Some("[proof: none]")
+            } else {
+                None
+            }
+        };
         for row in rows {
             let stage = shown(row);
             let (mark, style) = mark(stage);
+            let override_tag = proof_override(row);
             let title = if stage != "open" && row.title.chars().count() > titles {
                 fill(&row.title, titles)
             } else {
@@ -319,12 +341,15 @@ impl View {
                 line.push_str(&" ".repeat(titles.saturating_sub(title[0].chars().count())));
                 line.push_str("  ");
                 line.push_str(&self.look.paint(style, stage));
-                let detail = self.detail(row);
+                let detail = self.detail(row, override_tag);
                 if !detail.is_empty() {
                     line.push_str(&" ".repeat(stages - stage.len()));
                     line.push_str("  ");
                     line.push_str(&detail);
                 }
+            } else if let Some(tag) = override_tag {
+                line.push_str("  ");
+                line.push_str(&self.dim(tag));
             }
             let mut lines = vec![line];
             for text in &title[1..] {
@@ -370,7 +395,7 @@ impl View {
         }
     }
 
-    fn detail(&self, row: &ItemRow) -> String {
+    fn detail(&self, row: &ItemRow, proof_override: Option<&'static str>) -> String {
         let mut parts = Vec::new();
         if row.stage == "integrated" {
             if let Some(revision) = &row.revision {
@@ -378,6 +403,12 @@ impl View {
             }
             if let Some(at) = &row.integrated_at {
                 parts.push(self.dim(&self.age(at)));
+            }
+            if row.proved && !row.proved_by.is_empty() {
+                parts.push(
+                    self.look
+                        .paint(GREEN, &format!("proved by {}", row.proved_by.join(", "))),
+                );
             }
         } else {
             parts.extend(row.verdict.map(str::to_string));
@@ -429,6 +460,9 @@ impl View {
         }
         if let Some(wave) = &row.wave {
             parts.push(self.dim(&format!("wave {wave}")));
+        }
+        if let Some(tag) = proof_override {
+            parts.push(self.dim(tag));
         }
         if row.waiting.is_some() && row.stage != "open" {
             parts.push(self.look.paint(YELLOW, "waiting"));
@@ -602,6 +636,9 @@ mod tests {
             split_into: Vec::new(),
             transferred_to: None,
             transferred_from: None,
+            proof_required: false,
+            proved: false,
+            proved_by: Vec::new(),
         }
     }
 
@@ -622,6 +659,7 @@ mod tests {
             started_at: None,
             retired: None,
             gated_waves: false,
+            proof: None,
             waves: Vec::new(),
             related: Vec::new(),
             counts: Counts {

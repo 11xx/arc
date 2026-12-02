@@ -7450,3 +7450,345 @@ fn undischargeable_probe_recovery_preserves_budget_and_timeout() {
         "{check_text}"
     );
 }
+
+/// Invariant I5 (integration cannot weaken the target's required evidence).
+/// Claim: a change linked to a standing local progress item with `proof = required`
+/// blocks `check` and `integrate` with exit 23 (`items-unproved`) until covered by
+/// a discriminating acceptance probe bound to that item on the current patchset's
+/// brief; an unbound discriminating probe or an undischarged covering probe never
+/// satisfies the requirement.
+/// Rejected bad state: a change linked to a proof-required item without a covering
+/// discharged probe passing `check` (exit 0) or integrating.
+#[test]
+fn proof_required_item_blocks_until_covered_by_discharged_probe() {
+    let repo = Repo::new();
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "proofs",
+        "--title",
+        "Proofs",
+        "--proof",
+        "required",
+        "--item",
+        "Deliver marker",
+    ]));
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "proof-item",
+        "--no-worktree",
+        "--item",
+        "proofs:i1",
+    ])));
+    let base_revision = repo.head(&repo.root);
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &change_id,
+                "--body-file",
+                "-",
+                "--probe",
+                "marker=test -f marker.txt",
+            ])
+            .write_stdin("Contract without item binding\n"),
+    );
+    // Baseline fails in-place before the commit lands.
+    repo.arc(&repo.root)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "marker",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .success();
+    repo.commit(&repo.root, "marker.txt", "present\n", "feat: add marker");
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+    repo.arc(&repo.root)
+        .args(["verify", &change_id, "--probe", "marker"])
+        .assert()
+        .success();
+
+    // Unbound discriminating probe leaves proofs:i1 unproved: check and integrate refuse with 23.
+    let output = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(23)
+        .get_output()
+        .stdout
+        .clone();
+    let check: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(check["ready"], false);
+    assert_eq!(check["exit_code"], 23);
+    assert!(check["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["blocker"] == "items-unproved" && b["exit_code"] == 23));
+    assert_eq!(check["unproved_items"][0]["topic"], "proofs");
+    assert_eq!(check["unproved_items"][0]["item"], "i1");
+    repo.arc(&repo.root)
+        .args(["integrate", &change_id])
+        .assert()
+        .code(23);
+
+    // Bind the probe via brief v2 and re-snapshot: before discharging v2, both 12 and 23 stand.
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--for",
+        "marker=proofs:i1",
+        "--cause-note",
+        "bind marker probe to proofs:i1",
+    ]));
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+    let mid_out = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(12)
+        .get_output()
+        .stdout
+        .clone();
+    let mid: serde_json::Value = serde_json::from_slice(&mid_out).unwrap();
+    let mid_blockers: Vec<&str> = mid["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["blocker"].as_str())
+        .collect();
+    assert_eq!(
+        mid_blockers,
+        vec!["acceptance-probes-not-green", "items-unproved"]
+    );
+
+    // Discharge brief v2's covering probe at base and head: check clears to exit 0.
+    git(&repo.root, &["switch", "--detach", &base_revision]);
+    repo.arc(&repo.root)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "marker",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .success();
+    git(&repo.root, &["switch", "arc/proof-item"]);
+    repo.arc(&repo.root)
+        .args(["verify", &change_id, "--probe", "marker"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["check", &change_id])
+        .assert()
+        .success();
+}
+
+/// Claim: proof enforcement honors probe budgets (an over-budget covering probe
+/// leaves `items-unproved` active), leaves non-proof series and opted-out items
+/// unaffected, ignores cross-project series (local-journal-only), and renders
+/// `prove_item:<topic>:<item>` guidance in `status`, `check --explain`, and `show --json`.
+#[test]
+fn proof_enforcement_respects_budget_opt_in_and_local_scope() {
+    let repo = Repo::new();
+
+    // 1. Plain series (`proof = none` by default): zero refusal, no `unproved_items`.
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "ordinary",
+        "--title",
+        "Ordinary",
+        "--item",
+        "Plain task",
+    ]));
+    let plain_change = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "plain-work",
+        "--item",
+        "ordinary:i1",
+    ])));
+    let plain_wt = repo.home.join(".worktrees/repo-plain-work");
+    repo.commit(&plain_wt, "plain.txt", "ok\n", "feat: plain work");
+    stdout(repo.arc(&plain_wt).args(["snapshot", &plain_change]));
+    stdout(
+        repo.arc(&plain_wt)
+            .args(["review", &plain_change, "--verdict", "approved"]),
+    );
+    let plain_check = json_stdout(repo.arc(&plain_wt).args(["check", &plain_change, "--json"]));
+    assert_eq!(plain_check["ready"], true);
+    assert!(plain_check.get("unproved_items").is_none());
+    let plain_show = json_stdout(repo.arc(&plain_wt).args(["show", &plain_change, "--json"]));
+    assert!(plain_show.get("unproved_items").is_none());
+
+    // 2. Cross-project `proof = required` series linked to this project's change is NOT proof-checked.
+    let foreign = repo.home.join("foreign-proj");
+    fs::create_dir_all(&foreign).unwrap();
+    git(&foreign, &["init", "-b", "master"]);
+    git(&foreign, &["config", "user.name", "Tester"]);
+    git(&foreign, &["config", "user.email", "tester@arc.local"]);
+    fs::write(foreign.join("README.md"), "# Foreign\n").unwrap();
+    git(&foreign, &["add", "README.md"]);
+    git(&foreign, &["commit", "-m", "chore: init"]);
+    stdout(repo.arc(&foreign).args([
+        "progress",
+        "start",
+        "remote-proofs",
+        "--title",
+        "Remote Proofs",
+        "--proof",
+        "required",
+        "--item",
+        "Remote item",
+    ]));
+    // Register local repo in workspace registry by opening plain_change above; link remote item to local change.
+    let local_slug = repo.root.file_name().unwrap().to_string_lossy().to_string();
+    stdout(repo.arc(&foreign).args([
+        "progress",
+        "link",
+        "remote-proofs",
+        "i1",
+        &format!("{local_slug}::{plain_change}"),
+    ]));
+    // Local check STILL passes (exit 0) because proof scope is local-journal-only!
+    repo.arc(&plain_wt)
+        .args(["check", &plain_change])
+        .assert()
+        .success();
+
+    // 3. Local `proof = required` series with budget-bounded covering probe + per-item opt-out.
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "guarded",
+        "--title",
+        "Guarded",
+        "--proof",
+        "required",
+        "--item",
+        "Fast deliverable",
+        "--item",
+        "Opted out deliverable",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "proof", "guarded", "none", "--item", "i2"]),
+    );
+    let guarded_change = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "guarded-work",
+        "--item",
+        "guarded:i1",
+        "--item",
+        "guarded:i2",
+    ])));
+    let guarded_wt = repo.home.join(".worktrees/repo-guarded-work");
+    let base_rev = repo.head(&guarded_wt);
+    repo.commit(&guarded_wt, "fast.txt", "ok\n", "feat: deliver fast");
+    stdout(repo.arc(&guarded_wt).args(["snapshot", &guarded_change]));
+    stdout(
+        repo.arc(&guarded_wt)
+            .args(["review", &guarded_change, "--verdict", "approved"]),
+    );
+
+    // Before binding a probe: only guarded:i1 is unproved (guarded:i2 opted out).
+    let st = json_stdout(repo.arc(&guarded_wt).args(["status", &guarded_change]));
+    assert_eq!(st["next_action"], "prove_item:guarded:i1");
+    assert_eq!(st["unproved_items"].as_array().unwrap().len(), 1);
+    assert_eq!(st["unproved_items"][0]["item"], "i1");
+
+    let show_json = json_stdout(
+        repo.arc(&guarded_wt)
+            .args(["show", &guarded_change, "--json"]),
+    );
+    assert_eq!(show_json["unproved_items"][0]["topic"], "guarded");
+    assert_eq!(show_json["unproved_items"][0]["item"], "i1");
+
+    let explain =
+        stdout_any_status(
+            repo.arc(&guarded_wt)
+                .args(["check", &guarded_change, "--explain"]),
+        );
+    assert!(explain.contains("guarded:i1"), "{explain}");
+    assert!(
+        explain.contains("Exit code: 23 (items-unproved)"),
+        "{explain}"
+    );
+
+    // Declare covering probe with 100ms budget, discharge baseline fast, but final OVER budget -> still unproved!
+    stdout(
+        repo.arc(&guarded_wt)
+            .args([
+                "brief",
+                &guarded_change,
+                "--body-file",
+                "-",
+                "--base",
+                &base_rev,
+                "--probe",
+                "fast-check=test -f fast.txt",
+                "--probe-budget",
+                "100ms",
+                "--for",
+                "guarded:i1",
+            ])
+            .write_stdin("Guarded contract\n"),
+    );
+    stdout(repo.arc(&guarded_wt).args(["snapshot", &guarded_change]));
+    stdout(
+        repo.arc(&guarded_wt)
+            .args(["review", &guarded_change, "--verdict", "approved"]),
+    );
+    repo.arc(&guarded_wt)
+        .env("ARC_TEST_COMMAND_RUN_MS", "20")
+        .args([
+            "verify",
+            &guarded_change,
+            "--probe",
+            "fast-check",
+            "--probe-phase",
+            "baseline",
+        ])
+        .assert()
+        .success();
+    repo.arc(&guarded_wt)
+        .env("ARC_TEST_COMMAND_RUN_MS", "250")
+        .args(["verify", &guarded_change, "--probe", "fast-check"])
+        .assert()
+        .code(1);
+    let over_out = repo
+        .arc(&guarded_wt)
+        .args(["check", &guarded_change, "--json"])
+        .assert()
+        .code(12)
+        .get_output()
+        .stdout
+        .clone();
+    let over: serde_json::Value = serde_json::from_slice(&over_out).unwrap();
+    assert_eq!(over["unproved_items"][0]["item"], "i1");
+
+    // Re-run final within budget: both blockers clear and check exits 0!
+    repo.arc(&guarded_wt)
+        .env("ARC_TEST_COMMAND_RUN_MS", "30")
+        .args(["verify", &guarded_change, "--probe", "fast-check"])
+        .assert()
+        .success();
+    repo.arc(&guarded_wt)
+        .args(["check", &guarded_change])
+        .assert()
+        .success();
+}

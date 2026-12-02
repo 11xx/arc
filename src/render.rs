@@ -752,7 +752,7 @@ pub fn markdown(
                     "  - `{}`: `{}`{}",
                     probe.name,
                     probe.command,
-                    probe.bounds_suffix()
+                    probe.display_suffix()
                 );
             }
             let _ = writeln!(w);
@@ -1027,6 +1027,17 @@ pub fn markdown(
         let _ = writeln!(w, "\n## Acceptance probes\n");
         for probe in &report.probes {
             let bounds = probe_bounds_suffix(probe.budget_ms, probe.timeout_seconds);
+            let items = if probe.items.is_empty() {
+                String::new()
+            } else {
+                let formatted = probe
+                    .items
+                    .iter()
+                    .map(|item| crate::model::short_probe_item_ref(item))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(" (for {formatted})")
+            };
             let baseline = probe_phase_detail(
                 &probe.baseline_result,
                 probe.baseline_run_ms,
@@ -1041,10 +1052,9 @@ pub fn markdown(
             );
             let _ = writeln!(
                 w,
-                "- `{}` (brief v{}){}: baseline {} at `{}`; final {} at `{}` — {}",
+                "- `{}` (brief v{}){bounds}{items}: baseline {} at `{}`; final {} at `{}` — {}",
                 probe.name,
                 probe.brief_version,
-                bounds,
                 baseline,
                 probe.baseline_revision,
                 final_detail,
@@ -1061,6 +1071,17 @@ pub fn markdown(
             "\nBase-fail/head-pass proves behavioral discrimination, not semantic relevance; \
              the reviewer must inspect the baseline output and confirm it failed for the intended reason."
         );
+    }
+
+    if !report.unproved_items.is_empty() {
+        let _ = writeln!(w, "\n## Unproved items\n");
+        for item in &report.unproved_items {
+            let _ = writeln!(
+                w,
+                "- `{}:{}` ({}) — bind and discharge a probe with `arc brief {} --probe <name>=<command> --for {}:{}`",
+                item.topic, item.item, item.title, state.change_id, item.topic, item.item
+            );
+        }
     }
 
     if !state.verification_runs.is_empty() {
@@ -1835,6 +1856,17 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                     let _ = writeln!(out, "  - {}", probe_blocker_line(probe, true));
                 }
             }
+            Blocker::ItemsUnproved => {
+                for item in &report.unproved_items {
+                    let _ = writeln!(
+                        out,
+                        "  - `{}:{}` ({}) requires a covering, discriminating acceptance probe; \
+                         declare one with `arc brief {} --probe <name>=<command> --for {}:{}` \
+                         and discharge it at base and head",
+                        item.topic, item.item, item.title, state.change_id, item.topic, item.item
+                    );
+                }
+            }
             Blocker::HoldActive => {
                 for hold in &report.holds {
                     let _ = writeln!(
@@ -1954,6 +1986,10 @@ pub fn next_step(report: &StatusReport) -> String {
             }
             _ => format!("arc verify {change} --probe {name}"),
         },
+        ("prove_item", target) => format!(
+            "bind and discharge a discriminating probe for `{target}`: \
+             arc brief {change} --probe <name>=<command> --for {target}"
+        ),
         ("declare_debt", _) => {
             format!("arc debt {change} --reason \"<what was read and what review is owed>\"")
         }
@@ -2080,6 +2116,7 @@ fn redeclared_probes(report: &StatusReport) -> String {
             command: probe.command.clone(),
             budget_ms: probe.declared_budget_ms,
             timeout_seconds: probe.declared_timeout_seconds,
+            items: probe.items.clone(),
         })
         .collect();
     let json = serde_json::to_string(&probes).unwrap_or_default();
@@ -2156,6 +2193,7 @@ fn blocker_title(blocker: Blocker) -> &'static str {
         Blocker::NoValidApproval => "missing or stale approval",
         Blocker::GatesNotGreen => "required gates not green",
         Blocker::AcceptanceProbesNotGreen => "acceptance probes not discriminating",
+        Blocker::ItemsUnproved => "proof-required progress items unproved",
         Blocker::HoldActive => "hold active",
     }
 }
@@ -3663,6 +3701,23 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
                     );
                 }
                 probe_blocker_line(probe, false)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    condition(
+        &mut out,
+        Blocker::ItemsUnproved,
+        "proof-required progress items covered by discriminating probes",
+        report
+            .unproved_items
+            .iter()
+            .map(|item| {
+                format!(
+                    "`{}:{}` ({}) lacks a covering discriminating probe; run \
+                     `arc brief {} --probe <name>=<command> --for {}:{}`",
+                    item.topic, item.item, item.title, state.change_id, item.topic, item.item
+                )
             })
             .collect::<Vec<_>>()
             .join("\n"),

@@ -41,6 +41,7 @@ mod page;
 mod pins;
 mod private_text;
 pub(crate) mod series;
+pub use series::ProofMode;
 mod workbench;
 pub(crate) use workbench::{
     copy_for_sandbox as copy_workbenches_for_sandbox, copy_open as copy_open_file,
@@ -11230,10 +11231,12 @@ impl JournalEvent {
             | "item-transferred"
             | "item-waiting"
             | "item-unwaited"
+            | "item-proof"
             | "wave-declared"
             | "wave-renamed"
             | "wave-moved"
             | "wave-removed"
+            | "series-proof"
             | "series-related"
             | "series-unrelated" => series::well_formed(self),
             kind if kind.starts_with("milestone-") => milestone::well_formed(self),

@@ -784,7 +784,12 @@ pub fn resume(
         if !brief.acceptance_probes.is_empty() {
             println!("- Acceptance probes:");
             for probe in &brief.acceptance_probes {
-                println!("  - `{}`: `{}`", probe.name, probe.command);
+                println!(
+                    "  - `{}`: `{}`{}",
+                    probe.name,
+                    probe.command,
+                    probe.display_suffix()
+                );
             }
             println!();
         }

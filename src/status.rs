@@ -418,6 +418,9 @@ pub struct ProbeStatus {
     pub final_run_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_budget: Option<crate::gate_budget::BudgetJudgement>,
+    /// Canonical progress-series items (`<series-file>:<item>`) this probe covers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<String>,
     #[serde(skip)]
     pub declared_budget_ms: Option<u64>,
     #[serde(skip)]
@@ -430,6 +433,31 @@ pub struct ProbeStatus {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// A standing local progress-series item linked to a change that requires
+/// proof (`proof = required`) and is not covered by a discriminating
+/// acceptance probe on the current patchset's brief.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UnprovedItem {
+    pub series: String,
+    pub topic: String,
+    pub item: String,
+    pub title: String,
+}
+
+/// Whether a probe's bound `items` list covers `(series_file, series_topic, item_id)`.
+pub(crate) fn probe_covers_item(
+    probe_items: &[String],
+    series_file: &str,
+    series_topic: &str,
+    item_id: &str,
+) -> bool {
+    let canonical = format!("{series_file}:{item_id}");
+    let by_topic = format!("{series_topic}:{item_id}");
+    probe_items
+        .iter()
+        .any(|r| r == &canonical || r == &by_topic)
 }
 
 /// Whether a probe declared on a brief based at `base` can discharge at a
@@ -1786,6 +1814,10 @@ pub struct StatusReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub declaration_notes: Vec<String>,
     pub probes: Vec<ProbeStatus>,
+    /// Standing local progress-series items linked to this change that require
+    /// proof and are not covered by a discriminating acceptance probe at head.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unproved_items: Vec<UnprovedItem>,
     pub blocker_summary: BlockerSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_rejection_reason: Option<String>,
@@ -3052,6 +3084,7 @@ fn build_report(
                             baseline_budget,
                             final_run_ms: final_evidence.and_then(|entry| entry.timing.run_ms),
                             final_budget,
+                            items: probe.items.clone(),
                             declared_budget_ms: probe.budget_ms,
                             declared_timeout_seconds: probe.timeout_seconds,
                             baseline_timed_out,
@@ -3062,6 +3095,12 @@ fn build_report(
             )
         })
         .unwrap_or_default();
+
+    let unproved_items = if state.is_closed() {
+        Vec::new()
+    } else {
+        unproved_items_for_change(cwd, &state.change_id, &probe_statuses)
+    };
 
     let budget_errors = gates.budget_errors();
     let gate_declaration_errors = gates.declaration_errors();
@@ -3101,6 +3140,7 @@ fn build_report(
             .iter()
             .map(|probe| probe.discriminating_at_head)
             .collect(),
+        unproved_items: !unproved_items.is_empty(),
         hold_active: !state.holds.is_empty(),
     });
 
@@ -3192,6 +3232,8 @@ fn build_report(
             .find(|probe| !probe.discriminating_at_head)
         {
             format!("run_probe:{}", probe.name)
+        } else if let Some(item) = unproved_items.first() {
+            format!("prove_item:{}:{}", item.topic, item.item)
         } else if state.iterating {
             // An iterating change owes declared debt rather than a verdict,
             // so it never reaches `request_review`. It reaches this arm only once
@@ -3261,7 +3303,8 @@ fn build_report(
         || gate_statuses.iter().any(|gate| !gate.green_at_head)
         || probe_statuses
             .iter()
-            .any(|probe| !probe.discriminating_at_head);
+            .any(|probe| !probe.discriminating_at_head)
+        || !unproved_items.is_empty();
     let review_options: Vec<&'static str> = if higher_priority_work
         || state.iterating
         || approval_satisfied
@@ -3401,6 +3444,7 @@ fn build_report(
         budget_rules: gates.budget.clone(),
         declaration_notes: Vec::new(),
         probes: probe_statuses,
+        unproved_items,
         blocker_summary,
         approval_rejection_reason,
         verdict_contested,
@@ -3476,6 +3520,57 @@ pub fn claim_status_at(
             )
         }),
     })
+}
+
+/// Active, unretired progress series in this project's journal whose standing
+/// items link to `change_id` with effective `proof = required` and lack a
+/// covering discriminating probe in `probe_statuses`. Items in other projects'
+/// journals are never consulted.
+fn unproved_items_for_change(
+    cwd: Option<&Path>,
+    change_id: &str,
+    probe_statuses: &[ProbeStatus],
+) -> Vec<UnprovedItem> {
+    let Some(cwd) = cwd else {
+        return Vec::new();
+    };
+    let Ok(dir) = crate::journal::resolve_dir(cwd) else {
+        return Vec::new();
+    };
+    if !dir.join("events.jsonl").is_file() {
+        return Vec::new();
+    }
+    let Ok(events) = crate::journal::read_events(&dir) else {
+        return Vec::new();
+    };
+    let mut unproved = Vec::new();
+    for series in crate::journal::series::active_in(&events) {
+        let topic = crate::journal::parse_artifact_name(&series.file)
+            .map(|(_, topic, _)| topic)
+            .unwrap_or_else(|| series.file.clone());
+        for item in &series.items {
+            if !item.stands()
+                || item.project.is_some()
+                || item.change.as_deref() != Some(change_id)
+                || !series.item_requires_proof(item)
+            {
+                continue;
+            }
+            let covered = probe_statuses.iter().any(|probe| {
+                probe.discriminating_at_head
+                    && probe_covers_item(&probe.items, &series.file, &topic, &item.id)
+            });
+            if !covered {
+                unproved.push(UnprovedItem {
+                    series: series.file.clone(),
+                    topic: topic.clone(),
+                    item: item.id.clone(),
+                    title: item.title.clone(),
+                });
+            }
+        }
+    }
+    unproved
 }
 
 impl StatusReport {
@@ -4131,6 +4226,7 @@ mod tests {
             Blocker::NoValidApproval,
             Blocker::GatesNotGreen,
             Blocker::AcceptanceProbesNotGreen,
+            Blocker::ItemsUnproved,
             Blocker::HoldActive,
         ];
         let mut seen: BTreeMap<i32, Vec<&'static str>> = BTreeMap::new();
@@ -4155,6 +4251,11 @@ mod tests {
             Blocker::AcceptanceProbesNotGreen.exit_code(),
             12,
             "the probe blocker must keep its own code"
+        );
+        assert_eq!(
+            Blocker::ItemsUnproved.exit_code(),
+            23,
+            "the unproved-items blocker must keep its own code"
         );
     }
 

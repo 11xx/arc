@@ -671,9 +671,14 @@ fn print_plain(milestone: &MilestoneReport, ready_only: bool) {
                     .as_deref()
                     .map(|w| format!(" wave={w}"))
                     .unwrap_or_default();
+                let proved = if item.proved && !item.proved_by.is_empty() {
+                    format!(" [proved by {}]", item.proved_by.join(", "))
+                } else {
+                    String::new()
+                };
                 println!(
-                    "    {} {} ({}){}  {}",
-                    item.id, item.stage, item.readiness, wave, item.title
+                    "    {} {} ({}){wave}  {}{proved}",
+                    item.id, item.stage, item.readiness, item.title
                 );
             }
         }

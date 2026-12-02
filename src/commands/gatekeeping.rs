@@ -47,6 +47,8 @@ struct CheckOutput<'a> {
     ready: bool,
     exit_code: i32,
     blockers: Vec<CheckBlocker>,
+    #[serde(skip_serializing_if = "<[crate::status::UnprovedItem]>::is_empty")]
+    unproved_items: &'a [crate::status::UnprovedItem],
     #[serde(skip_serializing_if = "Option::is_none")]
     changelog_none: Option<&'a str>,
     /// What a lead should know and arc will not refuse for. Never affects
@@ -5998,6 +6000,7 @@ fn queue_dry_run(
                     | status::Blocker::HoldActive
                     | status::Blocker::NoValidApproval
                     | status::Blocker::AcceptanceProbesNotGreen
+                    | status::Blocker::ItemsUnproved
             )
         }) {
             eprint!("{}", render::blocker_explanation(&st, &report));
@@ -8800,6 +8803,7 @@ fn check(
                     exit_code: blocker.exit_code(),
                 })
                 .collect(),
+            unproved_items: &report.unproved_items,
             advisories: &report.advisories,
             changelog_none: changelog_none.as_deref(),
             bypassed: report

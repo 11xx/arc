@@ -20,7 +20,7 @@ pub fn begin(
     blocked_by: Vec<String>,
     tags: Vec<String>,
     from_journal: Option<String>,
-    item: Option<String>,
+    items: Vec<String>,
     from_fork: Option<String>,
     dangerous: bool,
     iterating: bool,
@@ -35,55 +35,122 @@ pub fn begin(
             "--from-fork cannot be combined with --adopt without an explicit --base for recovery"
         );
     }
-    let item = item
-        .as_deref()
-        .map(|spec| super::progress::preflight_begin_item(ctx, spec))
-        .transpose()?;
-    // If the linked progress item carries a `--from` source artifact,
-    // propagate it as `--from-journal` when still open and actionable, or
-    // verify an explicit `--from-journal` agrees with it.
-    let from_journal = match (
-        from_journal,
-        item.as_ref().and_then(|target| target.source_spec()),
-    ) {
-        (Some(explicit), Some(item_source)) => {
-            let Some(item_ref) = super::progress::item_source_journal_ref(item_source)? else {
+    let item_targets = super::progress::preflight_begin_items(ctx, &items)?;
+    // If linked progress items carry `--from` source artifacts, propagate a
+    // unique open actionable source as `--from-journal` when omitted, refuse
+    // ambiguity across multiple distinct open actionable sources, or verify an
+    // explicit `--from-journal` agrees with the items' sources.
+    let sourced_items: Vec<(
+        &super::progress::ItemTarget,
+        &crate::journal::series::ItemSource,
+    )> = item_targets
+        .iter()
+        .filter_map(|target| target.source_spec().map(|source| (target, source)))
+        .collect();
+    let from_journal = match (from_journal, sourced_items.is_empty()) {
+        (Some(explicit), false) => {
+            let mut distinct_refs: Vec<(String, String)> = Vec::new();
+            for (target, item_source) in &sourced_items {
+                let Some(item_ref) = super::progress::item_source_journal_ref(item_source)? else {
+                    bail!(
+                        "progress item {}:{} records source {item_source}, whose project is not \
+                         registered; refusing --from-journal {explicit} because source identity \
+                         cannot be verified",
+                        target.series(),
+                        target.item()
+                    );
+                };
+                let mut already_seen = false;
+                for (seen_ref, _) in &distinct_refs {
+                    if crate::journal::same_artifact_reference(ctx, seen_ref, &item_ref)? {
+                        already_seen = true;
+                        break;
+                    }
+                }
+                if !already_seen {
+                    distinct_refs.push((item_ref, item_source.to_string()));
+                }
+            }
+            let mut matches_any = false;
+            for (item_ref, _) in &distinct_refs {
+                if crate::journal::same_artifact_reference(ctx, &explicit, item_ref)? {
+                    matches_any = true;
+                    break;
+                }
+            }
+            if !matches_any {
+                if distinct_refs.len() == 1 {
+                    bail!(
+                        "--from-journal {explicit} differs from progress item source {}; \
+                         pass the matching artifact or update the item's source with `arc progress source`",
+                        distinct_refs[0].1
+                    );
+                }
+                let listed = distinct_refs
+                    .iter()
+                    .map(|(_, shown)| shown.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 bail!(
-                    "progress item records source {item_source}, whose project is not \
-                     registered; refusing --from-journal {explicit} because source identity \
-                     cannot be verified"
-                );
-            };
-            if !crate::journal::same_artifact_reference(ctx, &explicit, &item_ref)? {
-                bail!(
-                    "--from-journal {explicit} differs from progress item source {item_source}; \
-                     pass the matching artifact or update the item's source with `arc progress source`"
+                    "--from-journal {explicit} differs from progress item sources ({listed}); \
+                     pass one of those artifacts or update the items' sources with `arc progress source`"
                 );
             }
             Some(explicit)
         }
-        (None, Some(item_source)) => match super::progress::item_source_journal_ref(item_source)? {
-            Some(item_ref)
-                if crate::journal::reference_is_open_actionable(ctx, &item_ref)
-                    .unwrap_or(false) =>
-            {
-                println!("from-journal: {item_ref} (from progress item source)");
-                Some(item_ref)
+        (None, false) => {
+            let mut open_actionable: Vec<(String, String)> = Vec::new();
+            for (_, item_source) in &sourced_items {
+                if let Some(item_ref) = super::progress::item_source_journal_ref(item_source)? {
+                    if crate::journal::reference_is_open_actionable(ctx, &item_ref).unwrap_or(false)
+                    {
+                        let mut already_seen = false;
+                        for (seen_ref, _) in &open_actionable {
+                            if crate::journal::same_artifact_reference(ctx, seen_ref, &item_ref)? {
+                                already_seen = true;
+                                break;
+                            }
+                        }
+                        if !already_seen {
+                            open_actionable.push((item_ref, item_source.to_string()));
+                        }
+                    }
+                }
             }
-            _ => None,
-        },
-        (explicit, None) => explicit,
+            match open_actionable.as_slice() {
+                [] => None,
+                [(item_ref, _)] => {
+                    println!("from-journal: {item_ref} (from progress item source)");
+                    Some(item_ref.clone())
+                }
+                many => {
+                    let listed = many
+                        .iter()
+                        .map(|(_, shown)| shown.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    bail!(
+                        "progress items carry distinct open actionable sources ({listed}); \
+                         pass `--from-journal <file>` explicitly to choose which artifact to promote"
+                    );
+                }
+            }
+        }
+        (explicit, true) => explicit,
     };
     // Promotion and item linking share one continuous transition lock set:
     // when `--from-journal` and `--item` live in different journals, both
     // transition locks are acquired in canonical path order and held through
     // revalidation, consumption, and item attachment.
-    let transition_locks =
-        crate::journal::lock_begin_transitions(ctx, from_journal.as_deref(), item.is_some())?;
-    // Revalidate the progress item's recorded link and source once both
-    // transition locks are held so a concurrent `progress source` edit cannot
-    // cause `begin` to promote one artifact and attach to another.
-    if let Some(target) = &item {
+    let transition_locks = crate::journal::lock_begin_transitions(
+        ctx,
+        from_journal.as_deref(),
+        !item_targets.is_empty(),
+    )?;
+    // Revalidate every progress item's recorded link and source once both
+    // transition locks are held so a concurrent `progress source` or `link`
+    // edit cannot cause `begin` to promote one artifact and attach to another.
+    for target in &item_targets {
         super::progress::revalidate_begin_item(ctx, target)?;
     }
     // Validate the journal source before writing anything: a bad
@@ -346,6 +413,7 @@ pub fn begin(
                     iterating,
                     &blocked_by,
                     &tags,
+                    &items,
                     from_journal.as_deref(),
                     from_fork.as_deref(),
                     recovery_role,
@@ -577,16 +645,18 @@ pub fn begin(
             }
         }
     }
-    if let Some(item) = &item {
-        if let Err(error) = super::progress::link_opened(
-            ctx,
-            item,
-            &change_id,
-            transition_locks
-                .item_lock()
-                .expect("begin --item holds the item journal transition"),
-        ) {
-            eprintln!("warning: could not link the change to its progress item: {error:#}");
+    if !item_targets.is_empty() {
+        let item_lock = transition_locks
+            .item_lock()
+            .expect("begin --item holds the item journal transition");
+        for target in &item_targets {
+            if let Err(error) = super::progress::link_opened(ctx, target, &change_id, item_lock) {
+                eprintln!(
+                    "warning: could not link the change to progress item {}:{}: {error:#}",
+                    target.series(),
+                    target.item()
+                );
+            }
         }
     }
     drop(transition_locks);
@@ -1002,6 +1072,7 @@ pub fn brief(
     withdraw_probes: Vec<String>,
     probe_budgets: Vec<String>,
     probe_timeouts: Vec<String>,
+    probe_for: Vec<String>,
     caused_by: Vec<String>,
     cause_note: Option<String>,
     must_read: Vec<String>,
@@ -1015,7 +1086,8 @@ pub fn brief(
         || !probes.is_empty()
         || !withdraw_probes.is_empty()
         || !probe_budgets.is_empty()
-        || !probe_timeouts.is_empty();
+        || !probe_timeouts.is_empty()
+        || !probe_for.is_empty();
     if !contribution_roles.is_empty() && !writing {
         bail!("--planned-by requires a brief write; use arc roles to assert roles directly");
     }
@@ -1140,8 +1212,9 @@ pub fn brief(
             )
         };
         let acceptance_probes = match probes_json.as_deref() {
-            Some(source) => read_acceptance_probes(source)?,
+            Some(source) => read_acceptance_probes(ctx, source)?,
             None => edit_acceptance_probes(
+                ctx,
                 previous
                     .map(|brief| brief.acceptance_probes.as_slice())
                     .unwrap_or_default(),
@@ -1149,6 +1222,7 @@ pub fn brief(
                 &withdraw_probes,
                 &probe_budgets,
                 &probe_timeouts,
+                &probe_for,
             )?,
         };
         let base_revision = Some(gitio::rev_parse(
@@ -1339,7 +1413,7 @@ pub fn brief(
             "acceptance-probe: {} = {}{}",
             probe.name,
             probe.command,
-            probe.bounds_suffix()
+            probe.display_suffix()
         );
     }
     for requirement in &selected.must_read {
@@ -1396,12 +1470,65 @@ fn same_command(left: &str, right: &str) -> bool {
     left.trim() == right.trim()
 }
 
+/// Lazily opens this project's journal to validate and canonicalize local
+/// `<series>:<item>` references bound to acceptance probes.
+struct LocalProbeItemResolver<'a> {
+    ctx: &'a Ctx,
+    loaded: Option<(PathBuf, Vec<crate::journal::JournalEvent>)>,
+}
+
+impl<'a> LocalProbeItemResolver<'a> {
+    fn new(ctx: &'a Ctx) -> Self {
+        Self { ctx, loaded: None }
+    }
+
+    fn resolve(&mut self, raw: &str) -> Result<String> {
+        if raw.contains(crate::journal::REFERENCE_SEPARATOR) {
+            bail!(
+                "probe item reference {raw:?} names another project; proof checking is \
+                 local-journal-only, so name a series in this project's journal as <series>:<item>"
+            );
+        }
+        let Some((series_name, item_id)) = raw.rsplit_once(':') else {
+            bail!("probe item reference takes <series>:<item>, such as my-series:i1; got {raw:?}");
+        };
+        if series_name.trim().is_empty() || !crate::journal::series::valid_item_id(item_id) {
+            bail!("probe item reference takes <series>:<item>, such as my-series:i1; got {raw:?}");
+        }
+        if self.loaded.is_none() {
+            let dir = crate::journal::resolve_dir(&self.ctx.cwd)?;
+            let events = crate::journal::read_events(&dir)?;
+            self.loaded = Some((dir, events));
+        }
+        let (dir, events) = self.loaded.as_ref().expect("just loaded");
+        let series = crate::journal::series::named_in(events, dir, series_name)?;
+        if series.retired.is_some() {
+            bail!(
+                "series {} was retired; cannot bind a probe to a retired series",
+                series.file
+            );
+        }
+        let item = series
+            .item(item_id)
+            .with_context(|| format!("{} has no item {item_id}", series.file))?;
+        if !item.stands() {
+            bail!(
+                "item {item_id} of {} no longer stands in the list; cannot bind a probe to it",
+                series.file
+            );
+        }
+        Ok(format!("{}:{}", series.file, item.id))
+    }
+}
+
 fn edit_acceptance_probes(
+    ctx: &Ctx,
     previous: &[AcceptanceProbe],
     declarations: &[String],
     withdrawals: &[String],
     budgets: &[String],
     timeouts: &[String],
+    probe_for: &[String],
 ) -> Result<Vec<AcceptanceProbe>> {
     let mut probes = previous.to_vec();
     let mut names = BTreeSet::new();
@@ -1429,6 +1556,7 @@ fn edit_acceptance_probes(
                 command: command.to_string(),
                 budget_ms: None,
                 timeout_seconds: None,
+                items: Vec::new(),
             });
         }
     }
@@ -1483,10 +1611,32 @@ fn edit_acceptance_probes(
             .with_context(|| format!("unknown acceptance probe {name:?}"))?;
         probe.timeout_seconds = Some(timeout_seconds);
     }
+    let mut resolver = LocalProbeItemResolver::new(ctx);
+    for entry in probe_for {
+        let (name, raw_item) = if let Some((name, item_ref)) = entry.split_once('=') {
+            crate::ids::validate_slug(name)?;
+            (name.to_string(), item_ref)
+        } else if declared_names.len() == 1 {
+            (declared_names[0].clone(), entry.as_str())
+        } else {
+            bail!("--for requires PROBE=SERIES:ITEM unless exactly one --probe is passed");
+        };
+        if withdrawals.iter().any(|withdrawn| withdrawn == &name) {
+            bail!("acceptance probe {name:?} cannot bind items and be withdrawn together");
+        }
+        let canonical = resolver.resolve(raw_item)?;
+        let probe = probes
+            .iter_mut()
+            .find(|probe| probe.name == name)
+            .with_context(|| format!("unknown acceptance probe {name:?}"))?;
+        if !probe.items.contains(&canonical) {
+            probe.items.push(canonical);
+        }
+    }
     Ok(probes)
 }
 
-fn read_acceptance_probes(source: &str) -> Result<Vec<AcceptanceProbe>> {
+fn read_acceptance_probes(ctx: &Ctx, source: &str) -> Result<Vec<AcceptanceProbe>> {
     // Documented as a JSON array, and every caller that had one to hand passed
     // it inline before reaching for a temporary file. A path wins the tie: a
     // file that exists was named deliberately.
@@ -1495,10 +1645,11 @@ fn read_acceptance_probes(source: &str) -> Result<Vec<AcceptanceProbe>> {
     } else {
         read_body_file_verbatim(source)?
     };
-    let probes = serde_json::from_str::<Vec<AcceptanceProbe>>(&raw)
+    let mut probes = serde_json::from_str::<Vec<AcceptanceProbe>>(&raw)
         .with_context(|| format!("invalid acceptance probe JSON from {source:?}"))?;
     let mut names = BTreeSet::new();
-    for probe in &probes {
+    let mut resolver = LocalProbeItemResolver::new(ctx);
+    for probe in &mut probes {
         crate::ids::validate_slug(&probe.name)
             .with_context(|| format!("invalid acceptance probe name {:?}", probe.name))?;
         if !names.insert(probe.name.clone()) {
@@ -1507,6 +1658,19 @@ fn read_acceptance_probes(source: &str) -> Result<Vec<AcceptanceProbe>> {
         if probe.command.trim().is_empty() {
             bail!("acceptance probe {:?} has an empty command", probe.name);
         }
+        let mut canonical_items = Vec::with_capacity(probe.items.len());
+        for raw_item in &probe.items {
+            let canonical = resolver.resolve(raw_item).with_context(|| {
+                format!(
+                    "invalid item reference on acceptance probe {:?}",
+                    probe.name
+                )
+            })?;
+            if !canonical_items.contains(&canonical) {
+                canonical_items.push(canonical);
+            }
+        }
+        probe.items = canonical_items;
     }
     Ok(probes)
 }
@@ -1845,6 +2009,9 @@ fn show(
             Ok(report) => {
                 value["gate_status"] = serde_json::to_value(&report.gates)?;
                 value["probe_status"] = serde_json::to_value(&report.probes)?;
+                if !report.unproved_items.is_empty() {
+                    value["unproved_items"] = serde_json::to_value(&report.unproved_items)?;
+                }
                 value["budget_raise_status"] = serde_json::to_value(&report.budget_raises)?;
                 value["budget_errors"] = serde_json::to_value(&report.budget_errors)?;
                 value["budget_rules"] = serde_json::to_value(&report.budget_rules)?;
@@ -1946,6 +2113,9 @@ fn show_tagged(ctx: &Ctx, tags: Vec<String>, json: bool) -> Result<()> {
                     Ok(report) => {
                         value["gate_status"] = serde_json::to_value(&report.gates)?;
                         value["probe_status"] = serde_json::to_value(&report.probes)?;
+                        if !report.unproved_items.is_empty() {
+                            value["unproved_items"] = serde_json::to_value(&report.unproved_items)?;
+                        }
                         value["budget_raise_status"] = serde_json::to_value(&report.budget_raises)?;
                         value["budget_errors"] = serde_json::to_value(&report.budget_errors)?;
                         value["budget_rules"] = serde_json::to_value(&report.budget_rules)?;
@@ -2024,6 +2194,7 @@ fn begin_adoption_recipe(
     iterating: bool,
     blocked_by: &[String],
     tags: &[String],
+    items: &[String],
     from_journal: Option<&str>,
     from_fork: Option<&str>,
     role: Option<&str>,
@@ -2045,7 +2216,11 @@ fn begin_adoption_recipe(
     if iterating {
         args.push("--iterating".to_string());
     }
-    for (flag, values) in [("--blocked-by", blocked_by), ("--tag", tags)] {
+    for (flag, values) in [
+        ("--blocked-by", blocked_by),
+        ("--tag", tags),
+        ("--item", items),
+    ] {
         for value in values {
             args.push(format!("{flag}={}", shell_quote(value)));
         }
