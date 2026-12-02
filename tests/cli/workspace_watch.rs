@@ -950,3 +950,443 @@ fn watch_milestones_resolves_track_when_foreign_journal_registers() {
     drop(watch);
     reader.join().unwrap();
 }
+
+/// Recursive read-only snapshot of a fixture tree: relative path to `(mode, sha256)`.
+fn tree_snapshot(
+    root: &Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, (u32, Option<Vec<u8>>)> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<std::path::PathBuf, (u32, Option<Vec<u8>>)>,
+    ) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let rel = path.strip_prefix(base).unwrap().to_path_buf();
+            let digest = if meta.is_file() {
+                Some(Sha256::digest(std::fs::read(&path).unwrap()).to_vec())
+            } else {
+                None
+            };
+            out.insert(rel, (meta.mode(), digest));
+            if meta.is_dir() {
+                walk(base, &path, out);
+            }
+        }
+    }
+
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// Bounded raw reader over a child watch stdout pipe that supports holding
+/// backpressure on the initial oversized line.
+struct PipeReader {
+    stdout: std::process::ChildStdout,
+    buffer: Vec<u8>,
+}
+
+impl PipeReader {
+    fn new(stdout: std::process::ChildStdout, request_pipesize: Option<i32>) -> (Self, usize) {
+        use std::os::fd::AsRawFd;
+        let fd = stdout.as_raw_fd();
+        if let Some(size) = request_pipesize {
+            // SAFETY: `fd` is owned by `stdout`.
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, size) };
+        }
+        // SAFETY: `fd` is owned by `stdout`.
+        let capacity = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+        assert!(capacity > 0, "F_GETPIPE_SZ failed");
+        (
+            Self {
+                stdout,
+                buffer: Vec::new(),
+            },
+            capacity as usize,
+        )
+    }
+
+    fn read_chunk(&mut self, max: usize, timeout: Duration) -> Option<usize> {
+        use std::os::fd::AsRawFd;
+        let mut pfd = libc::pollfd {
+            fd: self.stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `pfd` is valid and `stdout` owns the descriptor.
+        let ready = unsafe { libc::poll(&mut pfd, 1, millis) };
+        if ready <= 0 {
+            return None;
+        }
+        let mut chunk = vec![0u8; max];
+        let count = self.stdout.read(&mut chunk).unwrap();
+        self.buffer.extend_from_slice(&chunk[..count]);
+        Some(count)
+    }
+
+    fn hold_initial(&mut self, timeout: Duration) {
+        let count = self
+            .read_chunk(64, timeout)
+            .expect("initial report prefix did not become ready");
+        assert!(
+            count > 0 && self.buffer.starts_with(b"{"),
+            "initial report prefix was not JSON: {:?}",
+            String::from_utf8_lossy(&self.buffer)
+        );
+    }
+
+    fn next_line(&mut self, timeout: Duration) -> Option<Result<Value, &'static str>> {
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.buffer.contains(&b'\n') {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match self.read_chunk(65536, remaining) {
+                None => return None,
+                Some(0) => return Some(Err("eof")),
+                Some(_) => {}
+            }
+        }
+        let newline = self.buffer.iter().position(|byte| *byte == b'\n').unwrap();
+        let line: Vec<u8> = self.buffer.drain(..=newline).collect();
+        let report: Value =
+            serde_json::from_slice(&line[..line.len() - 1]).expect("each watch line is valid JSON");
+        assert_eq!(report["schema"], "arc-workspace-report/3");
+        Some(Ok(report))
+    }
+
+    fn finish(mut self, mut watch: RunningWatch) -> (std::process::ExitStatus, usize, String) {
+        drop(watch.0.stdin.take());
+        let deadline = std::time::Instant::now() + OWED;
+        let status = loop {
+            if let Some(status) = watch.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watch outlived closed stdin"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let mut tail = Vec::new();
+        self.stdout.read_to_end(&mut tail).unwrap();
+        let remaining = self.buffer.len() + tail.len();
+        let mut stderr = String::new();
+        watch
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        (status, remaining, stderr)
+    }
+}
+
+fn padded_feed_line(unregistered_dir: &Path, existing_len: u64) -> Vec<u8> {
+    const ROTATE_AT: u64 = 1 << 20;
+    let template = serde_json::json!({
+        "schema": "arc-workspace-feed/1",
+        "source": "journal",
+        "dir": unregistered_dir.to_str().unwrap(),
+        "at": "2000-01-01T00:00:00.000Z",
+        "padding": "",
+    })
+    .to_string();
+    let split = template.rfind("\"\"").unwrap();
+    let prefix = &template.as_bytes()[..split];
+    let suffix = &template.as_bytes()[split + 2..];
+    let target = (ROTATE_AT - 1 - existing_len) as usize;
+    let pad_len = target - prefix.len() - suffix.len() - 3;
+    let mut line = Vec::with_capacity(target);
+    line.extend_from_slice(prefix);
+    line.push(b'"');
+    line.resize(line.len() + pad_len, b'x');
+    line.push(b'"');
+    line.extend_from_slice(suffix);
+    line.push(b'\n');
+    assert_eq!(line.len(), target);
+    line
+}
+
+/// Claim: a workspace watch whose feed had no active inode at startup still
+/// delivers genuine writes that land in a rotated generation — both when the
+/// replacement active file is absent and when it carries only another
+/// project's notice — matching a fresh report without a refresh request, while
+/// preserving normal no-rotation and single held-inode rotation delivery.
+/// Rejects a follower that ignores `events.jsonl.1` generation changes when no
+/// inode is held.
+#[test]
+fn watch_delivers_notices_across_missing_inode_rotations_and_controls() {
+    for case in [
+        "normal",
+        "held-inode-rotated",
+        "missing-inode-rotated",
+        "missing-inode-replaced",
+    ] {
+        let repo = Repo::new();
+        let projects = repo.home.join("projects");
+        let target = projects.join("target");
+        let sibling = projects.join("sibling");
+        for dir in [&target, &sibling] {
+            std::fs::create_dir_all(dir).unwrap();
+            for args in [
+                &["init", "-q", "-b", "master"][..],
+                &["config", "user.name", "Tester"],
+                &["config", "user.email", "tester@example.invalid"],
+                &["config", "commit.gpgsign", "false"],
+            ] {
+                git(dir, args);
+            }
+            git(dir, &["commit", "-qm", "Seed fixture", "--allow-empty"]);
+        }
+        let file_fr = |project: &Path, topic: &str, title: &str| {
+            repo.arc(project)
+                .args(["fr", topic, "--no-scaffold", "--body-file", "-"])
+                .write_stdin(format!("# {title}\n\nSynthetic witness.\n"))
+                .assert()
+                .success();
+        };
+        let fresh = || {
+            bare(json_stdout_any_status(repo.arc(&projects).args([
+                "workspace",
+                "report",
+                "--here",
+                "--library",
+                "--json",
+            ])))
+        };
+
+        file_fr(&target, "initial-target", "initial-target");
+        file_fr(&sibling, "initial-sibling", "initial-sibling");
+        file_fr(&target, "large-initial-report", &"x".repeat(65536));
+        let before = fresh();
+
+        let feed_dir = repo.home.join(".local/ai/arc/feed");
+        let current = feed_dir.join("events.jsonl");
+        let previous = feed_dir.join("events.jsonl.1");
+        let held_inode = case == "held-inode-rotated";
+        let rotate = case != "normal";
+        let replaced = case == "missing-inode-replaced";
+        if !held_inode {
+            std::fs::rename(&current, &previous).unwrap();
+        }
+        assert_eq!(current.exists(), held_inode, "{case}");
+
+        let mut watch = RunningWatch(
+            repo.spawn_arc_piped(&projects, &["workspace", "watch", "--here", "--library"]),
+        );
+        let (mut reader, capacity) = PipeReader::new(watch.0.stdout.take().unwrap(), Some(4096));
+        let min_bytes = serde_json::to_vec(&before).unwrap().len();
+        assert!(
+            min_bytes > capacity + 64,
+            "{case}: initial report ({min_bytes} B) must exceed pipe ({capacity} B)"
+        );
+
+        reader.hold_initial(OWED);
+
+        if rotate {
+            let existing = std::fs::metadata(&current).map_or(0, |meta| meta.len());
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&current)
+                .unwrap();
+            file.write_all(&padded_feed_line(&repo.home.join("unregistered"), existing))
+                .unwrap();
+            assert_eq!(
+                std::fs::metadata(&current).unwrap().len(),
+                (1 << 20) - 1,
+                "{case}"
+            );
+        }
+
+        file_fr(&target, "rotation-target", "rotation-target");
+        assert_eq!(
+            current.exists(),
+            !rotate,
+            "{case}: unexpected current generation state after target write"
+        );
+        if replaced {
+            file_fr(&sibling, "replacement-sibling", "replacement-sibling");
+            assert!(
+                current.is_file(),
+                "{case}: expected replacement current file"
+            );
+        }
+        let after = fresh();
+
+        let initial = reader
+            .next_line(OWED)
+            .expect("initial report timed out")
+            .expect("unexpected EOF before initial report");
+        assert_eq!(bare(initial), before, "{case}: initial parity mismatch");
+
+        let updated = reader
+            .next_line(Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("{case}: watch missed feed update after rotation"))
+            .unwrap_or_else(|err| panic!("{case}: unexpected {err} waiting for updated report"));
+        assert_eq!(
+            bare(updated),
+            after,
+            "{case}: updated report differs from fresh report"
+        );
+
+        let (status, remaining, stderr) = reader.finish(watch);
+        assert_eq!(status.code(), Some(0), "{case}: stderr={stderr}");
+        assert_eq!(remaining, 0, "{case}: unexpected trailing stdout bytes");
+        assert!(stderr.is_empty(), "{case}: unexpected stderr: {stderr}");
+    }
+}
+
+/// Restores directory permissions on drop so temporary fixture cleanup succeeds.
+struct RestoreMode {
+    path: std::path::PathBuf,
+    mode: u32,
+}
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
+/// Claim: `arc workspace watch` starts read-only when the feed directory is
+/// absent beneath both writable and mode-0555 readable parents — emitting the
+/// initial report matching a fresh report, leaving the fixture untouched, and
+/// exiting cleanly on stdin EOF — and wakes once a writer creates the feed and
+/// publishes its first notice.
+/// Rejects eager feed directory creation at startup or a watch that fails to
+/// reattach from an ancestor directory when the first writer arrives.
+#[test]
+fn watch_starts_read_only_without_feed_dir_and_wakes_on_first_writer() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for case in ["writable-parent", "unwritable-parent", "first-writer"] {
+        let repo = Repo::new();
+        let projects = repo.home.join("projects");
+        let target = projects.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        for args in [
+            &["init", "-q", "-b", "master"][..],
+            &["config", "user.name", "Tester"],
+            &["config", "user.email", "tester@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git(&target, args);
+        }
+        git(&target, &["commit", "-qm", "Seed fixture", "--allow-empty"]);
+        repo.arc(&target)
+            .args(["fr", "initial-target", "--no-scaffold", "--body-file", "-"])
+            .write_stdin("# initial-target\n\nSynthetic witness.\n")
+            .assert()
+            .success();
+
+        let feed_dir = repo.home.join(".local/ai/arc/feed");
+        let parent = feed_dir.parent().unwrap().to_path_buf();
+        std::fs::remove_dir_all(&feed_dir).unwrap();
+        assert!(!feed_dir.exists(), "{case}");
+
+        let _restore = if case == "unwritable-parent" {
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let cparent = std::ffi::CString::new(parent.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `cparent` is a valid NUL-terminated path.
+            assert_ne!(
+                unsafe { libc::access(cparent.as_ptr(), libc::W_OK) },
+                0,
+                "permission witness requires an unprivileged user"
+            );
+            Some(RestoreMode {
+                path: parent.clone(),
+                mode: 0o755,
+            })
+        } else {
+            None
+        };
+
+        let fresh = || {
+            bare(json_stdout_any_status(repo.arc(&projects).args([
+                "workspace",
+                "report",
+                "--here",
+                "--library",
+                "--json",
+            ])))
+        };
+        let before_tree = tree_snapshot(&repo.home);
+        let expected = fresh();
+        assert_eq!(
+            tree_snapshot(&repo.home),
+            before_tree,
+            "{case}: one-shot report modified fixture"
+        );
+
+        let mut watch = RunningWatch(
+            repo.spawn_arc_piped(&projects, &["workspace", "watch", "--here", "--library"]),
+        );
+        let (mut reader, _) = PipeReader::new(watch.0.stdout.take().unwrap(), None);
+        let initial = reader
+            .next_line(OWED)
+            .expect("initial report timed out")
+            .unwrap_or_else(|err| panic!("{case}: unexpected {err} on initial report"));
+        assert_eq!(bare(initial), expected, "{case}: initial parity mismatch");
+        assert!(
+            !feed_dir.exists(),
+            "{case}: watch must not create the feed directory"
+        );
+        assert_eq!(
+            tree_snapshot(&repo.home),
+            before_tree,
+            "{case}: watch modified the fixture at startup"
+        );
+
+        if case == "first-writer" {
+            // An unrelated creation in the watched parent must not emit a report.
+            std::fs::write(parent.join("unrelated-note"), b"noop").unwrap();
+            assert!(
+                reader.next_line(Duration::from_millis(600)).is_none(),
+                "unrelated parent file creation caused a spurious emission"
+            );
+
+            repo.arc(&target)
+                .args(["fr", "first-writer", "--no-scaffold", "--body-file", "-"])
+                .write_stdin("# first-writer\n\nSynthetic witness.\n")
+                .assert()
+                .success();
+            assert!(
+                feed_dir.join("events.jsonl").is_file(),
+                "writer should initialize the workspace feed"
+            );
+            let after = fresh();
+            let updated = reader
+                .next_line(Duration::from_secs(10))
+                .expect("watch did not wake after first writer initialized feed")
+                .expect("unexpected EOF after first writer");
+            assert_eq!(bare(updated), after, "first-writer report parity mismatch");
+        }
+
+        let (status, remaining, stderr) = reader.finish(watch);
+        assert_eq!(status.code(), Some(0), "{case}: stderr={stderr}");
+        assert_eq!(remaining, 0, "{case}: unexpected trailing stdout bytes");
+        assert!(stderr.is_empty(), "{case}: unexpected stderr: {stderr}");
+        if case != "first-writer" {
+            assert_eq!(
+                tree_snapshot(&repo.home),
+                before_tree,
+                "{case}: watch modified the fixture on shutdown"
+            );
+        }
+    }
+}
