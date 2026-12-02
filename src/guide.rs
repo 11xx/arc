@@ -7448,14 +7448,17 @@ BOUNDED PLANS
     `arc progress retire`.
 
   Checkpoints as questions (`arc guide questions`, `arc guide milestones`):
-    Pose a bounded checkpoint packet on a discussion with
-    `arc journal question <file> --placement opening|closing --option <opt> --body-file <file>`
+    Pose a bounded checkpoint packet on a discussion with at least two options:
+    `arc journal question <file> --placement opening|closing --option <opt-a> --option <opt-b> --body-file <file>`
     and record delivery with `arc journal delivered <file> --question <id> --to person`.
-    Hold waiting slices individually with `arc progress wait`, or gate an entire
-    milestone wave (including wave 0) with
-    `arc milestone wave add <milestone> <id> --after-question <discussion>:<question>`.
-    Answering the question (`arc journal answer`) opens the gate. A skipped
-    checkpoint is never recorded as passed; record owed follow-up explicitly.
+    Hold waiting slices individually with `arc progress wait`, or gate open
+    critical-track items in a milestone wave (including wave 0) and later gated
+    waves with
+    `arc milestone wave add <milestone> <id> --after-question <discussion>:<question>`
+    (sideband tracks remain eligible; see `arc guide milestones` for the full
+    wave-readiness rule). Answering the question (`arc journal answer`) opens
+    the gate. A skipped checkpoint is never recorded as passed; record owed
+    follow-up explicitly.
 
   Milestones as multi-track runtime (`arc guide milestones`, `arc milestone --help`, `arc begin --help`):
     Compose one or more progress series under
@@ -7484,14 +7487,15 @@ BOUNDED PLANS
       path untouched between the brief base and patchset head blocks readiness
       with exit 22 (`siblings-unchanged`); undeclared touched paths remain
       advisory.
-    - Per-item proof: opt in on a local series (`--proof required`) or per item
-      with `arc progress proof`. Bind acceptance probes to covered items with
+    - Per-item proof: opt in on a local series (`--proof required`) or override
+      individual items (`required` or `none`) with `arc progress proof` (see
+      `arc guide progress`). Bind acceptance probes to covered items with
       `--probe <name=cmd> --for <name=series:item>` or `--probes-json`. Each
-      linked standing item in an active local proof-required series must be
-      covered by a discriminating probe (failing at base, passing at head); any
-      uncovered item blocks readiness with exit 23 (`items-unproved`). Proof
-      scope is this project's journal only. Integrated items surface `proved`
-      and `proved_by` in `arc progress`.
+      linked standing item in an active local series whose effective item proof
+      mode is `required` must be covered by a discriminating probe (failing at
+      base, passing at head); any uncovered item blocks readiness with exit 23
+      (`items-unproved`). Proof scope is this project's journal only.
+      Integrated items surface `proved` and `proved_by` in `arc progress`.
     - Readiness precedence: `acceptance-probes-not-green` (12) ->
       `siblings-unchanged` (22) -> `items-unproved` (23) -> `hold-active` (4).
 
