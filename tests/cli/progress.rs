@@ -3986,3 +3986,153 @@ fn progress_proof_mode_and_proved_projection() {
     assert!(plain_out.contains("proved by p1, p2"), "{plain_out}");
     assert!(plain_out.contains("[proof: none]"), "{plain_out}");
 }
+
+#[test]
+fn progress_link_supports_cross_series_items_and_positional_proof_override() {
+    let repo = Repo::new();
+    let first = start(&repo, &repo.root, "first", &["Alpha", "Beta"]);
+    let second = start(&repo, &repo.root, "second", &["Gamma"]);
+
+    // Positional item override on `progress proof` works alongside `--item`, and combining both fails.
+    let out = progress(&repo, &repo.root, &["proof", "first", "i1", "required"]);
+    assert!(out.contains("proof i1: required"), "{out}");
+    let after_on = report(&repo, &repo.root, &[&first]);
+    assert_eq!(
+        series(&after_on, &first)["items"][0]["proof_required"],
+        true
+    );
+    assert!(series(&after_on, &first)["items"][1]
+        .get("proof_required")
+        .is_none());
+
+    repo.arc(&repo.root)
+        .args([
+            "progress", "proof", "first", "i1", "required", "--item", "i2",
+        ])
+        .assert()
+        .failure();
+
+    let out_off = progress(&repo, &repo.root, &["proof", "first", "i1", "none"]);
+    assert!(out_off.contains("proof i1: none"), "{out_off}");
+
+    // Cross-series `progress link` atomically links items across multiple series and refuses canonical duplicates.
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "multi-link",
+        "--no-worktree",
+    ])));
+    repo.arc(&repo.root)
+        .args([
+            "progress",
+            "link",
+            "first",
+            "i1",
+            &change_id,
+            "--item",
+            &format!("{first}:i1"),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("duplicate item"));
+
+    let linked = progress(
+        &repo,
+        &repo.root,
+        &[
+            "link",
+            "first",
+            "i1",
+            &change_id,
+            "--item",
+            "i2",
+            "--item",
+            "second:i1",
+        ],
+    );
+    assert!(linked.contains("linked i1 to"), "{linked}");
+    assert!(linked.contains("linked i2 to"), "{linked}");
+    assert!(linked.contains("linked second:i1 to"), "{linked}");
+
+    let after_link = report(&repo, &repo.root, &[]);
+    assert_eq!(series(&after_link, &first)["items"][0]["change"], change_id);
+    assert_eq!(series(&after_link, &first)["items"][1]["change"], change_id);
+    assert_eq!(
+        series(&after_link, &second)["items"][0]["change"],
+        change_id
+    );
+}
+
+#[test]
+fn begin_item_fails_non_zero_with_recovery_guidance_when_link_batch_cannot_write() {
+    let repo = Repo::new();
+    let first = stdout(repo.arc(&repo.root).args([
+        "progress", "start", "first", "--title", "First", "--proof", "required", "--item", "One",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let second = stdout(repo.arc(&repo.root).args([
+        "progress", "start", "second", "--title", "Second", "--proof", "required", "--item", "Two",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+
+    // Control: normal cross-series batch succeeds.
+    let ok_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "batch-ok",
+        "--no-worktree",
+        "--item",
+        "first:i1",
+        "--item",
+        "second:i1",
+    ])));
+    let ok_report = report(&repo, &repo.root, &[]);
+    assert_eq!(series(&ok_report, &first)["items"][0]["change"], ok_id);
+    assert_eq!(series(&ok_report, &second)["items"][0]["change"], ok_id);
+    git(&repo.root, &["checkout", "master"]);
+
+    // Prepare two fresh unlinked items and fault-inject `<jdir>/exchange` as read-only
+    // (0555) so preflight recovery sees no pending file, the change opens, and `write_events`
+    // fails when staging the atomic `item-linked` batch.
+    use std::os::unix::fs::PermissionsExt;
+    progress(&repo, &repo.root, &["add", "first", "Three"]);
+    progress(&repo, &repo.root, &["add", "second", "Four"]);
+    let jdir = journal_dir(&repo, &repo.root);
+    let events_before = fs::read(jdir.join("events.jsonl")).unwrap();
+    let exchange = jdir.join("exchange");
+    fs::create_dir_all(&exchange).unwrap();
+    fs::set_permissions(&exchange, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = repo
+        .arc(&repo.root)
+        .args([
+            "begin",
+            "batch-fail",
+            "--no-worktree",
+            "--item",
+            "first:i2",
+            "--item",
+            "second:i2",
+        ])
+        .output()
+        .unwrap();
+    // Restore permissions immediately so tempdir cleanup succeeds.
+    fs::set_permissions(&exchange, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        !output.status.success(),
+        "expected `begin --item` to fail when linking fails; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("opened change"), "{stderr}");
+    assert!(stderr.contains("arc progress link"), "{stderr}");
+    assert!(stderr.contains("arc abandon"), "{stderr}");
+    // Journal event log remained byte-identical (neither item attached).
+    assert_eq!(fs::read(jdir.join("events.jsonl")).unwrap(), events_before);
+}

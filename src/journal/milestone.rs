@@ -162,6 +162,26 @@ fn valid_placement<T: ?Sized>(
     }
 }
 
+/// Exact set of `milestone-*` event names recognized by [`well_formed`].
+///
+/// Kept finite and shared with strict journal validation so unknown future
+/// `milestone-*` events remain ignored for forward compatibility while
+/// malformed recognized events still fail closed.
+pub(super) fn is_known_event_name(kind: &str) -> bool {
+    matches!(
+        kind,
+        "milestone-wave-added"
+            | "milestone-wave-renamed"
+            | "milestone-wave-moved"
+            | "milestone-wave-removed"
+            | "milestone-track-added"
+            | "milestone-track-role-set"
+            | "milestone-track-moved"
+            | "milestone-track-removed"
+            | "milestone-checkpoint-bound"
+    )
+}
+
 pub(super) fn well_formed(event: &JournalEvent) -> bool {
     let f = &event.milestone;
     if !event.file.as_deref().is_some_and(is_milestone_file) {

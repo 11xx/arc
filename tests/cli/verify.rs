@@ -8029,4 +8029,144 @@ fn proof_check_fails_closed_on_unreadable_or_unresolvable_journal_and_allows_abs
             .is_some_and(|msg| msg.contains("dangling or inaccessible symlink")),
         "expected dangling symlink error, got: {dangling_json}"
     );
+
+    // 11. Forward compatibility: an unknown `milestone-*` event under a supported
+    // schema is ignored and does NOT fail closed on an unrelated ready change,
+    // while a malformed recognized `milestone-wave-added` event DOES fail closed.
+    let forward_repo = Repo::new();
+    let fwd_cid = opened_change_id(&stdout(forward_repo.arc(&forward_repo.root).args([
+        "begin",
+        "fwd-compat",
+        "--no-worktree",
+    ])));
+    forward_repo.commit(&forward_repo.root, "ok.txt", "ok\n", "feat: ok");
+    stdout(
+        forward_repo
+            .arc(&forward_repo.root)
+            .args(["snapshot", &fwd_cid]),
+    );
+    stdout(forward_repo.arc(&forward_repo.root).args([
+        "review",
+        &fwd_cid,
+        "--verdict",
+        "approved",
+    ]));
+    let fwd_jdir = PathBuf::from(
+        stdout(
+            forward_repo
+                .arc(&forward_repo.root)
+                .args(["journal", "dir"]),
+        )
+        .trim(),
+    );
+    fs::create_dir_all(&fwd_jdir).unwrap();
+    let fwd_events = fwd_jdir.join("events.jsonl");
+    fs::write(
+        &fwd_events,
+        "{\"schema\":\"journal-events/2\",\"ts\":\"2026-12-02T00:00:00Z\",\"event\":\"milestone-future-advisory\",\"topic\":\"m\",\"file\":\"20261202T000000Z-m-milestone.md\"}\n",
+    )
+    .unwrap();
+    forward_repo
+        .arc(&forward_repo.root)
+        .args(["check", &fwd_cid, "--json"])
+        .assert()
+        .code(0);
+
+    // Malformed recognized milestone event fails closed with exit 23.
+    fs::write(
+        &fwd_events,
+        "{\"schema\":\"journal-events/2\",\"ts\":\"2026-12-02T00:00:00Z\",\"event\":\"milestone-wave-added\",\"topic\":\"m\",\"file\":\"20261202T000000Z-m-milestone.md\"}\n",
+    )
+    .unwrap();
+    forward_repo
+        .arc(&forward_repo.root)
+        .args(["check", &fwd_cid, "--json"])
+        .assert()
+        .code(23);
+}
+
+#[test]
+fn brief_refuses_duplicate_canonical_probe_item_bindings_via_for_and_probes_json() {
+    let repo = Repo::new();
+    let series_file = stdout(repo.arc(&repo.root).args([
+        "progress", "start", "demo", "--title", "Demo", "--proof", "required", "--item", "One",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let cid = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "dup-for",
+        "--no-worktree",
+        "--item",
+        "demo:i1",
+    ])));
+
+    // Duplicate via topic + canonical filename in `--for` is refused.
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            &cid,
+            "--body-file",
+            "-",
+            "--probe",
+            "p=test -f a.txt",
+            "--for",
+            "demo:i1",
+            "--for",
+            &format!("{series_file}:i1"),
+        ])
+        .write_stdin("Brief body\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("duplicate --for item"));
+
+    // Duplicate via topic + canonical filename in `--probes-json` is refused.
+    let probes_json = serde_json::json!([{
+        "name": "p",
+        "command": "test -f a.txt",
+        "items": ["demo:i1", format!("{series_file}:i1")],
+    }])
+    .to_string();
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            &cid,
+            "--body-file",
+            "-",
+            "--probes-json",
+            &probes_json,
+        ])
+        .write_stdin("Brief body\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("duplicate item"));
+
+    // Valid single binding succeeds, and idempotent reassertion across brief v2 succeeds.
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            &cid,
+            "--body-file",
+            "-",
+            "--probe",
+            "p=test -f a.txt",
+            "--for",
+            "demo:i1",
+        ])
+        .write_stdin("Brief body\n")
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            &cid,
+            "--cause-note",
+            "idempotent reassert",
+            "--for",
+            &format!("p={series_file}:i1"),
+        ])
+        .assert()
+        .success();
 }

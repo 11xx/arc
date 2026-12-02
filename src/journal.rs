@@ -11239,7 +11239,7 @@ impl JournalEvent {
             | "series-proof"
             | "series-related"
             | "series-unrelated" => series::well_formed(self),
-            kind if kind.starts_with("milestone-") => milestone::well_formed(self),
+            kind if milestone::is_known_event_name(kind) => milestone::well_formed(self),
             _ => false,
         }
     }
@@ -12241,7 +12241,7 @@ fn is_recognized_event_name(kind: &str) -> bool {
             | "series-proof"
             | "series-related"
             | "series-unrelated"
-    ) || kind.starts_with("milestone-")
+    ) || milestone::is_known_event_name(kind)
 }
 
 /// Strictly resolve and read this project's local journal for readiness proof
@@ -12318,10 +12318,6 @@ pub(crate) fn read_events_for_proof_check(cwd: &Path) -> Result<Option<Vec<Journ
                 idx + 1
             );
         };
-        let known_schema = matches!(
-            obj.get("schema").and_then(serde_json::Value::as_str),
-            None | Some("journal-events/1" | "journal-events/2")
-        );
         let event_name = obj
             .get("event")
             .and_then(serde_json::Value::as_str)
@@ -12340,7 +12336,7 @@ pub(crate) fn read_events_for_proof_check(cwd: &Path) -> Result<Option<Vec<Journ
                     );
                 }
             }
-            Err(err) if known_schema || recognized => {
+            Err(err) if recognized || event_name.is_none() => {
                 bail!(
                     "malformed journal event in {} at line {}: {err}",
                     jsonl.display(),

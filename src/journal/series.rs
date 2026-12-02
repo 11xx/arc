@@ -1982,34 +1982,14 @@ pub(crate) fn linkable(
 }
 
 /// Link one or more items of a single series to the same change atomically
-/// under one transition lock. Every item is validated before any `item-linked`
-/// event is written so an invalid or conflicting item leaves the log unchanged.
-pub(crate) fn link_many(
-    ctx: &Ctx,
-    name: &str,
-    items: &[(&str, Option<&ItemLink>, bool)],
-    link: &ItemLink,
-) -> Result<()> {
-    let open = open_for_write(ctx, name)?;
-    let mut seen = BTreeSet::new();
-    let mut events = Vec::with_capacity(items.len());
-    for &(id, expected, replaceable) in items {
-        if !seen.insert(id) {
-            bail!("duplicate item {id} in link request");
-        }
-        let event = validate_link_in_open(
-            ctx,
-            &open.series,
-            &open.topic,
-            id,
-            link,
-            expected,
-            None,
-            replaceable,
-        )?;
-        events.push(event);
-    }
-    open.append_batch(ctx, &events)
+/// Link one or more items across one or more local series to the same change
+/// atomically under one transition lock. Every item is validated before any
+/// `item-linked` event is written so an invalid or conflicting item leaves the
+/// log unchanged.
+pub(crate) fn link_many(ctx: &Ctx, items: &[HeldLinkTarget<'_>], link: &ItemLink) -> Result<()> {
+    let dir = resolve_dir(&ctx.cwd)?;
+    let lock = lock_journal_transition(&dir)?;
+    link_many_with_held_lock(ctx, items, link, &lock)
 }
 
 /// One item to attach inside an atomic `link_many_with_held_lock` batch.

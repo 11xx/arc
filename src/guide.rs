@@ -7068,8 +7068,8 @@ PROGRESS
     add <title> [--before|--after <item>] [--from [<project>::]<file>] [--wave W] [--on REF]... [--proof required|none]
     rename <item> <title>                   move <item> --before|--after <item>
     drop <item> --reason R                  done <item> [--by <artifact|cp>] [--note N]
-    reopen <item> [--note N]                link <item> [--item <item>]... [<project>::]<change>
-    unlink <item>                           proof <required|none> [--item <item>]
+    reopen <item> [--note N]                link <item> [--item <item|series:item>]... [<project>::]<change>
+    unlink <item>                           proof [<item>] <required|none> [--item <item>]
     source <item> [<project>::]<file>       unsource <item>
     waves add|rename|move|remove ...        wave <item> <wave>
     unwave <item>                           depend <item> --on <ref>
@@ -7122,7 +7122,7 @@ PROGRESS
 
   Opt-in per-item proof enforcement. A series defaults to `proof = none` and
   imposes no extra check unless opted in via `start --proof required`,
-  `add --proof required`, or `proof <series> required|none [--item <item>]`.
+  `add --proof required`, or `proof <series> [<item>] required|none`.
   A standing item's effective mode is `item.proof.unwrap_or(series.proof)`:
   an item on a `required` series may opt out with `--proof none`, and one on
   a `none` series may opt in with `--proof required`. Proof checking is

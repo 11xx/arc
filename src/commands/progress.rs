@@ -207,25 +207,25 @@ pub enum ProgressCmd {
         #[arg(long)]
         note: Option<String>,
     },
-    /// Link one or more items of a series to a change, of this project's
-    /// ledger or another's
+    /// Link one or more items of one or more local series to a change, of this
+    /// project's ledger or another's
     ///
     /// Each item's stage then follows the change, read from the ledger that
-    /// holds it. Pass additional items in the same series with repeatable
-    /// `--item <ITEM>` flags (never comma-separated lists); every item is
-    /// validated before any event is written. An item already linked takes a
-    /// new link only when its change closed without integrating, and only
-    /// while its link is still the one this command read. `arc begin <slug>
-    /// --item <series>:<item>` (repeatable) links at the moment a change of
-    /// this project is opened.
+    /// holds it. Pass additional items with repeatable `--item <ITEM>` (in the
+    /// same series) or `--item <SERIES:ITEM>` (in another local series; never
+    /// comma-separated lists); every item is validated before any event is
+    /// written. An item already linked takes a new link only when its change
+    /// closed without integrating, and only while its link is still the one
+    /// this command read. `arc begin <slug> --item <series>:<item>`
+    /// (repeatable) links at the moment a change of this project is opened.
     Link {
-        /// Series filename or topic
+        /// Series filename or topic for the first item (and bare `--item` ids)
         series: String,
         /// Item id, such as i3
         item: String,
-        /// Additional item id in the same series to link to the change
-        /// (repeatable; comma-separated lists are refused)
-        #[arg(long = "item", value_name = "ITEM")]
+        /// Additional item id (`ITEM` in the same series, or `SERIES:ITEM` in
+        /// another local series; repeatable; comma-separated lists are refused)
+        #[arg(long = "item", value_name = "ITEM|SERIES:ITEM")]
         extra_items: Vec<String>,
         /// Change ID or unique prefix; `<project>::<change>` names a change
         /// of another registered project, by slug or label
@@ -240,17 +240,23 @@ pub enum ProgressCmd {
     },
     /// Set the proof requirement on a series default or a single standing item
     ///
-    /// Without `--item`, sets the series' default proof mode (`required` or
-    /// `none`). With `--item <ITEM>`, overrides that item's proof mode
-    /// independently of the series default. Proof enforcement is local-journal-only:
-    /// only active, unretired progress series in this project's journal block
-    /// readiness when a linked standing item requires proof.
+    /// Sets the series' default proof mode (`arc progress proof <SERIES>
+    /// <required|none>`) or overrides a single standing item's proof mode
+    /// independently of the series default (`arc progress proof <SERIES> <ITEM>
+    /// <required|none>` or `--item <ITEM>`). Proof enforcement is
+    /// local-journal-only: only active, unretired progress series in this
+    /// project's journal block readiness when a linked standing item requires
+    /// proof.
     Proof {
         /// Series filename or topic
         series: String,
-        /// Proof mode: `required` or `none`
-        #[arg(value_enum)]
-        mode: crate::journal::ProofMode,
+        /// Standing item id (such as `i3`) when followed by MODE, or the proof
+        /// mode (`required` or `none`) when setting the series default
+        #[arg(value_name = "ITEM|MODE")]
+        first: String,
+        /// Proof mode (`required` or `none`) when a positional item id precedes it
+        #[arg(value_enum, value_name = "MODE", conflicts_with = "item")]
+        mode: Option<crate::journal::ProofMode>,
         /// Override a single item's proof mode instead of the series default
         #[arg(long)]
         item: Option<String>,
@@ -603,39 +609,70 @@ pub fn run(ctx: &Ctx, args: ProgressArgs) -> Result<i32> {
             extra_items,
             change,
         } => {
-            let mut item_ids = Vec::with_capacity(1 + extra_items.len());
-            item_ids.push(item);
-            item_ids.extend(extra_items);
-            let mut seen = std::collections::BTreeSet::new();
-            for id in &item_ids {
-                if id.contains(',') {
+            if item.contains(',') {
+                bail!(
+                    "comma-separated item lists are not accepted ({item:?}); pass each \
+                     additional item with its own repeatable `--item <ITEM|SERIES:ITEM>` flag"
+                );
+            }
+            let mut specs: Vec<(String, String, String)> =
+                Vec::with_capacity(1 + extra_items.len());
+            specs.push((name.clone(), item.clone(), item));
+            for raw in extra_items {
+                if raw.contains(',') {
                     bail!(
-                        "comma-separated item lists are not accepted ({id:?}); pass each \
-                         additional item with its own repeatable `--item <ITEM>` flag"
+                        "comma-separated item lists are not accepted ({raw:?}); pass each \
+                         additional item with its own repeatable `--item <ITEM|SERIES:ITEM>` flag"
                     );
                 }
-                if !seen.insert(id.as_str()) {
-                    bail!("duplicate item {id} in `arc progress link`");
+                if raw.contains(crate::journal::REFERENCE_SEPARATOR) {
+                    bail!(
+                        "cross-project series reference {raw:?} is not allowed in `arc progress link`; \
+                         name a local series as `SERIES:ITEM`"
+                    );
+                }
+                if let Some((other_series, other_item)) = raw.rsplit_once(':') {
+                    if other_series.is_empty()
+                        || other_item.is_empty()
+                        || other_series.contains(':')
+                    {
+                        bail!(
+                            "invalid `--item` target {raw:?}; pass `<ITEM>` in `{name}` or `<SERIES>:<ITEM>`"
+                        );
+                    }
+                    specs.push((other_series.to_string(), other_item.to_string(), raw));
+                } else {
+                    specs.push((name.clone(), raw.clone(), raw));
                 }
             }
-            let targets: Vec<ItemTarget> = item_ids
+            let targets: Vec<ItemTarget> = specs
                 .iter()
-                .map(|id| preflight_item(ctx, &name, id))
+                .map(|(series_ref, id, _)| preflight_item(ctx, series_ref, id))
                 .collect::<Result<Vec<_>>>()?;
+            let mut seen = std::collections::BTreeSet::new();
+            for target in &targets {
+                if !seen.insert((target.series.as_str(), target.item.as_str())) {
+                    bail!(
+                        "duplicate item {}:{} in `arc progress link`",
+                        target.series,
+                        target.item
+                    );
+                }
+            }
             let (link, shown) = resolve_link(ctx, &change)?;
-            let batch: Vec<(&str, Option<&ItemLink>, bool)> = targets
+            let batch: Vec<series::HeldLinkTarget<'_>> = targets
                 .iter()
-                .map(|target| {
-                    (
-                        target.item.as_str(),
-                        target.expected.as_ref(),
-                        target.replaceable,
-                    )
+                .map(|target| series::HeldLinkTarget {
+                    series: target.series.as_str(),
+                    item: target.item.as_str(),
+                    expected: target.expected.as_ref(),
+                    expected_source: None,
+                    replaceable: target.replaceable,
                 })
                 .collect();
-            series::link_many(ctx, &targets[0].series, &batch, &link)?;
-            for id in &item_ids {
-                println!("linked {id} to {shown}");
+            series::link_many(ctx, &batch, &link)?;
+            for (_, _, display) in &specs {
+                println!("linked {display} to {shown}");
             }
         }
         ProgressCmd::Unlink { series: name, item } => {
@@ -644,14 +681,31 @@ pub fn run(ctx: &Ctx, args: ProgressArgs) -> Result<i32> {
         }
         ProgressCmd::Proof {
             series: name,
+            first,
             mode,
             item,
         } => {
-            let changed = series::set_proof(ctx, &name, item.as_deref(), mode)?;
+            let (target_item, proof_mode) = match mode {
+                Some(proof_mode) => (Some(first), proof_mode),
+                None => {
+                    let proof_mode = <crate::journal::ProofMode as clap::ValueEnum>::from_str(
+                        &first, true,
+                    )
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "invalid proof mode {first:?}: expected `required` or `none` \
+                             (to override an item, pass `arc progress proof {name} <ITEM> <required|none>` \
+                             or `--item <ITEM>`)"
+                        )
+                    })?;
+                    (item, proof_mode)
+                }
+            };
+            let changed = series::set_proof(ctx, &name, target_item.as_deref(), proof_mode)?;
             let suffix = if changed { "" } else { " (unchanged)" };
-            match item {
-                Some(id) => println!("proof {id}: {mode}{suffix}"),
-                None => println!("proof {name}: {mode}{suffix}"),
+            match target_item {
+                Some(id) => println!("proof {id}: {proof_mode}{suffix}"),
+                None => println!("proof {name}: {proof_mode}{suffix}"),
             }
         }
         ProgressCmd::Source {

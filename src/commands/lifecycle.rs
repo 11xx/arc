@@ -652,13 +652,25 @@ pub fn begin(
         if let Err(error) =
             super::progress::link_opened_many(ctx, &item_targets, &change_id, item_lock)
         {
+            drop(transition_locks);
             let listed = item_targets
                 .iter()
                 .map(|target| format!("{}:{}", target.series(), target.item()))
                 .collect::<Vec<_>>()
                 .join(", ");
-            eprintln!(
-                "warning: could not link the change to progress item(s) ({listed}): {error:#}"
+            let extra = item_targets[1..]
+                .iter()
+                .map(|target| format!(" --item {}:{}", target.series(), target.item()))
+                .collect::<String>();
+            let recovery = format!(
+                "arc progress link {} {} {change_id}{extra}",
+                item_targets[0].series(),
+                item_targets[0].item()
+            );
+            bail!(
+                "opened change {change_id} on branch {branch_name}, but failed to link progress \
+                 item(s) ({listed}): {error:#}; link them explicitly with `{recovery}` or \
+                 abandon the change with `arc abandon {change_id} --reason \"...\"`"
             );
         }
     }
@@ -1615,6 +1627,7 @@ fn edit_acceptance_probes(
         probe.timeout_seconds = Some(timeout_seconds);
     }
     let mut resolver = LocalProbeItemResolver::new(ctx);
+    let mut seen_for: BTreeSet<(String, String)> = BTreeSet::new();
     for entry in probe_for {
         let (name, raw_item) = if let Some((name, item_ref)) = entry.split_once('=') {
             crate::ids::validate_slug(name)?;
@@ -1628,6 +1641,9 @@ fn edit_acceptance_probes(
             bail!("acceptance probe {name:?} cannot bind items and be withdrawn together");
         }
         let canonical = resolver.resolve(raw_item)?;
+        if !seen_for.insert((name.clone(), canonical.clone())) {
+            bail!("duplicate --for item {canonical:?} on acceptance probe {name:?} (from {raw_item:?})");
+        }
         let probe = probes
             .iter_mut()
             .find(|probe| probe.name == name)
@@ -1662,6 +1678,7 @@ fn read_acceptance_probes(ctx: &Ctx, source: &str) -> Result<Vec<AcceptanceProbe
             bail!("acceptance probe {:?} has an empty command", probe.name);
         }
         let mut canonical_items = Vec::with_capacity(probe.items.len());
+        let mut seen_items = BTreeSet::new();
         for raw_item in &probe.items {
             let canonical = resolver.resolve(raw_item).with_context(|| {
                 format!(
@@ -1669,9 +1686,13 @@ fn read_acceptance_probes(ctx: &Ctx, source: &str) -> Result<Vec<AcceptanceProbe
                     probe.name
                 )
             })?;
-            if !canonical_items.contains(&canonical) {
-                canonical_items.push(canonical);
+            if !seen_items.insert(canonical.clone()) {
+                bail!(
+                    "duplicate item {canonical:?} on acceptance probe {:?} (from {raw_item:?})",
+                    probe.name
+                );
             }
+            canonical_items.push(canonical);
         }
         probe.items = canonical_items;
     }
