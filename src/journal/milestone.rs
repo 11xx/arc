@@ -21,6 +21,8 @@ pub(crate) struct MilestoneFields {
     milestone_advisory_waves: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     milestone_brief_scaffold: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    milestone_review_rounds: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     milestone_must_read: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +145,8 @@ pub(crate) struct Milestone {
     pub(crate) advisory_waves: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) brief_scaffold: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) review_rounds: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) must_read: Vec<String>,
     pub(crate) waves: Vec<Wave>,
@@ -547,6 +551,7 @@ pub(crate) fn replay(events: &[JournalEvent], file: &str) -> Option<Milestone> {
         follows: start.milestone.milestone_follows.clone(),
         advisory_waves: start.milestone.milestone_advisory_waves,
         brief_scaffold: start.milestone.milestone_brief_scaffold.clone(),
+        review_rounds: start.milestone.milestone_review_rounds,
         must_read: start.milestone.milestone_must_read.clone(),
         waves: Vec::new(),
         tracks: Vec::new(),
@@ -631,6 +636,7 @@ pub(crate) fn start(
     waves: &[String],
     advisory_waves: bool,
     brief_scaffold: Option<&str>,
+    review_rounds: Option<std::num::NonZeroU32>,
     must_read: &[String],
 ) -> Result<String> {
     ensure!(valid_topic(topic), "topic {topic:?} must be kebab-case");
@@ -697,6 +703,7 @@ pub(crate) fn start(
     note.milestone.milestone_follows = follows.map(str::to_string);
     note.milestone.milestone_advisory_waves = advisory_waves;
     note.milestone.milestone_brief_scaffold = brief_scaffold;
+    note.milestone.milestone_review_rounds = review_rounds;
     note.milestone.milestone_must_read = validated_must_read;
     let mut records = vec![note];
     for (id, title) in waves {
@@ -906,6 +913,7 @@ fn check_wave_id(id: &str) -> Result<()> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InheritedContract {
     pub(crate) brief_scaffold: Option<String>,
+    pub(crate) review_rounds: Option<std::num::NonZeroU32>,
     pub(crate) must_read: Vec<String>,
 }
 
@@ -921,6 +929,7 @@ pub(crate) fn inherited_contract_in(
         return Ok(InheritedContract::default());
     }
     let mut scaffold: Option<(String, String)> = None;
+    let mut review_rounds = None;
     let mut must_read: Vec<String> = Vec::new();
     for ms in active_in(events) {
         let attaches_target = ms.tracks.iter().any(|track| {
@@ -941,6 +950,14 @@ pub(crate) fn inherited_contract_in(
                 ),
             }
         }
+        if let Some(rounds) = ms.review_rounds {
+            ensure!(
+                review_rounds.is_none_or(|existing| existing == rounds),
+                "conflicting milestone review rounds for targeted items, including {}",
+                ms.file
+            );
+            review_rounds = Some(rounds);
+        }
         for locator in &ms.must_read {
             if !must_read.contains(locator) {
                 must_read.push(locator.clone());
@@ -949,6 +966,7 @@ pub(crate) fn inherited_contract_in(
     }
     Ok(InheritedContract {
         brief_scaffold: scaffold.map(|(_, name)| name),
+        review_rounds,
         must_read,
     })
 }

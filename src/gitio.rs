@@ -3503,6 +3503,51 @@ pub fn raw_tree_diff_between(cwd: &Path, left: &str, right: &str) -> Result<Vec<
     parse_raw_tree_diff(&raw)
 }
 
+/// Equal old and new entries on every changed path prove an identical edit,
+/// including modes, deletions, binary content and submodule identities.
+pub(crate) fn identical_change_diff(
+    cwd: &Path,
+    old_base: &str,
+    old_head: &str,
+    new_base: &str,
+    new_head: &str,
+) -> Result<bool> {
+    let original = raw_tree_diff_between(cwd, old_base, old_head)?;
+    Ok(!original.is_empty() && original == raw_tree_diff_between(cwd, new_base, new_head)?)
+}
+
+/// A fallback may run Git hooks and user configuration. Match each
+/// straight-line commit as well as the aggregate edit before using its
+/// result to carry an approval.
+pub(crate) fn identical_fallback_replay(
+    cwd: &Path,
+    old_base: &str,
+    old_head: &str,
+    new_base: &str,
+    new_head: &str,
+) -> Result<bool> {
+    let old = range_commits_with_parents(cwd, old_base, old_head)?;
+    let new = range_commits_with_parents(cwd, new_base, new_head)?;
+    if old.is_empty() || old.len() != new.len() {
+        return Ok(false);
+    }
+    let mut old_parent = old_base;
+    let mut new_parent = new_base;
+    for ((before, before_parents), (after, after_parents)) in old.iter().zip(&new) {
+        if before_parents.len() != 1
+            || before_parents[0] != old_parent
+            || after_parents.len() != 1
+            || after_parents[0] != new_parent
+            || !identical_change_diff(cwd, old_parent, before, new_parent, after)?
+        {
+            return Ok(false);
+        }
+        old_parent = before;
+        new_parent = after;
+    }
+    Ok(old_parent == old_head && new_parent == new_head)
+}
+
 /// Zero-context unified diff bytes between two Git blob object ids, pinned
 /// against user diff configuration so hunk boundaries are deterministic.
 pub fn diff_blobs_u0(cwd: &Path, left_oid: &str, right_oid: &str) -> Result<Vec<u8>> {

@@ -2573,3 +2573,217 @@ fn tracked_config_cap_overflow_fails_closed_symmetrically() {
         repo.arc(&wt).args(["check", &change]).assert().code(2);
     }
 }
+
+#[test]
+fn guarded_writer_rewrite_can_keep_the_original_write_line() {
+    let repo = Repo::new();
+    let name = "guarded-writer";
+    stdout(repo.arc(&repo.root).args(["begin", name]));
+    let worktree = repo.home.join(".worktrees/repo-guarded-writer");
+    repo.commit(
+        &worktree,
+        "writer.rs",
+        "let fd = writer.fd();\nwrite(fd);\nfinish();\n",
+        "feat: writer",
+    );
+    stdout(repo.arc(&worktree).args(["snapshot", name]));
+    let output = stdout(repo.arc(&worktree).args([
+        "finding",
+        name,
+        "--blocking",
+        "--summary",
+        "wait for a writable descriptor",
+    ]));
+    let finding = output
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+    repo.commit(
+        &worktree,
+        "writer.rs",
+        "let fd = writer.fd();\nif select_writable(fd) { write_ready(fd); }\nfinish();\n",
+        "fix: guard the write",
+    );
+    let fix = repo.head(&worktree);
+    stdout(repo.arc(&worktree).args([
+        "resolve", name, finding, "--status", "resolved", "--commit", &fix,
+    ]));
+    repo.commit(
+        &worktree,
+        "writer.rs",
+        "let fd = writer.fd();\nif !poll_writable(fd) { return; }\nwrite(fd);\nfinish();\n",
+        "refactor: guard with poll",
+    );
+    stdout(repo.arc(&worktree).args(["snapshot", name]));
+    let status = json_stdout(repo.arc(&worktree).args(["status", name, "--json"]));
+    assert_eq!(
+        status["open_blocking_findings"],
+        serde_json::json!([]),
+        "{status}"
+    );
+    git(&worktree, &["revert", "--no-edit", "HEAD"]);
+    git(&worktree, &["revert", "--no-edit", &fix]);
+    repo.commit(
+        &worktree,
+        "writer.rs",
+        "setup();\nlet fd = writer.fd();\nwrite(fd);\nfinish();\n",
+        "chore: prepare the writer",
+    );
+    stdout(repo.arc(&worktree).args(["snapshot", name]));
+    let status = json_stdout(repo.arc(&worktree).args(["status", name, "--json"]));
+    assert_eq!(
+        status["open_blocking_findings"],
+        serde_json::json!([finding]),
+        "{status}"
+    );
+}
+
+#[test]
+fn final_round_ships_repair_and_data_safety_deferral_with_named_debt() {
+    let repo = Repo::new();
+    repo.redeclare_gates("[gates.unit]\ncommand = 'true'\n");
+    repo.commit(
+        &repo.root,
+        ".arc/policy.toml",
+        "[review]\nrounds = 1\n",
+        "policy: use one round",
+    );
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "backlog",
+        "--title",
+        "Backlog",
+        "--item",
+        "Own the remaining issue",
+    ]));
+    stdout(repo.arc(&repo.root).args(["begin", "one-review"]));
+    let worktree = repo.home.join(".worktrees/repo-one-review");
+    repo.commit(&worktree, "work.txt", "broken\n", "feat: add work");
+    stdout(repo.arc(&worktree).args(["snapshot", "one-review"]));
+
+    let review = stdout(repo.arc(&worktree)
+        .args(["review", "one-review", "--verdict", "changes-requested", "--cause", "executor", "--findings-json", "-"])
+        .write_stdin(r#"[{"summary":"Repair the behavior","severity":"major","blocking":true},{"summary":"Data safety follow-up","severity":"major","blocking":true,"tags":["data-safety"]}]"#));
+    let verdict = review
+        .lines()
+        .find_map(|line| line.strip_prefix("event: "))
+        .unwrap();
+    let state =
+        json_stdout(
+            repo.arc(&worktree)
+                .args(["findings", "one-review", "--format", "json"]),
+        );
+    let findings = state["findings"].as_array().unwrap();
+    let id = |summary: &str| {
+        findings
+            .iter()
+            .find(|finding| finding["summary"] == summary)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+    };
+    let repaired = id("Repair the behavior");
+    let deferred = id("Data safety follow-up");
+
+    repo.commit(&worktree, "work.txt", "fixed\n", "fix: repair the behavior");
+    stdout(repo.arc(&worktree).args([
+        "resolve",
+        "one-review",
+        repaired,
+        "--status",
+        "resolved",
+        "--commit",
+        "HEAD",
+    ]));
+    stdout(repo.arc(&worktree).args(["snapshot", "one-review"]));
+    stdout(repo.arc(&worktree).args(["verify", "one-review", "--all"]));
+    repo.arc(&worktree)
+        .args(["check", "one-review"])
+        .assert()
+        .code(2);
+    repo.arc(&worktree)
+        .args([
+            "resolve",
+            "one-review",
+            deferred,
+            "--status",
+            "deferred",
+            "--to",
+            "backlog:i1",
+        ])
+        .assert()
+        .failure();
+    repo.arc(&worktree)
+        .args([
+            "resolve",
+            "one-review",
+            deferred,
+            "--status",
+            "deferred",
+            "--to",
+            "backlog:i2",
+            "--override-data-safety",
+            "Deferred fixture with no live stores",
+        ])
+        .assert()
+        .failure();
+
+    stdout(repo.arc(&worktree).args([
+        "resolve",
+        "one-review",
+        deferred,
+        "--status",
+        "deferred",
+        "--to",
+        "backlog:i1",
+        "--override-data-safety",
+        "Deferred fixture with no live stores",
+    ]));
+    let check = json_stdout(repo.arc(&worktree).args(["check", "one-review", "--json"]));
+    assert_eq!(check["reviewed_with_findings"]["limit"], 1, "{check}");
+    assert!(check.to_string().contains(":i1"), "{check}");
+    let queue = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert_eq!(
+        queue["finding_deferrals"][0]["finding"], deferred,
+        "{queue}"
+    );
+
+    stdout(repo.arc(&worktree).args(["integrate", "one-review"]));
+    let shipped = json_stdout(
+        repo.arc(&repo.root)
+            .args(["status", "one-review", "--json"]),
+    );
+    let debt = &shipped["debt"];
+    assert_eq!(debt["missing"], "findings-deferred", "{shipped}");
+    assert_eq!(debt["reviewed_with_findings"]["verdict"], verdict, "{debt}");
+    assert_eq!(
+        debt["reviewed_with_findings"]["findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{debt}"
+    );
+    assert!(
+        debt.to_string().contains(repaired) && debt.to_string().contains(deferred),
+        "{debt}"
+    );
+    assert_eq!(
+        shipped["verdict"]["verdict"], "changes-requested",
+        "{shipped}"
+    );
+    assert_eq!(shipped["has_valid_approval"], false, "{shipped}");
+    assert_eq!(shipped["debt_outstanding"], true, "{shipped}");
+    stdout(repo.arc(&repo.root).args([
+        "resolve",
+        "one-review",
+        deferred,
+        "--status",
+        "resolved",
+        "--evidence",
+        "Follow-up landed",
+    ]));
+    let queue = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert!(queue.get("finding_deferrals").is_none(), "{queue}");
+}

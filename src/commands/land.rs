@@ -282,6 +282,10 @@ struct MemberPin {
 #[derive(Debug, Clone, Serialize)]
 struct ApprovalPin {
     #[serde(skip_serializing_if = "Option::is_none")]
+    reviewed_with_findings: Option<crate::model::ReviewedWithFindings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replayed_approval: Option<crate::model::ReplayedIdentical>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     verdict_event_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     external_verdict_event_id: Option<String>,
@@ -792,6 +796,12 @@ fn plan(
             .latest_patchset()
             .context("a planned member has a patchset")?
             .clone();
+        if replayed[index] && report.reviewed_with_findings.is_some() {
+            return refuse(Blocker::NoValidApproval.exit_code(), format!(
+                "{} has final-round findings on its recorded range; rebase and triage the replayed range before landing",
+                member.change_id
+            ));
+        }
         let approval = crate::integration::approval(&selected, &report, &patchset.id);
         // An approval that read this exact patchset, standing on its own
         // rather than through a waiver, read the edit at its recorded base.
@@ -975,6 +985,8 @@ fn plan(
                 .map(|verdict| verdict.event_id.clone())
                 .collect(),
             approval: ApprovalPin {
+                reviewed_with_findings: report.reviewed_with_findings.clone(),
+                replayed_approval: report.replayed_approval.clone(),
                 verdict_event_id: approval.verdict_event_id.clone(),
                 external_verdict_event_id: approval
                     .external_verdict
@@ -2553,6 +2565,10 @@ fn commit(
                 range_base,
                 integrated_commit,
                 authorization: crate::model::AuthorizationBasis {
+                    reviewed_with_findings: report.reviewed_with_findings.clone(),
+                    replayed_approval: report.replayed_approval.clone().filter(|_| {
+                        approval.verdict_event_id.is_some() && !report.approval_waived_by_debt
+                    }),
                     budget_rules: declarations.budget_rules,
                     selected_verdict_provenance,
                     verdict_event_id: approval.verdict_event_id,

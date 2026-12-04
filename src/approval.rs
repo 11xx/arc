@@ -47,6 +47,7 @@ pub struct ApprovalFacts<'a> {
     /// The sole authoritative local verdict, when the verdict graph has one
     /// tip.
     pub latest_verdict: Option<&'a VerdictEntry>,
+    pub replayed_identical_from: Option<&'a str>,
     /// How many tips the local verdict graph has.
     pub verdict_tips: usize,
     /// Every external verdict, oldest first.
@@ -194,9 +195,9 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
     let debt_waives_current_head =
         facts.head_matches && facts.approved_head_matches && facts.debt_waives_latest_patchset;
     let names_latest_patchset = |patchset_id: &str| {
-        facts
-            .latest_patchset
-            .filter(|patchset| patchset.id == patchset_id)
+        facts.latest_patchset.filter(|patchset| {
+            patchset.id == patchset_id || facts.replayed_identical_from == Some(patchset_id)
+        })
     };
 
     // Self-approval compares the reviewer with every contributor on the
@@ -605,6 +606,8 @@ mod tests {
 
     fn patchset() -> Patchset {
         Patchset {
+            replay_origin: None,
+            replayed_identical_from: None,
             budget_raise_ids: Vec::new(),
             id: "ps-2".into(),
             actor: "author".into(),
@@ -699,6 +702,7 @@ mod tests {
     /// patchset's head, with no verdict, waiver, or external decision.
     fn facts<'a>(patchset: &'a Patchset, danger: &'a DangerScope) -> ApprovalFacts<'a> {
         ApprovalFacts {
+            replayed_identical_from: None,
             tiebreak: false,
             ladder_clearance: None,
             latest_patchset: Some(patchset),

@@ -13,6 +13,12 @@ use std::collections::BTreeSet;
 struct ReviewView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     review_context: Option<&'a crate::review_context::ReviewContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_rounds: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewed_with_findings: Option<&'a crate::model::ReviewedWithFindings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replayed_approval: Option<&'a crate::model::ReplayedIdentical>,
     schema: &'static str,
     verdict_assessments: &'a [crate::status::VerdictAssessment],
     change_id: &'a str,
@@ -90,6 +96,9 @@ pub fn read_review(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {
     let (_, state) = ctx.load_state(&store, reference)?;
     let report = ctx.report(&store, &state)?;
     let view = ReviewView {
+        review_rounds: report.review_rounds,
+        reviewed_with_findings: report.reviewed_with_findings.as_ref(),
+        replayed_approval: report.replayed_approval.as_ref(),
         review_context: report.review_context.as_ref(),
         schema: "arc-review/5",
         verdict_assessments: &report.verdict_assessments,
@@ -126,6 +135,7 @@ pub fn read_review(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {
     }
 
     println!("# Review: {}", state.change_id);
+    crate::render::advisories(&report);
     crate::render::verdict_assessments(&report.verdict_assessments);
     println!("\n## Verdict history\n");
     if view.verdicts.is_empty() {
@@ -827,6 +837,22 @@ pub(super) fn snapshot_holding(
             .as_deref()
             .and_then(|declared| declared.first().cloned());
     }
+    let replayed_identical_from = carried
+        .filter(|previous| {
+            requested_contributors.is_none()
+                && ctx.on_behalf_of.is_none()
+                && previous.approved_head == previous.head
+                && previous.brief_ref == brief_ref
+                && gitio::identical_change_diff(
+                    &ctx.cwd,
+                    &previous.base,
+                    &previous.head,
+                    &base_rev,
+                    &head,
+                )
+                .unwrap_or(false)
+        })
+        .map(|previous| previous.id.clone());
     let payload = Payload::PatchsetAdded {
         budget_raise_ids: st
             .budget_raises
@@ -837,6 +863,7 @@ pub(super) fn snapshot_holding(
         base: base_rev,
         head: head.clone(),
         merge_base,
+        replayed_identical_from,
         brief_ref,
         author_name: Some(identity.author_name),
         author_email: Some(identity.author_email),
@@ -1235,6 +1262,7 @@ pub fn finding(
     summary: String,
     body: Option<String>,
     blocking: bool,
+    tags: Vec<crate::model::FindingTag>,
     severity: Severity,
     patchset: Option<String>,
     anchor_args: &AnchorArgs,
@@ -1249,6 +1277,7 @@ pub fn finding(
         forge_sources: crate::forge_observation::resolve_sources(&st.forge, forge_source)?,
         finding_id: finding_id.clone(),
         blocking,
+        tags,
         severity,
         summary,
         body,
@@ -1303,6 +1332,54 @@ fn validate_evidence_event_id(store: &Store, change_id: &str, requested: &str) -
     Ok(event.event_id)
 }
 
+pub(crate) fn finding_home(
+    ctx: &Ctx,
+    store: &Store,
+    source: &str,
+    reference: &str,
+) -> Result<crate::model::FindingHome> {
+    use crate::model::FindingHome;
+    if reference
+        .rsplit_once("::")
+        .map_or(reference, |(_, file)| file)
+        .ends_with(".md")
+    {
+        return Ok(FindingHome::JournalArtifact(
+            crate::journal::open_finding_home(ctx, reference)?,
+        ));
+    }
+    if reference
+        .rsplit_once("::")
+        .map_or(reference, |(_, target)| target)
+        .contains(':')
+    {
+        return Ok(FindingHome::SeriesItem(
+            crate::siblings::resolve_finding_home(ctx, store, source, reference)?,
+        ));
+    }
+    let id = store.resolve_change(reference)?;
+    require_open_finding_home(store, source, &id)?;
+    Ok(FindingHome::Change(id))
+}
+
+pub(crate) fn require_open_finding_home(store: &Store, source: &str, target: &str) -> Result<()> {
+    anyhow::ensure!(
+        source != target,
+        "a finding cannot be deferred to its own change"
+    );
+    anyhow::ensure!(
+        !store.state(target)?.is_closed(),
+        "deferral home {target} is closed"
+    );
+    Ok(())
+}
+
+pub struct DeferralRequest {
+    pub to: Option<String>,
+    pub data_safety_override: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn resolve(
     ctx: &Ctx,
     reference: &str,
@@ -1311,6 +1388,7 @@ pub fn resolve(
     commit: Option<String>,
     evidence: Option<String>,
     evidence_event_id: Option<String>,
+    request: DeferralRequest,
 ) -> Result<()> {
     let store = ctx.store()?;
     let (change_id, _transition, st) = locked_state(&store, reference)?;
@@ -1349,15 +1427,42 @@ pub fn resolve(
     } else {
         &st.findings[&finding_id]
     };
+    let deferral = match (disposition, request.to) {
+        (DispositionStatus::Deferred, Some(to)) => {
+            let override_reason = request.data_safety_override;
+            if override_reason
+                .as_deref()
+                .is_some_and(|reason| reason.trim().is_empty())
+            {
+                bail!("--override-data-safety requires a reason");
+            }
+            if selected
+                .tags
+                .contains(&crate::model::FindingTag::DataSafety)
+                && override_reason.is_none()
+            {
+                bail!("data-safety finding {finding_id} requires --override-data-safety <REASON> to defer");
+            }
+            if commit.is_some() {
+                bail!("a deferred disposition cannot cite a fixing commit");
+            }
+            Some(crate::model::FindingDeferral {
+                home: finding_home(ctx, &store, &change_id, &to)?,
+                data_safety_override: override_reason,
+            })
+        }
+        (DispositionStatus::Deferred, None) => bail!("deferred requires --to <HOME>"),
+        (_, None) if request.data_safety_override.is_none() => None,
+        _ => bail!("--to and --override-data-safety require --status deferred"),
+    };
     let integrated = st
         .closure
         .as_ref()
         .is_some_and(|closure| closure.outcome == Closure::Integrated);
     let shipped_finding = integrated && !audit;
-    if let Some(status) = selected
-        .effective_status()
-        .filter(|status| shipped_finding && status.releases_block())
-    {
+    if let Some(status) = selected.effective_status().filter(|status| {
+        shipped_finding && status.releases_block() && *status != DispositionStatus::Deferred
+    }) {
         bail!(
             "finding {finding_id} was {} when change {change_id} shipped; only a finding left open at integration takes a disposition after it",
             status.as_str()
@@ -1373,6 +1478,7 @@ pub fn resolve(
         Payload::AuditDispositionRecorded {
             finding_id: finding_id.clone(),
             status: disposition,
+            deferral,
             commit,
             evidence,
             evidence_event_id,
@@ -1382,6 +1488,7 @@ pub fn resolve(
         Payload::PostIntegrationDispositionRecorded {
             finding_id: finding_id.clone(),
             status: disposition,
+            deferral,
             commit,
             evidence,
             evidence_event_id,
@@ -1391,6 +1498,7 @@ pub fn resolve(
         Payload::DispositionRecorded {
             finding_id: finding_id.clone(),
             status: disposition,
+            deferral,
             commit,
             evidence,
             evidence_event_id,
@@ -1622,6 +1730,7 @@ pub(super) fn record_verdict(
                 forge_sources: sources,
                 finding_id: ids::new_finding_id(),
                 blocking: f.blocking,
+                tags: f.tags,
                 severity: f.severity,
                 summary: f.summary,
                 body: f.body,
@@ -2048,6 +2157,7 @@ pub(crate) fn parse_inline_findings(src: Option<&str>) -> Result<Vec<InlineFindi
                 forge_sources: Vec::new(),
                 finding_id: ids::new_finding_id(),
                 blocking: f.blocking,
+                tags: f.tags,
                 severity: f.severity,
                 summary: f.summary,
                 body: f.body,

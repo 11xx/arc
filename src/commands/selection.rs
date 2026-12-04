@@ -157,6 +157,7 @@ fn patchset_admitted(st: &ChangeState) -> Result<()> {
     super::ensure_append_allowed(
         st,
         &Payload::PatchsetAdded {
+            replayed_identical_from: None,
             budget_raise_ids: Vec::new(),
             patchset_id: String::new(),
             base: String::new(),
@@ -860,6 +861,7 @@ fn record_patchset(
     let identity = gitio::commit_identity(&ctx.cwd, commit)?;
     let patchset_id = format!("ps-{:02}", st.patchsets.len() + 1);
     let payload = Payload::PatchsetAdded {
+        replayed_identical_from: None,
         budget_raise_ids: Vec::new(),
         patchset_id: patchset_id.clone(),
         base,

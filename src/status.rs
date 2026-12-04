@@ -519,6 +519,8 @@ pub enum ResolutionCommitStatus {
     /// The cited commit (or its patch-id-carried successor) appears in history
     /// but was reverted before `head`.
     RevertedInHead { recorded: String, commit: String },
+    /// The original change cannot be tracked through the available history.
+    UnverifiedAtHead(String),
     /// The cited commit is neither an ancestor of `head` nor carried by patch-id
     /// in `base..head`.
     NotInHead(String),
@@ -527,7 +529,10 @@ pub enum ResolutionCommitStatus {
 impl ResolutionCommitStatus {
     /// Whether this status leaves the finding open at `head`.
     pub fn leaves_open(&self) -> bool {
-        matches!(self, Self::NotInHead(_) | Self::RevertedInHead { .. })
+        matches!(
+            self,
+            Self::NotInHead(_) | Self::RevertedInHead { .. } | Self::UnverifiedAtHead(_)
+        )
     }
 }
 
@@ -551,6 +556,10 @@ pub struct FindingSummary {
     /// against it, and the count alone cannot tell them apart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patchset_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<crate::model::FindingTag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferral: Option<crate::model::FindingDeferral>,
     pub reported_by: String,
     /// Git-time verification of a `Resolved` disposition's cited commit against
     /// the current head and `base..head` patch-ids. Omitted from JSON to keep
@@ -598,15 +607,10 @@ pub(crate) fn evaluate_finding_resolutions(
             continue;
         };
         if gitio::is_ancestor(cwd, recorded, head).unwrap_or(false) {
-            let status = if fix_survives_in_head(cwd, recorded, head) {
-                ResolutionCommitStatus::Contained(recorded.to_string())
-            } else {
-                ResolutionCommitStatus::RevertedInHead {
-                    recorded: recorded.to_string(),
-                    commit: recorded.to_string(),
-                }
-            };
-            statuses.insert(finding.id.clone(), status);
+            statuses.insert(
+                finding.id.clone(),
+                resolution_at_head(cwd, recorded, recorded, head),
+            );
             continue;
         }
         let entries = range_patch_ids
@@ -627,18 +631,10 @@ pub(crate) fn evaluate_finding_resolutions(
             .flatten();
         match carried {
             Some(carried) => {
-                let status = if fix_survives_in_head(cwd, &carried, head) {
-                    ResolutionCommitStatus::CarriedByPatchId {
-                        recorded: recorded.to_string(),
-                        carried,
-                    }
-                } else {
-                    ResolutionCommitStatus::RevertedInHead {
-                        recorded: recorded.to_string(),
-                        commit: carried,
-                    }
-                };
-                statuses.insert(finding.id.clone(), status);
+                statuses.insert(
+                    finding.id.clone(),
+                    resolution_at_head(cwd, recorded, &carried, head),
+                );
             }
             None => {
                 statuses.insert(
@@ -649,6 +645,26 @@ pub(crate) fn evaluate_finding_resolutions(
         }
     }
     statuses
+}
+
+fn resolution_at_head(
+    cwd: &Path,
+    recorded: &str,
+    actual: &str,
+    head: &str,
+) -> ResolutionCommitStatus {
+    match fix_survives_in_head(cwd, actual, head) {
+        Some(true) if recorded == actual => ResolutionCommitStatus::Contained(actual.to_string()),
+        Some(true) => ResolutionCommitStatus::CarriedByPatchId {
+            recorded: recorded.to_string(),
+            carried: actual.to_string(),
+        },
+        Some(false) => ResolutionCommitStatus::RevertedInHead {
+            recorded: recorded.to_string(),
+            commit: actual.to_string(),
+        },
+        None => ResolutionCommitStatus::UnverifiedAtHead(actual.to_string()),
+    }
 }
 
 /// Whether `fix_commit` (already known to be an ancestor of `head`) still
@@ -667,21 +683,17 @@ pub(crate) fn evaluate_finding_resolutions(
 ///   anchor relaxation so nearby context edits, unrelated copies of old text
 ///   elsewhere in the file, and reverts followed by reapplication with adjacent
 ///   edits are all judged accurately at the affected region.
-fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> bool {
+fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> Option<bool> {
     if fix_commit == head {
-        return true;
+        return Some(true);
     }
-    let Ok(fix_entries) = gitio::commit_raw_tree_diff(cwd, fix_commit) else {
-        return false;
-    };
+    let fix_entries = gitio::commit_raw_tree_diff(cwd, fix_commit).ok()?;
     if fix_entries.is_empty() {
-        return true;
+        return Some(true);
     }
-    let Ok(head_diff_entries) = gitio::raw_tree_diff_between(cwd, fix_commit, head) else {
-        return false;
-    };
+    let head_diff_entries = gitio::raw_tree_diff_between(cwd, fix_commit, head).ok()?;
     if head_diff_entries.is_empty() {
-        return true;
+        return Some(true);
     }
     let head_by_path: std::collections::HashMap<&[u8], (&str, &str)> = head_diff_entries
         .iter()
@@ -700,14 +712,14 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> bool {
             continue;
         };
         if head_mode == entry.old_mode && head_oid == entry.old_oid {
-            return false;
+            return Some(false);
         }
         if entry.old_mode != "000000"
             && entry.new_mode != "000000"
             && entry.old_mode != entry.new_mode
             && head_mode == entry.old_mode
         {
-            return false;
+            return Some(false);
         }
         if is_regular_blob_mode(&entry.old_mode)
             && is_regular_blob_mode(&entry.new_mode)
@@ -719,12 +731,10 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> bool {
         }
     }
     if modified_text_entries.is_empty() {
-        return true;
+        return Some(true);
     }
 
-    let Ok(commits) = gitio::range_commits_with_parents(cwd, fix_commit, head) else {
-        return false;
-    };
+    let commits = gitio::range_commits_with_parents(cwd, fix_commit, head).ok()?;
     let mut edge_diffs: std::collections::HashMap<(String, String), Vec<gitio::RawTreeDiffEntry>> =
         std::collections::HashMap::new();
     for (entry, head_oid) in modified_text_entries {
@@ -736,11 +746,11 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> bool {
             head_oid,
             &commits,
             &mut edge_diffs,
-        ) {
-            return false;
+        )? {
+            return Some(false);
         }
     }
-    true
+    Some(true)
 }
 
 fn is_regular_blob_mode(mode: &str) -> bool {
@@ -887,6 +897,7 @@ struct TrackedHunk {
     inserted_lines: Vec<Vec<u8>>,
     inserted_target: Vec<usize>,
     is_insertion: bool,
+    single_line_replacement: bool,
     absorbed_neighbor_count: usize,
 }
 
@@ -1074,6 +1085,7 @@ fn init_tracked_hunks(
             inserted_lines,
             inserted_target,
             is_insertion,
+            single_line_replacement: old_lines.len() == 1 && new_lines.len() == 1,
             absorbed_neighbor_count: 0,
         });
     }
@@ -1199,8 +1211,20 @@ fn tracked_hunk_survives(tracked: &TrackedHunk, head_lines: &[&[u8]]) -> bool {
     let start = tracked.start.min(end);
     let head_win = &head_lines[start..end];
     if !tracked.is_insertion {
+        // A single-line substitution is undone when the original line
+        // returns at its site. An expanded replacement can reuse that line
+        // after new code at the site, for example a write after a guard.
+        let restored_site =
+            if tracked.single_line_replacement && tracked.absorbed_neighbor_count == 0 {
+                &head_win[..head_win.len().min(1)]
+            } else {
+                head_win
+            };
         for (rem, &baseline) in tracked.removed_lines.iter().zip(&tracked.removed_baseline) {
-            let count = head_win.iter().filter(|&&l| l == rem.as_slice()).count();
+            let count = restored_site
+                .iter()
+                .filter(|&&l| l == rem.as_slice())
+                .count();
             if count > baseline {
                 return false;
             }
@@ -1256,16 +1280,16 @@ fn text_blob_survives_along_history(
     head_oid: &str,
     commits: &[(String, Vec<String>)],
     edge_diffs: &mut std::collections::HashMap<(String, String), Vec<gitio::RawTreeDiffEntry>>,
-) -> bool {
+) -> Option<bool> {
     let (Ok(pre_bytes), Ok(fix_bytes), Ok(head_bytes)) = (
         gitio::read_blob(cwd, &entry.old_oid),
         gitio::read_blob(cwd, &entry.new_oid),
         gitio::read_blob(cwd, head_oid),
     ) else {
-        return false;
+        return None;
     };
     if pre_bytes.contains(&0) || fix_bytes.contains(&0) || head_bytes.contains(&0) {
-        return true;
+        return Some(true);
     }
     // Check EOF newline termination independently on every text fix, including
     // mixed fixes that change both text and trailing newline.
@@ -1273,24 +1297,24 @@ fn text_blob_survives_along_history(
     let fix_nl = fix_bytes.ends_with(b"\n");
     let head_nl = head_bytes.ends_with(b"\n");
     if pre_nl != fix_nl && head_nl == pre_nl {
-        return false;
+        return Some(false);
     }
 
     let pre_lines = split_lines(&pre_bytes);
     let fix_lines = split_lines(&fix_bytes);
     let head_lines = split_lines(&head_bytes);
     if pre_lines == fix_lines {
-        return true;
+        return Some(true);
     }
 
     let Ok(pf_diff) = gitio::diff_blobs_u0(cwd, &entry.old_oid, &entry.new_oid) else {
-        return false;
+        return None;
     };
     let Some(fix_hunks) = parse_u0_hunks(&pf_diff) else {
-        return true;
+        return Some(true);
     };
     if fix_hunks.is_empty() {
-        return true;
+        return Some(true);
     }
 
     let initial_hunks = init_tracked_hunks(&pre_lines, &fix_lines, &fix_hunks);
@@ -1334,7 +1358,7 @@ fn text_blob_survives_along_history(
                 std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
                 std::collections::hash_map::Entry::Vacant(vac) => {
                     let Ok(diff) = gitio::raw_tree_diff_between(cwd, parent, commit) else {
-                        return false;
+                        return None;
                     };
                     vac.insert(diff)
                 }
@@ -1412,25 +1436,25 @@ fn text_blob_survives_along_history(
         Some(CommitBlobState::Unprojectable { saved }) => {
             match resolve_all_configs(cwd, head_oid, saved) {
                 ResolvedConfigs::Tracked(configs) => configs,
-                ResolvedConfigs::Unprojectable | ResolvedConfigs::Overflowed => return false,
+                ResolvedConfigs::Unprojectable | ResolvedConfigs::Overflowed => return None,
             }
         }
-        Some(CommitBlobState::Overflowed) => return false,
+        Some(CommitBlobState::Overflowed) => return None,
         None => {
             let mut projected = initial_hunks;
             if project_hunks_between_blobs(cwd, &entry.new_oid, head_oid, &mut projected).is_none()
             {
-                return false;
+                return None;
             }
             vec![projected]
         }
     };
 
-    final_configs.iter().all(|hunks| {
+    Some(final_configs.iter().all(|hunks| {
         hunks
             .iter()
             .all(|tracked| tracked_hunk_survives(tracked, &head_lines))
-    })
+    }))
 }
 
 fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
@@ -1715,6 +1739,12 @@ impl Serialize for Readiness {
 
 #[derive(Debug, Serialize)]
 pub struct StatusReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_rounds: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewed_with_findings: Option<crate::model::ReviewedWithFindings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replayed_approval: Option<crate::model::ReplayedIdentical>,
     pub budget_raises: Vec<crate::gate_raise::Applicability>,
     /// The budget suspensions in force on this ledger when the report was
     /// built; empty when none is.
@@ -2046,6 +2076,7 @@ pub fn verdict_assessments(
     policy: &crate::policy::PolicyFile,
     danger: &DangerScope,
     implementers: &BTreeMap<String, Vec<String>>,
+    carried: Option<&str>,
 ) -> Vec<VerdictAssessment> {
     let selected = state
         .latest_verdict()
@@ -2062,8 +2093,10 @@ pub fn verdict_assessments(
                 .patchsets
                 .iter()
                 .find(|patchset| patchset.id == verdict.patchset_id);
-            let covers = patchset
-                .is_some_and(|patchset| Some(patchset.approved_head.as_str()) == current_head);
+            let replay_covers = carried == Some(verdict.event_id.as_str());
+            let covers = replay_covers
+                || patchset
+                    .is_some_and(|patchset| Some(patchset.approved_head.as_str()) == current_head);
             let reason = state
                 .privilege_scope
                 .as_ref()
@@ -2116,9 +2149,10 @@ pub fn verdict_assessments(
                 covers_current_head: covers,
                 gating_eligible: eligible,
                 selected_authorizing_event: covers
-                    && state
-                        .latest_patchset()
-                        .is_some_and(|patchset| patchset.id == verdict.patchset_id)
+                    && (replay_covers
+                        || state
+                            .latest_patchset()
+                            .is_some_and(|patchset| patchset.id == verdict.patchset_id))
                     && eligible
                     && selected == Some(verdict.event_id.as_str())
                     && verdict.verdict == Verdict::Approved,
@@ -2545,6 +2579,193 @@ pub fn build_as_of(
     )
 }
 
+fn waiver_fact(state: &ChangeState, event: &str, origin: &str) -> bool {
+    state
+        .privilege_scope
+        .as_ref()
+        .is_none_or(|scope| scope.permits(event, origin, crate::import_authorization::Role::Waiver))
+}
+
+fn round_limit(
+    state: &ChangeState,
+    reviewed: Option<&crate::state::Patchset>,
+    policy: &PolicyFile,
+) -> Option<u32> {
+    let (event, origin) = &state.review_round_origin;
+    let opening_eligible = waiver_fact(state, event, origin);
+    let plan_limit = reviewed
+        .and_then(|patchset| patchset.brief_ref.as_ref())
+        .and_then(|reference| {
+            state
+                .briefs
+                .iter()
+                .find(|brief| brief.event_id == reference.event_id)
+        })
+        .filter(|brief| waiver_fact(state, &brief.event_id, &brief.origin))
+        .and_then(|brief| brief.plan_source.as_ref()?.review_rounds);
+    state
+        .review_rounds
+        .filter(|_| opening_eligible)
+        .or(plan_limit)
+        .or(state.milestone_review_rounds.filter(|_| opening_eligible))
+        .or(policy.review.rounds)
+        .map(std::num::NonZeroU32::get)
+}
+
+fn replayed_approval(
+    state: &ChangeState,
+    cwd: Option<&Path>,
+    latest: &crate::state::Patchset,
+    external: &[crate::state::ExternalVerdictEntry],
+) -> Option<crate::model::ReplayedIdentical> {
+    let cwd = cwd?;
+    let verdict = state
+        .latest_verdict()
+        .filter(|verdict| verdict.verdict == Verdict::Approved && verdict.provisional.is_none())?;
+    let mut replay = latest;
+    while replay.id != verdict.patchset_id {
+        let (event, origin) = replay.replay_origin.as_ref()?;
+        if !waiver_fact(state, event, origin) || replay.approved_head != replay.head {
+            return None;
+        }
+        let prior_id = replay.replayed_identical_from.as_deref()?;
+        let prior = state
+            .patchsets
+            .iter()
+            .find(|patchset| patchset.id == prior_id)?;
+        if prior.id >= replay.id
+            || prior.approved_head != prior.head
+            || prior.brief_ref != replay.brief_ref
+            || external
+                .iter()
+                .rfind(|external| external.revision == prior.head)
+                .is_some_and(|external| external.verdict != crate::model::ExternalVerdict::Approved)
+            || !gitio::identical_change_diff(
+                cwd,
+                &prior.base,
+                &prior.head,
+                &replay.base,
+                &replay.head,
+            )
+            .ok()?
+        {
+            return None;
+        }
+        replay = prior;
+    }
+    (replay.id != latest.id).then(|| crate::model::ReplayedIdentical {
+        kind: crate::model::ReplayApprovalKind::ReplayedIdentical,
+        reviewed_patchset: replay.id.clone(),
+        reviewed_base: replay.base.clone(),
+        replayed_base: latest.base.clone(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reviewed_with_findings(
+    state: &ChangeState,
+    cwd: Option<&Path>,
+    limit: u32,
+    latest: &crate::state::Patchset,
+    verdict: &crate::state::VerdictEntry,
+    resolutions: &BTreeMap<String, ResolutionCommitStatus>,
+    open_blocking: &[String],
+) -> Option<crate::model::ReviewedWithFindings> {
+    use crate::model::{DispositionStatus, ReviewedFinding, ReviewedWithFindings};
+
+    if verdict.verdict != Verdict::ChangesRequested || !open_blocking.is_empty() {
+        return None;
+    }
+    let reviewed = state
+        .patchsets
+        .iter()
+        .find(|patchset| patchset.id == verdict.patchset_id)?;
+    let rounds = state
+        .verdicts
+        .iter()
+        .filter(|entry| {
+            entry.verdict == Verdict::ChangesRequested
+                && state.review_eligible(&entry.event_id, &entry.origin_replica_id)
+        })
+        .map(|entry| &entry.patchset_id)
+        .collect::<BTreeSet<_>>()
+        .len() as u32;
+    if rounds < limit
+        || latest.approved_head != latest.head
+        || reviewed.approved_head != reviewed.head
+        || latest.brief_ref != reviewed.brief_ref
+        || latest.base != reviewed.base
+    {
+        return None;
+    }
+
+    let mut entries = Vec::new();
+    let mut fixing_commits = BTreeSet::new();
+    let mut named_blocker = false;
+    for finding in state.findings.values() {
+        let in_round = finding.patchset_id.as_deref() == Some(&reviewed.id);
+        if !finding.blocking && !in_round {
+            continue;
+        }
+        let tips = finding.tips();
+        let tip = match tips.as_slice() {
+            [tip] => Some(*tip),
+            _ => None,
+        };
+        if finding.blocking {
+            named_blocker |= in_round;
+            let tip = tip?;
+            match tip.status {
+                DispositionStatus::Deferred => {
+                    if !tip.deferral.as_ref()?.permits(&finding.tags) {
+                        return None;
+                    }
+                }
+                DispositionStatus::Resolved => match resolutions.get(&finding.id) {
+                    Some(ResolutionCommitStatus::Contained(commit)) => {
+                        fixing_commits.insert(commit.as_str());
+                    }
+                    Some(ResolutionCommitStatus::CarriedByPatchId { carried, .. }) => {
+                        fixing_commits.insert(carried.as_str());
+                    }
+                    Some(ResolutionCommitStatus::Unbound) if reviewed.id == latest.id => {}
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        entries.push(ReviewedFinding {
+            finding: finding.id.clone(),
+            disposition: tip.map(|entry| entry.event_id.clone()),
+            status: tip.map(|entry| entry.status),
+            deferral: tip.and_then(|entry| entry.deferral.clone()),
+        });
+    }
+    if !named_blocker {
+        return None;
+    }
+    if reviewed.id != latest.id {
+        let cwd = cwd?;
+        if !gitio::is_ancestor(cwd, &reviewed.head, &latest.head).ok()? {
+            return None;
+        }
+        let added = gitio::range_commits_with_parents(cwd, &reviewed.head, &latest.head).ok()?;
+        if added
+            .iter()
+            .any(|(id, parents)| parents.len() != 1 || !fixing_commits.contains(id.as_str()))
+        {
+            return None;
+        }
+    }
+    Some(ReviewedWithFindings {
+        verdict: verdict.event_id.clone(),
+        reviewed_patchset: reviewed.id.clone(),
+        rounds,
+        limit,
+        findings: entries,
+    })
+}
+
 static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How many status reports this process has built.
@@ -2642,6 +2863,21 @@ fn build_report(
         .cloned()
         .collect();
     let implementers = reviewed_patchset_implementers(state, policy);
+    let replayed_approval = latest_patchset
+        .as_ref()
+        .filter(|_| head_matches)
+        .and_then(|latest| replayed_approval(state, cwd, latest, &eligible_external));
+    let reviewed_patchset = state.latest_verdict().and_then(|verdict| {
+        state
+            .patchsets
+            .iter()
+            .find(|patchset| patchset.id == verdict.patchset_id)
+    });
+    let review_rounds = round_limit(
+        state,
+        reviewed_patchset.or(latest_patchset.as_ref()),
+        policy,
+    );
     let mut approval = approval::decide(&ApprovalFacts {
         tiebreak: state
             .latest_verdict()
@@ -2658,6 +2894,9 @@ fn build_report(
         head_matches,
         approved_head_matches,
         latest_verdict: state.latest_verdict(),
+        replayed_identical_from: replayed_approval
+            .as_ref()
+            .map(|replay| replay.reviewed_patchset.as_str()),
         verdict_tips: state.eligible_verdict_tips().len(),
         external_verdicts: &eligible_external,
         debt_waives_latest_patchset: state.debt_waives_latest_patchset(),
@@ -2776,6 +3015,8 @@ fn build_report(
                 anchor: f.anchor.clone(),
                 patchset_id: f.patchset_id.clone(),
                 reported_by: f.reported_by.clone(),
+                tags: f.tags.clone(),
+                deferral: f.current_deferral().map(|(_, deferral)| deferral.clone()),
                 resolution_commit_status,
             }
         })
@@ -2794,6 +3035,122 @@ fn build_report(
         .map(|f| f.id.clone())
         .collect();
 
+    let round_tree_matches = || {
+        let (Some(cwd), Some(latest), Some(merged)) =
+            (cwd, latest_patchset.as_ref(), merged_tree.as_deref())
+        else {
+            return false;
+        };
+        let Ok(edit) = gitio::raw_tree_diff_between(cwd, &latest.base, &latest.head) else {
+            return false;
+        };
+        let Ok(drift) = gitio::raw_tree_diff_between(cwd, &latest.head, merged) else {
+            return false;
+        };
+        let edited: BTreeSet<_> = edit.iter().map(|entry| &entry.path).collect();
+        drift.iter().all(|entry| !edited.contains(&entry.path))
+    };
+    let reviewed_with_findings = if state.is_closed() {
+        state.closure.as_ref().and_then(|closure| {
+            closure
+                .authorization
+                .as_ref()?
+                .reviewed_with_findings
+                .clone()
+        })
+    } else if head_matches
+        && !external_refuses_this_head
+        && !approval_valid
+        && policy.contribution.is_none()
+        && review_rounds.is_some()
+        && round_tree_matches()
+    {
+        review_rounds
+            .zip(latest_patchset.as_ref())
+            .zip(state.latest_verdict())
+            .and_then(|((limit, latest), verdict)| {
+                if danger.requires_independent_review(policy) {
+                    let reviewed = reviewed_patchset?;
+                    if approval::self_approval_rejection(
+                        reviewed,
+                        verdict.effective_author(),
+                        verdict.author_assumed(),
+                        &verdict.judged_models(),
+                        implementers.get(&reviewed.id).map_or(&[], Vec::as_slice),
+                        state.verdict_tiebreak(verdict).is_some(),
+                    )
+                    .is_some()
+                    {
+                        return None;
+                    }
+                }
+                reviewed_with_findings(
+                    state,
+                    cwd,
+                    limit,
+                    latest,
+                    verdict,
+                    &resolution_statuses,
+                    &open_blocking,
+                )
+            })
+    } else {
+        None
+    };
+    if let Some(rounds) = review_rounds {
+        if !state.is_closed() {
+            advisories.push(Advisory {
+                code: "review-round-policy",
+                detail: format!("review round limit {rounds}; a fully triaged final changes-requested verdict can ship with findings-deferred debt"),
+            });
+        }
+    }
+    if let Some(review) = &reviewed_with_findings {
+        advisories.push(Advisory {
+            code: "reviewed-with-findings",
+            detail: review.detail(),
+        });
+    }
+    if replayed_approval.is_some() && approval_valid && !approval_waived_by_debt {
+        advisories.push(Advisory {
+            code: "replayed-identical",
+            detail: "approval covers the byte-identical replay; gates apply to the tree that ships"
+                .into(),
+        });
+    }
+    let replayed_approval =
+        replayed_approval.filter(|_| approval_valid && !approval_waived_by_debt);
+    if let Some(review) = &reviewed_with_findings {
+        advisories.push(Advisory {
+            code: "reviewed-with-findings",
+            detail: format!("{} (findings-deferred debt)", review.detail()),
+        });
+    } else if let Some(rounds) = review_rounds {
+        advisories.push(Advisory {
+            code: "review-round-limit",
+            detail: format!("final review round {rounds}; integration after a change request requires each blocking finding to be resolved or deferred"),
+        });
+    }
+    let replayed_approval =
+        replayed_approval.filter(|_| approval_valid && !approval_waived_by_debt);
+    if let Some(replay) = &replayed_approval {
+        advisories.push(Advisory {
+            code: "replayed-identical",
+            detail: format!(
+                "approval of {} covers the identical replay; destination gates still apply",
+                replay.reviewed_patchset
+            ),
+        });
+    }
+    for finding in state.findings.values().chain(state.audit_findings.values()) {
+        if let Some((_, deferral)) = finding.current_deferral() {
+            advisories.push(Advisory {
+                code: "finding-deferred",
+                detail: format!("{} → {}", finding.id, deferral.home.reference()),
+            });
+        }
+    }
+    let round_satisfies_review = reviewed_with_findings.is_some();
     // The tree the gates must answer for, named only where it is not the
     // head's own — that is, where a merge would ship content neither branch
     // committed.
@@ -3221,7 +3578,7 @@ fn build_report(
             .collect(),
         open_blocking_findings: !open_blocking.is_empty(),
         approval_valid,
-        waiver_satisfies_approval,
+        waiver_satisfies_approval: waiver_satisfies_approval || round_satisfies_review,
         probes_discriminating: probe_statuses
             .iter()
             .map(|probe| probe.discriminating_at_head)
@@ -3240,7 +3597,7 @@ fn build_report(
         .filter(|finding| {
             !matches!(
                 finding.status.as_str(),
-                "resolved" | "acceptedrisk" | "obsolete"
+                "resolved" | "acceptedrisk" | "obsolete" | "deferred"
             )
         })
         .count();
@@ -3261,9 +3618,9 @@ fn build_report(
     // changes-requested or comment-only verdict on this patchset — blocks
     // the waiver, and no Approved verdict is fabricated to align displays:
     // a missing verdict remains missing.
-    let approval_satisfied = approval_valid || waiver_satisfies_approval;
+    let approval_satisfied = approval_valid || waiver_satisfies_approval || round_satisfies_review;
     let refusing_verdict_action = verdict.as_ref().and_then(|verdict| {
-        if !local_verdict_refuses_this_head {
+        if !local_verdict_refuses_this_head || round_satisfies_review {
             return None;
         }
         Some(match verdict.verdict {
@@ -3357,7 +3714,10 @@ fn build_report(
             // missing review; it cannot route around a reviewer who read this
             // patchset and declined it.
             action.into()
-        } else if let Some(reason) = approval_rejection_reason.as_ref() {
+        } else if let Some(reason) = approval_rejection_reason
+            .as_ref()
+            .filter(|_| !round_satisfies_review)
+        {
             // A rejection the waiver does not cover is a real refusal, not a
             // routing question; it keeps the policy's own reason as the action.
             reason.clone()
@@ -3447,7 +3807,15 @@ fn build_report(
             .join(", ")
     };
 
+    let carried_verdict = replayed_approval
+        .as_ref()
+        .zip(verdict.as_ref())
+        .filter(|(_, verdict)| verdict.valid_for_current_head)
+        .map(|(_, verdict)| verdict.event_id.clone());
     Ok(StatusReport {
+        review_rounds,
+        reviewed_with_findings,
+        replayed_approval,
         review_context: state.review_context.clone(),
         obsolete_provisional_ancestry: Vec::new(),
         provisional_prerequisites: Vec::new(),
@@ -3474,6 +3842,7 @@ fn build_report(
             policy,
             &danger,
             &implementers,
+            carried_verdict.as_deref(),
         ),
         schema: STATUS_SCHEMA,
         change_id: state.change_id.clone(),

@@ -1980,6 +1980,7 @@ impl Store {
                     forge_sources: finding.forge_sources.clone(),
                     finding_id: finding.finding_id.clone(),
                     blocking: finding.blocking,
+                    tags: finding.tags.clone(),
                     severity: finding.severity,
                     summary: finding.summary.clone(),
                     body: finding.body.clone(),
@@ -1994,6 +1995,7 @@ impl Store {
                 resolved.payload = Payload::AuditFindingAdded {
                     finding_id: finding.finding_id.clone(),
                     blocking: finding.blocking,
+                    tags: finding.tags.clone(),
                     severity: finding.severity,
                     summary: finding.summary.clone(),
                     body: finding.body.clone(),
@@ -2259,6 +2261,9 @@ impl Store {
         if crate::gate_budget::budgeted_payload(payload) {
             self.adopt_budgets()?;
         }
+        if payload_uses_review_rounds(payload) {
+            self.stamp_format(Some(14))?;
+        }
         let introduced_in = match payload {
             Payload::GateBaselineRecorded { .. } | Payload::VerificationBaseReused { .. } => {
                 Some(9)
@@ -2356,6 +2361,9 @@ impl Store {
     /// share their classification with typed records.
     #[cfg(test)]
     fn stamp_format_for_value(&self, value: Option<&serde_json::Value>) -> Result<()> {
+        if value.is_some_and(has_review_round_semantics) {
+            self.stamp_format(Some(14))?;
+        }
         if value.is_some_and(has_work_semantics) {
             self.stamp_format(Some(12))?;
         }
@@ -3563,6 +3571,14 @@ impl Store {
         {
             self.stamp_format_locked(13)?;
         }
+        if batch
+            .events
+            .iter()
+            .chain(&batch.repository_events)
+            .any(has_review_round_semantics)
+        {
+            self.stamp_format_locked(14)?;
+        }
         let dir = self.root.join("imports");
         create_private_dir_all(&dir).map_err(|error| crate::model::OperationFailure {
             published: false,
@@ -3698,6 +3714,83 @@ fn authorization_has_no_verdict(
 /// as open, then closing it a second way. Refusing is the only honest answer,
 /// and it has to hold on every path that opens a store, not just the one that
 /// creates it.
+fn payload_uses_review_rounds(payload: &Payload) -> bool {
+    let has_tag = |tags: &[crate::model::FindingTag]| !tags.is_empty();
+    let has_basis = |basis: &crate::model::AuthorizationBasis| {
+        basis.reviewed_with_findings.is_some() || basis.replayed_approval.is_some()
+    };
+    match payload {
+        Payload::ChangeOpened {
+            review_rounds,
+            milestone_review_rounds,
+            ..
+        } => review_rounds.is_some() || milestone_review_rounds.is_some(),
+        Payload::BriefRecorded { plan_source, .. } => plan_source
+            .as_ref()
+            .is_some_and(|plan| plan.review_rounds.is_some()),
+        Payload::PatchsetAdded {
+            replayed_identical_from,
+            ..
+        } => replayed_identical_from.is_some(),
+        Payload::FindingAdded { tags, .. } | Payload::AuditFindingAdded { tags, .. } => {
+            has_tag(tags)
+        }
+        Payload::VerdictRecorded {
+            findings,
+            dispositions,
+            ..
+        }
+        | Payload::AuditVerdictRecorded {
+            findings,
+            dispositions,
+            ..
+        } => {
+            findings.iter().any(|finding| has_tag(&finding.tags))
+                || dispositions.iter().any(|disposition| {
+                    disposition.status == crate::model::DispositionStatus::Deferred
+                })
+        }
+        Payload::DispositionRecorded { status, .. }
+        | Payload::AuditDispositionRecorded { status, .. }
+        | Payload::PostIntegrationDispositionRecorded { status, .. } => {
+            *status == crate::model::DispositionStatus::Deferred
+        }
+        Payload::ChangeIntegrated { authorization, .. } => {
+            authorization.as_ref().is_some_and(has_basis)
+        }
+        Payload::ChangeProvisionallyIntegrated { authorization, .. } => has_basis(authorization),
+        Payload::LandingCompleted { members, .. } => members
+            .iter()
+            .any(|member| has_basis(&member.authorization)),
+        _ => false,
+    }
+}
+
+fn has_review_round_semantics(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+            (matches!(
+                key.as_str(),
+                "review_rounds"
+                    | "milestone_review_rounds"
+                    | "replayed_identical_from"
+                    | "reviewed_with_findings"
+                    | "replayed_approval"
+                    | "deferral"
+            ) && !value.is_null())
+                || (key == "status" && value == "deferred")
+                || (key == "missing" && value == "findings-deferred")
+                || (key == "tags"
+                    && value
+                        .as_array()
+                        .is_some_and(|tags| tags.iter().any(|tag| tag == "data-safety")))
+                || has_review_round_semantics(value)
+        }),
+        serde_json::Value::Array(values) => values.iter().any(has_review_round_semantics),
+        _ => false,
+    }
+}
+
 fn has_work_semantics(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => map.iter().any(|(key, value)| {

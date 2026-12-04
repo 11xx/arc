@@ -1631,6 +1631,16 @@ RUN A CHANGE
   revision that already holds the head, and records that no merge was
   created. A successor behind such a change proceeds normally.
 
+  `arc rebase` can carry a local approval through an identical replay, including
+  a successful `git rebase` fallback. Arc checks the old and new object and
+  mode on every changed path, uses the same brief and preserves authorship.
+  Git's fallback must also reproduce each linear commit's edit in order.
+  A changed edit, an attribution override or a continuation performed
+  outside the invocation needs its own review. The basis records
+  `replayed-identical`, the approving verdict and both bases. Gates must
+  answer for the tree that will ship. Composed `arc land` batches follow
+  the replay debt rule in `arc guide change-landing`.
+
   A guarded integration records the shipped patchset and head, the target
   branch and its preceding revision, its shape (`fast-forward`, `merge`, or
   `already-contained`), and its authorization basis: the
@@ -1642,6 +1652,9 @@ RUN A CHANGE
   waiver supplied the approval or let it stand. `integrate --dry-run` prints
   the basis it would record. Before merging, readiness is recomputed and the
   basis rebuilt; if readiness fails or the basis differs, nothing is written.
+  A final-round change request ships with `reviewed_with_findings` in the
+  basis. It names the request and the finding dispositions. The guarded
+  closure derives the review debt in the same event. See `arc guide repair`.
 
   `close --assert-integrated <rev> --target-before <base>` records the
   caller's base as asserted when it is an ancestor of the revision, regardless
@@ -3030,10 +3043,9 @@ REVIEW COVERAGE AND DEBT
   integration permits: `arc integrate --debt` still lands a required-review
   change, on the lead's own judgement and with its review owed. Reading the
   list writes nothing — the lead runs `arc debt` or `arc integrate --debt`
-  itself. A current
-  `changes-requested` or `comment-only` verdict is its own next action and
-  offers no debt route: a waiver records a missing review, not a way past a
-  refusal.
+  itself. A current refusal stays the next action unless a declared final-round
+  policy authorizes a fully triaged change request. See `arc guide repair`.
+  A debt waiver for missing review never overrides a recorded refusal.
 
   Repairing a patchset's attribution happens only before any verdict:
   `snapshot --amend <ps> --contributors ...` replaces the whole set, and the
@@ -3059,9 +3071,10 @@ REVIEW COVERAGE AND DEBT
   attribution established before replay under `arc guide change-integration`,
   retaining every contributor's coordinate and model even when context or
   hunk positions moved. Only that replay's result, applied in the
-  same invocation, is the replay: a snapshot of any other head, and any replay
-  that fell back to `git rebase` or stopped for a person to resolve, is
-  ordinary work. Reflog text, hooks, merge drivers, and inherited
+  same invocation, is the replay. A successful `git rebase` fallback carries
+  attribution only when it can carry an identical approval under
+  `arc guide change-integration`. A separately recorded snapshot or a replay
+  stopped for a person to resolve is ordinary work. Reflog text, hooks, merge drivers, and inherited
   `GIT_REFLOG_ACTION` are not evidence for this and do not enter it. The
   replaying session is the replayer, never the author. A record supplies an
   actor's coordinate only when it credits that actor as an author; a session
@@ -3291,11 +3304,16 @@ REVIEW COVERAGE AND DEBT
     contributor-only         verdicts on the shipped patchset, all its own
     ineligible-review        a read happened without supplying clearance
     independent-review       a read by somebody independent, unsupplied
+    findings-deferred        final-round change request shipped after triage
 
   arc derives the kind from the ledger; `--kind <k>` on `arc debt` and on
   `arc integrate --debt` declares one instead, and a declared kind wins. Only
   the caller can say a resolution was what went unread, because the ledger
   sees a repair and a merge resolution the same way.
+
+  `findings-deferred` is derived from a guarded integration's basis, never
+  declared. An eligible audit of what shipped can discharge the review
+  obligation. The finding and its named home remain tracked separately.
 
   `replayed-unread` is derived, never declared, and an import refuses a
   change ledger declaring it. `arc land --debt` records it for a member
@@ -3946,6 +3964,45 @@ REVIEW AND REPAIR
   best returns are a finding shown worse than stated, or a fix shown the
   weaker of two options — neither reachable by a reader who has not written
   the diff.
+
+FINAL REVIEW ROUND
+  Set `[review] rounds = N` in destination policy, use a plan policy block
+  (a fenced `arc-policy` block containing `[review]` and `rounds = N` after the
+  plan title), or pass `--review-rounds N` at `milestone start` or `begin`.
+  N is positive. An explicit change value wins, then the plan captured by
+  the reviewed patchset's brief, the matching local milestone default
+  captured at opening, and the repository policy. Without a declaration
+  the ordinary review route applies. Arc counts distinct patchsets with
+  eligible change requests. A later verdict can still supersede a request.
+
+  At or beyond the final round, the current authoritative change request
+  must name at least one blocking finding at its patchset. Each blocking
+  finding must be resolved or deferred. A newer snapshot can contain the
+  recorded repair commits with the same base and brief. An unrelated commit,
+  a contested judgment, an external refusal and other integration blockers
+  still require action. The request retains its verdict. The integration
+  basis records the review and triage, and integration derives
+  `findings-deferred` debt. A missing-review waiver is a separate route.
+
+  The lead records a deferral with `arc resolve --status deferred --to HOME`.
+  HOME names an available `[project::]series:item`, a hot open todo or
+  feature request, or another open change. Deferral is an explicit release
+  of a blocker and requires waiver authority on import. A review or receipt
+  can tag a finding `data-safety`, covering loss, leaks and the wrong
+  principal (`finding --tag data-safety` or `tags: ["data-safety"]`).
+  The lead must also pass `--override-data-safety REASON` to defer it.
+  Arc records the reason beside the home. `check`, `status`, `inbox` and
+  `catchup` show the handoff. A later disposition can record the follow-up
+  after integration without changing the recorded shipping disposition.
+  Run-end deferrals can also name work outside change findings.
+
+  A resolution commit retains its original claim through subsequent
+  editing. Restoring the old text at the fixing site or returning an
+  affected file to its prior state reopens a finding. A single-line
+  replacement can expand to a new implementation that reuses the old
+  line after new code at the original site. Git evidence describes text
+  and file identity, and does not test the behavior asserted by a finding.
+
 
 RECEIPTS
   A delegated reader that cannot write to the ledger returns its reading as
@@ -7719,6 +7776,7 @@ SCHEMAS
     store format 11                  measured batches and their authorization
     store format 12                  busy-host work references and excuses
     store format 13                  budget suspensions and runs recorded under them
+    store format 14                  recorded finding deferrals and final-round or replay authority
     `arc-accept-checkout/1`           local administrative allocation recovery
     `arc-landing-intent/1`            landing-intents/<attempt>.json recovery
     `arc-import-batch/1`             local atomic change import and authorization

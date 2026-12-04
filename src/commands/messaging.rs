@@ -728,6 +728,19 @@ fn collect_inbox_with_reports(
                 continue;
             }
         }
+        for finding in state.findings.values().chain(state.audit_findings.values()) {
+            if let Some((entry, deferral)) = finding.current_deferral() {
+                inbox
+                    .finding_deferrals
+                    .push(crate::inbox::FindingDeferralRow {
+                        change: state.change_id.clone(),
+                        finding: finding.id.clone(),
+                        summary: finding.summary.clone(),
+                        disposition: entry.event_id.clone(),
+                        deferral: deferral.clone(),
+                    });
+            }
+        }
         // An audit obligation is the one queue item that survives closure.
         inbox.absorb_debt(state);
         if state.is_closed() {
@@ -760,6 +773,22 @@ fn open_deferrals(store: &crate::store::Store) -> Vec<crate::inbox::DeferredRow>
             why: deferral.finding.why,
         })
         .collect()
+}
+
+fn render_finding_deferrals(rows: &[crate::inbox::FindingDeferralRow]) {
+    if rows.is_empty() {
+        return;
+    }
+    println!("## deferred findings ({})", rows.len());
+    for row in rows {
+        println!(
+            "  {} {} → {}  {}",
+            row.change,
+            row.finding,
+            row.deferral.home.reference(),
+            crate::render::one_line(&row.summary)
+        );
+    }
 }
 
 /// Open deferrals as one section, in the shape `inbox` and `catchup` share.
@@ -852,6 +881,7 @@ pub fn inbox(ctx: &Ctx, assigned_to: Option<String>, json: bool) -> Result<()> {
             }
         }
         render_deferred(&inbox.deferred);
+        render_finding_deferrals(&inbox.finding_deferrals);
         render_unowned(&inbox);
         render_journal_backlog(inbox.journal.as_ref());
     }
@@ -1357,6 +1387,7 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, json: bool) -> Result<i
     }
     render_debts(&debts);
     render_deferred(&inbox.deferred);
+    render_finding_deferrals(&inbox.finding_deferrals);
     render_unowned(&inbox);
     match journal {
         Ok(journal) => journal.render(),

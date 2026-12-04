@@ -131,7 +131,7 @@ impl ReplicaPolicy {
 /// The capabilities a disposition of `status` needs, as one group.
 fn disposition_roles(status: DispositionStatus) -> Vec<Role> {
     match status {
-        DispositionStatus::AcceptedRisk => vec![Role::Waiver],
+        DispositionStatus::AcceptedRisk | DispositionStatus::Deferred => vec![Role::Waiver],
         DispositionStatus::Resolved | DispositionStatus::Obsolete => vec![Role::ReviewAuthority],
         DispositionStatus::StillOpen | DispositionStatus::Disputed => vec![Role::Facts],
     }

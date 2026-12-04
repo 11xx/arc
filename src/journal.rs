@@ -18266,6 +18266,31 @@ fn refuse_foreign_write(reference: &str) -> Result<()> {
 /// prints it, `begin --from-journal` seeds a brief from it. Rejects path
 /// separators so the argument stays a filename inside the journal dir, or a
 /// `<journal-dir>::<file>` reference.
+pub(crate) fn open_finding_home(ctx: &Ctx, reference: &str) -> Result<String> {
+    let location = locate_artifact(ctx, reference)?;
+    let ArtifactLocation { hot, file, foreign } = location;
+    anyhow::ensure!(
+        parse_artifact_name(&file)
+            .is_some_and(|(_, _, kind)| matches!(kind.as_str(), "todo" | "feature-request")),
+        "deferral home {reference:?} must be a todo or feature request"
+    );
+    let events = read_events(&hot)?;
+    anyhow::ensure!(
+        hot.join(&file)
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file())
+            && !pending_transition(&hot, &events, &file)
+            && !is_consumed(&events, &file)
+            && !pins::is_pinned(&events, &file),
+        "deferral home {reference:?} must be available in journal open"
+    );
+    Ok(if foreign {
+        format!("{}::{file}", hot.display())
+    } else {
+        file
+    })
+}
+
 pub fn read_artifact_body(ctx: &Ctx, reference: &str) -> Result<String> {
     read_located_body(&locate_artifact(ctx, reference)?)
 }
@@ -18402,6 +18427,43 @@ pub fn validate_plan_artifact(ctx: &Ctx, reference: &str) -> Result<()> {
     Ok(())
 }
 
+/// Read the optional policy block at the top of a plan, following its title.
+fn plan_review_rounds(body: &str) -> Result<Option<std::num::NonZeroU32>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PlanPolicy {
+        review: PlanReview,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PlanReview {
+        rounds: std::num::NonZeroU32,
+    }
+
+    let mut lines = body
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| line.is_empty())
+        .peekable();
+    lines.next_if(|line| line.starts_with("# "));
+    let mut lines = lines.skip_while(|line| line.is_empty());
+    if lines.next() != Some("```arc-policy") {
+        return Ok(None);
+    }
+    let mut block = String::new();
+    for line in lines {
+        if line == "```" {
+            let policy: PlanPolicy =
+                toml::from_str(&block).context("invalid plan review policy")?;
+            return Ok(Some(policy.review.rounds));
+        }
+        block.push_str(line);
+        block.push('\n');
+    }
+    bail!("plan arc-policy block is not closed");
+}
+
 /// Read a plan once and capture the exact bytes and planner coordinates used
 /// by a brief. The snapshot is immutable state on the brief event, so later
 /// edits or corrections to the plan do not rewrite an existing brief. A plan
@@ -18451,6 +18513,7 @@ pub fn plan_source(ctx: &Ctx, reference: &str, slice: &str) -> Result<PlanSource
         );
     }
     Ok(PlanSource {
+        review_rounds: plan_review_rounds(&body)?,
         anchor,
         journal_dir: hot.display().to_string(),
         filename: filename.to_string(),

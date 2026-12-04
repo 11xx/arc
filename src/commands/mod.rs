@@ -1707,6 +1707,9 @@ mod tests {
 
     fn change(id: &str, blocked_by: &[&str], closure: Option<Closure>) -> ChangeState {
         ChangeState {
+            milestone_review_rounds: None,
+            review_round_origin: Default::default(),
+            review_rounds: None,
             budget_raises: Vec::new(),
             budget_suspensions: Vec::new(),
             rewrites: Default::default(),

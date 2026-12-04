@@ -24,6 +24,7 @@ pub fn begin(
     from_fork: Option<String>,
     dangerous: bool,
     iterating: bool,
+    review_rounds: Option<std::num::NonZeroU32>,
     recovery_role: Option<&str>,
     planned_by: Vec<String>,
     orchestrated_by: Vec<String>,
@@ -417,6 +418,7 @@ pub fn begin(
                     profile,
                     dangerous,
                     iterating,
+                    review_rounds,
                     &blocked_by,
                     &tags,
                     &items,
@@ -553,6 +555,8 @@ pub fn begin(
             from_fork: fork_provenance.clone(),
             dangerous,
             inherited_brief_scaffold: inherited_contract.brief_scaffold.clone(),
+            review_rounds,
+            milestone_review_rounds: inherited_contract.review_rounds,
             inherited_must_read: inherited_contract.must_read.clone(),
         },
     )?;
@@ -2297,6 +2301,7 @@ fn begin_adoption_recipe(
     profile: &str,
     dangerous: bool,
     iterating: bool,
+    review_rounds: Option<std::num::NonZeroU32>,
     blocked_by: &[String],
     tags: &[String],
     items: &[String],
@@ -2320,6 +2325,9 @@ fn begin_adoption_recipe(
     }
     if iterating {
         args.push("--iterating".to_string());
+    }
+    if let Some(rounds) = review_rounds {
+        args.push(format!("--review-rounds={rounds}"));
     }
     for (flag, values) in [
         ("--blocked-by", blocked_by),

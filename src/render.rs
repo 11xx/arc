@@ -1814,6 +1814,12 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                                 &commit[..commit.len().min(8)]
                             )
                         }
+                        Some(crate::status::ResolutionCommitStatus::UnverifiedAtHead(commit)) => {
+                            format!(
+                                " (cannot verify resolution commit {} at head)",
+                                short_sha(commit)
+                            )
+                        }
                         Some(crate::status::ResolutionCommitStatus::RevertedInHead {
                             commit,
                             ..
@@ -3745,6 +3751,12 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
                         format!(
                             " (resolution commit {} not in head)",
                             &commit[..commit.len().min(8)]
+                        )
+                    }
+                    Some(crate::status::ResolutionCommitStatus::UnverifiedAtHead(commit)) => {
+                        format!(
+                            " (cannot verify resolution commit {} at head)",
+                            short_sha(commit)
                         )
                     }
                     Some(crate::status::ResolutionCommitStatus::RevertedInHead {

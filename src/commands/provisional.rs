@@ -353,6 +353,11 @@ fn basis(
         );
     ctx.ensure_target_declares_actor(state)?;
     Ok(AuthorizationBasis {
+        reviewed_with_findings: None,
+        replayed_approval: report
+            .replayed_approval
+            .clone()
+            .filter(|_| approval.verdict_event_id.is_some() && !report.approval_waived_by_debt),
         budget_rules: declarations.budget_rules.clone(),
         selected_verdict_provenance,
         verdict_event_id: approval.verdict_event_id,

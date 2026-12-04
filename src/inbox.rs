@@ -82,6 +82,16 @@ pub struct DeferredRow {
     pub age_seconds: u64,
 }
 
+/// A review finding with an outstanding handoff to a named owner.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FindingDeferralRow {
+    pub change: String,
+    pub finding: String,
+    pub summary: String,
+    pub disposition: String,
+    pub deferral: crate::model::FindingDeferral,
+}
+
 /// The journal's actionable backlog, carried beside the ledger buckets.
 ///
 /// An inbox reporting only ledger state answers "what is in flight" and
@@ -203,6 +213,8 @@ pub struct Inbox {
     /// Findings delegated rounds deferred and no later round collected,
     /// newest first. Always serialized, like every bucket above.
     pub deferred: Vec<DeferredRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub finding_deferrals: Vec<FindingDeferralRow>,
     /// Local branches no open change and no active fork own and the target
     /// does not contain, newest first. Read from refs and `git worktree
     /// list`; no file content is read, because this runs on every catchup.
@@ -239,6 +251,7 @@ impl Inbox {
             debt_owed_by_kind: Vec::new(),
             unclassified: Vec::new(),
             deferred: Vec::new(),
+            finding_deferrals: Vec::new(),
             unowned_branches: Vec::new(),
             merged_branches: Vec::new(),
             unowned_worktrees: Vec::new(),

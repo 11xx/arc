@@ -468,6 +468,8 @@ impl RawExtent {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawFinding {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<crate::model::FindingTag>,
     severity: Severity,
     blocking: bool,
     summary: String,
@@ -1505,6 +1507,7 @@ fn record(
                 .map(|finding| FindingInput {
                     forge_sources: Vec::new(),
                     blocking: finding.blocking,
+                    tags: finding.tags,
                     severity: finding.severity,
                     summary: finding.summary,
                     body: finding.body,
@@ -1548,6 +1551,7 @@ fn record(
                     forge_sources: Vec::new(),
                     finding_id: ids::new_finding_id(),
                     blocking: finding.blocking,
+                    tags: finding.tags,
                     severity: finding.severity,
                     summary: finding.summary,
                     body: finding.body,

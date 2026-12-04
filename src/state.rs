@@ -38,6 +38,10 @@ pub struct Patchset {
     pub approved_head: String,
     pub merge_base: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub replayed_identical_from: Option<String>,
+    #[serde(skip)]
+    pub replay_origin: Option<(String, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub brief_ref: Option<BriefRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brief_version: Option<usize>,
@@ -116,6 +120,8 @@ impl Patchset {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Brief {
+    #[serde(skip)]
+    pub origin: String,
     pub event_id: String,
     pub ts: DateTime<Utc>,
     pub actor: String,
@@ -298,6 +304,8 @@ pub struct DispositionEntry {
     pub gating_eligible: bool,
     pub event_id: String,
     pub status: DispositionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferral: Option<FindingDeferral>,
     pub commit: Option<String>,
     pub evidence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,6 +319,8 @@ pub struct FindingState {
     pub forge_sources: Vec<crate::forge_observation::ForgeSource>,
     pub id: String,
     pub blocking: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<FindingTag>,
     pub severity: Severity,
     pub summary: String,
     pub body: Option<String>,
@@ -356,6 +366,19 @@ impl FindingState {
     /// One tip = its status governs; several = contested.
     pub fn tips(&self) -> Vec<&DispositionEntry> {
         eligible_disposition_tips(&self.dispositions)
+    }
+
+    /// The outstanding handoff, using the effective post-integration disposition
+    /// when one exists and the shipping disposition otherwise.
+    pub(crate) fn current_deferral(&self) -> Option<(&DispositionEntry, &FindingDeferral)> {
+        let tips = self.after_integration_tips();
+        let tips = if tips.is_empty() { self.tips() } else { tips };
+        match tips.as_slice() {
+            [entry] if entry.status == DispositionStatus::Deferred => {
+                Some((*entry, entry.deferral.as_ref()?))
+            }
+            _ => None,
+        }
     }
 
     pub fn contested(&self) -> bool {
@@ -551,8 +574,9 @@ fn apply_inline_dispositions(
             );
         };
         finding.dispositions.push(DispositionEntry {
+            deferral: None,
             origin_replica_id: ev.repository_id.clone(),
-            gating_eligible: true,
+            gating_eligible: inline.status != DispositionStatus::Deferred,
             event_id: ev.event_id.clone(),
             status: inline.status,
             commit: None,
@@ -760,6 +784,8 @@ pub struct Debt {
     /// every other kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replayed: Option<crate::model::ReplayedRead>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewed_with_findings: Option<ReviewedWithFindings>,
     /// What the owed review must cover, as declared. Absent, the
     /// obligation's extent is not established.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1801,6 +1827,12 @@ pub struct ChangeState {
     /// is omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_brief_scaffold: Option<String>,
+    #[serde(skip)]
+    pub review_round_origin: (String, String),
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_rounds: Option<std::num::NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone_review_rounds: Option<std::num::NonZeroU32>,
     /// Default `--must-read` locators inherited from matching open local
     /// milestone(s) at `begin --item`, merged into the change's first brief.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2273,12 +2305,15 @@ impl ChangeState {
                 .iter_mut()
                 .chain(&mut finding.after_integration)
             {
-                let role = if entry.status == DispositionStatus::AcceptedRisk {
+                let role = if matches!(
+                    entry.status,
+                    DispositionStatus::AcceptedRisk | DispositionStatus::Deferred
+                ) {
                     crate::import_authorization::Role::Waiver
                 } else {
                     crate::import_authorization::Role::ReviewAuthority
                 };
-                entry.gating_eligible = !entry.status.releases_block()
+                entry.gating_eligible &= !entry.status.releases_block()
                     || scope.permits(&entry.event_id, &entry.origin_replica_id, role);
             }
         }
@@ -2537,6 +2572,8 @@ pub fn reduce_with_repository(
                 from_fork,
                 dangerous,
                 inherited_brief_scaffold,
+                review_rounds,
+                milestone_review_rounds,
                 inherited_must_read,
             } => (
                 ChangeState {
@@ -2577,6 +2614,9 @@ pub fn reduce_with_repository(
                     journal_ref_digest: journal_ref_digest.clone(),
                     from_fork: from_fork.clone(),
                     inherited_brief_scaffold: inherited_brief_scaffold.clone(),
+                    review_round_origin: (ev.event_id.clone(), ev.repository_id.clone()),
+                    review_rounds: *review_rounds,
+                    milestone_review_rounds: *milestone_review_rounds,
                     inherited_must_read: inherited_must_read.clone(),
                     blocked_by: blocked_by.clone(),
                     tags: tags.clone(),
@@ -2820,6 +2860,7 @@ pub fn reduce_with_repository(
                 siblings_mode,
                 siblings,
             } => state.briefs.push(Brief {
+                origin: ev.repository_id.clone(),
                 event_id: ev.event_id.clone(),
                 ts: ev.created_at,
                 actor: ev.actor.clone(),
@@ -2868,6 +2909,7 @@ pub fn reduce_with_repository(
                 base,
                 head,
                 merge_base,
+                replayed_identical_from,
                 brief_ref,
                 author_name,
                 author_email,
@@ -2937,6 +2979,10 @@ pub fn reduce_with_repository(
                     head: head.clone(),
                     approved_head: head.clone(),
                     merge_base: merge_base.clone(),
+                    replayed_identical_from: replayed_identical_from.clone(),
+                    replay_origin: replayed_identical_from
+                        .as_ref()
+                        .map(|_| (ev.event_id.clone(), ev.repository_id.clone())),
                     brief_ref: brief_ref.clone(),
                     brief_version,
                     author,
@@ -2982,6 +3028,7 @@ pub fn reduce_with_repository(
                         verdict.event_id
                     );
                 }
+                patchset.replayed_identical_from = None;
                 patchset.contributors = contributors.clone();
             }
             Payload::ClaimSet {
@@ -3174,6 +3221,7 @@ pub fn reduce_with_repository(
                 forge_sources,
                 finding_id,
                 blocking,
+                tags,
                 severity,
                 summary,
                 body,
@@ -3186,6 +3234,7 @@ pub fn reduce_with_repository(
                         forge_sources: forge_sources.clone(),
                         id: finding_id.clone(),
                         blocking: *blocking,
+                        tags: tags.clone(),
                         severity: *severity,
                         summary: summary.clone(),
                         body: body.clone(),
@@ -3208,6 +3257,7 @@ pub fn reduce_with_repository(
             Payload::DispositionRecorded {
                 finding_id,
                 status,
+                deferral,
                 commit,
                 evidence,
                 evidence_event_id,
@@ -3221,9 +3271,13 @@ pub fn reduce_with_repository(
                 };
                 f.dispositions.push(DispositionEntry {
                     origin_replica_id: ev.repository_id.clone(),
-                    gating_eligible: true,
+                    gating_eligible: *status != DispositionStatus::Deferred
+                        || deferral
+                            .as_ref()
+                            .is_some_and(|deferral| deferral.permits(&f.tags)),
                     event_id: ev.event_id.clone(),
                     status: *status,
+                    deferral: deferral.clone(),
                     commit: commit.clone(),
                     evidence: evidence.clone(),
                     evidence_event_id: evidence_event_id.clone(),
@@ -3257,6 +3311,7 @@ pub fn reduce_with_repository(
                             forge_sources: inline.forge_sources.clone(),
                             id: inline.finding_id.clone(),
                             blocking: inline.blocking,
+                            tags: inline.tags.clone(),
                             severity: inline.severity,
                             summary: inline.summary.clone(),
                             body: inline.body.clone(),
@@ -3400,6 +3455,7 @@ pub fn reduce_with_repository(
                     production: None,
                     ineligible: None,
                     replayed: None,
+                    reviewed_with_findings: None,
                     extent: None,
                     findings_reads: Vec::new(),
                     partial_coverage: Vec::new(),
@@ -3445,6 +3501,7 @@ pub fn reduce_with_repository(
                         later_reads: Vec::new(),
                     }),
                     replayed: replayed.clone(),
+                    reviewed_with_findings: None,
                     extent: extent.clone(),
                     findings_reads: Vec::new(),
                     partial_coverage: Vec::new(),
@@ -3476,6 +3533,7 @@ pub fn reduce_with_repository(
                             forge_sources: inline.forge_sources.clone(),
                             id: inline.finding_id.clone(),
                             blocking: inline.blocking,
+                            tags: inline.tags.clone(),
                             severity: inline.severity,
                             summary: inline.summary.clone(),
                             body: inline.body.clone(),
@@ -3523,6 +3581,7 @@ pub fn reduce_with_repository(
             Payload::AuditFindingAdded {
                 finding_id,
                 blocking,
+                tags,
                 severity,
                 summary,
                 body,
@@ -3534,6 +3593,7 @@ pub fn reduce_with_repository(
                         forge_sources: Vec::new(),
                         id: finding_id.clone(),
                         blocking: *blocking,
+                        tags: tags.clone(),
                         severity: *severity,
                         summary: summary.clone(),
                         body: body.clone(),
@@ -3552,6 +3612,7 @@ pub fn reduce_with_repository(
             Payload::AuditDispositionRecorded {
                 finding_id,
                 status,
+                deferral,
                 commit,
                 evidence,
                 evidence_event_id,
@@ -3565,9 +3626,13 @@ pub fn reduce_with_repository(
                 };
                 finding.dispositions.push(DispositionEntry {
                     origin_replica_id: ev.repository_id.clone(),
-                    gating_eligible: true,
+                    gating_eligible: *status != DispositionStatus::Deferred
+                        || deferral
+                            .as_ref()
+                            .is_some_and(|deferral| deferral.permits(&finding.tags)),
                     event_id: ev.event_id.clone(),
                     status: *status,
+                    deferral: deferral.clone(),
                     commit: commit.clone(),
                     evidence: evidence.clone(),
                     evidence_event_id: evidence_event_id.clone(),
@@ -3578,6 +3643,7 @@ pub fn reduce_with_repository(
             Payload::PostIntegrationDispositionRecorded {
                 finding_id,
                 status,
+                deferral,
                 commit,
                 evidence,
                 evidence_event_id,
@@ -3602,9 +3668,13 @@ pub fn reduce_with_repository(
                 };
                 finding.after_integration.push(DispositionEntry {
                     origin_replica_id: ev.repository_id.clone(),
-                    gating_eligible: true,
+                    gating_eligible: *status != DispositionStatus::Deferred
+                        || deferral
+                            .as_ref()
+                            .is_some_and(|deferral| deferral.permits(&finding.tags)),
                     event_id: ev.event_id.clone(),
                     status: *status,
+                    deferral: deferral.clone(),
                     commit: commit.clone(),
                     evidence: evidence.clone(),
                     evidence_event_id: evidence_event_id.clone(),
@@ -4201,6 +4271,47 @@ pub fn reduce_with_repository(
                 if !provisional_resolutions.is_empty() {
                     state.provisional_resolutions.push(ev.clone());
                 }
+                if let Some(reviewed) = authorization
+                    .as_ref()
+                    .and_then(|basis| basis.reviewed_with_findings.as_ref())
+                {
+                    let reviewed_patchset = state
+                        .patchsets
+                        .iter()
+                        .find(|patchset| patchset.id == reviewed.reviewed_patchset);
+                    let shipped = state
+                        .patchsets
+                        .iter()
+                        .find(|patchset| &patchset.id == source_patchset_id);
+                    state.debt = Some(Debt {
+                        origin_replica_id: ev.repository_id.clone(),
+                        event_id: ev.event_id.clone(),
+                        reason: reviewed.detail(),
+                        patchset_id: Some(source_patchset_id.clone()),
+                        actor: ev.actor.clone(),
+                        on_behalf_of: ev.on_behalf_of.clone(),
+                        model: ev.model.clone(),
+                        harness: ev.harness.clone(),
+                        session: ev.session.clone(),
+                        session_link: ev.session_link.clone(),
+                        declared_at: ev.created_at,
+                        missing: Some(DebtMissing::FindingsDeferred),
+                        coverage: reviewed_patchset
+                            .map(|patchset| state.debt_coverage_for(patchset)),
+                        production: shipped
+                            .map(|patchset| state.debt_production_for(patchset, None)),
+                        ineligible: None,
+                        replayed: None,
+                        reviewed_with_findings: Some(reviewed.clone()),
+                        extent: None,
+                        findings_reads: Vec::new(),
+                        partial_coverage: Vec::new(),
+                        discharged_by: None,
+                        discharged_by_event_id: None,
+                        discharge_extent: None,
+                        standing: DebtStanding::Declared,
+                    });
+                }
                 closure.authorization = authorization.clone();
                 closure.range_base = landing.as_ref().map(|landing| landing.range_base.clone());
                 closure.landing = landing.as_ref().map(|landing| ClosureLanding {
@@ -4714,6 +4825,9 @@ impl ChangeState {
         let Some(debt) = &self.debt else {
             return false;
         };
+        if debt.missing == Some(DebtMissing::FindingsDeferred) {
+            return false;
+        }
         let Some(declared_for) = debt.patchset_id.as_deref() else {
             return false;
         };
@@ -5639,7 +5753,10 @@ impl ChangeState {
                 ),
             ));
         }
-        if debt.missing == Some(DebtMissing::ReplayedUnread) {
+        if matches!(
+            debt.missing,
+            Some(DebtMissing::ReplayedUnread | DebtMissing::FindingsDeferred)
+        ) {
             return None;
         }
         // A verdict on an earlier draft judged something else.
@@ -5693,7 +5810,12 @@ impl ChangeState {
             .verdicts
             .iter()
             .filter(|verdict| verdict.patchset_id == shipped.id)
-            .filter(|_| debt.missing != Some(DebtMissing::ReplayedUnread))
+            .filter(|_| {
+                !matches!(
+                    debt.missing,
+                    Some(DebtMissing::ReplayedUnread | DebtMissing::FindingsDeferred)
+                )
+            })
             .map(|verdict| ("verdict", Read::verdict(verdict)));
         audits
             .chain(verdicts)
@@ -6543,6 +6665,7 @@ mod tests {
     fn the_applicable_history_decides_whether_a_finding_is_released() {
         use DispositionStatus::{AcceptedRisk, Disputed, Obsolete, Resolved, StillOpen};
         let entry = |event_id: &str, status, supersedes: &[&str]| DispositionEntry {
+            deferral: None,
             origin_replica_id: "repo".into(),
             gating_eligible: true,
             event_id: event_id.into(),
@@ -6554,6 +6677,7 @@ mod tests {
             supersedes: supersedes.iter().map(|id| id.to_string()).collect(),
         };
         let finding = |dispositions, after_integration| FindingState {
+            tags: Vec::new(),
             forge_sources: Vec::new(),
             id: "f1".into(),
             blocking: false,
@@ -6645,6 +6769,8 @@ mod tests {
         ev(
             change,
             Payload::ChangeOpened {
+                milestone_review_rounds: None,
+                review_rounds: None,
                 dangerous: false,
                 slug: "fix".into(),
                 title: "Fix".into(),
@@ -6988,6 +7114,7 @@ mod tests {
         events.push(ev(
             change,
             Payload::FindingAdded {
+                tags: Vec::new(),
                 forge_sources: Vec::new(),
                 finding_id: "f1".into(),
                 blocking: true,
@@ -7002,6 +7129,7 @@ mod tests {
         events.push(ev(
             change,
             Payload::DispositionRecorded {
+                deferral: None,
                 finding_id: "f1".into(),
                 status: DispositionStatus::Resolved,
                 commit: None,
@@ -7013,6 +7141,7 @@ mod tests {
         events.push(ev(
             change,
             Payload::DispositionRecorded {
+                deferral: None,
                 finding_id: "f1".into(),
                 status: DispositionStatus::StillOpen,
                 commit: None,
@@ -7032,6 +7161,7 @@ mod tests {
         events2.push(ev(
             change,
             Payload::DispositionRecorded {
+                deferral: None,
                 finding_id: "f1".into(),
                 status: DispositionStatus::Resolved,
                 commit: Some("c9".into()),

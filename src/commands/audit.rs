@@ -458,6 +458,9 @@ fn plan_debt_with(
     inputs: &IneligibleInputs,
     extent: Option<&crate::extent::ExtentInput>,
 ) -> Result<DebtPlan> {
+    if kind == Some(DebtMissing::FindingsDeferred) {
+        bail!("findings-deferred is derived by final-round integration");
+    }
     if kind == Some(DebtMissing::ReplayedUnread) {
         bail!(
             "replayed-unread is derived, never declared: `arc land --debt` records it for an \

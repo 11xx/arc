@@ -497,7 +497,10 @@ pub fn approval(st: &ChangeState, report: &StatusReport, approved_patchset_id: &
             report.verdict.as_ref().and_then(|assessed| {
                 st.verdicts.iter().find(|verdict| {
                     verdict.event_id == assessed.event_id
-                        && verdict.patchset_id == approved_patchset_id
+                        && (verdict.patchset_id == approved_patchset_id
+                            || report.replayed_approval.as_ref().is_some_and(|replay| {
+                                replay.reviewed_patchset == verdict.patchset_id
+                            }))
                         && verdict.verdict == crate::model::Verdict::Approved
                 })
             })
@@ -917,6 +920,8 @@ mod tests {
 
     fn basis() -> AuthorizationBasis {
         AuthorizationBasis {
+            replayed_approval: None,
+            reviewed_with_findings: None,
             budget_rules: None,
             selected_verdict_provenance: None,
             verdict_event_id: Some("verdict-1".to_string()),

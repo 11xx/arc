@@ -42,6 +42,12 @@ struct CheckOutput<'a> {
     review_context: Option<&'a crate::review_context::ReviewContext>,
     verdict_assessments: &'a [crate::status::VerdictAssessment],
     selected_authorizing_event: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_rounds: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewed_with_findings: Option<&'a crate::model::ReviewedWithFindings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replayed_approval: Option<&'a crate::model::ReplayedIdentical>,
     schema: &'static str,
     change_id: &'a str,
     ready: bool,
@@ -2729,6 +2735,28 @@ pub fn rebase(
                 }
                 (gitio::ReplayOutcome::Replayed { tip }, None, Some(attribution)) => {
                     super::review::SnapshotRequest::replayed_runs(attribution, tip.clone())
+                }
+                (_, Some(patchset), _)
+                    if st.latest_verdict().is_some_and(|verdict| {
+                        verdict.verdict == crate::model::Verdict::Approved
+                            && (verdict.patchset_id == patchset.id
+                                || patchset.replayed_identical_from.is_some())
+                    }) && requested_contributors.is_none()
+                        && ctx.on_behalf_of.is_none()
+                        && gitio::identical_fallback_replay(
+                            &ctx.cwd,
+                            &patchset.base,
+                            &patchset.head,
+                            &target_head,
+                            &replayed,
+                        )
+                        .unwrap_or(false) =>
+                {
+                    super::review::SnapshotRequest::replayed(
+                        patchset.id.clone(),
+                        replayed.clone(),
+                        None,
+                    )
                 }
                 _ => super::review::SnapshotRequest::attributed(requested_contributors),
             }
@@ -7440,6 +7468,7 @@ fn authorization_basis(
     if approval.verdict_event_id.is_none()
         && approval.external_verdict.is_none()
         && !st.debt_waives_latest_patchset()
+        && report.reviewed_with_findings.is_none()
     {
         anyhow::bail!("integration is ready but nothing authorizes the merged patchset: no approving verdict and no declared debt");
     }
@@ -7492,6 +7521,11 @@ fn authorization_basis(
             },
         );
     Ok(crate::model::AuthorizationBasis {
+        reviewed_with_findings: report.reviewed_with_findings.clone(),
+        replayed_approval: report
+            .replayed_approval
+            .clone()
+            .filter(|_| approval.verdict_event_id.is_some() && !report.approval_waived_by_debt),
         budget_rules: declarations.budget_rules.clone(),
         selected_verdict_provenance,
         verdict_event_id: approval.verdict_event_id,
@@ -8815,6 +8849,9 @@ fn check(
             }
         }
         let output = CheckOutput {
+            review_rounds: report.review_rounds,
+            reviewed_with_findings: report.reviewed_with_findings.as_ref(),
+            replayed_approval: report.replayed_approval.as_ref(),
             gates: &report.gates,
             budget_errors: &report.budget_errors,
             gate_declaration_errors: &report.gate_declaration_errors,

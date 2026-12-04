@@ -74,6 +74,9 @@ enum MilestoneCmd {
         /// Default brief scaffold inherited by `arc begin --item` on local tracks
         #[arg(long = "brief-scaffold", value_name = "SCAFFOLD")]
         brief_scaffold: Option<String>,
+        /// Default final review round for changes linked to this milestone's local tracks
+        #[arg(long)]
+        review_rounds: Option<std::num::NonZeroU32>,
         /// Default `--must-read` locator inherited by `arc begin --item` on local tracks (repeatable)
         #[arg(long = "must-read", value_name = "LOCATOR")]
         must_read: Vec<String>,
@@ -239,6 +242,7 @@ pub fn run(ctx: &Ctx, args: MilestoneArgs) -> Result<i32> {
             waves,
             advisory_waves,
             brief_scaffold,
+            review_rounds,
             must_read,
         }) => {
             println!(
@@ -251,6 +255,7 @@ pub fn run(ctx: &Ctx, args: MilestoneArgs) -> Result<i32> {
                     &waves,
                     advisory_waves,
                     brief_scaffold.as_deref(),
+                    review_rounds,
                     &must_read,
                 )?
             );
@@ -647,6 +652,9 @@ fn print_plain(milestone: &MilestoneReport, ready_only: bool) {
     println!("{}  {}", milestone.file, milestone.title);
     if let Some(plan) = &milestone.follows {
         println!("  Follows {plan}");
+    }
+    if let Some(rounds) = milestone.review_rounds {
+        println!("review rounds: {rounds}");
     }
     if let Some(scaffold) = &milestone.brief_scaffold {
         println!("  Brief scaffold: {scaffold}");

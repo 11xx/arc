@@ -2276,3 +2276,72 @@ fn an_audit_whose_observed_model_is_the_implementers_discharges_no_debt() {
     assert_eq!(after["standing"], "owed", "{after}");
     assert!(after["discharged_by"].is_null(), "{after}");
 }
+
+#[test]
+fn byte_identical_fallback_rebase_carries_approval_and_requires_destination_gates() {
+    let repo = policy(true);
+    repo.redeclare_gates("[gates.unit]\ncommand = 'true'\n");
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "approved-replay", "--dangerous"]),
+    );
+    let worktree = repo.home.join(".worktrees/repo-approved-replay");
+    repo.commit(
+        &worktree,
+        "work.txt",
+        "original change\n",
+        "feat: author work",
+    );
+    snapshot_as(
+        &repo,
+        &worktree,
+        "approved-replay",
+        "Author-A",
+        "codex",
+        MODEL_A,
+    );
+    stdout(
+        repo.arc(&worktree)
+            .env("ARC_ACTOR", REVIEWER_B)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_MODEL", MODEL_B)
+            .args(["review", "approved-replay", "--verdict", "approved"]),
+    );
+    stdout(
+        repo.arc(&worktree)
+            .args(["verify", "approved-replay", "--all"]),
+    );
+    repo.commit(
+        &repo.root,
+        "target.txt",
+        "independent target work\n",
+        "chore: advance target",
+    );
+    stdout(
+        repo.arc(&worktree)
+            .env("PATH", path_without_git_replay(&repo))
+            .args(["rebase", "approved-replay"]),
+    );
+    let replayed = status(&repo, "approved-replay");
+    assert_eq!(
+        replayed["replayed_approval"]["kind"], "replayed-identical",
+        "{replayed}"
+    );
+    assert_eq!(replayed["has_valid_approval"], true, "{replayed}");
+    repo.arc(&worktree)
+        .args(["check", "approved-replay"])
+        .assert()
+        .failure();
+
+    stdout(
+        repo.arc(&worktree)
+            .args(["verify", "approved-replay", "--all"]),
+    );
+    stdout(repo.arc(&worktree).args(["integrate", "approved-replay"]));
+    let shipped = status(&repo, "approved-replay");
+    assert_eq!(
+        shipped["closure"]["authorization"]["replayed_approval"]["kind"], "replayed-identical",
+        "{shipped}"
+    );
+    assert!(shipped["debt"].is_null(), "{shipped}");
+}

@@ -2216,6 +2216,7 @@ mod tests {
                 "1",
                 0,
                 Payload::PatchsetAdded {
+                    replayed_identical_from: None,
                     budget_raise_ids: Vec::new(),
                     patchset_id: "ps-01".into(),
                     base: "b".into(),
@@ -2348,6 +2349,8 @@ mod tests {
                 "1",
                 0,
                 Payload::ChangeOpened {
+                    milestone_review_rounds: None,
+                    review_rounds: None,
                     dangerous: false,
                     slug: "feat".into(),
                     title: "t".into(),
@@ -2399,6 +2402,7 @@ mod tests {
             id,
             seconds,
             Payload::PatchsetAdded {
+                replayed_identical_from: None,
                 budget_raise_ids: Vec::new(),
                 patchset_id: patchset_id.into(),
                 base: base.into(),
@@ -2712,6 +2716,8 @@ mod tests {
             id,
             0,
             Payload::ChangeOpened {
+                milestone_review_rounds: None,
+                review_rounds: None,
                 dangerous: false,
                 slug: change_id.into(),
                 title: change_id.into(),
@@ -2756,6 +2762,7 @@ mod tests {
             id,
             seconds,
             Payload::PatchsetAdded {
+                replayed_identical_from: None,
                 budget_raise_ids: Vec::new(),
                 patchset_id: patchset_id.into(),
                 base: "b".into(),

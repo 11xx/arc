@@ -1892,21 +1892,24 @@ fn validate_import_candidate(
             .filter_map(|event| event.typed.clone()),
     );
     candidate.sort_by(|a, b| a.event_id.cmp(&b.event_id));
-    // `replayed-unread` names a replay arc performed, so only a landing's
-    // completion carries it; no change ledger holds it as a declaration.
-    if let Some(declared) = candidate.iter().find(|event| {
-        matches!(
-            event.payload,
-            Payload::DebtDeclared {
-                missing: crate::model::DebtMissing::ReplayedUnread,
-                ..
-            }
-        )
+    // A derived obligation must originate in the completion that records
+    // its authorization; a standalone declaration cannot reproduce it.
+    if let Some((declared, missing)) = candidate.iter().find_map(|event| match &event.payload {
+        Payload::DebtDeclared { missing, .. }
+            if matches!(
+                missing,
+                crate::model::DebtMissing::ReplayedUnread
+                    | crate::model::DebtMissing::FindingsDeferred
+            ) =>
+        {
+            Some((event, *missing))
+        }
+        _ => None,
     }) {
         bail!(
-            "bundled event {} declares replayed-unread on {}: that debt is derived from a \
-             landing's completion, never declared; nothing was imported",
+            "bundled event {} declares {} on {}: that debt is derived from a completion, never declared; nothing was imported",
             declared.event_id,
+            missing.as_str(),
             validated.bundle.change_id
         );
     }

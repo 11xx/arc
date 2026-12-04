@@ -409,6 +409,9 @@ enum Cmd {
         /// skips the comparison of the target with its upstream
         #[arg(long)]
         base: Option<String>,
+        /// Final review round for this change. Overrides plan, milestone and repository defaults
+        #[arg(long)]
+        review_rounds: Option<std::num::NonZeroU32>,
         /// Branch name (defaults to [change] branch_prefix followed by the slug; built-in arc/)
         #[arg(long)]
         branch: Option<String>,
@@ -1945,9 +1948,12 @@ enum Cmd {
         #[command(flatten)]
         body: BodyOpts,
         /// Record it as blocking, so integration refuses until a disposition
-        /// releases it: resolved, accepted-risk, or obsolete
+        /// releases it: resolved, accepted-risk, obsolete, or deferred
         #[arg(long)]
         blocking: bool,
+        /// Classify the finding (repeatable). Data-safety covers loss, leaks and actions under the wrong principal
+        #[arg(long = "tag", value_enum)]
+        tags: Vec<crate::model::FindingTag>,
         /// Severity of the recorded finding
         #[arg(long, value_enum, default_value = "major")]
         severity: Severity,
@@ -1989,10 +1995,16 @@ enum Cmd {
         change: Option<String>,
         /// The finding being disposed of
         finding: String,
-        /// How the finding stands. resolved, accepted-risk, and obsolete
+        /// How the finding stands. Resolved, accepted-risk, obsolete and deferred
         /// release a blocking finding
         #[arg(long, value_enum)]
         status: DispositionStatus,
+        /// Existing home for a deferred finding: [project::]series:item, a journal todo or feature request, or an open change
+        #[arg(long)]
+        to: Option<String>,
+        /// Reason the lead explicitly permits deferring a data-safety finding
+        #[arg(long, value_name = "REASON")]
+        override_data_safety: Option<String>,
         /// Fixing commit, when one exists. After integration it may be a
         /// commit another change landed
         #[arg(long)]
@@ -6551,9 +6563,24 @@ enum CostCmd {
 fn role_refusal(role: ExecutionRole, command: &Cmd) -> Option<(&'static str, &'static str)> {
     // Brief reads are open to every role, while writes are lead-only; the
     // handler must inspect --body-file, so Brief cannot live in this deny-list.
+    if role != ExecutionRole::Lead
+        && matches!(
+            command,
+            Cmd::Begin {
+                review_rounds: Some(_),
+                ..
+            }
+        )
+    {
+        return Some(("begin --review-rounds", "lead"));
+    }
     match role {
         ExecutionRole::Lead => None,
         ExecutionRole::Reviewer => match command {
+            Cmd::Resolve {
+                status: DispositionStatus::Deferred,
+                ..
+            } => Some(("resolve --status deferred", "lead")),
             Cmd::Accept { .. } => Some(("accept", "lead")),
             Cmd::Integrate { .. } => Some(("integrate", "lead")),
             Cmd::Land { .. } => Some(("land", "lead")),
@@ -7331,6 +7358,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             from_fork,
             dangerous,
             iterating,
+            review_rounds,
         } => {
             commands::begin(
                 &ctx,
@@ -7351,6 +7379,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 from_fork,
                 dangerous,
                 iterating,
+                review_rounds,
                 cli.role.as_deref(),
                 planned_by,
                 orchestrated_by,
@@ -8129,6 +8158,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             summary,
             body,
             blocking,
+            tags,
             severity,
             patchset,
             anchor,
@@ -8145,6 +8175,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 summary,
                 text,
                 blocking,
+                tags,
                 severity,
                 patchset,
                 &anchor.to_args(),
@@ -8166,6 +8197,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             change,
             finding,
             status,
+            to,
+            override_data_safety,
             commit,
             evidence,
             evidence_event,
@@ -8179,6 +8212,10 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 commit,
                 evidence,
                 evidence_event,
+                commands::review::DeferralRequest {
+                    to,
+                    data_safety_override: override_data_safety,
+                },
             )?;
             Ok(0)
         }

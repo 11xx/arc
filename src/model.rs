@@ -40,7 +40,7 @@ impl std::error::Error for OperationFailure {}
 pub const SCHEMA_VERSION: u32 = 7;
 
 /// The newest ledger format this build understands.
-pub const STORE_FORMAT: u32 = 13;
+pub const STORE_FORMAT: u32 = 14;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DisplacedClaim {
@@ -336,6 +336,8 @@ impl PlannerIdentity {
 /// brief. A later edit to the source plan cannot change this snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlanSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_rounds: Option<std::num::NonZeroU32>,
     pub anchor: Option<String>,
     pub journal_dir: String,
     pub filename: String,
@@ -819,12 +821,14 @@ pub enum DebtMissing {
     /// A read by somebody independent, which nobody supplied. Also what an
     /// obligation recorded before kinds existed means.
     IndependentReview,
+    /// A final-round change request shipped with recorded findings.
+    FindingsDeferred,
 }
 
 impl DebtMissing {
     /// Every kind, in severity order. A count split over this covers every
     /// obligation exactly once, so a split and a total cannot disagree.
-    pub const ALL: [DebtMissing; 7] = [
+    pub const ALL: [DebtMissing; 8] = [
         DebtMissing::NothingRead,
         DebtMissing::MergeResolutionUnread,
         DebtMissing::RepairUnread,
@@ -832,6 +836,7 @@ impl DebtMissing {
         DebtMissing::ContributorOnly,
         DebtMissing::IneligibleReview,
         DebtMissing::IndependentReview,
+        DebtMissing::FindingsDeferred,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -843,6 +848,7 @@ impl DebtMissing {
             Self::ContributorOnly => "contributor-only",
             Self::IneligibleReview => "ineligible-review",
             Self::IndependentReview => "independent-review",
+            Self::FindingsDeferred => "findings-deferred",
         }
     }
 }
@@ -1404,6 +1410,10 @@ pub enum Payload {
         /// Default brief scaffold inherited from matching open local
         /// milestone(s) at `begin --item`. Additive: absent when none applied.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_rounds: Option<std::num::NonZeroU32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        milestone_review_rounds: Option<std::num::NonZeroU32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         inherited_brief_scaffold: Option<String>,
         /// Default `--must-read` locators inherited from matching open local
         /// milestone(s) at `begin --item`. Additive: absent when none applied.
@@ -1524,6 +1534,8 @@ pub enum Payload {
         #[serde(skip_serializing_if = "Option::is_none")]
         merge_base: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        replayed_identical_from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         brief_ref: Option<BriefRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         author_name: Option<String>,
@@ -1622,6 +1634,8 @@ pub enum Payload {
         forge_sources: Vec<crate::forge_observation::ForgeSource>,
         finding_id: String,
         blocking: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<FindingTag>,
         severity: Severity,
         summary: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1638,6 +1652,8 @@ pub enum Payload {
     DispositionRecorded {
         finding_id: String,
         status: DispositionStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferral: Option<FindingDeferral>,
         #[serde(skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1835,6 +1851,8 @@ pub enum Payload {
     AuditFindingAdded {
         finding_id: String,
         blocking: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<FindingTag>,
         severity: Severity,
         summary: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1850,6 +1868,8 @@ pub enum Payload {
     AuditDispositionRecorded {
         finding_id: String,
         status: DispositionStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferral: Option<FindingDeferral>,
         #[serde(skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1868,6 +1888,8 @@ pub enum Payload {
     PostIntegrationDispositionRecorded {
         finding_id: String,
         status: DispositionStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferral: Option<FindingDeferral>,
         #[serde(skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -2960,8 +2982,72 @@ pub struct ExternalVerdictBasis {
     pub reference: String,
 }
 
+/// The exact judgment and finding frontier used by final-round integration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewedWithFindings {
+    pub verdict: String,
+    pub reviewed_patchset: String,
+    pub rounds: u32,
+    pub limit: u32,
+    pub findings: Vec<ReviewedFinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewedFinding {
+    pub finding: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<DispositionStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferral: Option<FindingDeferral>,
+}
+
+impl ReviewedWithFindings {
+    pub fn detail(&self) -> String {
+        let findings = self
+            .findings
+            .iter()
+            .map(|entry| {
+                let status = entry.status.map_or("open", DispositionStatus::as_str);
+                match &entry.deferral {
+                    Some(deferral) => format!(
+                        "{} {status} to {}",
+                        entry.finding,
+                        deferral.home.reference()
+                    ),
+                    None => format!("{} {status}", entry.finding),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "review round {}/{}; verdict {}: {findings}",
+            self.rounds, self.limit, self.verdict
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayedIdentical {
+    pub kind: ReplayApprovalKind,
+    pub reviewed_patchset: String,
+    pub reviewed_base: String,
+    pub replayed_base: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReplayApprovalKind {
+    ReplayedIdentical,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorizationBasis {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_with_findings: Option<ReviewedWithFindings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_approval: Option<ReplayedIdentical>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_rules: Option<crate::gate_budget::BudgetRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3486,6 +3572,8 @@ pub struct InlineFinding {
     pub forge_sources: Vec<crate::forge_observation::ForgeSource>,
     pub finding_id: String,
     pub blocking: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<FindingTag>,
     pub severity: Severity,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3558,6 +3646,8 @@ pub struct FindingInput {
     pub forge_sources: Vec<String>,
     #[serde(default)]
     pub blocking: bool,
+    #[serde(default)]
+    pub tags: Vec<FindingTag>,
     pub severity: Severity,
     pub summary: String,
     #[serde(default)]
@@ -3690,9 +3780,52 @@ pub enum ReviewCause {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
+pub enum FindingTag {
+    DataSafety,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "reference", rename_all = "kebab-case")]
+pub enum FindingHome {
+    SeriesItem(String),
+    JournalArtifact(String),
+    Change(String),
+}
+
+impl FindingHome {
+    pub fn reference(&self) -> &str {
+        match self {
+            Self::SeriesItem(reference)
+            | Self::JournalArtifact(reference)
+            | Self::Change(reference) => reference,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingDeferral {
+    pub home: FindingHome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_safety_override: Option<String>,
+}
+
+impl FindingDeferral {
+    pub(crate) fn permits(&self, tags: &[FindingTag]) -> bool {
+        !self.home.reference().trim().is_empty()
+            && (!tags.contains(&FindingTag::DataSafety)
+                || self
+                    .data_safety_override
+                    .as_deref()
+                    .is_some_and(|reason| !reason.trim().is_empty()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
 pub enum DispositionStatus {
     Resolved,
     AcceptedRisk,
+    Deferred,
     Obsolete,
     StillOpen,
     Disputed,
@@ -3703,6 +3836,7 @@ impl DispositionStatus {
         match self {
             DispositionStatus::Resolved => "resolved",
             DispositionStatus::AcceptedRisk => "accepted-risk",
+            DispositionStatus::Deferred => "deferred",
             DispositionStatus::Obsolete => "obsolete",
             DispositionStatus::StillOpen => "still-open",
             DispositionStatus::Disputed => "disputed",
@@ -3715,6 +3849,7 @@ impl DispositionStatus {
             self,
             DispositionStatus::Resolved
                 | DispositionStatus::AcceptedRisk
+                | DispositionStatus::Deferred
                 | DispositionStatus::Obsolete
         )
     }
@@ -4928,7 +5063,8 @@ mod tests {
                 "replayed-unread",
                 "contributor-only",
                 "ineligible-review",
-                "independent-review"
+                "independent-review",
+                "findings-deferred"
             ]
         );
         assert!(DebtMissing::ALL.windows(2).all(|pair| pair[0] < pair[1]));

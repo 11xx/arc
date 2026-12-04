@@ -349,6 +349,7 @@ struct PolicyLayerPolicy {
 
 #[derive(Debug, Default, Deserialize)]
 struct ReviewLayer {
+    rounds: Option<std::num::NonZeroU32>,
     checklist: Option<Vec<String>>,
 }
 
@@ -602,6 +603,10 @@ fn layered_with_operator(operator: &Path, project: Option<(String, String)>) -> 
             }
         }
         if let Some(raw) = layer.review {
+            if let Some(rounds) = raw.rounds {
+                review.rounds = Some(rounds);
+                sources.record(format!("review.rounds={rounds}"), &source);
+            }
             if let Some(entries) = raw.checklist {
                 for entry in entries {
                     sources.record(format!("review.checklist[{entry:?}]"), &source);
@@ -824,6 +829,7 @@ impl Policy {
 
 #[derive(Debug, Default)]
 pub struct Review {
+    pub rounds: Option<std::num::NonZeroU32>,
     pub checklist: Vec<String>,
 }
 

@@ -517,6 +517,7 @@ mod tests {
             follows: Some("20261123T110000Z-roadmap-plan.md".to_string()),
             advisory_waves: false,
             brief_scaffold: None,
+            review_rounds: None,
             must_read: Vec::new(),
             waves: vec![
                 WaveReport {

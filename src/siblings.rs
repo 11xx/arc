@@ -658,6 +658,51 @@ impl<'a> DeferredTargetResolver<'a> {
     }
 }
 
+pub(crate) fn resolve_finding_home(
+    ctx: &Ctx,
+    store: &crate::store::Store,
+    source: &str,
+    reference: &str,
+) -> Result<String> {
+    let mut resolver = DeferredTargetResolver::new(ctx);
+    let canonical = resolver.resolve(reference)?;
+    let (owner, rest) = match canonical.split_once(crate::journal::REFERENCE_SEPARATOR) {
+        Some((project, rest)) => (Some(project), rest),
+        None => (None, canonical.as_str()),
+    };
+    let (file, item_id) = rest.rsplit_once(':').expect("resolved series item");
+    let (dir, events) = match owner {
+        Some(project) => {
+            let (dir, _, events) = &resolver.foreign[project];
+            (dir, events)
+        }
+        None => {
+            let (dir, events) = resolver.local_journal()?;
+            (dir, events)
+        }
+    };
+    let series = crate::journal::series::named_in(events, dir, file)?;
+    let item = series.item(item_id).context("deferral item disappeared")?;
+    anyhow::ensure!(
+        item.state == crate::journal::series::ItemState::Open,
+        "deferral home {canonical} is not open"
+    );
+    if let Some(link) = item.link() {
+        if let Some(project) = link.project.as_deref().or(owner) {
+            let project = crate::journal::registered_project(project)?;
+            let root = project
+                .ledger
+                .context("the deferral item's linked ledger is unavailable")?;
+            let linked_store = crate::store::Store::open_at(&root)?
+                .context("the deferral item's linked ledger is unavailable")?;
+            crate::commands::review::require_open_finding_home(&linked_store, "", &link.change)?;
+        } else {
+            crate::commands::review::require_open_finding_home(store, source, &link.change)?;
+        }
+    }
+    Ok(canonical)
+}
+
 /// Parse a brief body's `siblings` fenced block and validate any `deferred`
 /// progress-item targets against this project's or registered foreign projects'
 /// journals.
