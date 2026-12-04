@@ -2873,3 +2873,59 @@ fn final_round_repair_cannot_bypass_the_external_refusal_of_the_reviewed_head() 
     assert_eq!(check["ready"], false, "{check}");
     assert!(check["reviewed_with_findings"].is_null(), "{check}");
 }
+
+#[test]
+fn a_foreign_series_home_checks_its_linked_changes_lifecycle() {
+    let repo = Repo::new();
+    let other = crate::progress::sibling_project(&repo, "other");
+    stdout(repo.arc(&other).args([
+        "progress",
+        "start",
+        "receive",
+        "--title",
+        "Receive",
+        "--item",
+        "Own follow-up",
+    ]));
+    stdout(
+        repo.arc(&other)
+            .args(["begin", "owning", "--item", "receive:i1", "--no-worktree"]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "origin", "--no-worktree"]),
+    );
+    repo.commit(&repo.root, "work.txt", "work\n", "feat: add work");
+    stdout(repo.arc(&repo.root).args(["snapshot", "origin"]));
+    let output = stdout(
+        repo.arc(&repo.root)
+            .args(["finding", "origin", "--summary", "Follow up"]),
+    );
+    let finding = output
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+    stdout(repo.arc(&repo.root).args([
+        "resolve",
+        "origin",
+        finding,
+        "--status",
+        "deferred",
+        "--to",
+        "other::receive:i1",
+    ]));
+    stdout(repo.arc(&other).args(["close", "owning", "--abandoned"]));
+    repo.arc(&repo.root)
+        .args([
+            "resolve",
+            "origin",
+            finding,
+            "--status",
+            "deferred",
+            "--to",
+            "other::receive:i1",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("is closed"));
+}

@@ -690,12 +690,25 @@ pub(crate) fn resolve_finding_home(
     if let Some(link) = item.link() {
         if let Some(project) = link.project.as_deref().or(owner) {
             let project = crate::journal::registered_project(project)?;
-            let root = project
-                .ledger
+            let anchor = project
+                .anchor
+                .as_deref()
+                .filter(|_| project.retired.is_none())
+                .context("the deferral item's linked journal has no active repository")?;
+            let root = crate::registry::ledger_at(&crate::config::load()?, anchor)?
                 .context("the deferral item's linked ledger is unavailable")?;
             let linked_store = crate::store::Store::open_at(&root)?
                 .context("the deferral item's linked ledger is unavailable")?;
-            crate::commands::review::require_open_finding_home(&linked_store, "", &link.change)?;
+            let local_source = if linked_store.repository_id == store.repository_id {
+                source
+            } else {
+                ""
+            };
+            crate::commands::review::require_open_finding_home(
+                &linked_store,
+                local_source,
+                &link.change,
+            )?;
         } else {
             crate::commands::review::require_open_finding_home(store, source, &link.change)?;
         }
