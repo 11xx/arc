@@ -2663,6 +2663,20 @@ pub fn rebase(
         chrono::Utc::now(),
     )?;
 
+    let carry_approval = replay_of.is_some()
+        && requested_contributors.is_none()
+        && ctx.on_behalf_of.is_none()
+        && st.latest_verdict().is_some_and(|verdict| {
+            verdict.verdict == crate::model::Verdict::Approved && verdict.provisional.is_none()
+        })
+        && ctx.report(&store, &st).is_ok_and(|report| {
+            report.has_valid_approval
+                && !report.approval_waived_by_debt
+                && report
+                    .verdict
+                    .is_some_and(|verdict| verdict.valid_for_current_head)
+        });
+
     let replay_attribution =
         if replay_of.is_none() && requested_contributors.is_none() && ctx.on_behalf_of.is_none() {
             let (base, _) = super::review::patchset_base(ctx, &st, &head)?;
@@ -2731,18 +2745,14 @@ pub fn rebase(
                         patchset.id.clone(),
                         tip.clone(),
                         requested_contributors,
+                        carry_approval,
                     )
                 }
                 (gitio::ReplayOutcome::Replayed { tip }, None, Some(attribution)) => {
                     super::review::SnapshotRequest::replayed_runs(attribution, tip.clone())
                 }
                 (_, Some(patchset), _)
-                    if st.latest_verdict().is_some_and(|verdict| {
-                        verdict.verdict == crate::model::Verdict::Approved
-                            && (verdict.patchset_id == patchset.id
-                                || patchset.replayed_identical_from.is_some())
-                    }) && requested_contributors.is_none()
-                        && ctx.on_behalf_of.is_none()
+                    if carry_approval
                         && gitio::identical_fallback_replay(
                             &ctx.cwd,
                             &patchset.base,
@@ -2756,6 +2766,7 @@ pub fn rebase(
                         patchset.id.clone(),
                         replayed.clone(),
                         None,
+                        true,
                     )
                 }
                 _ => super::review::SnapshotRequest::attributed(requested_contributors),
@@ -6579,18 +6590,27 @@ fn integrate_one(
     }
     if super::fork::fork_slug_for_branch(&ctx.cwd, &st.branch)?.is_none() {
         if let Some(debt) = debt {
-            let receipt = super::audit::declare_debt_locked(
-                ctx,
-                &store,
-                &st,
-                &debt.reason,
-                debt.kind,
-                &debt.read,
-            )?;
-            expect_basis =
-                expect_basis.map(|prior| prior.after_declaring(receipt.event_written_over(&st)));
-            st = store.state(&change_id)?;
-            st.target_branch = target.clone();
+            let final_round = st
+                .latest_verdict()
+                .is_some_and(|verdict| verdict.verdict == crate::model::Verdict::ChangesRequested)
+                && ctx
+                    .report_for_integration(&store, &st, &target, shape)?
+                    .reviewed_with_findings
+                    .is_some();
+            if !final_round {
+                let receipt = super::audit::declare_debt_locked(
+                    ctx,
+                    &store,
+                    &st,
+                    &debt.reason,
+                    debt.kind,
+                    &debt.read,
+                )?;
+                expect_basis = expect_basis
+                    .map(|prior| prior.after_declaring(receipt.event_written_over(&st)));
+                st = store.state(&change_id)?;
+                st.target_branch = target.clone();
+            }
         }
     }
     // Integration is the last command that reads the change's worktree, and
@@ -8126,11 +8146,22 @@ fn project_debt(
     store: &Store,
     st: &ChangeState,
     debt: Option<&DebtDeclaration>,
+    shape: integration::Shape,
 ) -> Result<(ChangeState, Option<integration::PlannedDebt>)> {
     let Some(debt) = debt else {
         return Ok((st.clone(), None));
     };
     if super::fork::fork_slug_for_branch(&ctx.cwd, &st.branch)?.is_some() {
+        return Ok((st.clone(), None));
+    }
+    if st
+        .latest_verdict()
+        .is_some_and(|verdict| verdict.verdict == crate::model::Verdict::ChangesRequested)
+        && ctx
+            .report_for_integration(store, st, &st.target_branch, shape)?
+            .reviewed_with_findings
+            .is_some()
+    {
         return Ok((st.clone(), None));
     }
     let plan = super::audit::plan_debt(ctx, store, st, &debt.reason, debt.kind, &debt.read)?;
@@ -8172,7 +8203,7 @@ fn integrate_dry_run_json(
     if shape == integration::Shape::FfOnly && ff_diverged(ctx, st, target)? {
         return Ok(refuse_divergence(st, target, &recorded_target));
     }
-    let (projected, planned_debt) = project_debt(ctx, store, st, debt)?;
+    let (projected, planned_debt) = project_debt(ctx, store, st, debt, shape)?;
     let st = &projected;
     let report = ctx.report_for_integration(store, st, target, shape)?;
     let policy = gitio::branch_head(&ctx.cwd, target)
@@ -8299,7 +8330,7 @@ fn integrate_dry_run(
     ctx.ensure_declared_actor(store)?;
     ctx.ensure_target_declares_actor(st)?;
     if let Some(contribution) = contribution_policy(ctx, st)? {
-        let (projected, planned_debt) = project_debt(ctx, store, st, debt)?;
+        let (projected, planned_debt) = project_debt(ctx, store, st, debt, shape)?;
         let st = &projected;
         print_planned_debt(planned_debt.as_ref());
         let report = ctx.report_for_integration(store, st, target, shape)?;
@@ -8329,7 +8360,7 @@ fn integrate_dry_run(
     if shape == integration::Shape::FfOnly && ff_diverged(ctx, st, target)? {
         return Ok(refuse_divergence(st, target, &recorded_target));
     }
-    let (projected, planned_debt) = project_debt(ctx, store, st, debt)?;
+    let (projected, planned_debt) = project_debt(ctx, store, st, debt, shape)?;
     let st = &projected;
     print_planned_debt(planned_debt.as_ref());
     let checkout = target_checkout(ctx, st, target)?;

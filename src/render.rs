@@ -212,10 +212,26 @@ fn gate_declaration_suffix(gate: &GateStatus) -> String {
 /// on, before anything is written.
 pub fn authorization_basis(basis: &crate::model::AuthorizationBasis) -> String {
     let mut out = String::new();
-    let _ = match &basis.verdict_event_id {
-        Some(verdict) => writeln!(out, "    verdict: {verdict}"),
-        None => writeln!(out, "    verdict: none — authorized by declared debt"),
-    };
+    if let Some(review) = &basis.reviewed_with_findings {
+        let _ = writeln!(
+            out,
+            "    reviewed with findings (findings-deferred): {}",
+            review.detail()
+        );
+    } else if let Some(verdict) = &basis.verdict_event_id {
+        let _ = writeln!(out, "    verdict: {verdict}");
+    } else if basis.external_verdict.is_none() {
+        let _ = writeln!(out, "    verdict: none — authorized by declared debt");
+    }
+    if let Some(replay) = &basis.replayed_approval {
+        let _ = writeln!(
+            out,
+            "    replayed-identical: approval of {} at {} covers replay onto {}",
+            replay.reviewed_patchset,
+            short_sha(&replay.reviewed_base),
+            short_sha(&replay.replayed_base)
+        );
+    }
     if let Some(external) = &basis.external_verdict {
         let _ = writeln!(
             out,

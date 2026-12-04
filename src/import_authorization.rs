@@ -195,6 +195,26 @@ pub fn required_roles(payload: &Payload) -> Option<Vec<Vec<Role>>> {
         | IntegrationAsserted { .. }
         | ChangeClosed { .. }
         | ReadyToSend { .. } => vec![vec![Integration]],
+        ChangeOpened {
+            review_rounds: Some(_),
+            ..
+        }
+        | ChangeOpened {
+            milestone_review_rounds: Some(_),
+            ..
+        }
+        | BriefRecorded {
+            plan_source:
+                Some(crate::model::PlanSource {
+                    review_rounds: Some(_),
+                    ..
+                }),
+            ..
+        }
+        | PatchsetAdded {
+            replayed_identical_from: Some(_),
+            ..
+        } => vec![vec![Facts], vec![Facts, Waiver]],
         ChangeCheckoutBound { .. }
         | SlotLeased { .. }
         | SlotReleased { .. }
@@ -415,7 +435,9 @@ pub fn plan_import(
                         return Err(refuse(format!("event {event_id}, origin {origin_id}, role {role:?}: forbidden privileged actor {actor:?}, subject {subject:?}")));
                     }
                 }
-                authorized_roles.push(role);
+                if !authorized_roles.contains(&role) {
+                    authorized_roles.push(role);
+                }
             }
         }
         events.push(EventAuthorization {

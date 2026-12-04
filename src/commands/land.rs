@@ -803,9 +803,8 @@ fn plan(
             ));
         }
         let approval = crate::integration::approval(&selected, &report, &patchset.id);
-        // An approval that read this exact patchset, standing on its own
-        // rather than through a waiver, read the edit at its recorded base.
-        // Replayed onto another base, the context it lands in went unread.
+        // Identify the review a composed replay must either preserve by
+        // exact edit equality or account for with replayed-unread debt.
         let replayed_approval =
             (replayed[index] && planned_debt.is_none() && approval.audit_debt_event_id.is_none())
                 .then(|| {
@@ -818,22 +817,18 @@ fn plan(
                 })
                 .flatten();
         if let Some(read) = &replayed_approval {
-            let Some(reason) = debt else {
+            if let Some(reason) = debt {
+                planned_debt = Some(PlannedDebt {
+                    kind: crate::model::DebtMissing::ReplayedUnread,
+                    reason: reason.trim().to_string(),
+                });
+            } else if approval.verdict_event_id.is_none() || approval.verdict_provisional.is_some()
+            {
                 return refuse(
                     Blocker::NoValidApproval.exit_code(),
-                    format!(
-                        "{}'s approval {read} read it on {}, and this landing replays it onto \
-                         another base its approval did not read (replayed-unread); land with \
-                         --debt <why>, or land it where it stands",
-                        member.change_id,
-                        crate::render::short_sha(&patchset.base)
-                    ),
+                    format!("{} cannot carry approval {read} through replay; land with --debt <why>, or land it where it stands (replayed-unread)", member.change_id),
                 );
-            };
-            planned_debt = Some(PlannedDebt {
-                kind: crate::model::DebtMissing::ReplayedUnread,
-                reason: reason.trim().to_string(),
-            });
+            }
         }
         let declarations = ctx.declarations(&selected)?;
         let mut errors = declarations.gates.budget_errors();
@@ -1278,6 +1273,12 @@ fn print_plan(plan: &Plan, json: bool) -> Result<()> {
     for (index, member) in plan.members.iter().enumerate() {
         let basis = match (&member.approval, &member.planned_debt) {
             (_, Some(debt)) => format!("debt {} would be declared", debt.kind.as_str()),
+            (_, None) if member.replayed_approval.is_some() => {
+                format!(
+                    "verdict {} if the replay is identical",
+                    member.replayed_approval.as_deref().unwrap()
+                )
+            }
             (approval, None) => approval
                 .verdict_event_id
                 .as_deref()
@@ -2077,6 +2078,15 @@ fn compose(
                 sign,
             )?
         };
+        if member.replayed_approval.is_some()
+            && member.planned_debt.is_none()
+            && !gitio::identical_change_diff(&ctx.cwd, &member.base, &member.head, &tip, &landed)?
+        {
+            return refuse(
+                crate::blockers::Blocker::NoValidApproval.exit_code(),
+                format!("{}'s composed replay changed its reviewed edit (replayed-unread); land with --debt <why> or record and review a rebased patchset", member.change_id),
+            );
+        }
         composed.push(landing::ComposedMember {
             change_id: member.change_id.clone(),
             parent: tip.clone(),
@@ -2557,6 +2567,24 @@ fn commit(
             };
             let declarations = fresh.declarations[index].clone();
             let (range_base, integrated_commit) = landed_range(index);
+            let replayed_approval =
+                if member.replayed_approval.is_some() && member.planned_debt.is_none() {
+                    let carried = report.replayed_approval.as_ref();
+                    Some(crate::model::ReplayedIdentical {
+                        kind: crate::model::ReplayApprovalKind::ReplayedIdentical,
+                        reviewed_patchset: carried.map_or_else(
+                            || member.patchset_id.clone(),
+                            |read| read.reviewed_patchset.clone(),
+                        ),
+                        reviewed_base: carried
+                            .map_or_else(|| member.base.clone(), |read| read.reviewed_base.clone()),
+                        replayed_base: range_base.clone(),
+                    })
+                } else {
+                    report.replayed_approval.clone().filter(|_| {
+                        approval.verdict_event_id.is_some() && !report.approval_waived_by_debt
+                    })
+                };
             landed.push(crate::model::LandedMember {
                 change_id: member.change_id.clone(),
                 closure_event_id: closure_ids[index].clone(),
@@ -2566,9 +2594,7 @@ fn commit(
                 integrated_commit,
                 authorization: crate::model::AuthorizationBasis {
                     reviewed_with_findings: report.reviewed_with_findings.clone(),
-                    replayed_approval: report.replayed_approval.clone().filter(|_| {
-                        approval.verdict_event_id.is_some() && !report.approval_waived_by_debt
-                    }),
+                    replayed_approval,
                     budget_rules: declarations.budget_rules,
                     selected_verdict_provenance,
                     verdict_event_id: approval.verdict_event_id,

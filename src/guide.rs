@@ -1631,15 +1631,7 @@ RUN A CHANGE
   revision that already holds the head, and records that no merge was
   created. A successor behind such a change proceeds normally.
 
-  `arc rebase` can carry a local approval through an identical replay, including
-  a successful `git rebase` fallback. Arc checks the old and new object and
-  mode on every changed path, uses the same brief and preserves authorship.
-  Git's fallback must also reproduce each linear commit's edit in order.
-  A changed edit, an attribution override or a continuation performed
-  outside the invocation needs its own review. The basis records
-  `replayed-identical`, the approving verdict and both bases. Gates must
-  answer for the tree that will ship. Composed `arc land` batches follow
-  the replay debt rule in `arc guide change-landing`.
+  Approval after a replay follows `arc guide repair`.
 
   A guarded integration records the shipped patchset and head, the target
   branch and its preceding revision, its shape (`fast-forward`, `merge`, or
@@ -1769,10 +1761,13 @@ RUN A CHANGE
 
   Every open member of each component is named. Each member keeps its own
   approval, judged against the destination's policy at the revision the
-  landing starts from. A replayed member whose approval read its exact
-  patchset on its recorded base refuses (exit 3) unless `--debt`. With it,
-  the member carries `replayed-unread`, naming that approval, its base and
-  the parent it landed on (`arc guide debt-obligations`). With `--debt`, a
+  landing starts from. For a replayed member an eligible local approval
+  carries if the composed edit is identical, with that decision recorded
+  as `replayed-identical` and the gates still run on the composed tree.
+  The dry run names the approval that would carry if identity holds.
+  A changed edit refuses (exit 3). With explicit `--debt`, the member instead
+  carries `replayed-unread`, naming that approval, its base and the parent
+  it landed on (`arc guide debt-obligations`). With `--debt`, a
   member no approval covers carries the debt `integrate --debt` would
   declare. Each debt is carried inside the completion, including an
   ineligible read's event, findings reason, qualifiers and assessment basis.
@@ -3036,16 +3031,12 @@ REVIEW COVERAGE AND DEBT
   set when nonempty, otherwise its effective author alone.
   Contributor declarations follow the actor rules in `arc guide identity-basics`.
 
-  `arc status` and `arc review <change>` print the rule as `review_options`:
-  for ordinary scope, `declare_debt` then `request_review`, with
-  `next_action` `declare_debt`; a required-review or undetermined-danger
-  change lists `request_review` alone. The list is what arc advises, not what
-  integration permits: `arc integrate --debt` still lands a required-review
-  change, on the lead's own judgement and with its review owed. Reading the
-  list writes nothing — the lead runs `arc debt` or `arc integrate --debt`
-  itself. A current refusal stays the next action unless a declared final-round
-  policy authorizes a fully triaged change request. See `arc guide repair`.
-  A debt waiver for missing review never overrides a recorded refusal.
+  `review_options` in status and review offers `declare_debt` then
+  `request_review` for ordinary scope, with `declare_debt` as the next action.
+  Required-review or undetermined-danger scope offers `request_review` alone.
+  The list is advisory. A lead can use `arc integrate --debt` to ship with
+  missing review owed. A refusal remains the next action unless final-round
+  triage qualifies under `arc guide repair`.
 
   Repairing a patchset's attribution happens only before any verdict:
   `snapshot --amend <ps> --contributors ...` replaces the whole set, and the
@@ -3073,7 +3064,7 @@ REVIEW COVERAGE AND DEBT
   hunk positions moved. Only that replay's result, applied in the
   same invocation, is the replay. A successful `git rebase` fallback carries
   attribution only when it can carry an identical approval under
-  `arc guide change-integration`. A separately recorded snapshot or a replay
+  `arc guide repair`. A separately recorded snapshot or a replay
   stopped for a person to resolve is ordinary work. Reflog text, hooks, merge drivers, and inherited
   `GIT_REFLOG_ACTION` are not evidence for this and do not enter it. The
   replaying session is the replayer, never the author. A record supplies an
@@ -3996,13 +3987,23 @@ FINAL REVIEW ROUND
   after integration without changing the recorded shipping disposition.
   Run-end deferrals can also name work outside change findings.
 
-  A resolution commit retains its original claim through subsequent
-  editing. Restoring the old text at the fixing site or returning an
-  affected file to its prior state reopens a finding. A single-line
-  replacement can expand to a new implementation that reuses the old
-  line after new code at the original site. Git evidence describes text
-  and file identity, and does not test the behavior asserted by a finding.
+  Later edits are tracked at the fixing site. Restoring the old text there
+  or returning an affected file to its prior state reopens a finding.
+  If an old line reappears inside a wider rewrite and Arc cannot distinguish
+  restoration from reuse, the resolution is unverified at head. Git evidence
+  describes content; a behavioral claim needs its own check.
 
+
+IDENTICAL REPLAY
+  `arc rebase` can carry a local approval through an identical replay, including
+  a successful `git rebase` fallback. Arc checks the old and new object and
+  mode on every changed path, uses the same brief and preserves authorship.
+  Git's fallback must also reproduce each linear commit's edit in order.
+  A changed edit, an attribution override or a continuation performed
+  outside the invocation needs its own review. The basis records
+  `replayed-identical`, the approving verdict and both bases. Gates must
+  answer for the tree that will ship. Composed `arc land` batches establish
+  replay identity in their guarded attempt. See `arc guide change-landing`.
 
 RECEIPTS
   A delegated reader that cannot write to the ledger returns its reading as

@@ -494,6 +494,7 @@ pub(super) struct Replay {
     source: ReplaySource,
     /// The tip `git replay` wrote to the ref of its isolated repository.
     tip: String,
+    carry_approval: bool,
 }
 
 enum ReplaySource {
@@ -524,12 +525,14 @@ impl SnapshotRequest {
         patchset: String,
         tip: String,
         contributors: Option<Vec<String>>,
+        carry_approval: bool,
     ) -> Self {
         Self {
             contributors,
             replay: Some(Replay {
                 source: ReplaySource::Patchset(patchset),
                 tip,
+                carry_approval,
             }),
             rebase_started_at: None,
             pin_brief: false,
@@ -548,6 +551,7 @@ impl SnapshotRequest {
             replay: Some(Replay {
                 source: ReplaySource::Runs(attribution),
                 tip,
+                carry_approval: false,
             }),
             ..Self::attributed(None)
         }
@@ -838,6 +842,7 @@ pub(super) fn snapshot_holding(
             .and_then(|declared| declared.first().cloned());
     }
     let replayed_identical_from = carried
+        .filter(|_| replay.as_ref().is_some_and(|replay| replay.carry_approval))
         .filter(|previous| {
             requested_contributors.is_none()
                 && ctx.on_behalf_of.is_none()
@@ -1368,7 +1373,7 @@ pub(crate) fn require_open_finding_home(store: &Store, source: &str, target: &st
         "a finding cannot be deferred to its own change"
     );
     anyhow::ensure!(
-        !store.state(target)?.is_closed(),
+        store.state(target)?.closure.is_none(),
         "deferral home {target} is closed"
     );
     Ok(())

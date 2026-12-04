@@ -897,7 +897,7 @@ struct TrackedHunk {
     inserted_lines: Vec<Vec<u8>>,
     inserted_target: Vec<usize>,
     is_insertion: bool,
-    single_line_replacement: bool,
+    single_removed_line: bool,
     absorbed_neighbor_count: usize,
 }
 
@@ -1085,7 +1085,7 @@ fn init_tracked_hunks(
             inserted_lines,
             inserted_target,
             is_insertion,
-            single_line_replacement: old_lines.len() == 1 && new_lines.len() == 1,
+            single_removed_line: old_lines.len() == 1 && !new_lines.is_empty(),
             absorbed_neighbor_count: 0,
         });
     }
@@ -1206,41 +1206,41 @@ fn project_tracked_hunk(
     tracked.end = new_end;
 }
 
-fn tracked_hunk_survives(tracked: &TrackedHunk, head_lines: &[&[u8]]) -> bool {
+fn tracked_hunk_survives(tracked: &TrackedHunk, head_lines: &[&[u8]]) -> Option<bool> {
     let end = tracked.end.min(head_lines.len());
     let start = tracked.start.min(end);
     let head_win = &head_lines[start..end];
     if !tracked.is_insertion {
-        // A single-line substitution is undone when the original line
-        // returns at its site. An expanded replacement can reuse that line
-        // after new code at the site, for example a write after a guard.
-        let restored_site =
-            if tracked.single_line_replacement && tracked.absorbed_neighbor_count == 0 {
-                &head_win[..head_win.len().min(1)]
-            } else {
-                head_win
-            };
-        for (rem, &baseline) in tracked.removed_lines.iter().zip(&tracked.removed_baseline) {
-            let count = restored_site
+        for (removed, &baseline) in tracked.removed_lines.iter().zip(&tracked.removed_baseline) {
+            let count = head_win
                 .iter()
-                .filter(|&&l| l == rem.as_slice())
+                .filter(|&&line| line == removed.as_slice())
                 .count();
-            if count > baseline {
-                return false;
+            if count <= baseline {
+                continue;
             }
+            // Restoration at the projected site demonstrates a rollback.
+            // Reappearance elsewhere in an expanded region can also be a
+            // rewrite that reuses the original line under a different guard.
+            if tracked.single_removed_line && head_win.first() != Some(&removed.as_slice()) {
+                return None;
+            }
+            return Some(false);
         }
-        true
-    } else if !tracked.inserted_lines.is_empty() {
+        Some(true)
+    } else {
         let intact = tracked
             .inserted_lines
             .iter()
             .zip(&tracked.inserted_target)
-            .all(|(ins, &target)| {
-                head_win.iter().filter(|&&l| l == ins.as_slice()).count() >= target
+            .all(|(inserted, &target)| {
+                head_win
+                    .iter()
+                    .filter(|&&line| line == inserted.as_slice())
+                    .count()
+                    >= target
             });
-        intact || head_win.len() > tracked.absorbed_neighbor_count
-    } else {
-        true
+        Some(intact || head_win.len() > tracked.absorbed_neighbor_count)
     }
 }
 
@@ -1442,19 +1442,20 @@ fn text_blob_survives_along_history(
         Some(CommitBlobState::Overflowed) => return None,
         None => {
             let mut projected = initial_hunks;
-            if project_hunks_between_blobs(cwd, &entry.new_oid, head_oid, &mut projected).is_none()
-            {
-                return None;
-            }
+            project_hunks_between_blobs(cwd, &entry.new_oid, head_oid, &mut projected)?;
             vec![projected]
         }
     };
 
-    Some(final_configs.iter().all(|hunks| {
-        hunks
-            .iter()
-            .all(|tracked| tracked_hunk_survives(tracked, &head_lines))
-    }))
+    let mut unknown = false;
+    for tracked in final_configs.iter().flatten() {
+        match tracked_hunk_survives(tracked, &head_lines) {
+            Some(false) => return Some(false),
+            None => unknown = true,
+            Some(true) => {}
+        }
+    }
+    (!unknown).then_some(true)
 }
 
 fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
@@ -2670,6 +2671,8 @@ fn reviewed_with_findings(
     verdict: &crate::state::VerdictEntry,
     resolutions: &BTreeMap<String, ResolutionCommitStatus>,
     open_blocking: &[String],
+    external: &[crate::state::ExternalVerdictEntry],
+    independent: impl Fn(&crate::state::VerdictEntry) -> bool,
 ) -> Option<crate::model::ReviewedWithFindings> {
     use crate::model::{DispositionStatus, ReviewedFinding, ReviewedWithFindings};
 
@@ -2680,12 +2683,21 @@ fn reviewed_with_findings(
         .patchsets
         .iter()
         .find(|patchset| patchset.id == verdict.patchset_id)?;
+    if !independent(verdict)
+        || external
+            .iter()
+            .rfind(|entry| entry.revision == reviewed.head)
+            .is_some_and(|entry| entry.verdict != crate::model::ExternalVerdict::Approved)
+    {
+        return None;
+    }
     let rounds = state
         .verdicts
         .iter()
         .filter(|entry| {
             entry.verdict == Verdict::ChangesRequested
                 && state.review_eligible(&entry.event_id, &entry.origin_replica_id)
+                && independent(entry)
         })
         .map(|entry| &entry.patchset_id)
         .collect::<BTreeSet<_>>()
@@ -2886,17 +2898,14 @@ fn build_report(
             .latest_verdict()
             .and_then(|verdict| state.verdict_ladder_clearance(verdict)),
         latest_patchset: latest_patchset.as_ref(),
-        implementers: latest_patchset
-            .as_ref()
+        implementers: reviewed_patchset
             .and_then(|patchset| implementers.get(&patchset.id))
             .map_or(&[][..], Vec::as_slice),
         current_head: current_head.as_deref(),
         head_matches,
         approved_head_matches,
         latest_verdict: state.latest_verdict(),
-        replayed_identical_from: replayed_approval
-            .as_ref()
-            .map(|replay| replay.reviewed_patchset.as_str()),
+        replayed_identical_from: reviewed_patchset.filter(|_| replayed_approval.is_some()),
         verdict_tips: state.eligible_verdict_tips().len(),
         external_verdicts: &eligible_external,
         debt_waives_latest_patchset: state.debt_waives_latest_patchset(),
@@ -3063,27 +3072,35 @@ fn build_report(
         && !approval_valid
         && policy.contribution.is_none()
         && review_rounds.is_some()
+        && state
+            .latest_verdict()
+            .is_some_and(|verdict| verdict.verdict == Verdict::ChangesRequested)
         && round_tree_matches()
     {
         review_rounds
             .zip(latest_patchset.as_ref())
             .zip(state.latest_verdict())
             .and_then(|((limit, latest), verdict)| {
-                if danger.requires_independent_review(policy) {
-                    let reviewed = reviewed_patchset?;
-                    if approval::self_approval_rejection(
-                        reviewed,
-                        verdict.effective_author(),
-                        verdict.author_assumed(),
-                        &verdict.judged_models(),
-                        implementers.get(&reviewed.id).map_or(&[], Vec::as_slice),
-                        state.verdict_tiebreak(verdict).is_some(),
-                    )
-                    .is_some()
-                    {
-                        return None;
+                let independent = |entry: &crate::state::VerdictEntry| {
+                    if !danger.requires_independent_review(policy) {
+                        return true;
                     }
-                }
+                    state
+                        .patchsets
+                        .iter()
+                        .find(|patchset| patchset.id == entry.patchset_id)
+                        .is_some_and(|patchset| {
+                            approval::self_approval_rejection(
+                                patchset,
+                                entry.effective_author(),
+                                entry.author_assumed(),
+                                &entry.judged_models(),
+                                implementers.get(&patchset.id).map_or(&[], Vec::as_slice),
+                                state.verdict_tiebreak(entry).is_some(),
+                            )
+                            .is_none()
+                        })
+                };
                 reviewed_with_findings(
                     state,
                     cwd,
@@ -3092,40 +3109,19 @@ fn build_report(
                     verdict,
                     &resolution_statuses,
                     &open_blocking,
+                    &eligible_external,
+                    independent,
                 )
             })
     } else {
         None
     };
-    if let Some(rounds) = review_rounds {
-        if !state.is_closed() {
-            advisories.push(Advisory {
-                code: "review-round-policy",
-                detail: format!("review round limit {rounds}; a fully triaged final changes-requested verdict can ship with findings-deferred debt"),
-            });
-        }
-    }
-    if let Some(review) = &reviewed_with_findings {
-        advisories.push(Advisory {
-            code: "reviewed-with-findings",
-            detail: review.detail(),
-        });
-    }
-    if replayed_approval.is_some() && approval_valid && !approval_waived_by_debt {
-        advisories.push(Advisory {
-            code: "replayed-identical",
-            detail: "approval covers the byte-identical replay; gates apply to the tree that ships"
-                .into(),
-        });
-    }
-    let replayed_approval =
-        replayed_approval.filter(|_| approval_valid && !approval_waived_by_debt);
     if let Some(review) = &reviewed_with_findings {
         advisories.push(Advisory {
             code: "reviewed-with-findings",
             detail: format!("{} (findings-deferred debt)", review.detail()),
         });
-    } else if let Some(rounds) = review_rounds {
+    } else if let Some(rounds) = review_rounds.filter(|_| !state.is_closed()) {
         advisories.push(Advisory {
             code: "review-round-limit",
             detail: format!("final review round {rounds}; integration after a change request requires each blocking finding to be resolved or deferred"),
@@ -4195,7 +4191,19 @@ impl StatusReport {
     }
     pub fn select_mode(&mut self, mode: crate::integration::Mode, refusal: Option<String>) {
         self.integration_mode = mode;
-        self.integration_mode_refusal = refusal;
+        let final_round_requires_authority = mode == crate::integration::Mode::Provisional
+            && self.reviewed_with_findings.is_some()
+            && !self.has_valid_approval
+            && !self.approval_waived_by_debt;
+        if final_round_requires_authority {
+            self.reviewed_with_findings = None;
+            self.advisories
+                .retain(|entry| entry.code != "reviewed-with-findings");
+        }
+        self.integration_mode_refusal = refusal.or_else(|| {
+            final_round_requires_authority
+                .then(|| "final-round findings authorize guarded integration only".into())
+        });
         self.readiness
             .blockers
             .retain(|blocker| *blocker != Blocker::IntegrationMode);

@@ -1580,36 +1580,29 @@ fn verdict_of(repo: &Repo, change: &str) -> String {
 
 /// Claim: members that do not stack land composed: each is replayed in
 /// landing order onto the head the members before it left, and a member
-/// whose exact patchset was approved on another base lands only under
-/// `--debt`, carrying `replayed-unread` naming that approval, while a member
+/// whose exact patchset was approved on another base can land under
+/// explicit `--debt`, carrying `replayed-unread` naming that approval, while a member
 /// that stands where it lands carries none. Each member's closure is its own
 /// range in the composed history. Rejects landing the replayed member on an
 /// approval that never read its new base, debt on a member that was not
 /// replayed, a rewrite map naming trial commits, and a member whose
 /// integrated diff shows another member's work.
 #[test]
-fn independent_approved_members_land_composed_and_the_replayed_one_owes_its_context() {
+fn explicit_replay_debt_names_the_context_of_the_replayed_member() {
     let repo = gated_repo();
     let ((first, _, first_head), (second, _, second_head)) = independent(&repo);
     let before = git_out(&repo.root, &["rev-parse", "master"]);
 
-    let refused = repo
-        .arc(&repo.root)
-        .args(["land", &first, &second])
-        .output()
-        .unwrap();
-    assert_eq!(refused.status.code(), Some(3), "{}", stderr_of(&refused));
-    assert!(
-        stderr_of(&refused).contains(&second),
-        "{}",
-        stderr_of(&refused)
+    let carry =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["land", &first, &second, "--dry-run", "--json"]),
+        );
+    assert_eq!(
+        carry["members"][1]["replayed_approval"],
+        verdict_of(&repo, &second)
     );
-    assert!(
-        stderr_of(&refused).contains("replayed-unread"),
-        "{}",
-        stderr_of(&refused)
-    );
-    assert!(!stderr_of(&refused).contains(&format!("{first}'s")));
+    assert!(carry["members"][1]["planned_debt"].is_null());
     assert_eq!(git_out(&repo.root, &["rev-parse", "master"]), before);
     assert!(!repository_events(&repo)
         .iter()
@@ -1694,6 +1687,61 @@ fn independent_approved_members_land_composed_and_the_replayed_one_owes_its_cont
         diff.contains("second.txt") && !diff.contains("first.txt"),
         "{diff}"
     );
+}
+
+#[test]
+fn composed_landing_carries_only_identical_edits() {
+    let repo = gated_repo();
+    let ((first, _, _), (second, _, _)) = independent(&repo);
+    stdout(repo.arc(&repo.root).args(["land", &first, &second]));
+    let landed = status(&repo, &second);
+    assert_eq!(
+        landed["closure"]["authorization"]["replayed_approval"]["kind"], "replayed-identical",
+        "{landed}"
+    );
+    assert_eq!(
+        landed["closure"]["authorization"]["verdict_event_id"],
+        verdict_of(&repo, &second)
+    );
+    assert!(landed["debt"].is_null(), "{landed}");
+
+    let original = (1..=20)
+        .map(|line| format!("line {line}\n"))
+        .collect::<String>();
+    repo.commit(&repo.root, "shared.txt", &original, "feat: shared file");
+    let (first, first_tree, _) = reviewed_change(&repo, "earlier", None);
+    let (second, second_tree, _) = reviewed_change(&repo, "later", None);
+    for (change, worktree, before, after) in [
+        (&first, &first_tree, "line 1\n", "earlier change\n"),
+        (&second, &second_tree, "line 20\n", "later change\n"),
+    ] {
+        repo.commit(
+            worktree,
+            "shared.txt",
+            &original.replace(before, after),
+            "feat: edit shared file",
+        );
+        stdout(repo.arc(worktree).args(["snapshot", change]));
+        stdout(
+            repo.arc(worktree)
+                .args(["review", change, "--verdict", "approved"]),
+        );
+    }
+    let before = repo.head(&repo.root);
+    let refused = repo
+        .arc(&repo.root)
+        .args(["land", &first, &second])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr_of(&refused));
+    assert!(
+        stderr_of(&refused).contains("replayed-unread"),
+        "{}",
+        stderr_of(&refused)
+    );
+    assert_eq!(repo.head(&repo.root), before);
+    assert!(status(&repo, &first)["closure"].is_null());
+    assert!(status(&repo, &second)["closure"].is_null());
 }
 
 /// Claim: a `replayed-unread` debt is discharged by a clearing audit of the

@@ -2345,3 +2345,143 @@ fn byte_identical_fallback_rebase_carries_approval_and_requires_destination_gate
     );
     assert!(shipped["debt"].is_null(), "{shipped}");
 }
+
+#[test]
+fn identical_rebase_does_not_carry_a_self_approval() {
+    let repo = policy(true);
+    for (slug, fallback) in [("self-native", false), ("self-fallback", true)] {
+        stdout(repo.arc(&repo.root).args(["begin", slug, "--dangerous"]));
+        let worktree = repo.home.join(format!(".worktrees/repo-{slug}"));
+        repo.commit(&worktree, "work.txt", "author work\n", "feat: author work");
+        snapshot_as(&repo, &worktree, slug, "Author-A", "codex", MODEL_A);
+        stdout(
+            repo.arc(&worktree)
+                .env("ARC_ACTOR", REVIEWER_B)
+                .env("ARC_HARNESS", "codex")
+                .env("ARC_MODEL", MODEL_A)
+                .args(["review", slug, "--verdict", "approved"]),
+        );
+        assert_eq!(status(&repo, slug)["has_valid_approval"], false);
+        repo.commit(
+            &repo.root,
+            &format!("{slug}.txt"),
+            "target move\n",
+            "chore: target",
+        );
+        let mut rebase = repo.arc(&worktree);
+        rebase.env("ARC_ACTOR", "Replayer").args(["rebase", slug]);
+        if fallback {
+            rebase.env("PATH", path_without_git_replay(&repo));
+        }
+        stdout(&mut rebase);
+        let report = status(&repo, slug);
+        assert_eq!(report["has_valid_approval"], false, "{report}");
+        assert!(report["replayed_approval"].is_null(), "{report}");
+        assert!(
+            report["latest_patchset"]["replayed_identical_from"].is_null(),
+            "{report}"
+        );
+        if fallback {
+            assert_eq!(
+                report["review_subject"]["effective_author"], "Replayer",
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn author_reads_do_not_count_toward_an_independent_final_round() {
+    let repo = policy(true);
+    let slug = "independent-rounds";
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", slug, "--dangerous", "--review-rounds", "2"]),
+    );
+    let worktree = repo.home.join(".worktrees/repo-independent-rounds");
+    repo.commit(&worktree, "work.txt", "first draft\n", "feat: author work");
+    snapshot_as(&repo, &worktree, slug, "Author-A", "codex", MODEL_A);
+    stdout(
+        repo.arc(&worktree)
+            .env("ARC_ACTOR", "Author-A")
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_MODEL", MODEL_A)
+            .args([
+                "review",
+                slug,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+            ]),
+    );
+    repo.commit(&worktree, "work.txt", "second draft\n", "fix: revise draft");
+    snapshot_as(&repo, &worktree, slug, "Author-A", "codex", MODEL_A);
+
+    let review = stdout(
+        repo.arc(&worktree)
+            .env("ARC_ACTOR", REVIEWER_B)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_MODEL", MODEL_B)
+            .args([
+                "review",
+                slug,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(
+                r#"[{"summary":"Repair the boundary","severity":"major","blocking":true}]"#,
+            ),
+    );
+    let finding = review
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+    stdout(
+        repo.arc(&worktree)
+            .args(["resolve", slug, finding, "--status", "resolved"]),
+    );
+    let report = status(&repo, slug);
+    assert!(report["reviewed_with_findings"].is_null(), "{report}");
+    repo.arc(&worktree).args(["check", slug]).assert().code(3);
+}
+
+#[test]
+fn carried_approval_is_rechecked_against_the_reviewed_authorship() {
+    let repo = policy(false);
+    let slug = "replay-policy-tightens";
+    stdout(repo.arc(&repo.root).args(["begin", slug, "--dangerous"]));
+    let worktree = repo.home.join(".worktrees/repo-replay-policy-tightens");
+    repo.commit(&worktree, "work.txt", "author work\n", "feat: author work");
+    snapshot_as(&repo, &worktree, slug, "Author-A", "codex", MODEL_A);
+    stdout(
+        repo.arc(&worktree)
+            .env("ARC_ACTOR", REVIEWER_B)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_MODEL", MODEL_A)
+            .args(["review", slug, "--verdict", "approved"]),
+    );
+    repo.commit(&repo.root, "target.txt", "advance\n", "chore: target");
+    stdout(repo.arc(&worktree).args(["rebase", slug]));
+    let report = status(&repo, slug);
+    assert_eq!(report["has_valid_approval"], true, "{report}");
+    assert_eq!(report["replayed_approval"]["kind"], "replayed-identical");
+    fs::write(
+        repo.root.join(".git/arc/operator-policy.toml"),
+        "[policy]\nforbid_self_approval = true\n",
+    )
+    .unwrap();
+    let report = status(&repo, slug);
+    assert_eq!(report["has_valid_approval"], false, "{report}");
+    assert!(
+        report["approval_rejection_reason"]
+            .as_str()
+            .unwrap()
+            .contains("matches the ledger implementer"),
+        "{report}"
+    );
+}

@@ -2575,7 +2575,7 @@ fn tracked_config_cap_overflow_fails_closed_symmetrically() {
 }
 
 #[test]
-fn guarded_writer_rewrite_can_keep_the_original_write_line() {
+fn a_resolution_distinguishes_a_rewrite_an_ambiguous_edit_and_a_revert() {
     let repo = Repo::new();
     let name = "guarded-writer";
     stdout(repo.arc(&repo.root).args(["begin", name]));
@@ -2611,7 +2611,7 @@ fn guarded_writer_rewrite_can_keep_the_original_write_line() {
     repo.commit(
         &worktree,
         "writer.rs",
-        "let fd = writer.fd();\nif !poll_writable(fd) { return; }\nwrite(fd);\nfinish();\n",
+        "let fd = writer.fd();\nif !poll_writable(fd) { return; }\nwrite_ready(fd);\nfinish();\n",
         "refactor: guard with poll",
     );
     stdout(repo.arc(&worktree).args(["snapshot", name]));
@@ -2621,8 +2621,25 @@ fn guarded_writer_rewrite_can_keep_the_original_write_line() {
         serde_json::json!([]),
         "{status}"
     );
-    git(&worktree, &["revert", "--no-edit", "HEAD"]);
-    git(&worktree, &["revert", "--no-edit", &fix]);
+    repo.commit(
+        &worktree,
+        "writer.rs",
+        "let fd = writer.fd();\n// The old write was restored.\nwrite(fd);\nfinish();\n",
+        "chore: restore the old write behind an added comment",
+    );
+    stdout(repo.arc(&worktree).args(["snapshot", name]));
+    let check = repo.arc(&worktree).args(["check", name]).output().unwrap();
+    let explanation = String::from_utf8_lossy(&check.stdout);
+    assert_eq!(check.status.code(), Some(2), "{explanation}");
+    assert!(
+        explanation.contains("cannot verify resolution commit"),
+        "{explanation}"
+    );
+    assert!(
+        !explanation.contains("reverted before head"),
+        "{explanation}"
+    );
+
     repo.commit(
         &worktree,
         "writer.rs",
@@ -2749,12 +2766,24 @@ fn final_round_ships_repair_and_data_safety_deferral_with_named_debt() {
         "{queue}"
     );
 
-    stdout(repo.arc(&worktree).args(["integrate", "one-review"]));
+    let plan = stdout(
+        repo.arc(&worktree)
+            .args(["integrate", "one-review", "--dry-run"]),
+    );
+    assert!(plan.contains("findings-deferred"), "{plan}");
+    stdout(
+        repo.arc(&worktree)
+            .args(["integrate", "one-review", "--debt", "unused manual route"]),
+    );
     let shipped = json_stdout(
         repo.arc(&repo.root)
             .args(["status", "one-review", "--json"]),
     );
     let debt = &shipped["debt"];
+    assert!(
+        shipped["closure"]["authorization"]["audit_debt_event_id"].is_null(),
+        "{shipped}"
+    );
     assert_eq!(debt["missing"], "findings-deferred", "{shipped}");
     assert_eq!(debt["reviewed_with_findings"]["verdict"], verdict, "{debt}");
     assert_eq!(
@@ -2786,4 +2815,61 @@ fn final_round_ships_repair_and_data_safety_deferral_with_named_debt() {
     ]));
     let queue = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
     assert!(queue.get("finding_deferrals").is_none(), "{queue}");
+}
+
+#[test]
+fn final_round_repair_cannot_bypass_the_external_refusal_of_the_reviewed_head() {
+    let repo = Repo::new();
+    let name = "external-round-refusal";
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", name, "--review-rounds", "1"]),
+    );
+    let worktree = repo.home.join(".worktrees/repo-external-round-refusal");
+    repo.commit(&worktree, "work.txt", "broken\n", "feat: work");
+    stdout(repo.arc(&worktree).args(["snapshot", name]));
+    let output = stdout(
+        repo.arc(&worktree)
+            .args([
+                "review",
+                name,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Repair this","severity":"major","blocking":true}]"#),
+    );
+    let finding = output
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+    stdout(repo.arc(&worktree).args([
+        "external",
+        "verdict",
+        name,
+        "--verdict",
+        "changes-requested",
+        "--decided-by",
+        "Receiver",
+        "--reference",
+        "review",
+        "--revision",
+        "HEAD",
+    ]));
+    repo.commit(
+        &worktree,
+        "work.txt",
+        "fixed\n",
+        "fix: resolve local finding",
+    );
+    stdout(repo.arc(&worktree).args([
+        "resolve", name, finding, "--status", "resolved", "--commit", "HEAD",
+    ]));
+    stdout(repo.arc(&worktree).args(["snapshot", name]));
+    let check = json_stdout_any_status(repo.arc(&worktree).args(["check", name, "--json"]));
+    assert_eq!(check["ready"], false, "{check}");
+    assert!(check["reviewed_with_findings"].is_null(), "{check}");
 }

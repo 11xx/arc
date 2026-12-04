@@ -18447,7 +18447,7 @@ fn plan_review_rounds(body: &str) -> Result<Option<std::num::NonZeroU32>> {
         .skip_while(|line| line.is_empty())
         .peekable();
     lines.next_if(|line| line.starts_with("# "));
-    let mut lines = lines.skip_while(|line| line.is_empty());
+    let mut lines = lines.skip_while(|line| line.is_empty() || line.starts_with("planned-by:"));
     if lines.next() != Some("```arc-policy") {
         return Ok(None);
     }

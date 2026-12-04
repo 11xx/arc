@@ -5011,12 +5011,23 @@ impl ChangeState {
         let Some(verdict_id) = basis.verdict_event_id.as_deref() else {
             return false;
         };
+        let reviewed = basis
+            .replayed_approval
+            .as_ref()
+            .map_or(Some(shipped), |replay| {
+                self.patchsets
+                    .iter()
+                    .find(|patchset| patchset.id == replay.reviewed_patchset)
+            });
+        let Some(reviewed) = reviewed else {
+            return false;
+        };
         self.authoritative_verdict_history()
             .into_iter()
             .any(|verdict| {
                 verdict.event_id == verdict_id
                     && verdict.event_id < closure.event_id
-                    && verdict.patchset_id == shipped.id
+                    && verdict.patchset_id == reviewed.id
                     && verdict.verdict == Verdict::Approved
                     && !verdict.author_assumed()
                     && !verdict.assessment.as_ref().is_some_and(|assessment| {
@@ -5027,7 +5038,7 @@ impl ChangeState {
                         || self.verdict_clearance_gap(verdict).is_none())
                     && self
                         .authorship_match(
-                            shipped,
+                            reviewed,
                             None,
                             verdict.effective_author(),
                             &verdict.judged_models(),
