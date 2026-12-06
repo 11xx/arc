@@ -204,3 +204,156 @@ fn batched_cleanliness_is_each_status_answer() {
     unreadable.insert(1, fixture._tmp.path().join("gone"));
     assert!(cleanliness(root, &unreadable).is_empty());
 }
+
+/// Claim: batched identity prefetch returns raw author and committer emails
+/// without following Git replacement refs, answers both `target..head` and
+/// `base..head` when `target` moved ahead of `base` with the same commits,
+/// and leaves `base..head` unanswered when `base` is ahead of `target` so the
+/// per-change raw read answers the narrower range.
+/// Rejects batched reads that trust replacement refs or conflate distinct
+/// `base..head` and `target..head` ranges.
+#[test]
+fn batched_identities_read_raw_objects_and_distinguish_base_from_target() {
+    crate::store::share_reads();
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let initial = gitio::head(root).unwrap();
+
+    let commit_as = |file: &str, text: &str, author: &str, committer: &str| -> String {
+        std::fs::write(root.join(file), text).unwrap();
+        git(root, &["add", file]).unwrap();
+        git(
+            root,
+            &[
+                "-c",
+                &format!("user.email={committer}"),
+                "commit",
+                "-q",
+                "--author",
+                &format!("Author <{author}>"),
+                "-m",
+                &format!("edit {file}"),
+            ],
+        )
+        .unwrap();
+        gitio::head(root).unwrap()
+    };
+
+    // Branch 1: diverged from master (base == initial != moved master); raw
+    // commit carries a reserved domain, replaced with a clean email via git replace.
+    fixture.switch(&["-c", "masked-bad", &initial]);
+    let bad_raw = commit_as(
+        "bad.txt",
+        "bad\n",
+        "raw@example.invalid",
+        "committer@company.org",
+    );
+    fixture.switch(&["-c", "replacement-clean", &initial]);
+    let bad_replacement = commit_as("bad.txt", "bad\n", "clean@company.org", "clean@company.org");
+    git(root, &["replace", &bad_raw, &bad_replacement]).unwrap();
+
+    // Branch 2: raw commit is clean, replaced with a reserved email via git replace.
+    fixture.switch(&["-c", "masked-good", &initial]);
+    let good_raw = commit_as("good.txt", "good\n", "alice@company.org", "bob@company.org");
+    fixture.switch(&["-c", "replacement-bad", &initial]);
+    let good_replacement = commit_as(
+        "good.txt",
+        "good\n",
+        "masked@example.invalid",
+        "masked@example.invalid",
+    );
+    git(root, &["replace", &good_raw, &good_replacement]).unwrap();
+
+    // Advance master past initial so base != target for branches 1 and 2.
+    fixture.switch(&["master"]);
+    let moved_master = commit_as(
+        "master.txt",
+        "advance\n",
+        "lead@company.org",
+        "lead@company.org",
+    );
+
+    // Branch 3: stacked ahead of moved_master so base != target and base..head != target..head.
+    fixture.switch(&["-c", "stacked", &moved_master]);
+    let stacked_base = commit_as(
+        "stacked-1.txt",
+        "one\n",
+        "parent@company.org",
+        "parent@company.org",
+    );
+    let stacked_head = commit_as(
+        "stacked-2.txt",
+        "two\n",
+        "child@company.org",
+        "child@company.org",
+    );
+    fixture.switch(&["master"]);
+
+    forget();
+    prefetch(
+        root,
+        &Wanted {
+            identities: vec![
+                (moved_master.clone(), initial.clone(), bad_raw.clone()),
+                (moved_master.clone(), initial.clone(), good_raw.clone()),
+                (
+                    moved_master.clone(),
+                    stacked_base.clone(),
+                    stacked_head.clone(),
+                ),
+            ],
+            ..Wanted::default()
+        },
+    );
+
+    let expected_bad = vec![(
+        bad_raw.clone(),
+        "raw@example.invalid".to_string(),
+        "committer@company.org".to_string(),
+    )];
+    assert_eq!(
+        range_identities(root, &moved_master, &bad_raw),
+        Some(expected_bad.clone())
+    );
+    assert_eq!(
+        range_identities(root, &initial, &bad_raw),
+        Some(expected_bad)
+    );
+
+    let expected_good = vec![(
+        good_raw.clone(),
+        "alice@company.org".to_string(),
+        "bob@company.org".to_string(),
+    )];
+    assert_eq!(
+        range_identities(root, &moved_master, &good_raw),
+        Some(expected_good.clone())
+    );
+    assert_eq!(
+        range_identities(root, &initial, &good_raw),
+        Some(expected_good)
+    );
+
+    let stacked_target_range = range_identities(root, &moved_master, &stacked_head)
+        .expect("target..head answered for stacked branch");
+    assert_eq!(
+        stacked_target_range,
+        vec![
+            (
+                stacked_head.clone(),
+                "child@company.org".to_string(),
+                "child@company.org".to_string(),
+            ),
+            (
+                stacked_base.clone(),
+                "parent@company.org".to_string(),
+                "parent@company.org".to_string(),
+            ),
+        ]
+    );
+    assert_eq!(
+        range_identities(root, &stacked_base, &stacked_head),
+        None,
+        "base..head differs from target..head and must fall back to per-change raw read"
+    );
+}

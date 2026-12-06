@@ -1057,14 +1057,20 @@ RUN A CHANGE
                                      `arc findings` lists findings, and no
                                      command reads a single one.
     --evidence-event <id>            Cite the verification run that justifies it.
-                                     A `resolved` disposition citing `--commit`
-                                     stands across `git rebase` and `arc rebase`
-                                     when that commit (after recorded rewrites)
-                                     is an ancestor of head or matches a
-                                     non-merge commit in `base..head` by exact
-                                     Git patch-id and its fix survives at head;
-                                     otherwise `status`, `check`, `show`, and
-                                     `findings` all report it open and name why.
+                                     On an open change, a `resolved` disposition
+                                     citing `--commit` stands across `git rebase`
+                                     and `arc rebase` when that commit (after
+                                     recorded rewrites) is an ancestor of head or
+                                     matches a non-merge commit in `base..head` by
+                                     exact Git patch-id and its fix survives at
+                                     head without revert (failing closed when
+                                     history cannot be tracked); otherwise
+                                     `status`, `check`, `show`, and `findings` all
+                                     report it open and name why. A later
+                                     commit-less `resolved` disposition supersedes
+                                     the prior tip without a commit check. Closed
+                                     changes and audit findings are outside this
+                                     survival check.
   Nothing submits or marks a change ready: `arc snapshot` records a patchset
   and `arc check` computes readiness. `arc close <change> --abandoned` abandons.
   arc check                          Integration preflight; exit code names the blocker.
@@ -3559,7 +3565,12 @@ REVIEW COVERAGE AND DEBT
   patchset stays in the event history and creates no shipped obligation.
   The approval must have receiver review authority and satisfy applicable
   clearance. An assessment that explicitly denies clearance cannot retire
-  the earlier waiver. A waiver used to authorize integration remains an
+  the earlier waiver. When retired this way, the projection carries no
+  current debt: `debt` is omitted from `arc show --json` and `arc status
+  --json` (along with `debt_standing` on `status --json` and `chain
+  --review --json`), `debt_outstanding` is `false`, and the change is
+  absent from `arc query --debt`, `arc inbox`, `arc catchup`, and the
+  workspace debt queues. A waiver used to authorize integration remains an
   obligation of the shipped patchset, with its declared extent.
 
   An independent read of the revision that shipped, recorded after the debt
@@ -4209,11 +4220,13 @@ CONTRIBUTION TRAILERS
       Witness: none (<REASON>)    explicit exemption with a non-empty
                                   parenthesised reason; cannot mix with named
                                   witnesses
-      Change-size: interface      selects a gate's declared `interface_budget`;
-                                  any other value is refused
+      Change-size: interface      selects a gate's declared `interface_budget`
+                                  (or ordinary `budget` when omitted); any
+                                  other value is refused
     Invalid, empty, multiline, mixed, or excessive (> 3 distinct) declarations
-    refuse `arc verify`, `arc check`, `arc integrate`, and `arc land`, and
-    report as `gate-trailers-invalid` in `arc doctor`.
+    refuse `arc verify`, `arc check` (raising `gates-not-green`, exit 5, in
+    `gate_declaration_errors`), `arc integrate`, and `arc land`, and report as
+    `gate-trailers-invalid` in `arc doctor`.
     Valid declarations bind into verification-reuse identity, so changing
     `Witness:` or `Change-size:` trailers invalidates prior passes even at an
     unchanged tree. Executed gates receive `ARC_WITNESSES` (newline-separated
@@ -5711,7 +5724,8 @@ RULES THAT CHANGE WHAT YOU DO
     implementer may not record a verdict, an external verdict, `resolve`,
     `hold`, `release-hold`, `audit`, `debt`, `close`, or `integrate`. A
     reviewer may not run `debt`, `close`, or `integrate`. Recording a brief
-    or a budget suspension (`arc gates suspend`) is a lead's. An unset role is `lead`, with full access.
+    or a budget suspension (`arc gates suspend`) is a lead's; `arc gates resume`
+    is open to any role. An unset role is `lead`, with full access.
 
 EXIT CODES
   forge observe exits 0 for admitted complete, truncated or failed reads and
@@ -5730,8 +5744,11 @@ EXIT CODES
     `arc check` exits 2 while a blocking finding is open.
     `arc check` exits 3 when no valid approval covers the current head.
     `arc check` exits 4 while a hold is active.
-    `arc check` exits 5 when a required gate is not green at the head or its
-      effective budget declarations are invalid (`arc guide gates`).
+    `arc check` exits 5 (`gates-not-green`) when a required gate is not green
+      at the head, its effective budget declarations are invalid
+      (`budget_errors`; `arc guide gates`), or gate trailers (`Witness:`,
+      `Change-size:`) or target-branch `invariants` lists are invalid
+      (`gate_declaration_errors`; `arc guide contributions`).
     `arc check` exits 6 for a closed change, a missing branch, or a target
       branch that cannot be resolved.
     `arc check` exits 7 while a prerequisite change is unresolved.
@@ -6099,9 +6116,8 @@ GATES
   or null; protected inputs follow `arc guide base-passes`.
   Inert paths are not unclaimed.
 
-  Budget history, initialization, measurement and overrun reports are specified
-  in `arc guide gate-costs`; the rules and method are in `arc guide gate-rounds`;
-  raises are specified in `arc guide gate-raises`.
+  See `arc guide gate-costs` (history, init, measure, overruns),
+  `arc guide gate-rounds` (rules, method) and `arc guide gate-raises` (raises).
 
   `arc workspace gates [--json] [--under PATH|--here|--global] [--retired]`
   lists each registered project's declarations and its own ledger's costs,
@@ -6135,10 +6151,13 @@ GATES
                                         its tree; omitted: "tree", as an
                                         older arc reads it
 
-  A `bypass` key has no effect: doctor reports it and check warns to remove it.
-  Unknown `.arc/gates.toml` keys refuse. `interface_budget` requires `>= budget`;
+  `bypass` has no effect (doctor reports, check warns); unknown keys refuse.
+  `interface_budget` needs `budget` and `>= budget`; under `Change-size:
+  interface`, omitted `interface_budget` falls back to `budget` and on a
+  stricter layer caps any wider `interface_budget` at that layer's `budget`.
+  `[budget] total` sums ordinary `budget` only, never `interface_budget`.
   `invariants` reads target's list and binds reuse (`arc guide contributions`).
-  Optional `[probes]` sets default probe bounds (`arc guide probes`).
+  `[probes]` sets default probe bounds (`arc guide probes`).
 
   Budget durations accept positive whole milliseconds with ms, s, m or h
   units, including decimal forms such as 2.5s and 0.001s. Overflow and precision
@@ -6190,44 +6209,30 @@ GATES
   excuses and copied work adopt store format 12 before publication or
   import; readers through format 11 refuse it.
 
-  A ledger adopts store format 9 before gate verification or reuse under any
-  budget declaration, including a total with missing individual budgets,
-  before writing budget-bearing evidence or authorization, or when an
-  import consumes budget declarations, evidence or authorization. Older
-  executables supporting formats through 8 refuse that ledger. Reads alone do
-  not adopt it; budget-free writes retain the ordinary event envelope and
-  ledger format.
-  Every path that accepts gate evidence judges it against the budget in force:
-  verify, status, integrate, accept, land, candidate selection and promotion,
-  and publication.
-  A passing verify line names either its busy-host reference, work and other
-  processes' share, or `Pass (over budget, ran ... of ...)` for a refusal;
-  its recorded outcome remains a pass.
+  A ledger adopts store format 9 (refused through format 8) before gate
+  verification, reuse, writes or imports involving budgets (including a total
+  with missing individual budgets); reads alone and budget-free writes keep the
+  prior format. Every path accepting gate evidence judges budgets in force:
+  verify, status, integrate, accept, land, candidate verify/selection/promotion
+  and publication. Passing verify lines name busy-host reference/work/other
+  share, or `Pass (over budget, ran ... of ...)`; raw outcome stays pass.
 
   `arc gates suspend --for DURATION | --until RFC3339 --reason TEXT [GATE]...`
-  sets budget judgement aside on the operator's word. It records the actor,
-  reason, start, end and gates on this ledger; no GATE covers every gate. It
-  ends at most 24h after it starts: a suspension answers a loaded host, and a
-  longer one would stand in for the declared budget. `arc gates resume` ends
-  those in force.
-  While one covers a gate, a passing run over its budget is accepted
-  wherever integration evidence is judged, as of the moment of judgement: a
-  receipt recorded earlier counts, and once the suspension ends the same
-  receipt is refused again. Nothing else changes. A failing gate fails. A
-  missing budget, an excessive sum or a total over the operator ceiling
-  still blocks. Raises keep their rules. Publication judges strictly.
-  The verdict is `suspended`, with the suspension in budget.suspension on
-  status, check and show rows; the verify line reads `accepted over budget`
-  and names it. A run recorded under one keeps that verdict and, like an
-  excused run, never becomes a reference, raise evidence or a base-pass
-  seed. `arc gates` counts suspended runs and names the last. `arc gates`,
-  `arc status` (budget_suspensions) and `arc catchup` name each suspension
-  in force with its end and reason; one that ended says nothing.
-  A suspension binds the ledger that recorded it. Export leaves it behind,
-  and a copy reaching another ledger accepts nothing there: a store honours
-  only its own. Receipts travel with their recorded verdict and the receiver
-  judges them by its own budgets. Suspensions and runs recorded under them
-  adopt store format 13; readers through format 12 refuse it.
+  records a ledger-local budget suspension (actor, reason, start, end, gates;
+  max 24h; no GATE covers all); `arc gates resume` ends active suspensions.
+  While covering a gate, passing over-budget runs are accepted wherever
+  integration or candidate evidence is judged (verify, status, check, integrate,
+  accept, land, candidate verify/select/promote) at judgement time: earlier
+  receipts count, and ending the suspension refuses them again. Failing gates,
+  missing budgets, excessive sums, operator ceilings and raise rules still
+  apply; publication stays strict. Verdict is `suspended` (`budget.suspension`
+  on status/check/show; verify prints `accepted over budget`). Suspended runs
+  never seed references, raises or base passes. `arc gates` counts them and
+  names the last; `arc gates`, `arc status` (budget_suspensions) and
+  `arc catchup` list active suspensions with end and reason. Export drops them
+  and foreign copies accept nothing; receivers judge receipts by their own
+  budgets. Suspensions and runs under them adopt store format 13 (refused
+  through format 12).
 
   A gate command exits 75 (`EX_TEMPFAIL`) to say it did not run, which arc
   records as `not-admitted`. Both are described in `arc guide change-gates`.
@@ -6340,9 +6345,16 @@ GATE CONFINEMENT
   head's tables, naming both. The declaration in force, adopted or required
   by the head included, is what a gate's evidence identity and receipts carry
   before the change lands, so a pass under another declaration, including an
-  unconfined pass, cannot silently remain green. A closed change uses its
-  destination branch's current table. Measurement and budget init can run working-copy commands,
-  but use the associated change's declaration in force. A free checkout uses
+  unconfined pass, cannot silently remain green. For a closed change's
+  declarations (`status`, `show`, `check`, `explain`), project `[confine]` is
+  pinned to closure `target_before` (falling back to the destination branch's
+  current head when closure recorded none), combined with the operator's
+  current file and the closed head's adoption and `required` rules (`arc guide
+  change-integration`). Checkout-scoped commands (`gates measure`, `gates
+  init`, changelog renderers, slot commands) run from a checkout on a closed
+  change's branch use the destination branch's current table combined with the
+  operator's; on an open change's branch they use that change's declaration in
+  force. A free checkout uses
   the one in force for the primary checkout's recorded owner. An unowned primary checkout uses its
   committed branch. Otherwise destination resolution refuses and asks for a
   run from the destination checkout or `arc verify <change>`.
@@ -8043,10 +8055,12 @@ const JOURNAL_RESOLUTION: &str = r#"JOURNAL DIRECTORY RESOLUTION
 "#;
 
 pub const MAP: &str = r#"arc keeps the shared account of agentic work over plain Git: what is in progress,
-what was decided, what remains, and what is safe to integrate.
+what was decided, what remains, and what is safe to integrate. Git owns content,
+branches and history; arc owns changes, patchsets, the journal, findings, verdicts,
+gate evidence and guarded integration.
 
-Git owns content, branches and history. Arc owns changes, patchsets, the journal,
-findings, verdicts, gate evidence and guarded integration.
+This map is complete in under 80 lines: read all of it. Depth comes one topic at a
+time. `arc guide` lists the topics; `arc <command> --help` is a command's full contract.
 
 SAY WHO YOU ARE
   eval "$(arc env)"              before writing, in every shell
@@ -8059,8 +8073,7 @@ FIND YOUR BEARINGS
   arc journal open               work waiting for a session
   arc resume <change>            one change's brief, state and journal context
   arc rescue <change>            where another session stopped; --take to take it over
-  arc journal show <file.md>     a known artifact, live then archived; --global for
-                                 operator records
+  arc journal show <file.md>     known artifact, live then archived; --global for operator
   arc journal dir                only when a path itself is needed
 
 RUN A CHANGE
@@ -8084,8 +8097,7 @@ REVIEW
   Approval binds its patchset. An identical replay can carry it.
   Gates must cover the tree that will ship. See arc guide repair.
   What is owed: arc inbox, arc query --debt. Discharge it with arc audit.
-  Findings: arc findings <change>, with --audit after integration; arc resolve
-  disposes of one.
+  Findings: arc findings <change> (--audit after integration); arc resolve disposes.
   A read-only reviewer's reading: arc receipt template, then --receipt.
   arc review-ladder              import or inspect dated capability tables.
 
@@ -8100,8 +8112,7 @@ KEEP WHAT YOU LEARN
   arc keep                       a checked premise or rejected approach, as it arises
   arc journal todo, arc fr       separate work; arc feedback <project> for tool friction
   arc journal memory             project facts; --global for operator practices
-  arc journal workbench <slug>   working material a later session or lane reads;
-                                 a cache directory holds only what can be rebuilt
+  arc journal workbench <slug>   working material for later sessions; cache dirs are rebuildable
   arc progress, arc milestone    series and multi-track milestones, on request
 
 END A SESSION
@@ -8798,6 +8809,7 @@ mod route_tests {
                             "abort",
                             "ff-only",
                             "batch-command",
+                            "no-renames",
                         ]
                         .contains(&flag.as_str())
                     {

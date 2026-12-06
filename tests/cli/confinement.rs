@@ -868,3 +868,50 @@ fn path_stable_cargo_preparation_marks_confined_target_directory() {
         );
     }
 }
+
+/// Claim: when neither the destination nor the operator declares confinement
+/// and a change's head adopts `[confine]`, the status declaration note states
+/// that the head's own table governs until the change lands (not that
+/// destination writable roots apply); once the destination declares `[confine]`
+/// too, the note states destination writable roots apply.
+/// Rejects reporting "destination writable roots apply" on head adoption.
+#[test]
+fn head_adopted_confinement_note_says_head_table_governs() {
+    let repo = Repo::new();
+    repo.redeclare_gates("[gates.guard]\ncommand='true'\n");
+    let change = open(&repo);
+    repo.commit(
+        &repo.root,
+        ".arc/gates.toml",
+        "[confine]\nwrites=['target']\n[gates.guard]\ncommand='true'\n",
+        "test: head adopts confinement",
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &change]));
+
+    let adopted = json_stdout(repo.arc(&repo.root).args(["status", &change, "--json"]));
+    let notes = adopted["declaration_notes"].as_array().unwrap();
+    let note = notes
+        .iter()
+        .filter_map(|value| value.as_str())
+        .find(|line| line.contains("confinement differs:"))
+        .unwrap_or_else(|| panic!("expected confinement note in {adopted}"));
+    assert!(
+        note.contains("own table governs until the change lands"),
+        "{note}"
+    );
+    assert!(!note.contains("destination writable roots apply"), "{note}");
+
+    repo.redeclare_gates("[confine]\nwrites=['other']\n[gates.guard]\ncommand='true'\n");
+    let destination = json_stdout(repo.arc(&repo.root).args(["status", &change, "--json"]));
+    let notes = destination["declaration_notes"].as_array().unwrap();
+    let note = notes
+        .iter()
+        .filter_map(|value| value.as_str())
+        .find(|line| line.contains("confinement differs:"))
+        .unwrap_or_else(|| panic!("expected confinement note in {destination}"));
+    assert!(note.contains("destination writable roots apply"), "{note}");
+    assert!(
+        !note.contains("own table governs until the change lands"),
+        "{note}"
+    );
+}

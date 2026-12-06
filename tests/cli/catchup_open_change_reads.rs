@@ -146,3 +146,174 @@ fn catchup_reads_shipped_identities_without_a_git_command_per_change() {
         );
     }
 }
+
+/// Claim: under active Git replacement refs and a moved target (`base != target`),
+/// `catchup` agrees with `check` and integration on `reserved-identity` in both
+/// directions: a raw reserved commit hidden behind a clean replacement stays
+/// blocked, and a raw clean commit hidden behind a reserved replacement stays
+/// unblocked.
+/// Rejects batched listing reads that follow Git replacement refs.
+#[test]
+fn catchup_batched_reserved_identity_reads_raw_objects_and_diverged_targets() {
+    let repo = Repo::new();
+    git(&repo.root, &["config", "user.name", "Real Person"]);
+    git(&repo.root, &["config", "user.email", "person@company.org"]);
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/policy.toml"),
+        "[defaults.integration]\nshape = \"no-ff\"\n",
+    )
+    .unwrap();
+    git(&repo.root, &["add", ".arc/policy.toml"]);
+    git(
+        &repo.root,
+        &["commit", "-q", "-m", "chore: allow no-ff merges"],
+    );
+
+    // Open change 1: raw commit carries a reserved domain, hidden behind a clean replacement ref.
+    let bad_change = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "masked-bad"])));
+    let bad_wt = repo.home.join(".worktrees/repo-masked-bad");
+    fs::write(bad_wt.join("bad.txt"), "bad\n").unwrap();
+    git(&bad_wt, &["add", "bad.txt"]);
+    git(
+        &bad_wt,
+        &[
+            "-c",
+            "user.email=raw@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "feat: raw reserved",
+        ],
+    );
+    let bad_raw = repo.head(&bad_wt);
+    stdout(repo.arc(&bad_wt).args(["snapshot", &bad_change]));
+    stdout(repo.arc(&repo.root).args([
+        "review",
+        &bad_change,
+        "--verdict",
+        "approved",
+        "--actor",
+        "reviewer",
+    ]));
+    let bad_clean_replacement = git_out(
+        &repo.root,
+        &[
+            "-c",
+            "user.email=clean@company.org",
+            "commit-tree",
+            &format!("{bad_raw}^{{tree}}"),
+            "-p",
+            &format!("{bad_raw}^"),
+            "-m",
+            "feat: clean replacement",
+        ],
+    );
+    git(
+        &repo.root,
+        &["replace", &bad_raw, bad_clean_replacement.trim()],
+    );
+
+    // Open change 2: raw commit carries a clean domain, hidden behind a reserved replacement ref.
+    let good_change =
+        opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "masked-good"])));
+    let good_wt = repo.home.join(".worktrees/repo-masked-good");
+    fs::write(good_wt.join("good.txt"), "good\n").unwrap();
+    git(&good_wt, &["add", "good.txt"]);
+    git(
+        &good_wt,
+        &[
+            "-c",
+            "user.email=person@company.org",
+            "commit",
+            "-q",
+            "-m",
+            "feat: raw clean",
+        ],
+    );
+    let good_raw = repo.head(&good_wt);
+    stdout(repo.arc(&good_wt).args(["snapshot", &good_change]));
+    stdout(repo.arc(&repo.root).args([
+        "review",
+        &good_change,
+        "--verdict",
+        "approved",
+        "--actor",
+        "reviewer",
+    ]));
+    let good_bad_replacement = git_out(
+        &repo.root,
+        &[
+            "-c",
+            "user.email=masked@example.invalid",
+            "commit-tree",
+            &format!("{good_raw}^{{tree}}"),
+            "-p",
+            &format!("{good_raw}^"),
+            "-m",
+            "feat: reserved replacement",
+        ],
+    );
+    git(
+        &repo.root,
+        &["replace", &good_raw, good_bad_replacement.trim()],
+    );
+
+    // Advance master so base != target for both open changes.
+    fs::write(repo.root.join("advance.txt"), "advance\n").unwrap();
+    git(&repo.root, &["add", "advance.txt"]);
+    git(&repo.root, &["commit", "-q", "-m", "chore: advance master"]);
+
+    let run_guarded = |args: &[&str]| -> serde_json::Value {
+        let output = repo
+            .arc(&repo.root)
+            .env_remove("ARC_TEST_FIXTURE_IDENTITY")
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        serde_json::from_str(&text).unwrap_or_else(|err| {
+            panic!(
+                "invalid JSON for {args:?}: {err}\n{text}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    };
+
+    let bad_check = run_guarded(&["check", &bad_change, "--json"]);
+    assert!(
+        bad_check["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["blocker"] == "reserved-identity"),
+        "check must flag raw reserved commit behind clean replacement: {bad_check}"
+    );
+    let good_check = run_guarded(&["check", &good_change, "--json"]);
+    assert_eq!(
+        good_check["ready"], true,
+        "check must find raw clean commit ready despite reserved replacement: {good_check}"
+    );
+
+    let catchup = run_guarded(&["catchup", "--json"]);
+    let ready = catchup["ledger"]["ready-to-integrate"].as_array().unwrap();
+    let unclassified = catchup["ledger"]["unclassified"].as_array().unwrap();
+    assert!(
+        ready.iter().any(|row| row["change_id"] == good_change),
+        "catchup must list raw clean commit ready despite reserved replacement: {catchup}"
+    );
+    assert!(
+        !ready.iter().any(|row| row["change_id"] == bad_change),
+        "catchup must not list raw reserved commit ready behind clean replacement: {catchup}"
+    );
+    let bad_row = unclassified
+        .iter()
+        .find(|row| row["change_id"] == bad_change)
+        .unwrap_or_else(|| panic!("expected {bad_change} in unclassified: {catchup}"));
+    assert!(
+        bad_row["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("reserved-identity")),
+        "catchup must match check on raw reserved commit: {bad_row}"
+    );
+}

@@ -1719,10 +1719,18 @@ enum Cmd {
     /// the change's target branch. An unreadable declaration warns on stderr
     /// and declares nothing; readiness and the exit code are unchanged.
     /// Contribution-trailer advice never changes readiness or the exit code:
-    /// a commit lacking an asserted line names arc rewrite trailers --from
-    /// <rev> --append <line>, and a role line carrying a placeholder or a
-    /// session id names arc rewrite trailers --from <rev> --edits <file>, to
-    /// run before integration.
+    /// a commit lacking an applicable projected role trailer (`Planned-by`,
+    /// `Implemented-by`, `Reviewed-by`, `Orchestrated-by`) notes auto-stamping
+    /// by `arc integrate` and `arc land` when enabled and names `arc rewrite
+    /// trailers --sync` (plus `--from <rev> --append <line>` when bulk-safe),
+    /// and a role line carrying a placeholder or a session id names `arc
+    /// rewrite trailers --from <rev> --edits <file>`, to run before
+    /// integration.
+    ///
+    /// Invalid `Witness:` or `Change-size:` gate trailers (or unreadable
+    /// target-branch `invariants` lists) appear in `gate_declaration_errors`
+    /// and raise `gates-not-green` (exit 5), alongside invalid budget
+    /// declarations (`budget_errors`).
     ///
     /// A change behind its target lists `merged-tree-unevaluated` beside
     /// `needs-rebase` under every shape, `ff-only` included, until the merge
@@ -2008,6 +2016,15 @@ enum Cmd {
     /// disposition the change shipped with. Recorded dispositions replay independently
     /// of receiver trust; eligibility is assessed in the receiver's projection.
     /// An audit finding takes its disposition after integration.
+    /// On an open change, a `resolved` disposition citing `--commit` stands
+    /// only when that commit (after recorded rewrites) is an ancestor of the
+    /// change head or matches a non-merge commit in `base..head` by exact Git
+    /// patch-id, and its fix survives at the head without being reverted
+    /// (failing closed if history cannot be tracked); otherwise the finding
+    /// remains open. A later commit-less `resolved` disposition supersedes
+    /// the prior tip and leaves the finding resolved without a commit check.
+    /// This survival check applies only to review findings on open changes,
+    /// not to closed changes or audit findings.
     /// A disposition is not a verdict and discharges no review debt.
     #[command(allow_missing_positional = true)]
     Resolve {
@@ -2366,7 +2383,8 @@ enum Cmd {
     /// `load_average` and `core_count` describe the host at command start.
     /// These fields appear in `show --json` and `status`; attestations carry none.
     /// Budgets judge command run_ms under arc guide gates. An over-budget raw pass
-    /// exits 1 unless the busy-host rule accepts it; a refusal needs --rerun.
+    /// exits 1 unless the busy-host rule or an active ledger budget suspension
+    /// (`arc gates suspend`) accepts it; a refusal needs --rerun.
     /// Untimed evidence is unmeasured.
     /// Validated `Witness:` and `Change-size:` trailers over `merge-base..head`
     /// (`arc guide contributions`) bind reuse identity and pass via `ARC_WITNESSES`
@@ -2864,9 +2882,13 @@ enum Cmd {
     /// Style and history constraints are validated under the target and change
     /// locks against each authorization policy reading, retaining the original
     /// flags and enforcing the destination's declared actor requirement.
-    /// Contribution trailers are advisory only: a missing asserted line, or a
-    /// role line carrying a placeholder or a session id, is advice to rewrite
-    /// with arc rewrite trailers before integration. Review credit stays in the ledger.
+    /// Contribution trailers never block integration. By default (`[trailers]
+    /// auto = true`), integration stamps missing applicable projected role
+    /// trailers (`Planned-by`, `Implemented-by`, `Reviewed-by`,
+    /// `Orchestrated-by`; see `--no-trailers` and `arc guide contributions`);
+    /// post-integration audits stay in the ledger. A role line carrying a
+    /// placeholder or a session id remains advisory to fix with
+    /// `arc rewrite trailers --from <rev> --edits <file>` before integration.
     /// Approval clearance and debt derivation use destination plus operator policy;
     /// the invoking checkout's unmerged clearance setting does not apply.
     /// Destination declarations are pinned to the transition's observed revision;
@@ -4285,7 +4307,8 @@ enum GatesCmd {
     },
     /// End every budget suspension in force on this ledger
     ///
-    /// Judgement is strict again from the next reading. See arc guide gates.
+    /// Judgement is strict again from the next reading. Open to any execution
+    /// role (unlike `arc gates suspend`, which is lead-only). See `arc guide gates`.
     Resume,
     /// List every tracked path with its affected gates and paths nobody names
     ///
@@ -5553,9 +5576,11 @@ enum CandidateCmd {
     /// A gate command that exits 75 records `not-admitted`, as a change gate
     /// does: nothing ran, so it is no passing evaluation and is reported as
     /// unrun rather than failed. Exits 0 when every gate run passes and the
-    /// budget judge of `arc guide gates` accepts its command time, and 1
+    /// budget judge of `arc guide gates` accepts its command time (including
+    /// under the busy-host rule or an active ledger budget suspension), and 1
     /// otherwise: an over-budget or unmeasured pass is recorded as a pass, its
-    /// line names the refusal, and selection refuses it as an evaluation. Refused:
+    /// line names the refusal, and selection and promotion judge it under the
+    /// budgets and suspensions in force when they run. Refused:
     /// `unknown-candidate`; `unknown-gate` for a --gate the change is not
     /// required to pass; `target-unreadable` when the target cannot be read
     Verify {

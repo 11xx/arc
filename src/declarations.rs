@@ -100,7 +100,18 @@ pub(crate) fn for_change_at(
             }
         }
         if required.confine != own.confine {
-            notes.push(format!("confinement differs: {target} declares {:?}; {} declares {:?}; destination writable roots apply", required.confine, state.branch, own.confine));
+            let governing = if required.confine.is_none() {
+                format!(
+                    "{}'s own table governs until the change lands",
+                    state.branch
+                )
+            } else {
+                "destination writable roots apply".to_string()
+            };
+            notes.push(format!(
+                "confinement differs: {target} declares {:?}; {} declares {:?}; {governing}",
+                required.confine, state.branch, own.confine
+            ));
         }
         let divergences = required.owe_also(
             own,

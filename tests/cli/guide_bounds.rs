@@ -8,6 +8,19 @@ fn entry_instructions_fit_their_size_ceilings() {
     let map = stdout(&mut repo.arc(&repo.home));
     assert!(map.lines().count() <= 80);
     assert!(map.len() <= 6_144);
+    let opening = map.lines().take(8).collect::<Vec<_>>().join("\n");
+    assert!(
+        opening.contains("read all of it"),
+        "map opening omits whole-map notice:\n{opening}"
+    );
+    assert!(
+        opening.contains("arc guide"),
+        "map opening omits guide route:\n{opening}"
+    );
+    assert!(
+        opening.contains("--help"),
+        "map opening omits --help route:\n{opening}"
+    );
     for flag in ["-h", "--help"] {
         let help = stdout(repo.arc(&repo.home).arg(flag));
         assert!(help.len() <= 12_288);

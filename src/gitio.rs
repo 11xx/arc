@@ -1035,6 +1035,19 @@ pub fn read_commit(cwd: &Path, rev: &str) -> Result<RawCommit> {
 /// Read commit objects in query order through one `cat-file --batch` process.
 /// Annotated tags are peeled to commits, as with `read_commit`.
 pub fn read_commits(cwd: &Path, revisions: &[&str]) -> Result<Vec<RawCommit>> {
+    read_commits_with(cwd, revisions, false)
+}
+
+/// Read raw commit objects without following Git replacement refs.
+pub(crate) fn read_commits_raw(cwd: &Path, revisions: &[&str]) -> Result<Vec<RawCommit>> {
+    read_commits_with(cwd, revisions, true)
+}
+
+fn read_commits_with(
+    cwd: &Path,
+    revisions: &[&str],
+    no_replace_objects: bool,
+) -> Result<Vec<RawCommit>> {
     if revisions.is_empty() {
         return Ok(Vec::new());
     }
@@ -1046,7 +1059,12 @@ pub fn read_commits(cwd: &Path, revisions: &[&str]) -> Result<Vec<RawCommit>> {
         query.push_str(revision);
         query.push_str("^{commit}\n");
     }
-    let output = git_piped(cwd, &["cat-file", "--batch"], query.as_bytes())?;
+    let args: &[&str] = if no_replace_objects {
+        &["--no-replace-objects", "cat-file", "--batch"]
+    } else {
+        &["cat-file", "--batch"]
+    };
+    let output = git_piped(cwd, args, query.as_bytes())?;
     let mut remaining = output.as_slice();
     let mut commits = Vec::with_capacity(revisions.len());
     for revision in revisions {
@@ -2888,6 +2906,23 @@ fn batch_check<'a>(
     cwd: &Path,
     revisions: impl Iterator<Item = &'a str>,
 ) -> Result<Vec<(String, String)>> {
+    batch_check_with(cwd, revisions, false)
+}
+
+/// Each revision with the raw `cat-file --batch-check` answer, ignoring Git
+/// replacement refs.
+fn batch_check_raw<'a>(
+    cwd: &Path,
+    revisions: impl Iterator<Item = &'a str>,
+) -> Result<Vec<(String, String)>> {
+    batch_check_with(cwd, revisions, true)
+}
+
+fn batch_check_with<'a>(
+    cwd: &Path,
+    revisions: impl Iterator<Item = &'a str>,
+    no_replace_objects: bool,
+) -> Result<Vec<(String, String)>> {
     // A revision containing a newline would become two queries and shift every
     // later answer, so those are refused rather than silently misaligned.
     let revisions: Vec<&str> = revisions
@@ -2901,11 +2936,16 @@ fn batch_check<'a>(
     // repository into a clean bill of health, so a failed `cat-file` is an
     // error. The query is written while the answers are read: `cat-file`
     // blocks once its answer pipe fills.
-    let output = git_piped(
-        cwd,
-        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
-        query.as_bytes(),
-    )?;
+    let args: &[&str] = if no_replace_objects {
+        &[
+            "--no-replace-objects",
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype)",
+        ]
+    } else {
+        &["cat-file", "--batch-check=%(objectname) %(objecttype)"]
+    };
+    let output = git_piped(cwd, args, query.as_bytes())?;
     let answers: Vec<String> = String::from_utf8_lossy(&output)
         .lines()
         .map(str::to_string)

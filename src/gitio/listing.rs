@@ -8,7 +8,9 @@
 //! still say. A question no batch could answer exactly is left out, and its
 //! read runs Git as it would without a listing.
 
-use super::{batch_check, git, git_piped, read_commits, MergeOutcome};
+use super::{
+    batch_check, batch_check_raw, git, git_piped, read_commits, read_commits_raw, MergeOutcome,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -86,12 +88,6 @@ pub fn prefetch(cwd: &Path, wanted: &Wanted) {
         .iter()
         .chain(&wanted.ancestry)
         .flat_map(|(a, b)| [a.as_str(), b.as_str()])
-        .chain(
-            wanted
-                .identities
-                .iter()
-                .flat_map(|(t, b, h)| [t.as_str(), b.as_str(), h.as_str()]),
-        )
         .collect();
     let commits = resolve_commits(cwd, revisions.into_iter());
     let resolved = |(a, b): &Pair| Some((commits.get(a)?.clone(), commits.get(b)?.clone()));
@@ -106,28 +102,9 @@ pub fn prefetch(cwd: &Path, wanted: &Wanted) {
         .filter_map(|asked| Some((asked, resolved(asked)?)))
         .collect();
 
-    let identities: Vec<(&Triple, [String; 3])> = wanted
-        .identities
-        .iter()
-        .filter_map(|asked| {
-            let (target, base, head) = asked;
-            Some((
-                asked,
-                [
-                    commits.get(target)?.clone(),
-                    commits.get(base)?.clone(),
-                    commits.get(head)?.clone(),
-                ],
-            ))
-        })
-        .collect();
-
     let outcomes = merge_outcomes(cwd, merges.iter().map(|(_, ids)| ids));
     let mut heads_by_target: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (_, (target, head)) in merges.iter().chain(&ancestry) {
-        heads_by_target.entry(target).or_default().insert(head);
-    }
-    for (_, [target, _, head]) in &identities {
         heads_by_target.entry(target).or_default().insert(head);
     }
     let walks: HashMap<&str, Walk> = heads_by_target
@@ -141,35 +118,92 @@ pub fn prefetch(cwd: &Path, wanted: &Wanted) {
             Some((*asked, walks.get(target.as_str())?.range(head)?))
         })
         .collect();
-    // Each request's commits, keyed by the ranges they answer.
-    let identity_ranges: Vec<(Pair, Vec<&str>)> = identities
-        .iter()
-        .filter_map(|((target, base, head), [target_id, base_id, _])| {
-            let walk = walks.get(target_id.as_str())?;
-            let head_id = &commits[head];
-            let reached = walk.reached(head_id);
-            let mut answered = vec![(pair(target, head), reached.clone())];
-            if base_id == target_id || walk.boundary(&reached) == BTreeSet::from([base_id.as_str()])
-            {
-                answered.push((pair(base, head), reached));
-            }
-            Some(answered)
-        })
-        .flatten()
-        .collect();
     let listed: BTreeSet<&str> = ranges
         .iter()
         .flat_map(|(_, commits)| commits.iter().map(String::as_str))
-        .chain(
-            identity_ranges
-                .iter()
-                .flat_map(|(_, commits)| commits.iter().copied()),
-        )
         .collect();
     let listed: Vec<&str> = listed.into_iter().collect();
     let read: HashMap<&str, super::RawCommit> = read_commits(cwd, &listed)
         .map(|read| listed.iter().copied().zip(read).collect())
         .unwrap_or_default();
+
+    // Shipped commit identities must read raw objects without following Git
+    // replacement refs, matching integration's `--no-replace-objects` guard.
+    let raw_identities: Vec<(Pair, Identities)> = if wanted.identities.is_empty() {
+        Vec::new()
+    } else {
+        let identity_revs: BTreeSet<&str> = wanted
+            .identities
+            .iter()
+            .flat_map(|(t, b, h)| [t.as_str(), b.as_str(), h.as_str()])
+            .collect();
+        let raw_commits = resolve_commits_raw(cwd, identity_revs.into_iter());
+        let identities: Vec<(&Triple, [String; 3])> = wanted
+            .identities
+            .iter()
+            .filter_map(|asked| {
+                let (target, base, head) = asked;
+                Some((
+                    asked,
+                    [
+                        raw_commits.get(target)?.clone(),
+                        raw_commits.get(base)?.clone(),
+                        raw_commits.get(head)?.clone(),
+                    ],
+                ))
+            })
+            .collect();
+        let mut raw_heads_by_target: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (_, [target, _, head]) in &identities {
+            raw_heads_by_target.entry(target).or_default().insert(head);
+        }
+        let raw_walks: HashMap<&str, Walk> = raw_heads_by_target
+            .into_iter()
+            .filter_map(|(target, heads)| Some((target, Walk::from_raw(cwd, target, &heads)?)))
+            .collect();
+        // Each request's raw commits, keyed by the ranges they answer.
+        let identity_ranges: Vec<(Pair, Vec<&str>)> = identities
+            .iter()
+            .filter_map(|((target, base, head), [target_id, base_id, head_id])| {
+                let walk = raw_walks.get(target_id.as_str())?;
+                let reached = walk.reached(head_id);
+                let mut answered = vec![(pair(target, head), reached.clone())];
+                if base_id == target_id
+                    || walk.boundary(&reached) == BTreeSet::from([base_id.as_str()])
+                {
+                    answered.push((pair(base, head), reached));
+                }
+                Some(answered)
+            })
+            .flatten()
+            .collect();
+        let raw_listed: Vec<&str> = identity_ranges
+            .iter()
+            .flat_map(|(_, commits)| commits.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let raw_read: HashMap<&str, super::RawCommit> = read_commits_raw(cwd, &raw_listed)
+            .map(|read| raw_listed.iter().copied().zip(read).collect())
+            .unwrap_or_default();
+        identity_ranges
+            .into_iter()
+            .filter_map(|(asked, commits)| {
+                let found: Option<Identities> = commits
+                    .iter()
+                    .map(|commit| {
+                        let raw = raw_read.get(commit)?;
+                        Some((
+                            commit.to_string(),
+                            raw.author.email.clone(),
+                            raw.committer.email.clone(),
+                        ))
+                    })
+                    .collect();
+                Some((asked, found?))
+            })
+            .collect()
+    };
 
     with(cwd, |answers| {
         for (asked, ids) in &merges {
@@ -193,21 +227,8 @@ pub fn prefetch(cwd: &Path, wanted: &Wanted) {
                 answers.ranges.insert((*asked).clone(), read);
             }
         }
-        for (asked, commits) in &identity_ranges {
-            let found: Option<Identities> = commits
-                .iter()
-                .map(|commit| {
-                    let raw = read.get(commit)?;
-                    Some((
-                        commit.to_string(),
-                        raw.author.email.clone(),
-                        raw.committer.email.clone(),
-                    ))
-                })
-                .collect();
-            if let Some(found) = found {
-                answers.identities.insert(asked.clone(), found);
-            }
+        for (asked, found) in raw_identities {
+            answers.identities.insert(asked, found);
         }
     });
 
@@ -274,8 +295,29 @@ fn resolve_commits<'a>(
     cwd: &Path,
     revisions: impl Iterator<Item = &'a str>,
 ) -> HashMap<String, String> {
+    resolve_commits_with(cwd, revisions, false)
+}
+
+/// The raw commit each revision names, ignoring Git replacement refs.
+fn resolve_commits_raw<'a>(
+    cwd: &Path,
+    revisions: impl Iterator<Item = &'a str>,
+) -> HashMap<String, String> {
+    resolve_commits_with(cwd, revisions, true)
+}
+
+fn resolve_commits_with<'a>(
+    cwd: &Path,
+    revisions: impl Iterator<Item = &'a str>,
+    no_replace_objects: bool,
+) -> HashMap<String, String> {
     let names: Vec<String> = revisions.map(|rev| format!("{rev}^{{commit}}")).collect();
-    batch_check(cwd, names.iter().map(String::as_str))
+    let checked = if no_replace_objects {
+        batch_check_raw(cwd, names.iter().map(String::as_str))
+    } else {
+        batch_check(cwd, names.iter().map(String::as_str))
+    };
+    checked
         .unwrap_or_default()
         .into_iter()
         .filter_map(|(name, answer)| {
@@ -353,10 +395,27 @@ struct Walk {
 
 impl Walk {
     fn from(cwd: &Path, target: &str, heads: &BTreeSet<&str>) -> Option<Walk> {
+        Self::from_with(cwd, target, heads, false)
+    }
+
+    fn from_raw(cwd: &Path, target: &str, heads: &BTreeSet<&str>) -> Option<Walk> {
+        Self::from_with(cwd, target, heads, true)
+    }
+
+    fn from_with(
+        cwd: &Path,
+        target: &str,
+        heads: &BTreeSet<&str>,
+        no_replace_objects: bool,
+    ) -> Option<Walk> {
         let mut input: String = heads.iter().map(|head| format!("{head}\n")).collect();
         input.push_str(&format!("^{target}\n"));
-        let listed =
-            git_piped(cwd, &["rev-list", "--parents", "--stdin"], input.as_bytes()).ok()?;
+        let args: &[&str] = if no_replace_objects {
+            &["--no-replace-objects", "rev-list", "--parents", "--stdin"]
+        } else {
+            &["rev-list", "--parents", "--stdin"]
+        };
+        let listed = git_piped(cwd, args, input.as_bytes()).ok()?;
         let parents = String::from_utf8_lossy(&listed)
             .lines()
             .filter_map(|line| {
