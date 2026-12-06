@@ -9631,3 +9631,418 @@ fn baseline_probe_pass_explains_non_discrimination_and_withdraw_command() {
         "{show}"
     );
 }
+
+#[test]
+fn baseline_probe_overlay_explicit_and_project_test_paths_discriminate() {
+    let repo = Repo::new();
+    std::fs::create_dir_all(repo.root.join("src")).unwrap();
+    std::fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    repo.commit(&repo.root, "src/val.txt", "old\n", "chore: seed base value");
+    repo.commit(
+        &repo.root,
+        ".arc/gates.toml",
+        "[probes]\ntest_paths = [\"tests/**\"]\n",
+        "chore: configure probe test_paths",
+    );
+
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "probe-overlay-discriminate",
+        "--no-worktree",
+    ])));
+    let base_rev = repo.head(&repo.root);
+
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--body",
+        "Overlay new test files onto base\n",
+        "--base",
+        &base_rev,
+        "--probe",
+        "explicit=sh tests/explicit_test.sh",
+        "--probe",
+        "globbed=sh tests/glob_test.sh",
+        "--probe-overlay",
+        "explicit=tests/explicit_test.sh",
+    ]));
+
+    // Running an overlay probe when HEAD == base is refused.
+    let at_base = repo
+        .arc(&repo.root)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "explicit",
+            "--probe-phase",
+            "baseline",
+        ])
+        .output()
+        .unwrap();
+    assert!(!at_base.status.success());
+
+    // Commit the fix plus two brand-new test files absent at base.
+    std::fs::create_dir_all(repo.root.join("tests")).unwrap();
+    repo.commit(&repo.root, "src/val.txt", "fixed\n", "fix: update value");
+    repo.commit(
+        &repo.root,
+        "tests/explicit_test.sh",
+        "#!/bin/sh\ngrep -qx fixed src/val.txt\n",
+        "test: add explicit regression test",
+    );
+    repo.commit(
+        &repo.root,
+        "tests/glob_test.sh",
+        "#!/bin/sh\ngrep -qx fixed src/val.txt\n",
+        "test: add globbed regression test",
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+
+    // `--waive-dirty` remains refused for scratch baseline runs.
+    repo.arc(&repo.root)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "explicit",
+            "--probe-phase",
+            "baseline",
+            "--waive-dirty",
+            "should refuse",
+        ])
+        .assert()
+        .failure();
+
+    // Explicit overlay baseline fails genuinely at base and records overlaid_paths.
+    let explicit_base = stdout(repo.arc(&repo.root).args([
+        "verify",
+        &change_id,
+        "--probe",
+        "explicit",
+        "--probe-phase",
+        "baseline",
+    ]));
+    assert!(
+        explicit_base.contains("overlay: tests/explicit_test.sh"),
+        "{explicit_base}"
+    );
+    assert!(
+        explicit_base.contains("verification: Fail"),
+        "{explicit_base}"
+    );
+
+    // Project `[probes] test_paths` automatically overlays changed tests/** files.
+    let glob_base = stdout(repo.arc(&repo.root).args([
+        "verify",
+        &change_id,
+        "--probe",
+        "globbed",
+        "--probe-phase",
+        "baseline",
+    ]));
+    assert!(
+        glob_base.contains("tests/glob_test.sh"),
+        "expected globbed test overlay in stdout: {glob_base}"
+    );
+    assert!(glob_base.contains("verification: Fail"), "{glob_base}");
+
+    // Scratch checkouts are cleanly removed after baseline runs.
+    let worktrees = git_out(&repo.root, &["worktree", "list", "--porcelain"]);
+    assert_eq!(
+        worktrees.matches("\nworktree ").count() + usize::from(worktrees.starts_with("worktree ")),
+        1,
+        "scratch checkout leaked:\n{worktrees}"
+    );
+
+    // Final probes pass at head.
+    stdout(
+        repo.arc(&repo.root)
+            .args(["verify", &change_id, "--probe", "explicit"]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["verify", &change_id, "--probe", "globbed"]),
+    );
+
+    // Status reports discriminating_at_head: true and records overlaid paths.
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &change_id, "--json"]));
+    let probes = status["probes"].as_array().unwrap();
+    let explicit = probes.iter().find(|p| p["name"] == "explicit").unwrap();
+    assert_eq!(explicit["discriminating_at_head"], true);
+    assert_eq!(explicit["baseline_result"], "fail");
+    assert_eq!(
+        explicit["overlay_paths"],
+        serde_json::json!(["tests/explicit_test.sh"])
+    );
+    assert_eq!(
+        explicit["baseline_overlaid_paths"],
+        serde_json::json!(["tests/explicit_test.sh"])
+    );
+    assert!(explicit.get("baseline_inconclusive_reason").is_none());
+
+    let globbed = probes.iter().find(|p| p["name"] == "globbed").unwrap();
+    assert_eq!(globbed["discriminating_at_head"], true);
+    assert_eq!(globbed["baseline_result"], "fail");
+    assert!(
+        globbed["baseline_overlaid_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "tests/glob_test.sh"),
+        "{globbed}"
+    );
+
+    // Show JSON records overlaid_paths on baseline verification and text show mentions overlay.
+    let show_text = stdout(repo.arc(&repo.root).args(["show", &change_id]));
+    assert!(
+        show_text.contains("[overlay: tests/explicit_test.sh]"),
+        "{show_text}"
+    );
+    let show_json = json_stdout(repo.arc(&repo.root).args(["show", &change_id, "--json"]));
+    assert!(
+        show_json["verifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| {
+                v["probe"]["name"] == "explicit"
+                    && v["probe"]["phase"] == "baseline"
+                    && v["probe"]["overlaid_paths"] == serde_json::json!(["tests/explicit_test.sh"])
+            }),
+        "{show_json}"
+    );
+
+    // Missing explicit overlay path at HEAD refuses cleanly without leaking a scratch checkout.
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--probe",
+        "missing=true",
+        "--probe-overlay",
+        "missing=tests/nonexistent.sh",
+        "--cause-note",
+        "test missing overlay refusal",
+    ]));
+    let missing_out = repo
+        .arc(&repo.root)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "missing",
+            "--probe-phase",
+            "baseline",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_out.status.success());
+    let missing_err = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_err.contains("tests/nonexistent.sh"),
+        "expected missing path name in error: {missing_err}"
+    );
+}
+
+#[test]
+fn baseline_probe_zero_tests_recorded_inconclusive_and_blocks_check() {
+    let repo = Repo::new();
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "probe-zero-tests",
+        "--no-worktree",
+    ])));
+    let base_rev = repo.head(&repo.root);
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--body",
+        "Detect zero-test baseline\n",
+        "--base",
+        &base_rev,
+        "--probe",
+        "unit=sh -c 'if [ -f fixed.txt ]; then echo \"running 1 test\"; echo \"test works ... ok\"; echo \"test result: ok. 1 passed; 0 failed;\"; exit 0; else echo \"running 0 tests\"; echo \"test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out\"; exit 1; fi'",
+    ]));
+    repo.commit(&repo.root, "fixed.txt", "ok\n", "fix: add fixed marker");
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+
+    let baseline = repo
+        .arc(&repo.root)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "unit",
+            "--probe-phase",
+            "baseline",
+        ])
+        .output()
+        .unwrap();
+    assert!(!baseline.status.success());
+    let base_stdout = String::from_utf8_lossy(&baseline.stdout);
+    assert!(
+        base_stdout.contains("Inconclusive (zero-tests)"),
+        "{base_stdout}"
+    );
+    assert!(base_stdout.contains("--probe-overlay"), "{base_stdout}");
+
+    // Pass at head and approve review so only the inconclusive baseline blocks check.
+    stdout(
+        repo.arc(&repo.root)
+            .args(["verify", &change_id, "--probe", "unit"]),
+    );
+    stdout(repo.arc(&repo.root).args([
+        "--actor",
+        "reviewer",
+        "review",
+        &change_id,
+        "--verdict",
+        "approved",
+    ]));
+
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &change_id, "--json"]));
+    let probe = &status["probes"][0];
+    assert_eq!(probe["baseline_result"], "inconclusive");
+    assert_eq!(probe["baseline_inconclusive_reason"], "zero-tests");
+    assert_eq!(probe["discriminating_at_head"], false);
+
+    // Ledger stores fail-closed result (`not-admitted`) alongside `inconclusive_reason`.
+    let show_json = json_stdout(repo.arc(&repo.root).args(["show", &change_id, "--json"]));
+    let base_ev = show_json["verifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["probe"]["phase"] == "baseline")
+        .unwrap();
+    assert_eq!(base_ev["result"], "not-admitted");
+    assert_eq!(base_ev["probe"]["inconclusive_reason"], "zero-tests");
+
+    let check = repo
+        .arc(&repo.root)
+        .args(["check", &change_id])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(12));
+    let check_stdout = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        check_stdout.contains("inconclusive (zero-tests)"),
+        "{check_stdout}"
+    );
+    assert!(check_stdout.contains("--probe-overlay"), "{check_stdout}");
+
+    let show_text = stdout(repo.arc(&repo.root).args(["show", &change_id]));
+    assert!(
+        show_text.contains("inconclusive (zero-tests)"),
+        "{show_text}"
+    );
+    assert!(show_text.contains("--probe-overlay"), "{show_text}");
+}
+
+#[test]
+fn baseline_probe_overlaid_compile_error_recorded_inconclusive_not_discrimination() {
+    let repo = Repo::new();
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "probe-base-compile-error",
+        "--no-worktree",
+    ])));
+    let base_rev = repo.head(&repo.root);
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--body",
+        "Detect base compile error under overlay\n",
+        "--base",
+        &base_rev,
+        "--probe",
+        "api=sh tests/api_test.sh",
+        "--probe-overlay",
+        "tests/api_test.sh",
+    ]));
+    std::fs::create_dir_all(repo.root.join("src")).unwrap();
+    std::fs::create_dir_all(repo.root.join("tests")).unwrap();
+    repo.commit(
+        &repo.root,
+        "src/new_api.txt",
+        "present\n",
+        "feat: add new api",
+    );
+    repo.commit(
+        &repo.root,
+        "tests/api_test.sh",
+        "#!/bin/sh\nif [ -f src/new_api.txt ]; then\n  echo 'running 1 test'\n  echo 'test api_works ... ok'\n  echo 'test result: ok. 1 passed; 0 failed;'\n  exit 0\nelse\n  echo 'error[E0425]: cannot find function `new_api` in this scope' >&2\n  echo 'error: could not compile `demo` (test \"api_test\")' >&2\n  exit 101\nfi\n",
+        "test: add api test referencing new api",
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+
+    let baseline = repo
+        .arc(&repo.root)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "api",
+            "--probe-phase",
+            "baseline",
+        ])
+        .output()
+        .unwrap();
+    assert!(!baseline.status.success());
+    let base_stdout = String::from_utf8_lossy(&baseline.stdout);
+    assert!(
+        base_stdout.contains("overlay: tests/api_test.sh"),
+        "{base_stdout}"
+    );
+    assert!(
+        base_stdout.contains("Inconclusive (base-compile-error)"),
+        "{base_stdout}"
+    );
+    assert!(base_stdout.contains("behavioral probe"), "{base_stdout}");
+
+    // Final passes at head; approve review so check isolates the inconclusive baseline.
+    stdout(
+        repo.arc(&repo.root)
+            .args(["verify", &change_id, "--probe", "api"]),
+    );
+    stdout(repo.arc(&repo.root).args([
+        "--actor",
+        "reviewer",
+        "review",
+        &change_id,
+        "--verdict",
+        "approved",
+    ]));
+
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &change_id, "--json"]));
+    let probe = &status["probes"][0];
+    assert_eq!(probe["baseline_result"], "inconclusive");
+    assert_eq!(probe["baseline_inconclusive_reason"], "base-compile-error");
+    assert_eq!(
+        probe["baseline_overlaid_paths"],
+        serde_json::json!(["tests/api_test.sh"])
+    );
+    assert_eq!(probe["discriminating_at_head"], false);
+
+    let check = repo
+        .arc(&repo.root)
+        .args(["check", &change_id])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(12));
+    let check_stdout = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        check_stdout.contains("inconclusive (base-compile-error)"),
+        "{check_stdout}"
+    );
+    assert!(check_stdout.contains("behavioral probe"), "{check_stdout}");
+
+    let show_text = stdout(repo.arc(&repo.root).args(["show", &change_id]));
+    assert!(
+        show_text.contains("inconclusive (base-compile-error)"),
+        "{show_text}"
+    );
+    assert!(
+        show_text.contains("[overlay: tests/api_test.sh]"),
+        "{show_text}"
+    );
+}

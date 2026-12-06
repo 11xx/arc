@@ -2010,6 +2010,41 @@ pub fn blob_oid(cwd: &Path, rev: &str, path: &str) -> Option<String> {
     git(cwd, &["rev-parse", "--verify", &object]).ok()
 }
 
+/// Read a regular file blob and its Git file mode (`0o100644` or `0o100755`)
+/// from `rev` at `path`. Returns `Ok(None)` when `path` is absent at `rev`,
+/// and an error when `path` is not a regular file (e.g. a directory, symlink,
+/// or submodule).
+pub fn regular_blob_bytes(cwd: &Path, rev: &str, path: &str) -> Result<Option<(u32, Vec<u8>)>> {
+    let resolved = if is_object_id(rev) {
+        rev.to_owned()
+    } else {
+        match ref_value(cwd, rev)? {
+            Some(oid) => oid,
+            None => rev_parse(cwd, rev)?,
+        }
+    };
+    match lookup_tree_entry(cwd, &resolved, path) {
+        TreeEntry::Absent => Ok(None),
+        TreeEntry::Present { mode, oid } => {
+            if mode != 0o100644 && mode != 0o100755 {
+                anyhow::bail!(
+                    "path {path:?} at {} has non-regular Git mode {mode:o}; only regular files can be overlaid",
+                    &resolved[..resolved.len().min(8)]
+                );
+            }
+            let bytes = blob_bytes(cwd, &oid)?;
+            Ok(Some((mode, bytes)))
+        }
+        TreeEntry::Unavailable => match blob_oid(cwd, &resolved, path) {
+            None => Ok(None),
+            Some(oid) => {
+                let bytes = blob_bytes(cwd, &oid)?;
+                Ok(Some((0o100644, bytes)))
+            }
+        },
+    }
+}
+
 /// The tree a commit points at, for comparing what was committed with what was
 /// actually there.
 pub fn commit_tree(cwd: &Path, rev: &str) -> Result<String> {

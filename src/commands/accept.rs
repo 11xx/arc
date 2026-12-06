@@ -1424,11 +1424,19 @@ fn execute_acceptance(
                                 tree_moved,
                                 revision,
                                 result,
+                                probe,
                                 ..
-                            } => Some((exit_code, timed_out, tree_moved, revision, result)),
+                            } => Some((exit_code, timed_out, tree_moved, revision, result, probe)),
                             _ => None,
                         })
                         .context("probe execution produced no observed evidence")?;
+                    if let Some(reason) = evidence
+                        .5
+                        .as_ref()
+                        .and_then(|p| p.inconclusive_reason.as_deref())
+                    {
+                        return refuse(12, format!("probe {:?}, brief v{}, {label} at {} was inconclusive ({reason}); inspect recorded evidence and fix the probe before rerunning arc verify {} --probe {} --brief-version {} --probe-phase {label}", probe.name, plan.brief_version.unwrap(), evidence.3, crate::context::shell_quote(&plan.state.change_id), crate::context::shell_quote(&probe.name), plan.brief_version.unwrap()));
+                    }
                     if evidence.0.is_none()
                         || matches!(evidence.0, Some(126 | 127))
                         || *evidence.4 == VerifyResult::NotAdmitted

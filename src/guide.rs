@@ -1515,6 +1515,35 @@ RUN A CHANGE
   redeclarations, and render as `for <topic>:<item>` on `arc brief`, `arc show`,
   and `arc rescue` reads.
 
+  Baseline test-file overlays let a new test written on the change branch run
+  against the brief's base revision. On `arc brief`, repeatable
+  `--probe-overlay [PROBE=]PATH` (omitting `PROBE=` when exactly one `--probe`
+  is passed in the same call) or optional `overlay_paths` in `--probes-json`
+  declares normalized repo-relative file paths (no `..`, no leading `/`, no
+  empty entries, no duplicates); declarations carry forward across `--probe`
+  updates and undischargeable-probe redeclarations. Project or operator
+  `.arc/gates.toml` may also declare `[probes] test_paths = [...]` globs; when
+  a probe declares no explicit `overlay_paths`, changed paths between base and
+  HEAD matching `test_paths` are overlaid automatically. During an executed
+  baseline run in a detached scratch checkout, arc reads each active path's
+  blob from HEAD, writes it into the scratch checkout without escaping it,
+  records `overlaid_paths` on the verification (surfaced as
+  `baseline_overlaid_paths` in `arc status`), and removes the scratch checkout
+  after the run; missing explicit paths at HEAD and running an overlay probe
+  when HEAD equals base are refused.
+
+  Baseline runs inspect combined stdout and stderr for non-discriminating
+  outcomes: runner zero-test markers without positive executed-test evidence
+  classify as `zero-tests`, and compile or import errors under an active
+  overlay without a failing test assertion classify as `base-compile-error`.
+  Custom shell probes without runner markers and genuine failing test
+  assertions still record `fail` and discharge when head passes. An
+  inconclusive baseline is recorded fail-closed with `inconclusive_reason`,
+  exits 1 from `arc verify`, reports `baseline_result: "inconclusive"`,
+  `baseline_inconclusive_reason`, and `discriminating_at_head: false` in
+  `arc status`, blocks `arc check` (exit 12), and prints the reason and remedy
+  in `arc verify`, `arc check`, and `arc show`.
+
   An undischargeable probe is recovered by a later brief version with
   `--base` at the revision the work started from and a cause; `arc snapshot`
   then binds the patchset to that version, declaring
@@ -6195,7 +6224,7 @@ GATES
   stricter layer caps any wider `interface_budget` at that layer's `budget`.
   `[budget] total` sums ordinary `budget` only, never `interface_budget`.
   `invariants` reads target's list and binds reuse (`arc guide contributions`).
-  `[probes]` sets default probe bounds (`arc guide probes`).
+  `[probes]` sets default bounds and `test_paths` (`arc guide probes`).
 
   Budget durations accept positive whole milliseconds with ms, s, m or h
   units, including decimal forms such as 2.5s and 0.001s. Overflow and precision

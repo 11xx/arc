@@ -1108,6 +1108,7 @@ pub fn brief(
     probe_budgets: Vec<String>,
     probe_timeouts: Vec<String>,
     probe_for: Vec<String>,
+    probe_overlays: Vec<String>,
     caused_by: Vec<String>,
     cause_note: Option<String>,
     must_read: Vec<String>,
@@ -1123,7 +1124,8 @@ pub fn brief(
         || !withdraw_probes.is_empty()
         || !probe_budgets.is_empty()
         || !probe_timeouts.is_empty()
-        || !probe_for.is_empty();
+        || !probe_for.is_empty()
+        || !probe_overlays.is_empty();
     if body.is_some() && body_file.is_some() {
         bail!("--body and --body-file are mutually exclusive");
     }
@@ -1315,6 +1317,7 @@ pub fn brief(
                 &probe_budgets,
                 &probe_timeouts,
                 &probe_for,
+                &probe_overlays,
             )?,
         };
         let base_revision = Some(gitio::rev_parse(
@@ -1617,6 +1620,7 @@ impl<'a> LocalProbeItemResolver<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn edit_acceptance_probes(
     ctx: &Ctx,
     previous: &[AcceptanceProbe],
@@ -1625,6 +1629,7 @@ fn edit_acceptance_probes(
     budgets: &[String],
     timeouts: &[String],
     probe_for: &[String],
+    probe_overlays: &[String],
 ) -> Result<Vec<AcceptanceProbe>> {
     let mut probes = previous.to_vec();
     let mut names = BTreeSet::new();
@@ -1653,6 +1658,7 @@ fn edit_acceptance_probes(
                 budget_ms: None,
                 timeout_seconds: None,
                 items: Vec::new(),
+                overlay_paths: Vec::new(),
             });
         }
     }
@@ -1733,6 +1739,33 @@ fn edit_acceptance_probes(
             probe.items.push(canonical);
         }
     }
+    let mut seen_overlays: BTreeSet<(String, String)> = BTreeSet::new();
+    for entry in probe_overlays {
+        let (name, raw_path) = if let Some((name, path)) = entry.split_once('=') {
+            crate::ids::validate_slug(name)?;
+            (name.to_string(), path)
+        } else if declared_names.len() == 1 {
+            (declared_names[0].clone(), entry.as_str())
+        } else {
+            bail!("--probe-overlay requires PROBE=PATH unless exactly one --probe is passed");
+        };
+        if withdrawals.iter().any(|withdrawn| withdrawn == &name) {
+            bail!("acceptance probe {name:?} cannot set overlay paths and be withdrawn together");
+        }
+        let normalized = crate::model::validate_overlay_path(raw_path)
+            .with_context(|| format!("invalid --probe-overlay for acceptance probe {name:?}"))?;
+        if !seen_overlays.insert((name.clone(), normalized.clone())) {
+            bail!("duplicate --probe-overlay path {normalized:?} on acceptance probe {name:?}");
+        }
+        let probe = probes
+            .iter_mut()
+            .find(|probe| probe.name == name)
+            .with_context(|| format!("unknown acceptance probe {name:?}"))?;
+        if probe.overlay_paths.contains(&normalized) {
+            bail!("duplicate --probe-overlay path {normalized:?} on acceptance probe {name:?}");
+        }
+        probe.overlay_paths.push(normalized);
+    }
     Ok(probes)
 }
 
@@ -1776,6 +1809,21 @@ fn read_acceptance_probes(ctx: &Ctx, source: &str) -> Result<Vec<AcceptanceProbe
             canonical_items.push(canonical);
         }
         probe.items = canonical_items;
+        let mut normalized_overlays = Vec::with_capacity(probe.overlay_paths.len());
+        let mut seen_overlays = BTreeSet::new();
+        for raw_path in &probe.overlay_paths {
+            let normalized = crate::model::validate_overlay_path(raw_path).with_context(|| {
+                format!("invalid overlay path on acceptance probe {:?}", probe.name)
+            })?;
+            if !seen_overlays.insert(normalized.clone()) {
+                bail!(
+                    "duplicate overlay path {normalized:?} on acceptance probe {:?}",
+                    probe.name
+                );
+            }
+            normalized_overlays.push(normalized);
+        }
+        probe.overlay_paths = normalized_overlays;
     }
     Ok(probes)
 }

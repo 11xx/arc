@@ -3299,3 +3299,146 @@ fn begin_summary_alias_and_brief_inline_body_and_goal_alias() {
         "check-new"
     );
 }
+
+#[test]
+fn brief_probe_overlay_flags_json_carry_forward_and_validation() {
+    let repo = Repo::new();
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "probe-overlay-brief",
+        "--no-worktree",
+    ])));
+
+    // v1: bare `--probe-overlay PATH` binds when exactly one `--probe` is passed.
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--body",
+        "Overlay contract\n",
+        "--probe",
+        "check=sh tests/check.sh",
+        "--probe-overlay",
+        "tests/check.sh",
+    ]));
+    let v1 = json_stdout(repo.arc(&repo.root).args(["brief", &change_id, "--json"]));
+    assert_eq!(
+        v1["brief"]["acceptance_probes"],
+        serde_json::json!([{
+            "name": "check",
+            "command": "sh tests/check.sh",
+            "overlay_paths": ["tests/check.sh"]
+        }])
+    );
+    let brief_text = stdout(repo.arc(&repo.root).args(["brief", &change_id]));
+    assert!(
+        brief_text.contains("acceptance-probe: check = sh tests/check.sh (overlay tests/check.sh)"),
+        "{brief_text}"
+    );
+
+    // v2: probe-only `--probe-overlay PROBE=PATH` preserves body and appends cleanly.
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--probe-overlay",
+        "check=tests/helper.sh",
+        "--cause-note",
+        "overlay helper too",
+    ]));
+    let v2 = json_stdout(repo.arc(&repo.root).args(["brief", &change_id, "--json"]));
+    assert_eq!(v2["brief"]["body"], "Overlay contract\n");
+    assert_eq!(
+        v2["brief"]["acceptance_probes"][0]["overlay_paths"],
+        serde_json::json!(["tests/check.sh", "tests/helper.sh"])
+    );
+
+    // v3: updating command via `--probe` carries `overlay_paths` forward.
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--probe",
+        "check=sh tests/check.sh --strict",
+        "--cause-note",
+        "tighten command",
+    ]));
+    let v3 = json_stdout(repo.arc(&repo.root).args(["brief", &change_id, "--json"]));
+    assert_eq!(
+        v3["brief"]["acceptance_probes"][0]["command"],
+        "sh tests/check.sh --strict"
+    );
+    assert_eq!(
+        v3["brief"]["acceptance_probes"][0]["overlay_paths"],
+        serde_json::json!(["tests/check.sh", "tests/helper.sh"])
+    );
+
+    // Invalid paths, duplicates, shorthand ambiguities, and conflicts refuse cleanly.
+    for bad_flags in [
+        vec!["--probe-overlay", "check=../escape.sh"],
+        vec!["--probe-overlay", "check=/abs/test.sh"],
+        vec!["--probe-overlay", "check="],
+        vec!["--probe-overlay", "check=tests/"],
+        vec!["--probe-overlay", "check=./tests/a.sh"],
+        vec!["--probe-overlay", "check=tests//a.sh"],
+        vec!["--probe-overlay", "check=.git/config"],
+        vec!["--probe-overlay", "check=tests/check.sh"], // already declared
+        vec![
+            "--probe-overlay",
+            "check=tests/dup.sh",
+            "--probe-overlay",
+            "check=tests/dup.sh",
+        ],
+        vec!["--probe-overlay", "tests/bare.sh"], // bare without single --probe
+        vec![
+            "--probe",
+            "a=true",
+            "--probe",
+            "b=true",
+            "--probe-overlay",
+            "tests/bare.sh",
+        ],
+        vec!["--probe-overlay", "unknown=tests/a.sh"],
+        vec![
+            "--withdraw-probe",
+            "check",
+            "--probe-overlay",
+            "check=tests/a.sh",
+        ],
+        vec!["--probes-json", "[]", "--probe-overlay", "check=tests/a.sh"],
+        vec![
+            "--probes-json",
+            r#"[{"name":"x","command":"true","overlay_paths":["../escape.sh"]}]"#,
+        ],
+        vec![
+            "--probes-json",
+            r#"[{"name":"x","command":"true","overlay_paths":["/abs.sh"]}]"#,
+        ],
+        vec![
+            "--probes-json",
+            r#"[{"name":"x","command":"true","overlay_paths":["a.sh","a.sh"]}]"#,
+        ],
+    ] {
+        repo.arc(&repo.root)
+            .args(["brief", &change_id, "--cause-note", "bad overlay"])
+            .args(&bad_flags)
+            .assert()
+            .failure();
+    }
+
+    // `--probes-json` accepts valid `overlay_paths` and replaces the array.
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--cause-note",
+        "replace via json",
+        "--probes-json",
+        r#"[{"name":"json-probe","command":"sh tests/j.sh","overlay_paths":["tests/j.sh"]}]"#,
+    ]));
+    let v4 = json_stdout(repo.arc(&repo.root).args(["brief", &change_id, "--json"]));
+    assert_eq!(
+        v4["brief"]["acceptance_probes"],
+        serde_json::json!([{
+            "name": "json-probe",
+            "command": "sh tests/j.sh",
+            "overlay_paths": ["tests/j.sh"]
+        }])
+    );
+}

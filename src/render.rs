@@ -1103,12 +1103,16 @@ pub fn markdown(
                 probe.baseline_run_ms,
                 probe.baseline_timeout_failure,
                 probe.baseline_budget.as_ref(),
+                probe.baseline_inconclusive_reason.as_deref(),
+                &probe.baseline_overlaid_paths,
             );
             let final_detail = probe_phase_detail(
                 &probe.final_result,
                 probe.final_run_ms,
                 probe.final_timeout_failure,
                 probe.final_budget.as_ref(),
+                None,
+                &[],
             );
             let _ = writeln!(
                 w,
@@ -1127,11 +1131,12 @@ pub fn markdown(
             );
             if !probe.discriminating_at_head
                 && !probe.undischargeable
-                && probe.baseline_result == "pass"
-                && !matches!(
-                    probe.baseline_timeout_failure,
-                    Some(crate::status::ProbeTimeoutFailure::TimedOut)
-                )
+                && ((probe.baseline_result == "pass"
+                    && !matches!(
+                        probe.baseline_timeout_failure,
+                        Some(crate::status::ProbeTimeoutFailure::TimedOut)
+                    ))
+                    || probe.baseline_inconclusive_reason.is_some())
             {
                 let _ = writeln!(
                     w,
@@ -2196,6 +2201,29 @@ pub fn next_step(report: &StatusReport) -> String {
         ("verify_against", target) => format!("arc verify {change} --against {target}"),
         ("run_probe", name) => match report.probes.iter().find(|probe| probe.name == name) {
             Some(probe) if probe.undischargeable => undischargeable_probe_step(report, probe),
+            Some(probe) if probe.baseline_inconclusive_reason.is_some() => {
+                match probe.baseline_inconclusive_reason.as_deref() {
+                    Some("zero-tests") => format!(
+                        "probe `{name}` baseline was inconclusive (zero-tests) at {}: overlay its \
+                         test file with `arc brief {change} --probe-overlay {name}=<test-path> \
+                         --cause-note <reason>` (or use a behavioral probe that runs against base), \
+                         then rerun `arc verify {change} --probe {name} --probe-phase baseline`",
+                        probe.baseline_revision
+                    ),
+                    Some("base-compile-error") => format!(
+                        "probe `{name}` baseline was inconclusive (base-compile-error) at {}: \
+                         overlaid test did not compile/import against base; update the probe to a \
+                         behavioral check that compiles and runs against base",
+                        probe.baseline_revision
+                    ),
+                    Some(reason) => format!(
+                        "probe `{name}` baseline was inconclusive ({reason}) at {}: rerun \
+                         `arc verify {change} --probe {name} --probe-phase baseline`",
+                        probe.baseline_revision
+                    ),
+                    None => unreachable!(),
+                }
+            }
             Some(probe)
                 if probe.baseline_result == "pass" && probe.baseline_timeout_failure.is_none() =>
             {
@@ -2363,6 +2391,7 @@ fn redeclared_probes(report: &StatusReport) -> String {
             budget_ms: probe.declared_budget_ms,
             timeout_seconds: probe.declared_timeout_seconds,
             items: probe.items.clone(),
+            overlay_paths: probe.overlay_paths.clone(),
         })
         .collect();
     let json = serde_json::to_string(&probes).unwrap_or_default();
@@ -2790,9 +2819,23 @@ fn probe_phase_detail(
     run_ms: Option<u64>,
     timeout_failure: Option<crate::status::ProbeTimeoutFailure>,
     budget: Option<&crate::gate_budget::BudgetJudgement>,
+    inconclusive_reason: Option<&str>,
+    overlaid_paths: &[String],
 ) -> String {
+    let overlay_suffix = if overlaid_paths.is_empty() {
+        String::new()
+    } else {
+        format!(" [overlay: {}]", overlaid_paths.join(", "))
+    };
+    if let Some(reason) = inconclusive_reason {
+        let base = match run_ms {
+            Some(ms) => format!("{result} ({reason}, {})", crate::gate_budget::duration(ms)),
+            None => format!("{result} ({reason})"),
+        };
+        return format!("{base}{overlay_suffix}");
+    }
     if let Some(failure) = timeout_failure {
-        return match failure {
+        let base = match failure {
             crate::status::ProbeTimeoutFailure::TimedOut => match run_ms {
                 Some(ms) => format!(
                     "{result} (timed out, ran {})",
@@ -2815,8 +2858,9 @@ fn probe_phase_detail(
                 )
             }
         };
+        return format!("{base}{overlay_suffix}");
     }
-    match budget {
+    let base = match budget {
         Some(judgement) => match judgement.verdict {
             crate::gate_budget::BudgetVerdict::OverBudget => {
                 let ran = judgement
@@ -2856,7 +2900,8 @@ fn probe_phase_detail(
             Some(ms) => format!("{result} ({})", crate::gate_budget::duration(ms)),
             None => result.to_string(),
         },
-    }
+    };
+    format!("{base}{overlay_suffix}")
 }
 
 fn probe_budget_failure(
@@ -2948,6 +2993,36 @@ fn probe_blocker_line(
         {
             specific_issues.push(reason);
         }
+    }
+    if let Some(reason) = probe.baseline_inconclusive_reason.as_deref() {
+        let explanation = match reason {
+            "zero-tests" => format!(
+                "baseline inconclusive (zero-tests) at `{}` (no tests ran at base; overlay the \
+                 test file with `arc brief {change_id} --probe-overlay {}=<test-path> \
+                 --cause-note <reason>` or use a behavioral probe that runs against base)",
+                probe.baseline_revision, probe.name
+            ),
+            "base-compile-error" => format!(
+                "baseline inconclusive (base-compile-error) at `{}` (overlaid test failed to \
+                 compile or import against base; use a behavioral probe that compiles and runs \
+                 against base)",
+                probe.baseline_revision
+            ),
+            other => format!(
+                "baseline inconclusive ({other}) at `{}` (does not prove discrimination)",
+                probe.baseline_revision
+            ),
+        };
+        let mut parts = vec![explanation];
+        if probe.final_result != "pass" && !final_killed {
+            parts.push(format!(
+                "needs {} at `{}`",
+                if capitalized { "Pass" } else { "pass" },
+                probe.final_revision
+            ));
+        }
+        parts.extend(specific_issues);
+        return format!("{label} `{}`: {}", probe.name, parts.join("; "));
     }
     if probe.baseline_result == "pass" && !baseline_killed {
         let mut parts = vec![format!(
@@ -3403,18 +3478,26 @@ pub(crate) fn event_kind_summary(payload: &Payload) -> (&'static str, String) {
             probe,
             result,
             ..
-        } => (
-            "verification-recorded",
-            format!(
-                "{} {}",
-                probe
-                    .as_ref()
-                    .map(|probe| format!("probe:{}:{:?}", probe.name, probe.phase))
-                    .or_else(|| gate.clone())
-                    .unwrap_or_else(|| "-".into()),
-                result.as_str()
-            ),
-        ),
+        } => {
+            let outcome = match probe
+                .as_ref()
+                .and_then(|p| p.inconclusive_reason.as_deref())
+            {
+                Some(reason) => format!("inconclusive ({reason})"),
+                None => result.as_str().to_string(),
+            };
+            (
+                "verification-recorded",
+                format!(
+                    "{} {outcome}",
+                    probe
+                        .as_ref()
+                        .map(|probe| format!("probe:{}:{:?}", probe.name, probe.phase))
+                        .or_else(|| gate.clone())
+                        .unwrap_or_else(|| "-".into()),
+                ),
+            )
+        }
         Payload::PostIntegrationVerificationRecorded {
             gate,
             command,

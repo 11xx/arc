@@ -441,6 +441,19 @@ pub struct ProbeStatus {
     /// Canonical progress-series items (`<series-file>:<item>`) this probe covers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<String>,
+    /// Repo-relative head files declared on the probe to overlay onto base
+    /// during baseline execution. Additive in `arc-status/27`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_paths: Vec<String>,
+    /// Repo-relative paths actually overlaid from head onto the baseline
+    /// scratch checkout for the latest baseline run. Additive in `arc-status/27`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline_overlaid_paths: Vec<String>,
+    /// Why the latest baseline run was recorded as inconclusive (`zero-tests`
+    /// or `base-compile-error`), preventing discrimination. Additive in
+    /// `arc-status/27`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_inconclusive_reason: Option<String>,
     #[serde(skip)]
     pub declared_budget_ms: Option<u64>,
     #[serde(skip)]
@@ -4098,14 +4111,27 @@ fn build_report(
                                 bounds.timeout_seconds,
                             )
                         });
+                        let baseline_overlaid_paths = baseline
+                            .and_then(|entry| entry.probe.as_ref())
+                            .map(|p| p.overlaid_paths.clone())
+                            .unwrap_or_default();
+                        let baseline_inconclusive_reason = baseline.and_then(|entry| {
+                            entry
+                                .probe
+                                .as_ref()
+                                .and_then(|p| p.inconclusive_reason.clone())
+                        });
+                        let baseline_result = if baseline_inconclusive_reason.is_some() {
+                            "inconclusive".to_string()
+                        } else {
+                            verification_result_label(baseline.map(|entry| entry.result))
+                        };
                         ProbeStatus {
                             name: probe.name.clone(),
                             command: probe.command.clone(),
                             brief_version,
                             baseline_revision: baseline_revision.to_owned(),
-                            baseline_result: verification_result_label(
-                                baseline.map(|entry| entry.result),
-                            ),
+                            baseline_result,
                             baseline_attested: baseline.is_some_and(|entry| entry.attested),
                             final_revision: patchset.head.clone(),
                             final_result: verification_result_label(
@@ -4117,6 +4143,7 @@ fn build_report(
                             // so an undischargeable probe is never green.
                             discriminating_at_head: !undischargeable
                                 && baseline.is_some_and(|entry| entry.result == VerifyResult::Fail)
+                                && baseline_inconclusive_reason.is_none()
                                 && baseline_timeout_failure.is_none()
                                 && baseline_budget_ok
                                 && final_evidence
@@ -4132,6 +4159,9 @@ fn build_report(
                             final_run_ms: final_evidence.and_then(|entry| entry.timing.run_ms),
                             final_budget,
                             items: probe.items.clone(),
+                            overlay_paths: probe.overlay_paths.clone(),
+                            baseline_overlaid_paths,
+                            baseline_inconclusive_reason,
                             declared_budget_ms: probe.budget_ms,
                             declared_timeout_seconds: probe.timeout_seconds,
                             baseline_timeout_failure,

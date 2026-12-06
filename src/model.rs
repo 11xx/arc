@@ -159,6 +159,45 @@ pub struct AcceptanceProbe {
     pub timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_paths: Vec<String>,
+}
+
+/// Validate a repository-relative normalized file path for acceptance-probe
+/// baseline overlay.
+///
+/// Rejects empty entries, leading or trailing `/`, empty segments (`//`), `.`
+/// or `..` segments, backslashes, NUL/newline characters, and `.git` paths.
+pub fn validate_overlay_path(raw: &str) -> anyhow::Result<String> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        anyhow::bail!("probe overlay path cannot be empty");
+    }
+    if raw.contains(['\0', '\n', '\r']) {
+        anyhow::bail!("probe overlay path {raw:?} contains invalid control characters");
+    }
+    if raw.contains('\\') {
+        anyhow::bail!("probe overlay path {raw:?} cannot contain backslashes; use `/` separators");
+    }
+    if raw.starts_with('/') {
+        anyhow::bail!(
+            "probe overlay path {raw:?} must be repo-relative (leading `/` is not allowed)"
+        );
+    }
+    if raw.ends_with('/') {
+        anyhow::bail!("probe overlay path {raw:?} must name a file, not a directory");
+    }
+    for (index, segment) in raw.split('/').enumerate() {
+        if segment.is_empty() {
+            anyhow::bail!("probe overlay path {raw:?} cannot contain empty path segments (`//`)");
+        }
+        if segment == "." || segment == ".." {
+            anyhow::bail!("probe overlay path {raw:?} cannot contain `.` or `..` segments");
+        }
+        if index == 0 && segment == ".git" {
+            anyhow::bail!("probe overlay path {raw:?} cannot target `.git`");
+        }
+    }
+    Ok(raw.to_string())
 }
 
 /// Format a canonical `<series-file>:<item>` probe item reference for human
@@ -195,6 +234,9 @@ impl AcceptanceProbe {
                 .collect::<Vec<_>>()
                 .join(", ");
             parts.push(format!("for {formatted}"));
+        }
+        if !self.overlay_paths.is_empty() {
+            parts.push(format!("overlay {}", self.overlay_paths.join(", ")));
         }
         if parts.is_empty() {
             String::new()
@@ -4929,6 +4971,10 @@ pub struct ProbeEvidenceRef {
     pub brief_event_id: String,
     pub name: String,
     pub phase: ProbePhase,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlaid_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inconclusive_reason: Option<String>,
 }
 
 /// The environment a verification ran in, as its gate's declared probe

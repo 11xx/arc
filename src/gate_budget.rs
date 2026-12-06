@@ -109,6 +109,9 @@ pub fn merge_probes(
         let current = into.get_or_insert_with(crate::gates::ProbeDefaults::default);
         current.budget = minimum(current.budget, other.budget);
         current.timeout = minimum(current.timeout, other.timeout);
+        current.test_paths.extend(other.test_paths);
+        current.test_paths.sort();
+        current.test_paths.dedup();
         current.budget_sources.extend(other.budget_sources);
         current
             .budget_sources

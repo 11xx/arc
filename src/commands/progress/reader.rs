@@ -683,7 +683,13 @@ impl Ledger {
                 let baseline = latest_for(crate::model::ProbePhase::Baseline, baseline_revision);
                 let final_ev = latest_for(crate::model::ProbePhase::Final, &patchset.head);
                 baseline.is_some_and(|entry| {
-                    entry.result == crate::model::VerifyResult::Fail && entry_ok(probe, entry)
+                    entry.result == crate::model::VerifyResult::Fail
+                        && entry
+                            .probe
+                            .as_ref()
+                            .and_then(|p| p.inconclusive_reason.as_deref())
+                            .is_none()
+                        && entry_ok(probe, entry)
                 }) && final_ev.is_some_and(|entry| {
                     entry.result == crate::model::VerifyResult::Pass && entry_ok(probe, entry)
                 })

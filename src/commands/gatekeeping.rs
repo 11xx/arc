@@ -577,18 +577,48 @@ fn verify_with_landing(
         };
         let falsification =
             resolve_falsification(&store, &change_id, None, &declaration.command, falsified_by)?;
-        let scratch = match baseline_base {
-            Some(base) if !attest && gitio::fresh_read(|| gitio::head(&run_ctx.cwd))? != base => {
-                Some(create_baseline_checkout(
-                    ctx,
-                    &st.slug,
-                    base,
-                    &probe_name,
-                    version,
-                )?)
-            }
-            _ => None,
+        let invoking_head = if baseline_base.is_some() && !attest {
+            Some(gitio::fresh_read(|| gitio::head(&run_ctx.cwd))?)
+        } else {
+            None
         };
+        let prepared_overlays = match (baseline_base, invoking_head.as_deref()) {
+            (Some(base), Some(head)) if head == base => {
+                if !declaration.overlay_paths.is_empty() {
+                    bail!(
+                        "probe {:?} declares overlay_paths, which requires running baseline from \
+                         a commit other than the brief's base {} (switch to the change branch so \
+                         arc can overlay HEAD's files onto a clean scratch checkout of base)",
+                        declaration.name,
+                        render::short_sha(base)
+                    );
+                }
+                Vec::new()
+            }
+            (Some(base), Some(head)) => prepare_baseline_overlays(
+                &run_ctx.cwd,
+                declaration,
+                declared
+                    .as_ref()
+                    .and_then(|d| d.gates.probes.as_ref())
+                    .map(|p| p.test_paths.as_slice())
+                    .unwrap_or(&[]),
+                base,
+                head,
+            )?,
+            _ => Vec::new(),
+        };
+        let overlaid_paths: Vec<String> = prepared_overlays
+            .iter()
+            .map(|(path, _, _)| path.clone())
+            .collect();
+        let scratch =
+            match (baseline_base, invoking_head.as_deref()) {
+                (Some(base), Some(head)) if !attest && head != base => Some(
+                    create_baseline_checkout(ctx, &st.slug, base, &probe_name, version)?,
+                ),
+                _ => None,
+            };
         let command_cwd = scratch.as_deref().unwrap_or(&run_ctx.cwd);
         let probe_bounds = declared
             .as_ref()
@@ -605,6 +635,8 @@ fn verify_with_landing(
             brief_event_id: brief.event_id.clone(),
             name: declaration.name.clone(),
             phase,
+            overlaid_paths: overlaid_paths.clone(),
+            inconclusive_reason: None,
         };
         let probe_work_declaration = crate::gate_work::probe_declaration_identity(
             &probe_ref,
@@ -612,37 +644,50 @@ fn verify_with_landing(
             probe_bounds.timeout_seconds,
             confinement.as_ref(),
         );
-        let result = record_verification_outcome_at(
-            ctx,
-            command_cwd,
-            &store,
-            &change_id,
-            VerificationInput {
-                work_declaration: Some(probe_work_declaration),
-                confine: confinement.clone(),
-                timings: None,
-                declaration: None,
-                budget: probe_budget,
-                exclusive: None,
-                env: Default::default(),
-                preparation_ms: 0,
-                run_id: None,
-                probe: Some(probe_ref),
-                gate: None,
-                command: declaration.command.clone(),
-                timeout_seconds: probe_bounds.timeout_seconds,
-                attested_result,
-                tested_revision,
-                execution_host,
-                runner,
-                environment_identity: None,
-                note,
-                falsification,
-                against_target: None,
-                target_revision: None,
-                landing: None,
-            },
-        );
+        let result = (|| -> Result<RecordedOutcome> {
+            if let Some(scratch_path) = scratch.as_deref() {
+                if !prepared_overlays.is_empty() {
+                    apply_baseline_overlays(scratch_path, &prepared_overlays)?;
+                    println!(
+                        "overlay: {} (from {} onto base {})",
+                        overlaid_paths.join(", "),
+                        render::short_sha(invoking_head.as_deref().unwrap_or_default()),
+                        render::short_sha(baseline_base.unwrap_or_default()),
+                    );
+                }
+            }
+            record_verification_outcome_at(
+                ctx,
+                command_cwd,
+                &store,
+                &change_id,
+                VerificationInput {
+                    work_declaration: Some(probe_work_declaration),
+                    confine: confinement.clone(),
+                    timings: None,
+                    declaration: None,
+                    budget: probe_budget,
+                    exclusive: None,
+                    env: Default::default(),
+                    preparation_ms: 0,
+                    run_id: None,
+                    probe: Some(probe_ref),
+                    gate: None,
+                    command: declaration.command.clone(),
+                    timeout_seconds: probe_bounds.timeout_seconds,
+                    attested_result,
+                    tested_revision,
+                    execution_host,
+                    runner,
+                    environment_identity: None,
+                    note,
+                    falsification,
+                    against_target: None,
+                    target_revision: None,
+                    landing: None,
+                },
+            )
+        })();
         if let Some(path) = scratch {
             if let Err(error) = gitio::remove_worktree(&ctx.cwd, &path, true) {
                 eprintln!(
@@ -681,23 +726,60 @@ fn verify_with_landing(
                 }
             }
         }
-        if phase == ProbePhase::Baseline
-            && outcome.result == VerifyResult::Pass
-            && timeout_failure.is_none()
-        {
-            println!(
-                "probe {}: baseline passed at {} (cannot discriminate this change; standing \
-                 regression suites belong in `arc verify --command` or `.arc/gates.toml`)",
-                declaration.name,
-                render::short_sha(baseline_base.unwrap_or_default()),
-            );
-            println!(
-                "withdraw with: arc brief {change_id} --withdraw-probe {} --cause-note <reason>",
-                declaration.name,
-            );
+        if phase == ProbePhase::Baseline {
+            if let Some(reason) = outcome.inconclusive_reason.as_deref() {
+                let base_short = render::short_sha(baseline_base.unwrap_or_default());
+                match reason {
+                    "zero-tests" => {
+                        println!(
+                            "probe {}: baseline inconclusive (zero-tests) at {base_short} — \
+                             no tests ran at base, so this run does not prove discrimination",
+                            declaration.name,
+                        );
+                        println!(
+                            "fix: overlay the test file with `arc brief {change_id} --probe-overlay {}=<test-path> --cause-note <reason>`, \
+                             or use a behavioral probe that runs against base",
+                            declaration.name,
+                        );
+                    }
+                    "base-compile-error" => {
+                        println!(
+                            "probe {}: baseline inconclusive (base-compile-error) at {base_short} — \
+                             overlaid test failed to compile or import against base, so this run does not prove discrimination",
+                            declaration.name,
+                        );
+                        println!(
+                            "fix: use a behavioral probe that compiles and runs against base \
+                             (without depending on symbols introduced by this change)"
+                        );
+                    }
+                    other => {
+                        println!(
+                            "probe {}: baseline inconclusive ({other}) at {base_short} — \
+                             this run does not prove discrimination",
+                            declaration.name,
+                        );
+                    }
+                }
+            } else if outcome.result == VerifyResult::Pass && timeout_failure.is_none() {
+                println!(
+                    "probe {}: baseline passed at {} (cannot discriminate this change; standing \
+                     regression suites belong in `arc verify --command` or `.arc/gates.toml`)",
+                    declaration.name,
+                    render::short_sha(baseline_base.unwrap_or_default()),
+                );
+                println!(
+                    "withdraw with: arc brief {change_id} --withdraw-probe {} --cause-note <reason>",
+                    declaration.name,
+                );
+            }
         }
         return Ok(
-            if outcome.result == expected && timeout_failure.is_none() && outcome.budget_accepted {
+            if outcome.result == expected
+                && outcome.inconclusive_reason.is_none()
+                && timeout_failure.is_none()
+                && outcome.budget_accepted
+            {
                 0
             } else {
                 1
@@ -5140,6 +5222,332 @@ git worktree remove --force {quoted_path}",
     Ok(path)
 }
 
+/// Resolve the HEAD blobs to overlay onto a baseline scratch checkout.
+///
+/// Explicit `overlay_paths` on the probe take precedence and refuse cleanly if
+/// any declared path is absent or non-regular at `head`. When the probe
+/// declares no explicit `overlay_paths` and `[probes].test_paths` globs are
+/// configured, changed paths between `base` and `head` matching those globs
+/// that exist as regular files at `head` are overlaid.
+fn prepare_baseline_overlays(
+    cwd: &Path,
+    declaration: &crate::model::AcceptanceProbe,
+    test_paths: &[String],
+    base: &str,
+    head: &str,
+) -> Result<Vec<(String, u32, Vec<u8>)>> {
+    let mut prepared = Vec::new();
+    if !declaration.overlay_paths.is_empty() {
+        for raw_path in &declaration.overlay_paths {
+            let path = crate::model::validate_overlay_path(raw_path)?;
+            let Some((mode, bytes)) = gitio::regular_blob_bytes(cwd, head, &path)? else {
+                bail!(
+                    "overlay path {path:?} for probe {:?} does not exist at HEAD {}",
+                    declaration.name,
+                    render::short_sha(head)
+                );
+            };
+            prepared.push((path, mode, bytes));
+        }
+        return Ok(prepared);
+    }
+    if test_paths.is_empty() {
+        return Ok(prepared);
+    }
+    let mut matched: Vec<String> = gitio::changed_paths(cwd, base, head)?
+        .into_iter()
+        .filter(|path| {
+            test_paths
+                .iter()
+                .any(|pattern| crate::policy::glob_match(pattern, path))
+        })
+        .collect();
+    matched.sort();
+    matched.dedup();
+    for raw_path in matched {
+        let Ok(path) = crate::model::validate_overlay_path(&raw_path) else {
+            continue;
+        };
+        if let Ok(Some((mode, bytes))) = gitio::regular_blob_bytes(cwd, head, &path) {
+            prepared.push((path, mode, bytes));
+        }
+    }
+    Ok(prepared)
+}
+
+/// Write prepared HEAD blobs into the detached baseline scratch checkout,
+/// creating parent directories as needed and never following symlinks outside
+/// the scratch directory.
+fn apply_baseline_overlays(scratch_path: &Path, overlays: &[(String, u32, Vec<u8>)]) -> Result<()> {
+    for (rel_path, mode, bytes) in overlays {
+        let mut cursor = scratch_path.to_path_buf();
+        let segments: Vec<&str> = rel_path.split('/').collect();
+        for segment in &segments[..segments.len().saturating_sub(1)] {
+            cursor.push(segment);
+            if let Ok(meta) = std::fs::symlink_metadata(&cursor) {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "cannot overlay {rel_path:?}: ancestor {} in scratch checkout is a symlink",
+                        cursor.display()
+                    );
+                }
+            }
+        }
+        let target = scratch_path.join(rel_path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "cannot create overlay parent directory {}",
+                    parent.display()
+                )
+            })?;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                std::fs::remove_file(&target).with_context(|| {
+                    format!(
+                        "cannot replace symlink at overlay target {}",
+                        target.display()
+                    )
+                })?;
+            }
+        }
+        std::fs::write(&target, bytes)
+            .with_context(|| format!("cannot write overlaid file {}", target.display()))?;
+        #[cfg(unix)]
+        if *mode == 0o100755 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("cannot set executable mode on {}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Read combined stdout/stderr captured for a run (bounded to 512 KiB plus any
+/// trailing bytes from `output_tail`), falling back to `output_tail` when no
+/// artifact file is present.
+fn read_captured_output(
+    output_root: &Path,
+    artifact: Option<&crate::verification_output::OutputArtifact>,
+    output_tail: Option<&str>,
+) -> String {
+    const MAX_INSPECT_BYTES: usize = 512 * 1024;
+    if let Some(rel) = artifact.and_then(|a| a.path.as_deref()) {
+        let path = output_root.join(rel);
+        if let Ok(file) = std::fs::File::open(&path) {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if file
+                .take(MAX_INSPECT_BYTES as u64)
+                .read_to_end(&mut buf)
+                .is_ok()
+            {
+                let mut text = String::from_utf8_lossy(&buf).into_owned();
+                if let Some(tail) = output_tail {
+                    if buf.len() == MAX_INSPECT_BYTES {
+                        text.push('\n');
+                        text.push_str(tail);
+                    }
+                }
+                return text;
+            }
+        }
+    }
+    output_tail.unwrap_or_default().to_string()
+}
+
+/// Inspect baseline probe output to guard against non-discriminating runs:
+/// - `base-compile-error`: when an overlay is active and the baseline fails to
+///   compile or import against base without executing a failing test assertion.
+/// - `zero-tests`: when test-runner output shows zero tests executed and no
+///   positive evidence of any executed test.
+///
+/// Custom shell probes without runner markers return `None`, and runs with
+/// positive failing test evidence return `None` so genuine failures discharge.
+fn classify_baseline_inconclusive(
+    output: &str,
+    result: VerifyResult,
+    overlay_active: bool,
+) -> Option<&'static str> {
+    if output.is_empty() {
+        return None;
+    }
+    let clean = strip_ansi(output);
+    if overlay_active
+        && result == VerifyResult::Fail
+        && !has_failing_test_evidence(&clean)
+        && has_compile_or_import_error(&clean)
+    {
+        return Some("base-compile-error");
+    }
+    if !has_executed_test_evidence(&clean) && has_zero_tests_marker(&clean) {
+        return Some("zero-tests");
+    }
+    None
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// True when `suffix` appears in `line` immediately preceded by a positive
+/// decimal integer (`>= 1`) bounded on the left by start-of-string or a
+/// non-alphanumeric separator.
+fn has_positive_count_before(line: &str, suffix: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = line[offset..].find(suffix) {
+        let abs = offset + pos;
+        let mut start = abs;
+        while start > 0 && bytes[start - 1].is_ascii_digit() {
+            start -= 1;
+        }
+        if start < abs {
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            if left_ok {
+                if let Ok(value) = line[start..abs].parse::<u64>() {
+                    if value > 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        offset = abs + suffix.len();
+    }
+    false
+}
+
+fn has_failing_test_evidence(clean: &str) -> bool {
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("test ") && lower.ends_with("... failed") {
+            return true;
+        }
+        if lower.contains("test result: failed") && has_positive_count_before(&lower, " failed") {
+            return true;
+        }
+        if trimmed.starts_with("FAIL [") || trimmed.starts_with("--- FAIL:") {
+            return true;
+        }
+        if trimmed.starts_with("FAILED ") && trimmed.contains("::") {
+            return true;
+        }
+        if lower.contains(" failed")
+            && (lower.contains(" in ") || lower.contains(" passed") || lower.contains("===="))
+            && has_positive_count_before(&lower, " failed")
+        {
+            return true;
+        }
+        if lower.starts_with("tests:") && has_positive_count_before(&lower, " failed") {
+            return true;
+        }
+        if has_positive_count_before(&lower, " failing") {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_executed_test_evidence(clean: &str) -> bool {
+    if has_failing_test_evidence(clean) {
+        return true;
+    }
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("running ") && has_positive_count_before(&lower, " test") {
+            return true;
+        }
+        if lower.contains("test result:")
+            && (has_positive_count_before(&lower, " passed")
+                || has_positive_count_before(&lower, " failed"))
+        {
+            return true;
+        }
+        if lower.starts_with("test ") && lower.ends_with("... ok") {
+            return true;
+        }
+        if trimmed.starts_with("=== RUN ")
+            || trimmed.starts_with("--- PASS:")
+            || trimmed.starts_with("PASS [")
+        {
+            return true;
+        }
+        if has_positive_count_before(&lower, " tests run")
+            || has_positive_count_before(&lower, " test run")
+        {
+            return true;
+        }
+        if trimmed.starts_with("PASSED ") && trimmed.contains("::") {
+            return true;
+        }
+        if lower.contains(" passed")
+            && (lower.contains(" in ") || lower.contains("===="))
+            && has_positive_count_before(&lower, " passed")
+        {
+            return true;
+        }
+        if lower.starts_with("tests:") && has_positive_count_before(&lower, " passed") {
+            return true;
+        }
+        if has_positive_count_before(&lower, " passing") {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_zero_tests_marker(clean: &str) -> bool {
+    let lower = clean.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "running 0 tests",
+        "0 passed; 0 failed",
+        "error: no test target named",
+        "collected 0 items",
+        "no tests ran",
+        "/ 0 selected",
+        "[no test files]",
+        "no tests to run",
+        "no tests found",
+        "no test files found",
+        "0 tests run",
+        "0 tests executed",
+        "matched no tests",
+        "no tests matched",
+        "no tests were run",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn has_compile_or_import_error(clean: &str) -> bool {
+    let lower = clean.to_ascii_lowercase();
+    clean.contains("error[E0")
+        || lower.contains("could not compile")
+        || clean.contains("ImportError")
+        || clean.contains("ModuleNotFoundError")
+        || clean.contains("TS23")
+        || clean.contains("Cannot find module")
+        || clean.contains("ERR_MODULE_NOT_FOUND")
+        || lower.contains("[build failed]")
+        || clean.contains("undefined:")
+}
+
 fn attach_work_reference(
     references: &mut crate::gate_work::References,
     store: &Store,
@@ -5183,6 +5591,7 @@ struct RecordedOutcome {
     budget_accepted: bool,
     timed_out: bool,
     run_ms: Option<u64>,
+    inconclusive_reason: Option<String>,
 }
 
 fn record_verification(
@@ -5299,12 +5708,17 @@ fn record_verification_outcome_at(
     let result = completed.result;
     let timed_out = completed.timed_out;
     let run_ms = completed.timing.run_ms;
+    let inconclusive_reason = completed
+        .probe
+        .as_ref()
+        .and_then(|probe| probe.inconclusive_reason.clone());
     append_verifications(ctx, store, change_id, vec![completed])?;
     Ok(RecordedOutcome {
         result,
         budget_accepted: accepted,
         timed_out,
         run_ms,
+        inconclusive_reason,
     })
 }
 
@@ -5330,7 +5744,7 @@ fn execute_verification(
         env,
         preparation_ms,
         run_id,
-        probe,
+        mut probe,
         gate,
         command,
         timeout_seconds,
@@ -5393,11 +5807,30 @@ fn execute_verification(
                 if let Ok(raw) = std::env::var("ARC_TEST_COMMAND_PREPARE_MS") {
                     timing.prepare_ms = Some(raw.parse().context("invalid test prepare_ms")?);
                 }
-                let result = VerifyResult::observed(
+                let mut result = VerifyResult::observed(
                     observed.status.success(),
                     observed.status.code(),
                     observed.timed_out,
                 );
+                if !observed.timed_out && result != VerifyResult::NotAdmitted {
+                    if let Some(probe_ref) = probe.as_mut() {
+                        if probe_ref.phase == ProbePhase::Baseline {
+                            let full_output = read_captured_output(
+                                output_root,
+                                observed.output_artifact.as_ref(),
+                                observed.output_tail.as_deref(),
+                            );
+                            if let Some(reason) = classify_baseline_inconclusive(
+                                &full_output,
+                                result,
+                                !probe_ref.overlaid_paths.is_empty(),
+                            ) {
+                                result = VerifyResult::NotAdmitted;
+                                probe_ref.inconclusive_reason = Some(reason.to_string());
+                            }
+                        }
+                    }
+                }
                 let exit_code =
                     (!observed.admission_expired).then(|| observed.status.code().unwrap_or(-1));
                 (
@@ -5523,6 +5956,10 @@ fn record_verifications(
         let result = item.result;
         let revision = item.revision.clone();
         let attested = item.attested;
+        let inconclusive_reason = item
+            .probe
+            .as_ref()
+            .and_then(|probe| probe.inconclusive_reason.clone());
         let budget_applies_to_outcome = !item.timed_out
             && match &item.probe {
                 Some(probe) if probe.phase == ProbePhase::Baseline => result == VerifyResult::Fail,
@@ -5758,16 +6195,20 @@ fn record_verifications(
             println!("gate: {gate} (declared by {declared_by})");
         }
         let marker = if attested { " (attested)" } else { "" };
-        println!("verification: {result:?}{marker}{budget_marker} at {revision}");
-        if result == VerifyResult::NotAdmitted {
-            if item.exit_code.is_none() && !attested {
-                println!("not admitted: exclusive admission expired before any check ran; rerun the gate");
-            } else {
-                println!(
-                    "not admitted: the command exited {} before any check ran, so nothing was \
-                     evaluated; rerun the gate",
-                    crate::model::NOT_ADMITTED_EXIT
-                );
+        if let Some(reason) = inconclusive_reason.as_deref() {
+            println!("verification: Inconclusive ({reason}){marker}{budget_marker} at {revision}");
+        } else {
+            println!("verification: {result:?}{marker}{budget_marker} at {revision}");
+            if result == VerifyResult::NotAdmitted {
+                if item.exit_code.is_none() && !attested {
+                    println!("not admitted: exclusive admission expired before any check ran; rerun the gate");
+                } else {
+                    println!(
+                        "not admitted: the command exited {} before any check ran, so nothing was \
+                         evaluated; rerun the gate",
+                        crate::model::NOT_ADMITTED_EXIT
+                    );
+                }
             }
         }
         println!("event: {}", ev.event_id);
@@ -10206,5 +10647,106 @@ mod pipe_deadline_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn baseline_inconclusive_classifier_handles_runners_overlays_and_custom_probes() {
+        // Custom shell probes without runner markers are never misclassified.
+        assert_eq!(
+            classify_baseline_inconclusive("", VerifyResult::Fail, false),
+            None
+        );
+        assert_eq!(
+            classify_baseline_inconclusive(
+                "expected file feature.txt to exist\n",
+                VerifyResult::Fail,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            classify_baseline_inconclusive("expected 42, got 0\n", VerifyResult::Fail, true),
+            None
+        );
+
+        // Zero-test outcomes across runners (with or without ANSI codes).
+        for sample in [
+                "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out\n",
+                "\x1b[1mrunning 0 tests\x1b[0m\n",
+                "error: no test target named `new_test`\n",
+                "collected 0 items\nno tests ran in 0.01s\n",
+                "collected 8 items / 8 deselected / 0 selected\nno tests ran in 0.02s\n",
+                "?   \tgithub.com/org/pkg\t[no test files]\n",
+                "testing: warning: no tests to run\nPASS\n",
+                "No tests found, exiting with code 1\n",
+                "Summary [0.01s] 0 tests run: 0 passed, 0 skipped\n",
+                "matched no tests\n",
+            ] {
+                assert_eq!(
+                    classify_baseline_inconclusive(sample, VerifyResult::Fail, false),
+                    Some("zero-tests"),
+                    "sample failed to classify as zero-tests: {sample:?}"
+                );
+                assert_eq!(
+                    classify_baseline_inconclusive(sample, VerifyResult::Pass, false),
+                    Some("zero-tests"),
+                    "passing zero-test sample failed to classify as zero-tests: {sample:?}"
+                );
+            }
+
+        // Multi-target cargo test with 0 tests in lib and 1 genuine failing test in integration
+        // binary must NOT false-positive as zero-tests.
+        let multi_target_fail = "\
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out
+
+running 1 test
+test new_regression ... FAILED
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+";
+        assert_eq!(
+            classify_baseline_inconclusive(multi_target_fail, VerifyResult::Fail, true),
+            None
+        );
+
+        // Compile/import failures under active overlay classify as base-compile-error.
+        for sample in [
+                "\x1b[31merror[E0425]\x1b[0m: cannot find function `new_api`\nerror: could not compile `demo` (test \"new_test\")\n",
+                "ERROR collecting tests/test_new.py\nImportError: cannot import name 'new_api'\nno tests ran in 0.05s\n",
+                "ModuleNotFoundError: No module named 'new_mod'\n",
+                "src/new.test.ts(4,10): error TS2305: Module has no exported member 'newApi'.\n",
+                "Cannot find module './new_api'\n",
+                "# pkg [pkg.test]\n./new_test.go:12:5: undefined: NewApi\nFAIL\tpkg [build failed]\n",
+            ] {
+                assert_eq!(
+                    classify_baseline_inconclusive(sample, VerifyResult::Fail, true),
+                    Some("base-compile-error"),
+                    "overlaid compile error failed to classify: {sample:?}"
+                );
+            }
+
+        // Compile markers without overlay do NOT classify as base-compile-error.
+        assert_eq!(
+            classify_baseline_inconclusive(
+                "error[E0425]: cannot find value\nerror: could not compile `demo`\n",
+                VerifyResult::Fail,
+                false
+            ),
+            None
+        );
+
+        // Overlaid test that actually runs and fails an assertion mentioning an error code
+        // counts as genuine Fail, not base-compile-error.
+        let assertion_mentions_error = "\
+running 1 test
+test checks_error_code ... FAILED
+assertion failed: output did not contain error[E0425]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+";
+        assert_eq!(
+            classify_baseline_inconclusive(assertion_mentions_error, VerifyResult::Fail, true),
+            None
+        );
     }
 }

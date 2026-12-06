@@ -1009,8 +1009,10 @@ enum Cmd {
         /// `make test`, full test suites) as probes — run them as declared
         /// gates (`.arc/gates.toml`) or via `arc verify --command`. Entries
         /// require `name` and `command` and accept optional `budget` /
-        /// `budget_ms`, `timeout` / `timeout_seconds`, and `items`
-        /// (`["<series>:<item>", ...]` in this project's journal). Replaces the
+        /// `budget_ms`, `timeout` / `timeout_seconds`, `items`
+        /// (`["<series>:<item>", ...]` in this project's journal), and
+        /// `overlay_paths` (`["<repo-relative-path>", ...]`, head files to
+        /// overlay onto the base checkout during baseline runs). Replaces the
         /// complete probe array; without a body or scaffold, preserves the
         /// preceding contract
         #[arg(long)]
@@ -1052,6 +1054,19 @@ enum Cmd {
             value_name = "[PROBE=]SERIES:ITEM"
         )]
         probe_for: Vec<String>,
+        /// Overlay a repo-relative head test file onto the base checkout when
+        /// running a baseline probe (repeatable `[PROBE=]PATH`; omit `PROBE=`
+        /// when exactly one `--probe` is passed in the same call). Paths must
+        /// be normalized repo-relative files (no `..`, no leading `/`, no
+        /// empty entries, no duplicates). Mutually exclusive with
+        /// `--probes-json`. Without a body or scaffold, preserves the
+        /// preceding contract
+        #[arg(
+            long = "probe-overlay",
+            conflicts_with = "probes_json",
+            value_name = "[PROBE=]PATH"
+        )]
+        probe_overlay: Vec<String>,
         /// Earlier ledger fact that caused this version (repeatable):
         /// finding:<id>, verdict:<event> naming a changes-requested verdict,
         /// blocked-on:<event>, or forge:<observation>:<generation>, each on this change.
@@ -2457,6 +2472,13 @@ enum Cmd {
         /// Acceptance-probe evidence phase (defaults to final).
         /// Baseline commands run at the brief's base, in a detached scratch
         /// checkout under the configured worktrees directory when HEAD differs.
+        /// If the probe declares `overlay_paths` (or `.arc/gates.toml`
+        /// `[probes].test_paths` matches changed paths between base and HEAD),
+        /// arc overlays those HEAD blobs onto the scratch checkout before
+        /// running and records `overlaid_paths`. Baseline output is checked
+        /// for zero-test outcomes (`zero-tests`) and overlay compile/import
+        /// errors against base (`base-compile-error`), recording inconclusive
+        /// runs fail-closed so they never discharge discrimination.
         /// Relative directories resolve against the invoking checkout's root;
         /// creation, cleanup and printed commands use the same absolute path.
         /// The scratch checkout is removed after the run. Failed creation
@@ -7706,6 +7728,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             probe_budget,
             probe_timeout,
             probe_for,
+            probe_overlay,
             caused_by,
             cause_note,
             must_read,
@@ -7730,6 +7753,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 probe_budget,
                 probe_timeout,
                 probe_for,
+                probe_overlay,
                 caused_by,
                 cause_note,
                 must_read,

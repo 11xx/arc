@@ -82,8 +82,47 @@ pub struct ProbeDefaults {
     pub budget: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_timeout")]
     pub timeout: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_probe_test_paths")]
+    pub test_paths: Vec<String>,
     #[serde(skip)]
     pub budget_sources: Vec<crate::gate_budget::BudgetSource>,
+}
+
+fn deserialize_probe_test_paths<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    let mut seen = BTreeSet::new();
+    let mut paths = Vec::with_capacity(raw.len());
+    for entry in raw {
+        if entry.is_empty() || entry.trim().is_empty() {
+            return Err(D::Error::custom(
+                "probes.test_paths cannot contain empty entries",
+            ));
+        }
+        if entry.contains(['\0', '\n', '\r', '\\']) {
+            return Err(D::Error::custom(format!(
+                "probes.test_paths entry {entry:?} contains invalid characters"
+            )));
+        }
+        if entry.starts_with('/') {
+            return Err(D::Error::custom(format!(
+                "probes.test_paths entry {entry:?} must be repo-relative"
+            )));
+        }
+        if entry
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+        {
+            return Err(D::Error::custom(format!(
+                "probes.test_paths entry {entry:?} cannot contain `.` or `..` segments"
+            )));
+        }
+        if seen.insert(entry.clone()) {
+            paths.push(entry);
+        }
+    }
+    Ok(paths)
 }
 
 #[derive(Deserialize)]
@@ -1789,6 +1828,7 @@ mod tests {
             budget_ms: Some(4_000),
             timeout_seconds: Some(20),
             items: Vec::new(),
+            overlay_paths: Vec::new(),
         };
         let bounds = target.effective_probe_bounds(&looser_brief);
         assert_eq!(bounds.budget_ms, Some(1_000));
@@ -1804,6 +1844,7 @@ mod tests {
             budget_ms: Some(500),
             timeout_seconds: Some(5),
             items: Vec::new(),
+            overlay_paths: Vec::new(),
         };
         let bounds = target.effective_probe_bounds(&tighter_brief);
         assert_eq!(bounds.budget_ms, Some(500));
@@ -1831,6 +1872,24 @@ mod tests {
         assert_eq!(probes.budget, Some(2_000));
         assert_eq!(probes.timeout, Some(20));
         assert_eq!(probes.budget_sources.len(), 2);
+
+        // [probes] test_paths parses globs, rejects invalid entries, and merges across layers.
+        let with_globs =
+            declared("[probes]\ntest_paths = [\"tests/**\", \"*_test.go\", \"tests/**\"]\n");
+        assert_eq!(
+            with_globs.probes.as_ref().unwrap().test_paths,
+            vec!["tests/**".to_string(), "*_test.go".to_string()]
+        );
+        assert!(toml::from_str::<GatesFile>("[probes]\ntest_paths = [\"\"]\n").is_err());
+        assert!(toml::from_str::<GatesFile>("[probes]\ntest_paths = [\"/abs/**\"]\n").is_err());
+        assert!(toml::from_str::<GatesFile>("[probes]\ntest_paths = [\"../escape\"]\n").is_err());
+        let mut combined = declared("[probes]\ntest_paths = [\"tests/**\"]\n");
+        let extra = declared("[probes]\ntest_paths = [\"spec/**\", \"tests/**\"]\n");
+        combined.owe_also(extra, "target", "change");
+        assert_eq!(
+            combined.probes.as_ref().unwrap().test_paths,
+            vec!["spec/**".to_string(), "tests/**".to_string()]
+        );
     }
 }
 
