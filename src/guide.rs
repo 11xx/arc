@@ -7171,7 +7171,7 @@ SLOTS
   the project's build, as for path-stable storage.
 
 PROGRESS
-  `arc progress` answers "where does this series of work stand?" for whoever
+  `arc progress` (alias: `arc series`) answers "where does this series of work stand?" for whoever
   asks. Reports are pulled, never pushed: `status`, `check`, `catchup`,
   advisories and hooks never print series summaries; only opt-in
   `proof = required` items in active local series surface in readiness as
@@ -7336,10 +7336,11 @@ PROGRESS
   items), and `arc watch <series> --until item-ready|wave-done [--wave W]`
   waits on the workspace feed until a ready item or completed wave appears.
 
-  `arc progress` prints every series of this project that is not retired, in
-  full, one block per series; `arc progress <series>` narrows to one and
-  reads a retired series too. After the local blocks come any open journal
-  questions that wait on a person.
+  `arc progress` and `arc progress list` (`--plain`, `--json`, `--ready`)
+  print every non-retired series of this project in full, one block per
+  series; `arc progress <series>` narrows to one and reads a retired series
+  too. After the local blocks come any open journal questions waiting on a
+  person.
 
   One report prints in three forms. The default is a view for a person. A
   series is its title, a bar of twenty cells shared in proportion between
@@ -8795,7 +8796,11 @@ mod route_tests {
             {
                 continue;
             }
-            if let Some(child) = current.find_subcommand(word) {
+            if let Some(child) = current.find_subcommand(word).or_else(|| {
+                current
+                    .get_subcommands()
+                    .find(|sub| sub.get_all_aliases().any(|alias| alias == word))
+            }) {
                 current = child;
                 path.push(word);
                 if word == "guide" {

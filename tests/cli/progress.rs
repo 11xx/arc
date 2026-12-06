@@ -4819,3 +4819,112 @@ fn progress_add_from_tsv_refuses_empty_bad_headers_retired_series_and_flag_confl
     assert_eq!(items[0]["title"], "wave");
     assert_eq!(items[0]["wave"], "proof");
 }
+
+/// Claim: `arc progress list` lists active non-retired series with the same
+/// `--plain`, `--json`, and `--ready` flags as bare `arc progress`, preserving
+/// bare `arc progress` and `arc progress <SERIES>` reads, while `arc series`
+/// aliases `arc progress` (bare, `list`, `<SERIES>`, and subcommands) without
+/// enlarging root `--help`.
+#[test]
+fn progress_list_subcommand_and_hidden_series_alias() {
+    let repo = Repo::new();
+    let alpha = start(&repo, &repo.root, "alpha", &["Ready item", "Blocked item"]);
+    progress(&repo, &repo.root, &["depend", "alpha", "i2", "--on", "i1"]);
+    let beta = start(&repo, &repo.root, "beta", &["Retired item"]);
+    let conclusion =
+        write_journal_artifact(&repo, &repo.root, "conclusion", "beta-done", "# Done\n");
+    progress(&repo, &repo.root, &["retire", "beta", "--by", &conclusion]);
+
+    // `arc progress list` matches bare `arc progress` across terminal, plain, json, and ready views.
+    let bare = progress(&repo, &repo.root, &[]);
+    let listed = progress(&repo, &repo.root, &["list"]);
+    assert_eq!(listed, bare);
+    assert!(listed.contains("Ready item"), "{listed}");
+    assert!(!listed.contains("Retired item"), "{listed}");
+
+    let bare_plain = progress(&repo, &repo.root, &["--plain"]);
+    let listed_plain = progress(&repo, &repo.root, &["list", "--plain"]);
+    assert_eq!(listed_plain, bare_plain);
+    assert!(listed_plain.contains(&alpha), "{listed_plain}");
+    assert!(!listed_plain.contains(&beta), "{listed_plain}");
+
+    let bare_json = report(&repo, &repo.root, &[]);
+    let listed_json = report(&repo, &repo.root, &["list"]);
+    assert_eq!(listed_json, bare_json);
+    let active_files: Vec<&str> = listed_json["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(active_files, vec![alpha.as_str()]);
+
+    let bare_ready = progress(&repo, &repo.root, &["--ready"]);
+    let listed_ready = progress(&repo, &repo.root, &["list", "--ready"]);
+    assert_eq!(listed_ready, bare_ready);
+    assert!(listed_ready.contains("Ready item"), "{listed_ready}");
+    assert!(!listed_ready.contains("Blocked item"), "{listed_ready}");
+
+    let bare_ready_json = report(&repo, &repo.root, &["--ready"]);
+    let listed_ready_json = report(&repo, &repo.root, &["list", "--ready"]);
+    assert_eq!(listed_ready_json, bare_ready_json);
+
+    // Conflicting `--plain` and `--json` are refused on `list` as on bare `progress`.
+    repo.arc(&repo.root)
+        .args(["progress", "list", "--plain", "--json"])
+        .assert()
+        .failure();
+
+    // `arc progress <SERIES>` still reads a named series, including retired ones.
+    let retired_json = report(&repo, &repo.root, &[&beta]);
+    assert_eq!(series(&retired_json, &beta)["retired"]["by"], conclusion);
+
+    // `arc series` aliases `arc progress` for bare, `list`, `<SERIES>`, and write subcommands.
+    assert_eq!(stdout(repo.arc(&repo.root).arg("series")), bare);
+    assert_eq!(
+        stdout(repo.arc(&repo.root).args(["series", "list"])),
+        listed
+    );
+    assert_eq!(
+        stdout(repo.arc(&repo.root).args(["series", "list", "--plain"])),
+        listed_plain
+    );
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["series", "list", "--json"])),
+        listed_json
+    );
+    assert_eq!(
+        stdout(repo.arc(&repo.root).args(["series", "list", "--ready"])),
+        listed_ready
+    );
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["series", &beta, "--json"])),
+        retired_json
+    );
+
+    let added = stdout(
+        repo.arc(&repo.root)
+            .args(["series", "add", "alpha", "Added via alias"]),
+    );
+    assert_eq!(added.trim(), "added i3: Added via alias");
+    assert_eq!(stage(&repo, &alpha, "i3")["title"], "Added via alias");
+
+    // `series` stays hidden from root `--help` while `progress --help` and `guide progress` name both.
+    let root_help = stdout(repo.arc(&repo.root).arg("--help"));
+    assert!(
+        !root_help.contains("[alias: series]") && !root_help.contains("[aliases: series]"),
+        "{root_help}"
+    );
+    let progress_help = stdout(repo.arc(&repo.root).args(["progress", "--help"]));
+    assert!(
+        progress_help.contains("arc progress list"),
+        "{progress_help}"
+    );
+    assert!(progress_help.contains("arc series"), "{progress_help}");
+    let progress_guide = stdout(repo.arc(&repo.root).args(["guide", "progress"]));
+    assert!(
+        progress_guide.contains("arc progress list"),
+        "{progress_guide}"
+    );
+    assert!(progress_guide.contains("arc series"), "{progress_guide}");
+}

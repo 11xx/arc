@@ -3794,12 +3794,13 @@ enum Cmd {
     /// registered project's; `arc status` is the live reading. Multiple items
     /// may link to one change, and opt-in `proof = required` items block
     /// local readiness until covered by a discriminating brief probe. Without
-    /// an argument, every series not
-    /// retired, each in full, then each related series of another project in
-    /// compact form. The default is a view for a person, painted when
-    /// standard output is a terminal; `--plain` prints every recorded fact
-    /// as text and `--json` the versioned `arc-progress/1`. See
-    /// `arc guide progress`.
+    /// an argument, or with `arc progress list`, every series not retired is
+    /// printed in full, then each related series of another project in compact
+    /// form. Also available via the `arc series` alias. The default is a view
+    /// for a person, painted when standard output is a terminal; `--plain`
+    /// prints every recorded fact as text and `--json` the versioned
+    /// `arc-progress/1`. See `arc guide progress`.
+    #[command(alias = "series")]
     Progress(commands::progress::ProgressArgs),
 
     /// Read milestones or record their waves, tracks, checkpoints, and closure

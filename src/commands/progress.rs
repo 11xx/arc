@@ -73,6 +73,23 @@ impl Form {
 
 #[derive(Subcommand)]
 pub enum ProgressCmd {
+    /// List every active (non-retired) series of this project
+    ///
+    /// Equivalent to bare `arc progress`, accepting `--plain`, `--json`, and
+    /// `--ready`.
+    List {
+        /// Print the complete text, one fact per line and never painted,
+        /// instead of the terminal view
+        #[arg(long, conflicts_with = "json")]
+        plain: bool,
+        /// Emit structured JSON (arc-progress/1) instead of text
+        #[arg(long)]
+        json: bool,
+        /// Show only currently ready items (unlinked, unblocked, unclaimed, and
+        /// not waiting on a person)
+        #[arg(long)]
+        ready: bool,
+    },
     /// Start a series: write a `progress` artifact and declare its items
     ///
     /// Prints the series' filename, one line per declared item with its id,
@@ -527,6 +544,9 @@ pub fn run(ctx: &Ctx, args: ProgressArgs) -> Result<i32> {
         );
     };
     match command {
+        ProgressCmd::List { plain, json, ready } => {
+            return report(ctx, None, ready, Form::of(plain, json));
+        }
         ProgressCmd::Start {
             topic,
             title,
