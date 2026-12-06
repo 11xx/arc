@@ -364,6 +364,7 @@ struct PolicyLayerPolicy {
 #[derive(Debug, Default, Deserialize)]
 struct ReviewLayer {
     rounds: Option<std::num::NonZeroU32>,
+    final_round_max_lines: Option<std::num::NonZeroU64>,
     checklist: Option<Vec<String>>,
 }
 
@@ -655,6 +656,14 @@ fn layered_with_operator(operator: &Path, project: Option<(String, String)>) -> 
                 review.rounds = Some(rounds);
                 sources.record(format!("review.rounds={rounds}"), &source);
             }
+            if let Some(max_lines) = raw.final_round_max_lines {
+                review.final_round_max_lines = Some(
+                    review
+                        .final_round_max_lines
+                        .map_or(max_lines, |old| old.min(max_lines)),
+                );
+                sources.record(format!("review.final_round_max_lines={max_lines}"), &source);
+            }
             if let Some(entries) = raw.checklist {
                 for entry in entries {
                     sources.record(format!("review.checklist[{entry:?}]"), &source);
@@ -896,6 +905,7 @@ impl Policy {
 #[derive(Debug, Default)]
 pub struct Review {
     pub rounds: Option<std::num::NonZeroU32>,
+    pub final_round_max_lines: Option<std::num::NonZeroU64>,
     pub checklist: Vec<String>,
 }
 

@@ -204,6 +204,8 @@ pub(crate) struct MilestoneReport {
     pub(crate) brief_scaffold: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) review_rounds: Option<std::num::NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) final_round_max_lines: Option<std::num::NonZeroU64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) must_read: Vec<String>,
     pub(crate) waves: Vec<WaveReport>,
@@ -804,6 +806,7 @@ fn build_one(
         advisory_waves: ms.advisory_waves,
         brief_scaffold: ms.brief_scaffold.clone(),
         review_rounds: ms.review_rounds,
+        final_round_max_lines: ms.final_round_max_lines,
         must_read: ms.must_read.clone(),
         waves: wave_reports,
         tracks: track_reports,

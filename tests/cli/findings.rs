@@ -3828,3 +3828,378 @@ fn final_round_repair_allows_already_reviewed_danger_path_and_blocks_new_one() {
     assert_eq!(check["ready"], true, "{check}");
     assert_eq!(check["reviewed_with_findings"]["limit"], 1, "{check}");
 }
+
+/// Claim: `final_round_max_lines` resolves in exact precedence order:
+/// explicit `begin` > plan `arc-policy` on the reviewed patchset's brief >
+/// local milestone default captured at opening > destination/operator policy;
+/// undeclared projects omit the limit and allow arbitrary repair sizes; and an
+/// empty `[review]` table in a plan `arc-policy` block is rejected.
+#[test]
+fn final_round_max_lines_precedence_and_undeclared_projects() {
+    // (1) Undeclared project: no `final_round_max_lines` -> large repair ships under rounds = 1.
+    let plain = Repo::new();
+    fs::create_dir_all(plain.root.join(".arc")).unwrap();
+    fs::write(
+        plain.root.join(".arc/policy.toml"),
+        "[review]\nrounds = 1\n",
+    )
+    .unwrap();
+    fs::write(plain.root.join("work.txt"), "seed\n").unwrap();
+    git(&plain.root, &["add", ".arc/policy.toml", "work.txt"]);
+    git(&plain.root, &["commit", "-m", "chore: rounds only"]);
+
+    let plain_id = opened_change_id(&stdout(plain.arc(&plain.root).args([
+        "begin",
+        "no-cap",
+        "--no-worktree",
+    ])));
+    plain.commit(&plain.root, "work.txt", "v1\n", "feat: v1");
+    stdout(plain.arc(&plain.root).args(["snapshot", &plain_id]));
+    let rev = stdout(
+        plain
+            .arc(&plain.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &plain_id,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Expand","severity":"major","blocking":true}]"#),
+    );
+    let finding = rev
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+    plain.commit(
+        &plain.root,
+        "work.txt",
+        &(0..30).map(|i| format!("line {i}\n")).collect::<String>(),
+        "fix: 30-line repair",
+    );
+    stdout(plain.arc(&plain.root).args([
+        "resolve", &plain_id, finding, "--status", "resolved", "--commit", "HEAD",
+    ]));
+    stdout(plain.arc(&plain.root).args(["snapshot", &plain_id]));
+    let plain_check = json_stdout(plain.arc(&plain.root).args(["check", &plain_id, "--json"]));
+    assert_eq!(plain_check["ready"], true, "{plain_check}");
+    assert!(
+        plain_check.get("final_round_max_lines").is_none(),
+        "{plain_check}"
+    );
+
+    // (2) Full precedence chain: policy (5) < milestone (10) < plan (20) < begin (30).
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/policy.toml"),
+        "[review]\nrounds = 1\nfinal_round_max_lines = 5\n",
+    )
+    .unwrap();
+    fs::write(repo.root.join("work.txt"), "seed\n").unwrap();
+    git(&repo.root, &["add", ".arc/policy.toml", "work.txt"]);
+    git(&repo.root, &["commit", "-m", "chore: policy limit 5"]);
+
+    let series = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "prec",
+        "--title",
+        "Precedence",
+        "--item",
+        "i1 milestone",
+        "--item",
+        "i2 plan",
+        "--item",
+        "i3 begin",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    let ms = stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "start",
+        "ms-prec",
+        "--title",
+        "MS Precedence",
+        "--final-round-max-lines",
+        "10",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["milestone", "track", "add", &ms, &series]),
+    );
+
+    let plan_path = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "plan", "prec-plan", "--body-file", "-"])
+            .write_stdin(
+                "# Plan limit 20\n\n```arc-policy\n[review]\nfinal_round_max_lines = 20\n```\n\nBody.\n",
+            ),
+    );
+    let plan_file = std::path::Path::new(plan_path.lines().next().unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Empty `[review]` in plan `arc-policy` is rejected.
+    let empty_plan_path = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "plan", "empty-policy", "--body-file", "-"])
+            .write_stdin("# Empty\n\n```arc-policy\n[review]\n```\n\nBody.\n"),
+    );
+    let empty_plan_file = std::path::Path::new(empty_plan_path.lines().next().unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Policy alone -> 5.
+    let c_policy = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "p-policy",
+        "--no-worktree",
+    ])));
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["status", &c_policy, "--json"]))
+            ["final_round_max_lines"],
+        5
+    );
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            &c_policy,
+            "--plan-ref",
+            &empty_plan_file,
+            "--plan-slice",
+            "s1",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Brief.\n")
+        .assert()
+        .failure();
+
+    // Milestone (10) overrides policy (5).
+    git(&repo.root, &["checkout", "master"]);
+    let c_ms = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "p-ms",
+        "--no-worktree",
+        "--item",
+        &format!("{series}:i1"),
+    ])));
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["status", &c_ms, "--json"]))
+            ["final_round_max_lines"],
+        10
+    );
+
+    // Plan (20) overrides milestone (10) and policy (5) once snapshot binds the brief.
+    git(&repo.root, &["checkout", "master"]);
+    let c_plan = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "p-plan",
+        "--no-worktree",
+        "--item",
+        &format!("{series}:i2"),
+    ])));
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &c_plan,
+                "--plan-ref",
+                &plan_file,
+                "--plan-slice",
+                "s1",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Plan brief.\n"),
+    );
+    repo.commit(&repo.root, "work.txt", "plan v1\n", "feat: plan v1");
+    stdout(repo.arc(&repo.root).args(["snapshot", &c_plan]));
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["status", &c_plan, "--json"]))
+            ["final_round_max_lines"],
+        20
+    );
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["review", &c_plan, "--json"]))
+            ["final_round_max_lines"],
+        20
+    );
+
+    // Explicit `begin` (30) overrides plan (20), milestone (10), and policy (5).
+    git(&repo.root, &["checkout", "master"]);
+    let c_begin = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "p-begin",
+        "--no-worktree",
+        "--item",
+        &format!("{series}:i3"),
+        "--final-round-max-lines",
+        "30",
+    ])));
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &c_begin,
+                "--plan-ref",
+                &plan_file,
+                "--plan-slice",
+                "s1",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Begin brief.\n"),
+    );
+    repo.commit(&repo.root, "work.txt", "begin v1\n", "feat: begin v1");
+    stdout(repo.arc(&repo.root).args(["snapshot", &c_begin]));
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["status", &c_begin, "--json"]))
+            ["final_round_max_lines"],
+        30
+    );
+}
+
+/// Claim: under `[review] final_round_max_lines`, binary files in the unreviewed
+/// fix range contribute 0 lines (remaining guarded by brief-excluded and `[danger]`
+/// path rules), while text lines exceeding the limit disqualify `reviewed_with_findings`.
+#[test]
+fn final_round_max_lines_counts_binary_as_zero_and_keeps_danger_guard() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::create_dir_all(repo.root.join("danger")).unwrap();
+    fs::write(
+        repo.root.join(".arc/policy.toml"),
+        "[review]\nrounds = 1\nfinal_round_max_lines = 2\n\n[danger]\npaths = [\"danger/**\"]\n",
+    )
+    .unwrap();
+    fs::write(repo.root.join("work.txt"), "seed\n").unwrap();
+    git(&repo.root, &["add", ".arc/policy.toml", "work.txt"]);
+    git(&repo.root, &["commit", "-m", "chore: seed binary test"]);
+
+    // (a) Large binary repair commit outside `[danger]` contributes 0 lines -> qualifies!
+    let c_bin = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "bin-ok",
+        "--no-worktree",
+    ])));
+    repo.commit(&repo.root, "work.txt", "v1\n", "feat: v1");
+    stdout(repo.arc(&repo.root).args(["snapshot", &c_bin]));
+    let rev = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &c_bin,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Add asset","severity":"major","blocking":true}]"#),
+    );
+    let finding = rev
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+
+    // Binary file containing NUL bytes + 1 line text edit (total 2 lines: 1 del + 1 ins <= 2).
+    let mut blob = vec![0u8, 1, 2, 3, b'\n'];
+    for _ in 0..50 {
+        blob.extend_from_slice(b"binary-payload\x00\n");
+    }
+    fs::write(repo.root.join("asset.bin"), &blob).unwrap();
+    fs::write(repo.root.join("work.txt"), "v2\n").unwrap();
+    git(&repo.root, &["add", "asset.bin", "work.txt"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "fix: binary asset + 2-line edit"],
+    );
+    stdout(repo.arc(&repo.root).args([
+        "resolve", &c_bin, finding, "--status", "resolved", "--commit", "HEAD",
+    ]));
+    stdout(repo.arc(&repo.root).args(["snapshot", &c_bin]));
+    let check_ok = json_stdout(repo.arc(&repo.root).args(["check", &c_bin, "--json"]));
+    assert_eq!(check_ok["ready"], true, "{check_ok}");
+    assert!(!check_ok["reviewed_with_findings"].is_null(), "{check_ok}");
+
+    // (b) Binary file in newly entered `[danger]` path still disqualifies via `[danger]` guard.
+    git(&repo.root, &["checkout", "master"]);
+    let c_danger_bin = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "bin-danger",
+        "--no-worktree",
+    ])));
+    repo.commit(&repo.root, "work.txt", "v1\n", "feat: v1");
+    stdout(repo.arc(&repo.root).args(["snapshot", &c_danger_bin]));
+    let rev2 = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &c_danger_bin,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Fix","severity":"major","blocking":true}]"#),
+    );
+    let finding2 = rev2
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+    fs::write(repo.root.join("danger/blob.bin"), &blob).unwrap();
+    git(&repo.root, &["add", "danger/blob.bin"]);
+    git(&repo.root, &["commit", "-m", "fix: binary in danger"]);
+    stdout(repo.arc(&repo.root).args([
+        "resolve",
+        &c_danger_bin,
+        finding2,
+        "--status",
+        "resolved",
+        "--commit",
+        "HEAD",
+    ]));
+    stdout(repo.arc(&repo.root).args(["snapshot", &c_danger_bin]));
+    let out = repo
+        .arc(&repo.root)
+        .args(["check", &c_danger_bin, "--json"])
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let check_danger: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let adv = check_danger["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["code"] == "review-round-limit")
+        .and_then(|a| a["detail"].as_str())
+        .unwrap();
+    assert!(adv.contains("danger/blob.bin"), "{adv}");
+}

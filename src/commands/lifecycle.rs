@@ -25,6 +25,7 @@ pub fn begin(
     dangerous: bool,
     iterating: bool,
     review_rounds: Option<std::num::NonZeroU32>,
+    final_round_max_lines: Option<std::num::NonZeroU64>,
     recovery_role: Option<&str>,
     planned_by: Vec<String>,
     orchestrated_by: Vec<String>,
@@ -419,6 +420,7 @@ pub fn begin(
                     dangerous,
                     iterating,
                     review_rounds,
+                    final_round_max_lines,
                     &blocked_by,
                     &tags,
                     &items,
@@ -557,6 +559,8 @@ pub fn begin(
             inherited_brief_scaffold: inherited_contract.brief_scaffold.clone(),
             review_rounds,
             milestone_review_rounds: inherited_contract.review_rounds,
+            final_round_max_lines,
+            milestone_final_round_max_lines: inherited_contract.final_round_max_lines,
             inherited_must_read: inherited_contract.must_read.clone(),
         },
     )?;
@@ -2403,6 +2407,7 @@ fn begin_adoption_recipe(
     dangerous: bool,
     iterating: bool,
     review_rounds: Option<std::num::NonZeroU32>,
+    final_round_max_lines: Option<std::num::NonZeroU64>,
     blocked_by: &[String],
     tags: &[String],
     items: &[String],
@@ -2429,6 +2434,9 @@ fn begin_adoption_recipe(
     }
     if let Some(rounds) = review_rounds {
         args.push(format!("--review-rounds={rounds}"));
+    }
+    if let Some(max_lines) = final_round_max_lines {
+        args.push(format!("--final-round-max-lines={max_lines}"));
     }
     for (flag, values) in [
         ("--blocked-by", blocked_by),

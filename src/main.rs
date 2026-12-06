@@ -413,6 +413,9 @@ enum Cmd {
         /// Final review round for this change. Overrides plan, milestone and repository defaults
         #[arg(long)]
         review_rounds: Option<std::num::NonZeroU32>,
+        /// Maximum changed lines in an unreviewed final-round fix range for this change. Overrides plan, milestone and repository defaults
+        #[arg(long)]
+        final_round_max_lines: Option<std::num::NonZeroU64>,
         /// Branch name (defaults to [change] branch_prefix followed by the slug; built-in arc/)
         #[arg(long)]
         branch: Option<String>,
@@ -6677,16 +6680,25 @@ enum CostCmd {
 fn role_refusal(role: ExecutionRole, command: &Cmd) -> Option<(&'static str, &'static str)> {
     // Brief reads are open to every role, while writes are lead-only; the
     // handler must inspect --body-file, so Brief cannot live in this deny-list.
-    if role != ExecutionRole::Lead
-        && matches!(
+    if role != ExecutionRole::Lead {
+        if matches!(
             command,
             Cmd::Begin {
                 review_rounds: Some(_),
                 ..
             }
-        )
-    {
-        return Some(("begin --review-rounds", "lead"));
+        ) {
+            return Some(("begin --review-rounds", "lead"));
+        }
+        if matches!(
+            command,
+            Cmd::Begin {
+                final_round_max_lines: Some(_),
+                ..
+            }
+        ) {
+            return Some(("begin --final-round-max-lines", "lead"));
+        }
     }
     match role {
         ExecutionRole::Lead => None,
@@ -7479,6 +7491,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             dangerous,
             iterating,
             review_rounds,
+            final_round_max_lines,
         } => {
             commands::begin(
                 &ctx,
@@ -7500,6 +7513,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 dangerous,
                 iterating,
                 review_rounds,
+                final_round_max_lines,
                 cli.role.as_deref(),
                 planned_by,
                 orchestrated_by,

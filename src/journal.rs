@@ -18486,8 +18486,14 @@ pub fn validate_plan_artifact(ctx: &Ctx, reference: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct PlanReviewPolicy {
+    rounds: Option<std::num::NonZeroU32>,
+    final_round_max_lines: Option<std::num::NonZeroU64>,
+}
+
 /// Read the optional policy block at the top of a plan, following its title.
-fn plan_review_rounds(body: &str) -> Result<Option<std::num::NonZeroU32>> {
+fn plan_review_policy(body: &str) -> Result<PlanReviewPolicy> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct PlanPolicy {
@@ -18497,7 +18503,8 @@ fn plan_review_rounds(body: &str) -> Result<Option<std::num::NonZeroU32>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct PlanReview {
-        rounds: std::num::NonZeroU32,
+        rounds: Option<std::num::NonZeroU32>,
+        final_round_max_lines: Option<std::num::NonZeroU64>,
     }
 
     let mut lines = body
@@ -18508,14 +18515,22 @@ fn plan_review_rounds(body: &str) -> Result<Option<std::num::NonZeroU32>> {
     lines.next_if(|line| line.starts_with("# "));
     let mut lines = lines.skip_while(|line| line.is_empty() || line.starts_with("planned-by:"));
     if lines.next() != Some("```arc-policy") {
-        return Ok(None);
+        return Ok(PlanReviewPolicy::default());
     }
     let mut block = String::new();
     for line in lines {
         if line == "```" {
             let policy: PlanPolicy =
                 toml::from_str(&block).context("invalid plan review policy")?;
-            return Ok(Some(policy.review.rounds));
+            if policy.review.rounds.is_none() && policy.review.final_round_max_lines.is_none() {
+                bail!(
+                    "invalid plan review policy: [review] must declare `rounds` or `final_round_max_lines`"
+                );
+            }
+            return Ok(PlanReviewPolicy {
+                rounds: policy.review.rounds,
+                final_round_max_lines: policy.review.final_round_max_lines,
+            });
         }
         block.push_str(line);
         block.push('\n');
@@ -18571,8 +18586,10 @@ pub fn plan_source(ctx: &Ctx, reference: &str, slice: &str) -> Result<PlanSource
             metadata.status
         );
     }
+    let review_policy = plan_review_policy(&body)?;
     Ok(PlanSource {
-        review_rounds: plan_review_rounds(&body)?,
+        review_rounds: review_policy.rounds,
+        final_round_max_lines: review_policy.final_round_max_lines,
         anchor,
         journal_dir: hot.display().to_string(),
         filename: filename.to_string(),

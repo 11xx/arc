@@ -2275,6 +2275,8 @@ pub struct StatusReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_rounds: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_round_max_lines: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reviewed_with_findings: Option<crate::model::ReviewedWithFindings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replayed_approval: Option<crate::model::ReplayedIdentical>,
@@ -3234,6 +3236,34 @@ fn round_limit(
         .map(std::num::NonZeroU32::get)
 }
 
+fn final_round_max_lines_limit(
+    state: &ChangeState,
+    reviewed: Option<&crate::state::Patchset>,
+    policy: &PolicyFile,
+) -> Option<u64> {
+    let (event, origin) = &state.review_round_origin;
+    let opening_eligible = waiver_fact(state, event, origin);
+    let plan_limit = reviewed
+        .and_then(|patchset| patchset.brief_ref.as_ref())
+        .and_then(|reference| {
+            state
+                .briefs
+                .iter()
+                .find(|brief| brief.event_id == reference.event_id)
+        })
+        .filter(|brief| waiver_fact(state, &brief.event_id, &brief.origin))
+        .and_then(|brief| brief.plan_source.as_ref()?.final_round_max_lines);
+    state
+        .final_round_max_lines
+        .filter(|_| opening_eligible)
+        .or(plan_limit)
+        .or(state
+            .milestone_final_round_max_lines
+            .filter(|_| opening_eligible))
+        .or(policy.review.final_round_max_lines)
+        .map(std::num::NonZeroU64::get)
+}
+
 fn replayed_approval(
     state: &ChangeState,
     cwd: Option<&Path>,
@@ -3295,6 +3325,7 @@ fn reviewed_with_findings(
     policy: &PolicyFile,
     cwd: Option<&Path>,
     limit: u32,
+    final_round_max_lines: Option<u64>,
     latest: &crate::state::Patchset,
     verdict: &crate::state::VerdictEntry,
     resolutions: &BTreeMap<String, ResolutionCommitStatus>,
@@ -3491,7 +3522,34 @@ fn reviewed_with_findings(
             }
         }
 
-        if !excluded_hits.is_empty() || !new_danger_hits.is_empty() {
+        let mut line_limit_reason: Option<String> = None;
+        if let Some(max_lines) = final_round_max_lines {
+            // Recompute insertions + deletions directly from Git (`git -c
+            // diff.relative=false diff -z --numstat --no-renames`); never trust
+            // `PatchsetAdded.footprint`. Binary files contribute 0 lines (their
+            // paths remain protected by the brief-excluded and `[danger]`
+            // structural guards above).
+            let Ok(fix_footprint) =
+                gitio::diff_footprint_between(cwd, &reviewed.head, &latest.head)
+            else {
+                return ReviewedWithFindingsOutcome::Disqualified(format!(
+                    "unreviewed fix range {}..{} could not be measured in Git for \
+                     final_round_max_lines ({max_lines}); shrink the repair or defer \
+                     the finding to a live home, or take an ordinary review pass",
+                    reviewed.head, latest.head
+                ));
+            };
+            let fix_lines = fix_footprint
+                .insertions
+                .saturating_add(fix_footprint.deletions);
+            if fix_lines > max_lines {
+                line_limit_reason = Some(format!(
+                    "fix range changed {fix_lines} lines (limit {max_lines})"
+                ));
+            }
+        }
+
+        if !excluded_hits.is_empty() || !new_danger_hits.is_empty() || line_limit_reason.is_some() {
             let mut reasons = Vec::new();
             if !excluded_hits.is_empty() {
                 let items = excluded_hits
@@ -3505,12 +3563,29 @@ fn reviewed_with_findings(
                 let items = new_danger_hits.into_iter().collect::<Vec<_>>().join(", ");
                 reasons.push(format!("newly entered [danger] path(s): {items}"));
             }
-            return ReviewedWithFindingsOutcome::Disqualified(format!(
-                "unreviewed fix range disqualified because it touched {}; \
-                 revert the out-of-scope edit or defer the finding to a live home, \
-                 or take an ordinary review pass",
-                reasons.join("; ")
-            ));
+            if reasons.is_empty() {
+                let line_reason = line_limit_reason.unwrap_or_default();
+                return ReviewedWithFindingsOutcome::Disqualified(format!(
+                    "unreviewed fix range disqualified: {line_reason}; \
+                     shrink the repair or defer the finding to a live home, \
+                     or take an ordinary review pass"
+                ));
+            }
+            let detail = match line_limit_reason {
+                Some(line_reason) => format!(
+                    "unreviewed fix range disqualified because it touched {} and {line_reason}; \
+                     revert or shrink the out-of-scope edit or defer the finding to a live home, \
+                     or take an ordinary review pass",
+                    reasons.join("; ")
+                ),
+                None => format!(
+                    "unreviewed fix range disqualified because it touched {}; \
+                     revert the out-of-scope edit or defer the finding to a live home, \
+                     or take an ordinary review pass",
+                    reasons.join("; ")
+                ),
+            };
+            return ReviewedWithFindingsOutcome::Disqualified(detail);
         }
     }
     ReviewedWithFindingsOutcome::Qualified(ReviewedWithFindings {
@@ -3631,6 +3706,11 @@ fn build_report(
             .find(|patchset| patchset.id == verdict.patchset_id)
     });
     let review_rounds = round_limit(
+        state,
+        reviewed_patchset.or(latest_patchset.as_ref()),
+        policy,
+    );
+    let final_round_max_lines = final_round_max_lines_limit(
         state,
         reviewed_patchset.or(latest_patchset.as_ref()),
         policy,
@@ -3843,6 +3923,7 @@ fn build_report(
                     policy,
                     cwd,
                     limit,
+                    final_round_max_lines,
                     latest,
                     verdict,
                     &resolution_statuses,
@@ -4671,6 +4752,7 @@ fn build_report(
         .map(|(_, verdict)| verdict.event_id.clone());
     Ok(StatusReport {
         review_rounds,
+        final_round_max_lines,
         reviewed_with_findings,
         replayed_approval,
         review_context: state.review_context.clone(),

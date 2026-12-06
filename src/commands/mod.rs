@@ -1773,6 +1773,8 @@ mod tests {
             milestone_review_rounds: None,
             review_round_origin: Default::default(),
             review_rounds: None,
+            final_round_max_lines: None,
+            milestone_final_round_max_lines: None,
             budget_raises: Vec::new(),
             budget_suspensions: Vec::new(),
             rewrites: Default::default(),

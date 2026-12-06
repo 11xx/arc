@@ -424,6 +424,8 @@ mod tests {
                 inherited_must_read: Vec::new(),
                 review_rounds: None,
                 milestone_review_rounds: None,
+                final_round_max_lines: None,
+                milestone_final_round_max_lines: None,
                 tags: Vec::new(),
                 blocked_by: Vec::new(),
                 dangerous: false,

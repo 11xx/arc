@@ -2485,3 +2485,29 @@ fn carried_approval_is_rechecked_against_the_reviewed_authorship() {
         "{report}"
     );
 }
+
+#[test]
+fn begin_final_round_max_lines_is_lead_only() {
+    let repo = Repo::new();
+    for role in ["implementer", "reviewer"] {
+        repo.arc(&repo.root)
+            .env("ARC_ROLE", role)
+            .args([
+                "begin",
+                "non-lead-limit",
+                "--no-worktree",
+                "--final-round-max-lines",
+                "10",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("begin --final-round-max-lines"));
+    }
+    stdout(repo.arc(&repo.root).args([
+        "begin",
+        "lead-limit",
+        "--no-worktree",
+        "--final-round-max-lines",
+        "10",
+    ]));
+}

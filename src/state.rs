@@ -1837,6 +1837,10 @@ pub struct ChangeState {
     pub review_rounds: Option<std::num::NonZeroU32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone_review_rounds: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_round_max_lines: Option<std::num::NonZeroU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone_final_round_max_lines: Option<std::num::NonZeroU64>,
     /// Default `--must-read` locators inherited from matching open local
     /// milestone(s) at `begin --item`, merged into the change's first brief.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2581,6 +2585,8 @@ pub fn reduce_with_repository(
                 inherited_brief_scaffold,
                 review_rounds,
                 milestone_review_rounds,
+                final_round_max_lines,
+                milestone_final_round_max_lines,
                 inherited_must_read,
             } => (
                 ChangeState {
@@ -2624,6 +2630,8 @@ pub fn reduce_with_repository(
                     review_round_origin: (ev.event_id.clone(), ev.repository_id.clone()),
                     review_rounds: *review_rounds,
                     milestone_review_rounds: *milestone_review_rounds,
+                    final_round_max_lines: *final_round_max_lines,
+                    milestone_final_round_max_lines: *milestone_final_round_max_lines,
                     inherited_must_read: inherited_must_read.clone(),
                     blocked_by: blocked_by.clone(),
                     tags: tags.clone(),
@@ -6794,6 +6802,8 @@ mod tests {
             Payload::ChangeOpened {
                 milestone_review_rounds: None,
                 review_rounds: None,
+                final_round_max_lines: None,
+                milestone_final_round_max_lines: None,
                 dangerous: false,
                 slug: "fix".into(),
                 title: "Fix".into(),

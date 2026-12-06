@@ -439,3 +439,54 @@ fn policy_scope_growth_advisory_thresholds_emit_advisory_and_never_block_integra
         .assert()
         .success();
 }
+
+#[test]
+fn review_final_round_max_lines_layers_minimum_and_rejects_zero() {
+    let repo = Repo::new();
+
+    // Zero is rejected (NonZeroU64).
+    let bad = repo.home.join("bad-max-lines.toml");
+    fs::write(&bad, "[review]\nfinal_round_max_lines = 0\n").unwrap();
+    repo.arc(&repo.root)
+        .args(["policy", "write", "--body-file", bad.to_str().unwrap()])
+        .assert()
+        .failure();
+
+    // Project sets 100, operator sets 35 -> minimum 35 wins and overridden 100 is declared.
+    let clone = upstream_clone(
+        &repo,
+        "[review]\nrounds = 1\nfinal_round_max_lines = 100\n",
+        "",
+    );
+    write_operator_policy(&repo, &clone, "[review]\nfinal_round_max_lines = 35\n");
+    let shown = arc_output(&repo, &clone, &["policy", "show"]);
+    assert!(
+        shown.contains("review.rounds = 1 (declared by .arc/policy.toml)"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "review.final_round_max_lines = 35 (declared by <git-common-dir>/arc/operator-policy.toml)"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown
+            .contains("declaration review.final_round_max_lines=100: declared by .arc/policy.toml"),
+        "{shown}"
+    );
+
+    // Operator raises to 200 -> stricter project minimum 100 wins.
+    write_operator_policy(&repo, &clone, "[review]\nfinal_round_max_lines = 200\n");
+    let shown2 = arc_output(&repo, &clone, &["policy", "show"]);
+    assert!(
+        shown2.contains("review.final_round_max_lines = 100 (declared by .arc/policy.toml)"),
+        "{shown2}"
+    );
+    assert!(
+        shown2.contains(
+            "declaration review.final_round_max_lines=200: declared by <git-common-dir>/arc/operator-policy.toml"
+        ),
+        "{shown2}"
+    );
+}

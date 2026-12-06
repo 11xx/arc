@@ -4075,13 +4075,23 @@ REVIEW AND REPAIR
 
 FINAL REVIEW ROUND
   Set `[review] rounds = N` in destination policy, use a plan policy block
-  (a fenced `arc-policy` block containing `[review]` and `rounds = N` after the
-  plan title), or pass `--review-rounds N` at `milestone start` or `begin`.
-  N is positive. An explicit change value wins, then the plan captured by
-  the reviewed patchset's brief, the matching local milestone default
-  captured at opening, and the repository policy. Without a declaration
-  the ordinary review route applies. Arc counts distinct patchsets with
-  eligible change requests. A later verdict can still supersede a request.
+  (a fenced `arc-policy` block containing `[review]` with `rounds = N`,
+  `final_round_max_lines = N`, or both after the plan title), or pass
+  `--review-rounds N` at `milestone start` or `begin`. N is positive. An
+  explicit change value wins, then the plan captured by the reviewed
+  patchset's brief, the matching local milestone default captured at opening,
+  and the repository policy; imported openings and briefs require `Role::Waiver`
+  to override destination policy. Without a declaration the ordinary review
+  route applies. Arc counts distinct patchsets with eligible change requests. A
+  later verdict can still supersede a request.
+
+  Optional `[review] final_round_max_lines = N` (positive integer, no default,
+  no new-file cap; layered minimum-wins across project and operator policy)
+  caps changed lines in an unreviewed final-round fix range. It accepts the
+  same four sources and precedence (`begin --final-round-max-lines N`, plan
+  `arc-policy`, `milestone start --final-round-max-lines N`, destination
+  policy) with the same lead-only CLI and `Role::Waiver` import rules.
+  Undeclared projects are unaffected.
 
   At or beyond the final round, the current authoritative change request
   must name at least one blocking finding at its patchset. Each blocking
@@ -4091,16 +4101,19 @@ FINAL REVIEW ROUND
   (`--no-renames`, never from recorded footprints) and disqualifies
   `reviewed_with_findings` if the fix range cannot be diffed, touches any
   brief-excluded path (`unaffected` or `deferred` under any `siblings` mode,
-  honoring waiver-guarded exclusion persistence across briefs), or touches any
+  honoring waiver-guarded exclusion persistence across briefs), touches any
   newly entered declared `[danger]` path absent from the reviewed patchset's own
-  diff (`merge_base(reviewed.base, reviewed.head)..reviewed.head`). When
+  diff (`merge_base(reviewed.base, reviewed.head)..reviewed.head`), or exceeds
+  an effective `final_round_max_lines` limit (`insertions + deletions` from
+  `git diff --numstat --no-renames`; binary files contribute 0 lines and remain
+  guarded by brief exclusions and `[danger]`, failing closed on Git error). When
   disqualified, the `review-round-limit` advisory names the disqualifying paths
-  and both exits: revert the out-of-scope edit or defer the finding to a live
-  home, or take an ordinary review pass. An unrelated commit, a contested
-  judgment, an external refusal and other integration blockers still require
-  action. The request retains its verdict. The integration basis records the
-  review and triage, and integration derives `findings-deferred` debt. A
-  missing-review waiver is a separate route.
+  or line count and limit and both exits: revert or shrink the edit or defer
+  the finding to a live home, or take an ordinary review pass. An unrelated
+  commit, a contested judgment, an external refusal and other integration
+  blockers still require action. The request retains its verdict. The
+  integration basis records the review and triage, and integration derives
+  `findings-deferred` debt. A missing-review waiver is a separate route.
 
   The lead records a deferral with `arc resolve --status deferred --to HOME`.
   HOME names an available `[project::]series:item`, a hot open todo or
@@ -6021,6 +6034,8 @@ FILES
     [danger] paths = ["<glob>"]                  `*` in a segment, `**` across
     [danger] acknowledged_safe = ["<glob>"]
     [danger] source_roots = ["<dir>/"]           every file inside is classified
+    [review] rounds = <n>                        final review round; arc guide repair
+    [review] final_round_max_lines = <n>         opt-in max fix-range lines (min wins)
     [review] checklist = ["<item>"]              printed by `arc show`
     [contribution] history = "squash" | "preserve"
     [defaults.change] checkout = "worktree", branch_prefix = "arc/"
@@ -7710,10 +7725,10 @@ BOUNDED PLANS
     gated by default; `--ready` lists claimable work across tracks. Opening a
     change with `arc begin <slug> --item <series>:<item>` (repeatable across
     one or more local series) inherits the enclosing open local milestone's
-    `--brief-scaffold` and `--must-read` locators onto the change's first brief
-    (explicit `--scaffold` overrides the default; `--must-read` merges and
-    deduplicates). Defer unfinished slices across milestones with
-    `arc milestone defer` and close with `arc milestone close`.
+    `--brief-scaffold`, `--review-rounds`, `--final-round-max-lines`, and
+    `--must-read` locators onto the change (explicit flags override defaults;
+    `--must-read` merges and deduplicates). Defer unfinished slices across
+    milestones with `arc milestone defer` and close with `arc milestone close`.
 
   Bounded briefs, checked siblings, and per-item proof (`arc brief --help`, `arc guide probes`, `arc guide progress`, `arc guide exit-codes`):
     Enforcement is opt-in per scaffold or per series/item; undeclared projects
@@ -7992,6 +8007,7 @@ SCHEMAS
     store format 13                  budget suspensions and runs recorded under them
     store format 14                  recorded finding deferrals and final-round or replay authority
     store format 15                  cross-repository lands-with declarations and withdrawals
+    store format 16                  persisted final-round repair line limits (`final_round_max_lines`)
     `arc-accept-checkout/1`           local administrative allocation recovery
     `arc-landing-intent/1`            landing-intents/<attempt>.json recovery
     `arc-import-batch/1`             local atomic change import and authorization
@@ -8045,10 +8061,12 @@ WHAT ARC WILL NOT DO
     arc refuses a rewrite map claiming a revision survives as a commit this
       repository does not hold.
     arc never lets a facts-only imported brief weaken an earlier brief's
-      `unaffected` or `deferred` exclusion without `Role::Waiver`, and never
-      authorizes final-round unreviewed repair commits from recorded footprints
-      or when the Git-recomputed fix range touches brief-excluded or newly
-      entered declared `[danger]` paths.
+      `unaffected` or `deferred` exclusion or let a facts-only imported opening
+      or plan brief raise a stricter destination `final_round_max_lines` limit
+      without `Role::Waiver`, and never authorizes final-round unreviewed repair
+      commits from recorded footprints or when the Git-recomputed fix range
+      touches brief-excluded paths, newly entered declared `[danger]` paths, or
+      exceeds `final_round_max_lines`.
 
   Judgements arc does not make:
     arc records declared identities and observed models, and holds no

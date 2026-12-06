@@ -16,6 +16,8 @@ struct ReviewView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     review_rounds: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    final_round_max_lines: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reviewed_with_findings: Option<&'a crate::model::ReviewedWithFindings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replayed_approval: Option<&'a crate::model::ReplayedIdentical>,
@@ -99,6 +101,7 @@ pub fn read_review(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {
     let report = ctx.report(&store, &state)?;
     let view = ReviewView {
         review_rounds: report.review_rounds,
+        final_round_max_lines: report.final_round_max_lines,
         reviewed_with_findings: report.reviewed_with_findings.as_ref(),
         replayed_approval: report.replayed_approval.as_ref(),
         review_context: report.review_context.as_ref(),

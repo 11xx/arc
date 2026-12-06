@@ -2006,3 +2006,176 @@ fn assert_same_exported_history(left: Vec<u8>, right: Vec<u8>) {
     right.as_object_mut().unwrap().remove("store_format");
     assert_eq!(left, right);
 }
+
+#[test]
+fn final_round_max_lines_stamps_store_format_16_only_when_persisted() {
+    let read_schema = |repo: &Repo| -> u64 {
+        let cfg: serde_json::Value =
+            serde_json::from_slice(&fs::read(repo.root.join(".git/arc/config.json")).unwrap())
+                .unwrap();
+        cfg["schema_version"].as_u64().unwrap()
+    };
+
+    // Plain change (no final_round_max_lines) keeps store format below 16 on both
+    // source and import receiver.
+    let plain = Repo::new();
+    let plain_id = opened_change_id(&stdout(plain.arc(&plain.root).args([
+        "begin",
+        "plain-fmt",
+        "--no-worktree",
+    ])));
+    assert!(read_schema(&plain) < 16, "plain={}", read_schema(&plain));
+    let plain_bundle = plain.home.join("plain.json");
+    stdout(plain.arc(&plain.root).args([
+        "export",
+        &plain_id,
+        "--output",
+        plain_bundle.to_str().unwrap(),
+    ]));
+    let plain_recv = Repo::new();
+    deliver_git_objects(&plain, &plain_recv);
+    stdout(
+        plain_recv
+            .arc(&plain_recv.root)
+            .args(["import", plain_bundle.to_str().unwrap()]),
+    );
+    assert!(
+        read_schema(&plain_recv) < 16,
+        "plain_recv={}",
+        read_schema(&plain_recv)
+    );
+
+    // Local `begin --final-round-max-lines` stamps 16 locally and on import.
+    let src_open = Repo::new();
+    let open_id = opened_change_id(&stdout(src_open.arc(&src_open.root).args([
+        "begin",
+        "open-fmt16",
+        "--no-worktree",
+        "--final-round-max-lines",
+        "20",
+    ])));
+    assert_eq!(read_schema(&src_open), 16);
+    let open_bundle = src_open.home.join("open16.json");
+    stdout(src_open.arc(&src_open.root).args([
+        "export",
+        &open_id,
+        "--output",
+        open_bundle.to_str().unwrap(),
+    ]));
+    let recv_open = Repo::new();
+    deliver_git_objects(&src_open, &recv_open);
+    stdout(
+        recv_open
+            .arc(&recv_open.root)
+            .args(["import", open_bundle.to_str().unwrap()]),
+    );
+    assert_eq!(read_schema(&recv_open), 16);
+
+    // Local brief capturing a plan `arc-policy` `final_round_max_lines` stamps 16
+    // locally and on import.
+    let src_plan = Repo::new();
+    let plan_path = stdout(
+        src_plan
+            .arc(&src_plan.root)
+            .args(["journal", "plan", "fmt16-plan", "--body-file", "-"])
+            .write_stdin(
+                "# Plan 16\n\n```arc-policy\n[review]\nfinal_round_max_lines = 15\n```\n\nBody.\n",
+            ),
+    );
+    let plan_file = std::path::Path::new(plan_path.lines().next().unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let plan_id = opened_change_id(&stdout(src_plan.arc(&src_plan.root).args([
+        "begin",
+        "plan-fmt16",
+        "--no-worktree",
+    ])));
+    assert!(read_schema(&src_plan) < 16);
+    stdout(
+        src_plan
+            .arc(&src_plan.root)
+            .args([
+                "brief",
+                &plan_id,
+                "--plan-ref",
+                &plan_file,
+                "--plan-slice",
+                "s1",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Plan brief.\n"),
+    );
+    assert_eq!(read_schema(&src_plan), 16);
+    let plan_bundle = src_plan.home.join("plan16.json");
+    stdout(src_plan.arc(&src_plan.root).args([
+        "export",
+        &plan_id,
+        "--output",
+        plan_bundle.to_str().unwrap(),
+    ]));
+    let recv_plan = Repo::new();
+    deliver_git_objects(&src_plan, &recv_plan);
+    stdout(
+        recv_plan
+            .arc(&recv_plan.root)
+            .args(["import", plan_bundle.to_str().unwrap()]),
+    );
+    assert_eq!(read_schema(&recv_plan), 16);
+
+    // Inherited milestone `milestone_final_round_max_lines` stamps 16 locally and on import.
+    let src_ms = Repo::new();
+    let series = stdout(src_ms.arc(&src_ms.root).args([
+        "progress", "start", "ms16", "--title", "MS16", "--item", "Slice",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    let ms = stdout(src_ms.arc(&src_ms.root).args([
+        "milestone",
+        "start",
+        "ms16",
+        "--title",
+        "MS16",
+        "--final-round-max-lines",
+        "12",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    stdout(
+        src_ms
+            .arc(&src_ms.root)
+            .args(["milestone", "track", "add", &ms, &series]),
+    );
+    let ms_id = opened_change_id(&stdout(src_ms.arc(&src_ms.root).args([
+        "begin",
+        "ms-fmt16",
+        "--no-worktree",
+        "--item",
+        &format!("{series}:i1"),
+    ])));
+    assert_eq!(read_schema(&src_ms), 16);
+    let ms_bundle = src_ms.home.join("ms16.json");
+    stdout(src_ms.arc(&src_ms.root).args([
+        "export",
+        &ms_id,
+        "--output",
+        ms_bundle.to_str().unwrap(),
+    ]));
+    let recv_ms = Repo::new();
+    deliver_git_objects(&src_ms, &recv_ms);
+    stdout(
+        recv_ms
+            .arc(&recv_ms.root)
+            .args(["import", ms_bundle.to_str().unwrap()]),
+    );
+    assert_eq!(read_schema(&recv_ms), 16);
+}

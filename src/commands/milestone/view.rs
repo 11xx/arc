@@ -518,6 +518,7 @@ mod tests {
             advisory_waves: false,
             brief_scaffold: None,
             review_rounds: None,
+            final_round_max_lines: None,
             must_read: Vec::new(),
             waves: vec![
                 WaveReport {

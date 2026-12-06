@@ -1862,3 +1862,106 @@ fn milestone_wave_after_question_gates_wave_zero_and_later_waves_until_answered(
         .assert()
         .success();
 }
+
+#[test]
+fn milestone_final_round_max_lines_renders_inherits_and_refuses_conflicts() {
+    let repo = Repo::new();
+    let series = arc(
+        &repo,
+        &[
+            "progress",
+            "start",
+            "core",
+            "--title",
+            "Core",
+            "--item",
+            "First slice",
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    let ms1 = arc(
+        &repo,
+        &[
+            "milestone",
+            "start",
+            "m1",
+            "--title",
+            "Milestone One",
+            "--review-rounds",
+            "1",
+            "--final-round-max-lines",
+            "25",
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    arc(&repo, &["milestone", "track", "add", &ms1, &series]);
+
+    let plain = arc(&repo, &["milestone", &ms1, "--plain"]);
+    assert!(plain.contains("review rounds: 1"), "{plain}");
+    assert!(plain.contains("final round max lines: 25"), "{plain}");
+
+    let json = report(&repo, &ms1);
+    assert_eq!(json["review_rounds"], 1, "{json}");
+    assert_eq!(json["final_round_max_lines"], 25, "{json}");
+
+    // Opening a change linked to the tracked series inherits milestone_final_round_max_lines.
+    let change_id = opened_change_id(&arc(
+        &repo,
+        &[
+            "begin",
+            "ms-inherit",
+            "--no-worktree",
+            "--item",
+            &format!("{series}:i1"),
+        ],
+    ));
+    let shown = json_stdout(repo.arc(&repo.root).args(["show", &change_id, "--json"]));
+    assert_eq!(shown["milestone_review_rounds"], 1, "{shown}");
+    assert_eq!(shown["milestone_final_round_max_lines"], 25, "{shown}");
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &change_id, "--json"]));
+    assert_eq!(status["review_rounds"], 1, "{status}");
+    assert_eq!(status["final_round_max_lines"], 25, "{status}");
+
+    // A second open milestone attaching the same series with a conflicting limit refuses `begin --item`.
+    let ms2 = arc(
+        &repo,
+        &[
+            "milestone",
+            "start",
+            "m2",
+            "--title",
+            "Milestone Two",
+            "--final-round-max-lines",
+            "40",
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    arc(&repo, &["milestone", "track", "add", &ms2, &series]);
+    let series_i2 = arc(&repo, &["progress", "add", &series, "Second slice"]);
+    let _ = series_i2;
+    repo.arc(&repo.root)
+        .args([
+            "begin",
+            "ms-conflict",
+            "--no-worktree",
+            "--item",
+            &format!("{series}:i2"),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "conflicting milestone final-round max lines",
+        ));
+}

@@ -45,6 +45,8 @@ struct CheckOutput<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     review_rounds: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    final_round_max_lines: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reviewed_with_findings: Option<&'a crate::model::ReviewedWithFindings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replayed_approval: Option<&'a crate::model::ReplayedIdentical>,
@@ -9953,6 +9955,7 @@ fn check(
         }
         let output = CheckOutput {
             review_rounds: report.review_rounds,
+            final_round_max_lines: report.final_round_max_lines,
             reviewed_with_findings: report.reviewed_with_findings.as_ref(),
             replayed_approval: report.replayed_approval.as_ref(),
             gates: &report.gates,

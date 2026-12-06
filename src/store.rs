@@ -2283,6 +2283,9 @@ impl Store {
         if payload_uses_cross_repo_lands_with(payload) {
             self.stamp_format(Some(15))?;
         }
+        if payload_uses_final_round_max_lines(payload) {
+            self.stamp_format(Some(16))?;
+        }
         let introduced_in = match payload {
             Payload::GateBaselineRecorded { .. } | Payload::VerificationBaseReused { .. } => {
                 Some(9)
@@ -2380,6 +2383,9 @@ impl Store {
     /// share their classification with typed records.
     #[cfg(test)]
     fn stamp_format_for_value(&self, value: Option<&serde_json::Value>) -> Result<()> {
+        if value.is_some_and(has_final_round_max_lines_semantics) {
+            self.stamp_format(Some(16))?;
+        }
         if value.is_some_and(has_cross_repo_lands_with_semantics) {
             self.stamp_format(Some(15))?;
         }
@@ -3610,6 +3616,14 @@ impl Store {
         {
             self.stamp_format_locked(15)?;
         }
+        if batch
+            .events
+            .iter()
+            .chain(&batch.repository_events)
+            .any(has_final_round_max_lines_semantics)
+        {
+            self.stamp_format_locked(16)?;
+        }
         let dir = self.root.join("imports");
         create_private_dir_all(&dir).map_err(|error| crate::model::OperationFailure {
             published: false,
@@ -3745,6 +3759,34 @@ fn authorization_has_no_verdict(
 /// as open, then closing it a second way. Refusing is the only honest answer,
 /// and it has to hold on every path that opens a store, not just the one that
 /// creates it.
+fn payload_uses_final_round_max_lines(payload: &Payload) -> bool {
+    match payload {
+        Payload::ChangeOpened {
+            final_round_max_lines,
+            milestone_final_round_max_lines,
+            ..
+        } => final_round_max_lines.is_some() || milestone_final_round_max_lines.is_some(),
+        Payload::BriefRecorded { plan_source, .. } => plan_source
+            .as_ref()
+            .is_some_and(|plan| plan.final_round_max_lines.is_some()),
+        _ => false,
+    }
+}
+
+fn has_final_round_max_lines_semantics(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+            (matches!(
+                key.as_str(),
+                "final_round_max_lines" | "milestone_final_round_max_lines"
+            ) && !value.is_null())
+                || has_final_round_max_lines_semantics(value)
+        }),
+        serde_json::Value::Array(values) => values.iter().any(has_final_round_max_lines_semantics),
+        _ => false,
+    }
+}
+
 fn payload_uses_cross_repo_lands_with(payload: &Payload) -> bool {
     matches!(
         payload,

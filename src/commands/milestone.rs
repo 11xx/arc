@@ -77,6 +77,9 @@ enum MilestoneCmd {
         /// Default final review round for changes linked to this milestone's local tracks
         #[arg(long)]
         review_rounds: Option<std::num::NonZeroU32>,
+        /// Default maximum changed lines in an unreviewed final-round fix range for changes linked to this milestone's local tracks
+        #[arg(long)]
+        final_round_max_lines: Option<std::num::NonZeroU64>,
         /// Default `--must-read` locator inherited by `arc begin --item` on local tracks (repeatable)
         #[arg(long = "must-read", value_name = "LOCATOR")]
         must_read: Vec<String>,
@@ -243,6 +246,7 @@ pub fn run(ctx: &Ctx, args: MilestoneArgs) -> Result<i32> {
             advisory_waves,
             brief_scaffold,
             review_rounds,
+            final_round_max_lines,
             must_read,
         }) => {
             println!(
@@ -256,6 +260,7 @@ pub fn run(ctx: &Ctx, args: MilestoneArgs) -> Result<i32> {
                     advisory_waves,
                     brief_scaffold.as_deref(),
                     review_rounds,
+                    final_round_max_lines,
                     &must_read,
                 )?
             );
@@ -655,6 +660,9 @@ fn print_plain(milestone: &MilestoneReport, ready_only: bool) {
     }
     if let Some(rounds) = milestone.review_rounds {
         println!("review rounds: {rounds}");
+    }
+    if let Some(max_lines) = milestone.final_round_max_lines {
+        println!("final round max lines: {max_lines}");
     }
     if let Some(scaffold) = &milestone.brief_scaffold {
         println!("  Brief scaffold: {scaffold}");

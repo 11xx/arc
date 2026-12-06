@@ -205,6 +205,14 @@ pub fn required_roles(payload: &Payload) -> Option<Vec<Vec<Role>>> {
             milestone_review_rounds: Some(_),
             ..
         }
+        | ChangeOpened {
+            final_round_max_lines: Some(_),
+            ..
+        }
+        | ChangeOpened {
+            milestone_final_round_max_lines: Some(_),
+            ..
+        }
         | BriefRecorded { .. }
         | PatchsetAdded {
             replayed_identical_from: Some(_),

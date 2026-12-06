@@ -2397,3 +2397,290 @@ Touching excluded paths blocks with exit 24 until reverted or authorized.
         .assert()
         .success();
 }
+
+/// Invariant I5: under `[review] rounds = 1` and `final_round_max_lines = N`,
+/// an unreviewed final-round fixing commit within `N` lines ships under
+/// `reviewed_with_findings`, one exceeding `N` lines disqualifies unreviewed
+/// shipping (exit 3) naming the Git-recomputed line count, limit, and exits in
+/// `review-round-limit`, and a facts-only imported opening or plan brief cannot
+/// raise a stricter destination policy limit without `Role::Waiver` while a
+/// waiver-authorized import can.
+/// Rejected bad state: an unreviewed final-round fixing commit exceeding
+/// `final_round_max_lines` still qualifies for `reviewed_with_findings` (exit 0),
+/// or a facts-only imported opening/brief raises a stricter destination policy
+/// limit without `Role::Waiver`.
+#[test]
+fn final_round_max_lines_bounds_repair_and_requires_waiver_to_raise() {
+    let source = Repo::new();
+    fs::create_dir_all(source.root.join(".arc")).unwrap();
+    fs::write(
+        source.root.join(".arc/policy.toml"),
+        "[review]\nrounds = 1\nfinal_round_max_lines = 4\n",
+    )
+    .unwrap();
+    fs::write(source.root.join("work.txt"), "initial\n").unwrap();
+    git(&source.root, &["add", ".arc/policy.toml", "work.txt"]);
+    git(
+        &source.root,
+        &["commit", "-m", "chore: seed final_round_max_lines policy"],
+    );
+    let base_rev = git_out(&source.root, &["rev-parse", "HEAD"]);
+
+    // Helper: create a change on `source`, snapshot v1, record a blocking
+    // `changes-requested` verdict by `operator`, apply a fixing commit to
+    // `work.txt`, resolve the finding with `--commit HEAD`, and snapshot v2.
+    let make_repair_change =
+        |slug: &str, extra_begin: &[&str], plan_ref: Option<&str>, fix_content: &str| -> String {
+            git(&source.root, &["checkout", "master"]);
+            let mut begin_args = vec!["begin", slug, "--no-worktree"];
+            begin_args.extend_from_slice(extra_begin);
+            let change_id = opened_change_id(&stdout(source.arc(&source.root).args(&begin_args)));
+            if let Some(plan) = plan_ref {
+                stdout(
+                    source
+                        .arc(&source.root)
+                        .args([
+                            "brief",
+                            &change_id,
+                            "--plan-ref",
+                            plan,
+                            "--plan-slice",
+                            "s1",
+                            "--body-file",
+                            "-",
+                        ])
+                        .write_stdin("Plan-bound change.\n"),
+                );
+            }
+            source.commit(
+                &source.root,
+                "work.txt",
+                "reviewed\n",
+                "feat: reviewed work",
+            );
+            stdout(source.arc(&source.root).args(["snapshot", &change_id]));
+            let review_out = stdout(
+                source
+                    .arc(&source.root)
+                    .env("ARC_ACTOR", "operator")
+                    .args([
+                        "review",
+                        &change_id,
+                        "--verdict",
+                        "changes-requested",
+                        "--cause",
+                        "executor",
+                        "--findings-json",
+                        "-",
+                    ])
+                    .write_stdin(r#"[{"summary":"Fix work","severity":"major","blocking":true}]"#),
+            );
+            let finding = review_out
+                .lines()
+                .find_map(|line| line.strip_prefix("finding: "))
+                .unwrap();
+            source.commit(&source.root, "work.txt", fix_content, "fix: repair finding");
+            stdout(source.arc(&source.root).args([
+                "resolve", &change_id, finding, "--status", "resolved", "--commit", "HEAD",
+            ]));
+            stdout(source.arc(&source.root).args(["snapshot", &change_id]));
+            change_id
+        };
+
+    // (a) Fixing commit within limit (1 deletion + 3 insertions = 4 lines <= 4) ships.
+    let within_id = make_repair_change("within-limit", &[], None, "a\nb\nc\n");
+    let check_within = json_stdout(
+        source
+            .arc(&source.root)
+            .args(["check", &within_id, "--json"]),
+    );
+    assert_eq!(check_within["ready"], true, "{check_within}");
+    assert!(
+        !check_within["reviewed_with_findings"].is_null(),
+        "{check_within}"
+    );
+    assert_eq!(check_within["final_round_max_lines"], 4, "{check_within}");
+    git(&source.root, &["checkout", "master"]);
+    stdout(source.arc(&source.root).args(["integrate", &within_id]));
+
+    // Reset master back to base_rev for clean independent branches below.
+    git(&source.root, &["reset", "--hard", &base_rev]);
+
+    // (b) Fixing commit exceeding limit (1 deletion + 5 insertions = 6 lines > 4) disqualifies.
+    let over_id = make_repair_change("over-limit", &[], None, "1\n2\n3\n4\n5\n");
+    let check_over_out = source
+        .arc(&source.root)
+        .args(["check", &over_id, "--json"])
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let check_over: serde_json::Value = serde_json::from_slice(&check_over_out).unwrap();
+    assert_eq!(check_over["ready"], false, "{check_over}");
+    assert!(
+        check_over["reviewed_with_findings"].is_null(),
+        "{check_over}"
+    );
+    let over_adv = check_over["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["code"] == "review-round-limit")
+        .and_then(|a| a["detail"].as_str())
+        .unwrap_or_else(|| panic!("missing review-round-limit advisory in {check_over}"));
+    assert!(
+        over_adv.contains("fix range changed 6 lines (limit 4)"),
+        "expected line count and limit in advisory: {over_adv}"
+    );
+    assert!(
+        over_adv.contains("shrink")
+            && over_adv.contains("defer")
+            && over_adv.contains("ordinary review"),
+        "expected both exits in advisory: {over_adv}"
+    );
+    git(&source.root, &["checkout", "master"]);
+    source
+        .arc(&source.root)
+        .args(["integrate", &over_id])
+        .assert()
+        .code(3);
+
+    // (c) Imported opening (`--final-round-max-lines 50`) and imported plan brief
+    // (`arc-policy` `final_round_max_lines = 50`) with a 6-line repair commit.
+    let open_raise_id = make_repair_change(
+        "open-raise",
+        &["--final-round-max-lines", "50"],
+        None,
+        "1\n2\n3\n4\n5\n",
+    );
+    source
+        .arc(&source.root)
+        .args(["check", &open_raise_id])
+        .assert()
+        .success();
+
+    let plan_path = stdout(
+        source
+            .arc(&source.root)
+            .args(["journal", "plan", "raise-limit", "--body-file", "-"])
+            .write_stdin(
+                "# Raise limit\n\n```arc-policy\n[review]\nfinal_round_max_lines = 50\n```\n\nBody.\n",
+            ),
+    );
+    let plan_file = Path::new(plan_path.lines().next().unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let brief_raise_id =
+        make_repair_change("brief-raise", &[], Some(&plan_file), "1\n2\n3\n4\n5\n");
+    source
+        .arc(&source.root)
+        .args(["check", &brief_raise_id])
+        .assert()
+        .success();
+
+    let open_bundle_path = source.home.join("open-raise.json");
+    stdout(source.arc(&source.root).args([
+        "export",
+        &open_raise_id,
+        "--output",
+        open_bundle_path.to_str().unwrap(),
+    ]));
+    let open_bundle: serde_json::Value =
+        serde_json::from_slice(&fs::read(&open_bundle_path).unwrap()).unwrap();
+
+    let brief_bundle_path = source.home.join("brief-raise.json");
+    stdout(source.arc(&source.root).args([
+        "export",
+        &brief_raise_id,
+        "--output",
+        brief_bundle_path.to_str().unwrap(),
+    ]));
+    let brief_bundle: serde_json::Value =
+        serde_json::from_slice(&fs::read(&brief_bundle_path).unwrap()).unwrap();
+
+    // Facts-only receiver (facts + review-authority, NO waiver): destination policy
+    // limit 4 must remain in force for both imported opening and imported plan brief.
+    let facts_receiver = Repo::new();
+    deliver_git_objects(&source, &facts_receiver);
+    git(&facts_receiver.root, &["reset", "--hard", &base_rev]);
+    bind_branch(&facts_receiver, &source, &open_bundle);
+    bind_branch(&facts_receiver, &source, &brief_bundle);
+    enroll(
+        &facts_receiver,
+        &open_bundle,
+        &["facts", "review-authority"],
+        &["operator", "tester"],
+        true,
+    );
+    received(&facts_receiver, &open_bundle_path, false)
+        .assert()
+        .success();
+    received(&facts_receiver, &brief_bundle_path, false)
+        .assert()
+        .success();
+
+    for id in [&open_raise_id, &brief_raise_id] {
+        let out = facts_receiver
+            .arc(&facts_receiver.root)
+            .args(["check", id, "--json"])
+            .assert()
+            .code(3)
+            .get_output()
+            .stdout
+            .clone();
+        let report: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(report["ready"], false, "{id}: {report}");
+        assert!(report["reviewed_with_findings"].is_null(), "{id}: {report}");
+        assert_eq!(report["final_round_max_lines"], 4, "{id}: {report}");
+        let adv = report["advisories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["code"] == "review-round-limit")
+            .and_then(|a| a["detail"].as_str())
+            .unwrap_or_else(|| panic!("missing review-round-limit advisory for {id}: {report}"));
+        assert!(
+            adv.contains("fix range changed 6 lines (limit 4)"),
+            "facts-only import for {id} must enforce destination limit 4: {adv}"
+        );
+    }
+
+    // Waiver-authorized receiver (facts + review-authority + waiver): both imported
+    // overrides take effect (limit 50) and qualify for `reviewed_with_findings`.
+    let waiver_receiver = Repo::new();
+    deliver_git_objects(&source, &waiver_receiver);
+    git(&waiver_receiver.root, &["reset", "--hard", &base_rev]);
+    bind_branch(&waiver_receiver, &source, &open_bundle);
+    bind_branch(&waiver_receiver, &source, &brief_bundle);
+    enroll(
+        &waiver_receiver,
+        &open_bundle,
+        &["facts", "review-authority", "waiver"],
+        &["operator", "tester"],
+        true,
+    );
+    received(&waiver_receiver, &open_bundle_path, false)
+        .assert()
+        .success();
+    received(&waiver_receiver, &brief_bundle_path, false)
+        .assert()
+        .success();
+
+    for id in [&open_raise_id, &brief_raise_id] {
+        let report = json_stdout(
+            waiver_receiver
+                .arc(&waiver_receiver.root)
+                .args(["check", id, "--json"]),
+        );
+        assert_eq!(report["ready"], true, "{id}: {report}");
+        assert!(
+            !report["reviewed_with_findings"].is_null(),
+            "{id}: {report}"
+        );
+        assert_eq!(report["final_round_max_lines"], 50, "{id}: {report}");
+    }
+}

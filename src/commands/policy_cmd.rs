@@ -123,6 +123,20 @@ pub fn show(ctx: &Ctx) -> Result<i32> {
              selection requires one)"
         ),
     }
+    let review_rounds = option_value(policy.review.rounds);
+    print_rule(
+        "review.rounds",
+        &review_rounds,
+        &format!("review.rounds={review_rounds}"),
+        &policy.sources,
+    );
+    let final_round_max_lines = option_value(policy.review.final_round_max_lines);
+    print_rule(
+        "review.final_round_max_lines",
+        &final_round_max_lines,
+        &format!("review.final_round_max_lines={final_round_max_lines}"),
+        &policy.sources,
+    );
     for item in &policy.review.checklist {
         print_rule(
             &format!("review.checklist[{item:?}]"),
@@ -165,6 +179,8 @@ pub fn show(ctx: &Ctx) -> Result<i32> {
         format!("policy.scope_growth_advisory_lines={scope_growth_lines}"),
         format!("policy.scope_new_files_advisory={scope_new_files}"),
         format!("provenance.git_identity={provenance}"),
+        format!("review.rounds={review_rounds}"),
+        format!("review.final_round_max_lines={final_round_max_lines}"),
     ];
     for (rule, sources) in policy.sources.as_map() {
         let effective_reuse = policy
@@ -173,7 +189,9 @@ pub fn show(ctx: &Ctx) -> Result<i32> {
             .map(|reuse| format!("candidates.evaluation_reuse={}", reuse.as_str()));
         if (rule.starts_with("policy.")
             || rule.starts_with("provenance.")
-            || rule.starts_with("candidates."))
+            || rule.starts_with("candidates.")
+            || rule.starts_with("review.rounds=")
+            || rule.starts_with("review.final_round_max_lines="))
             && !effective_scalars.contains(&rule)
             && effective_reuse.as_ref() != Some(&rule)
         {

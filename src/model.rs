@@ -40,7 +40,7 @@ impl std::error::Error for OperationFailure {}
 pub const SCHEMA_VERSION: u32 = 7;
 
 /// The newest ledger format this build understands.
-pub const STORE_FORMAT: u32 = 15;
+pub const STORE_FORMAT: u32 = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DisplacedClaim {
@@ -380,6 +380,8 @@ impl PlannerIdentity {
 pub struct PlanSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_rounds: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_round_max_lines: Option<std::num::NonZeroU64>,
     pub anchor: Option<String>,
     pub journal_dir: String,
     pub filename: String,
@@ -1455,6 +1457,10 @@ pub enum Payload {
         review_rounds: Option<std::num::NonZeroU32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         milestone_review_rounds: Option<std::num::NonZeroU32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        final_round_max_lines: Option<std::num::NonZeroU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        milestone_final_round_max_lines: Option<std::num::NonZeroU64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inherited_brief_scaffold: Option<String>,
         /// Default `--must-read` locators inherited from matching open local

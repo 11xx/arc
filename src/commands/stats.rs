@@ -2430,6 +2430,8 @@ mod tests {
                 Payload::ChangeOpened {
                     milestone_review_rounds: None,
                     review_rounds: None,
+                    final_round_max_lines: None,
+                    milestone_final_round_max_lines: None,
                     dangerous: false,
                     slug: "feat".into(),
                     title: "t".into(),
@@ -2798,6 +2800,8 @@ mod tests {
             Payload::ChangeOpened {
                 milestone_review_rounds: None,
                 review_rounds: None,
+                final_round_max_lines: None,
+                milestone_final_round_max_lines: None,
                 dangerous: false,
                 slug: change_id.into(),
                 title: change_id.into(),
