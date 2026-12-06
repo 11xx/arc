@@ -618,6 +618,56 @@ fn split_title(preamble: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// If the first non-blank line of `body` is an ATX Markdown heading
+/// (`#`..`######`) with non-empty text, returns `(heading_text, rest)` where
+/// `rest` is the body after that heading line.
+fn split_opening_heading(body: &str) -> Option<(&str, &str)> {
+    let mut rest = body;
+    while let Some((line, after)) = rest.split_once('\n') {
+        if !line.trim().is_empty() {
+            return parse_atx_heading(line).map(|title| (title, after));
+        }
+        rest = after;
+    }
+    if rest.trim().is_empty() {
+        return None;
+    }
+    parse_atx_heading(rest).map(|title| (title, ""))
+}
+
+fn parse_atx_heading(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let after_hashes = &trimmed[hashes..];
+    if !after_hashes.starts_with([' ', '\t']) {
+        return None;
+    }
+    let mut text = after_hashes.trim();
+    let without_trailing_hashes = text.trim_end_matches('#');
+    if without_trailing_hashes.len() < text.len() && without_trailing_hashes.ends_with([' ', '\t'])
+    {
+        text = without_trailing_hashes.trim_end();
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// The opening Markdown heading of an appended block, if its body opens with
+/// one. Used as a fallback title for untitled blocks in rendered pages and pin
+/// summaries.
+pub(crate) fn block_opening_heading(
+    body: &str,
+    events: &[JournalEvent],
+    file: &str,
+    block_id: &str,
+) -> Option<String> {
+    let (_, sections) = sections(body, events, file);
+    let section = sections.into_iter().find(|s| s.token == block_id)?;
+    split_opening_heading(section.body).map(|(heading, _)| heading.to_string())
+}
+
 struct PagePrivacy {
     mode: PrivateText,
     scanner: Rc<Scanner>,
@@ -754,10 +804,10 @@ impl Page<'_> {
                     .and_then(|event| event.title.as_deref())
             });
             let stamp = block_stamp(section.rest, recorded_title);
-            let block_title = id
-                .and_then(|id| self.block_titles.get(id))
-                .cloned()
-                .unwrap_or_else(|| self.untitled(section, id));
+            let (block_title, text) = match id.and_then(|id| self.block_titles.get(id)).cloned() {
+                Some(title) => (title, section.body),
+                None => self.untitled(section, id),
+            };
             let retraction = id.and_then(|id| self.amendments.retraction(id));
             let parts = stamp_parts(&stamp);
             toc.push(TocEntry {
@@ -784,11 +834,6 @@ impl Page<'_> {
                 ));
             }
             main.push_str("</header>\n");
-            let text = if block_title.starts_with("Position:") {
-                without_stance_line(section.body)
-            } else {
-                section.body
-            };
             main.push_str(&self.markdown(text, Shift::Block, &mut used, &mut toc));
             main.push_str("</section>\n");
         }
@@ -856,33 +901,44 @@ impl Page<'_> {
         })
     }
 
-    /// The title of a block its writer did not name: its kind, and for a
-    /// position the stance it takes.
-    fn untitled(&mut self, section: &Section<'_>, id: Option<&str>) -> String {
-        if section.label != "Position" {
-            return section.label.to_string();
+    /// The title and body of a block its writer did not name: for a position,
+    /// its stance (stripping the opening `Position:` line); otherwise an
+    /// opening Markdown heading in the body (stripping that line so it is not
+    /// rendered twice); else its kind label.
+    fn untitled<'b>(&mut self, section: &Section<'b>, id: Option<&str>) -> (String, &'b str) {
+        if section.label == "Position" {
+            let recorded = id.and_then(|id| {
+                self.events
+                    .iter()
+                    .find(|event| event.position_id.as_deref() == Some(id))
+                    .and_then(|event| event.stance.as_deref())
+            });
+            let written = section
+                .body
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .and_then(|line| line.trim().strip_prefix("Position:"))
+                .map(str::trim);
+            let stance = id
+                .and_then(|id| self.amendments.field(id, "stance", recorded))
+                .or(recorded)
+                .or(written)
+                .filter(|stance| !stance.is_empty());
+            if let Some(stance) = stance {
+                return (
+                    format!("Position: {}", self.privacy.text(Some("stance"), stance)),
+                    without_stance_line(section.body),
+                );
+            }
         }
-        let recorded = id.and_then(|id| {
-            self.events
-                .iter()
-                .find(|event| event.position_id.as_deref() == Some(id))
-                .and_then(|event| event.stance.as_deref())
-        });
-        let written = section
-            .body
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .and_then(|line| line.trim().strip_prefix("Position:"))
-            .map(str::trim);
-        let stance = id
-            .and_then(|id| self.amendments.field(id, "stance", recorded))
-            .or(recorded)
-            .or(written)
-            .filter(|stance| !stance.is_empty());
-        match stance {
-            Some(stance) => format!("Position: {}", self.privacy.text(Some("stance"), stance)),
-            None => "Position".to_string(),
+        if let Some((heading, rest)) = split_opening_heading(section.body) {
+            let place = id.map(|id| format!("title of {id}"));
+            let title = self
+                .privacy
+                .text(place.as_deref().or(Some("block title")), heading);
+            return (title, rest);
         }
+        (section.label.to_string(), section.body)
     }
 
     /// The date of the newest content block, when one was appended.

@@ -15790,7 +15790,7 @@ fn pending_global_exchange_refuses_global_writes_naming_the_global_import() {
                 "--body-file",
                 "-",
             ])
-            .write_stdin("# Rule\n"),
+            .write_stdin("Rule body.\n"),
     );
     let file = Path::new(path.trim())
         .file_name()
@@ -18930,4 +18930,386 @@ fn consume_decision_resolves_a_project_prefix() {
         ])
         .assert()
         .success();
+}
+
+#[test]
+fn global_doctor_skips_replica_identity_files_and_flags_malformed_names() {
+    let repo = Repo::new();
+    let global = repo.home.join(".local/ai/arc/journals/global");
+    stdout(
+        repo.arc(&repo.home)
+            .args([
+                "journal",
+                "memory",
+                "--global",
+                "operator-practice",
+                "--title",
+                "Operator practice",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Keep global journals clean.\n"),
+    );
+    assert!(
+        global.join("replica.json").is_file(),
+        "global write should allocate replica.json"
+    );
+
+    let report = json_stdout(
+        repo.arc(&repo.home)
+            .args(["journal", "doctor", "--global", "--json"]),
+    );
+    assert_eq!(report["problems"].as_array().unwrap().len(), 0, "{report}");
+
+    // The staging file written during replica identity creation is also skipped.
+    fs::write(global.join(".replica.json.pending"), "{}").unwrap();
+    let report = json_stdout(
+        repo.arc(&repo.home)
+            .args(["journal", "doctor", "--global", "--json"]),
+    );
+    assert_eq!(report["problems"].as_array().unwrap().len(), 0, "{report}");
+
+    // A genuinely malformed filename in the global journal is still flagged.
+    fs::write(global.join("stray-notes.md"), "# Stray\n").unwrap();
+    repo.arc(&repo.home)
+        .args(["journal", "doctor", "--global"])
+        .assert()
+        .code(1)
+        .stdout(predicates::str::contains(
+            "malformed-artifact-name: stray-notes.md",
+        ));
+
+    // A project journal does not use replica.json, so dropping one there still reports.
+    let project_hot = journal_dir(&repo);
+    fs::create_dir_all(&project_hot).unwrap();
+    fs::write(project_hot.join("replica.json"), "{}").unwrap();
+    repo.arc(&repo.root)
+        .args(["journal", "doctor"])
+        .assert()
+        .code(1)
+        .stdout(predicates::str::contains(
+            "malformed-artifact-name: replica.json",
+        ));
+}
+
+#[test]
+fn redact_allows_hyphen_leading_replace_and_with_values() {
+    let repo = Repo::new();
+    let path = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "note", "list-secret", "--body-file", "-"])
+            .write_stdin("# Notes\n\n- secret token value\n- keep this item\n"),
+    );
+    let file = Path::new(path.trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "redact",
+            &file,
+            "--replace",
+            "- secret token value",
+            "--with",
+            "- [redacted item]",
+            "--reason",
+            "remove secret list item",
+        ])
+        .assert()
+        .success();
+
+    let body = fs::read_to_string(path.trim()).unwrap();
+    assert!(body.contains("- [redacted item]"), "{body}");
+    assert!(!body.contains("secret token value"), "{body}");
+    assert!(body.contains("- keep this item"), "{body}");
+}
+
+#[test]
+fn title_flag_refuses_body_opening_with_h1_and_allows_h2() {
+    let repo = Repo::new();
+    let dir = journal_dir(&repo);
+
+    for kind in ["note", "todo", "handoff"] {
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                kind,
+                "dup-h1",
+                "--title",
+                "Given title",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("\n# Heading in body\n\nBody text.\n")
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("Given title"))
+            .stderr(predicates::str::contains("# Given title"))
+            .stderr(predicates::str::contains("# Heading in body"));
+    }
+    assert!(
+        !dir.exists() || journal_event_log(&dir).is_empty(),
+        "refused --title writes must record nothing"
+    );
+
+    // A body opening with H2 under --title is valid and emits one H1.
+    let ok_path = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "note",
+                "h2-under-title",
+                "--title",
+                "Given title",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("## Subheading\n\nDetails.\n"),
+    );
+    let written = fs::read_to_string(ok_path.trim()).unwrap();
+    assert_eq!(written, "# Given title\n\n## Subheading\n\nDetails.\n");
+}
+
+#[test]
+fn unanchored_journal_refusal_names_candidate_slug_existence_bind_and_caveats() {
+    let repo = Repo::new();
+    let cwd = repo.home.join("unanchored/work");
+    fs::create_dir_all(&cwd).unwrap();
+    let canonical = fs::canonicalize(&cwd).unwrap();
+    let slug = canonical.to_string_lossy().replace(['/', '.'], "-");
+    let candidate = repo.home.join(".local/ai/journals").join(&slug);
+
+    repo.arc(&cwd)
+        .args(["journal", "dir"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(format!(
+            "{} (does not exist)",
+            candidate.display()
+        )))
+        .stderr(predicates::str::contains("arc journal bind"))
+        .stderr(predicates::str::contains(
+            "ARC_JOURNAL_DIR for a per-invocation override (records no anchor)",
+        ))
+        .stderr(predicates::str::contains(
+            "a path-prefix entry covering a directory with repositories beneath it will shadow their Git discovery",
+        ));
+
+    // When the candidate slug directory already exists and is bound to another
+    // anchor, the refusal reports that it exists and names its bound anchor.
+    let other = repo.home.join("other-owner");
+    fs::create_dir_all(&other).unwrap();
+    let other_canonical = fs::canonicalize(&other).unwrap();
+    fs::create_dir_all(&candidate).unwrap();
+    fs::write(
+        candidate.join("bindings.jsonl"),
+        format!(
+            "{{\"schema\":\"journal-binding/1\",\"ts\":\"2026-10-16T00:00:00Z\",\"event\":\"bound\",\"anchor\":{}}}\n",
+            serde_json::to_string(&other_canonical.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    repo.arc(&cwd)
+        .args(["journal", "dir"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(format!(
+            "{} (exists, bound to {})",
+            candidate.display(),
+            other_canonical.display()
+        )));
+}
+
+#[test]
+fn bulk_consume_requires_kind_refuses_mixed_previews_dry_run_and_is_atomic() {
+    let repo = Repo::new();
+    let dir = journal_dir(&repo);
+    let file_of = |kind: &str, topic: &str, body: &str| {
+        let out = stdout(
+            repo.arc(&repo.root)
+                .args(["journal", kind, topic, "--body-file", "-"])
+                .write_stdin(body.to_string()),
+        );
+        Path::new(out.trim())
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let h1 = file_of("handoff", "batch-one", "# Handoff 1\n\nWork.\n");
+    let h2 = file_of("handoff", "batch-two", "# Handoff 2\n\nWork.\n");
+    let h_claimed = file_of("handoff", "batch-claimed", "# Handoff claimed\n\nWork.\n");
+    let d1 = file_of("decision", "keep-decision", "# Decision\n\nKeep.\n");
+    let m1 = file_of("memory", "keep-memory", "# Memory\n\nKeep.\n");
+    let disc_q = {
+        let out = stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    "note",
+                    "open-q",
+                    "--kind",
+                    "discussion",
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("# Open Q\n\nDiscuss.\n"),
+        );
+        Path::new(out.trim())
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "question",
+                &disc_q,
+                "--placement",
+                "opening",
+                "--option",
+                "yes",
+                "--option",
+                "no",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Should we ship?\n"),
+    );
+
+    repo.arc(&repo.root)
+        .env("ARC_SESSION", "holder-session")
+        .args(["claim", &h_claimed])
+        .assert()
+        .success();
+
+    let consumed_count = || {
+        journal_event_log(&dir)
+            .into_iter()
+            .filter(|event| event["event"] == "consumed")
+            .count()
+    };
+
+    // Multiple files without --kind must refuse before writing anything.
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &h1, &h2])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("requires --kind"));
+    assert_eq!(consumed_count(), 0);
+
+    // Mixed kinds with --kind handoff must refuse naming every mismatched file and its kind.
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &h1, &d1, &m1, "--kind", "handoff"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(format!("{d1} (decision)")))
+        .stderr(predicates::str::contains(format!("{m1} (memory)")));
+    assert_eq!(consumed_count(), 0);
+
+    // Single file with mismatched --kind also refuses naming the file and kind.
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &m1, "--kind", "handoff"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(format!("{m1} (memory)")));
+    assert_eq!(consumed_count(), 0);
+
+    // Dry-run works for single file (no --kind needed) and writes no events.
+    let single_preview =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "consume", &h1, "--dry-run"]),
+        );
+    assert!(
+        single_preview.contains(&format!("would consume: {h1} (handoff) [done]")),
+        "{single_preview}"
+    );
+    assert!(
+        single_preview.contains("nothing written"),
+        "{single_preview}"
+    );
+    assert_eq!(consumed_count(), 0);
+
+    // Dry-run works for multiple files with matching --kind and writes no events.
+    let multi_preview = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "consume",
+        &h1,
+        &h2,
+        "--kind",
+        "handoff",
+        "--outcome",
+        "discarded",
+        "--dry-run",
+    ]));
+    assert!(
+        multi_preview.contains(&format!("would consume: {h1} (handoff) [discarded]")),
+        "{multi_preview}"
+    );
+    assert!(
+        multi_preview.contains(&format!("would consume: {h2} (handoff) [discarded]")),
+        "{multi_preview}"
+    );
+    assert!(
+        multi_preview.contains("dry run: would consume 2 artifact(s) [discarded]; nothing written"),
+        "{multi_preview}"
+    );
+    assert_eq!(consumed_count(), 0);
+
+    // Atomic preflight: claim check on 2nd artifact refuses both in dry-run and real run,
+    // leaving 1st artifact unconsumed.
+    for extra in [&["--dry-run"][..], &[][..]] {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.args(["journal", "consume", &h1, &h_claimed, "--kind", "handoff"]);
+        cmd.args(extra);
+        cmd.assert()
+            .failure()
+            .stderr(predicates::str::contains(&h_claimed))
+            .stderr(predicates::str::contains("open claim"));
+        assert_eq!(consumed_count(), 0);
+    }
+
+    // Dry-run also enforces unanswered question checks.
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &disc_q, "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unanswered question"));
+    assert_eq!(consumed_count(), 0);
+
+    // Valid bulk consume marks both handoffs consumed and leaves decision/memory untouched.
+    let out = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "consume",
+        &h1,
+        &h2,
+        "--kind",
+        "handoff",
+        "--outcome",
+        "done",
+        "--note",
+        "batch handoff cleanup",
+    ]));
+    assert!(out.contains(&format!("consumed: {h1} [done]")), "{out}");
+    assert!(out.contains(&format!("consumed: {h2} [done]")), "{out}");
+    assert_eq!(consumed_count(), 2);
+
+    // Already-consumed check fails on dry-run too.
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &h1, "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("already consumed"));
 }

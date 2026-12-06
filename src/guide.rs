@@ -434,6 +434,15 @@ ORIENT INSIDE A PROJECT (start here, in this order)
   Use journal position FILE --archived to argue there, and journal unarchive
   FILE to restore storage. Terminal resolution remains terminal unless
   explicitly reversed:
+    arc journal consume FILE... [--kind KIND] [--outcome done|discarded|superseded]
+        [--note TEXT] [--decision FILE] [--drop-questions]
+        [--acknowledge-claim ID]... [--dry-run]
+                         Consume one or more artifacts so they leave `open`.
+                         More than one file requires `--kind`; every selected
+                         artifact is validated (kind, existence, consumption,
+                         questions, claims) before any event is written.
+                         `--dry-run` previews exact files, kinds, and outcome
+                         without writing.
     arc journal reopen FILE... --reason TEXT [--dry-run]
     arc journal reopen --session ID --since TIME [--until TIME]
         --reason TEXT [--dry-run]
@@ -2423,8 +2432,11 @@ STANDING REFERENCES (what a project keeps coming back to)
   A page is the readable copy of one artifact away from the terminal:
     arc journal render <address> [--out FILE] [--strip-private|--keep-private]
                          One standalone HTML page: the corrected title, the
-                         body, each appended block under its title and
-                         anchored by its ID, and a contents list (a rail on a
+                         body, each appended block under its title (falling
+                         back to an untitled block's opening Markdown heading
+                         and omitting that line from its body, while recorded
+                         or corrected titles still win) and anchored by its ID,
+                         and a contents list (a rail on a
                          wide screen; folded on a narrow one past eight
                          entries). Recorded corrections and retractions show
                          where they apply. Other headings, such as
@@ -7975,8 +7987,9 @@ const JOURNAL_RESOLUTION: &str = r#"JOURNAL DIRECTORY RESOLUTION
   configuration. Git repositories, including unborn ones, already imply a
   journal; a first journal write records their binding. Binding refuses an
   existing binding or configured scope, arc's home, and journal directories
-  and their descendants. A first unanchored write names bind and its target
-  without creating them. ARC_JOURNAL_DIR writes record no binding; unset it
+  and their descendants. An unanchored refusal names `arc journal bind`, the
+  candidate slug journal path and whether it exists, without creating it.
+  ARC_JOURNAL_DIR is a per-invocation override that records no anchor; unset it
   and use bind for a durable project. Bound directories without Git appear
   in workspace backlog, report and pins with their journal holdings and no
   ledger. Workspace list and inbox aggregate ledgers only.

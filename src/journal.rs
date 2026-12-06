@@ -765,8 +765,9 @@ pub struct KindWrite {
     /// Body source: a file path, or '-' for stdin (written verbatim)
     #[arg(long)]
     pub body_file: Option<String>,
-    /// Title for the `# <title>` heading; a body opening on prose is
-    /// otherwise headed from the topic slug
+    /// Title for the `# <title>` heading; refuses if the body already opens
+    /// with an H1 (`# `); a body opening on prose is otherwise headed from the
+    /// topic slug
     #[arg(long)]
     pub title: Option<String>,
     /// Scaffold template around the body (.arc/templates/<name>.md or a
@@ -1773,10 +1774,19 @@ pub enum JournalCmd {
     /// `arc guide journal-workbenches`
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Workbench(workbench::WorkbenchArgs),
-    /// Mark an artifact consumed so it leaves the `open` queue
+    /// Mark one or more artifacts consumed so they leave the `open` queue.
+    /// Consuming more than one artifact requires `--kind` so mixed-kind
+    /// selections are refused before any event is written. `--dry-run`
+    /// validates the selection and previews exact filenames, kinds, and
+    /// outcome without writing
     Consume {
-        /// Artifact filename inside the journal dir (a name, not a path)
-        filename: String,
+        /// Artifact filenames inside the journal dir (names, not paths)
+        #[arg(required = true, num_args = 1..)]
+        filenames: Vec<String>,
+        /// Require every selected artifact to be this kind (required when
+        /// consuming more than one artifact)
+        #[arg(long, value_parser = parse_journal_kind_filter)]
+        kind: Option<String>,
         /// How it was discharged
         #[arg(long, value_enum, default_value = "done")]
         outcome: ConsumeOutcome,
@@ -1795,6 +1805,9 @@ pub enum JournalCmd {
         /// every claim it ends rather than discovering them afterwards
         #[arg(long = "acknowledge-claim")]
         acknowledge_claim: Vec<String>,
+        /// Validate the selection and preview what would be consumed without writing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Reverse a recorded consumption without rewriting the event log.
     ///
@@ -2021,11 +2034,17 @@ pub enum JournalCmd {
             long = "replace",
             value_name = "OLD",
             requires = "with",
-            conflicts_with = "body_file"
+            conflicts_with = "body_file",
+            allow_hyphen_values = true
         )]
         replace: Vec<String>,
         /// Replacement for the --replace at the same position
-        #[arg(long = "with", value_name = "NEW", requires = "replace")]
+        #[arg(
+            long = "with",
+            value_name = "NEW",
+            requires = "replace",
+            allow_hyphen_values = true
+        )]
         with: Vec<String>,
         /// The whole new body: a file path, or '-' for stdin
         #[arg(long, required_unless_present = "replace")]
@@ -2125,7 +2144,8 @@ impl JournalCmd {
                 LaneCmd::Open { .. } | LaneCmd::Renew { .. } | LaneCmd::Close { .. }
             ),
             JournalCmd::Workbench(args) => args.writes(),
-            JournalCmd::Transition { dry_run, .. }
+            JournalCmd::Consume { dry_run, .. }
+            | JournalCmd::Transition { dry_run, .. }
             | JournalCmd::Reopen { dry_run, .. }
             | JournalCmd::Relocate { dry_run, .. }
             | JournalCmd::Redact { dry_run, .. } => !dry_run,
@@ -2493,20 +2513,24 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
         JournalCmd::Lane { command } => lane(ctx, command),
         JournalCmd::Workbench(args) => workbench::run(ctx, args),
         JournalCmd::Consume {
-            filename,
+            filenames,
+            kind,
             outcome,
             note,
             decision,
             drop_questions,
             acknowledge_claim,
-        } => consume(
+            dry_run,
+        } => consume_many(
             ctx,
-            &filename,
+            &filenames,
+            kind.as_deref(),
             outcome,
             note.as_deref(),
             decision.as_deref(),
             drop_questions,
             &acknowledge_claim,
+            dry_run,
         ),
         JournalCmd::Reopen {
             files,
@@ -2653,6 +2677,7 @@ pub(crate) enum ArtifactReference {
 
 const GLOBAL_PROJECT_ID: &str = "arc-global-journal";
 const GLOBAL_REPLICA_FILE: &str = "replica.json";
+const GLOBAL_REPLICA_PENDING_FILE: &str = ".replica.json.pending";
 
 fn global_replica(hot: &Path) -> Result<Option<crate::replica::ReplicaIdentity>> {
     let path = hot.join(GLOBAL_REPLICA_FILE);
@@ -2675,7 +2700,7 @@ fn ensure_global_replica(hot: &Path) -> Result<crate::replica::ReplicaIdentity> 
         repository_id: crate::ids::new_identifier(),
     };
     std::fs::create_dir_all(hot)?;
-    let staged = hot.join(".replica.json.pending");
+    let staged = hot.join(GLOBAL_REPLICA_PENDING_FILE);
     std::fs::write(&staged, serde_json::to_vec(&identity)?)?;
     std::fs::rename(staged, hot.join(GLOBAL_REPLICA_FILE))?;
     Ok(identity)
@@ -5369,6 +5394,7 @@ fn doctor(ctx: &Ctx, json: bool) -> Result<i32> {
         }
     }
 
+    let is_global = is_global_dir(&dir)?;
     let mut hot_files = Vec::new();
     let mut retired_kind_counts = HashMap::new();
     if dir.is_dir() {
@@ -5381,7 +5407,12 @@ fn doctor(ctx: &Ctx, json: bool) -> Result<i32> {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if name == "events.jsonl" || name == "bindings.jsonl" || name == PROVENANCE_BACKUP {
+            if name == "events.jsonl"
+                || name == "bindings.jsonl"
+                || name == PROVENANCE_BACKUP
+                || (is_global
+                    && (name == GLOBAL_REPLICA_FILE || name == GLOBAL_REPLICA_PENDING_FILE))
+            {
                 continue;
             }
             names.push(name);
@@ -5792,15 +5823,27 @@ fn resolve_with_unbound(cwd: &Path, allow_unbound: bool) -> Result<JournalResolu
             relative_config_prefix: false,
         });
     }
+    let proposed_status = if proposed.is_dir() {
+        match recorded_anchor(&proposed)? {
+            Some(other) => format!("exists, bound to {other}"),
+            None => "exists".to_string(),
+        }
+    } else if proposed.exists() {
+        "exists".to_string()
+    } else {
+        "does not exist".to_string()
+    };
     bail!(
         "cannot resolve a stable journal anchor from {}: checked ARC_JOURNAL_DIR \
          (environment), [journals.dirs] path prefixes (config), Git discovery, recorded \
-         anchors, and the journal this path would slug to; no source matched; \
-         run `arc journal bind` from this directory to create {}; \
-         set ARC_JOURNAL_DIR or add an absolute path-prefix entry \
-         to {}; a path-prefix entry covering a directory with repositories beneath it will \
-         shadow their Git discovery",
+         anchors, and the candidate slug journal {} ({}); no source matched; \
+         run `arc journal bind` from this directory to create a durable anchor at {}; \
+         set ARC_JOURNAL_DIR for a per-invocation override (records no anchor), or add an \
+         absolute [journals.dirs] path-prefix entry to {} (a path-prefix entry covering a \
+         directory with repositories beneath it will shadow their Git discovery)",
         canonical_cwd.display(),
+        proposed.display(),
+        proposed_status,
         proposed.display(),
         cfg.config_path.display()
     )
@@ -6912,7 +6955,7 @@ pub(crate) fn feedback_file(ctx: &Ctx, write: &FeedbackWrite<'_>) -> Result<Feed
     let filename =
         allocate_artifact_name(write.dir, &format!("{stamp}-{topic}-{FEEDBACK_KIND}.md"))?;
     let path = write.dir.join(&filename);
-    let contents = headed(&topic, write.title, None, &body);
+    let contents = headed(&topic, write.title, None, &body)?;
 
     let mut event = JournalEvent::base(ctx, now, &topic, "note");
     event.file = Some(filename.clone());
@@ -7275,16 +7318,32 @@ fn heading_from_topic(topic: &str) -> String {
     }
 }
 
+/// The opening H1 heading line (`# ...`) if the first non-blank line of `body`
+/// starts with `# `.
+fn opening_h1(body: &str) -> Option<&str> {
+    let line = body.lines().find(|line| !line.trim().is_empty())?;
+    let trimmed = line.trim();
+    trimmed.starts_with("# ").then_some(trimmed)
+}
+
 /// The artifact's contents: the authored body under a heading, with any
 /// derived prelude between them.
 ///
-/// An explicit title always wins. A body that opens on prose is given a
-/// heading derived from its topic, because an artifact whose queue row names
-/// nothing is one nobody finds again; the derivation is announced so the
-/// author can correct it while the artifact is still in front of them. The
-/// heading is decided from the authored body alone, so a prelude the tool
-/// derived never stands in for one the author wrote.
-fn headed(topic: &str, title: Option<&str>, prelude: Option<&str>, body: &str) -> String {
+/// An explicit title refuses a body that already opens with an H1 (`# `),
+/// naming both headings rather than emitting duplicate H1s. A body that opens
+/// on prose is given a heading derived from its topic, because an artifact
+/// whose queue row names nothing is one nobody finds again; the derivation is
+/// announced so the author can correct it while the artifact is still in front
+/// of them. The heading is decided from the authored body alone, so a prelude
+/// the tool derived never stands in for one the author wrote.
+fn headed(topic: &str, title: Option<&str>, prelude: Option<&str>, body: &str) -> Result<String> {
+    if let (Some(title), Some(existing)) = (title, opening_h1(body)) {
+        bail!(
+            "cannot apply --title ({title:?}, rendered as `# {title}`): body already opens with \
+             H1 {existing:?}; drop --title to keep the body's heading, or remove the leading `# ` \
+             line from the body"
+        );
+    }
     let heading = match title {
         Some(title) => Some(title.to_string()),
         None if opens_with_heading(body) => None,
@@ -7300,10 +7359,10 @@ fn headed(topic: &str, title: Option<&str>, prelude: Option<&str>, body: &str) -
         Some(prelude) => crate::commands::scaffold::prepended(prelude, body),
         None => body.to_string(),
     };
-    match heading {
+    Ok(match heading {
         Some(heading) => format!("# {heading}\n\n{body}"),
         None => body,
-    }
+    })
 }
 
 /// A body filled into its scaffold template. The heading the author's body
@@ -7403,7 +7462,7 @@ fn note(ctx: &Ctx, kind: JournalKind, write: &KindWrite, prelude: Option<&str>) 
     // A derived prelude sits above the body and is never enough on its own:
     // machine-readable state is the cheap half, and an artifact carrying only
     // that says nothing a successor could not read from the repository.
-    let mut contents = headed(topic, title, prelude, &body);
+    let mut contents = headed(topic, title, prelude, &body)?;
     let planners = planners_for_write(ctx, kind, write, &body)?;
     if let Some(planners) = planners.as_ref() {
         contents = apply_planner_headers(&contents, planners);
@@ -19526,6 +19585,12 @@ fn unanswered_questions(events: &[JournalEvent], filename: &str) -> Vec<String> 
     open
 }
 
+struct ConsumePlan {
+    file: String,
+    topic: String,
+    kind: String,
+}
+
 pub(crate) fn consume(
     ctx: &Ctx,
     filename: &str,
@@ -19535,11 +19600,84 @@ pub(crate) fn consume(
     drop_questions: bool,
     acknowledge_claim: &[String],
 ) -> Result<i32> {
+    consume_many(
+        ctx,
+        &[filename.to_string()],
+        None,
+        outcome,
+        note,
+        decision,
+        drop_questions,
+        acknowledge_claim,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consume_many(
+    ctx: &Ctx,
+    filenames: &[String],
+    kind_filter: Option<&str>,
+    outcome: ConsumeOutcome,
+    note: Option<&str>,
+    decision: Option<&str>,
+    drop_questions: bool,
+    acknowledge_claim: &[String],
+    dry_run: bool,
+) -> Result<i32> {
+    if filenames.is_empty() {
+        bail!("consume requires one or more artifact filenames");
+    }
+    let mut unique_files: Vec<&str> = Vec::with_capacity(filenames.len());
+    for filename in filenames {
+        if !unique_files.contains(&filename.as_str()) {
+            unique_files.push(filename.as_str());
+        }
+    }
+    if filenames.len() > 1 && kind_filter.is_none() {
+        bail!(
+            "consuming multiple artifacts ({} selected) requires --kind <KIND> so mixed-kind \
+             selections are refused before writing",
+            unique_files.len()
+        );
+    }
+
     let dir = resolve_dir(&ctx.cwd)?;
-    let _transition = lock_journal_transition(&dir)?;
-    check_artifact_name(ctx, filename)?;
-    ensure_storage_settled(&dir, &read_events(&dir)?, filename)?;
-    let target_kind = parse_artifact_name(filename).map(|(_, _, kind)| kind);
+    let _transition = (!dry_run)
+        .then(|| lock_journal_transition(&dir))
+        .transpose()?;
+    let events = read_events(&dir)?;
+
+    let mut plans: Vec<ConsumePlan> = Vec::with_capacity(unique_files.len());
+    for filename in &unique_files {
+        let (topic, kind) = check_artifact_name(ctx, filename)?;
+        plans.push(ConsumePlan {
+            file: (*filename).to_string(),
+            topic,
+            kind,
+        });
+    }
+
+    if let Some(expected_kind) = kind_filter {
+        let mismatched: Vec<(&str, &str)> = plans
+            .iter()
+            .filter(|plan| plan.kind != expected_kind)
+            .map(|plan| (plan.file.as_str(), plan.kind.as_str()))
+            .collect();
+        if !mismatched.is_empty() {
+            let listed = mismatched
+                .iter()
+                .map(|(file, kind)| format!("  {file} ({kind})"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!(
+                "--kind {expected_kind} refused {} mismatched artifact{} (nothing written):\n{listed}",
+                mismatched.len(),
+                if mismatched.len() == 1 { "" } else { "s" },
+            );
+        }
+    }
+
     let mut decision_filename = None;
     let mut decision_project = None;
     let mut decision_kind = None;
@@ -19559,8 +19697,8 @@ pub(crate) fn consume(
         let Some((_, _, kind)) = parse_artifact_name(artifact) else {
             bail!("{artifact:?} is not a journal artifact name (<timestamp>-<topic>-<kind>.md)");
         };
-        let conclusion_allowed = target_kind.as_deref().is_some_and(|target_kind| {
-            is_actionable_kind(target_kind) && target_kind != JournalKind::Discussion.as_str()
+        let conclusion_allowed = plans.iter().all(|plan| {
+            is_actionable_kind(&plan.kind) && plan.kind != JournalKind::Discussion.as_str()
         });
         if kind != JournalKind::Decision.as_str()
             && !(conclusion_allowed && kind == JournalKind::Conclusion.as_str())
@@ -19599,61 +19737,99 @@ pub(crate) fn consume(
         decision_kind = Some(kind);
         decision_digest = Some(format!("sha256:{}", hex::encode(Sha256::digest(&bytes))));
     }
-    if filename.contains(['/', '\\']) {
-        bail!("consume takes an artifact filename inside the archive dir, not a path");
+
+    // Atomic preflight: validate every selected artifact before writing any
+    // consumption event.
+    for plan in &plans {
+        ensure_storage_settled(&dir, &events, &plan.file)?;
+        if artifact_body_path(&dir, &plan.file).is_none() {
+            return Err(missing_write_target(&dir, &plan.file));
+        }
+        if is_consumed(&events, &plan.file) {
+            bail!("{} is already consumed (see the journal)", plan.file);
+        }
+        // An artifact can carry two different things: work to do, and a question
+        // to settle. Consumption disposes of the work correctly, and would drop
+        // the question into a file no queue lists — a derived view that silently
+        // under-reports, which is the failure this whole surface exists to avoid.
+        let open = unanswered_questions(&events, &plan.file);
+        if !open.is_empty() && !drop_questions {
+            bail!(
+                "{} holds {} unanswered question{}: {}\n\
+                 tip: settle it with `arc journal answer {} --question <id> \
+                 --option <choice> --body-file -`, re-file it as its own artifact, \
+                 or pass --drop-questions and say in --note where it went",
+                plan.file,
+                open.len(),
+                if open.len() == 1 { "" } else { "s" },
+                open.join(", "),
+                plan.file,
+            );
+        }
+        ensure_claims_acknowledged(&events, &plan.file, acknowledge_claim, "consume")?;
     }
-    let Some((_, topic, _)) = parse_artifact_name(filename) else {
-        bail!("{filename:?} is not a journal artifact name (<timestamp>-<topic>-<kind>.md)");
-    };
-    if artifact_body_path(&dir, filename).is_none() {
-        return Err(missing_write_target(&dir, filename));
-    }
-    let events = read_events(&dir)?;
-    if is_consumed(&events, filename) {
-        bail!("{filename} is already consumed (see the journal)");
-    }
-    // An artifact can carry two different things: work to do, and a question
-    // to settle. Consumption disposes of the work correctly, and would drop
-    // the question into a file no queue lists — a derived view that silently
-    // under-reports, which is the failure this whole surface exists to avoid.
-    let open = unanswered_questions(&events, filename);
-    if !open.is_empty() && !drop_questions {
-        bail!(
-            "{filename} holds {} unanswered question{}: {}\n\
-             tip: settle it with `arc journal answer {filename} --question <id> \
-             --option <choice> --body-file -`, re-file it as its own artifact, \
-             or pass --drop-questions and say in --note where it went",
-            open.len(),
-            if open.len() == 1 { "" } else { "s" },
-            open.join(", ")
+
+    if dry_run {
+        for plan in &plans {
+            println!(
+                "would consume: {} ({}) [{}]",
+                plan.file,
+                plan.kind,
+                outcome.as_str()
+            );
+            if plan.kind == JournalKind::Discussion.as_str() {
+                for warning in untested_discussion(&events, &plan.file) {
+                    println!("warning: {warning}");
+                }
+            }
+        }
+        if let (Some(decision), Some(kind)) =
+            (decision_filename.as_deref(), decision_kind.as_deref())
+        {
+            let project = decision_project_label
+                .as_deref()
+                .map(|label| format!("{label}::"))
+                .unwrap_or_default();
+            println!("resolved by: {project}{decision}   ({kind})");
+        }
+        println!(
+            "dry run: would consume {} artifact(s) [{}]; nothing written",
+            plans.len(),
+            outcome.as_str()
         );
+        return Ok(0);
     }
-    ensure_claims_acknowledged(&events, filename, acknowledge_claim, "consume")?;
-    let mut event = JournalEvent::base(ctx, Utc::now(), &topic, "consumed");
-    event.file = Some(filename.to_string());
-    event.outcome = Some(outcome.as_str().to_string());
-    event.note = note.map(str::to_string);
-    event.decision = decision_filename;
-    event.decision_project = decision_project;
-    event.decision_kind = decision_kind;
-    event.decision_digest = decision_digest;
-    append_event(ctx, &dir, &event)?;
-    println!("consumed: {filename} [{}]", outcome.as_str());
-    // A one-participant discussion is a legitimate way to settle something,
-    // and the resolver is already required to be a person or a lead. What the
-    // resolver should not do is resolve one without being told which it was:
-    // `discussion` renders these two facts, and until now `consume` read
-    // neither, so one round by one model was disposed of with exactly the
-    // ceremony a reversal survived. Discarding earns the warning too — more
-    // so, since nothing at all is kept.
-    if target_kind.as_deref() == Some(JournalKind::Discussion.as_str()) {
-        for warning in untested_discussion(&events, filename) {
-            println!("warning: {warning}");
+
+    let now = Utc::now();
+    let mut records = Vec::with_capacity(plans.len());
+    for plan in &plans {
+        let mut event = JournalEvent::base(ctx, now, &plan.topic, "consumed");
+        event.file = Some(plan.file.clone());
+        event.outcome = Some(outcome.as_str().to_string());
+        event.note = note.map(str::to_string);
+        event.decision = decision_filename.clone();
+        event.decision_project = decision_project.clone();
+        event.decision_kind = decision_kind.clone();
+        event.decision_digest = decision_digest.clone();
+        records.push(event);
+    }
+    append_events(ctx, &dir, &records)?;
+    for plan in &plans {
+        println!("consumed: {} [{}]", plan.file, outcome.as_str());
+        // A one-participant discussion is a legitimate way to settle something,
+        // and the resolver is already required to be a person or a lead. What the
+        // resolver should not do is resolve one without being told which it was:
+        // `discussion` renders these two facts, and until now `consume` read
+        // neither, so one round by one model was disposed of with exactly the
+        // ceremony a reversal survived. Discarding earns the warning too — more
+        // so, since nothing at all is kept.
+        if plan.kind == JournalKind::Discussion.as_str() {
+            for warning in untested_discussion(&events, &plan.file) {
+                println!("warning: {warning}");
+            }
         }
     }
-    if let (Some(decision), Some(kind)) =
-        (event.decision.as_deref(), event.decision_kind.as_deref())
-    {
+    if let (Some(decision), Some(kind)) = (decision_filename.as_deref(), decision_kind.as_deref()) {
         let project = decision_project_label
             .as_deref()
             .map(|label| format!("{label}::"))
@@ -21447,7 +21623,7 @@ fn transition(
             format!("{inherited}{heading}\n")
         }
     };
-    let mut contents = headed(&topic, title, None, &body);
+    let mut contents = headed(&topic, title, None, &body)?;
     let planners = if to == JournalKind::Plan {
         let metadata = planner_metadata(
             &body,

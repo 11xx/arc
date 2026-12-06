@@ -220,14 +220,22 @@ fn pin_row(dir: &Path, events: &[JournalEvent], file: &str, pin: &JournalEvent) 
             Some((label, id, event))
         })
         .collect();
-    let last_block = appended.last().map(|(label, id, event)| LastBlock {
-        kind: label,
-        id: id.to_string(),
-        title: (event.event == "evidence")
+    let last_block = appended.last().map(|(label, id, event)| {
+        let recorded = (event.event == "evidence")
             .then(|| amendments.field(id, "title", event.title.as_deref()))
             .flatten()
-            .map(str::to_string),
-        at: event.ts.clone(),
+            .map(str::to_string);
+        let title = recorded.or_else(|| {
+            let path = super::artifact_body_path(dir, file)?;
+            let body = std::fs::read_to_string(path).ok()?;
+            super::page::block_opening_heading(&body, events, file, id)
+        });
+        LastBlock {
+            kind: label,
+            id: id.to_string(),
+            title,
+            at: event.ts.clone(),
+        }
     });
     let active_at = appended
         .last()

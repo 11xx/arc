@@ -678,3 +678,136 @@ fn a_long_contents_list_starts_folded() {
         );
     }
 }
+
+/// Claim: an untitled appended block whose first non-blank line is a Markdown
+/// heading uses that heading text as its block title (and `last_block.title` in
+/// pin rows) and omits that heading line from the rendered block body so there
+/// is no duplicate heading; recorded and corrected titles still win, and
+/// privacy checks still inspect the extracted heading.
+#[test]
+fn untitled_block_opening_heading_titles_block_without_duplicating_and_respects_recorded_titles() {
+    let repo = Repo::new();
+    let file = note(
+        &repo,
+        &repo.root,
+        "levels-untitled",
+        "# Rendering levels\n\nIntro paragraph.\n",
+    );
+
+    // Append an untitled block opening on `## Heading` after a leading blank line.
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "append", &file, "--body-file", "-"])
+            .write_stdin(
+                "\n## Native route in full\n\nMeasured 1.2 ms.\n\n### Subdetail\n\nDetails.\n",
+            ),
+    );
+    let dir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+    let untitled_id = journal_event_log(&dir)
+        .iter()
+        .rev()
+        .find(|event| event["event"] == "evidence")
+        .and_then(|event| event["evidence_id"].as_str())
+        .unwrap()
+        .to_string();
+
+    // Pin row `last_block.title` picks up the opening heading fallback.
+    repo.arc(&repo.root)
+        .args(["journal", "pin", &file, "--reason", "Reference"])
+        .assert()
+        .success();
+    let pins = json_stdout(repo.arc(&repo.root).args(["journal", "pins", "--json"]));
+    assert_eq!(
+        pins["pins"][0]["last_block"]["title"], "Native route in full",
+        "{pins}"
+    );
+
+    // Append a recorded-title block whose body also opens with `## Heading`.
+    let titled_id = append(
+        &repo,
+        &repo.root,
+        &file,
+        "Recorded title",
+        "## Body heading\n\nKept in body.\n",
+    );
+
+    let (output, page) = render(&repo, &repo.root, &file, &[]);
+    assert!(output.status.success(), "{output:?}");
+    let html = fs::read_to_string(&page).unwrap();
+
+    // Untitled block carries its opening heading in h2 and contents once,
+    // without repeating it inside the block body.
+    assert!(
+        html.contains(&format!(
+            "<a href=\"#{untitled_id}\">Native route in full <span class=\"toc-stamp\">"
+        )),
+        "{html}"
+    );
+    assert!(html.contains("<h2>Native route in full</h2>"), "{html}");
+    assert_eq!(
+        html.matches("Native route in full").count(),
+        2,
+        "expected heading only in TOC and block h2, not duplicated in body:\n{html}"
+    );
+    assert!(html.contains("Measured 1.2 ms."), "{html}");
+    assert!(
+        html.contains("<h4 id=\"subdetail\">Subdetail</h4>"),
+        "{html}"
+    );
+
+    // Recorded title wins and keeps the body's opening heading inside the body.
+    assert!(
+        html.contains(&format!(
+            "<a href=\"#{titled_id}\">Recorded title <span class=\"toc-stamp\">"
+        )),
+        "{html}"
+    );
+    assert!(html.contains("<h2>Recorded title</h2>"), "{html}");
+    assert!(
+        html.contains("<h3 id=\"body-heading\">Body heading</h3>"),
+        "{html}"
+    );
+
+    // Correcting the untitled block's title overrides the fallback heading and
+    // leaves the body's opening heading in the rendered body.
+    stdout(repo.arc(&repo.root).args([
+        "journal",
+        "correct",
+        &file,
+        "--target",
+        &untitled_id,
+        "--field",
+        "title",
+        "--value",
+        "Corrected title",
+    ]));
+    let (output, page) = render(&repo, &repo.root, &file, &[]);
+    assert!(output.status.success(), "{output:?}");
+    let html = fs::read_to_string(&page).unwrap();
+    assert!(html.contains("<h2>Corrected title</h2>"), "{html}");
+    assert!(
+        html.contains("<h3 id=\"native-route-in-full\">Native route in full</h3>"),
+        "{html}"
+    );
+
+    // Privacy scanning still inspects an untitled block's extracted heading.
+    let priv_file = note(&repo, &repo.root, "priv-heading", "# Privacy check\n");
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "append", &priv_file, "--body-file", "-"])
+            .write_stdin("## Reach nas.local directly\n\nSafe body.\n"),
+    );
+    let (refused, _) = render(&repo, &repo.root, &priv_file, &[]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("nas.local"), "{stderr}");
+
+    let (stripped, page) = render(&repo, &repo.root, &priv_file, &["--strip-private"]);
+    assert!(stripped.status.success(), "{stripped:?}");
+    let html = fs::read_to_string(&page).unwrap();
+    assert!(
+        html.contains("<h2>Reach [private host] directly</h2>"),
+        "{html}"
+    );
+    assert!(!html.contains("nas.local"), "{html}");
+}
