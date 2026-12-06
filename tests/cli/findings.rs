@@ -2929,3 +2929,50 @@ fn a_foreign_series_home_checks_its_linked_changes_lifecycle() {
         .failure()
         .stderr(predicates::str::contains("is closed"));
 }
+
+/// Claim: native inline findings accept `tags` (`["data-safety"]`) in
+/// `--findings-json` without emitting an unknown-field warning on stderr.
+#[test]
+fn inline_findings_accept_tags_without_unknown_field_warning() {
+    let repo = Repo::new();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "tagged-inline", "--no-worktree"]),
+    );
+    repo.commit(&repo.root, "work.txt", "work\n", "feat: add work");
+    stdout(repo.arc(&repo.root).args(["snapshot", "tagged-inline"]));
+
+    let output = repo
+        .arc(&repo.root)
+        .args([
+            "review",
+            "tagged-inline",
+            "--verdict",
+            "changes-requested",
+            "--cause",
+            "executor",
+            "--findings-json",
+            "-",
+        ])
+        .write_stdin(
+            r#"[{"summary":"Protects data","severity":"major","blocking":true,"tags":["data-safety"]}]"#,
+        )
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("unknown field"),
+        "tags triggered an unknown-field warning: {stderr}"
+    );
+    let state =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["findings", "tagged-inline", "--format", "json"]),
+        );
+    assert_eq!(
+        state["findings"][0]["tags"],
+        serde_json::json!(["data-safety"]),
+        "{state:#}"
+    );
+}

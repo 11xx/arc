@@ -1599,8 +1599,9 @@ pub(super) fn record_verdict(
         ),
         other => other.map(|reason| reason.trim().to_string()),
     };
+    let salvaged_causes = receipt.is_some_and(super::receipt::ItemGuard::has_dropped_causes);
     match verdict {
-        Verdict::ChangesRequested if causes.is_empty() => {
+        Verdict::ChangesRequested if causes.is_empty() && !salvaged_causes => {
             bail!("--cause is required with --verdict changes-requested")
         }
         Verdict::Approved | Verdict::CommentOnly if !causes.is_empty() => {
@@ -1969,6 +1970,7 @@ const FINDING_FIELDS: InputFields = InputFields {
         "summary",
         "body",
         "anchor",
+        "tags",
         "forge_sources",
     ],
     aliases: &[
@@ -2190,6 +2192,7 @@ mod tests {
             ("bdoy", "body"),
             ("path", "anchor"),
             ("anchors", "anchor"),
+            ("tag", "tags"),
         ] {
             assert_eq!(misspelled_fields(key, &FINDING_FIELDS), [field], "{key}");
         }

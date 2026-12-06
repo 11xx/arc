@@ -3008,8 +3008,8 @@ pub enum ReplayOutcome {
     /// `git replay` produced `tip`, and arc moved the branch and its worktree
     /// to it in this same invocation.
     Replayed { tip: String },
-    /// Git's rebase command moved the branch instead. What it produced is not
-    /// observed, so nothing about the result is a mechanical replay.
+    /// Git's rebase command moved the branch instead. The caller can verify
+    /// equivalence of its result against the original edit.
     Rebased,
     /// Git stopped on a conflict and left the rebase in progress for a person
     /// to resolve. Nothing is aborted: the partial replay is their work.
@@ -3027,7 +3027,7 @@ pub enum ReplayOutcome {
 /// happened.
 ///
 /// Where Git cannot replay, refuses, or conflicts, `git rebase` performs the
-/// replay and nothing about its result is observed. A rebase that stops on a
+/// replay. This operation does not establish equivalence. A rebase that stops on a
 /// conflict is an outcome, not a failure: it leaves state a person continues
 /// from. Any other rebase failure — an unknown revision, a refusal — is an
 /// error, and leaves no rebase in progress to distinguish it.

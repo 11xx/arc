@@ -16,15 +16,32 @@ use std::fs;
 pub const SCHEMA: &str = "arc-review-receipt/1";
 pub const RESULT_SCHEMA: &str = "arc-receipt-result/1";
 
-/// The values a receipt field accepts, keyed by the field's path in an item,
-/// as a template prints them for the reader filling it in.
-fn vocabulary() -> serde_json::Value {
-    use clap::ValueEnum;
-    let severities: Vec<serde_json::Value> = Severity::value_variants()
+/// The values a closed enum accepts in a receipt template, in definition order.
+fn enum_vocabulary<T: clap::ValueEnum + Serialize>() -> Vec<serde_json::Value> {
+    T::value_variants()
         .iter()
-        .map(|severity| serde_json::to_value(severity).expect("a severity serializes"))
-        .collect();
-    serde_json::json!({ "findings[].severity": severities })
+        .map(|variant| serde_json::to_value(variant).expect("vocabulary variant serializes"))
+        .collect()
+}
+
+/// The narrower vocabulary emitted by templates issued before all closed
+/// receipt fields were declared inline.
+fn legacy_vocabulary() -> serde_json::Value {
+    serde_json::json!({
+        "findings[].severity": enum_vocabulary::<Severity>(),
+    })
+}
+
+/// The values closed receipt fields accept, keyed by each field's path in an
+/// item, as a template prints them for the reader filling it in.
+fn vocabulary() -> serde_json::Value {
+    serde_json::json!({
+        "verdict": enum_vocabulary::<Verdict>(),
+        "causes[]": enum_vocabulary::<ReviewCause>(),
+        "findings[].severity": enum_vocabulary::<Severity>(),
+        "findings[].tags[]": enum_vocabulary::<crate::model::FindingTag>(),
+        "dispositions[].disposition": enum_vocabulary::<ReceiptDisposition>(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,27 +411,16 @@ struct RawReviewer {
     model: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawItem {
     key: String,
-    #[serde(default)]
     judged_at: Option<String>,
-    kind: ItemKind,
     subject: serde_json::Value,
-    #[serde(default)]
     verdict: Option<Verdict>,
-    #[serde(default)]
     causes: Vec<ReviewCause>,
-    #[serde(default)]
     body: Option<String>,
-    #[serde(default)]
     findings: Vec<RawFinding>,
-    #[serde(default)]
     dispositions: Vec<RawDisposition>,
-    #[serde(default)]
     assessment: Option<serde_json::Value>,
-    #[serde(default)]
     extent: Option<RawExtent>,
 }
 
@@ -422,28 +428,23 @@ struct RawItem {
 /// globs with exclusions, in the change's diff (the default) or its tree.
 /// arc resolves the globs against the subject `arc audit` reads when it
 /// records the item; the globs themselves are never stored.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Serialize)]
 struct RawExtent {
-    #[serde(default)]
     domain: Option<crate::extent::Domain>,
-    #[serde(default)]
     whole: bool,
-    #[serde(default)]
     paths: Vec<String>,
-    #[serde(default)]
     exclude: Vec<String>,
 }
 
 impl RawExtent {
-    fn input(&self) -> Result<crate::extent::ExtentInput> {
+    fn input(&self, path: &str) -> Result<crate::extent::ExtentInput> {
         use crate::extent::InputScope;
         let scope = match (self.whole, self.paths.is_empty()) {
             (true, true) if self.exclude.is_empty() => InputScope::Whole,
             (true, _) => {
                 return Err(refuse(
                     "invalid",
-                    "extent: \"whole\": true takes no \"paths\" or \"exclude\"",
+                    format!("{path}: \"whole\": true takes no \"paths\" or \"exclude\""),
                 ))
             }
             (false, false) => InputScope::Paths {
@@ -453,8 +454,10 @@ impl RawExtent {
             (false, true) => {
                 return Err(refuse(
                     "invalid",
-                    "extent names neither \"whole\": true nor \"paths\"; set one, or leave \
-                     extent null for a read whose extent is not established",
+                    format!(
+                        "{path}: names neither \"whole\": true nor \"paths\"; set one, or leave \
+                         extent null for a read whose extent is not established"
+                    ),
                 ))
             }
         };
@@ -465,23 +468,19 @@ impl RawExtent {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Serialize)]
 struct RawFinding {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<crate::model::FindingTag>,
     severity: Severity,
     blocking: bool,
     summary: String,
-    #[serde(default)]
     body: Option<String>,
-    #[serde(default)]
     path: Option<String>,
-    #[serde(default)]
     line: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 enum ReceiptDisposition {
     Fixed,
@@ -501,12 +500,10 @@ impl ReceiptDisposition {
     }
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone)]
 struct RawDisposition {
     finding: String,
     disposition: ReceiptDisposition,
-    #[serde(default)]
     evidence: Option<String>,
 }
 
@@ -565,6 +562,7 @@ pub(crate) struct ItemGuard {
     item_digest: String,
     receipt: crate::custody::Content,
     dispositions: Vec<RawDisposition>,
+    has_dropped_causes: bool,
 }
 
 fn declared_judgment(
@@ -589,6 +587,13 @@ fn declared_judgment(
 }
 
 impl ItemGuard {
+    /// Whether this item salvaged unrecognized `causes` strings during
+    /// preparation, permitting a `changes-requested` receipt item to record
+    /// even when no recognized `ReviewCause` remained.
+    pub(super) fn has_dropped_causes(&self) -> bool {
+        self.has_dropped_causes
+    }
+
     pub(crate) fn basis_time(
         &self,
         ctx: &Ctx,
@@ -1015,54 +1020,369 @@ struct Item {
     guard: ItemGuard,
     assessed: Option<crate::assessment::Assessment>,
     extent: Option<crate::extent::ExtentInput>,
+    dropped_causes: Vec<String>,
+    warnings: Vec<String>,
+}
+
+fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+fn expect_object<'a>(
+    value: &'a serde_json::Value,
+    path: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>> {
+    value.as_object().ok_or_else(|| {
+        refuse(
+            "invalid",
+            format!("{path}: expected an object, got {}", json_type_name(value)),
+        )
+    })
+}
+
+fn deny_unknown_fields(
+    map: &serde_json::Map<String, serde_json::Value>,
+    path: &str,
+    allowed: &[&str],
+) -> Result<()> {
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            let expected = allowed
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(refuse(
+                "invalid",
+                format!("{path}.{key}: unknown field `{key}`, expected one of {expected}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_value<T: serde::de::DeserializeOwned>(value: &serde_json::Value, path: &str) -> Result<T> {
+    serde_json::from_value(value.clone())
+        .map_err(|error| refuse("invalid", format!("{path}: {error}")))
+}
+
+fn parse_required<T: serde::de::DeserializeOwned>(
+    map: &serde_json::Map<String, serde_json::Value>,
+    path: &str,
+    key: &str,
+) -> Result<T> {
+    let field_path = format!("{path}.{key}");
+    let Some(value) = map.get(key) else {
+        return Err(refuse(
+            "invalid",
+            format!("{field_path}: missing field `{key}`"),
+        ));
+    };
+    parse_value(value, &field_path)
+}
+
+fn parse_optional<T: serde::de::DeserializeOwned>(
+    map: &serde_json::Map<String, serde_json::Value>,
+    path: &str,
+    key: &str,
+) -> Result<Option<T>> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => parse_value(value, &format!("{path}.{key}")).map(Some),
+    }
+}
+
+fn parse_vec_field<T, F>(
+    map: &serde_json::Map<String, serde_json::Value>,
+    path: &str,
+    key: &str,
+    required: bool,
+    mut parse_elem: F,
+) -> Result<Vec<T>>
+where
+    F: FnMut(&str, &serde_json::Value) -> Result<T>,
+{
+    let field_path = format!("{path}.{key}");
+    let Some(value) = map.get(key) else {
+        if required {
+            return Err(refuse(
+                "invalid",
+                format!("{field_path}: missing field `{key}`"),
+            ));
+        }
+        return Ok(Vec::new());
+    };
+    let Some(entries) = value.as_array() else {
+        return Err(refuse(
+            "invalid",
+            format!(
+                "{field_path}: expected an array, got {}",
+                json_type_name(value)
+            ),
+        ));
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        out.push(parse_elem(&format!("{field_path}[{idx}]"), entry)?);
+    }
+    Ok(out)
+}
+
+fn parse_frontier(path: &str, value: &serde_json::Value) -> Result<Frontier> {
+    let map = expect_object(value, path)?;
+    deny_unknown_fields(map, path, &["verdicts", "findings", "dispositions"])?;
+    Ok(Frontier {
+        verdicts: parse_vec_field(map, path, "verdicts", true, |p, v| parse_value(v, p))?,
+        findings: parse_vec_field(map, path, "findings", true, |p, v| parse_value(v, p))?,
+        dispositions: parse_vec_field(map, path, "dispositions", true, |p, v| parse_value(v, p))?,
+    })
+}
+
+fn parse_verdict_subject(path: &str, value: &serde_json::Value) -> Result<VerdictSubject> {
+    let map = expect_object(value, path)?;
+    deny_unknown_fields(
+        map,
+        path,
+        &[
+            "origin",
+            "change",
+            "patchset",
+            "base",
+            "head",
+            "brief_digest",
+            "frontier",
+        ],
+    )?;
+    let frontier_val = map.get("frontier").ok_or_else(|| {
+        refuse(
+            "invalid",
+            format!("{path}.frontier: missing field `frontier`"),
+        )
+    })?;
+    Ok(VerdictSubject {
+        origin: parse_required(map, path, "origin")?,
+        change: parse_required(map, path, "change")?,
+        patchset: parse_required(map, path, "patchset")?,
+        base: parse_required(map, path, "base")?,
+        head: parse_required(map, path, "head")?,
+        brief_digest: parse_optional(map, path, "brief_digest")?,
+        frontier: parse_frontier(&format!("{path}.frontier"), frontier_val)?,
+    })
+}
+
+fn parse_audit_subject(path: &str, value: &serde_json::Value) -> Result<AuditSubject> {
+    let map = expect_object(value, path)?;
+    deny_unknown_fields(
+        map,
+        path,
+        &[
+            "origin", "change", "closure", "revision", "patchset", "debts", "frontier",
+        ],
+    )?;
+    let frontier_val = map.get("frontier").ok_or_else(|| {
+        refuse(
+            "invalid",
+            format!("{path}.frontier: missing field `frontier`"),
+        )
+    })?;
+    Ok(AuditSubject {
+        origin: parse_required(map, path, "origin")?,
+        change: parse_required(map, path, "change")?,
+        closure: parse_required(map, path, "closure")?,
+        revision: parse_required(map, path, "revision")?,
+        patchset: parse_optional(map, path, "patchset")?,
+        debts: parse_vec_field(map, path, "debts", true, |p, v| parse_value(v, p))?,
+        frontier: parse_frontier(&format!("{path}.frontier"), frontier_val)?,
+    })
+}
+
+fn parse_raw_finding(path: &str, value: &serde_json::Value) -> Result<RawFinding> {
+    let map = expect_object(value, path)?;
+    deny_unknown_fields(
+        map,
+        path,
+        &[
+            "tags", "severity", "blocking", "summary", "body", "path", "line",
+        ],
+    )?;
+    Ok(RawFinding {
+        tags: parse_vec_field(map, path, "tags", false, |p, v| parse_value(v, p))?,
+        severity: parse_required(map, path, "severity")?,
+        blocking: parse_required(map, path, "blocking")?,
+        summary: parse_required(map, path, "summary")?,
+        body: parse_optional(map, path, "body")?,
+        path: parse_optional(map, path, "path")?,
+        line: parse_optional(map, path, "line")?,
+    })
+}
+
+fn parse_raw_disposition(path: &str, value: &serde_json::Value) -> Result<RawDisposition> {
+    let map = expect_object(value, path)?;
+    deny_unknown_fields(map, path, &["finding", "disposition", "evidence"])?;
+    Ok(RawDisposition {
+        finding: parse_required(map, path, "finding")?,
+        disposition: parse_required(map, path, "disposition")?,
+        evidence: parse_optional(map, path, "evidence")?,
+    })
+}
+
+fn parse_raw_extent(path: &str, value: &serde_json::Value) -> Result<RawExtent> {
+    let map = expect_object(value, path)?;
+    deny_unknown_fields(map, path, &["domain", "whole", "paths", "exclude"])?;
+    let whole = match map.get("whole") {
+        None => false,
+        Some(val) => parse_value(val, &format!("{path}.whole"))?,
+    };
+    Ok(RawExtent {
+        domain: parse_optional(map, path, "domain")?,
+        whole,
+        paths: parse_vec_field(map, path, "paths", false, |p, v| parse_value(v, p))?,
+        exclude: parse_vec_field(map, path, "exclude", false, |p, v| parse_value(v, p))?,
+    })
+}
+
+fn dropped_causes_warning(index: usize, dropped: &[String]) -> String {
+    let allowed = enum_vocabulary::<ReviewCause>()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(|s| format!("`{s}`")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let quoted = dropped
+        .iter()
+        .map(|s| format!("{s:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "items[{index}].causes: dropped unrecognized value(s) {quoted} \
+         (expected one of {allowed}); raw receipt kept unmodified in custody"
+    )
 }
 
 /// Parse and check what an item says on its own, before any lock: shape,
 /// contradictions within it, and its assessment.
 fn prepare(
+    index: usize,
     kind: ItemKind,
     value: &serde_json::Value,
     issued_at: &str,
     receipt: &crate::custody::Content,
     receipt_dir: &Path,
 ) -> Result<Item> {
+    let item_path = format!("items[{index}]");
     if kind == ItemKind::Verdict && value.get("extent").is_some() {
         return Err(refuse(
             "extent-not-accepted",
-            "a verdict item records no extent: an extent is what an audit of what shipped \
-             covered; drop it from the verdict item",
+            format!(
+                "{item_path}.extent: a verdict item records no extent: an extent is what an \
+                 audit of what shipped covered; drop it from the verdict item"
+            ),
         ));
     }
-    let raw: RawItem = serde_json::from_value(value.clone())
-        .map_err(|error| refuse("invalid", format!("not an {SCHEMA} item: {error}")))?;
-    if raw.kind != kind {
+    let map = expect_object(value, &item_path)?;
+    deny_unknown_fields(
+        map,
+        &item_path,
+        &[
+            "key",
+            "judged_at",
+            "kind",
+            "subject",
+            "verdict",
+            "causes",
+            "body",
+            "findings",
+            "dispositions",
+            "assessment",
+            "extent",
+        ],
+    )?;
+    let key: String = parse_required(map, &item_path, "key")?;
+    let judged_at: Option<String> = parse_optional(map, &item_path, "judged_at")?;
+    let item_kind: ItemKind = parse_required(map, &item_path, "kind")?;
+    if item_kind != kind {
         return Err(refuse(
             "invalid",
-            "the item's kind differs from the receipt's",
+            format!("{item_path}.kind: the item's kind differs from the receipt's"),
         ));
     }
-    let subject = match kind {
-        ItemKind::Verdict => serde_json::from_value(raw.subject.clone()).map(Subject::Verdict),
-        ItemKind::Audit => serde_json::from_value(raw.subject.clone()).map(Subject::Audit),
-    }
-    .map_err(|error| {
+    let subject_value = map.get("subject").cloned().ok_or_else(|| {
         refuse(
             "invalid",
-            format!("not a {} subject: {error}", kind.as_str()),
+            format!("{item_path}.subject: missing field `subject`"),
         )
     })?;
-    let Some(verdict) = raw.verdict else {
-        return Err(refuse("invalid", "the item's verdict is not filled in"));
+    let subject_path = format!("{item_path}.subject");
+    let subject = match kind {
+        ItemKind::Verdict => {
+            Subject::Verdict(parse_verdict_subject(&subject_path, &subject_value)?)
+        }
+        ItemKind::Audit => Subject::Audit(parse_audit_subject(&subject_path, &subject_value)?),
     };
-    let extent = raw.extent.as_ref().map(RawExtent::input).transpose()?;
+    let verdict: Option<Verdict> = parse_optional(map, &item_path, "verdict")?;
+    let raw_causes: Vec<String> = parse_vec_field(map, &item_path, "causes", false, |p, v| {
+        parse_value::<String>(v, p)
+    })?;
+    let mut causes = Vec::new();
+    let mut dropped_causes = Vec::new();
+    for entry in raw_causes {
+        match serde_json::from_value::<ReviewCause>(serde_json::Value::String(entry.clone())) {
+            Ok(cause) => causes.push(cause),
+            Err(_) => dropped_causes.push(entry),
+        }
+    }
+    let body: Option<String> = parse_optional(map, &item_path, "body")?;
+    let findings: Vec<RawFinding> =
+        parse_vec_field(map, &item_path, "findings", false, parse_raw_finding)?;
+    let dispositions: Vec<RawDisposition> = parse_vec_field(
+        map,
+        &item_path,
+        "dispositions",
+        false,
+        parse_raw_disposition,
+    )?;
+    let assessment = map.get("assessment").cloned();
+    let raw_extent = match map.get("extent") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(val) => Some(parse_raw_extent(&format!("{item_path}.extent"), val)?),
+    };
+    let raw = RawItem {
+        key,
+        judged_at,
+        subject: subject_value,
+        verdict,
+        causes,
+        body,
+        findings,
+        dispositions,
+        assessment,
+        extent: raw_extent,
+    };
+    let Some(verdict) = raw.verdict else {
+        return Err(refuse(
+            "invalid",
+            format!("{item_path}.verdict: the item's verdict is not filled in"),
+        ));
+    };
+    let extent = raw
+        .extent
+        .as_ref()
+        .map(|ext| ext.input(&format!("{item_path}.extent")))
+        .transpose()?;
     let blocking: Vec<String> = raw
         .findings
         .iter()
         .enumerate()
         .filter(|(_, finding)| finding.blocking)
-        .map(|(index, finding)| {
+        .map(|(finding_index, finding)| {
             format!(
-                "findings[{index}] {:?} (severity {}, blocking: true)",
+                "findings[{finding_index}] {:?} (severity {}, blocking: true)",
                 finding.summary,
                 serde_json::to_value(finding.severity)
                     .ok()
@@ -1082,36 +1402,44 @@ fn prepare(
         ));
     }
     match (kind, verdict) {
-        (ItemKind::Verdict, Verdict::ChangesRequested) if raw.causes.is_empty() => {
+        (ItemKind::Verdict, Verdict::ChangesRequested)
+            if raw.causes.is_empty() && dropped_causes.is_empty() =>
+        {
             return Err(refuse(
                 "contradiction",
-                "changes-requested without causes; name the root cause of the requested rework",
+                format!(
+                    "{item_path}.causes: changes-requested without causes; name the root cause \
+                     of the requested rework"
+                ),
             ));
         }
         (ItemKind::Verdict, Verdict::Approved | Verdict::CommentOnly) if !raw.causes.is_empty() => {
             return Err(refuse(
                 "contradiction",
-                "causes are only valid with changes-requested",
+                format!("{item_path}.causes: causes are only valid with changes-requested"),
             ));
         }
         (ItemKind::Audit, _) if !raw.causes.is_empty() => {
-            return Err(refuse("invalid", "an audit records no causes"));
+            return Err(refuse(
+                "invalid",
+                format!("{item_path}.causes: an audit records no causes"),
+            ));
         }
         _ => {}
     }
-    for (index, finding) in raw.findings.iter().enumerate() {
+    for (finding_index, finding) in raw.findings.iter().enumerate() {
         if finding.line.is_some() && finding.path.is_none() {
             return Err(refuse(
                 "invalid",
-                format!("findings[{index}] names a line without a path"),
+                format!("{item_path}.findings[{finding_index}] names a line without a path"),
             ));
         }
         if kind == ItemKind::Audit && finding.path.is_some() {
             return Err(refuse(
                 "invalid",
                 format!(
-                    "findings[{index}] names a path; audit findings cannot carry an anchor, \
-                     which resolves through a patchset diff"
+                    "{item_path}.findings[{finding_index}] names a path; audit findings cannot \
+                     carry an anchor, which resolves through a patchset diff"
                 ),
             ));
         }
@@ -1124,7 +1452,10 @@ fn prepare(
             let bytes = fs::read(&path).map_err(|error| {
                 refuse(
                     "invalid",
-                    format!("cannot read assessment {}: {error}", path.display()),
+                    format!(
+                        "{item_path}.assessment: cannot read assessment {}: {error}",
+                        path.display()
+                    ),
                 )
             })?;
             digest_input.push_str("\nassessment ");
@@ -1132,26 +1463,40 @@ fn prepare(
             let text = String::from_utf8(bytes).map_err(|_| {
                 refuse(
                     "invalid",
-                    format!("assessment {} is not UTF-8", path.display()),
+                    format!(
+                        "{item_path}.assessment: assessment {} is not UTF-8",
+                        path.display()
+                    ),
                 )
             })?;
             Some(crate::assessment::parse(&text).map_err(|error| {
                 refuse(
                     "invalid",
-                    format!("assessment {}: {error:#}", path.display()),
+                    format!(
+                        "{item_path}.assessment: assessment {}: {error:#}",
+                        path.display()
+                    ),
                 )
             })?)
         }
         Some(object @ serde_json::Value::Object(_)) => Some(
             crate::assessment::parse(&object.to_string())
-                .map_err(|error| refuse("invalid", format!("assessment: {error:#}")))?,
+                .map_err(|error| refuse("invalid", format!("{item_path}.assessment: {error:#}")))?,
         ),
         Some(_) => {
             return Err(refuse(
                 "invalid",
-                "assessment must be an agent-routing-assessment object or a path",
+                format!(
+                    "{item_path}.assessment: assessment must be an agent-routing-assessment \
+                     object or a path"
+                ),
             ))
         }
+    };
+    let warnings = if dropped_causes.is_empty() {
+        Vec::new()
+    } else {
+        vec![dropped_causes_warning(index, &dropped_causes)]
     };
     let item_digest = hex::encode(Sha256::digest(digest_input.as_bytes()));
     let guard = ItemGuard {
@@ -1165,12 +1510,15 @@ fn prepare(
         item_digest,
         receipt: receipt.clone(),
         dispositions: raw.dispositions.clone(),
+        has_dropped_causes: !dropped_causes.is_empty(),
     };
     Ok(Item {
         raw,
         guard,
         assessed,
         extent,
+        dropped_causes,
+        warnings,
     })
 }
 
@@ -1196,6 +1544,10 @@ struct ItemResult {
     unobserved: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     findings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dropped_causes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     binding: Option<AuditorBinding>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1237,6 +1589,8 @@ impl ItemResult {
             reason: Some(reason),
             unobserved,
             findings: Vec::new(),
+            dropped_causes: Vec::new(),
+            warnings: Vec::new(),
             binding: None,
             uncovered_authors: Vec::new(),
             bar: None,
@@ -1330,7 +1684,7 @@ pub fn ingest(ctx: &Ctx, kind: ItemKind, path: &Path, json: bool) -> Result<i32>
     if envelope
         .vocabulary
         .as_ref()
-        .is_some_and(|named| *named != vocabulary())
+        .is_some_and(|named| *named != vocabulary() && *named != legacy_vocabulary())
     {
         bail!("the receipt's vocabulary is not the template's; keep the template's vocabulary");
     }
@@ -1344,7 +1698,7 @@ pub fn ingest(ctx: &Ctx, kind: ItemKind, path: &Path, json: bool) -> Result<i32>
             .get("kind")
             .cloned()
             .and_then(|value| serde_json::from_value::<ItemKind>(value).ok())
-            .with_context(|| format!("items[{index}] names no kind (verdict or audit)"))?;
+            .with_context(|| format!("items[{index}].kind names no kind (verdict or audit)"))?;
         kinds.insert(named.as_str());
         if named != kind {
             if kinds.len() > 1 {
@@ -1379,7 +1733,7 @@ pub fn ingest(ctx: &Ctx, kind: ItemKind, path: &Path, json: bool) -> Result<i32>
 
     let mut results = Vec::new();
     for (index, value) in envelope.items.iter().enumerate() {
-        let item = match prepare(kind, value, &issued_at, &content, &receipt_dir) {
+        let mut item = match prepare(index, kind, value, &issued_at, &content, &receipt_dir) {
             Ok(item) => item,
             Err(error) => {
                 let mut result = ItemResult::refused(index, &error);
@@ -1391,6 +1745,8 @@ pub fn ingest(ctx: &Ctx, kind: ItemKind, path: &Path, json: bool) -> Result<i32>
         let change = item.guard.subject.change().to_string();
         let item_digest = item.guard.item_digest.clone();
         let key = item.guard.key.clone();
+        let dropped_causes = std::mem::take(&mut item.dropped_causes);
+        let warnings = std::mem::take(&mut item.warnings);
         let (recorded, output) =
             crate::operation_output::capture(|| record(&represented, kind, &change, item));
         let mut result = match recorded {
@@ -1410,6 +1766,8 @@ pub fn ingest(ctx: &Ctx, kind: ItemKind, path: &Path, json: bool) -> Result<i32>
                     reason: None,
                     unobserved: Vec::new(),
                     findings: Vec::new(),
+                    dropped_causes,
+                    warnings,
                     binding: None,
                     uncovered_authors: Vec::new(),
                     bar: None,
@@ -1467,6 +1825,9 @@ pub fn ingest(ctx: &Ctx, kind: ItemKind, path: &Path, json: bool) -> Result<i32>
             for line in result.output.lines() {
                 println!("  {line}");
             }
+            for warning in &result.warnings {
+                println!("  warning: {warning}");
+            }
             if let (Some(code), Some(reason)) = (result.code, &result.reason) {
                 println!("  refused ({code}): {reason}");
             }
@@ -1494,6 +1855,7 @@ fn record(
         guard,
         assessed,
         extent,
+        ..
     } = item;
     let verdict = raw.verdict.expect("prepare refuses an unfilled verdict");
     match kind {

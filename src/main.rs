@@ -1980,11 +1980,9 @@ enum Cmd {
     /// Record a finding disposition (supersedes current tips automatically)
     ///
     /// A review finding takes its disposition while the change is open. On an
-    /// integrated change, a review finding left open when the change shipped
-    /// takes a post-integration disposition, recorded beside the finding
-    /// state the change shipped with, which stays as it shipped; readers show
-    /// both. A finding released by the receiver's eligible disposition graph
-    /// at integration takes none. Recorded dispositions replay independently
+    /// integrated change, a review finding left open or deferred at shipment
+    /// can take a post-integration disposition. Readers show it beside the
+    /// disposition the change shipped with. Recorded dispositions replay independently
     /// of receiver trust; eligibility is assessed in the receiver's projection.
     /// An audit finding takes its disposition after integration.
     /// A disposition is not a verdict and discharges no review debt.
@@ -2134,7 +2132,8 @@ enum Cmd {
         /// `line_end`, or one edit away) refuses the batch; any other is
         /// ignored with a warning, except a finding's `id`, ignored silently
         /// because IDs are assigned by arc. An approval cannot carry a
-        /// blocking finding. Optional forge_sources is an array of exact
+        /// blocking finding. Optional tags is an array containing data-safety.
+        /// Optional forge_sources is an array of exact
         /// OBS:GENERATION references; review-level sources are inherited
         #[arg(long)]
         findings_json: Option<String>,
@@ -2192,17 +2191,24 @@ enum Cmd {
     /// file arc records.
     ///
     /// `arc-review-receipt/1` is a JSON object: `schema`, `issued_at` and
-    /// `vocabulary` (kept from the template; `vocabulary` names the values a
-    /// field accepts, keyed by its path, and a changed one is refused),
+    /// `vocabulary` (kept from the template; `vocabulary` names the closed-set
+    /// values accepted for `verdict`, `causes[]`, `findings[].severity`,
+    /// `findings[].tags[]`, and `dispositions[].disposition`, while older
+    /// templates carrying only `findings[].severity` remain accepted, and any
+    /// changed vocabulary is refused),
     /// `reviewer` (`harness`, its full native `session`, and `model` as
     /// `model#effort`), and `items`. Each item carries `key`,
     /// `kind` (`verdict` or `audit`) and `subject`, copied unchanged from
     /// the template, and what the reader fills in: `verdict` (approved,
-    /// changes-requested, comment-only), `causes` (with changes-requested on
-    /// a verdict item, refused elsewhere), optional RFC 3339 `judged_at`,
+    /// changes-requested, comment-only), `causes` (`brief`, `executor`,
+    /// `integration-staleness`, with changes-requested on a verdict item;
+    /// valid causes are refused elsewhere, while unrecognized free-text strings
+    /// are dropped with item warnings and `dropped_causes` in
+    /// `arc-receipt-result/1` while keeping the raw receipt unmodified in
+    /// custody), optional RFC 3339 `judged_at`,
     /// `body`, `findings` (each with
     /// `severity` (`critical`, `major`, `minor` or `note`), `blocking` and
-    /// `summary` required, `body` optional, and on
+    /// `summary` required, `body` and `tags` (an array containing `data-safety`) optional, and on
     /// a verdict item an optional `path` and `line` anchoring it to the
     /// head), `dispositions` (each naming a `finding` by finding id or
     /// finding event id, a `disposition` of `fixed`, `still-open` or
@@ -2214,8 +2220,10 @@ enum Cmd {
     /// optional `"domain"` of `diff` (the default) or `tree`. Its globs
     /// resolve against the subject `arc audit --extent-paths` resolves them
     /// against (`arc guide debt-obligations`), and only the resolved entries
-    /// are recorded. Unknown fields are refused, and so is an
-    /// `extent` on a verdict item (`extent-not-accepted`).
+    /// are recorded. Unknown fields are refused with their JSON field path,
+    /// item parse and validation errors name the failing path (such as
+    /// `items[0].causes[0]`), and an `extent` on a verdict item is refused
+    /// (`extent-not-accepted`).
     ///
     /// `fixed` records `resolved`, `still-open` records `still-open`, and
     /// `not-a-defect` records `disputed`, which releases no blocking
@@ -2552,8 +2560,8 @@ enum Cmd {
     /// not its implementer, and the patchset names exactly the tip that replay wrote.
     /// A `post-rewrite` hook, a reflog entry, a merge driver, or an inherited `GIT_REFLOG_ACTION` cannot make ordinary work
     /// look replayed. A Git that cannot replay, a refusal, or a conflict falls back to `git
-    /// rebase`, whose result is recorded as ordinary work; a stopped rebase leaves its
-    /// partial resolution in progress. Before either replays, each commit of the replayed
+    /// rebase`; an eligible approval carries only through an identical replay
+    /// (`arc guide repair`). A stopped rebase leaves its partial resolution in progress. Before either replays, each commit of the replayed
     /// range that the ledger cites and none of the change's keep pins reaches is held under
     /// `refs/arc/retained/<change>/<subject>/<commit>`, and each ref created is printed as
     /// `retained: <ref> <commit>` (`arc guide rewrites-evidence`); a ref that cannot be
@@ -2863,7 +2871,7 @@ enum Cmd {
     /// fails the integration, and the output says what it started or why not.
     #[command(
         group(clap::ArgGroup::new("integration_json_mode").args(["dry_run", "provisional"]).multiple(true)),
-        after_help = "Arc exits 11 when --shape ff-only encounters a diverged target; run arc rebase <change> --verify and provide fresh review or declared debt. When --into selects a different destination, arc rebase cannot select it: run git rebase <destination> in the change checkout, then arc snapshot <change> --verify and obtain fresh review or debt. Arc exits 17 when a paired replica does not hold integration authority; the refusal names the holder or an offer in flight."
+        after_help = "Arc exits 11 when --shape ff-only encounters a diverged target; run arc rebase <change> --verify and check any review still owed. When --into selects a different destination, arc rebase cannot select it: run git rebase <destination> in the change checkout, then arc snapshot <change> --verify and obtain fresh review or debt. Arc exits 17 when a paired replica does not hold integration authority; the refusal names the holder or an offer in flight."
     )]
     Integrate {
         /// Prepare an unsigned merge in this replica's staging namespace; publication remains owed.
@@ -3031,7 +3039,8 @@ enum Cmd {
         /// `--qualifier`, and the read from `--read`; arc derives it only
         /// under `review_clearance = "assessed"`, for an approval that finds
         /// without clearing.
-        /// `replayed-unread` is only derived: `arc land` records it, and
+        /// `findings-deferred` and `replayed-unread` are derived only:
+        /// final-round integration and `arc land` record them respectively, and
         /// declaring it is refused
         #[arg(long = "kind", value_enum, requires = "debt")]
         debt_kind: Option<DebtMissing>,
@@ -3204,7 +3213,8 @@ enum Cmd {
         /// `--qualifier`, and the read from `--read`; arc derives it only
         /// under `review_clearance = "assessed"`, for an approval that finds
         /// without clearing.
-        /// `replayed-unread` is only derived: `arc land` records it, and
+        /// `findings-deferred` and `replayed-unread` are derived only:
+        /// final-round integration and `arc land` record them respectively, and
         /// declaring it is refused
         #[arg(long, value_enum)]
         kind: Option<DebtMissing>,

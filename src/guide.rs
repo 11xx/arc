@@ -1528,8 +1528,8 @@ RUN A CHANGE
   set; a declared member the replay carries over keeps its recorded
   coordinate, and one it does not carry is credited as declared. Where Git
   cannot replay — a Git without the command, a refusal, or a conflict — the
-  replay falls back to `git rebase`, whose result is recorded as ordinary
-  work. A conflict stops it and leaves the rebase in progress — the partial
+  replay falls back to `git rebase`; approval carry follows `arc guide repair`.
+  A conflict stops it and leaves the rebase in progress — the partial
   resolution is yours, and aborting would throw it away — with the conflicting
   files and the commands that finish the replay. Resolve,
   `git rebase --continue`, then `arc snapshot --verify`, which records the
@@ -1570,7 +1570,7 @@ RUN A CHANGE
   is declared and names `arc rebase <change> --verify`. External Git does not
   honor arc locks: if it diverges after that observation but before the fresh
   decision, the refusal retains the declared debt, and records no integration.
-  The rewritten head requires fresh review or declared debt. Integration
+  A replay without carried approval requires review or debt. Integration
   performs no automatic rebase under ff-only. With --into selecting another
   destination, arc rebase cannot select that destination: run git rebase
   <destination> in the change checkout, then arc snapshot <change> --verify
@@ -1639,8 +1639,6 @@ RUN A CHANGE
   to make: the guard still runs every check, closes the change at the target
   revision that already holds the head, and records that no merge was
   created. A successor behind such a change proceeds normally.
-
-  Approval after a replay follows `arc guide repair`.
 
   A guarded integration records the shipped patchset and head, the target
   branch and its preceding revision, its shape (`fast-forward`, `merge`, or
@@ -4033,11 +4031,21 @@ RECEIPTS
   clearance and assessment binding judge an item exactly as they judge a
   hand-recorded read.
 
-  A receipt-wide error refuses everything and writes nothing. An item error
-  refuses that item alone, and the exit is 1 when any item was refused. An
-  item is refused when its subject no longer matches, when a verdict, finding
-  or disposition was recorded after the template, or when it contradicts
-  itself; a contradiction is refused, never repaired by editing the report.
+  A receipt-wide error refuses everything and writes nothing. The template's
+  `vocabulary` lists the accepted closed-set values (`verdict`, `causes[]`,
+  `findings[].severity`, `findings[].tags[]`, `dispositions[].disposition`;
+  older templates listing only `findings[].severity` remain accepted). An item
+  error refuses that item alone, naming the failing JSON field path (such as
+  `items[0].causes[0]`), and the exit is 1 when any item was refused. An item
+  is refused when its subject no longer matches, when a verdict, finding or
+  disposition was recorded after the template, or when it contradicts itself;
+  a contradiction is refused, never repaired by editing the report. When
+  `causes` holds unrecognized free-text strings (such as finding titles) and
+  the item has no contradiction or other invalid field, those strings are
+  dropped while keeping the raw receipt bytes unmodified in custody, recording
+  the verdict and findings (valid `ReviewCause` values still enforce their
+  contradiction rules), and reporting the dropped strings as item warnings and
+  `dropped_causes` in `arc-receipt-result/1`.
   A read that clears nothing is recorded and reports its bar. Dispositions
   publish inside the read's own event, which stamps store format 7. Rerunning
   a receipt prints the event of each identical item published by the same
@@ -7644,7 +7652,7 @@ SCHEMAS
     `arc-journal-inventory/6`        arc journal inventory --json
     `arc-rescue/5`                   arc rescue --json
     `arc-review/5`                   arc review --json
-    `arc-receipt-result/1`           arc review|audit --receipt --json
+    `arc-receipt-result/1`           arc review|audit --receipt --json (optional item `dropped_causes`, `warnings`)
     `arc-findings/3`                 arc findings --format json
     `arc-blocker-status/1`           arc blocker-status --json
     `arc-metadata/1`                 arc metadata --json
@@ -8040,8 +8048,8 @@ REVIEW
   reviewer only when policy or someone requires one.
   Under forbid_self_approval a dangerous path needs somebody else's verdict, or
   a debt that stays owed.
-  An approval binds its exact patchset, so a new commit needs a new snapshot and a
-  fresh verdict. Gates must cover the tree that will ship.
+  Approval binds its patchset. An identical replay can carry it.
+  Gates must cover the tree that will ship. See arc guide repair.
   What is owed: arc inbox, arc query --debt. Discharge it with arc audit.
   Findings: arc findings <change>, with --audit after integration; arc resolve
   disposes of one.

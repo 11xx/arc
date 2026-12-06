@@ -1144,3 +1144,310 @@ fn show_text_names_each_reads_receipt_and_dispositions() {
         "{line}"
     );
 }
+
+/// Claim: receipt templates declare every closed-set vocabulary inline,
+/// ingestion accepts both the expanded vocabulary and the legacy
+/// severity-only vocabulary from in-flight templates, and any tampered
+/// vocabulary refuses the whole receipt without writing.
+#[test]
+fn receipt_vocabulary_declares_closed_fields_and_accepts_legacy_shape() {
+    let repo = Repo::new();
+    snapshotted(&repo, "vocab");
+    let issued = template(&repo, "verdict", &["vocab"]);
+    assert_eq!(
+        issued["vocabulary"],
+        serde_json::json!({
+            "verdict": ["approved", "changes-requested", "comment-only"],
+            "causes[]": ["brief", "executor", "integration-staleness"],
+            "findings[].severity": ["critical", "major", "minor", "note"],
+            "findings[].tags[]": ["data-safety"],
+            "dispositions[].disposition": ["fixed", "still-open", "not-a-defect"],
+        }),
+        "{issued:#}"
+    );
+
+    // Legacy templates carrying only findings[].severity still ingest cleanly.
+    let mut legacy = filled(issued.clone(), "approved");
+    legacy["vocabulary"] = serde_json::json!({
+        "findings[].severity": ["critical", "major", "minor", "note"],
+    });
+    let legacy_path = write_receipt(&repo, "legacy-vocab.json", &legacy);
+    let (code, result) = ingest(&repo, "review", &legacy_path);
+    assert_eq!(code, 0, "{result:#}");
+    assert_eq!(item(&result, 0)["outcome"], "recorded", "{result:#}");
+    assert!(item(&result, 0)["dropped_causes"].is_null(), "{result:#}");
+    assert!(item(&result, 0)["warnings"].is_null(), "{result:#}");
+
+    // Tampered vocabulary is still refused before writing anything.
+    snapshotted(&repo, "tampered");
+    let mut tampered = filled(template(&repo, "verdict", &["tampered"]), "approved");
+    tampered["vocabulary"]["causes[]"] = serde_json::json!(["executor", "invented"]);
+    let tampered_path = write_receipt(&repo, "tampered-vocab.json", &tampered);
+    let output = repo
+        .arc(&repo.root)
+        .args(["review", "--receipt"])
+        .arg(&tampered_path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("vocabulary"), "{stderr}");
+    assert!(receipt_reads(&repo, "tampered").is_empty());
+}
+
+/// Claim: receipt item parse and validation refusals report the exact JSON
+/// field path (including item and nested array indices) rather than an
+/// unanchored serde error, while valid sibling items still record.
+#[test]
+fn receipt_item_parse_errors_report_exact_field_paths() {
+    let repo = Repo::new();
+    snapshotted(&repo, "ok-sibling");
+    snapshotted(&repo, "bad-field");
+    let issued = template(&repo, "verdict", &["ok-sibling", "bad-field"]);
+
+    type Mutate = fn(&mut serde_json::Value);
+    let cases: [(&str, Mutate, &str); 7] = [
+        (
+            "bad-verdict.json",
+            |item| item["verdict"] = serde_json::json!("lgtm"),
+            "items[1].verdict",
+        ),
+        (
+            "causes-not-array.json",
+            |item| item["causes"] = serde_json::json!("executor"),
+            "items[1].causes",
+        ),
+        (
+            "causes-non-string.json",
+            |item| item["causes"] = serde_json::json!(["executor", 42]),
+            "items[1].causes[1]",
+        ),
+        (
+            "finding-severity.json",
+            |item| {
+                item["findings"] = serde_json::json!([
+                    {"severity": "minor", "blocking": false, "summary": "ok"},
+                    {"severity": "high", "blocking": false, "summary": "wrong severity"},
+                ]);
+            },
+            "items[1].findings[1].severity",
+        ),
+        (
+            "finding-tag.json",
+            |item| {
+                item["findings"] = serde_json::json!([
+                    {"severity": "major", "blocking": false, "summary": "bad tag", "tags": ["security"]},
+                ]);
+            },
+            "items[1].findings[0].tags[0]",
+        ),
+        (
+            "disposition-value.json",
+            |item| {
+                item["dispositions"] = serde_json::json!([
+                    {"finding": "f-1", "disposition": "wontfix"},
+                ]);
+            },
+            "items[1].dispositions[0].disposition",
+        ),
+        (
+            "unknown-field.json",
+            |item| item["unexpected"] = serde_json::json!(true),
+            "items[1].unexpected",
+        ),
+    ];
+
+    for (name, mutate, expected_path) in cases {
+        let mut receipt = filled(issued.clone(), "comment-only");
+        mutate(&mut receipt["items"][1]);
+        let path = write_receipt(&repo, name, &receipt);
+        let (code, result) = ingest(&repo, "review", &path);
+        assert_eq!(code, 1, "{name}: {result:#}");
+        let refused = item(&result, 1);
+        assert_eq!(refused["outcome"], "refused", "{name}: {result:#}");
+        assert_eq!(refused["code"], "invalid", "{name}: {result:#}");
+        let reason = refused["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(expected_path),
+            "{name}: expected `{expected_path}` in `{reason}`"
+        );
+        assert!(receipt_reads(&repo, "bad-field").is_empty(), "{name}");
+    }
+    assert_eq!(receipt_reads(&repo, "ok-sibling").len(), 1);
+}
+
+/// Claim: unrecognized free-text strings in a receipt item's `causes` are
+/// dropped rather than refusing the item, keeping raw receipt bytes unmodified
+/// in custody, recording the verdict and findings, and surfacing warnings and
+/// `dropped_causes` in both text and JSON output; valid `ReviewCause` values
+/// keep all contradiction checks, empty `causes` on `changes-requested` still
+/// refuses, and manual `arc review --verdict changes-requested` still requires
+/// `--cause`.
+#[test]
+fn misfilled_receipt_causes_are_salvaged_with_warnings_while_contradictions_refuse() {
+    let repo = Repo::new();
+
+    // 1. changes-requested with only prose in causes: salvaged with empty causes,
+    // findings recorded, custody bytes untouched, warnings surfaced in JSON & retry.
+    snapshotted(&repo, "salvage-all-prose");
+    let mut prose_only = filled(
+        template(&repo, "verdict", &["salvage-all-prose"]),
+        "changes-requested",
+    );
+    prose_only["items"][0]["causes"] =
+        serde_json::json!(["Unconditional zero-blur parsing drops edge cases"]);
+    prose_only["items"][0]["findings"] = serde_json::json!([
+        {"severity": "major", "blocking": true, "summary": "Unconditional zero-blur parsing", "tags": ["data-safety"]},
+    ]);
+    let prose_path = write_receipt(&repo, "prose-only.json", &prose_only);
+    let raw_bytes = fs::read(&prose_path).unwrap();
+    let digest = hex_digest(&raw_bytes);
+
+    let (code, result) = ingest(&repo, "review", &prose_path);
+    assert_eq!(code, 0, "{result:#}");
+    let entry = item(&result, 0);
+    assert_eq!(entry["outcome"], "recorded", "{result:#}");
+    assert_eq!(entry["findings"].as_array().unwrap().len(), 1, "{result:#}");
+    assert_eq!(
+        entry["dropped_causes"],
+        serde_json::json!(["Unconditional zero-blur parsing drops edge cases"]),
+        "{result:#}"
+    );
+    let warnings = entry["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{result:#}");
+    assert!(
+        warnings[0].as_str().unwrap().contains("items[0].causes")
+            && warnings[0]
+                .as_str()
+                .unwrap()
+                .contains("Unconditional zero-blur parsing drops edge cases"),
+        "{warnings:#?}"
+    );
+    let reads = receipt_reads(&repo, "salvage-all-prose");
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0]["verdict"], "changes-requested");
+    assert!(
+        reads[0]["causes"].is_null() || reads[0]["causes"] == serde_json::json!([]),
+        "{reads:#?}"
+    );
+    assert_eq!(
+        reads[0]["findings"][0]["tags"],
+        serde_json::json!(["data-safety"]),
+        "{reads:#?}"
+    );
+    let held = repo.root.join(".git/arc/custody/sha256").join(&digest);
+    assert_eq!(fs::read(&held).unwrap(), raw_bytes);
+
+    // Text mode on retry prints the warning prominently and reports already-recorded.
+    let text_out = stdout(
+        repo.arc(&repo.root)
+            .args(["review", "--receipt"])
+            .arg(&prose_path),
+    );
+    assert!(text_out.contains("already-recorded"), "{text_out}");
+    assert!(
+        text_out.contains("warning: items[0].causes: dropped unrecognized value(s)"),
+        "{text_out}"
+    );
+    assert!(
+        text_out.contains("Unconditional zero-blur parsing drops edge cases"),
+        "{text_out}"
+    );
+
+    // 2. changes-requested with mixed valid + unrecognized causes keeps the valid one.
+    snapshotted(&repo, "salvage-mixed");
+    let mut mixed = filled(
+        template(&repo, "verdict", &["salvage-mixed"]),
+        "changes-requested",
+    );
+    mixed["items"][0]["causes"] = serde_json::json!(["executor", "finding title"]);
+    let mixed_path = write_receipt(&repo, "mixed-causes.json", &mixed);
+    let (code, result) = ingest(&repo, "review", &mixed_path);
+    assert_eq!(code, 0, "{result:#}");
+    assert_eq!(
+        item(&result, 0)["dropped_causes"],
+        serde_json::json!(["finding title"]),
+        "{result:#}"
+    );
+    let mixed_reads = receipt_reads(&repo, "salvage-mixed");
+    assert_eq!(mixed_reads.len(), 1);
+    assert_eq!(mixed_reads[0]["causes"], serde_json::json!(["executor"]));
+
+    // 3. changes-requested with empty causes[] still refuses as contradiction.
+    snapshotted(&repo, "empty-causes");
+    let empty = filled(
+        template(&repo, "verdict", &["empty-causes"]),
+        "changes-requested",
+    );
+    let empty_path = write_receipt(&repo, "empty-causes.json", &empty);
+    let (code, result) = ingest(&repo, "review", &empty_path);
+    assert_eq!(code, 1, "{result:#}");
+    assert_eq!(item(&result, 0)["code"], "contradiction", "{result:#}");
+    assert!(receipt_reads(&repo, "empty-causes").is_empty());
+
+    // 4. approved and comment-only drop stray prose when no valid cause is present,
+    // but still refuse as contradiction when any valid ReviewCause is supplied.
+    for (slug, verdict) in [
+        ("approved-prose", "approved"),
+        ("comment-prose", "comment-only"),
+    ] {
+        snapshotted(&repo, slug);
+        let mut stray = filled(template(&repo, "verdict", &[slug]), verdict);
+        stray["items"][0]["causes"] = serde_json::json!(["stray summary"]);
+        let path = write_receipt(&repo, &format!("{slug}.json"), &stray);
+        let (code, result) = ingest(&repo, "review", &path);
+        assert_eq!(code, 0, "{slug}: {result:#}");
+        assert_eq!(
+            item(&result, 0)["dropped_causes"],
+            serde_json::json!(["stray summary"]),
+            "{slug}: {result:#}"
+        );
+        assert_eq!(receipt_reads(&repo, slug).len(), 1);
+    }
+
+    snapshotted(&repo, "approved-valid-cause");
+    let mut contradiction = filled(
+        template(&repo, "verdict", &["approved-valid-cause"]),
+        "approved",
+    );
+    contradiction["items"][0]["causes"] = serde_json::json!(["executor", "stray summary"]);
+    let contradiction_path = write_receipt(&repo, "approved-valid-cause.json", &contradiction);
+    let (code, result) = ingest(&repo, "review", &contradiction_path);
+    assert_eq!(code, 1, "{result:#}");
+    assert_eq!(item(&result, 0)["code"], "contradiction", "{result:#}");
+    assert!(receipt_reads(&repo, "approved-valid-cause").is_empty());
+
+    // 5. audit drops stray prose when no valid cause is present, but still refuses valid causes.
+    owed(&repo, "audit-prose", None);
+    let mut audit_prose = filled(template(&repo, "audit", &["audit-prose"]), "approved");
+    audit_prose["items"][0]["causes"] = serde_json::json!(["stray audit note"]);
+    let audit_prose_path = write_receipt(&repo, "audit-prose.json", &audit_prose);
+    let (code, result) = ingest(&repo, "audit", &audit_prose_path);
+    assert_eq!(code, 0, "{result:#}");
+    assert_eq!(
+        item(&result, 0)["dropped_causes"],
+        serde_json::json!(["stray audit note"]),
+        "{result:#}"
+    );
+    assert_eq!(receipt_reads(&repo, "audit-prose").len(), 1);
+
+    owed(&repo, "audit-valid-cause", None);
+    let mut audit_valid = filled(template(&repo, "audit", &["audit-valid-cause"]), "approved");
+    audit_valid["items"][0]["causes"] = serde_json::json!(["brief"]);
+    let audit_valid_path = write_receipt(&repo, "audit-valid-cause.json", &audit_valid);
+    let (code, result) = ingest(&repo, "audit", &audit_valid_path);
+    assert_eq!(code, 1, "{result:#}");
+    assert_eq!(item(&result, 0)["code"], "invalid", "{result:#}");
+    assert!(receipt_reads(&repo, "audit-valid-cause").is_empty());
+
+    // 6. Manual CLI `arc review --verdict changes-requested` still requires `--cause`.
+    snapshotted(&repo, "manual-cli");
+    let output = repo
+        .arc(&repo.root)
+        .args(["review", "manual-cli", "--verdict", "changes-requested"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--cause"), "{stderr}");
+}

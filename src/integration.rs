@@ -51,7 +51,7 @@ pub fn divergence_guidance(st: &ChangeState, target: &str) -> String {
     } else {
         format!("arc rebase uses the recorded target {}; it cannot select {target}. In the change checkout, run git rebase {target}, then arc snapshot {} --verify", st.target_branch, st.change_id)
     };
-    format!("{recovery}. The rewritten head requires fresh review or declared debt; existing review obligations remain owed.")
+    format!("{recovery}. Check any review or debt the replay still owes.")
 }
 
 pub const PLAN_SCHEMA: &str = "arc-integration-plan/1";
