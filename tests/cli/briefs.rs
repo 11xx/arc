@@ -2779,3 +2779,429 @@ Verified cleanly.
     assert_eq!(moved_reads[0]["revision"], advanced_rev);
     assert_eq!(moved_reads[1]["revision"], pinned_rev);
 }
+
+/// Claim: siblings evaluation diffs only the patchset's own commits
+/// (`merge_base(patchset.base, patchset.head)..patchset.head`) using longest-prefix
+/// classification, so rebasing past an upstream commit touching an `unaffected`
+/// path reports zero `excluded_touched` and zero upstream `undeclared_scope`,
+/// whereas touching an `unaffected` or `deferred` path in the change's own commit
+/// reports it in `excluded_touched` (not `undeclared_scope`) with an advisory
+/// `excluded-scope-touched` and does not block readiness.
+#[test]
+fn siblings_own_diff_ignores_upstream_rebase_and_splits_excluded_touched() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join("src")).unwrap();
+    fs::write(repo.root.join("src/mine.rs"), "fn mine() {}\n").unwrap();
+    fs::write(repo.root.join("src/stable.rs"), "fn stable() {}\n").unwrap();
+    fs::write(repo.root.join("src/later.rs"), "fn later() {}\n").unwrap();
+    git(&repo.root, &["add", "src"]);
+    git(&repo.root, &["commit", "-m", "chore: seed src files"]);
+
+    // Create a standing progress item to serve as a valid `deferred` target.
+    let series_file = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "follow",
+        "--title",
+        "Follow-up work",
+        "--item",
+        "Handle later.rs",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "own-diff-siblings",
+        "--no-worktree",
+    ])));
+    let branch = git_out(&repo.root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+
+    let brief_body = "\
+## Ledger
+SC0 own-diff slice.
+
+## Siblings
+```siblings
+changed src/
+unaffected src/stable.rs -- unchanged by design
+deferred src/later.rs -> follow:i1
+```
+
+## Scope
+Update src/mine.rs only.
+
+## Out of scope
+src/stable.rs and src/later.rs.
+
+## Acceptance
+Rebasing past upstream edits to src/stable.rs stays clean; own edits to excluded paths land in excluded_touched.
+";
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &change_id,
+                "--scaffold",
+                "bounded",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(brief_body),
+    );
+
+    // Make an own commit touching only src/mine.rs (matched by `changed src/`).
+    repo.commit(
+        &repo.root,
+        "src/mine.rs",
+        "fn mine() { /* updated */ }\n",
+        "feat: update mine",
+    );
+
+    // Advance master with an upstream commit touching `src/stable.rs` (declared unaffected)
+    // and an unrelated upstream file.
+    git(&repo.root, &["switch", "master"]);
+    fs::write(
+        repo.root.join("src/stable.rs"),
+        "fn stable() { /* upstream */ }\n",
+    )
+    .unwrap();
+    fs::write(repo.root.join("upstream_only.txt"), "upstream\n").unwrap();
+    git(&repo.root, &["add", "src/stable.rs", "upstream_only.txt"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "chore: upstream touches unaffected path"],
+    );
+
+    // Rebase the change branch onto the moved master, snapshot, and approve.
+    git(&repo.root, &["switch", &branch]);
+    git(&repo.root, &["rebase", "master"]);
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+
+    // (a) Rebased past upstream commit touching `src/stable.rs` and `upstream_only.txt`:
+    // own diff sees only `src/mine.rs`, so zero excluded_touched and zero upstream undeclared_scope.
+    let check = json_stdout(repo.arc(&repo.root).args(["check", &change_id, "--json"]));
+    assert_eq!(check["ready"], true, "{check}");
+    assert_eq!(check["exit_code"], 0, "{check}");
+    assert_eq!(check["siblings"]["enforced"], true);
+    assert_eq!(check["siblings"]["missing_changed"], serde_json::json!([]));
+    assert_eq!(check["siblings"]["excluded_touched"], serde_json::json!([]));
+    assert_eq!(check["siblings"]["undeclared_scope"], serde_json::json!([]));
+    assert!(check["siblings"].get("conflicts").is_none());
+    let advisories_clean: Vec<&str> = check
+        .get("advisories")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|a| a["code"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        !advisories_clean.contains(&"excluded-scope-touched"),
+        "{advisories_clean:?}"
+    );
+    assert!(
+        !advisories_clean.contains(&"undeclared-scope"),
+        "{advisories_clean:?}"
+    );
+
+    // (b) Now touch `src/stable.rs` (unaffected), `src/later.rs` (deferred), and `extra.txt` (undeclared)
+    // in the change's own commit.
+    fs::write(
+        repo.root.join("src/stable.rs"),
+        "fn stable() { /* own edit */ }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.root.join("src/later.rs"),
+        "fn later() { /* own edit */ }\n",
+    )
+    .unwrap();
+    fs::write(repo.root.join("extra.txt"), "extra\n").unwrap();
+    git(
+        &repo.root,
+        &["add", "src/stable.rs", "src/later.rs", "extra.txt"],
+    );
+    git(
+        &repo.root,
+        &["commit", "-m", "feat: touch excluded and undeclared paths"],
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+
+    let expected_target = format!("{series_file}:i1");
+    let expected_excluded = serde_json::json!([
+        {
+            "kind": "deferred",
+            "path": "src/later.rs",
+            "target": expected_target,
+        },
+        {
+            "kind": "unaffected",
+            "path": "src/stable.rs",
+            "reason": "unchanged by design",
+        },
+    ]);
+
+    let check2 = json_stdout(repo.arc(&repo.root).args(["check", &change_id, "--json"]));
+    assert_eq!(check2["ready"], true, "{check2}");
+    assert_eq!(check2["exit_code"], 0, "{check2}");
+    assert_eq!(check2["siblings"]["missing_changed"], serde_json::json!([]));
+    assert_eq!(check2["siblings"]["excluded_touched"], expected_excluded);
+    assert_eq!(
+        check2["siblings"]["undeclared_scope"],
+        serde_json::json!(["extra.txt"])
+    );
+
+    let excluded_adv = check2["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["code"] == "excluded-scope-touched")
+        .unwrap_or_else(|| panic!("expected excluded-scope-touched advisory in {check2}"));
+    let adv_detail = excluded_adv["detail"].as_str().unwrap();
+    assert!(adv_detail.contains("src/stable.rs"), "{adv_detail}");
+    assert!(adv_detail.contains("unchanged by design"), "{adv_detail}");
+    assert!(adv_detail.contains("src/later.rs"), "{adv_detail}");
+    assert!(adv_detail.contains(&expected_target), "{adv_detail}");
+
+    let status2 = json_stdout(repo.arc(&repo.root).args(["status", &change_id]));
+    assert_eq!(status2["siblings"]["excluded_touched"], expected_excluded);
+    assert_eq!(
+        status2["siblings"]["undeclared_scope"],
+        serde_json::json!(["extra.txt"])
+    );
+    assert!(status2["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["code"] == "excluded-scope-touched"));
+
+    let show_json = json_stdout(repo.arc(&repo.root).args(["show", &change_id, "--json"]));
+    assert_eq!(show_json["siblings"]["excluded_touched"], expected_excluded);
+
+    let show_text = stdout(repo.arc(&repo.root).args(["show", &change_id]));
+    assert!(
+        show_text.contains("Excluded scope touched (advisory):"),
+        "{show_text}"
+    );
+    assert!(show_text.contains("src/stable.rs"), "{show_text}");
+    assert!(show_text.contains("unchanged by design"), "{show_text}");
+    assert!(show_text.contains("src/later.rs"), "{show_text}");
+    assert!(show_text.contains(&expected_target), "{show_text}");
+
+    let explain = stdout(
+        repo.arc(&repo.root)
+            .args(["check", &change_id, "--explain"]),
+    );
+    assert!(
+        explain.contains("advisory: excluded scope touched:"),
+        "{explain}"
+    );
+    assert!(explain.contains("src/stable.rs"), "{explain}");
+    assert!(explain.contains("src/later.rs"), "{explain}");
+    assert!(explain.contains("Ready to integrate (exit 0)"), "{explain}");
+}
+
+/// Claim: newly written briefs refuse exact-path directive contradictions in
+/// `siblings` blocks (naming both conflicting lines), while already-recorded
+/// legacy briefs holding an exact-path contradiction resolve that path as
+/// `changed` and emit a non-blocking `siblings-conflict` advisory on `status`,
+/// `show`, and `check`.
+#[test]
+fn siblings_refuses_new_exact_path_contradictions_and_handles_legacy_conflicts() {
+    let repo = Repo::new();
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "later",
+        "--title",
+        "Deferred series",
+        "--item",
+        "Item one",
+    ]));
+
+    let cid = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "conflict-brief",
+        "--no-worktree",
+    ])));
+
+    // (c) New briefs refuse all three exact-path contradiction pairs (including trailing-slash normalization).
+    for (block, kind_a, kind_b) in [
+        (
+            "```siblings\nchanged src/a.rs\nunaffected src/a.rs -- stable\n```\n",
+            "changed",
+            "unaffected",
+        ),
+        (
+            "```siblings\nchanged src/dir/\nunaffected src/dir -- stable\n```\n",
+            "changed",
+            "unaffected",
+        ),
+        (
+            "```siblings\nchanged src/a.rs\ndeferred src/a.rs -> later:i1\n```\n",
+            "changed",
+            "deferred",
+        ),
+        (
+            "```siblings\nunaffected src/a.rs -- stable\ndeferred src/a.rs -> later:i1\n```\n",
+            "unaffected",
+            "deferred",
+        ),
+    ] {
+        let out = repo
+            .arc(&repo.root)
+            .args(["brief", &cid, "--body-file", "-"])
+            .write_stdin(block)
+            .assert()
+            .failure()
+            .get_output()
+            .stderr
+            .clone();
+        let stderr = String::from_utf8_lossy(&out);
+        assert!(
+            stderr.contains("conflicting `siblings` entries")
+                && stderr.contains(kind_a)
+                && stderr.contains(kind_b)
+                && stderr.contains("siblings block line 1 (line 2)")
+                && stderr.contains("siblings block line 2 (line 3)"),
+            "expected contradiction refusal naming both lines, got: {stderr}"
+        );
+    }
+
+    // Write a valid enforced brief first, then inject a legacy exact-path contradiction
+    // directly into the recorded brief_recorded event to simulate a pre-SC0 recorded brief.
+    let valid_body = "\
+## Ledger
+Legacy conflict slice.
+
+## Siblings
+```siblings
+changed a.txt
+```
+
+## Scope
+Touch a.txt.
+
+## Out of scope
+None.
+
+## Acceptance
+Legacy conflicts resolve as changed with siblings-conflict advisory.
+";
+    stdout(
+        repo.arc(&repo.root)
+            .args(["brief", &cid, "--scaffold", "bounded", "--body-file", "-"])
+            .write_stdin(valid_body),
+    );
+
+    let events_dir = repo.root.join(".git/arc/changes").join(&cid).join("events");
+    let mut patched = false;
+    for entry in fs::read_dir(&events_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let mut event: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let is_brief = event.get("event_type").and_then(|t| t.as_str()) == Some("brief-recorded")
+            || event
+                .get("payload")
+                .and_then(|p| p.get("event_type"))
+                .and_then(|k| k.as_str())
+                == Some("brief-recorded");
+        if is_brief {
+            let conflicting = serde_json::json!([
+                {"kind": "changed", "path": "a.txt"},
+                {"kind": "unaffected", "path": "a.txt", "reason": "legacy contradiction"},
+                {"kind": "unaffected", "path": "b.txt", "reason": "legacy unaffected"},
+                {"kind": "deferred", "path": "b.txt", "target": "later:i1"},
+            ]);
+            if let Some(payload) = event.get_mut("payload").and_then(|p| p.as_object_mut()) {
+                payload.insert("siblings".into(), conflicting);
+                patched = true;
+            } else if let Some(obj) = event.as_object_mut() {
+                obj.insert("siblings".into(), conflicting);
+                patched = true;
+            }
+            fs::write(&path, serde_json::to_vec_pretty(&event).unwrap()).unwrap();
+        }
+    }
+    assert!(patched, "expected to patch recorded brief_recorded event");
+
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    fs::write(repo.root.join("b.txt"), "also changed\n").unwrap();
+    git(&repo.root, &["add", "a.txt", "b.txt"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "feat: touch conflicting paths"],
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &cid, "--verdict", "approved"]),
+    );
+
+    // (d) Legacy conflicting brief resolves conflicting paths as `changed` without blocking
+    // and emits `siblings-conflict` advisory on check, status, and show.
+    let expected_conflicts = serde_json::json!([
+        "a.txt (changed vs unaffected)",
+        "b.txt (unaffected vs deferred)",
+    ]);
+
+    let check = json_stdout(repo.arc(&repo.root).args(["check", &cid, "--json"]));
+    assert_eq!(check["ready"], true, "{check}");
+    assert_eq!(check["exit_code"], 0, "{check}");
+    assert!(check["siblings"].get("error").is_none());
+    assert_eq!(check["siblings"]["missing_changed"], serde_json::json!([]));
+    assert_eq!(check["siblings"]["excluded_touched"], serde_json::json!([]));
+    assert_eq!(check["siblings"]["undeclared_scope"], serde_json::json!([]));
+    assert_eq!(check["siblings"]["conflicts"], expected_conflicts);
+    assert!(check["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["code"] == "siblings-conflict"
+            && a["detail"].as_str().unwrap().contains("a.txt")
+            && a["detail"].as_str().unwrap().contains("b.txt")));
+
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &cid]));
+    assert_eq!(status["siblings"]["conflicts"], expected_conflicts);
+    assert!(status["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["code"] == "siblings-conflict"));
+
+    let show_json = json_stdout(repo.arc(&repo.root).args(["show", &cid, "--json"]));
+    assert_eq!(show_json["siblings"]["conflicts"], expected_conflicts);
+
+    let show_text = stdout(repo.arc(&repo.root).args(["show", &cid]));
+    assert!(
+        show_text.contains("Conflicting declarations on recorded brief"),
+        "{show_text}"
+    );
+    assert!(
+        show_text.contains("a.txt (changed vs unaffected)"),
+        "{show_text}"
+    );
+    assert!(
+        show_text.contains("b.txt (unaffected vs deferred)"),
+        "{show_text}"
+    );
+
+    let explain = stdout(repo.arc(&repo.root).args(["check", &cid, "--explain"]));
+    assert!(
+        explain.contains("advisory: siblings conflict (resolved as `changed`):"),
+        "{explain}"
+    );
+    assert!(explain.contains("Ready to integrate (exit 0)"), "{explain}");
+}

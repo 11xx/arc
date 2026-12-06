@@ -1101,7 +1101,7 @@ pub fn markdown(
         } else if siblings.missing_changed.is_empty() {
             let _ = writeln!(
                 w,
-                "- All declared `changed` siblings touched between brief base and patchset head."
+                "- All declared `changed` siblings touched in the patchset's own diff."
             );
         } else {
             let label = if siblings.enforced {
@@ -1114,10 +1114,25 @@ pub fn markdown(
                 let _ = writeln!(w, "  - `{path}`");
             }
         }
+        if !siblings.excluded_touched.is_empty() {
+            let _ = writeln!(w, "- Excluded scope touched (advisory):");
+            for entry in &siblings.excluded_touched {
+                let _ = writeln!(w, "  - {}", entry.format_markdown());
+            }
+        }
         if !siblings.undeclared_scope.is_empty() {
             let _ = writeln!(w, "- Undeclared scope (advisory):");
             for path in &siblings.undeclared_scope {
                 let _ = writeln!(w, "  - `{path}`");
+            }
+        }
+        if !siblings.conflicts.is_empty() {
+            let _ = writeln!(
+                w,
+                "- Conflicting declarations on recorded brief (advisory, resolved as `changed`):"
+            );
+            for conflict in &siblings.conflicts {
+                let _ = writeln!(w, "  - {conflict}");
             }
         }
     }
@@ -1929,8 +1944,8 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                     for path in &siblings.missing_changed {
                         let _ = writeln!(
                             out,
-                            "  - declared `changed` sibling `{path}` was not touched between the \
-                             brief's base and the current patchset head; touch `{path}` and \
+                            "  - declared `changed` sibling `{path}` was not touched in the \
+                             current patchset's own diff; touch `{path}` and \
                              snapshot, or update the brief's `siblings` block with a cause"
                         );
                     }
@@ -3894,7 +3909,7 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
                 }
                 lines.extend(siblings.missing_changed.iter().map(|path| {
                     format!(
-                        "declared `changed` sibling `{path}` was not touched between brief base and patchset head"
+                        "declared `changed` sibling `{path}` was not touched in the patchset's own diff"
                     )
                 }));
                 lines.join("\n")
@@ -3909,11 +3924,27 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
                 siblings.missing_changed.join(", ")
             );
         }
+        if !siblings.excluded_touched.is_empty() {
+            let items = siblings
+                .excluded_touched
+                .iter()
+                .map(crate::siblings::ExcludedTouched::format_detail)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "        advisory: excluded scope touched: {items}");
+        }
         if !siblings.undeclared_scope.is_empty() {
             let _ = writeln!(
                 out,
                 "        advisory: undeclared scope: {}",
                 siblings.undeclared_scope.join(", ")
+            );
+        }
+        if !siblings.conflicts.is_empty() {
+            let _ = writeln!(
+                out,
+                "        advisory: siblings conflict (resolved as `changed`): {}",
+                siblings.conflicts.join(", ")
             );
         }
     }

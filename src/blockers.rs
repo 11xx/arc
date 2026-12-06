@@ -148,7 +148,7 @@ pub struct BlockerFacts {
     /// Whether each acceptance probe discriminates at the head.
     pub probes_discriminating: Vec<bool>,
     /// Whether the bound brief enforces checked siblings and at least one
-    /// declared `changed` path was untouched between brief base and head.
+    /// declared `changed` path was untouched in the patchset's own diff.
     pub siblings_unchanged: bool,
     /// Whether any standing local progress item linked to this change requires
     /// proof and lacks a covering, discriminating acceptance probe at head.

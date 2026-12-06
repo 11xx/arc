@@ -3518,8 +3518,22 @@ fn build_report(
             advisories.push(Advisory {
                 code: "siblings-unchanged",
                 detail: format!(
-                    "declared `changed` sibling path(s) not touched between brief base and patchset head: {}",
+                    "declared `changed` sibling path(s) not touched in the patchset's own diff: {}",
                     siblings_status.missing_changed.join(", ")
+                ),
+            });
+        }
+        if !siblings_status.excluded_touched.is_empty() {
+            let items = siblings_status
+                .excluded_touched
+                .iter()
+                .map(crate::siblings::ExcludedTouched::format_detail)
+                .collect::<Vec<_>>()
+                .join(", ");
+            advisories.push(Advisory {
+                code: "excluded-scope-touched",
+                detail: format!(
+                    "touched path(s) declared `unaffected` or `deferred` in the brief's `siblings` block: {items}"
                 ),
             });
         }
@@ -3527,8 +3541,17 @@ fn build_report(
             advisories.push(Advisory {
                 code: "undeclared-scope",
                 detail: format!(
-                    "touched path(s) not covered by any `changed` entry in the brief's `siblings` block: {}",
+                    "touched path(s) not covered by any entry in the brief's `siblings` block: {}",
                     siblings_status.undeclared_scope.join(", ")
+                ),
+            });
+        }
+        if !siblings_status.conflicts.is_empty() {
+            advisories.push(Advisory {
+                code: "siblings-conflict",
+                detail: format!(
+                    "recorded brief's `siblings` block declares conflicting directives for the same path (resolved as `changed`): {}",
+                    siblings_status.conflicts.join(", ")
                 ),
             });
         }
@@ -3993,10 +4016,9 @@ pub fn claim_status_at(
 }
 
 /// Evaluate the current patchset's bound brief `siblings` block against the
-/// raw tree diff between the brief's base revision (falling back to the
-/// patchset's base) and the patchset head. Deleted paths and both sides of a
-/// rename count as touched because `raw_tree_diff_between` runs with
-/// `--no-renames`.
+/// patchset's own raw tree diff (`merge_base(patchset.base, patchset.head)..patchset.head`).
+/// Deleted paths and both sides of a rename count as touched because
+/// `raw_tree_diff_between` runs with `--no-renames`.
 fn siblings_status_for_change(
     cwd: Option<&Path>,
     state: &ChangeState,
@@ -4027,7 +4049,9 @@ fn siblings_status_for_change(
                 return Some(SiblingsStatus {
                     enforced: true,
                     missing_changed: Vec::new(),
+                    excluded_touched: Vec::new(),
                     undeclared_scope: Vec::new(),
+                    conflicts: Vec::new(),
                     error: Some(format!(
                         "enforced brief `siblings` block could not be evaluated: {err:#}"
                     )),
@@ -4036,26 +4060,41 @@ fn siblings_status_for_change(
             Err(_) => return None,
         }
     };
-    let base = brief
-        .base_revision
-        .as_deref()
-        .unwrap_or(patchset.base.as_str());
-    let touched_paths: Vec<Vec<u8>> = match gitio::raw_tree_diff_between(cwd, base, &patchset.head)
-    {
-        Ok(diff) => diff.into_iter().map(|entry| entry.path).collect(),
+    let merge_base = match gitio::merge_base(cwd, &patchset.base, &patchset.head) {
+        Ok(base) => base,
         Err(err) if enforced => {
             return Some(SiblingsStatus {
                 enforced: true,
                 missing_changed: Vec::new(),
+                excluded_touched: Vec::new(),
                 undeclared_scope: Vec::new(),
+                conflicts: Vec::new(),
                 error: Some(format!(
-                    "cannot diff brief base {base} against patchset head {}: {err:#}",
-                    patchset.head
+                    "cannot resolve merge base between patchset base {} and head {}: {err:#}",
+                    patchset.base, patchset.head
                 )),
             });
         }
         Err(_) => return None,
     };
+    let touched_paths: Vec<Vec<u8>> =
+        match gitio::raw_tree_diff_between(cwd, &merge_base, &patchset.head) {
+            Ok(diff) => diff.into_iter().map(|entry| entry.path).collect(),
+            Err(err) if enforced => {
+                return Some(SiblingsStatus {
+                    enforced: true,
+                    missing_changed: Vec::new(),
+                    excluded_touched: Vec::new(),
+                    undeclared_scope: Vec::new(),
+                    conflicts: Vec::new(),
+                    error: Some(format!(
+                        "cannot diff merge base {merge_base} against patchset head {}: {err:#}",
+                        patchset.head
+                    )),
+                });
+            }
+            Err(_) => return None,
+        };
     Some(crate::siblings::evaluate(
         &entries,
         enforced,

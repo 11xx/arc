@@ -9046,10 +9046,10 @@ fn siblings_enforced_hardening_diff_failure_raw_bytes_and_legacy_enforcing_brief
     use std::os::unix::ffi::OsStrExt;
 
     // 1. Enforced brief with ONLY `unaffected` entries fails closed with exit 22
-    // when git diff between brief base and head fails (no `changed` entries needed).
+    // when git merge-base/diff for the patchset fails (no `changed` entries needed).
     let repo1 = Repo::new();
     let base_before = repo1.head(&repo1.root);
-    // Create a detached orphan commit to use as a brief base, then prune it so diff fails.
+    // Create a detached commit to use as a vanished patchset base, then prune it so merge-base fails.
     git(&repo1.root, &["checkout", "--detach", "HEAD"]);
     repo1.commit(&repo1.root, "temp.txt", "temp\n", "temp base");
     let vanished_base = repo1.head(&repo1.root);
@@ -9082,26 +9082,21 @@ Tests.
     stdout(
         repo1
             .arc(&repo1.root)
-            .args([
-                "brief",
-                &cid1,
-                "--scaffold",
-                "bounded",
-                "--base",
-                &vanished_base,
-                "--body-file",
-                "-",
-            ])
+            .args(["brief", &cid1, "--scaffold", "bounded", "--body-file", "-"])
             .write_stdin(unaffected_only),
     );
     repo1.commit(&repo1.root, "work.txt", "ok\n", "feat: work");
-    stdout(repo1.arc(&repo1.root).args(["snapshot", &cid1]));
+    stdout(
+        repo1
+            .arc(&repo1.root)
+            .args(["snapshot", &cid1, "--base", &vanished_base]),
+    );
     stdout(
         repo1
             .arc(&repo1.root)
             .args(["review", &cid1, "--verdict", "approved"]),
     );
-    // Prune the detached commit object so `git diff-tree <vanished_base> <head>` fails.
+    // Prune the detached commit object so `git merge-base <vanished_base> <head>` fails.
     git(&repo1.root, &["reflog", "expire", "--expire=now", "--all"]);
     git(&repo1.root, &["gc", "--prune=now"]);
     let out1 = repo1
@@ -9117,8 +9112,8 @@ Tests.
     assert!(
         j1["siblings"]["error"]
             .as_str()
-            .is_some_and(|e| e.contains("cannot diff brief base")),
-        "expected diff error, got: {j1}"
+            .is_some_and(|e| e.contains("cannot resolve merge base")),
+        "expected merge-base error, got: {j1}"
     );
     let st1 = json_stdout(repo1.arc(&repo1.root).args(["status", &cid1]));
     assert_eq!(st1["next_action"], "repair_siblings");

@@ -919,11 +919,14 @@ enum Cmd {
     /// Explicit metadata replaces the corresponding fields. A body or scaffold
     /// records a replacement contract. At most one `siblings` fenced block may
     /// appear in a brief body (`changed <PATH>`, `unaffected <PATH> -- <REASON>`,
-    /// or `deferred <PATH> -> <[PROJECT::]SERIES:ITEM>`); scaffolds declaring
-    /// `siblings = "enforce"` (such as `bounded`) require that block at write
-    /// and block readiness (exit 22) when any declared `changed` path is
-    /// untouched. Forbidden planner coordinates grant no credit in text or
-    /// JSON reads.
+    /// or `deferred <PATH> -> <[PROJECT::]SERIES:ITEM>`); exact-path directive
+    /// contradictions refuse at write. Siblings evaluate the patchset's own
+    /// diff (`merge_base(base, head)..head`) with `--no-renames` (both old and
+    /// new paths of a rename count as touched) by longest matching prefix;
+    /// scaffolds declaring `siblings = "enforce"` (such as `bounded`) require
+    /// that block at write and block readiness (exit 22) when any declared
+    /// `changed` path is untouched. Forbidden planner coordinates grant no
+    /// credit in text or JSON reads.
     Brief {
         /// Assert a planner on the change when writing a brief (repeatable).
         /// Value: harness:model[#effort] or Name <email>. Without a value,

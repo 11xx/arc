@@ -1408,29 +1408,40 @@ RUN A CHANGE
   Paths must be repo-relative files or directory prefixes: empty paths, leading
   `/`, `.` or `..` segments, empty segments (`//`), glob metacharacters
   (`*`, `?`, `[`, `]`), backslashes, and whitespace are refused; a single
-  trailing `/` is normalized.
+  trailing `/` is normalized. Declaring the same normalized path with two
+  different directives (`changed` vs `unaffected`, `changed` vs `deferred`, or
+  `unaffected` vs `deferred`) is refused at brief write, naming both
+  conflicting lines.
 
   At readiness for an open change whose current patchset binds a brief carrying
-  parsed `siblings` entries, arc diffs the tree from the brief's `base_revision`
-  (falling back to the patchset's base) to the patchset head without rename
-  detection. Deleted paths count as touched; renamed paths count both old and
-  new paths as touched; a directory prefix `P` is touched when any touched path
-  equals `P` or starts with `P/`. `missing_changed` lists every declared
-  `changed` path not matched by the diff (in declaration order, deduplicated).
-  `undeclared_scope` lists every touched path not matched by any declared
-  `changed` entry (sorted, deduplicated) and is always advisory. When
-  `siblings = "enforce"` and `missing_changed` is non-empty (or the enforced
-  block or git diff cannot be evaluated), `arc check` and `arc integrate` block
-  with exit 22 (`siblings-unchanged`), between 12
-  (`acceptance-probes-not-green`) and 23 (`items-unproved`). In advisory mode,
-  untouched `changed` paths emit an advisory without blocking. `arc brief --json`,
-  `arc show --json`, `arc status`, and `arc check --json` expose `siblings`
-  when declared and omit it for briefs with no `siblings` block. Historical
-  and as-of readiness reads skip the siblings check when no checkout is
-  available to diff against. Enforcement belongs to each brief version: a
-  later version written without the enforcing template drops `siblings =
-  "enforce"`, and from v2 onward must record its cause (`--caused-by` or
-  `--cause-note`).
+  parsed `siblings` entries, arc evaluates the patchset's own diff
+  (`merge_base(patchset.base, patchset.head)..patchset.head`) with
+  `--no-renames`, so upstream commits absorbed by a rebase do not pollute
+  sibling checks. Deleted paths count as touched; renamed paths count both old
+  and new paths as touched (`--no-renames`, so moving an `unaffected` file
+  touches it); a directory prefix `P` matches `P` or any path starting with
+  `P/`. Each touched path is classified by its longest matching declared prefix
+  (exact files beat parent directories; deeper directories beat shallower ones).
+  `missing_changed` lists every declared `changed` path not matched by any
+  touched path classified as `changed` (in declaration order, deduplicated).
+  `excluded_touched` lists every touched path matched as `unaffected` or
+  `deferred` (carrying `path`, `kind`, and `reason` or `target`) and emits an
+  `excluded-scope-touched` advisory. `undeclared_scope` lists every touched
+  path matched by no declared entry (sorted, deduplicated) and is always
+  advisory. Already-recorded legacy briefs holding an exact-path contradiction
+  resolve that path as `changed` (never failing evaluation) and report
+  `conflicts` plus a `siblings-conflict` advisory. When `siblings = "enforce"`
+  and `missing_changed` is non-empty (or the enforced block, merge base, or git
+  diff cannot be evaluated), `arc check` and `arc integrate` block with exit 22
+  (`siblings-unchanged`), between 12 (`acceptance-probes-not-green`) and 23
+  (`items-unproved`). In advisory mode, untouched `changed` paths emit an
+  advisory without blocking. `arc brief --json`, `arc show --json`, `arc status`,
+  and `arc check --json` expose `siblings` when declared and omit it for briefs
+  with no `siblings` block. Historical and as-of readiness reads skip the
+  siblings check when no checkout is available to diff against. Enforcement
+  belongs to each brief version: a later version written without the enforcing
+  template drops `siblings = "enforce"`, and from v2 onward must record its
+  cause (`--caused-by` or `--cause-note`).
 
   Probe cost bounds are opt-in and separate from `[budget] total`. An optional
   `[probes]` table in `.arc/gates.toml` or operator policy declares default
@@ -5721,11 +5732,11 @@ EXIT CODES
       discriminating.
     `arc check` exits 22 (`siblings-unchanged`) when the current patchset's
       bound brief declares `siblings = "enforce"` and at least one declared
-      `changed` path in its `siblings` fenced block was untouched between the
-      brief's base and the patchset head, or when the enforced `siblings` block
-      or git diff cannot be evaluated; in precedence it follows 12
-      (`acceptance-probes-not-green`) and precedes 23 (`items-unproved`) and 4
-      (`hold-active`).
+      `changed` path in its `siblings` fenced block was untouched in the
+      patchset's own diff (`merge_base(base, head)..head`), or when the
+      enforced `siblings` block, merge base, or git diff cannot be evaluated;
+      in precedence it follows 12 (`acceptance-probes-not-green`) and precedes
+      23 (`items-unproved`) and 4 (`hold-active`).
     `arc check` exits 23 (`items-unproved`) when a standing item in an active
       local progress series with effective `proof = required` is linked to the
       change and lacks a covering discriminating acceptance probe on the
@@ -7561,11 +7572,17 @@ BOUNDED PLANS
     - Checked siblings: a brief may include at most one fenced `siblings` block
       (`changed <path>`, `unaffected <path> -- <reason>`, or
       `deferred <path> -> <[project::]series:item>`, using literal files or
-      directory prefixes, no globs). Under `siblings = "enforce"` (including
+      directory prefixes, no globs; exact-path directive contradictions are
+      refused at brief write). Evaluation diffs the patchset's own commits
+      (`merge_base(base, head)..head`) with `--no-renames` (so both old and new
+      paths of a rename count as touched) and classifies each touched path by
+      longest matching prefix. Under `siblings = "enforce"` (including
       `bounded`), the block is required at write time and any declared `changed`
-      path untouched between the brief base and patchset head blocks readiness
-      with exit 22 (`siblings-unchanged`); undeclared touched paths remain
-      advisory.
+      path untouched in the patchset's own diff blocks readiness with exit 22
+      (`siblings-unchanged`); touched `unaffected`/`deferred` paths report in
+      `excluded_touched` (`excluded-scope-touched` advisory), unmatched paths
+      report in `undeclared_scope`, and legacy conflicting briefs resolve
+      contradictions as `changed` with a `siblings-conflict` advisory.
     - Per-item proof: opt in on a local series (`--proof required`) or override
       individual items (`required` or `none`) with `arc progress proof` (see
       `arc guide progress`). Bind acceptance probes to covered items with

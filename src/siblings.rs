@@ -15,21 +15,63 @@ use std::path::{Path, PathBuf};
 const EXPECTED_SYNTAX: &str =
     "`changed <PATH>`, `unaffected <PATH> -- <REASON>`, or `deferred <PATH> -> <[PROJECT::]SERIES:ITEM>`";
 
-/// Diff-derived status of a brief's `siblings` block between the brief's base
-/// revision and the current patchset's head.
+/// A touched path matched by a declared `unaffected` or `deferred` entry in
+/// the brief's `siblings` block.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ExcludedTouched {
+    Unaffected { path: String, reason: String },
+    Deferred { path: String, target: String },
+}
+
+impl ExcludedTouched {
+    #[allow(dead_code)]
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Unaffected { path, .. } | Self::Deferred { path, .. } => path,
+        }
+    }
+
+    pub fn format_detail(&self) -> String {
+        match self {
+            Self::Unaffected { path, reason } => format!("{path} (unaffected: {reason})"),
+            Self::Deferred { path, target } => format!("{path} (deferred -> {target})"),
+        }
+    }
+
+    pub fn format_markdown(&self) -> String {
+        match self {
+            Self::Unaffected { path, reason } => format!("`{path}` (unaffected: {reason})"),
+            Self::Deferred { path, target } => format!("`{path}` (deferred -> {target})"),
+        }
+    }
+}
+
+/// Diff-derived status of a brief's `siblings` block against the current
+/// patchset's own diff (`merge_base(patchset.base, patchset.head)..patchset.head`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SiblingsStatus {
     /// True when the bound brief's scaffold declared `siblings = "enforce"`.
     pub enforced: bool,
-    /// Declared `changed` paths not matched by any touched path in the diff, in
-    /// declaration order and deduplicated.
+    /// Declared `changed` paths not matched by any touched path classified as
+    /// `changed` in the patchset's own diff, in declaration order and deduplicated.
     pub missing_changed: Vec<String>,
-    /// Touched paths in the diff not matched by any declared `changed` entry,
-    /// sorted and deduplicated. Always advisory.
+    /// Touched paths in the patchset's own diff matched by a declared
+    /// `unaffected` or `deferred` entry (by longest matching prefix), sorted by
+    /// path and deduplicated.
+    pub excluded_touched: Vec<ExcludedTouched>,
+    /// Touched paths in the patchset's own diff not matched by any declared
+    /// `changed`, `unaffected`, or `deferred` entry, sorted and deduplicated.
+    /// Always advisory.
     pub undeclared_scope: Vec<String>,
+    /// Exact-path contradictions present on a legacy recorded brief (resolved
+    /// as `changed` to avoid retroactive blocking). Always advisory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
     /// Present when an enforced `siblings` contract could not be evaluated
-    /// (for example, a git diff failure or a pre-BP3 enforcing brief lacking a
-    /// valid `siblings` block). Blocks readiness under `Blocker::SiblingsUnchanged`.
+    /// (for example, a git merge-base or diff failure, or a pre-BP3 enforcing
+    /// brief lacking a valid `siblings` block). Blocks readiness under
+    /// `Blocker::SiblingsUnchanged`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -716,9 +758,43 @@ pub(crate) fn resolve_finding_home(
     Ok(canonical)
 }
 
-/// Parse a brief body's `siblings` fenced block and validate any `deferred`
-/// progress-item targets against this project's or registered foreign projects'
-/// journals.
+fn directive_kind(entry: &SiblingEntry) -> &'static str {
+    match entry {
+        SiblingEntry::Changed { .. } => "changed",
+        SiblingEntry::Unaffected { .. } => "unaffected",
+        SiblingEntry::Deferred { .. } => "deferred",
+    }
+}
+
+/// Refuse exact-path contradictions (the same normalized path declared with two
+/// different directives) on newly written briefs, naming both conflicting lines.
+pub(crate) fn validate_no_contradictions(parsed: &[ParsedSibling]) -> Result<()> {
+    let mut seen: BTreeMap<&str, &ParsedSibling> = BTreeMap::new();
+    for item in parsed {
+        let path = item.entry.path();
+        if let Some(first) = seen.get(path) {
+            let first_kind = directive_kind(&first.entry);
+            let kind = directive_kind(&item.entry);
+            if first_kind != kind {
+                bail!(
+                    "conflicting `siblings` entries for path `{path}`: `{first_kind}` at siblings \
+                     block line {} (line {}) contradicts `{kind}` at siblings block line {} (line {})",
+                    first.block_line,
+                    first.body_line,
+                    item.block_line,
+                    item.body_line
+                );
+            }
+        } else {
+            seen.insert(path, item);
+        }
+    }
+    Ok(())
+}
+
+/// Parse a brief body's `siblings` fenced block, refuse exact-path directive
+/// contradictions, and validate any `deferred` progress-item targets against
+/// this project's or registered foreign projects' journals.
 pub(crate) fn parse_and_validate(
     ctx: &Ctx,
     body: &str,
@@ -729,6 +805,7 @@ pub(crate) fn parse_and_validate(
     if parsed.is_empty() {
         return Ok(Vec::new());
     }
+    validate_no_contradictions(&parsed)?;
     let mut resolver = DeferredTargetResolver::new(ctx);
     let mut validated = Vec::with_capacity(parsed.len());
     for item in parsed {
@@ -761,18 +838,91 @@ pub(crate) fn path_matches_bytes(declared: &str, touched: &[u8]) -> bool {
         || (touched.len() > decl.len() && touched.starts_with(decl) && touched[decl.len()] == b'/')
 }
 
-/// Evaluate declared `siblings` entries against the raw touched Git paths
-/// between a brief's base revision and the current patchset's head.
+#[derive(Clone, Copy)]
+enum ResolvedRule<'a> {
+    Changed,
+    Unaffected { reason: &'a str },
+    Deferred { target: &'a str },
+}
+
+/// Evaluate declared `siblings` entries against the raw touched Git paths of
+/// the current patchset's own diff (`merge_base(base, head)..head`).
+///
+/// Each touched path is classified by its longest matching declared prefix.
+/// Exact-path contradictions on legacy recorded briefs resolve as `changed`
+/// (avoiding retroactive blocking) and are reported in `conflicts`.
 pub(crate) fn evaluate(
     entries: &[SiblingEntry],
     enforced: bool,
     touched_paths: &[Vec<u8>],
 ) -> SiblingsStatus {
     let mut declared_changed: Vec<&str> = Vec::new();
+    let mut by_path: BTreeMap<&str, Vec<&SiblingEntry>> = BTreeMap::new();
     for entry in entries {
         if let SiblingEntry::Changed { path } = entry {
             if !declared_changed.contains(&path.as_str()) {
                 declared_changed.push(path.as_str());
+            }
+        }
+        by_path.entry(entry.path()).or_default().push(entry);
+    }
+
+    let mut rules: BTreeMap<&str, ResolvedRule<'_>> = BTreeMap::new();
+    let mut conflicts: Vec<String> = Vec::new();
+    for (path, group) in by_path {
+        let mut kinds: Vec<&'static str> = Vec::new();
+        for entry in &group {
+            let kind = directive_kind(entry);
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        let rule = if kinds.len() > 1 {
+            conflicts.push(format!("{path} ({})", kinds.join(" vs ")));
+            ResolvedRule::Changed
+        } else {
+            match group[0] {
+                SiblingEntry::Changed { .. } => ResolvedRule::Changed,
+                SiblingEntry::Unaffected { reason, .. } => ResolvedRule::Unaffected { reason },
+                SiblingEntry::Deferred { target, .. } => ResolvedRule::Deferred { target },
+            }
+        };
+        rules.insert(path, rule);
+    }
+
+    let mut changed_touched: Vec<&[u8]> = Vec::new();
+    let mut excluded_by_path: BTreeMap<String, ExcludedTouched> = BTreeMap::new();
+    let mut undeclared_set: BTreeSet<String> = BTreeSet::new();
+
+    for touched in touched_paths {
+        let best = rules
+            .iter()
+            .filter(|(declared, _)| path_matches_bytes(declared, touched))
+            .max_by_key(|(declared, _)| declared.len());
+        match best {
+            Some((_, ResolvedRule::Changed)) => {
+                changed_touched.push(touched.as_slice());
+            }
+            Some((_, ResolvedRule::Unaffected { reason })) => {
+                let path = String::from_utf8_lossy(touched).into_owned();
+                excluded_by_path.entry(path.clone()).or_insert_with(|| {
+                    ExcludedTouched::Unaffected {
+                        path,
+                        reason: (*reason).to_string(),
+                    }
+                });
+            }
+            Some((_, ResolvedRule::Deferred { target })) => {
+                let path = String::from_utf8_lossy(touched).into_owned();
+                excluded_by_path
+                    .entry(path.clone())
+                    .or_insert_with(|| ExcludedTouched::Deferred {
+                        path,
+                        target: (*target).to_string(),
+                    });
+            }
+            None => {
+                undeclared_set.insert(String::from_utf8_lossy(touched).into_owned());
             }
         }
     }
@@ -780,29 +930,19 @@ pub(crate) fn evaluate(
     let missing_changed = declared_changed
         .iter()
         .filter(|declared| {
-            !touched_paths
+            !changed_touched
                 .iter()
                 .any(|touched| path_matches_bytes(declared, touched))
         })
         .map(|path| (*path).to_string())
         .collect();
 
-    let undeclared_scope = touched_paths
-        .iter()
-        .filter(|touched| {
-            !declared_changed
-                .iter()
-                .any(|declared| path_matches_bytes(declared, touched))
-        })
-        .map(|touched| String::from_utf8_lossy(touched).into_owned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-
     SiblingsStatus {
         enforced,
         missing_changed,
-        undeclared_scope,
+        excluded_touched: excluded_by_path.into_values().collect(),
+        undeclared_scope: undeclared_set.into_iter().collect(),
+        conflicts,
         error: None,
     }
 }
@@ -1000,16 +1140,183 @@ deferred src/baz.rs -> other::series:i1
             b"src/commands/lifecycle.rs".to_vec(),
             b"src/commands_extra/other.rs".to_vec(),
             b"src/unaffected.rs".to_vec(),
+            b"src/deferred.rs".to_vec(),
             b"src/commands/lifecycle.rs".to_vec(),
         ];
         let status = evaluate(&entries, true, &touched);
         assert!(status.enforced);
         assert!(status.error.is_none());
+        assert!(status.conflicts.is_empty());
         assert_eq!(status.missing_changed, vec!["src/missing.rs"]);
         assert_eq!(
-            status.undeclared_scope,
-            vec!["src/commands_extra/other.rs", "src/unaffected.rs"]
+            status.excluded_touched,
+            vec![
+                ExcludedTouched::Deferred {
+                    path: "src/deferred.rs".into(),
+                    target: "s:i1".into(),
+                },
+                ExcludedTouched::Unaffected {
+                    path: "src/unaffected.rs".into(),
+                    reason: "unchanged by design".into(),
+                },
+            ]
         );
+        assert_eq!(status.undeclared_scope, vec!["src/commands_extra/other.rs"]);
+    }
+
+    #[test]
+    fn longest_prefix_precedence_classifies_files_and_nested_directories() {
+        let entries = vec![
+            SiblingEntry::Changed { path: "src".into() },
+            SiblingEntry::Unaffected {
+                path: "src/foo.rs".into(),
+                reason: "stable file".into(),
+            },
+            SiblingEntry::Deferred {
+                path: "src/sub".into(),
+                target: "plan:i2".into(),
+            },
+            SiblingEntry::Changed {
+                path: "src/sub/keep.rs".into(),
+            },
+        ];
+
+        // Exact file beats parent dir; deeper dir beats shallower dir; exact file under deferred dir beats deferred dir.
+        let touched = vec![
+            b"src/bar.rs".to_vec(),
+            b"src/foo.rs".to_vec(),
+            b"src/sub/skip.rs".to_vec(),
+            b"src/sub/keep.rs".to_vec(),
+            b"other.rs".to_vec(),
+        ];
+        let status = evaluate(&entries, true, &touched);
+        assert!(status.missing_changed.is_empty());
+        assert!(status.conflicts.is_empty());
+        assert_eq!(
+            status.excluded_touched,
+            vec![
+                ExcludedTouched::Unaffected {
+                    path: "src/foo.rs".into(),
+                    reason: "stable file".into(),
+                },
+                ExcludedTouched::Deferred {
+                    path: "src/sub/skip.rs".into(),
+                    target: "plan:i2".into(),
+                },
+            ]
+        );
+        assert_eq!(status.undeclared_scope, vec!["other.rs"]);
+
+        // Touching ONLY an excluded child under `changed src/` does NOT satisfy `changed src/`.
+        let only_excluded = vec![b"src/foo.rs".to_vec()];
+        let status = evaluate(&entries[..2], true, &only_excluded);
+        assert_eq!(status.missing_changed, vec!["src"]);
+        assert_eq!(
+            status.excluded_touched,
+            vec![ExcludedTouched::Unaffected {
+                path: "src/foo.rs".into(),
+                reason: "stable file".into(),
+            }]
+        );
+        assert!(status.undeclared_scope.is_empty());
+    }
+
+    #[test]
+    fn validate_no_contradictions_refuses_exact_path_conflicts_and_allows_nesting() {
+        for (body, kind_a, kind_b) in [
+            (
+                "```siblings\nchanged src/foo.rs\nunaffected src/foo.rs -- stable\n```\n",
+                "changed",
+                "unaffected",
+            ),
+            (
+                "```siblings\nchanged src/dir/\nunaffected src/dir -- stable\n```\n",
+                "changed",
+                "unaffected",
+            ),
+            (
+                "```siblings\nchanged src/foo.rs\ndeferred src/foo.rs -> plan:i1\n```\n",
+                "changed",
+                "deferred",
+            ),
+            (
+                "```siblings\nunaffected src/foo.rs -- stable\ndeferred src/foo.rs -> plan:i1\n```\n",
+                "unaffected",
+                "deferred",
+            ),
+        ] {
+            let parsed = parse_entries(body, None, None).unwrap();
+            let err = validate_no_contradictions(&parsed)
+                .expect_err("expected contradiction to fail")
+                .to_string();
+            assert!(
+                err.contains(kind_a)
+                    && err.contains(kind_b)
+                    && err.contains("siblings block line 1 (line 2)")
+                    && err.contains("siblings block line 2 (line 3)"),
+                "unexpected contradiction error: {err}"
+            );
+        }
+
+        // Duplicate identical directives and nested prefixes are allowed.
+        let allowed = "\
+```siblings
+changed src/
+changed src/
+unaffected src/foo.rs -- stable
+```
+";
+        let parsed = parse_entries(allowed, None, None).unwrap();
+        validate_no_contradictions(&parsed).unwrap();
+    }
+
+    #[test]
+    fn legacy_exact_path_contradictions_resolve_as_changed_with_conflicts() {
+        // Legacy brief with changed vs unaffected AND unaffected vs deferred.
+        let entries = vec![
+            SiblingEntry::Changed {
+                path: "src/a.rs".into(),
+            },
+            SiblingEntry::Unaffected {
+                path: "src/a.rs".into(),
+                reason: "stale".into(),
+            },
+            SiblingEntry::Unaffected {
+                path: "src/b.rs".into(),
+                reason: "stale".into(),
+            },
+            SiblingEntry::Deferred {
+                path: "src/b.rs".into(),
+                target: "plan:i1".into(),
+            },
+        ];
+
+        // When both conflicting paths are touched, both resolve as `changed` (never excluded or undeclared).
+        let status = evaluate(
+            &entries,
+            true,
+            &[b"src/a.rs".to_vec(), b"src/b.rs".to_vec()],
+        );
+        assert!(status.error.is_none());
+        assert!(!status.blocks());
+        assert!(status.missing_changed.is_empty());
+        assert!(status.excluded_touched.is_empty());
+        assert!(status.undeclared_scope.is_empty());
+        assert_eq!(
+            status.conflicts,
+            vec![
+                "src/a.rs (changed vs unaffected)",
+                "src/b.rs (unaffected vs deferred)",
+            ]
+        );
+
+        // When `src/b.rs` (unaffected vs deferred, no explicit changed) is untouched, it must NOT
+        // retroactively enter `missing_changed` and block under enforce.
+        let status_untouched_b = evaluate(&entries, true, &[b"src/a.rs".to_vec()]);
+        assert!(status_untouched_b.error.is_none());
+        assert!(!status_untouched_b.blocks());
+        assert!(status_untouched_b.missing_changed.is_empty());
+        assert_eq!(status_untouched_b.conflicts.len(), 2);
     }
 
     #[test]
