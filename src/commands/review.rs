@@ -115,7 +115,11 @@ pub fn read_review(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {
             .iter()
             .filter_map(|summary| {
                 let finding = state.findings.get(&summary.id)?;
-                (!finding.released()).then(|| ReviewOpenFinding {
+                let reopened = summary
+                    .resolution_commit_status
+                    .as_ref()
+                    .is_some_and(crate::status::ResolutionCommitStatus::leaves_open);
+                (!finding.released() || reopened).then(|| ReviewOpenFinding {
                     forge_sources: &finding.forge_sources,
                     summary,
                     after_integration: finding.after_integration.iter().collect(),
@@ -261,8 +265,15 @@ pub fn read_review(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {
                 (None, "open") => String::new(),
                 (None, status) => format!(" — {status}"),
             };
+            let reopened_note = finding
+                .resolution_commit_status
+                .as_ref()
+                .filter(|status| status.leaves_open())
+                .and_then(crate::status::ResolutionCommitStatus::reason_summary)
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
             println!(
-                "- `{}` [{}{:?}] {}{standing}",
+                "- `{}` [{}{:?}] {}{standing}{reopened_note}",
                 finding.id,
                 if finding.blocking { "blocking/" } else { "" },
                 finding.severity,

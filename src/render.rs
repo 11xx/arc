@@ -879,29 +879,50 @@ pub fn markdown(
     if !state.findings.is_empty() {
         let _ = writeln!(w, "\n## Findings\n");
         for f in state.findings.values() {
-            let shipped = f
-                .effective_status()
-                .map(|s| format!("{s:?}").to_lowercase())
-                .unwrap_or_else(|| {
-                    if f.contested() {
-                        "CONTESTED".into()
-                    } else {
-                        "open".into()
-                    }
-                });
+            let resolution = report
+                .findings
+                .iter()
+                .find(|item| item.id == f.id)
+                .and_then(|item| item.resolution_commit_status.as_ref());
+            let shipped =
+                if resolution.is_some_and(crate::status::ResolutionCommitStatus::leaves_open) {
+                    "open".into()
+                } else {
+                    f.effective_status()
+                        .map(|s| format!("{s:?}").to_lowercase())
+                        .unwrap_or_else(|| {
+                            if f.contested() {
+                                "CONTESTED".into()
+                            } else {
+                                "open".into()
+                            }
+                        })
+                };
             let status = match f.after_integration_status() {
                 Some(after) => format!("{shipped} at ship; {after} after integration"),
                 None => shipped,
             };
+            let reopened_note = resolution
+                .filter(|r| r.leaves_open())
+                .and_then(crate::status::ResolutionCommitStatus::reason_summary)
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
             let _ = writeln!(
                 w,
-                "- `{}` [{}{:?}] {} — {}",
+                "- `{}` [{}{:?}] {} — {}{}",
                 f.id,
                 if f.blocking { "blocking/" } else { "" },
                 f.severity,
                 f.summary,
-                status
+                status,
+                reopened_note
             );
+            if let Some(reason) = resolution
+                .filter(|r| !r.leaves_open())
+                .and_then(crate::status::ResolutionCommitStatus::reason_summary)
+            {
+                let _ = writeln!(w, "  - resolution: {reason}");
+            }
             if let Some(a) = &f.anchor {
                 let _ = writeln!(
                     w,
@@ -1897,30 +1918,13 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                     .iter()
                     .filter(|finding| report.open_blocking_findings.contains(&finding.id))
                 {
-                    let missing_commit = match &finding.resolution_commit_status {
-                        Some(crate::status::ResolutionCommitStatus::NotInHead(commit)) => {
-                            format!(
-                                " (resolution commit {} not in head)",
-                                &commit[..commit.len().min(8)]
-                            )
-                        }
-                        Some(crate::status::ResolutionCommitStatus::UnverifiedAtHead(commit)) => {
-                            format!(
-                                " (cannot verify resolution commit {} at head)",
-                                short_sha(commit)
-                            )
-                        }
-                        Some(crate::status::ResolutionCommitStatus::RevertedInHead {
-                            commit,
-                            ..
-                        }) => {
-                            format!(
-                                " (resolution commit {} was reverted before head)",
-                                &commit[..commit.len().min(8)]
-                            )
-                        }
-                        _ => String::new(),
-                    };
+                    let missing_commit = finding
+                        .resolution_commit_status
+                        .as_ref()
+                        .filter(|status| status.leaves_open())
+                        .and_then(crate::status::ResolutionCommitStatus::reason_summary)
+                        .map(|reason| format!(" ({reason})"))
+                        .unwrap_or_default();
                     let _ = writeln!(
                         out,
                         "  - `{}` [{:?}] {}{}{missing_commit}",
@@ -3937,29 +3941,13 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
             .iter()
             .filter(|finding| report.open_blocking_findings.contains(&finding.id))
             .map(|finding| {
-                let missing_commit = match &finding.resolution_commit_status {
-                    Some(crate::status::ResolutionCommitStatus::NotInHead(commit)) => {
-                        format!(
-                            " (resolution commit {} not in head)",
-                            &commit[..commit.len().min(8)]
-                        )
-                    }
-                    Some(crate::status::ResolutionCommitStatus::UnverifiedAtHead(commit)) => {
-                        format!(
-                            " (cannot verify resolution commit {} at head)",
-                            short_sha(commit)
-                        )
-                    }
-                    Some(crate::status::ResolutionCommitStatus::RevertedInHead {
-                        commit, ..
-                    }) => {
-                        format!(
-                            " (resolution commit {} was reverted before head)",
-                            &commit[..commit.len().min(8)]
-                        )
-                    }
-                    _ => String::new(),
-                };
+                let missing_commit = finding
+                    .resolution_commit_status
+                    .as_ref()
+                    .filter(|status| status.leaves_open())
+                    .and_then(crate::status::ResolutionCommitStatus::reason_summary)
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default();
                 format!(
                     "`{}` [{:?}] {}{}{missing_commit}",
                     finding.id,

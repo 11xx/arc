@@ -190,10 +190,14 @@ fn lookup_patchset<'a>(state: &'a ChangeState, id: &str) -> Result<&'a Patchset>
 }
 
 fn render_findings(ctx: &Ctx, state: &ChangeState, patchset_id: &str, head: &str) {
+    let resolution_statuses =
+        crate::status::evaluate_finding_resolutions(Some(&ctx.cwd), state, Some(head));
     let findings = state
         .findings
         .values()
-        .filter(|finding| !finding.currently_released())
+        .filter(|finding| {
+            crate::status::finding_currently_open(finding, resolution_statuses.get(&finding.id))
+        })
         .collect::<Vec<_>>();
     if findings.is_empty() {
         return;
@@ -201,7 +205,16 @@ fn render_findings(ctx: &Ctx, state: &ChangeState, patchset_id: &str, head: &str
 
     println!("\n## Open findings at {patchset_id}");
     for finding in findings {
-        println!("- [{:?}] {}", finding.severity, finding.summary);
+        let reopened_note = resolution_statuses
+            .get(&finding.id)
+            .filter(|status| status.leaves_open())
+            .and_then(crate::status::ResolutionCommitStatus::reason_summary)
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
+        println!(
+            "- [{:?}] {}{reopened_note}",
+            finding.severity, finding.summary
+        );
         if let Some(anchor) = &finding.anchor {
             let current = gitio::blob_oid(&ctx.cwd, head, &anchor.path);
             let marker = if anchor

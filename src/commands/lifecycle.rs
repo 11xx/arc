@@ -2126,6 +2126,27 @@ fn show(
                 value["budget_raise_status"] = serde_json::to_value(&report.budget_raises)?;
                 value["budget_errors"] = serde_json::to_value(&report.budget_errors)?;
                 value["budget_rules"] = serde_json::to_value(&report.budget_rules)?;
+                if let Some(findings_obj) =
+                    value.get_mut("findings").and_then(|v| v.as_object_mut())
+                {
+                    for summary in &report.findings {
+                        if let Some(entry) = findings_obj
+                            .get_mut(&summary.id)
+                            .and_then(|v| v.as_object_mut())
+                        {
+                            entry.insert(
+                                "effective_status".into(),
+                                serde_json::Value::String(summary.status.clone()),
+                            );
+                            if let Some(survival) = &summary.resolution_survival {
+                                entry.insert(
+                                    "resolution_survival".into(),
+                                    serde_json::to_value(survival)?,
+                                );
+                            }
+                        }
+                    }
+                }
             }
             Err(error) => value["gate_status_error"] = serde_json::json!(format!("{error:#}")),
         }

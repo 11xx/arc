@@ -882,8 +882,15 @@ pub fn resume(
         println!("- (none)");
     } else {
         for finding in findings {
+            let reason = finding
+                .resolution_commit_status
+                .as_ref()
+                .filter(|status| status.leaves_open())
+                .and_then(crate::status::ResolutionCommitStatus::reason_summary)
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
             println!(
-                "- `{}` [{}] {}",
+                "- `{}` [{}] {}{reason}",
                 finding.id, finding.status, finding.summary
             );
         }

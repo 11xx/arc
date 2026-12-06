@@ -894,6 +894,15 @@ enum Cmd {
         paths: Vec<String>,
     },
     /// List findings in text, JSON, or SARIF 2.1.0 form
+    ///
+    /// Shares the same commit-bound resolution survival evaluation as `arc status`,
+    /// `arc check`, and `arc show`: a `resolved` disposition citing `--commit`
+    /// remains resolved when that commit is an ancestor of the change head or
+    /// matches a non-merge commit in `base..head` by exact Git patch-id and its
+    /// fix survives at head. Otherwise every view reports the finding open and
+    /// names why (dropped/altered, reverted at a commit, or ambiguously rewritten
+    /// at a commit). JSON (`arc-findings/3`) carries `status` and
+    /// `resolution_survival`.
     Findings {
         /// List post-integration audit findings instead of the shipped ones
         #[arg(long)]
@@ -901,10 +910,9 @@ enum Cmd {
         /// Change to act on. Omitted, it is inferred from the current branch,
         /// then from the worktree the command runs in
         change: Option<String>,
-        /// Output form. SARIF reports every unresolved finding: one leaves
-        /// it only when its applicable history, the dispositions recorded
-        /// after integration when there are any and its own otherwise, has a
-        /// single resolved, accepted-risk, or obsolete tip
+        /// Output form. SARIF reports every open finding: one leaves it only
+        /// when its applicable history has a single resolved (surviving at head
+        /// when commit-bound), accepted-risk, or obsolete tip
         #[arg(long, value_enum, default_value = "text")]
         format: commands::FindingsFormat,
         /// Shorthand for `--format json`
@@ -2018,8 +2026,14 @@ enum Cmd {
         /// Reason the lead explicitly permits deferring a data-safety finding
         #[arg(long, value_name = "REASON")]
         override_data_safety: Option<String>,
-        /// Fixing commit, when one exists. After integration it may be a
-        /// commit another change landed
+        /// Fixing commit, when one exists. On an open change, a `resolved`
+        /// disposition citing a commit survives across `git rebase` and
+        /// `arc rebase` when an ancestor or a non-merge commit in `base..head`
+        /// carries the exact same Git patch-id and its fix survives at head;
+        /// dropped, altered, reverted, or ambiguously rewritten fixes reopen
+        /// the finding across `status`, `check`, `show`, and `findings` and
+        /// name the invalidating commit when known. After integration it may
+        /// be a commit another change landed
         #[arg(long)]
         commit: Option<String>,
         /// What supports the disposition: a probe, a command, or the reasoning

@@ -1058,13 +1058,13 @@ RUN A CHANGE
                                      command reads a single one.
     --evidence-event <id>            Cite the verification run that justifies it.
                                      A `resolved` disposition citing `--commit`
-                                     stands when that commit (after recorded
-                                     rewrites) is an ancestor of the head or
-                                     matches a non-merge commit in `base..head`
-                                     by exact Git patch-id, and the fix
-                                     survives at the head without being
-                                     reverted; otherwise the finding remains
-                                     open.
+                                     stands across `git rebase` and `arc rebase`
+                                     when that commit (after recorded rewrites)
+                                     is an ancestor of head or matches a
+                                     non-merge commit in `base..head` by exact
+                                     Git patch-id and its fix survives at head;
+                                     otherwise `status`, `check`, `show`, and
+                                     `findings` all report it open and name why.
   Nothing submits or marks a change ready: `arc snapshot` records a patchset
   and `arc check` computes readiness. `arc close <change> --abandoned` abandons.
   arc check                          Integration preflight; exit code names the blocker.
@@ -4018,11 +4018,16 @@ FINAL REVIEW ROUND
   after integration without changing the recorded shipping disposition.
   Run-end deferrals can also name work outside change findings.
 
-  Later edits are tracked at the fixing site. Restoring the old text there
-  or returning an affected file to its prior state reopens a finding.
-  If an old line reappears inside a wider rewrite and Arc cannot distinguish
-  restoration from reuse, the resolution is unverified at head. Git evidence
-  describes content; a behavioral claim needs its own check.
+  Commit-bound resolutions (`resolve --status resolved --commit`) use one
+  survival check across `status`, `check`, `show`, and `findings` (text, JSON,
+  and SARIF). A cited commit survives across `git rebase` and `arc rebase` when
+  it is an ancestor of head or matches a non-merge commit in `base..head` by
+  exact Git patch-id and its fix still holds at head. Later edits are tracked
+  at the fixing site: restoring the old text or file state reopens the finding
+  and names the reverting commit; an ambiguous rewrite reopens it as unverified
+  and names the rewriting commit; a dropped or altered patch reopens it as not
+  in head. Git evidence describes content; a behavioral claim needs its own
+  check.
 
 
 IDENTICAL REPLAY

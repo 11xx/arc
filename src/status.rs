@@ -523,6 +523,32 @@ pub fn probe_base_dischargeable(base: Option<&str>, head: &str) -> bool {
     base.is_some_and(|base| !base.is_empty() && base != head)
 }
 
+/// Structured survival judgment for a commit-bound `resolved` disposition
+/// against the change's current head. Additive in `arc-status/27` and
+/// `arc-findings/3`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ResolutionSurvival {
+    /// One of `"contained"`, `"carried_by_patch_id"`, `"not_in_head"`,
+    /// `"reverted"`, or `"unverified"`.
+    pub outcome: &'static str,
+    /// Whether the commit-bound resolution survives at the current head.
+    pub survives: bool,
+    /// The commit recorded on the disposition (after following recorded rewrites).
+    pub recorded_commit: String,
+    /// The commit in the current head carrying the fix (same as `recorded_commit`
+    /// when contained, or the matching patch-id commit when carried across rebase).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_commit: Option<String>,
+    /// The commit in history that reverted or ambiguously rewrote the fix, when
+    /// the resolution did not survive and a culprit commit was identified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalidated_by: Option<String>,
+    /// Human-readable explanation when the resolution did not survive or was
+    /// carried across rebase by patch-id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// How a finding's cited resolution commit relates to the change's current head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolutionCommitStatus {
@@ -537,12 +563,26 @@ pub enum ResolutionCommitStatus {
     CarriedByPatchId { recorded: String, carried: String },
     /// The cited commit (or its patch-id-carried successor) appears in history
     /// but was reverted before `head`.
-    RevertedInHead { recorded: String, commit: String },
-    /// The original change cannot be tracked through the available history.
-    UnverifiedAtHead(String),
+    RevertedInHead {
+        recorded: String,
+        commit: String,
+        reverted_by: Option<String>,
+    },
+    /// The original change cannot be verified at `head` (for example, a later
+    /// commit rewrote the fixing site ambiguously or history could not be
+    /// projected).
+    UnverifiedAtHead {
+        recorded: String,
+        commit: String,
+        invalidated_by: Option<String>,
+    },
     /// The cited commit is neither an ancestor of `head` nor carried by patch-id
     /// in `base..head`.
     NotInHead(String),
+}
+
+fn short_commit_sha(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
 }
 
 impl ResolutionCommitStatus {
@@ -550,9 +590,172 @@ impl ResolutionCommitStatus {
     pub fn leaves_open(&self) -> bool {
         matches!(
             self,
-            Self::NotInHead(_) | Self::RevertedInHead { .. } | Self::UnverifiedAtHead(_)
+            Self::NotInHead(_) | Self::RevertedInHead { .. } | Self::UnverifiedAtHead { .. }
         )
     }
+
+    /// Canonical human-readable explanation for non-surviving resolutions and
+    /// patch-id-carried rebase matches, shared across `status`, `check`,
+    /// `show`, `findings`, `review`, and `diff`.
+    pub fn reason_summary(&self) -> Option<String> {
+        match self {
+            Self::Unbound | Self::Contained(_) => None,
+            Self::CarriedByPatchId { recorded, carried } => Some(format!(
+                "resolution commit {} carried to {} by patch-id",
+                short_commit_sha(recorded),
+                short_commit_sha(carried),
+            )),
+            Self::NotInHead(commit) => Some(format!(
+                "resolution commit {} not in head (dropped or patch altered)",
+                short_commit_sha(commit),
+            )),
+            Self::RevertedInHead {
+                recorded,
+                commit,
+                reverted_by,
+            } => {
+                let target = if recorded != commit {
+                    format!(
+                        "{} (carried from {})",
+                        short_commit_sha(commit),
+                        short_commit_sha(recorded),
+                    )
+                } else {
+                    short_commit_sha(commit).to_string()
+                };
+                match reverted_by.as_deref() {
+                    Some(by) => Some(format!(
+                        "resolution commit {target} was reverted before head at {}",
+                        short_commit_sha(by),
+                    )),
+                    None => Some(format!(
+                        "resolution commit {target} was reverted before head"
+                    )),
+                }
+            }
+            Self::UnverifiedAtHead {
+                recorded,
+                commit,
+                invalidated_by,
+            } => {
+                let target = if recorded != commit {
+                    format!(
+                        "{} (carried from {})",
+                        short_commit_sha(commit),
+                        short_commit_sha(recorded),
+                    )
+                } else {
+                    short_commit_sha(commit).to_string()
+                };
+                match invalidated_by.as_deref() {
+                    Some(by) => Some(format!(
+                        "cannot verify resolution commit {target} at head; rewritten at {}",
+                        short_commit_sha(by),
+                    )),
+                    None => Some(format!("cannot verify resolution commit {target} at head")),
+                }
+            }
+        }
+    }
+
+    /// Structured JSON survival projection for commit-bound `resolved`
+    /// dispositions. Returns `None` for unbound resolutions.
+    pub fn to_survival(&self) -> Option<ResolutionSurvival> {
+        match self {
+            Self::Unbound => None,
+            Self::Contained(commit) => Some(ResolutionSurvival {
+                outcome: "contained",
+                survives: true,
+                recorded_commit: commit.clone(),
+                effective_commit: Some(commit.clone()),
+                invalidated_by: None,
+                reason: None,
+            }),
+            Self::CarriedByPatchId { recorded, carried } => Some(ResolutionSurvival {
+                outcome: "carried_by_patch_id",
+                survives: true,
+                recorded_commit: recorded.clone(),
+                effective_commit: Some(carried.clone()),
+                invalidated_by: None,
+                reason: self.reason_summary(),
+            }),
+            Self::NotInHead(commit) => Some(ResolutionSurvival {
+                outcome: "not_in_head",
+                survives: false,
+                recorded_commit: commit.clone(),
+                effective_commit: None,
+                invalidated_by: None,
+                reason: self.reason_summary(),
+            }),
+            Self::RevertedInHead {
+                recorded,
+                commit,
+                reverted_by,
+            } => Some(ResolutionSurvival {
+                outcome: "reverted",
+                survives: false,
+                recorded_commit: recorded.clone(),
+                effective_commit: Some(commit.clone()),
+                invalidated_by: reverted_by.clone(),
+                reason: self.reason_summary(),
+            }),
+            Self::UnverifiedAtHead {
+                recorded,
+                commit,
+                invalidated_by,
+            } => Some(ResolutionSurvival {
+                outcome: "unverified",
+                survives: false,
+                recorded_commit: recorded.clone(),
+                effective_commit: Some(commit.clone()),
+                invalidated_by: invalidated_by.clone(),
+                reason: self.reason_summary(),
+            }),
+        }
+    }
+}
+
+/// The current head revision used to evaluate commit-bound finding resolutions
+/// for `state`. Matches `build_at_with_shape` so `status`, `check`, `show`,
+/// `findings`, and `review` always judge against the exact same revision.
+pub(crate) fn current_head_for_finding_survival(cwd: &Path, state: &ChangeState) -> Option<String> {
+    if state.is_closed() {
+        None
+    } else {
+        gitio::branch_head(cwd, &state.branch).ok()
+    }
+}
+
+/// Authoritative finding status combining ledger dispositions with Git
+/// resolution-commit survival at the current head.
+pub(crate) fn effective_finding_status(
+    finding: &crate::state::FindingState,
+    resolution: Option<&ResolutionCommitStatus>,
+) -> String {
+    if resolution.is_some_and(ResolutionCommitStatus::leaves_open) {
+        return "open".into();
+    }
+    finding
+        .effective_status()
+        .map(|s| format!("{s:?}").to_lowercase())
+        .unwrap_or_else(|| {
+            if finding.contested() {
+                "contested".into()
+            } else {
+                "open".into()
+            }
+        })
+}
+
+/// Authoritative openness check for views that filter to unresolved findings
+/// (such as SARIF and `arc diff`), agreeing with `effective_finding_status`.
+pub(crate) fn finding_currently_open(
+    finding: &crate::state::FindingState,
+    resolution: Option<&ResolutionCommitStatus>,
+) -> bool {
+    !finding.currently_released()
+        || (finding.after_integration_tips().is_empty()
+            && resolution.is_some_and(ResolutionCommitStatus::leaves_open))
 }
 
 #[derive(Debug, Serialize)]
@@ -580,9 +783,12 @@ pub struct FindingSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deferral: Option<crate::model::FindingDeferral>,
     pub reported_by: String,
-    /// Git-time verification of a `Resolved` disposition's cited commit against
-    /// the current head and `base..head` patch-ids. Omitted from JSON to keep
-    /// `arc-status/27` stable.
+    /// Structured survival judgment for a commit-bound `Resolved` disposition
+    /// against the current head and `base..head` patch-ids. Additive in
+    /// `arc-status/27`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_survival: Option<ResolutionSurvival>,
+    /// Internal Git-time verification status retained for rendering helpers.
     #[serde(skip)]
     pub resolution_commit_status: Option<ResolutionCommitStatus>,
 }
@@ -666,6 +872,13 @@ pub(crate) fn evaluate_finding_resolutions(
     statuses
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FixSurvival {
+    Survives,
+    Reverted { by: Option<String> },
+    Unverified { by: Option<String> },
+}
+
 fn resolution_at_head(
     cwd: &Path,
     recorded: &str,
@@ -673,22 +886,30 @@ fn resolution_at_head(
     head: &str,
 ) -> ResolutionCommitStatus {
     match fix_survives_in_head(cwd, actual, head) {
-        Some(true) if recorded == actual => ResolutionCommitStatus::Contained(actual.to_string()),
-        Some(true) => ResolutionCommitStatus::CarriedByPatchId {
+        FixSurvival::Survives if recorded == actual => {
+            ResolutionCommitStatus::Contained(actual.to_string())
+        }
+        FixSurvival::Survives => ResolutionCommitStatus::CarriedByPatchId {
             recorded: recorded.to_string(),
             carried: actual.to_string(),
         },
-        Some(false) => ResolutionCommitStatus::RevertedInHead {
+        FixSurvival::Reverted { by } => ResolutionCommitStatus::RevertedInHead {
             recorded: recorded.to_string(),
             commit: actual.to_string(),
+            reverted_by: by,
         },
-        None => ResolutionCommitStatus::UnverifiedAtHead(actual.to_string()),
+        FixSurvival::Unverified { by } => ResolutionCommitStatus::UnverifiedAtHead {
+            recorded: recorded.to_string(),
+            commit: actual.to_string(),
+            invalidated_by: by,
+        },
     }
 }
 
 /// Whether `fix_commit` (already known to be an ancestor of `head`) still
 /// survives in `head` rather than having been reverted or partially rolled back
-/// by subsequent commits.
+/// by subsequent commits, and which commit in `fix_commit..head` invalidated
+/// it when it does not.
 ///
 /// Compares the final tree at `head` directly against `fix_commit` and its
 /// pre-fix parent using raw path bytes and zero-context blob-OID diffs:
@@ -702,17 +923,21 @@ fn resolution_at_head(
 ///   anchor relaxation so nearby context edits, unrelated copies of old text
 ///   elsewhere in the file, and reverts followed by reapplication with adjacent
 ///   edits are all judged accurately at the affected region.
-fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> Option<bool> {
+fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> FixSurvival {
     if fix_commit == head {
-        return Some(true);
+        return FixSurvival::Survives;
     }
-    let fix_entries = gitio::commit_raw_tree_diff(cwd, fix_commit).ok()?;
+    let Ok(fix_entries) = gitio::commit_raw_tree_diff(cwd, fix_commit) else {
+        return FixSurvival::Unverified { by: None };
+    };
     if fix_entries.is_empty() {
-        return Some(true);
+        return FixSurvival::Survives;
     }
-    let head_diff_entries = gitio::raw_tree_diff_between(cwd, fix_commit, head).ok()?;
+    let Ok(head_diff_entries) = gitio::raw_tree_diff_between(cwd, fix_commit, head) else {
+        return FixSurvival::Unverified { by: None };
+    };
     if head_diff_entries.is_empty() {
-        return Some(true);
+        return FixSurvival::Survives;
     }
     let head_by_path: std::collections::HashMap<&[u8], (&str, &str)> = head_diff_entries
         .iter()
@@ -731,14 +956,16 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> Option<bool
             continue;
         };
         if head_mode == entry.old_mode && head_oid == entry.old_oid {
-            return Some(false);
+            let by = find_entry_rollback_commit(cwd, fix_commit, head, entry, false);
+            return FixSurvival::Reverted { by };
         }
         if entry.old_mode != "000000"
             && entry.new_mode != "000000"
             && entry.old_mode != entry.new_mode
             && head_mode == entry.old_mode
         {
-            return Some(false);
+            let by = find_entry_rollback_commit(cwd, fix_commit, head, entry, true);
+            return FixSurvival::Reverted { by };
         }
         if is_regular_blob_mode(&entry.old_mode)
             && is_regular_blob_mode(&entry.new_mode)
@@ -750,14 +977,17 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> Option<bool
         }
     }
     if modified_text_entries.is_empty() {
-        return Some(true);
+        return FixSurvival::Survives;
     }
 
-    let commits = gitio::range_commits_with_parents(cwd, fix_commit, head).ok()?;
+    let Ok(commits) = gitio::range_commits_with_parents(cwd, fix_commit, head) else {
+        return FixSurvival::Unverified { by: None };
+    };
     let mut edge_diffs: std::collections::HashMap<(String, String), Vec<gitio::RawTreeDiffEntry>> =
         std::collections::HashMap::new();
+    let mut first_unverified: Option<FixSurvival> = None;
     for (entry, head_oid) in modified_text_entries {
-        if !text_blob_survives_along_history(
+        match text_blob_survives_along_history(
             cwd,
             fix_commit,
             head,
@@ -765,11 +995,73 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> Option<bool
             head_oid,
             &commits,
             &mut edge_diffs,
-        )? {
-            return Some(false);
+        ) {
+            FixSurvival::Survives => {}
+            reverted @ FixSurvival::Reverted { .. } => return reverted,
+            unverified @ FixSurvival::Unverified { .. } => {
+                if first_unverified.is_none() {
+                    first_unverified = Some(unverified);
+                }
+            }
         }
     }
-    Some(true)
+    first_unverified.unwrap_or(FixSurvival::Survives)
+}
+
+fn find_entry_rollback_commit(
+    cwd: &Path,
+    fix_commit: &str,
+    head: &str,
+    entry: &gitio::RawTreeDiffEntry,
+    mode_only: bool,
+) -> Option<String> {
+    let commits = gitio::range_commits_with_parents(cwd, fix_commit, head).ok()?;
+    let mut states: std::collections::HashMap<&str, (String, String)> =
+        std::collections::HashMap::new();
+    let mut culprits: std::collections::HashMap<&str, Option<String>> =
+        std::collections::HashMap::new();
+    states.insert(fix_commit, (entry.new_mode.clone(), entry.new_oid.clone()));
+    culprits.insert(fix_commit, None);
+
+    let is_rolled_back = |mode: &str, oid: &str| {
+        if mode_only {
+            mode == entry.old_mode
+        } else {
+            mode == entry.old_mode && oid == entry.old_oid
+        }
+    };
+
+    for (commit, parents) in &commits {
+        let reachable: Vec<&str> = parents
+            .iter()
+            .map(String::as_str)
+            .filter(|parent| states.contains_key(parent))
+            .collect();
+        if reachable.is_empty() {
+            continue;
+        }
+        let Some(&parent) = reachable.first() else {
+            continue;
+        };
+        let diff = gitio::raw_tree_diff_between(cwd, parent, commit).ok()?;
+        let (mode, oid) = match diff.iter().find(|e| e.path == entry.path) {
+            Some(changed) => (changed.new_mode.clone(), changed.new_oid.clone()),
+            None => states[parent].clone(),
+        };
+        let culprit = if is_rolled_back(&mode, &oid) {
+            reachable
+                .iter()
+                .filter_map(|parent| culprits.get(parent).and_then(|c| c.as_ref()))
+                .min()
+                .cloned()
+                .or_else(|| Some(commit.clone()))
+        } else {
+            None
+        };
+        states.insert(commit.as_str(), (mode, oid));
+        culprits.insert(commit.as_str(), culprit);
+    }
+    culprits.get(head).cloned().flatten()
 }
 
 fn is_regular_blob_mode(mode: &str) -> bool {
@@ -1083,6 +1375,23 @@ fn init_tracked_hunks(
             }
         }
 
+        // When a multi-line hunk removed at least one substantive line (containing
+        // alphanumeric tokens), ignore pure whitespace/delimiter lines (such as
+        // blank lines or closing braces) so later refactors of the fixed block do
+        // not falsely read as a rollback of the original defect.
+        if removed_lines.iter().any(|line| is_substantive_line(line)) {
+            let mut filtered_lines = Vec::with_capacity(removed_lines.len());
+            let mut filtered_baseline = Vec::with_capacity(removed_baseline.len());
+            for (line, base) in removed_lines.into_iter().zip(removed_baseline) {
+                if is_substantive_line(&line) {
+                    filtered_lines.push(line);
+                    filtered_baseline.push(base);
+                }
+            }
+            removed_lines = filtered_lines;
+            removed_baseline = filtered_baseline;
+        }
+
         let mut inserted_lines = Vec::new();
         let mut inserted_target = Vec::new();
         if is_insertion {
@@ -1288,6 +1597,156 @@ fn project_hunks_between_blobs(
     Some(())
 }
 
+fn is_substantive_line(line: &[u8]) -> bool {
+    line.iter().any(|b| b.is_ascii_alphanumeric())
+}
+
+fn eval_configs_at_lines(configs: &[Vec<TrackedHunk>], lines: &[&[u8]]) -> Option<bool> {
+    let mut unknown = false;
+    for tracked in configs.iter().flatten() {
+        match tracked_hunk_survives(tracked, lines) {
+            Some(false) => return Some(false),
+            None => unknown = true,
+            Some(true) => {}
+        }
+    }
+    (!unknown).then_some(true)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
+    Reverted,
+    Unverified,
+}
+
+fn find_eof_rollback_commit(
+    cwd: &Path,
+    fix_commit: &str,
+    head: &str,
+    entry: &gitio::RawTreeDiffEntry,
+    pre_nl: bool,
+    commits: &[(String, Vec<String>)],
+    edge_diffs: &mut std::collections::HashMap<(String, String), Vec<gitio::RawTreeDiffEntry>>,
+) -> Option<String> {
+    let mut nl_states: std::collections::HashMap<&str, Option<bool>> =
+        std::collections::HashMap::new();
+    let mut culprits: std::collections::HashMap<&str, Option<String>> =
+        std::collections::HashMap::new();
+    nl_states.insert(fix_commit, Some(!pre_nl));
+    culprits.insert(fix_commit, None);
+
+    for (commit, parents) in commits {
+        let reachable: Vec<&str> = parents
+            .iter()
+            .map(String::as_str)
+            .filter(|parent| nl_states.contains_key(parent))
+            .collect();
+        let Some(&parent) = reachable.first() else {
+            continue;
+        };
+        let key = (parent.to_string(), commit.clone());
+        let entries = match edge_diffs.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                let diff = gitio::raw_tree_diff_between(cwd, parent, commit).ok()?;
+                vac.insert(diff)
+            }
+        };
+        let nl = match entries.iter().find(|e| e.path == entry.path) {
+            Some(changed) => {
+                if is_regular_blob_mode(&changed.new_mode) {
+                    gitio::read_blob(cwd, &changed.new_oid)
+                        .ok()
+                        .filter(|bytes| !bytes.contains(&0))
+                        .map(|bytes| bytes.ends_with(b"\n"))
+                } else {
+                    None
+                }
+            }
+            None => nl_states[parent],
+        };
+        let culprit = if nl == Some(pre_nl) {
+            reachable
+                .iter()
+                .filter_map(|parent| culprits.get(parent).and_then(|c| c.as_ref()))
+                .min()
+                .cloned()
+                .or_else(|| Some(commit.clone()))
+        } else {
+            None
+        };
+        nl_states.insert(commit.as_str(), nl);
+        culprits.insert(commit.as_str(), culprit);
+    }
+    culprits.get(head).cloned().flatten()
+}
+
+fn find_state_culprit(
+    cwd: &Path,
+    fix_commit: &str,
+    head: &str,
+    commits: &[(String, Vec<String>)],
+    states: &std::collections::HashMap<&str, CommitBlobState>,
+    target: FailureKind,
+) -> Option<String> {
+    let mut blob_cache: std::collections::HashMap<String, Option<Vec<u8>>> =
+        std::collections::HashMap::new();
+    let mut culprits: std::collections::HashMap<&str, Option<String>> =
+        std::collections::HashMap::new();
+    culprits.insert(fix_commit, None);
+
+    for (commit, parents) in commits {
+        let Some(state) = states.get(commit.as_str()) else {
+            continue;
+        };
+        let reachable: Vec<&str> = parents
+            .iter()
+            .map(String::as_str)
+            .filter(|parent| culprits.contains_key(parent))
+            .collect();
+        if reachable.is_empty() {
+            continue;
+        }
+        let matches_target = if commit == head {
+            true
+        } else {
+            match state {
+                CommitBlobState::Tracked { oid, configs } => {
+                    let bytes = blob_cache
+                        .entry(oid.clone())
+                        .or_insert_with(|| gitio::read_blob(cwd, oid).ok());
+                    match bytes.as_deref() {
+                        Some(raw) if !raw.contains(&0) => {
+                            let lines = split_lines(raw);
+                            matches!(
+                                (target, eval_configs_at_lines(configs, &lines)),
+                                (FailureKind::Reverted, Some(false))
+                                    | (FailureKind::Unverified, None)
+                            )
+                        }
+                        _ => target == FailureKind::Unverified,
+                    }
+                }
+                CommitBlobState::Unprojectable { .. } | CommitBlobState::Overflowed => {
+                    target == FailureKind::Unverified
+                }
+            }
+        };
+        let culprit = if matches_target {
+            reachable
+                .iter()
+                .filter_map(|parent| culprits.get(parent).and_then(|c| c.as_ref()))
+                .min()
+                .cloned()
+                .or_else(|| Some(commit.clone()))
+        } else {
+            None
+        };
+        culprits.insert(commit.as_str(), culprit);
+    }
+    culprits.get(head).cloned().flatten()
+}
+
 /// Track each `fix_commit` hunk's line span commit-by-commit along
 /// `fix_commit..head` so edits to neighboring lines in intermediate commits do
 /// not widen the tracked span before a later rollback or refactor.
@@ -1299,16 +1758,16 @@ fn text_blob_survives_along_history(
     head_oid: &str,
     commits: &[(String, Vec<String>)],
     edge_diffs: &mut std::collections::HashMap<(String, String), Vec<gitio::RawTreeDiffEntry>>,
-) -> Option<bool> {
+) -> FixSurvival {
     let (Ok(pre_bytes), Ok(fix_bytes), Ok(head_bytes)) = (
         gitio::read_blob(cwd, &entry.old_oid),
         gitio::read_blob(cwd, &entry.new_oid),
         gitio::read_blob(cwd, head_oid),
     ) else {
-        return None;
+        return FixSurvival::Unverified { by: None };
     };
     if pre_bytes.contains(&0) || fix_bytes.contains(&0) || head_bytes.contains(&0) {
-        return Some(true);
+        return FixSurvival::Survives;
     }
     // Check EOF newline termination independently on every text fix, including
     // mixed fixes that change both text and trailing newline.
@@ -1316,24 +1775,26 @@ fn text_blob_survives_along_history(
     let fix_nl = fix_bytes.ends_with(b"\n");
     let head_nl = head_bytes.ends_with(b"\n");
     if pre_nl != fix_nl && head_nl == pre_nl {
-        return Some(false);
+        let by =
+            find_eof_rollback_commit(cwd, fix_commit, head, entry, pre_nl, commits, edge_diffs);
+        return FixSurvival::Reverted { by };
     }
 
     let pre_lines = split_lines(&pre_bytes);
     let fix_lines = split_lines(&fix_bytes);
     let head_lines = split_lines(&head_bytes);
     if pre_lines == fix_lines {
-        return Some(true);
+        return FixSurvival::Survives;
     }
 
     let Ok(pf_diff) = gitio::diff_blobs_u0(cwd, &entry.old_oid, &entry.new_oid) else {
-        return None;
+        return FixSurvival::Unverified { by: None };
     };
     let Some(fix_hunks) = parse_u0_hunks(&pf_diff) else {
-        return Some(true);
+        return FixSurvival::Survives;
     };
     if fix_hunks.is_empty() {
-        return Some(true);
+        return FixSurvival::Survives;
     }
 
     let initial_hunks = init_tracked_hunks(&pre_lines, &fix_lines, &fix_hunks);
@@ -1377,7 +1838,7 @@ fn text_blob_survives_along_history(
                 std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
                 std::collections::hash_map::Entry::Vacant(vac) => {
                     let Ok(diff) = gitio::raw_tree_diff_between(cwd, parent, commit) else {
-                        return None;
+                        return FixSurvival::Unverified { by: None };
                     };
                     vac.insert(diff)
                 }
@@ -1455,26 +1916,65 @@ fn text_blob_survives_along_history(
         Some(CommitBlobState::Unprojectable { saved }) => {
             match resolve_all_configs(cwd, head_oid, saved) {
                 ResolvedConfigs::Tracked(configs) => configs,
-                ResolvedConfigs::Unprojectable | ResolvedConfigs::Overflowed => return None,
+                ResolvedConfigs::Unprojectable | ResolvedConfigs::Overflowed => {
+                    let by = find_state_culprit(
+                        cwd,
+                        fix_commit,
+                        head,
+                        commits,
+                        &states,
+                        FailureKind::Unverified,
+                    );
+                    return FixSurvival::Unverified { by };
+                }
             }
         }
-        Some(CommitBlobState::Overflowed) => return None,
+        Some(CommitBlobState::Overflowed) => {
+            let by = find_state_culprit(
+                cwd,
+                fix_commit,
+                head,
+                commits,
+                &states,
+                FailureKind::Unverified,
+            );
+            return FixSurvival::Unverified { by };
+        }
         None => {
             let mut projected = initial_hunks;
-            project_hunks_between_blobs(cwd, &entry.new_oid, head_oid, &mut projected)?;
+            if project_hunks_between_blobs(cwd, &entry.new_oid, head_oid, &mut projected).is_none()
+            {
+                return FixSurvival::Unverified { by: None };
+            }
             vec![projected]
         }
     };
 
-    let mut unknown = false;
-    for tracked in final_configs.iter().flatten() {
-        match tracked_hunk_survives(tracked, &head_lines) {
-            Some(false) => return Some(false),
-            None => unknown = true,
-            Some(true) => {}
+    match eval_configs_at_lines(&final_configs, &head_lines) {
+        Some(true) => FixSurvival::Survives,
+        Some(false) => {
+            let by = find_state_culprit(
+                cwd,
+                fix_commit,
+                head,
+                commits,
+                &states,
+                FailureKind::Reverted,
+            );
+            FixSurvival::Reverted { by }
+        }
+        None => {
+            let by = find_state_culprit(
+                cwd,
+                fix_commit,
+                head,
+                commits,
+                &states,
+                FailureKind::Unverified,
+            );
+            FixSurvival::Unverified { by }
         }
     }
-    (!unknown).then_some(true)
 }
 
 fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
@@ -3022,22 +3522,10 @@ fn build_report(
         .values()
         .map(|f| {
             let resolution_commit_status = resolution_statuses.get(&f.id).cloned();
-            let missing_commit = resolution_commit_status
+            let status = effective_finding_status(f, resolution_commit_status.as_ref());
+            let resolution_survival = resolution_commit_status
                 .as_ref()
-                .is_some_and(ResolutionCommitStatus::leaves_open);
-            let status = if missing_commit {
-                "open".into()
-            } else {
-                f.effective_status()
-                    .map(|s| format!("{s:?}").to_lowercase())
-                    .unwrap_or_else(|| {
-                        if f.contested() {
-                            "contested".into()
-                        } else {
-                            "open".into()
-                        }
-                    })
-            };
+                .and_then(ResolutionCommitStatus::to_survival);
             FindingSummary {
                 id: f.id.clone(),
                 blocking: f.blocking,
@@ -3051,6 +3539,7 @@ fn build_report(
                 reported_by: f.reported_by.clone(),
                 tags: f.tags.clone(),
                 deferral: f.current_deferral().map(|(_, deferral)| deferral.clone()),
+                resolution_survival,
                 resolution_commit_status,
             }
         })

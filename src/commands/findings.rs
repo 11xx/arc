@@ -26,24 +26,39 @@ pub fn findings(ctx: &Ctx, reference: &str, format: FindingsFormat, audit: bool)
     } else {
         &state.findings
     };
+    let resolution_statuses = if audit {
+        std::collections::BTreeMap::new()
+    } else {
+        let current_head = crate::status::current_head_for_finding_survival(&ctx.cwd, &state);
+        crate::status::evaluate_finding_resolutions(Some(&ctx.cwd), &state, current_head.as_deref())
+    };
     match format {
         FindingsFormat::Text => {
             for finding in selected.values() {
-                let shipped = finding
-                    .effective_status()
-                    .map(|status| format!("{status:?}").to_lowercase())
-                    .unwrap_or_else(|| "open".into());
+                let resolution = resolution_statuses.get(&finding.id);
+                let shipped = crate::status::effective_finding_status(finding, resolution);
                 let disposition = match finding.after_integration_status() {
                     Some(after) => format!("{shipped} at ship; {after} after integration"),
                     None => shipped,
                 };
+                let reopened_note = resolution
+                    .filter(|status| status.leaves_open())
+                    .and_then(crate::status::ResolutionCommitStatus::reason_summary)
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default();
                 println!(
-                    "{} [{}{:?}] {} — {disposition}",
+                    "{} [{}{:?}] {} — {disposition}{reopened_note}",
                     finding.id,
                     if finding.blocking { "blocking/" } else { "" },
                     finding.severity,
                     finding.summary
                 );
+                if let Some(reason) = resolution
+                    .filter(|status| !status.leaves_open())
+                    .and_then(crate::status::ResolutionCommitStatus::reason_summary)
+                {
+                    println!("  resolution: {reason}");
+                }
                 for source in &finding.forge_sources {
                     println!(
                         "  forge source: {}:{}",
@@ -111,13 +126,25 @@ pub fn findings(ctx: &Ctx, reference: &str, format: FindingsFormat, audit: bool)
             }
         }
         FindingsFormat::Json => {
+            let findings = selected
+                .values()
+                .map(|finding| {
+                    let resolution = resolution_statuses.get(&finding.id);
+                    FindingJsonEntry {
+                        finding,
+                        status: crate::status::effective_finding_status(finding, resolution),
+                        resolution_survival: resolution
+                            .and_then(crate::status::ResolutionCommitStatus::to_survival),
+                    }
+                })
+                .collect();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&FindingsJson {
                     schema: "arc-findings/3",
                     change_id: &state.change_id,
                     audit,
-                    findings: selected.values().collect(),
+                    findings,
                     external_verdicts: state.external_verdicts.iter().collect(),
                 })?
             );
@@ -125,16 +152,38 @@ pub fn findings(ctx: &Ctx, reference: &str, format: FindingsFormat, audit: bool)
         FindingsFormat::Sarif => {
             let mut results = selected
                 .values()
-                .filter(|finding| !finding.currently_released())
+                .filter(|finding| {
+                    crate::status::finding_currently_open(
+                        finding,
+                        resolution_statuses.get(&finding.id),
+                    )
+                })
                 .map(|finding| {
+                    let survival = resolution_statuses
+                        .get(&finding.id)
+                        .and_then(crate::status::ResolutionCommitStatus::to_survival)
+                        .filter(|survival| !survival.survives);
                     // SARIF exists to carry file, line, and message. The
                     // summary is a label; the body is the message.
-                    let message = match finding.body.as_deref().map(str::trim) {
+                    let mut message = match finding.body.as_deref().map(str::trim) {
                         Some(body) if !body.is_empty() => {
                             format!("{}\n\n{body}", finding.summary)
                         }
                         _ => finding.summary.clone(),
                     };
+                    if let Some(reason) = survival
+                        .as_ref()
+                        .and_then(|survival| survival.reason.as_deref())
+                    {
+                        message.push_str(&format!("\n\n{reason}"));
+                    }
+                    let mut properties = serde_json::json!({
+                        "summary": finding.summary,
+                        "forge_sources": finding.forge_sources,
+                    });
+                    if let Some(survival) = survival {
+                        properties["resolution_survival"] = serde_json::json!(survival);
+                    }
                     let mut result = serde_json::json!({
                         "ruleId": finding.id,
                         "level": sarif_level(finding),
@@ -142,7 +191,7 @@ pub fn findings(ctx: &Ctx, reference: &str, format: FindingsFormat, audit: bool)
                         // The one-line summary stays addressable on its own,
                         // for a consumer that wants a label rather than the
                         // whole finding.
-                        "properties": { "summary": finding.summary, "forge_sources": finding.forge_sources },
+                        "properties": properties,
                     });
                     if let Some(anchor) = &finding.anchor {
                         // A region whose end precedes its start is not valid
@@ -225,9 +274,22 @@ struct FindingsJson<'a> {
     change_id: &'a str,
     /// These are post-integration audit findings, not what shipped.
     audit: bool,
-    findings: Vec<&'a FindingState>,
+    findings: Vec<FindingJsonEntry<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     external_verdicts: Vec<&'a crate::state::ExternalVerdictEntry>,
+}
+
+#[derive(Serialize)]
+struct FindingJsonEntry<'a> {
+    #[serde(flatten)]
+    finding: &'a FindingState,
+    /// Authoritative evaluated status at the current head, matching `arc status`.
+    /// Additive in `arc-findings/3`.
+    status: String,
+    /// Structured survival judgment for a commit-bound `resolved` disposition,
+    /// matching `arc status`. Additive in `arc-findings/3`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution_survival: Option<crate::status::ResolutionSurvival>,
 }
 
 /// `path:line` when the anchor has one, `path` otherwise, with the side that

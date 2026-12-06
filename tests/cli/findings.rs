@@ -2976,3 +2976,559 @@ fn inline_findings_accept_tags_without_unknown_field_warning() {
         "{state:#}"
     );
 }
+
+#[test]
+fn status_check_show_and_findings_agree_on_reopened_and_rewritten_resolutions() {
+    let repo = Repo::new();
+
+    // Case A: A later fix commit rewriting a multi-line fixed block into another
+    // multi-line block sharing punctuation (such as `}`) must stay resolved across
+    // status, show, and findings (text, JSON, SARIF).
+    let begin_a = stdout(repo.arc(&repo.root).args(["begin", "multiline-refactor"]));
+    let change_a = opened_change_id(&begin_a);
+    let wt_a = repo.home.join(".worktrees/repo-multiline-refactor");
+    repo.commit(
+        &wt_a,
+        "guard.rs",
+        "fn run() {\n    if bad() {\n        fail();\n    }\n}\n",
+        "feat: broken block",
+    );
+    stdout(repo.arc(&wt_a).args(["snapshot", "multiline-refactor"]));
+    let fid_a = stdout(repo.arc(&wt_a).args([
+        "finding",
+        "multiline-refactor",
+        "--summary",
+        "replace bad block",
+        "--blocking",
+        "--severity",
+        "major",
+    ]))
+    .lines()
+    .find_map(|line| line.strip_prefix("finding: "))
+    .unwrap()
+    .to_string();
+    repo.commit(
+        &wt_a,
+        "guard.rs",
+        "fn run() {\n    ok();\n}\n",
+        "fix: replace bad block",
+    );
+    let fix_a = repo.head(&wt_a);
+    stdout(repo.arc(&wt_a).args([
+        "resolve",
+        "multiline-refactor",
+        &fid_a,
+        "--status",
+        "resolved",
+        "--commit",
+        &fix_a,
+    ]));
+    repo.commit(
+        &wt_a,
+        "guard.rs",
+        "fn run() {\n    if good() {\n        ok_v2();\n    }\n}\n",
+        "refactor: expand ok into guarded block",
+    );
+    stdout(repo.arc(&wt_a).args(["snapshot", "multiline-refactor"]));
+
+    let status_a = json_stdout(repo.arc(&wt_a).args(["status", &change_a, "--json"]));
+    assert_eq!(status_a["open_blocking_findings"], serde_json::json!([]));
+    assert_eq!(status_a["findings"][0]["status"], "resolved", "{status_a}");
+    assert_eq!(
+        status_a["findings"][0]["resolution_survival"]["outcome"],
+        "contained"
+    );
+    assert_eq!(
+        status_a["findings"][0]["resolution_survival"]["survives"],
+        true
+    );
+    let findings_a_json = json_stdout(
+        repo.arc(&wt_a)
+            .args(["findings", &change_a, "--format", "json"]),
+    );
+    assert_eq!(findings_a_json["schema"], "arc-findings/3");
+    assert_eq!(
+        findings_a_json["findings"][0]["status"], "resolved",
+        "{findings_a_json}"
+    );
+    assert_eq!(
+        findings_a_json["findings"][0]["resolution_survival"],
+        status_a["findings"][0]["resolution_survival"]
+    );
+    let findings_a_text = stdout(repo.arc(&wt_a).args(["findings", &change_a]));
+    assert!(
+        findings_a_text.contains("replace bad block — resolved"),
+        "{findings_a_text}"
+    );
+    let findings_a_sarif = json_stdout(
+        repo.arc(&wt_a)
+            .args(["findings", &change_a, "--format", "sarif"]),
+    );
+    assert_eq!(
+        findings_a_sarif["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "{findings_a_sarif}"
+    );
+    let show_a = stdout(repo.arc(&wt_a).args(["show", &change_a]));
+    assert!(show_a.contains("replace bad block — resolved"), "{show_a}");
+
+    // Case B: Ambiguous rewrite, direct revert, and dropped fix commit all reopen
+    // across status, check, show, review, and findings (text, JSON, SARIF), and
+    // name the exact invalidating commit (not a later unrelated commit).
+    let begin_b = stdout(repo.arc(&repo.root).args(["begin", "unified-survival"]));
+    let change_b = opened_change_id(&begin_b);
+    let wt_b = repo.home.join(".worktrees/repo-unified-survival");
+    repo.commit(
+        &wt_b,
+        "writer.rs",
+        "let fd = writer.fd();\nwrite(fd);\nfinish();\n",
+        "feat: initial writer",
+    );
+    stdout(repo.arc(&wt_b).args(["snapshot", "unified-survival"]));
+    let fid_b = stdout(repo.arc(&wt_b).args([
+        "finding",
+        "unified-survival",
+        "--summary",
+        "guard write call",
+        "--blocking",
+        "--severity",
+        "major",
+    ]))
+    .lines()
+    .find_map(|line| line.strip_prefix("finding: "))
+    .unwrap()
+    .to_string();
+    repo.commit(
+        &wt_b,
+        "writer.rs",
+        "let fd = writer.fd();\nif select_writable(fd) { write_ready(fd); }\nfinish();\n",
+        "fix: guard write call",
+    );
+    let fix_b = repo.head(&wt_b);
+    stdout(repo.arc(&wt_b).args([
+        "resolve",
+        "unified-survival",
+        &fid_b,
+        "--status",
+        "resolved",
+        "--commit",
+        &fix_b,
+    ]));
+
+    // Subcase B1: Ambiguous rewrite followed by an unrelated commit.
+    repo.commit(
+        &wt_b,
+        "writer.rs",
+        "let fd = writer.fd();\n// restored old write\nwrite(fd);\nfinish();\n",
+        "refactor: ambiguous rewrite restoring old line",
+    );
+    let rewrite_commit = repo.head(&wt_b);
+    repo.commit(&wt_b, "notes.txt", "unrelated\n", "chore: unrelated note");
+    stdout(repo.arc(&wt_b).args(["snapshot", "unified-survival"]));
+
+    let short_rewrite = &rewrite_commit[..12];
+    let status_b1 = json_stdout(repo.arc(&wt_b).args(["status", &change_b, "--json"]));
+    assert_eq!(
+        status_b1["open_blocking_findings"],
+        serde_json::json!([fid_b]),
+        "{status_b1}"
+    );
+    assert_eq!(status_b1["findings"][0]["status"], "open", "{status_b1}");
+    assert_eq!(
+        status_b1["findings"][0]["resolution_survival"]["outcome"],
+        "unverified"
+    );
+    assert_eq!(
+        status_b1["findings"][0]["resolution_survival"]["survives"],
+        false
+    );
+    assert_eq!(
+        status_b1["findings"][0]["resolution_survival"]["invalidated_by"],
+        rewrite_commit
+    );
+
+    let check_b1 = repo.arc(&wt_b).args(["check", &change_b]).assert().code(2);
+    let check_b1_out = String::from_utf8_lossy(&check_b1.get_output().stdout);
+    assert!(
+        check_b1_out.contains("cannot verify resolution commit")
+            && check_b1_out.contains(short_rewrite),
+        "check must name rewriting commit {short_rewrite}:\n{check_b1_out}"
+    );
+
+    let findings_b1_text = stdout(repo.arc(&wt_b).args(["findings", &change_b]));
+    assert!(
+        findings_b1_text.contains("guard write call — open")
+            && findings_b1_text.contains("cannot verify resolution commit")
+            && findings_b1_text.contains(short_rewrite),
+        "findings text must agree with status and name {short_rewrite}:\n{findings_b1_text}"
+    );
+
+    let findings_b1_json = json_stdout(
+        repo.arc(&wt_b)
+            .args(["findings", &change_b, "--format", "json"]),
+    );
+    assert_eq!(findings_b1_json["schema"], "arc-findings/3");
+    assert_eq!(findings_b1_json["findings"][0]["status"], "open");
+    assert_eq!(
+        findings_b1_json["findings"][0]["resolution_survival"],
+        status_b1["findings"][0]["resolution_survival"]
+    );
+
+    let findings_b1_sarif = json_stdout(
+        repo.arc(&wt_b)
+            .args(["findings", &change_b, "--format", "sarif"]),
+    );
+    let sarif_b1 = findings_b1_sarif["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(sarif_b1.len(), 1, "{findings_b1_sarif}");
+    assert_eq!(sarif_b1[0]["ruleId"], fid_b);
+    assert!(
+        sarif_b1[0]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(short_rewrite),
+        "{findings_b1_sarif}"
+    );
+    assert_eq!(
+        sarif_b1[0]["properties"]["resolution_survival"]["invalidated_by"],
+        rewrite_commit
+    );
+
+    let show_b1 = stdout(repo.arc(&wt_b).args(["show", &change_b]));
+    assert!(
+        show_b1.contains("guard write call — open") && show_b1.contains(short_rewrite),
+        "show must agree with status and name {short_rewrite}:\n{show_b1}"
+    );
+    let show_b1_json = json_stdout(repo.arc(&wt_b).args(["show", &change_b, "--json"]));
+    assert_eq!(show_b1_json["findings"][&fid_b]["effective_status"], "open");
+    assert_eq!(
+        show_b1_json["findings"][&fid_b]["resolution_survival"]["invalidated_by"],
+        rewrite_commit
+    );
+
+    let review_b1 = stdout(repo.arc(&wt_b).args(["review", &change_b]));
+    assert!(
+        review_b1.contains(&fid_b) && review_b1.contains(short_rewrite),
+        "review must list reopened finding and name {short_rewrite}:\n{review_b1}"
+    );
+
+    // Subcase B2: Direct revert followed by an unrelated commit.
+    git(&wt_b, &["reset", "--hard", &fix_b]);
+    git(&wt_b, &["revert", "--no-edit", &fix_b]);
+    let revert_commit = repo.head(&wt_b);
+    repo.commit(
+        &wt_b,
+        "after.txt",
+        "after\n",
+        "chore: unrelated after revert",
+    );
+    stdout(repo.arc(&wt_b).args(["snapshot", "unified-survival"]));
+
+    let short_revert = &revert_commit[..12];
+    let status_b2 = json_stdout(repo.arc(&wt_b).args(["status", &change_b, "--json"]));
+    assert_eq!(
+        status_b2["open_blocking_findings"],
+        serde_json::json!([fid_b])
+    );
+    assert_eq!(status_b2["findings"][0]["status"], "open");
+    assert_eq!(
+        status_b2["findings"][0]["resolution_survival"]["outcome"],
+        "reverted"
+    );
+    assert_eq!(
+        status_b2["findings"][0]["resolution_survival"]["invalidated_by"],
+        revert_commit
+    );
+    let check_b2 = repo.arc(&wt_b).args(["check", &change_b]).assert().code(2);
+    let check_b2_out = String::from_utf8_lossy(&check_b2.get_output().stdout);
+    assert!(
+        check_b2_out.contains("reverted before head") && check_b2_out.contains(short_revert),
+        "check must name reverting commit {short_revert}:\n{check_b2_out}"
+    );
+    let findings_b2_text = stdout(repo.arc(&wt_b).args(["findings", &change_b]));
+    assert!(
+        findings_b2_text.contains("guard write call — open")
+            && findings_b2_text.contains("reverted before head")
+            && findings_b2_text.contains(short_revert),
+        "findings text must name reverting commit {short_revert}:\n{findings_b2_text}"
+    );
+    let findings_b2_json = json_stdout(
+        repo.arc(&wt_b)
+            .args(["findings", &change_b, "--format", "json"]),
+    );
+    assert_eq!(findings_b2_json["findings"][0]["status"], "open");
+    assert_eq!(
+        findings_b2_json["findings"][0]["resolution_survival"],
+        status_b2["findings"][0]["resolution_survival"]
+    );
+    let show_b2 = stdout(repo.arc(&wt_b).args(["show", &change_b]));
+    assert!(
+        show_b2.contains("guard write call — open") && show_b2.contains(short_revert),
+        "show must name reverting commit {short_revert}:\n{show_b2}"
+    );
+
+    // Subcase B3: Dropped fix commit (reset before fix_b).
+    git(&wt_b, &["reset", "--hard", &format!("{fix_b}~1")]);
+    stdout(repo.arc(&wt_b).args(["snapshot", "unified-survival"]));
+
+    let short_fix = &fix_b[..12];
+    let status_b3 = json_stdout(repo.arc(&wt_b).args(["status", &change_b, "--json"]));
+    assert_eq!(status_b3["findings"][0]["status"], "open");
+    assert_eq!(
+        status_b3["findings"][0]["resolution_survival"]["outcome"],
+        "not_in_head"
+    );
+    let findings_b3_text = stdout(repo.arc(&wt_b).args(["findings", &change_b]));
+    assert!(
+        findings_b3_text.contains("guard write call — open")
+            && findings_b3_text.contains("not in head")
+            && findings_b3_text.contains(short_fix),
+        "findings text must name missing commit {short_fix}:\n{findings_b3_text}"
+    );
+    let findings_b3_json = json_stdout(
+        repo.arc(&wt_b)
+            .args(["findings", &change_b, "--format", "json"]),
+    );
+    assert_eq!(findings_b3_json["findings"][0]["status"], "open");
+    assert_eq!(
+        findings_b3_json["findings"][0]["resolution_survival"],
+        status_b3["findings"][0]["resolution_survival"]
+    );
+}
+
+#[test]
+fn plain_git_rebase_and_arc_rebase_carry_unchanged_resolutions_and_reopen_altered_or_reverted() {
+    let repo = Repo::new();
+
+    // Case 1: Plain `git rebase` onto a moved target + `arc snapshot` carries
+    // unchanged patches by patch-id across both status and findings, then
+    // reopens in both if reverted after rebase.
+    let begin1 = stdout(repo.arc(&repo.root).args(["begin", "plain-git-rebase"]));
+    let change1 = opened_change_id(&begin1);
+    let wt1 = repo.home.join(".worktrees/repo-plain-git-rebase");
+    repo.commit(&wt1, "service.rs", "broken()\n", "feat: add service");
+    stdout(repo.arc(&wt1).args(["snapshot", "plain-git-rebase"]));
+    let fid1 = stdout(repo.arc(&wt1).args([
+        "finding",
+        "plain-git-rebase",
+        "--summary",
+        "fix service call",
+        "--blocking",
+        "--severity",
+        "major",
+    ]))
+    .lines()
+    .find_map(|line| line.strip_prefix("finding: "))
+    .unwrap()
+    .to_string();
+    repo.commit(&wt1, "service.rs", "fixed()\n", "fix: repair service call");
+    let orig_fix1 = repo.head(&wt1);
+    stdout(repo.arc(&wt1).args([
+        "resolve",
+        "plain-git-rebase",
+        &fid1,
+        "--status",
+        "resolved",
+        "--commit",
+        &orig_fix1,
+    ]));
+    stdout(repo.arc(&wt1).args(["snapshot", "plain-git-rebase"]));
+
+    // Move target branch and rebase with plain `git rebase`, then `arc snapshot`.
+    repo.commit(
+        &repo.root,
+        "upstream.txt",
+        "moved\n",
+        "feat: advance master",
+    );
+    git(&wt1, &["rebase", "master"]);
+    let carried1 = repo.head(&wt1);
+    assert_ne!(carried1, orig_fix1);
+    stdout(repo.arc(&wt1).args(["snapshot", "plain-git-rebase"]));
+
+    let status1 = json_stdout(repo.arc(&wt1).args(["status", &change1, "--json"]));
+    assert_eq!(status1["open_blocking_findings"], serde_json::json!([]));
+    assert_eq!(status1["findings"][0]["status"], "resolved", "{status1}");
+    assert_eq!(
+        status1["findings"][0]["resolution_survival"]["outcome"],
+        "carried_by_patch_id"
+    );
+    assert_eq!(
+        status1["findings"][0]["resolution_survival"]["recorded_commit"],
+        orig_fix1
+    );
+    assert_eq!(
+        status1["findings"][0]["resolution_survival"]["effective_commit"],
+        carried1
+    );
+
+    let findings1_json = json_stdout(
+        repo.arc(&wt1)
+            .args(["findings", &change1, "--format", "json"]),
+    );
+    assert_eq!(findings1_json["findings"][0]["status"], "resolved");
+    assert_eq!(
+        findings1_json["findings"][0]["resolution_survival"],
+        status1["findings"][0]["resolution_survival"]
+    );
+    let findings1_text = stdout(repo.arc(&wt1).args(["findings", &change1]));
+    assert!(
+        findings1_text.contains("fix service call — resolved")
+            && findings1_text.contains(&carried1[..12]),
+        "findings text should confirm patch-id carry:\n{findings1_text}"
+    );
+    let findings1_sarif = json_stdout(
+        repo.arc(&wt1)
+            .args(["findings", &change1, "--format", "sarif"]),
+    );
+    assert_eq!(
+        findings1_sarif["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Revert the carried fix after plain `git rebase`: both status and findings
+    // must reopen and name the reverting commit.
+    git(&wt1, &["revert", "--no-edit", &carried1]);
+    let revert1 = repo.head(&wt1);
+    stdout(repo.arc(&wt1).args(["snapshot", "plain-git-rebase"]));
+
+    let status1_rev = json_stdout(repo.arc(&wt1).args(["status", &change1, "--json"]));
+    assert_eq!(
+        status1_rev["open_blocking_findings"],
+        serde_json::json!([fid1])
+    );
+    assert_eq!(status1_rev["findings"][0]["status"], "open");
+    assert_eq!(
+        status1_rev["findings"][0]["resolution_survival"]["outcome"],
+        "reverted"
+    );
+    assert_eq!(
+        status1_rev["findings"][0]["resolution_survival"]["invalidated_by"],
+        revert1
+    );
+    let findings1_rev_json = json_stdout(
+        repo.arc(&wt1)
+            .args(["findings", &change1, "--format", "json"]),
+    );
+    assert_eq!(findings1_rev_json["findings"][0]["status"], "open");
+    assert_eq!(
+        findings1_rev_json["findings"][0]["resolution_survival"],
+        status1_rev["findings"][0]["resolution_survival"]
+    );
+    let findings1_rev_text = stdout(repo.arc(&wt1).args(["findings", &change1]));
+    assert!(
+        findings1_rev_text.contains("fix service call — open")
+            && findings1_rev_text.contains(&revert1[..12]),
+        "findings text must name post-rebase revert commit:\n{findings1_rev_text}"
+    );
+    repo.arc(&wt1).args(["check", &change1]).assert().code(2);
+
+    // Case 2: `arc rebase` onto a moved target carries unchanged patches by
+    // patch-id across both status and findings; altering the rebased patch
+    // reopens the finding in both with `not_in_head`.
+    let begin2 = stdout(repo.arc(&repo.root).args(["begin", "arc-rebase-patch-id"]));
+    let change2 = opened_change_id(&begin2);
+    let wt2 = repo.home.join(".worktrees/repo-arc-rebase-patch-id");
+    repo.commit(&wt2, "worker.rs", "broken()\n", "feat: add worker");
+    stdout(repo.arc(&wt2).args(["snapshot", "arc-rebase-patch-id"]));
+    let fid2 = stdout(repo.arc(&wt2).args([
+        "finding",
+        "arc-rebase-patch-id",
+        "--summary",
+        "fix worker call",
+        "--blocking",
+        "--severity",
+        "major",
+    ]))
+    .lines()
+    .find_map(|line| line.strip_prefix("finding: "))
+    .unwrap()
+    .to_string();
+    repo.commit(&wt2, "worker.rs", "fixed()\n", "fix: repair worker call");
+    let orig_fix2 = repo.head(&wt2);
+    stdout(repo.arc(&wt2).args([
+        "resolve",
+        "arc-rebase-patch-id",
+        &fid2,
+        "--status",
+        "resolved",
+        "--commit",
+        &orig_fix2,
+    ]));
+    stdout(repo.arc(&wt2).args(["snapshot", "arc-rebase-patch-id"]));
+
+    repo.commit(
+        &repo.root,
+        "upstream2.txt",
+        "moved again\n",
+        "feat: advance master again",
+    );
+    stdout(repo.arc(&wt2).args(["rebase", "arc-rebase-patch-id"]));
+    let carried2 = repo.head(&wt2);
+    assert_ne!(carried2, orig_fix2);
+
+    let status2 = json_stdout(repo.arc(&wt2).args(["status", &change2, "--json"]));
+    assert_eq!(status2["open_blocking_findings"], serde_json::json!([]));
+    assert_eq!(status2["findings"][0]["status"], "resolved");
+    assert_eq!(
+        status2["findings"][0]["resolution_survival"]["outcome"],
+        "carried_by_patch_id"
+    );
+    assert_eq!(
+        status2["findings"][0]["resolution_survival"]["effective_commit"],
+        carried2
+    );
+    let findings2_json = json_stdout(
+        repo.arc(&wt2)
+            .args(["findings", &change2, "--format", "json"]),
+    );
+    assert_eq!(findings2_json["findings"][0]["status"], "resolved");
+    assert_eq!(
+        findings2_json["findings"][0]["resolution_survival"],
+        status2["findings"][0]["resolution_survival"]
+    );
+
+    // Alter the rebased patch so its patch-id no longer matches `orig_fix2`.
+    fs::write(wt2.join("worker.rs"), "altered_during_rebase()\n").unwrap();
+    git(&wt2, &["add", "worker.rs"]);
+    git(&wt2, &["commit", "--amend", "--no-edit"]);
+    stdout(repo.arc(&wt2).args(["snapshot", "arc-rebase-patch-id"]));
+
+    let status2_alt = json_stdout(repo.arc(&wt2).args(["status", &change2, "--json"]));
+    assert_eq!(
+        status2_alt["open_blocking_findings"],
+        serde_json::json!([fid2])
+    );
+    assert_eq!(status2_alt["findings"][0]["status"], "open");
+    assert_eq!(
+        status2_alt["findings"][0]["resolution_survival"]["outcome"],
+        "not_in_head"
+    );
+    let findings2_alt_json = json_stdout(
+        repo.arc(&wt2)
+            .args(["findings", &change2, "--format", "json"]),
+    );
+    assert_eq!(findings2_alt_json["findings"][0]["status"], "open");
+    assert_eq!(
+        findings2_alt_json["findings"][0]["resolution_survival"],
+        status2_alt["findings"][0]["resolution_survival"]
+    );
+    let findings2_alt_text = stdout(repo.arc(&wt2).args(["findings", &change2]));
+    assert!(
+        findings2_alt_text.contains("fix worker call — open")
+            && findings2_alt_text.contains("not in head")
+            && findings2_alt_text.contains(&orig_fix2[..12]),
+        "findings text must reopen altered rebased patch:\n{findings2_alt_text}"
+    );
+    let check2_alt = repo.arc(&wt2).args(["check", &change2]).assert().code(2);
+    let check2_alt_out = String::from_utf8_lossy(&check2_alt.get_output().stdout);
+    assert!(
+        check2_alt_out.contains("not in head") && check2_alt_out.contains(&orig_fix2[..12]),
+        "check must reopen altered rebased patch:\n{check2_alt_out}"
+    );
+}
