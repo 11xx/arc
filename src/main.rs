@@ -1290,11 +1290,13 @@ enum Cmd {
         /// Withdraw a declared prerequisite (repeatable)
         #[arg(long = "remove-blocked-by")]
         remove_blocked_by: Vec<String>,
-        /// Require this change and another to land together (repeatable). The
-        /// relation is symmetric and transitive; see `arc guide change-landing`
+        /// Require this change and another to land together (repeatable). Pass
+        /// `<change>` for the same repository or `<project>::<change>` for a
+        /// registered partner repository; see `arc guide change-landing`
         #[arg(long = "lands-with")]
         lands_with: Vec<String>,
-        /// Withdraw a must-land-together relation; needs --reason (repeatable)
+        /// Withdraw a must-land-together relation (`<change>` or
+        /// `<project>::<change>`); needs --reason (repeatable)
         #[arg(long = "remove-lands-with")]
         remove_lands_with: Vec<String>,
         /// Why a withdrawn must-land-together relation no longer holds
@@ -3216,8 +3218,11 @@ enum Cmd {
         after_help = "Exit status: 0 when the landing completed, recovered, or was abandoned as asked; a refusal before anything moved exits with its blocker's `arc check` code (3 an approval a replay would outrun without --debt, 7 prerequisite, 11 a replay that conflicts, 19 lands-with, 20 a pending landing, 5 no required gates or a gate failed); 1 for any other refusal, including a field that moved during the gate or an attempt recovery cannot finish; 17 when a paired replica does not hold integration authority."
     )]
     Land {
-        /// The changes to land; prerequisites among them come first, and the
-        /// order given breaks ties
+        /// The changes to land (`<change>` for this repository, or
+        /// `<project>::<change>` for registered partner repositories). Within
+        /// one repository prerequisites come first; across repositories,
+        /// repositories integrate in declared command order after all pass
+        /// read-only preflight
         #[arg(required_unless_present_any = ["recover", "abandon"])]
         changes: Vec<String>,
         /// The branch to land on, for every member, as `integrate --into`
@@ -3233,7 +3238,8 @@ enum Cmd {
         /// Print the plan without writing anything
         #[arg(long = "dry-run")]
         dry_run: bool,
-        /// With --dry-run, print the plan as `arc-landing-plan/1` JSON
+        /// With --dry-run, print the plan as `arc-landing-plan/1` JSON (or
+        /// `arc-multi-repo-landing-plan/1` across 2+ repositories)
         #[arg(long, requires = "dry_run")]
         json: bool,
         /// Finish an interrupted attempt: publish its saved completion when its
@@ -7403,6 +7409,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         model_attribution,
         // An empty --on-behalf-of is the same as absent: today's behavior.
         on_behalf_of: cli.on_behalf_of.filter(|value| !value.trim().is_empty()),
+        for_partner_repo: false,
+        ignored_cross_repo_lands_with: std::collections::BTreeSet::new(),
     };
 
     // Neighbouring commands take the change as a flag, so `--change` works

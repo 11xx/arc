@@ -1940,6 +1940,38 @@ RUN A CHANGE
   lease; a slot still in use or left dirty keeps its lease, and arc prints
   the `arc slots release` to run once it is resolved.
 
+  Cross-repository relations use `<project>::<change>`, resolving `<project>`
+  through the workspace registry (honoring `ARC_SANDBOX`). `arc metadata
+  <local> --lands-with <project>::<partner>` verifies both changes are open,
+  locks both repositories in `repository_id` order, and writes symmetric
+  `cross-repo-lands-with-declared` events (stamping store format 15 only on
+  ledgers carrying cross-repo landing constraints). Naming the current
+  repository with a prefix is refused. `--remove-lands-with
+  <project>::<partner> --reason <why>` withdraws both sides when reachable,
+  and still withdraws the local side by recorded project or `repository_id`
+  when the partner repository is retired, unregistered, or unreachable.
+  `status`, `check`, `integrate`, provisional integration, `close
+  --assert-integrated`, and single-repo `land` evaluate cross-repo partners:
+  an `integrated` partner satisfies the edge; an `open` partner blocks solo
+  integration (exit 19) naming `arc land <local> <project>::<partner>`; an
+  `abandoned`, `superseded`, `missing`, or unreachable partner fails closed
+  (exit 19) naming `--remove-lands-with`.
+
+  `arc land <local> <project>::<partner>...` coordinates 2+ repositories in
+  two phases. Changes for each repository are grouped contiguously, and the
+  set must close under all open same-repo and cross-repo `lands-with` edges.
+  Phase 1 preflights every repository read-only (integration authority,
+  openness, cleanliness, rebase/target readiness, gates, probes, and approval
+  or `--debt`), ignoring only mutual cross-repo links inside the landing; any
+  failure refuses with zero writes in any repository. `--dry-run [--json]`
+  prints the ordered plan (`arc-multi-repo-landing-plan/1`) with no writes.
+  Phase 2 integrates each repository in declared command order, bypassing
+  only not-yet-landed cross-repo partners while earlier repositories become
+  naturally `integrated`. If a later repository fails at install time, arc
+  prints a partial-landing recovery report naming already-landed commits, the
+  failing repository and reason, and recovery commands (`arc rebase` / `arc
+  integrate`).
+
   A member exported alone carries every finished landing's events: a
   completion and the gate evidence it names reproduce the member's closure
   via the landing wherever it is imported, with its own range. Admitting a
@@ -6151,6 +6183,10 @@ FILES
   publication history cites them; an operator may release one deliberately
   with `git update-ref -d`.
 
+  Cross-repository `lands-with` relations resolve partner repositories through
+  the workspace registry under the active AI home (`ARC_SANDBOX` honored) and
+  stamp store format 15 when written or imported.
+
 GATES
   `arc gates [--json]` lists every declaration on this tree beside its cost
   across changes, from per-change verification events. Declarations include
@@ -7747,6 +7783,7 @@ SCHEMAS
     `arc-import/1`                   arc import --json
     `arc-integration-plan/1`         arc integrate --dry-run --json
     `arc-landing-plan/1`             arc land --dry-run --json
+    `arc-multi-repo-landing-plan/1`  arc land <local> <proj>::<chg> --dry-run --json
     `arc-verify-preview/1`           arc verify --dry-run --json
     `arc-check-timings/1`            optional gate timings file; guide gate-costs
     `arc-gate-delta/1`               gate selector stdin
@@ -7923,6 +7960,7 @@ SCHEMAS
     store format 12                  busy-host work references and excuses
     store format 13                  budget suspensions and runs recorded under them
     store format 14                  recorded finding deferrals and final-round or replay authority
+    store format 15                  cross-repository lands-with declarations and withdrawals
     `arc-accept-checkout/1`           local administrative allocation recovery
     `arc-landing-intent/1`            landing-intents/<attempt>.json recovery
     `arc-import-batch/1`             local atomic change import and authorization

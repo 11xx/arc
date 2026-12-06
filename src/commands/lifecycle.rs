@@ -1906,6 +1906,14 @@ struct MetadataOutput<'a> {
     tags: &'a [String],
     assigned_to: Option<&'a str>,
     priority: i32,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    lands_with: &'a [String],
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    cross_repo_lands_with: &'a [crate::landing::CrossRepoLandsWithPartner],
+}
+
+fn slice_is_empty<T>(slice: &[T]) -> bool {
+    slice.is_empty()
 }
 
 pub fn read_metadata(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {
@@ -1921,6 +1929,8 @@ pub fn read_metadata(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {
                 tags: &state.tags,
                 assigned_to: state.assigned_to.as_deref(),
                 priority: state.priority,
+                lands_with: &state.lands_with,
+                cross_repo_lands_with: &state.cross_repo_lands_with,
             })?
         );
     } else {
@@ -1932,6 +1942,17 @@ pub fn read_metadata(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {
             state.assigned_to.as_deref().unwrap_or("")
         );
         println!("priority: {}", state.priority);
+        if !state.lands_with.is_empty() {
+            println!("lands-with: {}", state.lands_with.join(", "));
+        }
+        if !state.cross_repo_lands_with.is_empty() {
+            let partners: Vec<String> = state
+                .cross_repo_lands_with
+                .iter()
+                .map(|p| format!("{}::{}", p.partner_project, p.partner_change_id))
+                .collect();
+            println!("cross-repo-lands-with: {}", partners.join(", "));
+        }
     }
     Ok(())
 }

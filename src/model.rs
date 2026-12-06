@@ -40,7 +40,7 @@ impl std::error::Error for OperationFailure {}
 pub const SCHEMA_VERSION: u32 = 7;
 
 /// The newest ledger format this build understands.
-pub const STORE_FORMAT: u32 = 14;
+pub const STORE_FORMAT: u32 = 15;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DisplacedClaim {
@@ -2436,6 +2436,22 @@ pub enum Payload {
         changes: Vec<String>,
         reason: String,
     },
+    /// A local change and a change in another repository that must land
+    /// together. Recorded symmetrically in both repositories' ledgers.
+    CrossRepoLandsWithDeclared {
+        local_change: String,
+        partner_repository_id: String,
+        partner_project: String,
+        partner_change_id: String,
+    },
+    /// Withdraw a cross-repository must-land-together relation.
+    CrossRepoLandsWithWithdrawn {
+        local_change: String,
+        partner_repository_id: String,
+        partner_project: String,
+        partner_change_id: String,
+        reason: String,
+    },
     /// A landing attempt was planned and pinned, and its intent is durable.
     /// Until a completion or an abandonment names the attempt, its members
     /// read as pending and refuse every other terminal transition.
@@ -3488,6 +3504,8 @@ pub fn append_permission(payload: &Payload) -> AppendPermission {
         | Payload::ReviewPassAbandoned { .. }
         | Payload::LandsWithDeclared { .. }
         | Payload::LandsWithWithdrawn { .. }
+        | Payload::CrossRepoLandsWithDeclared { .. }
+        | Payload::CrossRepoLandsWithWithdrawn { .. }
         | Payload::LandingPrepared { .. }
         | Payload::LandingCompleted { .. }
         | Payload::LandingAbandoned { .. }

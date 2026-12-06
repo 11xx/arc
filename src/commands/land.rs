@@ -2,20 +2,112 @@
 //! their target by one guarded transition.
 
 use crate::gitio;
-use crate::landing::{self, Landings};
+use crate::landing::{self, CrossRepoLandsWithPartner, Landings};
 use crate::model::{Closure, Payload};
 use crate::state::ChangeState;
 use crate::store::Store;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use super::Ctx;
 
+/// Split a `<project>::<change>` cross-repository reference. Returns `Ok(None)`
+/// for a bare same-repository reference, and `Err` for a malformed `::` form.
+fn parse_cross_repo_ref(raw: &str) -> Result<Option<(&str, &str)>> {
+    let Some((project, change)) = raw.split_once(crate::journal::REFERENCE_SEPARATOR) else {
+        return Ok(None);
+    };
+    let project = project.trim();
+    let change = change.trim();
+    if project.is_empty()
+        || change.is_empty()
+        || change.contains(crate::journal::REFERENCE_SEPARATOR)
+    {
+        bail!("cross-repository reference {raw:?} must be <project>::<change>");
+    }
+    Ok(Some((project, change)))
+}
+
+/// Canonical display name for a registered project: its short label when
+/// unambiguous across `projects`, otherwise its full slug.
+fn canonical_project_name(
+    projects: &[crate::registry::Project],
+    project: &crate::registry::Project,
+) -> String {
+    let label = project.label();
+    let unique = projects
+        .iter()
+        .filter(|candidate| candidate.slug == label || candidate.label() == label)
+        .count()
+        == 1;
+    if unique {
+        label
+    } else {
+        project.slug.clone()
+    }
+}
+
+/// Canonical project name for the invoking repository (`cwd`), looked up in
+/// the workspace registry when registered, falling back to its directory name.
+fn local_project_name(projects: &[crate::registry::Project], cwd: &Path) -> String {
+    let anchor = gitio::primary_worktree(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let anchor_norm = crate::config::resolved(&anchor);
+    if let Some(project) = projects.iter().find(|project| {
+        project
+            .anchor
+            .as_deref()
+            .is_some_and(|candidate| crate::config::resolved(candidate) == anchor_norm)
+    }) {
+        return canonical_project_name(projects, project);
+    }
+    anchor
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| crate::config::path_slug(&anchor))
+}
+
+/// Resolve a registered partner project to its reachable anchor directory.
+fn resolve_partner_project(
+    projects: &[crate::registry::Project],
+    prefix: &str,
+) -> Result<(crate::registry::Project, PathBuf, String)> {
+    let project = crate::journal::registered_project(prefix)?;
+    if project.retired.is_some() {
+        bail!("registered project {:?} is retired", project.slug);
+    }
+    let anchor = project
+        .anchor
+        .clone()
+        .filter(|_| project.reachable)
+        .with_context(|| {
+            format!(
+                "registered project {:?} has no reachable directory",
+                project.slug
+            )
+        })?;
+    let name = canonical_project_name(projects, &project);
+    Ok((project, anchor, name))
+}
+
+/// A planned event appended to one of the stores locked for `lands_with`.
+struct PlannedRelationWrite {
+    repository_id: String,
+    payload: Payload,
+}
+
 /// Declare or withdraw must-land-together relations between one change and
-/// others. Each relation is one repository event, written under the graph
-/// lock and then the repository-events lock, so both ends appear in one
-/// append and a landing holding the graph lock sees the frontier unmoved.
+/// others (same-repository or `<project>::<change>` cross-repository).
+///
+/// Same-repository relations write one repository event under the graph and
+/// repository-events locks. Cross-repository relations lock every involved
+/// repository in deterministic `repository_id` order and append symmetric
+/// events to both ledgers; withdrawing a cross-repository relation whose
+/// partner repository is unreachable still withdraws the local side so a
+/// change is never permanently wedged.
 pub fn lands_with(
     ctx: &Ctx,
     reference: &str,
@@ -30,56 +122,450 @@ pub fn lands_with(
     if withdraw.is_empty() && reason.is_some() {
         bail!("--reason explains a withdrawn relation; pass it with --remove-lands-with");
     }
-    let store = ctx.store()?;
-    ctx.ensure_declared_actor(&store)?;
-    let _graph = store.lock_graph()?;
-    let _repository_events = store.lock_repository_events()?;
-    let change_id = store.resolve_change(reference)?;
-    let state = store.state(&change_id)?;
-    let mut landings = Landings::from_events(store.repository_events()?.iter());
-    let mut payloads = Vec::new();
-    for other in declare {
-        let other = store.resolve_change(&other)?;
-        if other == change_id {
-            bail!("a change cannot land with itself");
-        }
-        if landings.related(&change_id, &other) {
-            bail!("{change_id} already lands with {other}");
-        }
-        landing::ensure_relatable(&state, &store.state(&other)?)?;
-        payloads.push(Payload::LandsWithDeclared {
-            changes: landing::pair(&change_id, &other),
-        });
-    }
-    for other in withdraw {
-        let other = store.resolve_change(&other)?;
-        if !landings.related(&change_id, &other) {
-            bail!("{change_id} does not land with {other}; nothing to withdraw");
-        }
-        payloads.push(Payload::LandsWithWithdrawn {
-            changes: landing::pair(&change_id, &other),
-            reason: reason.clone().unwrap_or_default(),
-        });
-    }
-    if payloads.is_empty() {
+    if declare.is_empty() && withdraw.is_empty() {
         bail!("provide --lands-with or --remove-lands-with");
     }
-    for payload in payloads {
-        let mut event = ctx.event(&store, Store::REPOSITORY_SCOPE, payload)?;
-        store.append_local_repository_event(&mut event)?;
-        println!("event: {}", event.event_id);
-        landings = Landings::from_events(
-            store
-                .repository_events()?
-                .iter()
-                .chain(std::iter::once(&*event)),
+
+    let local_store = ctx.store()?;
+    ctx.ensure_declared_actor(&local_store)?;
+    let local_repo_id = local_store.repository_id.clone();
+    let local_anchor = gitio::primary_worktree(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
+
+    let any_cross_repo = declare
+        .iter()
+        .chain(&withdraw)
+        .any(|item| item.contains(crate::journal::REFERENCE_SEPARATOR));
+    let projects = if any_cross_repo {
+        let cfg = crate::config::load()?;
+        crate::registry::journal_projects(&cfg)?
+    } else {
+        Vec::new()
+    };
+    let local_project_label = if any_cross_repo {
+        local_project_name(&projects, &ctx.cwd)
+    } else {
+        String::new()
+    };
+
+    enum ParsedOp {
+        LocalDeclare(String),
+        LocalWithdraw(String),
+        CrossDeclare {
+            partner_repo_id: String,
+            partner_project: String,
+            partner_ref: String,
+        },
+        CrossWithdrawReachable {
+            partner_repo_id: String,
+            partner_project: String,
+            partner_ref: String,
+        },
+        CrossWithdrawUnreachable {
+            prefix: String,
+            partner_ref: String,
+            diagnostic: String,
+        },
+    }
+
+    // Stores keyed by `repository_id` (BTreeMap guarantees deterministic lock
+    // order across repositories, preventing deadlock).
+    struct LockedTarget {
+        anchor: PathBuf,
+        is_local: bool,
+        store: Store,
+    }
+    let mut targets: BTreeMap<String, LockedTarget> = BTreeMap::new();
+    targets.insert(
+        local_repo_id.clone(),
+        LockedTarget {
+            anchor: local_anchor,
+            is_local: true,
+            store: local_store,
+        },
+    );
+
+    let mut ops = Vec::new();
+    for raw in declare {
+        match parse_cross_repo_ref(&raw)? {
+            None => ops.push(ParsedOp::LocalDeclare(raw)),
+            Some((prefix, partner_ref)) => {
+                let (_project, anchor, partner_project) =
+                    resolve_partner_project(&projects, prefix)?;
+                let partner_store = Store::discover_for_partner(&anchor, false)?;
+                if partner_store.repository_id == local_repo_id {
+                    bail!(
+                        "project {prefix:?} resolves to the current repository; pass bare \
+                         {partner_ref:?} for a same-repository --lands-with relation"
+                    );
+                }
+                let partner_ctx = ctx.with_partner_cwd(anchor.clone(), true);
+                partner_ctx.ensure_declared_actor(&partner_store)?;
+                let partner_repo_id = partner_store.repository_id.clone();
+                targets
+                    .entry(partner_repo_id.clone())
+                    .or_insert(LockedTarget {
+                        anchor,
+                        is_local: false,
+                        store: partner_store,
+                    });
+                ops.push(ParsedOp::CrossDeclare {
+                    partner_repo_id,
+                    partner_project,
+                    partner_ref: partner_ref.to_string(),
+                });
+            }
+        }
+    }
+
+    for raw in withdraw {
+        match parse_cross_repo_ref(&raw)? {
+            None => ops.push(ParsedOp::LocalWithdraw(raw)),
+            Some((prefix, partner_ref)) => {
+                match resolve_partner_project(&projects, prefix).and_then(
+                    |(_project, anchor, partner_project)| {
+                        let partner_store = Store::discover_for_partner(&anchor, false)?;
+                        Ok((anchor, partner_project, partner_store))
+                    },
+                ) {
+                    Ok((anchor, partner_project, partner_store)) => {
+                        if partner_store.repository_id == local_repo_id {
+                            bail!(
+                                "project {prefix:?} resolves to the current repository; pass bare \
+                                 {partner_ref:?} for a same-repository --remove-lands-with relation"
+                            );
+                        }
+                        let partner_ctx = ctx.with_partner_cwd(anchor.clone(), true);
+                        partner_ctx.ensure_declared_actor(&partner_store)?;
+                        let partner_repo_id = partner_store.repository_id.clone();
+                        targets
+                            .entry(partner_repo_id.clone())
+                            .or_insert(LockedTarget {
+                                anchor,
+                                is_local: false,
+                                store: partner_store,
+                            });
+                        ops.push(ParsedOp::CrossWithdrawReachable {
+                            partner_repo_id,
+                            partner_project,
+                            partner_ref: partner_ref.to_string(),
+                        });
+                    }
+                    Err(error) => {
+                        ops.push(ParsedOp::CrossWithdrawUnreachable {
+                            prefix: prefix.to_string(),
+                            partner_ref: partner_ref.to_string(),
+                            diagnostic: format!("{error:#}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Acquire graph and repository-events locks across all involved stores in
+    // deterministic `repository_id` order.
+    let mut locks = Vec::with_capacity(targets.len() * 2);
+    for target in targets.values() {
+        locks.push(target.store.lock_graph()?);
+        locks.push(target.store.lock_repository_events()?);
+    }
+
+    let local_store = &targets[&local_repo_id].store;
+    let change_id = local_store.resolve_change(reference)?;
+    let local_state = local_store.state(&change_id)?;
+
+    let mut landings_by_repo: BTreeMap<String, Landings> = BTreeMap::new();
+    for (repo_id, target) in &targets {
+        landings_by_repo.insert(
+            repo_id.clone(),
+            Landings::from_events(target.store.repository_events()?.iter()),
         );
     }
-    let partners = landings.partners(&change_id);
-    if partners.is_empty() {
+
+    let mut writes: Vec<PlannedRelationWrite> = Vec::new();
+    let mut pending_local_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut pending_cross_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut pending_cross_withdrawals: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut unreachable_notes: Vec<String> = Vec::new();
+
+    for op in ops {
+        match op {
+            ParsedOp::LocalDeclare(other) => {
+                let other = local_store.resolve_change(&other)?;
+                if other == change_id {
+                    bail!("a change cannot land with itself");
+                }
+                let pair = landing::pair(&change_id, &other);
+                let key = (pair[0].clone(), pair[1].clone());
+                if landings_by_repo[&local_repo_id].related(&change_id, &other)
+                    || !pending_local_pairs.insert(key)
+                {
+                    bail!("{change_id} already lands with {other}");
+                }
+                landing::ensure_relatable(&local_state, &local_store.state(&other)?)?;
+                writes.push(PlannedRelationWrite {
+                    repository_id: local_repo_id.clone(),
+                    payload: Payload::LandsWithDeclared { changes: pair },
+                });
+            }
+            ParsedOp::LocalWithdraw(other) => {
+                let other = local_store.resolve_change(&other)?;
+                if !landings_by_repo[&local_repo_id].related(&change_id, &other) {
+                    bail!("{change_id} does not land with {other}; nothing to withdraw");
+                }
+                writes.push(PlannedRelationWrite {
+                    repository_id: local_repo_id.clone(),
+                    payload: Payload::LandsWithWithdrawn {
+                        changes: landing::pair(&change_id, &other),
+                        reason: reason.clone().unwrap_or_default(),
+                    },
+                });
+            }
+            ParsedOp::CrossDeclare {
+                partner_repo_id,
+                partner_project,
+                partner_ref,
+            } => {
+                if local_state.is_closed() {
+                    bail!(
+                        "{change_id} is closed; only open changes can be required to land together"
+                    );
+                }
+                let partner_store = &targets[&partner_repo_id].store;
+                let partner_change_id = partner_store
+                    .resolve_change(&partner_ref)
+                    .with_context(|| {
+                        format!(
+                            "cannot resolve {partner_ref:?} in registered project {partner_project:?}"
+                        )
+                    })?;
+                let partner_state = partner_store.state(&partner_change_id)?;
+                if partner_state.is_closed() {
+                    bail!(
+                        "{partner_project}::{partner_change_id} is closed; only open changes can \
+                         be required to land together"
+                    );
+                }
+                let key = (partner_repo_id.clone(), partner_change_id.clone());
+                if landings_by_repo[&local_repo_id].has_cross_repo_partner(
+                    &change_id,
+                    &partner_repo_id,
+                    &partner_change_id,
+                ) || landings_by_repo[&partner_repo_id].has_cross_repo_partner(
+                    &partner_change_id,
+                    &local_repo_id,
+                    &change_id,
+                ) || !pending_cross_pairs.insert(key)
+                {
+                    bail!("{change_id} already lands with {partner_project}::{partner_change_id}");
+                }
+                writes.push(PlannedRelationWrite {
+                    repository_id: local_repo_id.clone(),
+                    payload: Payload::CrossRepoLandsWithDeclared {
+                        local_change: change_id.clone(),
+                        partner_repository_id: partner_repo_id.clone(),
+                        partner_project: partner_project.clone(),
+                        partner_change_id: partner_change_id.clone(),
+                    },
+                });
+                writes.push(PlannedRelationWrite {
+                    repository_id: partner_repo_id,
+                    payload: Payload::CrossRepoLandsWithDeclared {
+                        local_change: partner_change_id,
+                        partner_repository_id: local_repo_id.clone(),
+                        partner_project: local_project_label.clone(),
+                        partner_change_id: change_id.clone(),
+                    },
+                });
+            }
+            ParsedOp::CrossWithdrawReachable {
+                partner_repo_id,
+                partner_project,
+                partner_ref,
+            } => {
+                let partner_store = &targets[&partner_repo_id].store;
+                let local_partners =
+                    landings_by_repo[&local_repo_id].cross_repo_partners(&change_id);
+                let resolved = partner_store.resolve_change(&partner_ref).ok();
+                let matched = match resolved {
+                    Some(partner_change_id) => local_partners
+                        .into_iter()
+                        .find(|p| {
+                            p.partner_repository_id == partner_repo_id
+                                && p.partner_change_id == partner_change_id
+                        })
+                        .with_context(|| {
+                            format!(
+                                "{change_id} does not land with \
+                                 {partner_project}::{partner_change_id}; nothing to withdraw"
+                            )
+                        })?,
+                    None => {
+                        let matches: Vec<CrossRepoLandsWithPartner> = local_partners
+                            .into_iter()
+                            .filter(|p| {
+                                p.partner_repository_id == partner_repo_id
+                                    && (p.partner_change_id == partner_ref
+                                        || p.partner_change_id.starts_with(&partner_ref))
+                            })
+                            .collect();
+                        match matches.len() {
+                            0 => bail!(
+                                "{change_id} does not land with \
+                                 {partner_project}::{partner_ref}; nothing to withdraw"
+                            ),
+                            1 => matches.into_iter().next().expect("one match"),
+                            _ => bail!(
+                                "cross-repository partner {partner_project}::{partner_ref} is \
+                                 ambiguous: {}",
+                                matches
+                                    .iter()
+                                    .map(|p| format!(
+                                        "{}::{}",
+                                        p.partner_project, p.partner_change_id
+                                    ))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        }
+                    }
+                };
+                if !pending_cross_withdrawals.insert((
+                    matched.partner_repository_id.clone(),
+                    matched.partner_change_id.clone(),
+                )) {
+                    continue;
+                }
+                let withdrawal_reason = reason.clone().unwrap_or_default();
+                writes.push(PlannedRelationWrite {
+                    repository_id: local_repo_id.clone(),
+                    payload: Payload::CrossRepoLandsWithWithdrawn {
+                        local_change: change_id.clone(),
+                        partner_repository_id: matched.partner_repository_id.clone(),
+                        partner_project: matched.partner_project.clone(),
+                        partner_change_id: matched.partner_change_id.clone(),
+                        reason: withdrawal_reason.clone(),
+                    },
+                });
+                if landings_by_repo[&partner_repo_id].has_cross_repo_partner(
+                    &matched.partner_change_id,
+                    &local_repo_id,
+                    &change_id,
+                ) {
+                    let partner_recorded_project = landings_by_repo[&partner_repo_id]
+                        .cross_repo_partners(&matched.partner_change_id)
+                        .into_iter()
+                        .find(|p| {
+                            p.partner_repository_id == local_repo_id
+                                && p.partner_change_id == change_id
+                        })
+                        .map(|p| p.partner_project)
+                        .unwrap_or_else(|| local_project_label.clone());
+                    writes.push(PlannedRelationWrite {
+                        repository_id: partner_repo_id,
+                        payload: Payload::CrossRepoLandsWithWithdrawn {
+                            local_change: matched.partner_change_id,
+                            partner_repository_id: local_repo_id.clone(),
+                            partner_project: partner_recorded_project,
+                            partner_change_id: change_id.clone(),
+                            reason: withdrawal_reason,
+                        },
+                    });
+                }
+            }
+            ParsedOp::CrossWithdrawUnreachable {
+                prefix,
+                partner_ref,
+                diagnostic,
+            } => {
+                let matches: Vec<CrossRepoLandsWithPartner> = landings_by_repo[&local_repo_id]
+                    .cross_repo_partners(&change_id)
+                    .into_iter()
+                    .filter(|p| {
+                        (p.partner_project == prefix || p.partner_repository_id == prefix)
+                            && (p.partner_change_id == partner_ref
+                                || p.partner_change_id.starts_with(&partner_ref))
+                    })
+                    .collect();
+                let matched = match matches.len() {
+                    0 => bail!(
+                        "{change_id} does not land with {prefix}::{partner_ref} (partner \
+                         repository unreachable: {diagnostic}); nothing to withdraw"
+                    ),
+                    1 => matches.into_iter().next().expect("one match"),
+                    _ => bail!(
+                        "cross-repository partner {prefix}::{partner_ref} is ambiguous: {}",
+                        matches
+                            .iter()
+                            .map(|p| format!("{}::{}", p.partner_project, p.partner_change_id))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                };
+                if !pending_cross_withdrawals.insert((
+                    matched.partner_repository_id.clone(),
+                    matched.partner_change_id.clone(),
+                )) {
+                    continue;
+                }
+                writes.push(PlannedRelationWrite {
+                    repository_id: local_repo_id.clone(),
+                    payload: Payload::CrossRepoLandsWithWithdrawn {
+                        local_change: change_id.clone(),
+                        partner_repository_id: matched.partner_repository_id.clone(),
+                        partner_project: matched.partner_project.clone(),
+                        partner_change_id: matched.partner_change_id.clone(),
+                        reason: reason.clone().unwrap_or_default(),
+                    },
+                });
+                unreachable_notes.push(format!(
+                    "note: partner repository {} ({}) is unreachable ({diagnostic}); withdrew \
+                     local relation with {}::{} only",
+                    matched.partner_project,
+                    matched.partner_repository_id,
+                    matched.partner_project,
+                    matched.partner_change_id
+                ));
+            }
+        }
+    }
+
+    for write in writes {
+        let target = &targets[&write.repository_id];
+        let write_ctx = if target.is_local {
+            ctx.with_cwd(ctx.cwd.clone())
+        } else {
+            ctx.with_partner_cwd(target.anchor.clone(), true)
+        };
+        let mut event = write_ctx.event(&target.store, Store::REPOSITORY_SCOPE, write.payload)?;
+        target.store.append_local_repository_event(&mut event)?;
+        if target.is_local {
+            println!("event: {}", event.event_id);
+        } else {
+            println!(
+                "partner-event ({}): {}",
+                write.repository_id, event.event_id
+            );
+        }
+    }
+    for note in unreachable_notes {
+        eprintln!("{note}");
+    }
+
+    let local_landings = Landings::from_events(local_store.repository_events()?.iter());
+    drop(locks);
+
+    let mut summary = local_landings.partners(&change_id);
+    for partner in local_landings.cross_repo_partners(&change_id) {
+        summary.push(format!(
+            "{}::{}",
+            partner.partner_project, partner.partner_change_id
+        ));
+    }
+    if summary.is_empty() {
         println!("{change_id} lands alone");
     } else {
-        println!("{change_id} lands with: {}", partners.join(", "));
+        println!("{change_id} lands with: {}", summary.join(", "));
     }
     Ok(())
 }
@@ -93,21 +579,60 @@ pub struct ComponentMember {
     pub status: String,
 }
 
+/// One cross-repository must-land-together partner, evaluated against the
+/// partner repository's ledger when reachable.
+#[derive(Debug, Clone, Serialize)]
+pub struct CrossRepoComponentMember {
+    pub partner_repository_id: String,
+    pub partner_project: String,
+    pub partner_change_id: String,
+    pub slug: String,
+    /// `open`, `integrated`, `abandoned`, `superseded`, `missing`, or `unreachable`.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
 /// A change's must-land-together component and whether it lets the change
 /// integrate alone.
 #[derive(Debug, Clone, Serialize)]
 pub struct LandsWithReport {
-    /// The other members, sorted.
+    /// The other same-repository members, sorted.
     pub members: Vec<ComponentMember>,
-    /// Another member is still open: they integrate only together.
+    /// Another same-repository member is still open: they integrate only together.
     pub open_members: Vec<String>,
-    /// A member closed without integrating: the relation must be withdrawn.
+    /// A same-repository member closed without integrating: the relation must be withdrawn.
     pub wedged_members: Vec<String>,
+    /// Cross-repository partners, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_repo_members: Vec<CrossRepoComponentMember>,
+    /// Cross-repository partners still open, formatted as `<project>::<change_id>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_cross_repo: Vec<String>,
+    /// Cross-repository partners closed without integrating or missing, formatted as `<project>::<change_id>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wedged_cross_repo: Vec<String>,
+    /// Cross-repository partners whose repository is unregistered, retired, missing,
+    /// or unreadable, formatted as `<project>::<change_id>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_cross_repo: Vec<String>,
 }
 
 impl LandsWithReport {
     pub fn blocks(&self) -> bool {
-        !self.open_members.is_empty() || !self.wedged_members.is_empty()
+        !self.open_members.is_empty()
+            || !self.wedged_members.is_empty()
+            || !self.open_cross_repo.is_empty()
+            || !self.wedged_cross_repo.is_empty()
+            || !self.unreachable_cross_repo.is_empty()
+    }
+
+    /// True when the block can only be cleared by withdrawing a wedged or
+    /// unreachable relation rather than landing together.
+    pub fn needs_withdrawal(&self) -> bool {
+        !self.wedged_members.is_empty()
+            || !self.wedged_cross_repo.is_empty()
+            || !self.unreachable_cross_repo.is_empty()
     }
 
     /// The command that clears the block, with the change filled in.
@@ -115,10 +640,171 @@ impl LandsWithReport {
         if let Some(wedged) = self.wedged_members.first() {
             return format!("arc metadata {change_id} --remove-lands-with {wedged} --reason <why>");
         }
+        if let Some(wedged) = self
+            .wedged_cross_repo
+            .first()
+            .or_else(|| self.unreachable_cross_repo.first())
+        {
+            return format!("arc metadata {change_id} --remove-lands-with {wedged} --reason <why>");
+        }
         let mut all = vec![change_id.to_string()];
         all.extend(self.open_members.iter().cloned());
         all.sort();
+        let mut cross = self.open_cross_repo.clone();
+        cross.sort();
+        all.extend(cross);
         format!("arc land {}", all.join(" "))
+    }
+}
+
+/// Evaluate one cross-repository partner against the workspace registry.
+/// Always fails closed as `"unreachable"` on any missing/retired/unreadable
+/// partner repository or unreadable partner ledger.
+fn evaluate_cross_repo_partner(
+    partner: &CrossRepoLandsWithPartner,
+    projects: std::result::Result<&[crate::registry::Project], &str>,
+) -> CrossRepoComponentMember {
+    let unreachable = |project: String, diagnostic: String| CrossRepoComponentMember {
+        partner_repository_id: partner.partner_repository_id.clone(),
+        partner_project: project,
+        partner_change_id: partner.partner_change_id.clone(),
+        slug: partner.partner_change_id.clone(),
+        status: "unreachable".into(),
+        diagnostic: Some(diagnostic),
+    };
+    let projects = match projects {
+        Ok(projects) => projects,
+        Err(error) => {
+            return unreachable(
+                partner.partner_project.clone(),
+                format!("workspace registry unreadable: {error}"),
+            );
+        }
+    };
+
+    // Match by `partner_repository_id` across all live registered projects
+    // first so moving/re-registering a partner repo still resolves cleanly.
+    let mut matched_project: Option<(&crate::registry::Project, Store)> = None;
+    let mut named_diagnostic: Option<String> = None;
+    for project in projects {
+        let is_named =
+            project.slug == partner.partner_project || project.label() == partner.partner_project;
+        if project.retired.is_some() {
+            if is_named {
+                named_diagnostic = Some(format!(
+                    "partner project {:?} is retired",
+                    partner.partner_project
+                ));
+            }
+            continue;
+        }
+        if !project.reachable {
+            if is_named {
+                named_diagnostic = Some(format!(
+                    "partner project {:?} directory is missing",
+                    partner.partner_project
+                ));
+            }
+            continue;
+        }
+        let Some(anchor) = project.anchor.as_deref() else {
+            continue;
+        };
+        let ledger_root = project.ledger.as_deref().or(project.ledger_root.as_deref());
+        let open_result = match ledger_root {
+            Some(root) => Store::open_at_for(root, anchor),
+            None => Ok(None),
+        };
+        match open_result {
+            Ok(Some(mut store)) => {
+                store.read_only = true;
+                if store.repository_id == partner.partner_repository_id {
+                    matched_project = Some((project, store));
+                    break;
+                } else if is_named {
+                    named_diagnostic = Some(format!(
+                        "registered project {:?} has repository_id {}, expected {}",
+                        partner.partner_project, store.repository_id, partner.partner_repository_id
+                    ));
+                }
+            }
+            Ok(None) => {
+                if is_named {
+                    named_diagnostic = Some(format!(
+                        "partner project {:?} has no arc ledger",
+                        partner.partner_project
+                    ));
+                }
+            }
+            Err(error) => {
+                if is_named {
+                    named_diagnostic = Some(format!(
+                        "partner project {:?} ledger cannot be read: {error:#}",
+                        partner.partner_project
+                    ));
+                }
+            }
+        }
+    }
+
+    let Some((project, store)) = matched_project else {
+        let diag = named_diagnostic.unwrap_or_else(|| {
+            format!(
+                "partner repository {} ({}) is not registered or unreachable",
+                partner.partner_project, partner.partner_repository_id
+            )
+        });
+        return unreachable(partner.partner_project.clone(), diag);
+    };
+
+    let display_project = canonical_project_name(projects, project);
+    match store.holds_change(&partner.partner_change_id) {
+        Ok(false) => {
+            return CrossRepoComponentMember {
+                partner_repository_id: partner.partner_repository_id.clone(),
+                partner_project: display_project,
+                partner_change_id: partner.partner_change_id.clone(),
+                slug: partner.partner_change_id.clone(),
+                status: "missing".into(),
+                diagnostic: None,
+            };
+        }
+        Err(error) => {
+            return unreachable(
+                display_project,
+                format!(
+                    "partner change {} cannot be examined: {error:#}",
+                    partner.partner_change_id
+                ),
+            );
+        }
+        Ok(true) => {}
+    }
+
+    match store.state(&partner.partner_change_id) {
+        Ok(other) => {
+            let status = match other.closure.as_ref().map(|closure| closure.outcome) {
+                None => "open",
+                Some(Closure::Integrated) => "integrated",
+                Some(Closure::Abandoned) => "abandoned",
+                Some(Closure::Superseded) => "superseded",
+            };
+            CrossRepoComponentMember {
+                partner_repository_id: partner.partner_repository_id.clone(),
+                partner_project: display_project,
+                partner_change_id: partner.partner_change_id.clone(),
+                slug: other.slug,
+                status: status.to_string(),
+                diagnostic: None,
+            }
+        }
+        Err(error) => unreachable(
+            display_project,
+            format!(
+                "partner change {} cannot be read: {error:#}",
+                partner.partner_change_id
+            ),
+        ),
     }
 }
 
@@ -127,13 +813,28 @@ pub fn lands_with_report(
     state: &ChangeState,
     states: &BTreeMap<String, ChangeState>,
 ) -> Option<LandsWithReport> {
-    if state.lands_with.is_empty() {
+    lands_with_report_ignoring(state, states, &BTreeSet::new())
+}
+
+/// The component report for `state`, ignoring open cross-repository partners in
+/// `ignored_cross_repo` (those being landed together in the current coordinated
+/// multi-repo landing). Wedged or unreachable partners are never ignored.
+pub fn lands_with_report_ignoring(
+    state: &ChangeState,
+    states: &BTreeMap<String, ChangeState>,
+    ignored_cross_repo: &BTreeSet<(String, String)>,
+) -> Option<LandsWithReport> {
+    if state.lands_with.is_empty() && state.cross_repo_lands_with.is_empty() {
         return None;
     }
     let mut report = LandsWithReport {
         members: Vec::new(),
         open_members: Vec::new(),
         wedged_members: Vec::new(),
+        cross_repo_members: Vec::new(),
+        open_cross_repo: Vec::new(),
+        wedged_cross_repo: Vec::new(),
+        unreachable_cross_repo: Vec::new(),
     };
     for member in &state.lands_with {
         let (slug, status) = match states.get(member) {
@@ -158,6 +859,35 @@ pub fn lands_with_report(
             slug,
             status: status.to_string(),
         });
+    }
+    if !state.cross_repo_lands_with.is_empty() {
+        let loaded_projects: std::result::Result<Vec<crate::registry::Project>, String> =
+            crate::config::load()
+                .and_then(|cfg| crate::registry::projects(&cfg))
+                .map_err(|error| format!("{error:#}"));
+        let projects_ref = loaded_projects.as_deref().map_err(String::as_str);
+        for partner in &state.cross_repo_lands_with {
+            let evaluated = evaluate_cross_repo_partner(partner, projects_ref);
+            let qualified = format!(
+                "{}::{}",
+                evaluated.partner_project, evaluated.partner_change_id
+            );
+            let ignored = ignored_cross_repo.contains(&(
+                evaluated.partner_repository_id.clone(),
+                evaluated.partner_change_id.clone(),
+            ));
+            match evaluated.status.as_str() {
+                "open" => {
+                    if !ignored {
+                        report.open_cross_repo.push(qualified);
+                    }
+                }
+                "integrated" => {}
+                "unreachable" => report.unreachable_cross_repo.push(qualified),
+                _ => report.wedged_cross_repo.push(qualified),
+            }
+            report.cross_repo_members.push(evaluated);
+        }
     }
     Some(report)
 }
@@ -185,17 +915,37 @@ pub fn refuse_alone(state: &ChangeState, states: &BTreeMap<String, ChangeState>)
 
 /// One line naming why the component blocks and what clears it.
 pub fn describe_block(change_id: &str, report: &LandsWithReport) -> String {
-    if !report.wedged_members.is_empty() {
+    if !report.wedged_members.is_empty() || !report.wedged_cross_repo.is_empty() {
+        let mut wedged = report.wedged_members.clone();
+        wedged.extend(report.wedged_cross_repo.iter().cloned());
         format!(
-            "{change_id} must land with {}, which closed without integrating; withdraw the \
-             relation: {}",
-            report.wedged_members.join(", "),
+            "{change_id} must land with {}, which closed without integrating (or is missing); \
+             withdraw the relation: {}",
+            wedged.join(", "),
+            report.remedy(change_id)
+        )
+    } else if !report.unreachable_cross_repo.is_empty() {
+        let details: Vec<String> = report
+            .cross_repo_members
+            .iter()
+            .filter(|m| m.status == "unreachable")
+            .map(|m| match &m.diagnostic {
+                Some(diag) => format!("{}::{} ({diag})", m.partner_project, m.partner_change_id),
+                None => format!("{}::{}", m.partner_project, m.partner_change_id),
+            })
+            .collect();
+        format!(
+            "{change_id} must land with {}, which cannot be reached; restore the partner \
+             repository or withdraw the relation: {}",
+            details.join(", "),
             report.remedy(change_id)
         )
     } else {
+        let mut open = report.open_members.clone();
+        open.extend(report.open_cross_repo.iter().cloned());
         format!(
             "{change_id} must land with {}, still open; land them together: {}",
-            report.open_members.join(", "),
+            open.join(", "),
             report.remedy(change_id)
         )
     }
@@ -218,6 +968,7 @@ pub struct LandArgs {
 }
 
 pub const PLAN_SCHEMA: &str = "arc-landing-plan/1";
+pub const MULTI_REPO_PLAN_SCHEMA: &str = "arc-multi-repo-landing-plan/1";
 
 /// A refusal with the exit code of the blocker it answers to.
 struct Refusal {
@@ -265,6 +1016,8 @@ struct MemberPin {
     #[serde(skip_serializing_if = "Option::is_none")]
     planned_debt: Option<PlannedDebt>,
     lands_with: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cross_repo_lands_with: Vec<CrossRepoLandsWithPartner>,
     prerequisites: Vec<PrerequisitePin>,
     /// The member's required gates and their declaration identities.
     gates: BTreeMap<String, String>,
@@ -587,42 +1340,44 @@ fn plan(
     // Must-land-together components travel whole.
     let mut components: Vec<Vec<String>> = Vec::new();
     for member in &members {
-        let Some(report) = lands_with_report(member, &states) else {
+        let Some(report) =
+            lands_with_report_ignoring(member, &states, &ctx.ignored_cross_repo_lands_with)
+        else {
             continue;
         };
-        if !report.wedged_members.is_empty() {
+        if report.needs_withdrawal() {
             return refuse(
                 Blocker::LandsWith.exit_code(),
                 describe_block(&member.change_id, &report),
             );
         }
-        let missing: Vec<&String> = report
+        let mut missing: Vec<String> = report
             .open_members
             .iter()
             .filter(|other| !ids.contains(other))
+            .cloned()
             .collect();
+        missing.extend(report.open_cross_repo.iter().cloned());
         if !missing.is_empty() {
             let mut all = ids.clone();
-            all.extend(missing.iter().map(|other| (*other).clone()));
+            all.extend(missing.iter().cloned());
             return refuse(
                 Blocker::LandsWith.exit_code(),
                 format!(
                     "{} must land with {}, which this landing leaves out: arc land {}",
                     member.change_id,
-                    missing
-                        .iter()
-                        .map(|other| other.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                    missing.join(", "),
                     all.join(" ")
                 ),
             );
         }
-        let mut component: Vec<String> = member.lands_with.clone();
-        component.push(member.change_id.clone());
-        component.sort();
-        if !components.contains(&component) {
-            components.push(component);
+        if !member.lands_with.is_empty() {
+            let mut component: Vec<String> = member.lands_with.clone();
+            component.push(member.change_id.clone());
+            component.sort();
+            if !components.contains(&component) {
+                components.push(component);
+            }
         }
     }
 
@@ -997,6 +1752,7 @@ fn plan(
             debt: member.debt.as_ref().map(|debt| debt.event_id.clone()),
             planned_debt,
             lands_with: member.lands_with.clone(),
+            cross_repo_lands_with: member.cross_repo_lands_with.clone(),
             prerequisites,
             gates,
             gate_budgets: normalized
@@ -1168,6 +1924,7 @@ fn observe(
                 "blocking_findings": findings,
                 "debt": state.debt.as_ref().map(|debt| &debt.event_id),
                 "lands_with": state.lands_with,
+                "cross_repo_lands_with": state.cross_repo_lands_with,
                 "blocked_by": state.blocked_by,
                 "iterating": state.iterating,
             }),
@@ -1451,6 +2208,13 @@ pub fn land(ctx: &Ctx, args: LandArgs) -> Result<i32> {
     if args.max_attempts == 0 {
         bail!("--max-attempts counts the first attempt, so it is at least 1");
     }
+    if args
+        .changes
+        .iter()
+        .any(|change| change.contains(crate::journal::REFERENCE_SEPARATOR))
+    {
+        return land_cross_repo_or_dispatch(ctx, args);
+    }
     let store = ctx.store()?;
     ctx.ensure_declared_actor(&store)?;
     if let Some(refusal) = crate::replica::integration_refusal(&store)? {
@@ -1483,6 +2247,854 @@ pub fn land(ctx: &Ctx, args: LandArgs) -> Result<i32> {
         return Ok(code);
     }
     split(ctx, &store, &args, first, code)
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MultiRepoPlan {
+    schema: &'static str,
+    repositories: Vec<MultiRepoStepPlan>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MultiRepoStepPlan {
+    order: usize,
+    project: String,
+    repository_id: String,
+    anchor: String,
+    target_branch: String,
+    target_before: String,
+    mode: &'static str,
+    members: Vec<MultiRepoMemberPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    landing_plan: Option<Plan>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MultiRepoMemberPlan {
+    change_id: String,
+    slug: String,
+    patchset_id: String,
+    base: String,
+    head: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planned_debt: Option<PlannedDebt>,
+}
+
+struct RepoGroup {
+    repository_id: String,
+    project: String,
+    anchor: PathBuf,
+    is_local: bool,
+    member_ids: Vec<String>,
+}
+
+struct PreparedRepoStep {
+    group: RepoGroup,
+    target_branch: String,
+    needs_debt: bool,
+    plan_view: MultiRepoStepPlan,
+}
+
+struct LandedRepoStep {
+    project: String,
+    anchor: PathBuf,
+    target_branch: String,
+    changes: Vec<(String, String)>,
+}
+
+/// Dispatch `arc land` when at least one argument carries a `<project>::<change>`
+/// qualifier. If all resolved arguments live in one repository, runs the single-
+/// repository path there; if they span 2+ repositories, runs two-phase
+/// coordinated multi-repository landing.
+fn land_cross_repo_or_dispatch(ctx: &Ctx, args: LandArgs) -> Result<i32> {
+    if args.changes.is_empty() {
+        bail!("name the changes to land, in landing order");
+    }
+    let local_store = ctx.store()?;
+    let local_repo_id = local_store.repository_id.clone();
+    let local_anchor = gitio::primary_worktree(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
+    let cfg = crate::config::load()?;
+    let projects = crate::registry::journal_projects(&cfg)?;
+    let local_project_label = local_project_name(&projects, &ctx.cwd);
+
+    // Cache opened stores per repository_id for reference resolution.
+    let mut stores_by_id: BTreeMap<String, (PathBuf, String, bool, Store)> = BTreeMap::new();
+    stores_by_id.insert(
+        local_repo_id.clone(),
+        (
+            local_anchor.clone(),
+            local_project_label.clone(),
+            true,
+            local_store,
+        ),
+    );
+
+    let mut groups: Vec<RepoGroup> = Vec::new();
+    let mut seen_members: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_repos: BTreeSet<String> = BTreeSet::new();
+
+    for raw in &args.changes {
+        let (repo_id, project, anchor, is_local, change_id) = match parse_cross_repo_ref(raw)? {
+            None => {
+                let change_id = stores_by_id[&local_repo_id].3.resolve_change(raw)?;
+                (
+                    local_repo_id.clone(),
+                    local_project_label.clone(),
+                    local_anchor.clone(),
+                    true,
+                    change_id,
+                )
+            }
+            Some((prefix, partner_ref)) => {
+                let (_proj, anchor, project_name) = resolve_partner_project(&projects, prefix)?;
+                let store = Store::discover_for_partner(&anchor, false)?;
+                let repo_id = store.repository_id.clone();
+                let is_local = repo_id == local_repo_id;
+                let entry = stores_by_id
+                    .entry(repo_id.clone())
+                    .or_insert_with(|| (anchor.clone(), project_name.clone(), is_local, store));
+                let change_id = entry.3.resolve_change(partner_ref).with_context(|| {
+                    format!(
+                        "cannot resolve {partner_ref:?} in registered project {}",
+                        entry.1
+                    )
+                })?;
+                (
+                    repo_id,
+                    entry.1.clone(),
+                    entry.0.clone(),
+                    entry.2,
+                    change_id,
+                )
+            }
+        };
+
+        if !seen_members.insert((repo_id.clone(), change_id.clone())) {
+            bail!("{project}::{change_id} is named twice; each member lands once");
+        }
+        if let Some(last) = groups.last_mut().filter(|g| g.repository_id == repo_id) {
+            last.member_ids.push(change_id);
+        } else {
+            if !seen_repos.insert(repo_id.clone()) {
+                bail!(
+                    "changes for repository {project} must be grouped contiguously so landing \
+                     order across repositories is unambiguous"
+                );
+            }
+            groups.push(RepoGroup {
+                repository_id: repo_id,
+                project,
+                anchor,
+                is_local,
+                member_ids: vec![change_id],
+            });
+        }
+    }
+
+    // If all references resolved to a single repository, delegate to the
+    // single-repository landing path in that repository.
+    if groups.len() == 1 {
+        let group = groups.into_iter().next().expect("one group");
+        let target_ctx = if group.is_local {
+            ctx.with_cwd(ctx.cwd.clone())
+        } else {
+            ctx.with_partner_cwd(group.anchor.clone(), true)
+        };
+        let store = target_ctx.store()?;
+        target_ctx.ensure_declared_actor(&store)?;
+        if let Some(refusal) = crate::replica::integration_refusal(&store)? {
+            eprintln!("Cannot land: {refusal}");
+            return Ok(crate::replica::INTEGRATION_AUTHORITY_EXIT_CODE);
+        }
+        if args.dry_run {
+            return match plan(
+                &target_ctx,
+                &store,
+                &group.member_ids,
+                args.target.as_deref(),
+                args.debt.as_deref(),
+                None,
+                args.no_trailers,
+            )? {
+                Ok(planned) => {
+                    print_plan(&planned.plan, args.json)?;
+                    Ok(0)
+                }
+                Err(refusal) => {
+                    eprintln!("Cannot land: {}", refusal.message);
+                    Ok(refusal.code)
+                }
+            };
+        }
+        let mut first = Attempted::default();
+        let code = run_attempt(
+            &target_ctx,
+            &store,
+            &args,
+            &group.member_ids,
+            None,
+            &mut first,
+        )?;
+        if code == 0 || !first.gate_failed {
+            return Ok(code);
+        }
+        return split(&target_ctx, &store, &args, first, code);
+    }
+
+    land_multi_repo(ctx, &args, groups, &seen_members)
+}
+
+fn format_member_arg(group: &RepoGroup, change_id: &str) -> String {
+    if group.is_local {
+        change_id.to_string()
+    } else {
+        format!("{}::{change_id}", group.project)
+    }
+}
+
+fn format_cross_repo_command(groups: &[RepoGroup], extras: &[String]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for group in groups {
+        for member in &group.member_ids {
+            parts.push(format_member_arg(group, member));
+        }
+    }
+    for extra in extras {
+        if !parts.contains(extra) {
+            parts.push(extra.clone());
+        }
+    }
+    format!("arc land {}", parts.join(" "))
+}
+
+/// Phase 1 read-only preflight for a repository contributing one change to a
+/// coordinated multi-repo landing. Verifies integration authority, openness,
+/// target cleanliness, rebase/target readiness, gates, probes, and approval
+/// (or `--debt`), ignoring only the mutual cross-repo `lands-with` partners
+/// being landed together.
+fn preflight_single_member(
+    repo_ctx: &Ctx,
+    store: &Store,
+    group: &RepoGroup,
+    order: usize,
+    target_override: Option<&str>,
+    debt: Option<&str>,
+) -> Result<std::result::Result<PreparedRepoStep, Refusal>> {
+    use crate::blockers::Blocker;
+    gitio::forget_mutable_answers();
+
+    let change_id = &group.member_ids[0];
+    let state = store.state(change_id)?;
+    if state.is_closed() {
+        return refuse(
+            Blocker::Closed.exit_code(),
+            format!("{}::{change_id} is already closed", group.project),
+        );
+    }
+    if let Some(pending) = &state.pending_landing {
+        return refuse(
+            Blocker::LandingPending.exit_code(),
+            format!(
+                "{}::{change_id} is a member of pending landing {pending}; finish it with \
+                 `arc land --recover {pending}`",
+                group.project
+            ),
+        );
+    }
+    if state.iterating && debt.is_none() {
+        return refuse(
+            Blocker::Iterating.exit_code(),
+            format!(
+                "{}::{change_id} declares it is iterating; clear it with `arc iterating \
+                 {change_id} --off`",
+                group.project
+            ),
+        );
+    }
+
+    let target = target_override.unwrap_or(&state.target_branch).to_string();
+    let mut selected = state.clone();
+    selected.target_branch = target.clone();
+    repo_ctx.ensure_target_declares_actor(&selected)?;
+
+    let Ok(target_before) = gitio::fresh_read(|| gitio::branch_head(&repo_ctx.cwd, &target)) else {
+        return refuse(
+            Blocker::TargetUnreadable.exit_code(),
+            format!(
+                "{}::{change_id}: target branch {target:?} cannot be resolved",
+                group.project
+            ),
+        );
+    };
+
+    let policy = crate::policy::load_at(&repo_ctx.cwd, &target_before)?;
+    super::gatekeeping::ensure_destination_actor(repo_ctx, &policy)?;
+    if policy.contribution.is_some() {
+        return refuse(
+            1,
+            format!(
+                "{}::{change_id}: {target} is a contribution target and cannot be integrated directly",
+                group.project
+            ),
+        );
+    }
+    let style = crate::style::resolved_style_with_policy(&policy, Default::default())?;
+    let shape = style.shape();
+
+    let Some(patchset) = selected.latest_patchset().cloned() else {
+        return refuse(
+            Blocker::NoValidApproval.exit_code(),
+            format!(
+                "{}::{change_id} has no patchset; snapshot it first",
+                group.project
+            ),
+        );
+    };
+
+    if shape == crate::integration::Shape::FfOnly {
+        let (ancestor, contained) =
+            crate::integration::ancestry(&repo_ctx.cwd, &target_before, &patchset.head)?;
+        if !crate::integration::ff_eligible(ancestor, contained) {
+            return refuse(
+                Blocker::NeedsRebase.exit_code(),
+                format!(
+                    "{}::{change_id} has diverged from {target} ({}); rebase it with `arc \
+                     rebase {change_id}` before landing",
+                    group.project,
+                    crate::render::short_sha(&target_before)
+                ),
+            );
+        }
+    }
+
+    // Check target checkout cleanliness before mutating ANY repository.
+    if let Some(checkout_path) = gitio::worktree_for_branch(&repo_ctx.cwd, &target)? {
+        if gitio::fresh_read(|| gitio::head(&checkout_path))? != target_before {
+            return refuse(
+                1,
+                format!(
+                    "{}::{change_id}: target checkout {} is not at {}",
+                    group.project,
+                    checkout_path.display(),
+                    crate::render::short_sha(&target_before)
+                ),
+            );
+        }
+        if let Err(error) = super::gatekeeping::checkout_tracked_dirt(&checkout_path) {
+            return refuse(
+                1,
+                format!(
+                    "{}::{change_id}: target checkout is dirty: {error:#}",
+                    group.project
+                ),
+            );
+        }
+    }
+
+    let mut report = repo_ctx.report_for_integration(store, &selected, &target, shape)?;
+    let mut needs_debt = false;
+    let mut planned_debt = None;
+    if report.blockers().contains(&Blocker::NoValidApproval) {
+        if let Some(reason) = debt {
+            let debt_plan = super::audit::plan_debt(
+                repo_ctx,
+                store,
+                &selected,
+                reason,
+                None,
+                &super::audit::IneligibleInputs::default(),
+            )?;
+            if let Payload::DebtDeclared { missing, .. } = debt_plan.payload() {
+                planned_debt = Some(PlannedDebt {
+                    kind: *missing,
+                    reason: reason.trim().to_string(),
+                });
+            }
+            selected = debt_plan.projected(store, &selected)?;
+            selected.target_branch = target.clone();
+            report = repo_ctx.report_for_integration(store, &selected, &target, shape)?;
+            needs_debt = true;
+        }
+    }
+
+    if let Some(&first_blocker) = report.blockers().first() {
+        let mut explanation = crate::render::blocker_explanation(&selected, &report);
+        if explanation.ends_with('\n') {
+            explanation.pop();
+        }
+        let blocker_names: Vec<&str> = report.blockers().iter().map(|b| b.as_str()).collect();
+        return refuse(
+            first_blocker.exit_code(),
+            format!(
+                "{}::{change_id} is not ready [{}]:\n{explanation}",
+                group.project,
+                blocker_names.join(", ")
+            ),
+        );
+    }
+
+    let plan_view = MultiRepoStepPlan {
+        order,
+        project: group.project.clone(),
+        repository_id: group.repository_id.clone(),
+        anchor: group.anchor.display().to_string(),
+        target_branch: target.clone(),
+        target_before,
+        mode: "integrate",
+        members: vec![MultiRepoMemberPlan {
+            change_id: change_id.clone(),
+            slug: selected.slug.clone(),
+            patchset_id: patchset.id,
+            base: patchset.base,
+            head: patchset.head,
+            planned_debt,
+        }],
+        landing_plan: None,
+    };
+
+    Ok(Ok(PreparedRepoStep {
+        group: RepoGroup {
+            repository_id: group.repository_id.clone(),
+            project: group.project.clone(),
+            anchor: group.anchor.clone(),
+            is_local: group.is_local,
+            member_ids: group.member_ids.clone(),
+        },
+        target_branch: target,
+        needs_debt,
+        plan_view,
+    }))
+}
+
+fn print_multi_repo_plan(plan: &MultiRepoPlan, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(plan)?);
+        return Ok(());
+    }
+    println!(
+        "multi-repo land ({} repositories, in declared order):",
+        plan.repositories.len()
+    );
+    for step in &plan.repositories {
+        println!(
+            "  {}. {} ({}) -> {} at {} ({}):",
+            step.order,
+            step.project,
+            step.repository_id,
+            step.target_branch,
+            crate::render::short_sha(&step.target_before),
+            step.mode
+        );
+        for member in &step.members {
+            let debt_note = member
+                .planned_debt
+                .as_ref()
+                .map(|d| format!(" [debt: {}]", d.kind.as_str()))
+                .unwrap_or_default();
+            println!(
+                "     - {} ({}) {} {}..{}{debt_note}",
+                member.slug,
+                member.change_id,
+                member.patchset_id,
+                crate::render::short_sha(&member.base),
+                crate::render::short_sha(&member.head),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn print_partial_landing_recovery(
+    landed: &[LandedRepoStep],
+    failed: &PreparedRepoStep,
+    remaining: &[PreparedRepoStep],
+    reason: &str,
+) {
+    eprintln!(
+        "Partial multi-repo landing: {} earlier repository(ies) already landed, but {} failed:",
+        landed.len(),
+        failed.group.project
+    );
+    eprintln!("Already landed (do not re-run):");
+    for step in landed {
+        for (change_id, commit) in &step.changes {
+            eprintln!(
+                "  - {} ({}): {} -> {} at {}",
+                step.project,
+                step.anchor.display(),
+                change_id,
+                step.target_branch,
+                commit
+            );
+        }
+    }
+    eprintln!("Failed:");
+    eprintln!(
+        "  - {} ({}): {} ({reason})",
+        failed.group.project,
+        failed.group.anchor.display(),
+        failed.group.member_ids.join(", ")
+    );
+    if !remaining.is_empty() {
+        eprintln!("Not attempted:");
+        for step in remaining {
+            eprintln!(
+                "  - {} ({}): {}",
+                step.group.project,
+                step.group.anchor.display(),
+                step.group.member_ids.join(", ")
+            );
+        }
+    }
+    eprintln!("Recovery:");
+    eprintln!(
+        "  Already-landed cross-repo partners now read as integrated and no longer block \
+         remaining repositories."
+    );
+    if remaining.is_empty() {
+        if failed.group.member_ids.len() == 1 {
+            let change_id = &failed.group.member_ids[0];
+            eprintln!(
+                "  1. In {}: if {} moved, run `arc rebase {change_id}` (then re-verify/review as \
+                 needed), and finish with `arc integrate {change_id}`",
+                failed.group.anchor.display(),
+                failed.target_branch
+            );
+        } else {
+            eprintln!(
+                "  1. In {}: resolve the failure (e.g. `arc rebase <change>` if {} moved), then \
+                 finish with `arc land {}`",
+                failed.group.anchor.display(),
+                failed.target_branch,
+                failed.group.member_ids.join(" ")
+            );
+        }
+    } else {
+        let mut cmd_args: Vec<String> = failed.group.member_ids.clone();
+        for step in remaining {
+            for id in &step.group.member_ids {
+                cmd_args.push(format!("{}::{id}", step.group.project));
+            }
+        }
+        eprintln!(
+            "  1. In {}: resolve the failure (e.g. `arc rebase {}` if {} moved, then re-verify/\
+             review as needed), and finish the remaining repositories with `arc land {}`",
+            failed.group.anchor.display(),
+            failed.group.member_ids[0],
+            failed.target_branch,
+            cmd_args.join(" ")
+        );
+    }
+}
+
+/// Two-phase coordinated multi-repository `arc land`:
+/// Phase 1 verifies closure and readiness across EVERY repository before
+/// mutating ANY repository. Phase 2 integrates each repository in declared
+/// command order, reporting exact partial-landing recovery instructions if a
+/// later repository fails at install time.
+fn land_multi_repo(
+    ctx: &Ctx,
+    args: &LandArgs,
+    groups: Vec<RepoGroup>,
+    selected_set: &BTreeSet<(String, String)>,
+) -> Result<i32> {
+    use crate::blockers::Blocker;
+
+    // 1. Closure check across ALL open same-repo and cross-repo lands-with edges.
+    for group in &groups {
+        let group_ctx = ctx.with_partner_cwd(group.anchor.clone(), !group.is_local);
+        let store = group_ctx.store()?;
+        let states = store.readable_states()?;
+        for member_id in &group.member_ids {
+            let state = states
+                .get(member_id)
+                .with_context(|| format!("{}::{member_id} cannot be read", group.project))?;
+            let Some(report) = lands_with_report(state, &states) else {
+                continue;
+            };
+            if report.needs_withdrawal() {
+                eprintln!(
+                    "Cannot land: {}::{}",
+                    group.project,
+                    describe_block(member_id, &report)
+                );
+                return Ok(Blocker::LandsWith.exit_code());
+            }
+            let mut missing: Vec<String> = Vec::new();
+            for other in &report.open_members {
+                if !group.member_ids.contains(other) {
+                    missing.push(format_member_arg(group, other));
+                }
+            }
+            for partner in &report.cross_repo_members {
+                if partner.status == "open"
+                    && !selected_set.contains(&(
+                        partner.partner_repository_id.clone(),
+                        partner.partner_change_id.clone(),
+                    ))
+                {
+                    missing.push(format!(
+                        "{}::{}",
+                        partner.partner_project, partner.partner_change_id
+                    ));
+                }
+            }
+            if !missing.is_empty() {
+                let cmd = format_cross_repo_command(&groups, &missing);
+                eprintln!(
+                    "Cannot land: {}::{member_id} must land with {}, which this landing leaves \
+                     out: {cmd}",
+                    group.project,
+                    missing.join(", ")
+                );
+                return Ok(Blocker::LandsWith.exit_code());
+            }
+        }
+    }
+
+    // 2. Phase 1: Read-only preflight across ALL repositories before mutating ANY.
+    let mut prepared: Vec<PreparedRepoStep> = Vec::with_capacity(groups.len());
+    for (index, group) in groups.iter().enumerate() {
+        let ignored: BTreeSet<(String, String)> = selected_set
+            .iter()
+            .filter(|(repo_id, _)| repo_id != &group.repository_id)
+            .cloned()
+            .collect();
+        let group_ctx = ctx
+            .with_partner_cwd(group.anchor.clone(), !group.is_local)
+            .with_ignored_cross_repo_lands_with(ignored);
+        let store = group_ctx.store()?;
+        group_ctx.ensure_declared_actor(&store)?;
+        if let Some(refusal) = crate::replica::integration_refusal(&store)? {
+            eprintln!("Cannot land: {}: {refusal}", group.project);
+            return Ok(crate::replica::INTEGRATION_AUTHORITY_EXIT_CODE);
+        }
+
+        if group.member_ids.len() == 1 {
+            match preflight_single_member(
+                &group_ctx,
+                &store,
+                group,
+                index + 1,
+                args.target.as_deref(),
+                args.debt.as_deref(),
+            )? {
+                Ok(step) => prepared.push(step),
+                Err(refusal) => {
+                    eprintln!("Cannot land: {}", refusal.message);
+                    return Ok(refusal.code);
+                }
+            }
+        } else {
+            let planned = match plan(
+                &group_ctx,
+                &store,
+                &group.member_ids,
+                args.target.as_deref(),
+                args.debt.as_deref(),
+                None,
+                args.no_trailers,
+            )? {
+                Ok(planned) => planned,
+                Err(refusal) => {
+                    eprintln!("Cannot land: {}: {}", group.project, refusal.message);
+                    return Ok(refusal.code);
+                }
+            };
+            if let Some(checkout_path) =
+                gitio::worktree_for_branch(&group_ctx.cwd, &planned.plan.target_branch)?
+            {
+                if gitio::fresh_read(|| gitio::head(&checkout_path))? != planned.plan.target_before
+                {
+                    eprintln!(
+                        "Cannot land: {}: target checkout {} is not at {}",
+                        group.project,
+                        checkout_path.display(),
+                        crate::render::short_sha(&planned.plan.target_before)
+                    );
+                    return Ok(1);
+                }
+                if let Err(error) = super::gatekeeping::checkout_tracked_dirt(&checkout_path) {
+                    eprintln!(
+                        "Cannot land: {}: target checkout is dirty: {error:#}",
+                        group.project
+                    );
+                    return Ok(1);
+                }
+            }
+            let members = planned
+                .plan
+                .members
+                .iter()
+                .map(|m| MultiRepoMemberPlan {
+                    change_id: m.change_id.clone(),
+                    slug: m.slug.clone(),
+                    patchset_id: m.patchset_id.clone(),
+                    base: m.base.clone(),
+                    head: m.head.clone(),
+                    planned_debt: m.planned_debt.clone(),
+                })
+                .collect();
+            let target_branch = planned.plan.target_branch.clone();
+            let target_before = planned.plan.target_before.clone();
+            let plan_view = MultiRepoStepPlan {
+                order: index + 1,
+                project: group.project.clone(),
+                repository_id: group.repository_id.clone(),
+                anchor: group.anchor.display().to_string(),
+                target_branch: target_branch.clone(),
+                target_before,
+                mode: "land",
+                members,
+                landing_plan: Some(planned.plan),
+            };
+            prepared.push(PreparedRepoStep {
+                group: RepoGroup {
+                    repository_id: group.repository_id.clone(),
+                    project: group.project.clone(),
+                    anchor: group.anchor.clone(),
+                    is_local: group.is_local,
+                    member_ids: group.member_ids.clone(),
+                },
+                target_branch,
+                needs_debt: false,
+                plan_view,
+            });
+        }
+    }
+
+    if args.dry_run {
+        let multi_plan = MultiRepoPlan {
+            schema: MULTI_REPO_PLAN_SCHEMA,
+            repositories: prepared.into_iter().map(|step| step.plan_view).collect(),
+        };
+        print_multi_repo_plan(&multi_plan, args.json)?;
+        return Ok(0);
+    }
+
+    // 3. Phase 2: Ordered sequential integration across repositories.
+    let mut landed: Vec<LandedRepoStep> = Vec::new();
+    for (step_idx, step) in prepared.iter().enumerate() {
+        // Bypass ONLY cross-repo partners in later (not yet integrated) repos;
+        // earlier repos are already integrated and naturally satisfy their edges.
+        let remaining_cross_repo: BTreeSet<(String, String)> = prepared[step_idx + 1..]
+            .iter()
+            .flat_map(|later| {
+                later
+                    .group
+                    .member_ids
+                    .iter()
+                    .map(|id| (later.group.repository_id.clone(), id.clone()))
+            })
+            .collect();
+        let step_ctx = ctx
+            .with_partner_cwd(step.group.anchor.clone(), !step.group.is_local)
+            .with_ignored_cross_repo_lands_with(remaining_cross_repo);
+
+        let result: Result<i32> = if step.group.member_ids.len() == 1 {
+            let debt = step
+                .needs_debt
+                .then(|| super::gatekeeping::DebtDeclaration {
+                    reason: args.debt.clone().unwrap_or_default(),
+                    kind: None,
+                    read: Default::default(),
+                });
+            super::gatekeeping::integrate(
+                &step_ctx,
+                &step.group.member_ids,
+                super::gatekeeping::IntegrateArgs {
+                    provisional: false,
+                    for_replica: None,
+                    for_forge: None,
+                    shape: None,
+                    tags: Vec::new(),
+                    into: args.target.clone(),
+                    message: None,
+                    cleanup: None,
+                    discard: None,
+                    dry_run: false,
+                    json: false,
+                    expect_basis: None,
+                    debt,
+                    no_trailers: args.no_trailers,
+                },
+            )
+        } else {
+            let store = step_ctx.store()?;
+            let mut attempted = Attempted::default();
+            run_attempt(
+                &step_ctx,
+                &store,
+                args,
+                &step.group.member_ids,
+                None,
+                &mut attempted,
+            )
+        };
+
+        match result {
+            Ok(0) => {
+                let store = step_ctx.store()?;
+                let mut changes = Vec::with_capacity(step.group.member_ids.len());
+                for change_id in &step.group.member_ids {
+                    let st = store.state(change_id)?;
+                    let commit = st
+                        .closure
+                        .as_ref()
+                        .and_then(|c| c.integrated_commit.clone())
+                        .unwrap_or_else(|| "unknown".into());
+                    println!(
+                        "landed ({}/{}) {}: {} -> {} at {}",
+                        step_idx + 1,
+                        prepared.len(),
+                        step.group.project,
+                        change_id,
+                        step.target_branch,
+                        crate::render::short_sha(&commit)
+                    );
+                    changes.push((change_id.clone(), commit));
+                }
+                let _ = std::io::stdout().flush();
+                landed.push(LandedRepoStep {
+                    project: step.group.project.clone(),
+                    anchor: step.group.anchor.clone(),
+                    target_branch: step.target_branch.clone(),
+                    changes,
+                });
+                if step_idx + 1 < prepared.len() {
+                    super::pause_until_released("ARC_MULTI_LAND_PAUSE")?;
+                }
+            }
+            Ok(code) => {
+                if !landed.is_empty() {
+                    print_partial_landing_recovery(
+                        &landed,
+                        step,
+                        &prepared[step_idx + 1..],
+                        &format!("exited with code {code}"),
+                    );
+                }
+                return Ok(code);
+            }
+            Err(error) => {
+                if !landed.is_empty() {
+                    print_partial_landing_recovery(
+                        &landed,
+                        step,
+                        &prepared[step_idx + 1..],
+                        &format!("{error:#}"),
+                    );
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    println!(
+        "multi-repo land complete: {} repositories landed in order",
+        landed.len()
+    );
+    Ok(0)
 }
 
 /// A must-land-together component, or a member that lands alone, as a

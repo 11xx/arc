@@ -478,7 +478,7 @@ pub fn markdown(
         );
     }
     if let Some(lands_with) = &report.lands_with {
-        let members = lands_with
+        let mut entries: Vec<String> = lands_with
             .members
             .iter()
             .map(|member| {
@@ -487,9 +487,18 @@ pub fn markdown(
                     member.slug, member.change_id, member.status
                 )
             })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = writeln!(w, "- Lands with: {members}");
+            .collect();
+        for member in &lands_with.cross_repo_members {
+            let detail = match &member.diagnostic {
+                Some(diag) => format!("{}: {diag}", member.status),
+                None => member.status.clone(),
+            };
+            entries.push(format!(
+                "{}::{} ({detail})",
+                member.partner_project, member.partner_change_id
+            ));
+        }
+        let _ = writeln!(w, "- Lands with: {}", entries.join(", "));
     }
     if let Some(c) = &state.closure {
         // How an integration happened is the distinction the ledger exists to
@@ -3627,6 +3636,28 @@ pub(crate) fn event_kind_summary(payload: &Payload) -> (&'static str, String) {
         Payload::LandsWithWithdrawn { changes, reason } => (
             "lands-with-withdrawn",
             format!("{}: {}", changes.join(" + "), one_line(reason)),
+        ),
+        Payload::CrossRepoLandsWithDeclared {
+            local_change,
+            partner_project,
+            partner_change_id,
+            ..
+        } => (
+            "cross-repo-lands-with-declared",
+            format!("{local_change} + {partner_project}::{partner_change_id}"),
+        ),
+        Payload::CrossRepoLandsWithWithdrawn {
+            local_change,
+            partner_project,
+            partner_change_id,
+            reason,
+            ..
+        } => (
+            "cross-repo-lands-with-withdrawn",
+            format!(
+                "{local_change} + {partner_project}::{partner_change_id}: {}",
+                one_line(reason)
+            ),
         ),
         Payload::LandingPrepared {
             attempt,

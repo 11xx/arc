@@ -14,10 +14,20 @@ use crate::state::ChangeState;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// An active cross-repository must-land-together partner recorded for a local
+/// change.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CrossRepoLandsWithPartner {
+    pub partner_repository_id: String,
+    pub partner_project: String,
+    pub partner_change_id: String,
+}
+
 /// Everything the repository events say about relations and landings.
 #[derive(Debug, Default, Clone)]
 pub struct Landings {
     edges: BTreeSet<(String, String)>,
+    cross_repo_edges: BTreeMap<String, BTreeMap<(String, String), String>>,
     prepared: BTreeMap<String, Event>,
     completed: BTreeMap<String, Event>,
     abandoned: BTreeMap<String, Event>,
@@ -68,6 +78,35 @@ impl Landings {
                     landings
                         .edges
                         .remove(&(changes[0].clone(), changes[1].clone()));
+                }
+                Payload::CrossRepoLandsWithDeclared {
+                    local_change,
+                    partner_repository_id,
+                    partner_project,
+                    partner_change_id,
+                } => {
+                    landings
+                        .cross_repo_edges
+                        .entry(local_change.clone())
+                        .or_default()
+                        .insert(
+                            (partner_repository_id.clone(), partner_change_id.clone()),
+                            partner_project.clone(),
+                        );
+                }
+                Payload::CrossRepoLandsWithWithdrawn {
+                    local_change,
+                    partner_repository_id,
+                    partner_change_id,
+                    ..
+                } => {
+                    if let Some(partners) = landings.cross_repo_edges.get_mut(local_change) {
+                        partners
+                            .remove(&(partner_repository_id.clone(), partner_change_id.clone()));
+                        if partners.is_empty() {
+                            landings.cross_repo_edges.remove(local_change);
+                        }
+                    }
                 }
                 Payload::LandingPrepared { attempt, .. } => {
                     landings
@@ -126,6 +165,58 @@ impl Landings {
             .into_iter()
             .filter(|member| member != change)
             .collect()
+    }
+
+    /// Whether a live cross-repository relation joins `local_change` to
+    /// `(partner_repository_id, partner_change_id)`.
+    pub fn has_cross_repo_partner(
+        &self,
+        local_change: &str,
+        partner_repository_id: &str,
+        partner_change_id: &str,
+    ) -> bool {
+        self.cross_repo_edges
+            .get(local_change)
+            .is_some_and(|partners| {
+                partners.contains_key(&(
+                    partner_repository_id.to_string(),
+                    partner_change_id.to_string(),
+                ))
+            })
+    }
+
+    /// The live cross-repository partners recorded for `change`, sorted by
+    /// project label, change ID, and repository ID.
+    pub fn cross_repo_partners(&self, change: &str) -> Vec<CrossRepoLandsWithPartner> {
+        let mut partners: Vec<CrossRepoLandsWithPartner> = self
+            .cross_repo_edges
+            .get(change)
+            .into_iter()
+            .flat_map(|map| {
+                map.iter().map(
+                    |((partner_repository_id, partner_change_id), partner_project)| {
+                        CrossRepoLandsWithPartner {
+                            partner_repository_id: partner_repository_id.clone(),
+                            partner_project: partner_project.clone(),
+                            partner_change_id: partner_change_id.clone(),
+                        }
+                    },
+                )
+            })
+            .collect();
+        partners.sort_by(|a, b| {
+            (
+                &a.partner_project,
+                &a.partner_change_id,
+                &a.partner_repository_id,
+            )
+                .cmp(&(
+                    &b.partner_project,
+                    &b.partner_change_id,
+                    &b.partner_repository_id,
+                ))
+        });
+        partners
     }
 
     /// The prepared, unfinished attempt the change is a member of.
@@ -387,6 +478,8 @@ pub fn is_landing_fact(event: &Event) -> bool {
         event.payload,
         Payload::LandsWithDeclared { .. }
             | Payload::LandsWithWithdrawn { .. }
+            | Payload::CrossRepoLandsWithDeclared { .. }
+            | Payload::CrossRepoLandsWithWithdrawn { .. }
             | Payload::LandingPrepared { .. }
             | Payload::LandingCompleted { .. }
             | Payload::LandingAbandoned { .. }

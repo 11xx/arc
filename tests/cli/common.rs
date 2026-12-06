@@ -396,7 +396,7 @@ impl Seed {
         }
     }
 
-    fn copy_to(&self, destination: &Path) {
+    pub(crate) fn copy_to(&self, destination: &Path) {
         copy_tree(&self.root, destination);
         self.restat_index(destination);
     }

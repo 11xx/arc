@@ -276,7 +276,11 @@ fn report(
         None,
     )?;
     report.blocker_status = canonical_dependencies;
-    report.require_lands_with(super::land::lands_with_report(state, &states));
+    report.require_lands_with(super::land::lands_with_report_ignoring(
+        state,
+        &states,
+        &ctx.ignored_cross_repo_lands_with,
+    ));
     report.require_replay_snapshot(crate::provisional::needs_replay_snapshot(
         &ctx.cwd, store, state,
     )?);

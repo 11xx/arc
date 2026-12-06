@@ -3696,3 +3696,677 @@ fn a_stack_members_extent_is_its_patchset_range() {
     assert_eq!(extent["base"], lower_head.as_str(), "{extent}");
     assert_eq!(extent["revision"], upper_head.as_str(), "{extent}");
 }
+
+/// Two gated repositories (`host` and `ext`) sharing one sandboxed home and
+/// workspace registry.
+struct CrossRepoFixture {
+    base: Repo,
+    host: PathBuf,
+    ext: PathBuf,
+}
+
+impl CrossRepoFixture {
+    fn new() -> Self {
+        let base = Repo::new();
+        let host = base.home.join("host");
+        let ext = base.home.join("ext");
+        for dir in [&host, &ext] {
+            seed("sha1").copy_to(dir);
+            fs::create_dir_all(dir.join(".arc")).unwrap();
+            fs::write(
+                dir.join(".arc/gates.toml"),
+                "[gates.smoke]\ncommand = \"test -f README.md\"\n",
+            )
+            .unwrap();
+            git(dir, &["add", ".arc/gates.toml"]);
+            git(dir, &["commit", "-q", "-m", "test: declare gates"]);
+        }
+        Self { base, host, ext }
+    }
+
+    fn arc(&self, cwd: &Path) -> AssertCommand {
+        self.base.arc(cwd)
+    }
+
+    fn open_reviewed(&self, repo_dir: &Path, slug: &str) -> (String, PathBuf, String) {
+        let repo_name = repo_dir.file_name().unwrap().to_str().unwrap();
+        let change_id = opened_change_id(&stdout(self.arc(repo_dir).args(["begin", slug])));
+        let worktree = self
+            .base
+            .home
+            .join(".worktrees")
+            .join(format!("{repo_name}-{slug}"));
+        self.base.commit(
+            &worktree,
+            &format!("{slug}.txt"),
+            &format!("{slug}\n"),
+            &format!("feat: {slug}"),
+        );
+        stdout(self.arc(&worktree).args(["snapshot", slug]));
+        self.arc(&worktree)
+            .args(["review", slug, "--verdict", "approved"])
+            .assert()
+            .success();
+        let head = self.base.head(&worktree);
+        (change_id, worktree, head)
+    }
+
+    fn open_ready(&self, repo_dir: &Path, slug: &str) -> (String, PathBuf, String) {
+        let (change_id, worktree, head) = self.open_reviewed(repo_dir, slug);
+        self.arc(&worktree)
+            .args(["verify", slug, "--all"])
+            .assert()
+            .success();
+        (change_id, worktree, head)
+    }
+
+    fn store_format(&self, repo_dir: &Path) -> u64 {
+        let cfg: Value =
+            serde_json::from_slice(&fs::read(repo_dir.join(".git/arc/config.json")).unwrap())
+                .unwrap();
+        cfg["schema_version"].as_u64().unwrap()
+    }
+
+    fn status(&self, repo_dir: &Path, change: &str) -> Value {
+        json_stdout_any_status(self.arc(repo_dir).args(["status", change]))
+    }
+}
+
+/// Claim: `arc metadata <local> --lands-with <project>::<partner>` records
+/// symmetric cross-repo events in both ledgers, stamps `STORE_FORMAT = 15`
+/// only when a cross-repo relation is written or imported, refuses prefixing
+/// the current repository or duplicating an active relation, and blocks solo
+/// integration/check/assert-integrated/single-repo-land (exit 19) from both
+/// repositories.
+#[test]
+fn cross_repo_lands_with_is_symmetric_blocks_both_repos_and_stamps_format_15() {
+    let fx = CrossRepoFixture::new();
+    let (host_chg, _, host_head) = fx.open_ready(&fx.host, "host-wire");
+    let (ext_chg, _, _) = fx.open_ready(&fx.ext, "ext-wire");
+
+    // Ordinary ledgers stay below store format 15 until a cross-repo event is written.
+    assert!(
+        fx.store_format(&fx.host) < 15,
+        "host unexpectedly stamped format 15 before cross-repo write: {}",
+        fx.store_format(&fx.host)
+    );
+    assert!(
+        fx.store_format(&fx.ext) < 15,
+        "ext unexpectedly stamped format 15 before cross-repo write: {}",
+        fx.store_format(&fx.ext)
+    );
+
+    // Naming the current repository with `<project>::` is refused.
+    let same_repo_prefix = fx
+        .arc(&fx.host)
+        .args([
+            "metadata",
+            &host_chg,
+            "--lands-with",
+            &format!("host::{host_chg}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!same_repo_prefix.status.success());
+    assert!(
+        stderr_of(&same_repo_prefix).contains("resolves to the current repository"),
+        "{}",
+        stderr_of(&same_repo_prefix)
+    );
+
+    // Declare symmetric cross-repo relation from host -> ext.
+    fx.arc(&fx.host)
+        .args([
+            "metadata",
+            &host_chg,
+            "--lands-with",
+            &format!("ext::{ext_chg}"),
+        ])
+        .assert()
+        .success();
+
+    // Both ledgers now carry store format 15.
+    assert_eq!(fx.store_format(&fx.host), 15);
+    assert_eq!(fx.store_format(&fx.ext), 15);
+
+    // Duplicate declaration is refused cleanly from either side.
+    let dup = fx
+        .arc(&fx.ext)
+        .args([
+            "metadata",
+            &ext_chg,
+            "--lands-with",
+            &format!("host::{host_chg}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!dup.status.success());
+    assert!(
+        stderr_of(&dup).contains("already lands with"),
+        "{}",
+        stderr_of(&dup)
+    );
+
+    // `arc metadata --json` exposes additive `cross_repo_lands_with`.
+    let meta = json_stdout(fx.arc(&fx.host).args(["metadata", &host_chg, "--json"]));
+    assert_eq!(meta["schema"], "arc-metadata/1");
+    assert_eq!(
+        meta["cross_repo_lands_with"][0]["partner_project"], "ext",
+        "{meta}"
+    );
+    assert_eq!(
+        meta["cross_repo_lands_with"][0]["partner_change_id"],
+        ext_chg.as_str(),
+        "{meta}"
+    );
+
+    // Both host and ext refuse solo check, integrate, assert-integrated, and solo land with exit 19.
+    for (dir, local, partner_proj, partner_chg) in [
+        (&fx.host, &host_chg, "ext", &ext_chg),
+        (&fx.ext, &ext_chg, "host", &host_chg),
+    ] {
+        let check = fx.arc(dir).args(["check", local]).output().unwrap();
+        assert_eq!(check.status.code(), Some(19), "{}", stderr_of(&check));
+
+        let status = fx.status(dir, local);
+        assert_eq!(
+            status["lands_with"]["cross_repo_members"][0]["partner_project"], partner_proj,
+            "{status}"
+        );
+        assert_eq!(
+            status["lands_with"]["cross_repo_members"][0]["partner_change_id"],
+            partner_chg.as_str(),
+            "{status}"
+        );
+        assert_eq!(
+            status["lands_with"]["cross_repo_members"][0]["status"], "open",
+            "{status}"
+        );
+        assert_eq!(status["next_action"], "land_together", "{status}");
+
+        let integrate = fx.arc(dir).args(["integrate", local]).output().unwrap();
+        assert_eq!(
+            integrate.status.code(),
+            Some(19),
+            "{}",
+            stderr_of(&integrate)
+        );
+        let expected_remedy = format!("arc land {local} {partner_proj}::{partner_chg}");
+        assert!(
+            stderr_of(&integrate).contains(&expected_remedy),
+            "expected remedy {expected_remedy:?} in:\n{}",
+            stderr_of(&integrate)
+        );
+
+        let solo_land = fx.arc(dir).args(["land", local]).output().unwrap();
+        assert_eq!(
+            solo_land.status.code(),
+            Some(19),
+            "{}",
+            stderr_of(&solo_land)
+        );
+        assert!(
+            stderr_of(&solo_land).contains(&format!("{partner_proj}::{partner_chg}")),
+            "{}",
+            stderr_of(&solo_land)
+        );
+    }
+
+    let asserted = fx
+        .arc(&fx.host)
+        .args(["close", &host_chg, "--assert-integrated", &host_head])
+        .output()
+        .unwrap();
+    assert!(!asserted.status.success());
+    assert!(
+        stderr_of(&asserted).contains(&format!("ext::{ext_chg}")),
+        "{}",
+        stderr_of(&asserted)
+    );
+
+    // Exporting and importing a change with a cross-repo lands-with event stamps
+    // store format 15 on the receiving ledger too.
+    let bundle_path = fx.base.home.join("host-wire.json");
+    fx.arc(&fx.host)
+        .args([
+            "export",
+            &host_chg,
+            "--output",
+            bundle_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let receiver = Repo::new();
+    let pack = fx.base.home.join("host-wire.bundle");
+    git(
+        &fx.host,
+        &["bundle", "create", pack.to_str().unwrap(), "--all"],
+    );
+    git(
+        &receiver.root,
+        &["fetch", pack.to_str().unwrap(), "refs/*:refs/imported/*"],
+    );
+    receiver
+        .arc(&receiver.root)
+        .args(["begin", "seed", "--no-worktree"])
+        .assert()
+        .success();
+    assert!(
+        serde_json::from_slice::<Value>(
+            &fs::read(receiver.root.join(".git/arc/config.json")).unwrap()
+        )
+        .unwrap()["schema_version"]
+            .as_u64()
+            .unwrap()
+            < 15
+    );
+    receiver
+        .arc(&receiver.root)
+        .args(["import", bundle_path.to_str().unwrap()])
+        .assert()
+        .success();
+    let receiver_cfg: Value =
+        serde_json::from_slice(&fs::read(receiver.root.join(".git/arc/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(receiver_cfg["schema_version"], 15, "{receiver_cfg}");
+}
+
+/// Claim: an abandoned cross-repo partner wedges the local change with exit 19
+/// and `withdraw_lands_with`, and `--remove-lands-with --reason` clears both
+/// sides and unblocks solo integration.
+#[test]
+fn cross_repo_wedged_abandoned_partner_and_withdrawal() {
+    let fx = CrossRepoFixture::new();
+    let (host_chg, _, _) = fx.open_ready(&fx.host, "host-a");
+    let (ext_chg, _, _) = fx.open_ready(&fx.ext, "ext-a");
+
+    fx.arc(&fx.host)
+        .args([
+            "metadata",
+            &host_chg,
+            "--lands-with",
+            &format!("ext::{ext_chg}"),
+        ])
+        .assert()
+        .success();
+
+    // Abandon the partner in ext.
+    fx.arc(&fx.ext)
+        .args(["close", &ext_chg, "--abandoned"])
+        .assert()
+        .success();
+
+    let report = fx.status(&fx.host, &host_chg);
+    assert_eq!(
+        report["lands_with"]["cross_repo_members"][0]["status"], "abandoned",
+        "{report}"
+    );
+    assert_eq!(report["next_action"], "withdraw_lands_with", "{report}");
+
+    let check = fx
+        .arc(&fx.host)
+        .args(["check", &host_chg])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(19), "{}", stderr_of(&check));
+
+    // Missing --reason is refused.
+    fx.arc(&fx.host)
+        .args([
+            "metadata",
+            &host_chg,
+            "--remove-lands-with",
+            &format!("ext::{ext_chg}"),
+        ])
+        .assert()
+        .failure();
+
+    // Withdraw with reason clears the wedge and allows host integration.
+    fx.arc(&fx.host)
+        .args([
+            "metadata",
+            &host_chg,
+            "--remove-lands-with",
+            &format!("ext::{ext_chg}"),
+            "--reason",
+            "partner change abandoned",
+        ])
+        .assert()
+        .success();
+
+    fx.arc(&fx.host)
+        .args(["integrate", &host_chg])
+        .assert()
+        .success();
+}
+
+/// Claim: when a cross-repo partner repository becomes missing/unreachable,
+/// solo checks and integration fail closed with exit 19 naming the partner and
+/// withdrawal remedy, and `--remove-lands-with --reason` still succeeds locally
+/// so the change is never permanently wedged.
+#[test]
+fn cross_repo_unreachable_partner_fails_closed_and_allows_local_withdrawal() {
+    let fx = CrossRepoFixture::new();
+    let (host_chg, _, _) = fx.open_ready(&fx.host, "host-retire");
+    let (ext_chg, _, _) = fx.open_ready(&fx.ext, "ext-retire");
+
+    fx.arc(&fx.host)
+        .args([
+            "metadata",
+            &host_chg,
+            "--lands-with",
+            &format!("ext::{ext_chg}"),
+        ])
+        .assert()
+        .success();
+
+    // Remove the partner repository directory entirely.
+    fs::remove_dir_all(&fx.ext).unwrap();
+
+    let report = fx.status(&fx.host, &host_chg);
+    assert_eq!(
+        report["lands_with"]["cross_repo_members"][0]["status"], "unreachable",
+        "{report}"
+    );
+    assert_eq!(report["next_action"], "withdraw_lands_with", "{report}");
+
+    let integrate = fx
+        .arc(&fx.host)
+        .args(["integrate", &host_chg])
+        .output()
+        .unwrap();
+    assert_eq!(
+        integrate.status.code(),
+        Some(19),
+        "{}",
+        stderr_of(&integrate)
+    );
+    assert!(
+        stderr_of(&integrate).contains(&format!("ext::{ext_chg}")),
+        "{}",
+        stderr_of(&integrate)
+    );
+    assert!(
+        stderr_of(&integrate).contains("--remove-lands-with"),
+        "{}",
+        stderr_of(&integrate)
+    );
+
+    // Local withdrawal succeeds even with partner directory gone.
+    fx.arc(&fx.host)
+        .args([
+            "metadata",
+            &host_chg,
+            "--remove-lands-with",
+            &format!("ext::{ext_chg}"),
+            "--reason",
+            "partner repository retired",
+        ])
+        .assert()
+        .success();
+
+    fx.arc(&fx.host)
+        .args(["integrate", &host_chg])
+        .assert()
+        .success();
+}
+
+/// Claim: cross-repo `arc land` Phase 1 preflight refuses with zero writes in
+/// either repository whenever any partner is not ready (e.g. gates not green),
+/// and `--dry-run --json` prints the ordered multi-repo plan without mutating
+/// either repository.
+#[test]
+fn cross_repo_land_preflight_refuses_unready_side_with_zero_writes_and_dry_run_shows_order() {
+    let fx = CrossRepoFixture::new();
+    let (host_chg, _, _) = fx.open_ready(&fx.host, "host-preflight");
+    // Reviewed in ext, but gates not yet verified.
+    let (ext_chg, ext_wt, _) = fx.open_reviewed(&fx.ext, "ext-preflight");
+
+    fx.arc(&fx.host)
+        .args([
+            "metadata",
+            &host_chg,
+            "--lands-with",
+            &format!("ext::{ext_chg}"),
+        ])
+        .assert()
+        .success();
+
+    let host_before = fx.base.head(&fx.host);
+    let ext_before = fx.base.head(&fx.ext);
+
+    let dry_fail = fx
+        .arc(&fx.host)
+        .args(["land", &host_chg, &format!("ext::{ext_chg}"), "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(dry_fail.status.code(), Some(5), "{}", stderr_of(&dry_fail));
+    assert!(
+        stderr_of(&dry_fail).contains(&format!("ext::{ext_chg}")),
+        "{}",
+        stderr_of(&dry_fail)
+    );
+
+    // Non-dry-run must also refuse with ZERO mutations in either repository.
+    let real_fail = fx
+        .arc(&fx.host)
+        .args(["land", &host_chg, &format!("ext::{ext_chg}")])
+        .output()
+        .unwrap();
+    assert_eq!(
+        real_fail.status.code(),
+        Some(5),
+        "{}",
+        stderr_of(&real_fail)
+    );
+    assert_eq!(fx.base.head(&fx.host), host_before);
+    assert_eq!(fx.base.head(&fx.ext), ext_before);
+    assert!(fx.status(&fx.host, &host_chg)["closure"].is_null());
+    assert!(fx.status(&fx.ext, &ext_chg)["closure"].is_null());
+
+    // Verify ext gates so both sides are ready; dry-run JSON shows declared order.
+    fx.arc(&ext_wt)
+        .args(["verify", &ext_chg, "--all"])
+        .assert()
+        .success();
+
+    let plan_host_first = json_stdout(fx.arc(&fx.host).args([
+        "land",
+        &host_chg,
+        &format!("ext::{ext_chg}"),
+        "--dry-run",
+        "--json",
+    ]));
+    assert_eq!(plan_host_first["schema"], "arc-multi-repo-landing-plan/1");
+    assert_eq!(plan_host_first["repositories"][0]["project"], "host");
+    assert_eq!(plan_host_first["repositories"][1]["project"], "ext");
+    assert_eq!(fx.base.head(&fx.host), host_before);
+    assert_eq!(fx.base.head(&fx.ext), ext_before);
+
+    let plan_ext_first = json_stdout(fx.arc(&fx.host).args([
+        "land",
+        &format!("ext::{ext_chg}"),
+        &host_chg,
+        "--dry-run",
+        "--json",
+    ]));
+    assert_eq!(plan_ext_first["repositories"][0]["project"], "ext");
+    assert_eq!(plan_ext_first["repositories"][1]["project"], "host");
+}
+
+/// Claim: coordinated `arc land <chgA> <projB>::<chgB>` verifies closure under
+/// same-repo and cross-repo edges and integrates both repositories in the
+/// caller's declared order.
+#[test]
+fn cross_repo_land_integrates_both_repos_in_declared_order_and_checks_closure() {
+    let fx = CrossRepoFixture::new();
+    let (host_chg, _, host_head) = fx.open_ready(&fx.host, "host-order");
+    let (ext_chg, _, ext_head) = fx.open_ready(&fx.ext, "ext-order");
+
+    fx.arc(&fx.host)
+        .args([
+            "metadata",
+            &host_chg,
+            "--lands-with",
+            &format!("ext::{ext_chg}"),
+        ])
+        .assert()
+        .success();
+
+    // Add a second local partner in host to verify closure refuses omitting it.
+    let (host_companion, _, _) = fx.open_ready(&fx.host, "host-companion");
+    fx.arc(&fx.host)
+        .args(["metadata", &host_chg, "--lands-with", &host_companion])
+        .assert()
+        .success();
+
+    let incomplete = fx
+        .arc(&fx.host)
+        .args(["land", &host_chg, &format!("ext::{ext_chg}")])
+        .output()
+        .unwrap();
+    assert_eq!(
+        incomplete.status.code(),
+        Some(19),
+        "{}",
+        stderr_of(&incomplete)
+    );
+    assert!(
+        stderr_of(&incomplete).contains(&host_companion),
+        "{}",
+        stderr_of(&incomplete)
+    );
+
+    // Withdraw the extra local edge so host_chg + ext_chg is closed.
+    fx.arc(&fx.host)
+        .args([
+            "metadata",
+            &host_chg,
+            "--remove-lands-with",
+            &host_companion,
+            "--reason",
+            "independent change",
+        ])
+        .assert()
+        .success();
+
+    // Land host first, then ext.
+    let out = stdout(
+        fx.arc(&fx.host)
+            .args(["land", &host_chg, &format!("ext::{ext_chg}")]),
+    );
+    let pos_host = out.find("landed (1/2) host:").expect(&out);
+    let pos_ext = out.find("landed (2/2) ext:").expect(&out);
+    assert!(pos_host < pos_ext, "{out}");
+    assert_eq!(fx.base.head(&fx.host), host_head);
+    assert_eq!(fx.base.head(&fx.ext), ext_head);
+    assert_eq!(
+        fx.status(&fx.host, &host_chg)["closure"]["outcome"],
+        "integrated"
+    );
+    assert_eq!(
+        fx.status(&fx.ext, &ext_chg)["closure"]["outcome"],
+        "integrated"
+    );
+
+    // Land a second pair in explicit reverse order: ext first, then host.
+    let (host_2, _, host_2_head) = fx.open_ready(&fx.host, "host-rev");
+    let (ext_2, _, ext_2_head) = fx.open_ready(&fx.ext, "ext-rev");
+    fx.arc(&fx.host)
+        .args([
+            "metadata",
+            &host_2,
+            "--lands-with",
+            &format!("ext::{ext_2}"),
+        ])
+        .assert()
+        .success();
+
+    let out_rev = stdout(
+        fx.arc(&fx.host)
+            .args(["land", &format!("ext::{ext_2}"), &host_2]),
+    );
+    let pos_ext2 = out_rev.find("landed (1/2) ext:").expect(&out_rev);
+    let pos_host2 = out_rev.find("landed (2/2) host:").expect(&out_rev);
+    assert!(pos_ext2 < pos_host2, "{out_rev}");
+    assert_eq!(fx.base.head(&fx.ext), ext_2_head);
+    assert_eq!(fx.base.head(&fx.host), host_2_head);
+}
+
+/// Claim: if repo 1 lands in Phase 2 and repo 2 fails at install time (e.g.
+/// concurrent target movement), `arc land` prints a partial-landing recovery
+/// report naming the landed repo/change/commit, the failing repo/change, and
+/// exact recovery commands (`arc rebase` / `arc integrate`), and following that
+/// recovery completes repo 2 cleanly because repo 1 is already `integrated`.
+#[test]
+fn cross_repo_land_partial_failure_prints_recovery_report_and_recovers() {
+    let fx = CrossRepoFixture::new();
+    let (host_chg, _, host_head) = fx.open_ready(&fx.host, "host-partial");
+    let (ext_chg, ext_wt, _) = fx.open_ready(&fx.ext, "ext-partial");
+
+    fx.arc(&fx.host)
+        .args([
+            "metadata",
+            &host_chg,
+            "--lands-with",
+            &format!("ext::{ext_chg}"),
+        ])
+        .assert()
+        .success();
+
+    let release = fx.base.home.join("release-multi-land");
+    let child = fx.base.spawn_arc_piped_with_env(
+        &fx.host,
+        &["land", &host_chg, &format!("ext::{ext_chg}")],
+        &[("ARC_MULTI_LAND_PAUSE", &release)],
+    );
+
+    // Wait until host has landed its commit before simulating concurrent
+    // target movement in ext.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fx.base.head(&fx.host) != host_head {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for host to land before pause"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Advance ext's master concurrently while Phase 2 is paused.
+    fx.base.commit(
+        &fx.ext,
+        "concurrent.txt",
+        "moved\n",
+        "feat: concurrent master advance",
+    );
+    fs::write(&release, "go\n").unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let err = stderr_of(&output);
+    assert!(err.contains("Partial multi-repo landing"), "{err}");
+    assert!(err.contains(&host_chg), "{err}");
+    assert!(err.contains(&host_head), "{err}");
+    assert!(err.contains(&ext_chg), "{err}");
+    assert!(err.contains(&format!("arc rebase {ext_chg}")), "{err}");
+    assert!(err.contains(&format!("arc integrate {ext_chg}")), "{err}");
+
+    // Follow recovery in ext: rebase, verify, review/integrate (host is already
+    // integrated so cross-repo lands-with is naturally satisfied).
+    fx.arc(&ext_wt)
+        .args(["rebase", &ext_chg])
+        .assert()
+        .success();
+    fx.arc(&ext_wt)
+        .args(["verify", &ext_chg, "--all"])
+        .assert()
+        .success();
+    fx.arc(&fx.ext)
+        .args(["integrate", &ext_chg])
+        .assert()
+        .success();
+    assert_eq!(
+        fx.status(&fx.ext, &ext_chg)["closure"]["outcome"],
+        "integrated"
+    );
+}

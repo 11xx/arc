@@ -1025,6 +1025,14 @@ impl Store {
         Self::discover_with(cwd, true)
     }
 
+    /// Locate a partner repository's store from its anchor directory, resolving
+    /// its own ledger root rather than reusing any single-repository
+    /// `ARC_DATA_DIR` override meant for the caller's checkout.
+    pub fn discover_for_partner(anchor: &Path, read_only: bool) -> Result<Store> {
+        let root = Self::resolve_root_for_partner(anchor)?;
+        Self::discover_at_root(anchor, root, read_only)
+    }
+
     /// Open held history without initializing or repairing ledger files.
     pub fn discover_existing_for_reading(cwd: &Path) -> Result<Option<Store>> {
         let mut store = Self::open_at_for(&Self::resolve_root(cwd)?, cwd)?;
@@ -1036,6 +1044,10 @@ impl Store {
 
     fn discover_with(cwd: &Path, read_only: bool) -> Result<Store> {
         let root = Self::resolve_root(cwd)?;
+        Self::discover_at_root(cwd, root, read_only)
+    }
+
+    fn discover_at_root(cwd: &Path, root: PathBuf, read_only: bool) -> Result<Store> {
         // Read the invoking checkout's policy before creating anything. An
         // unreadable local policy fails with the filesystem untouched, and
         // repository-wide appends have no change target to read instead.
@@ -1146,6 +1158,10 @@ impl Store {
         if let Some(dir) = std::env::var_os("ARC_DATA_DIR") {
             return Ok(PathBuf::from(dir));
         }
+        Self::resolve_root_for_partner(cwd)
+    }
+
+    fn resolve_root_for_partner(cwd: &Path) -> Result<PathBuf> {
         let config = crate::config::load()?;
         let common = gitio::common_dir(cwd)
             .context("not inside a Git repository (and no path override is set)")?;
@@ -2264,6 +2280,9 @@ impl Store {
         if payload_uses_review_rounds(payload) {
             self.stamp_format(Some(14))?;
         }
+        if payload_uses_cross_repo_lands_with(payload) {
+            self.stamp_format(Some(15))?;
+        }
         let introduced_in = match payload {
             Payload::GateBaselineRecorded { .. } | Payload::VerificationBaseReused { .. } => {
                 Some(9)
@@ -2361,6 +2380,9 @@ impl Store {
     /// share their classification with typed records.
     #[cfg(test)]
     fn stamp_format_for_value(&self, value: Option<&serde_json::Value>) -> Result<()> {
+        if value.is_some_and(has_cross_repo_lands_with_semantics) {
+            self.stamp_format(Some(15))?;
+        }
         if value.is_some_and(has_review_round_semantics) {
             self.stamp_format(Some(14))?;
         }
@@ -2743,6 +2765,7 @@ impl Store {
         }
         if let Some(change_id) = change_id.as_deref() {
             state.lands_with = landings.partners(change_id);
+            state.cross_repo_lands_with = landings.cross_repo_partners(change_id);
             state.pending_landing = landings.pending(change_id).map(str::to_string);
         }
         state.apply_privilege_scope(Arc::clone(scope), events);
@@ -3579,6 +3602,14 @@ impl Store {
         {
             self.stamp_format_locked(14)?;
         }
+        if batch
+            .events
+            .iter()
+            .chain(&batch.repository_events)
+            .any(has_cross_repo_lands_with_semantics)
+        {
+            self.stamp_format_locked(15)?;
+        }
         let dir = self.root.join("imports");
         create_private_dir_all(&dir).map_err(|error| crate::model::OperationFailure {
             published: false,
@@ -3714,6 +3745,20 @@ fn authorization_has_no_verdict(
 /// as open, then closing it a second way. Refusing is the only honest answer,
 /// and it has to hold on every path that opens a store, not just the one that
 /// creates it.
+fn payload_uses_cross_repo_lands_with(payload: &Payload) -> bool {
+    matches!(
+        payload,
+        Payload::CrossRepoLandsWithDeclared { .. } | Payload::CrossRepoLandsWithWithdrawn { .. }
+    )
+}
+
+fn has_cross_repo_lands_with_semantics(value: &serde_json::Value) -> bool {
+    matches!(
+        value.get("event_type").and_then(serde_json::Value::as_str),
+        Some("cross-repo-lands-with-declared" | "cross-repo-lands-with-withdrawn")
+    )
+}
+
 fn payload_uses_review_rounds(payload: &Payload) -> bool {
     let has_tag = |tags: &[crate::model::FindingTag]| !tags.is_empty();
     let has_basis = |basis: &crate::model::AuthorizationBasis| {

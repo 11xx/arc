@@ -1895,6 +1895,9 @@ pub struct ChangeState {
     /// The other members of this change's must-land-together component.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lands_with: Vec<String>,
+    /// Active cross-repository must-land-together partners recorded for this change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_repo_lands_with: Vec<crate::landing::CrossRepoLandsWithPartner>,
     /// The prepared, unfinished landing attempt this change is a member of.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_landing: Option<String>,
@@ -2642,6 +2645,7 @@ pub fn reduce_with_repository(
                     superseded_debt: None,
                     blocked_on_stages: Vec::new(),
                     lands_with: Vec::new(),
+                    cross_repo_lands_with: Vec::new(),
                     pending_landing: None,
                     verifications: Vec::new(),
                     post_integration_verifications: Vec::new(),
@@ -4524,6 +4528,8 @@ pub fn reduce_with_repository(
             | Payload::ReviewPassAbandoned { .. }
             | Payload::LandsWithDeclared { .. }
             | Payload::LandsWithWithdrawn { .. }
+            | Payload::CrossRepoLandsWithDeclared { .. }
+            | Payload::CrossRepoLandsWithWithdrawn { .. }
             | Payload::LandingPrepared { .. }
             | Payload::LandingCompleted { .. }
             | Payload::LandingAbandoned { .. }

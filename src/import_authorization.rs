@@ -179,6 +179,8 @@ pub fn required_roles(payload: &Payload) -> Option<Vec<Vec<Role>>> {
         // withdrawing one is an integration decision.
         LandsWithDeclared { .. }
         | LandsWithWithdrawn { .. }
+        | CrossRepoLandsWithDeclared { .. }
+        | CrossRepoLandsWithWithdrawn { .. }
         | LandingPrepared { .. }
         | LandingAbandoned { .. } => vec![vec![Integration]],
         // A completion that carries debt publishes obligations as well as

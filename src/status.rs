@@ -4866,7 +4866,7 @@ impl StatusReport {
             let wedged = self
                 .lands_with
                 .as_ref()
-                .is_some_and(|report| !report.wedged_members.is_empty());
+                .is_some_and(crate::commands::land::LandsWithReport::needs_withdrawal);
             self.next_action = if wedged {
                 "withdraw_lands_with".into()
             } else {

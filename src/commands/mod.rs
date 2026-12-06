@@ -317,6 +317,14 @@ pub struct Ctx {
     /// Subject a lead runs delegated ceremony for (`--on-behalf-of`). The
     /// effective author of any event is `on_behalf_of.unwrap_or(actor)`.
     pub on_behalf_of: Option<String>,
+    /// True when this context targets a registered partner repository rather
+    /// than the invoking checkout, so `store()` ignores any single-repo
+    /// `ARC_DATA_DIR` override.
+    pub for_partner_repo: bool,
+    /// Verified mutual cross-repository `(partner_repository_id, partner_change_id)`
+    /// partners being landed together in the current coordinated multi-repo
+    /// `arc land`, ignored only for that landing.
+    pub ignored_cross_repo_lands_with: BTreeSet<(String, String)>,
 }
 
 const POLL_MIN: Duration = Duration::from_millis(100);
@@ -463,7 +471,9 @@ impl Ctx {
     /// through. A read-only command's handle never parses the invoking
     /// checkout's append policy and refuses every append.
     pub(crate) fn store(&self) -> Result<Store> {
-        if self.reads_only {
+        if self.for_partner_repo {
+            Store::discover_for_partner(&self.cwd, self.reads_only)
+        } else if self.reads_only {
             Store::discover_for_reading(&self.cwd)
         } else {
             Store::discover(&self.cwd)
@@ -600,6 +610,8 @@ impl Ctx {
             model_source: self.model_source,
             model_attribution: std::sync::Arc::new(std::sync::OnceLock::new()),
             on_behalf_of: Some(subject),
+            for_partner_repo: self.for_partner_repo,
+            ignored_cross_repo_lands_with: self.ignored_cross_repo_lands_with.clone(),
         }
     }
 
@@ -628,7 +640,24 @@ impl Ctx {
             model_source: self.model_source,
             model_attribution: self.model_attribution.clone(),
             on_behalf_of: self.on_behalf_of.clone(),
+            for_partner_repo: self.for_partner_repo,
+            ignored_cross_repo_lands_with: self.ignored_cross_repo_lands_with.clone(),
         }
+    }
+
+    pub(crate) fn with_partner_cwd(&self, cwd: PathBuf, partner: bool) -> Ctx {
+        let mut next = self.with_cwd(cwd);
+        next.for_partner_repo = partner;
+        next
+    }
+
+    pub(crate) fn with_ignored_cross_repo_lands_with(
+        &self,
+        ignored: BTreeSet<(String, String)>,
+    ) -> Ctx {
+        let mut next = self.with_cwd(self.cwd.clone());
+        next.ignored_cross_repo_lands_with = ignored;
+        next
     }
 
     /// The sandbox prefix that puts `path` out of this invocation's reach, or
@@ -1078,7 +1107,11 @@ impl Ctx {
         report.require_provisional_replay(crate::provisional::obsolete_ancestry(
             &self.cwd, state, &states,
         )?);
-        report.require_lands_with(land::lands_with_report(state, &states));
+        report.require_lands_with(land::lands_with_report_ignoring(
+            state,
+            &states,
+            &self.ignored_cross_repo_lands_with,
+        ));
         report.require_replay_snapshot(crate::provisional::needs_replay_snapshot(
             &self.cwd, store, state,
         )?);
@@ -1128,7 +1161,11 @@ impl Ctx {
         report.require_provisional_replay(crate::provisional::obsolete_ancestry(
             &self.cwd, state, states,
         )?);
-        report.require_lands_with(land::lands_with_report(state, states));
+        report.require_lands_with(land::lands_with_report_ignoring(
+            state,
+            states,
+            &self.ignored_cross_repo_lands_with,
+        ));
         report.require_replay_snapshot(crate::provisional::needs_replay_snapshot(
             &self.cwd,
             &self.store()?,
@@ -1181,7 +1218,11 @@ impl Ctx {
         report.require_provisional_replay(crate::provisional::obsolete_ancestry(
             &self.cwd, state, &states,
         )?);
-        report.require_lands_with(land::lands_with_report(state, &states));
+        report.require_lands_with(land::lands_with_report_ignoring(
+            state,
+            &states,
+            &self.ignored_cross_repo_lands_with,
+        ));
         report.require_replay_snapshot(crate::provisional::needs_replay_snapshot(
             &self.cwd, store, state,
         )?);
@@ -1796,6 +1837,7 @@ mod tests {
             set_aside: Vec::new(),
             verification_runs: Vec::new(),
             lands_with: Vec::new(),
+            cross_repo_lands_with: Vec::new(),
             pending_landing: None,
             claim: None,
             retired_claim_ids: BTreeSet::new(),
