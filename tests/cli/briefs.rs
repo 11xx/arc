@@ -508,7 +508,7 @@ fn causes_require_a_write_like_every_other_write_only_brief_option() {
             .assert()
             .failure()
             .stderr(predicates::str::contains(
-                "--caused-by and --cause-note require --body-file or --scaffold",
+                "--caused-by and --cause-note require --body-file, --body, or --scaffold",
             ));
     }
 }
@@ -3204,4 +3204,98 @@ Legacy conflicts resolve as changed with siblings-conflict advisory.
         "{explain}"
     );
     assert!(explain.contains("Ready to integrate (exit 0)"), "{explain}");
+}
+
+#[test]
+fn begin_summary_alias_and_brief_inline_body_and_goal_alias() {
+    let repo = Repo::new();
+
+    // Hidden aliases stay out of --help while still accepted on the CLI.
+    let begin_help = stdout(repo.arc(&repo.root).args(["begin", "--help"]));
+    assert!(!begin_help.contains("--summary"), "{begin_help}");
+    let brief_help = stdout(repo.arc(&repo.root).args(["brief", "--help"]));
+    assert!(brief_help.contains("--body <BODY>"), "{brief_help}");
+    assert!(!brief_help.contains("--goal"), "{brief_help}");
+    assert!(
+        brief_help.contains("standing regression suites")
+            && brief_help.contains("arc verify --command"),
+        "{brief_help}"
+    );
+
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "alias-ux",
+        "--summary",
+        "Readable Summary Title",
+        "--no-worktree",
+    ])));
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &change_id]));
+    assert_eq!(status["title"], "Readable Summary Title");
+
+    // Inline --body records v1.
+    let v1 = json_stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--body",
+        "Inline contract body\n",
+        "--json",
+    ]));
+    assert_eq!(v1["brief"]["version"], 1);
+    let read_v1 = json_stdout(repo.arc(&repo.root).args(["brief", &change_id, "--json"]));
+    assert_eq!(read_v1["brief"]["body"], "Inline contract body\n");
+
+    // Hidden --goal alias records v2.
+    let v2 = json_stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--goal",
+        "Goal alias contract body\n",
+        "--cause-note",
+        "clarify goal",
+        "--json",
+    ]));
+    assert_eq!(v2["brief"]["version"], 2);
+    let read_v2 = json_stdout(repo.arc(&repo.root).args(["brief", &change_id, "--json"]));
+    assert_eq!(read_v2["brief"]["body"], "Goal alias contract body\n");
+
+    // --body and --body-file are mutually exclusive.
+    repo.arc(&repo.root)
+        .args([
+            "brief",
+            &change_id,
+            "--body",
+            "inline",
+            "--body-file",
+            "-",
+            "--cause-note",
+            "conflict",
+        ])
+        .write_stdin("from stdin\n")
+        .assert()
+        .failure();
+
+    // Probe-only edits without --body or --scaffold preserve the preceding body.
+    let v3 = json_stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--probe",
+        "check-new=test -f added.txt",
+        "--cause-note",
+        "bind discriminating probe",
+        "--json",
+    ]));
+    assert_eq!(v3["brief"]["version"], 3);
+    let read_v3 = json_stdout(repo.arc(&repo.root).args(["brief", &change_id, "--json"]));
+    assert_eq!(read_v3["brief"]["body"], "Goal alias contract body\n");
+    assert_eq!(
+        read_v3["brief"]["acceptance_probes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        read_v3["brief"]["acceptance_probes"][0]["name"],
+        "check-new"
+    );
 }

@@ -396,7 +396,7 @@ enum Cmd {
         /// Kebab-case slug naming the outcome (also the ID prefix)
         slug: String,
         /// Human title (defaults to the slug with spaces)
-        #[arg(long)]
+        #[arg(long, alias = "summary")]
         title: Option<String>,
         /// Workflow profile: direct | local | forge | release
         #[arg(long, default_value = "local")]
@@ -939,10 +939,15 @@ enum Cmd {
         /// Change to act on. Omitted, it is inferred from the current branch,
         /// then from the worktree the command runs in
         change: Option<String>,
-        /// Read a new brief body from a file ('-' for stdin). A write records
-        /// the next version: v1 on a change with no brief, otherwise one past
-        /// the latest
-        #[arg(long)]
+        /// Inline brief body text (mutually exclusive with --body-file). A
+        /// write records the next version: v1 on a change with no brief,
+        /// otherwise one past the latest
+        #[arg(long, alias = "goal", conflicts_with = "body_file")]
+        body: Option<String>,
+        /// Read a new brief body from a file ('-' for stdin). Mutually
+        /// exclusive with --body. A write records the next version: v1 on a
+        /// change with no brief, otherwise one past the latest
+        #[arg(long, conflicts_with = "body")]
         body_file: Option<String>,
         /// Optional title for a newly recorded brief
         #[arg(long)]
@@ -985,17 +990,24 @@ enum Cmd {
         #[arg(long)]
         plan_slice: Option<String>,
         /// Named acceptance probes bound to this brief: a JSON array inline, a
-        /// path to one, or '-' for stdin. Entries require `name` and `command`
-        /// and accept optional `budget` / `budget_ms`, `timeout` /
-        /// `timeout_seconds`, and `items` (`["<series>:<item>", ...]` in this
-        /// project's journal). Replaces the complete probe array; without a body
-        /// or scaffold, preserves the preceding contract
+        /// path to one, or '-' for stdin. Acceptance probes must fail at base
+        /// and pass at head; do not bind standing regression suites (`lint`,
+        /// `make test`, full test suites) as probes — run them as declared
+        /// gates (`.arc/gates.toml`) or via `arc verify --command`. Entries
+        /// require `name` and `command` and accept optional `budget` /
+        /// `budget_ms`, `timeout` / `timeout_seconds`, and `items`
+        /// (`["<series>:<item>", ...]` in this project's journal). Replaces the
+        /// complete probe array; without a body or scaffold, preserves the
+        /// preceding contract
         #[arg(long)]
         probes_json: Option<String>,
         /// Add or update a named acceptance probe (repeatable NAME=COMMAND).
-        /// Other probes carry forward from the previous brief. Mutually
-        /// exclusive with --probes-json. Without a body or scaffold, preserves
-        /// the preceding contract
+        /// Acceptance probes must fail at base and pass at head; do not bind
+        /// standing regression suites (`lint`, `make test`, full test suites)
+        /// as probes — run them as declared gates (`.arc/gates.toml`) or via
+        /// `arc verify --command`. Other probes carry forward from the previous
+        /// brief. Mutually exclusive with --probes-json. Without a body or
+        /// scaffold, preserves the preceding contract
         #[arg(long, conflicts_with = "probes_json")]
         probe: Vec<String>,
         /// Withdraw a named probe (repeatable); other probes carry forward.
@@ -2527,6 +2539,14 @@ enum Cmd {
         /// before any gate runs or evidence is recorded; rebase first.
         #[arg(long, value_name = "BRANCH")]
         against: Option<String>,
+        /// Preview selected gates and reuse/execute dispositions without running
+        /// gates, preparation work, or writing receipts. Supports --all, --gate,
+        /// and --against (with optional --event, --rerun, and --parallel).
+        #[arg(long)]
+        dry_run: bool,
+        /// With --dry-run, emit `arc-verify-preview/1` JSON
+        #[arg(long, requires = "dry_run")]
+        json: bool,
         /// Refuse retired gate bypass. Make the gate fit its budget (`arc gates over`),
         /// or integrate with recorded debt.
         #[arg(long, value_name = "REASON")]
@@ -6798,11 +6818,15 @@ fn parse_cli() -> Result<(Cli, bool), clap::Error> {
         .subcommand_matches("progress")
         .and_then(|progress| progress.subcommand_matches("add"))
         .is_some_and(|add| add.get_flag("dry_run"));
+    let verify_dry_run = matches
+        .subcommand_matches("verify")
+        .is_some_and(|verify| verify.get_flag("dry_run"));
     let reads_only = (commands::READ_ONLY_COMMANDS.contains(&path.as_str())
         && !concurrent_measurement)
         || forge_observe_example
         || feedback_list
-        || progress_add_dry_run;
+        || progress_add_dry_run
+        || verify_dry_run;
     if reads_only && commands::SHARED_READ_COMMANDS.contains(&path.as_str()) {
         store::share_reads();
     }
@@ -7618,6 +7642,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         Cmd::Brief {
             planned_by,
             change,
+            body,
             body_file,
             title,
             base,
@@ -7641,6 +7666,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 &ctx,
                 role,
                 &change,
+                body,
                 body_file,
                 title,
                 base,
@@ -8373,6 +8399,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             falsified_by,
             predicted,
             against,
+            dry_run,
+            json,
             bypass,
         } => {
             if bypass.is_some() {
@@ -8404,6 +8432,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     falsified_by,
                     predicted,
                     against,
+                    dry_run,
+                    json,
                     bypass,
                     landing: None,
                 },

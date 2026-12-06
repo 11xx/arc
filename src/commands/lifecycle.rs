@@ -1094,6 +1094,7 @@ pub fn brief(
     ctx: &Ctx,
     role: ExecutionRole,
     reference: &str,
+    body: Option<String>,
     body_file: Option<String>,
     title: Option<String>,
     base: Option<String>,
@@ -1114,7 +1115,8 @@ pub fn brief(
     planned_by: Vec<String>,
 ) -> Result<i32> {
     let contribution_roles = super::roles::assertions(ctx, planned_by, Vec::new())?;
-    let writing = body_file.is_some()
+    let writing = body.is_some()
+        || body_file.is_some()
         || scaffold.is_some()
         || probes_json.is_some()
         || !probes.is_empty()
@@ -1122,6 +1124,9 @@ pub fn brief(
         || !probe_budgets.is_empty()
         || !probe_timeouts.is_empty()
         || !probe_for.is_empty();
+    if body.is_some() && body_file.is_some() {
+        bail!("--body and --body-file are mutually exclusive");
+    }
     if !contribution_roles.is_empty() && !writing {
         bail!("--planned-by requires a brief write; use arc roles to assert roles directly");
     }
@@ -1156,12 +1161,15 @@ pub fn brief(
             crate::ids::validate_slug(plan_slice.as_deref().unwrap_or_default())?;
         }
         // The body fills the scaffold template's slot, or follows a template
-        // that has none; --scaffold with no --body-file records the template
-        // alone unless the scaffold's front-matter requires caller sections.
-        let replaces_contract = body_file.is_some() || scaffold.is_some();
-        let content = match &body_file {
-            Some(path) => read_body_file_verbatim(path)?,
-            None => String::new(),
+        // that has none; --scaffold with no --body or --body-file records the
+        // template alone unless the scaffold's front-matter requires caller
+        // sections.
+        let replaces_contract = body.is_some() || body_file.is_some() || scaffold.is_some();
+        let content = match (&body, &body_file) {
+            (Some(text), None) => text.clone(),
+            (None, Some(path)) => read_body_file_verbatim(path)?,
+            (None, None) => String::new(),
+            (Some(_), Some(_)) => unreachable!("mutually exclusive, checked above"),
         };
         let store = ctx.store()?;
         let (change_id, _transition, state) = locked_state(&store, reference)?;
@@ -1246,7 +1254,7 @@ pub fn brief(
         ) = if !replaces_contract {
             let previous = previous.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "probe-only edits require a preceding brief; supply --body-file or --scaffold"
+                    "probe-only edits require a preceding brief; supply --body-file, --body, or --scaffold"
                 )
             })?;
             let inherits_plan = plan_ref.is_none();
@@ -1427,19 +1435,19 @@ pub fn brief(
     }
 
     if title.is_some() {
-        bail!("--title requires --body-file or --scaffold");
+        bail!("--title requires --body-file, --body, or --scaffold");
     }
     if base.is_some() {
-        bail!("--base requires --body-file or --scaffold");
+        bail!("--base requires --body-file, --body, or --scaffold");
     }
     if plan_ref.is_some() {
-        bail!("--plan-ref and --plan-slice require --body-file or --scaffold");
+        bail!("--plan-ref and --plan-slice require --body-file, --body, or --scaffold");
     }
     if !caused_by.is_empty() || cause_note.is_some() {
-        bail!("--caused-by and --cause-note require --body-file or --scaffold");
+        bail!("--caused-by and --cause-note require --body-file, --body, or --scaffold");
     }
     if !must_read.is_empty() {
-        bail!("--must-read requires --body-file or --scaffold");
+        bail!("--must-read requires --body-file, --body, or --scaffold");
     }
     let store = ctx.store()?;
     let (_, state) = ctx.load_state(&store, reference)?;

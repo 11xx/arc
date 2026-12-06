@@ -1902,6 +1902,8 @@ fn run_attempt(
                 falsified_by: None,
                 predicted: None,
                 against: None,
+                dry_run: false,
+                json: false,
                 bypass: None,
                 landing: Some(attempt.clone()),
             },

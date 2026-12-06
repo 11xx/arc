@@ -769,14 +769,16 @@ fn verify_against_without_declared_gates_still_refuses_and_integrate_lands() {
     let change_id = ungated_change(&repo, "ungated-keep");
     approve(&repo, &change_id);
     let old_master = git_out(&repo.root, &["rev-parse", "master"]);
+    let before = events(&repo, &change_id).len();
 
     repo.arc(&repo.root)
         .args(["verify", "ungated-keep", "--against", "master"])
         .assert()
-        .failure()
-        .stderr(predicates::str::contains(
-            "no gates declared for profile local",
+        .success()
+        .stdout(predicates::str::contains(
+            "no gates declared for profile local; nothing was run (use `arc verify --command <cmd>` to record ad hoc verification)",
         ));
+    assert_eq!(events(&repo, &change_id).len(), before);
 
     repo.arc(&repo.root)
         .args(["integrate", "ungated-keep"])
@@ -5678,4 +5680,136 @@ fn confirmation_target_advance_never_ships_an_unevaluated_tree() {
         "integration must not move the target"
     );
     assert_eq!(events(&repo, &id), recorded, "refusal must record nothing");
+}
+
+#[test]
+fn target_move_names_passed_branch_head_and_prospective_merged_tree() {
+    let repo = repo_with_gates();
+    let (change_id, worktree) =
+        approved_change(&repo, "named-trees", "feature.txt", "feature work\n");
+    let head_rev = repo.head(&worktree);
+    let head_tree = git_out(&worktree, &["rev-parse", "HEAD^{tree}"]);
+    let head_tree_short = &head_tree[..8];
+
+    // Target moves with a non-conflicting commit; prospective merged tree differs from head_tree.
+    repo.commit(
+        &repo.root,
+        "target_only.txt",
+        "target\n",
+        "feat: advance master",
+    );
+    let target_rev = repo.head(&repo.root);
+    let merged_tree = git_out(
+        &repo.root,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            &target_rev,
+            &head_rev,
+        ],
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    let merged_tree_short = &merged_tree[..8];
+    assert_ne!(head_tree, merged_tree);
+
+    // Readiness decision and gate evidence identity stay unchanged under no-ff (exit 14, not ready, pending at merged tree).
+    let check_json_out = repo
+        .arc(&worktree)
+        .args(["check", &change_id, "--shape", "no-ff", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(check_json_out.status.code(), Some(14));
+    let check_json: serde_json::Value = serde_json::from_slice(&check_json_out.stdout).unwrap();
+    assert_eq!(check_json["schema"], "arc-check/4");
+    assert_eq!(check_json["ready"], false);
+    assert_eq!(check_json["head_tree"], head_tree);
+    assert_eq!(check_json["merged_tree"], merged_tree);
+    assert_eq!(check_json["gates"][0]["green_at_head"], false);
+    assert_eq!(check_json["gates"][0]["result"], "pending");
+    assert_eq!(check_json["gates"][0]["evaluated_tree"], merged_tree);
+    assert!(check_json["gates"][0]["evidence_event_id"].is_null());
+    assert_eq!(
+        check_json["gates"][0]["branch_head_evidence"]["tree"],
+        head_tree
+    );
+    assert_eq!(
+        check_json["gates"][0]["branch_head_evidence"]["green"],
+        true
+    );
+    assert!(check_json["gates"][0]["branch_head_evidence"]["event_id"].is_string());
+
+    let status_json = json_stdout(repo.arc(&worktree).args(["status", &change_id]));
+    assert_eq!(status_json["schema"], "arc-status/27");
+    assert_eq!(status_json["head_tree"], head_tree);
+    assert_eq!(status_json["merged_tree"], merged_tree);
+    assert_eq!(
+        status_json["gates"][0]["branch_head_evidence"]["tree"],
+        head_tree
+    );
+    assert_eq!(status_json["gates"][0]["evaluated_tree"], merged_tree);
+
+    // `arc show` must NOT print misleading "NOT green at head" when evaluating a merged tree.
+    let show = stdout(repo.arc(&worktree).args(["show", &change_id]));
+    assert!(!show.contains("NOT green at head"), "{show}");
+    assert!(
+        show.contains(&format!("NOT green at merged tree {merged_tree_short}")),
+        "{show}"
+    );
+    assert!(
+        show.contains(&format!("passed at branch-head tree {head_tree_short}")),
+        "{show}"
+    );
+
+    // `arc check` and `arc check --explain` name both the passed branch-head tree and required merged tree.
+    let check_text = String::from_utf8_lossy(
+        &repo
+            .arc(&worktree)
+            .args(["check", &change_id, "--shape", "no-ff"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string();
+    assert!(
+        check_text.contains(&format!("prospective merged tree {merged_tree_short}")),
+        "{check_text}"
+    );
+    assert!(
+        check_text.contains(&format!("branch-head tree {head_tree_short} passed")),
+        "{check_text}"
+    );
+
+    let explain_text = String::from_utf8_lossy(
+        &repo
+            .arc(&worktree)
+            .args(["check", &change_id, "--shape", "no-ff", "--explain"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string();
+    assert!(
+        explain_text.contains(&format!("prospective merged tree {merged_tree_short}")),
+        "{explain_text}"
+    );
+    assert!(
+        explain_text.contains(&format!("branch-head tree {head_tree_short} passed")),
+        "{explain_text}"
+    );
+
+    // Verifying against master makes the prospective merged tree green and shows it explicitly.
+    repo.arc(&worktree)
+        .args(["verify", &change_id, "--against", "master"])
+        .assert()
+        .success();
+    let show_after = stdout(repo.arc(&worktree).args(["show", &change_id]));
+    assert!(
+        show_after.contains(&format!("green at merged tree {merged_tree_short}")),
+        "{show_after}"
+    );
 }

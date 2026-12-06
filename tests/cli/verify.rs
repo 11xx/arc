@@ -2657,13 +2657,34 @@ fn verify_all_rejects_missing_or_empty_gates_without_appending() {
             "--no-worktree",
         ])));
         let before = event_count(&repo, &change_id);
+        let out = stdout(repo.arc(&repo.root).args(["verify", "all-empty", "--all"]));
+        assert!(
+            out.contains(
+                "no gates declared for profile local; nothing was run (use `arc verify --command <cmd>` to record ad hoc verification)"
+            ),
+            "{out}"
+        );
+        assert_eq!(event_count(&repo, &change_id), before);
+
+        let against_out =
+            stdout(
+                repo.arc(&repo.root)
+                    .args(["verify", "all-empty", "--against", "master"]),
+            );
+        assert!(
+            against_out.contains(
+                "no gates declared for profile local; nothing was run (use `arc verify --command <cmd>` to record ad hoc verification)"
+            ),
+            "{against_out}"
+        );
+        assert_eq!(event_count(&repo, &change_id), before);
+
+        // Named --gate still refuses undeclared gates.
         repo.arc(&repo.root)
-            .args(["verify", "all-empty", "--all"])
+            .args(["verify", "all-empty", "--gate", "missing"])
             .assert()
             .failure()
-            .stderr(predicates::str::contains(
-                "no gates declared for profile local",
-            ));
+            .stderr(predicates::str::contains("not declared"));
         assert_eq!(event_count(&repo, &change_id), before);
     }
 }
@@ -9279,5 +9300,334 @@ Tests.
     assert_eq!(
         v2["brief"]["siblings"],
         serde_json::json!([{"kind": "changed", "path": "untouched.rs"}])
+    );
+}
+
+#[test]
+fn verify_dry_run_previews_selection_reuse_and_target_movement_without_side_effects() {
+    let repo = Repo::new();
+    let gate_poison = repo.root.join("GATE_EXECUTED");
+    let prep_poison = repo.root.join("PREP_EXECUTED");
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/gates.toml"),
+        format!(
+            concat!(
+                "[gates.all_events]\n",
+                "command = \"touch '{gp}' && true\"\n\n",
+                "[gates.integ_only]\n",
+                "events = [\"integration\"]\n",
+                "command = \"touch '{gp}' && true\"\n\n",
+                "[gates.pub_only]\n",
+                "events = [\"publication\"]\n",
+                "command = \"touch '{gp}' && true\"\n",
+            ),
+            gp = gate_poison.display(),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.root.join(".arc/worktrees.toml"),
+        format!(
+            "[prepare]\ncommand = \"touch '{}'\"\n",
+            prep_poison.display()
+        ),
+    )
+    .unwrap();
+    git(
+        &repo.root,
+        &["add", ".arc/gates.toml", ".arc/worktrees.toml"],
+    );
+    git(
+        &repo.root,
+        &["commit", "-m", "chore: declare gates and prep"],
+    );
+
+    let change_id = opened_change_id(&stdout(
+        repo.arc(&repo.root).args(["begin", "dry-run-preview"]),
+    ));
+    let wt = repo.home.join(".worktrees/repo-dry-run-preview");
+    // Preparation ran during `begin`; remove the prep marker so we prove `--dry-run` does not run it.
+    let _ = fs::remove_file(&prep_poison);
+    repo.commit(&wt, "feature.txt", "v1\n", "feat: add feature");
+    stdout(repo.arc(&wt).args(["snapshot", &change_id]));
+
+    let events_before = event_count(&repo, &change_id);
+    let refs_before = git_out(&repo.root, &["for-each-ref", "refs/arc"]);
+
+    // 1. Publication-only preview: selects `all_events` and `pub_only`, omits `integ_only`.
+    let pub_json = json_stdout(repo.arc(&wt).args([
+        "verify",
+        &change_id,
+        "--all",
+        "--event",
+        "publication",
+        "--dry-run",
+        "--json",
+    ]));
+    assert_eq!(pub_json["schema"], "arc-verify-preview/1");
+    assert_eq!(pub_json["change_id"], change_id);
+    assert_eq!(pub_json["profile"], "local");
+    assert_eq!(pub_json["event"], "publication");
+    assert_eq!(pub_json["selector"], "all");
+    assert_eq!(pub_json["evaluated_tree_kind"], "branch-head");
+    let pub_names: Vec<&str> = pub_json["gates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(pub_names, vec!["all_events", "pub_only"]);
+    assert_eq!(pub_json["gates"][0]["disposition"], "execute");
+    assert_eq!(pub_json["gates"][1]["disposition"], "execute");
+
+    // 2. Plain text preview.
+    let text = stdout(
+        repo.arc(&wt)
+            .args(["verify", &change_id, "--all", "--dry-run"]),
+    );
+    assert!(text.contains("dry run: verify preview"), "{text}");
+    assert!(text.contains("event: integration"), "{text}");
+    assert!(text.contains("all_events: execute"), "{text}");
+    assert!(text.contains("integ_only: execute"), "{text}");
+    assert!(!text.contains("pub_only:"), "{text}");
+
+    // Zero side effects: no gate ran, no preparation ran, no events appended, no refs written.
+    assert!(!gate_poison.exists(), "dry-run must not execute gates");
+    assert!(!prep_poison.exists(), "dry-run must not run preparation");
+    assert_eq!(event_count(&repo, &change_id), events_before);
+    assert_eq!(
+        git_out(&repo.root, &["for-each-ref", "refs/arc"]),
+        refs_before
+    );
+
+    // 3. Replace gate commands with clean no-op passes, run publication verify, then check reuse vs --rerun.
+    fs::write(
+        wt.join(".arc/gates.toml"),
+        concat!(
+            "[gates.all_events]\n",
+            "command = \"true\"\n\n",
+            "[gates.integ_only]\n",
+            "events = [\"integration\"]\n",
+            "command = \"true\"\n\n",
+            "[gates.pub_only]\n",
+            "events = [\"publication\"]\n",
+            "command = \"true\"\n",
+        ),
+    )
+    .unwrap();
+    git(&wt, &["add", ".arc/gates.toml"]);
+    git(&wt, &["commit", "-m", "chore: simplify gates"]);
+    // Also update master so target declarations match.
+    fs::write(
+        repo.root.join(".arc/gates.toml"),
+        concat!(
+            "[gates.all_events]\n",
+            "command = \"true\"\n\n",
+            "[gates.integ_only]\n",
+            "events = [\"integration\"]\n",
+            "command = \"true\"\n\n",
+            "[gates.pub_only]\n",
+            "events = [\"publication\"]\n",
+            "command = \"true\"\n",
+        ),
+    )
+    .unwrap();
+    git(&repo.root, &["add", ".arc/gates.toml"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "chore: simplify gates on master"],
+    );
+    stdout(repo.arc(&wt).args(["snapshot", &change_id]));
+
+    // Run publication gates once at head.
+    repo.arc(&wt)
+        .args(["verify", &change_id, "--all", "--event", "publication"])
+        .assert()
+        .success();
+    let _ = fs::remove_file(&prep_poison);
+    let after_pub_events = event_count(&repo, &change_id);
+
+    // Dry-run now sees reuse for publication gates, and forced-rerun with --rerun!
+    let reuse_preview = json_stdout(repo.arc(&wt).args([
+        "verify",
+        &change_id,
+        "--all",
+        "--event",
+        "publication",
+        "--dry-run",
+        "--json",
+    ]));
+    assert_eq!(reuse_preview["gates"][0]["disposition"], "reuse");
+    assert_eq!(reuse_preview["gates"][0]["reuse_kind"], "exact-tree");
+    assert!(reuse_preview["gates"][0]["reused_event_id"].is_string());
+    assert_eq!(reuse_preview["gates"][1]["disposition"], "reuse");
+
+    let rerun_preview = json_stdout(repo.arc(&wt).args([
+        "verify",
+        &change_id,
+        "--all",
+        "--event",
+        "publication",
+        "--rerun",
+        "--dry-run",
+        "--json",
+    ]));
+    assert_eq!(rerun_preview["rerun"], true);
+    assert_eq!(rerun_preview["gates"][0]["disposition"], "forced-rerun");
+    assert!(rerun_preview["gates"][0]["reused_event_id"].is_string());
+    assert_eq!(rerun_preview["gates"][1]["disposition"], "forced-rerun");
+    assert!(!prep_poison.exists());
+    assert_eq!(event_count(&repo, &change_id), after_pub_events);
+
+    // 4. --against prospective merged tree and target movement.
+    repo.arc(&wt)
+        .args(["verify", &change_id, "--against", "master"])
+        .assert()
+        .success();
+    let _ = fs::remove_file(&prep_poison);
+    let after_against_events = event_count(&repo, &change_id);
+
+    let against_reuse = json_stdout(repo.arc(&wt).args([
+        "verify",
+        &change_id,
+        "--against",
+        "master",
+        "--dry-run",
+        "--json",
+    ]));
+    assert_eq!(against_reuse["selector"], "against");
+    assert_eq!(against_reuse["evaluated_tree_kind"], "merged-tree");
+    assert!(against_reuse["evaluated_revision"].is_null());
+    let tree_before_move = against_reuse["evaluated_tree"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(against_reuse["gates"][0]["disposition"], "reuse");
+    assert_eq!(against_reuse["gates"][1]["disposition"], "reuse");
+
+    // Advance master with a non-conflicting commit -> merged tree changes -> execute!
+    repo.commit(
+        &repo.root,
+        "target_moved.txt",
+        "moved\n",
+        "feat: advance target",
+    );
+    let against_moved = json_stdout(repo.arc(&wt).args([
+        "verify",
+        &change_id,
+        "--against",
+        "master",
+        "--dry-run",
+        "--json",
+    ]));
+    let tree_after_move = against_moved["evaluated_tree"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(tree_before_move, tree_after_move);
+    assert_eq!(against_moved["gates"][0]["disposition"], "execute");
+    assert_eq!(against_moved["gates"][1]["disposition"], "execute");
+    assert!(!prep_poison.exists());
+    assert_eq!(event_count(&repo, &change_id), after_against_events);
+}
+
+#[test]
+fn baseline_probe_pass_explains_non_discrimination_and_withdraw_command() {
+    let repo = Repo::new();
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "probe-baseline-pass",
+        "--no-worktree",
+    ])));
+    let base_rev = repo.head(&repo.root);
+    stdout(repo.arc(&repo.root).args([
+        "brief",
+        &change_id,
+        "--body",
+        "Test baseline pass UX\n",
+        "--base",
+        &base_rev,
+        "--probe",
+        "lint=true",
+    ]));
+    repo.commit(&repo.root, "work.txt", "work\n", "feat: add work");
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+
+    let baseline = repo
+        .arc(&repo.root)
+        .args([
+            "verify",
+            &change_id,
+            "--probe",
+            "lint",
+            "--probe-phase",
+            "baseline",
+        ])
+        .output()
+        .unwrap();
+    assert!(!baseline.status.success());
+    let baseline_stdout = String::from_utf8_lossy(&baseline.stdout);
+    assert!(
+        baseline_stdout.contains("baseline passed"),
+        "{baseline_stdout}"
+    );
+    assert!(
+        baseline_stdout.contains("cannot discriminate"),
+        "{baseline_stdout}"
+    );
+    assert!(
+        baseline_stdout.contains("arc verify --command"),
+        "{baseline_stdout}"
+    );
+    assert!(
+        baseline_stdout.contains(&format!(
+            "arc brief {change_id} --withdraw-probe lint --cause-note <reason>"
+        )),
+        "{baseline_stdout}"
+    );
+
+    // Run final pass too and approve the patchset so the only blocker is the passing baseline probe.
+    repo.arc(&repo.root)
+        .args(["verify", &change_id, "--probe", "lint"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "--actor",
+            "reviewer",
+            "review",
+            &change_id,
+            "--verdict",
+            "approved",
+        ])
+        .assert()
+        .success();
+
+    let check = repo
+        .arc(&repo.root)
+        .args(["check", &change_id])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(12));
+    let check_text = String::from_utf8_lossy(&check.stdout);
+    assert!(check_text.contains("baseline passed"), "{check_text}");
+    assert!(check_text.contains("cannot discriminate"), "{check_text}");
+    assert!(check_text.contains("arc verify --command"), "{check_text}");
+    assert!(
+        check_text.contains(&format!(
+            "arc brief {change_id} --withdraw-probe lint --cause-note <reason>"
+        )),
+        "{check_text}"
+    );
+
+    let show = stdout(repo.arc(&repo.root).args(["show", &change_id]));
+    assert!(show.contains("baseline passed"), "{show}");
+    assert!(show.contains("arc verify --command"), "{show}");
+    assert!(
+        show.contains(&format!(
+            "arc brief {change_id} --withdraw-probe lint --cause-note <reason>"
+        )),
+        "{show}"
     );
 }

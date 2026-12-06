@@ -1299,10 +1299,15 @@ RUN A CHANGE
   `--thread`, and each `--journal-ref` — so an input it refuses leaves the
   claim's stage and its clock as they were.
 
-  A profile with no declared gate runs none: `done` still snapshots and
-  prints the check state, saying plainly that no gate is declared rather
-  than reporting a pass, and `verify --all` and `verify --against` still
-  refuse because there is nothing to run.
+  A profile with no declared gate runs none: `done`, `verify --all`, and
+  `verify --against` exit 0 without appending evidence or preparing
+  worktrees, saying plainly that no gate is declared (pointing callers to
+  `arc verify --command <cmd>` for ad hoc verification); `verify --gate`
+  still refuses undeclared gates and `arc land` keeps its empty-gate refusal.
+  `arc verify --dry-run` (and `--json` for `arc-verify-preview/1`) previews
+  the exact repository, change, profile, event, evaluated revision/tree,
+  selected gates, and reuse vs. execute/forced-rerun disposition without
+  running gates, preparation, or writing receipts.
 
   While a change declares `iterating`, `check` reports `iterating` and
   suppresses `no-valid-approval`; every other blocker still applies.
@@ -1329,7 +1334,12 @@ RUN A CHANGE
   at the patchset's head. Both runs must name that brief and probe; the newest
   run for each phase at its required revision decides. A brief with no base,
   or with a base equal to the patchset head, cannot discharge a probe. The pair
-  proves discrimination, not relevance.
+  proves discrimination, not relevance. Standing regression suites (`lint`,
+  `make test`, full test suites) already pass at base and must not be bound as
+  probes — declare them in `.arc/gates.toml` or run them via `arc verify
+  --command <cmd>`. If a baseline probe passes at base, it cannot discriminate
+  the change; withdraw it with `arc brief <change> --withdraw-probe <name>
+  --cause-note <reason>`.
 
   Executed baseline probes run at the brief's recorded base. If the invoking
   checkout's HEAD differs, arc creates a detached scratch checkout under
@@ -1360,12 +1370,12 @@ RUN A CHANGE
   removes named probes and keeps the others. Unknown withdrawals, duplicate
   declarations, and declaring and withdrawing the same name are refused.
   These flags are mutually exclusive with `--probes-json`.
-  Probe edits without `--body-file` or `--scaffold` require a preceding brief
-  and preserve its body, title, plan reference, slice, captured plan provenance,
-  mandatory reads, scaffold metadata (`scaffold`, `required_sections`,
-  `siblings_mode`), and parsed `siblings` entries. Explicit title, plan, or
-  read inputs replace those fields. A body or scaffold records a replacement
-  contract.
+  Probe edits without `--body`, `--body-file`, or `--scaffold` require a
+  preceding brief and preserve its body, title, plan reference, slice, captured
+  plan provenance, mandatory reads, scaffold metadata (`scaffold`,
+  `required_sections`, `siblings_mode`), and parsed `siblings` entries. Explicit
+  title, plan, or read inputs replace those fields. A body or scaffold records a
+  replacement contract.
 
   A brief scaffold (`.arc/templates/<name>.md` or a built-in: `sol-low`,
   `sol-high`, `reviewer`, `bounded`, `discussion`, `feedback`) may open with
@@ -7653,6 +7663,7 @@ SCHEMAS
     `arc-import/1`                   arc import --json
     `arc-integration-plan/1`         arc integrate --dry-run --json
     `arc-landing-plan/1`             arc land --dry-run --json
+    `arc-verify-preview/1`           arc verify --dry-run --json
     `arc-check-timings/1`            optional gate timings file; guide gate-costs
     `arc-gate-delta/1`               gate selector stdin
     `arc-gate-selection/1`           gate selector stdout

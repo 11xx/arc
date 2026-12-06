@@ -116,12 +116,20 @@ pub fn gate_line(gate: &GateStatus) -> String {
             inheritance_suffix(gate),
             discrimination_suffix(gate)
         ),
-        Some(reason) => format!(
-            "{} (not green at {}: {reason}){}",
-            gate.result,
-            gate_scope(gate),
-            inheritance_suffix(gate)
-        ),
+        Some(reason) => {
+            let head_note = gate
+                .branch_head_evidence
+                .as_ref()
+                .filter(|ev| ev.green)
+                .map(|ev| format!("; passed at branch-head tree {}", short_revision(&ev.tree)))
+                .unwrap_or_default();
+            format!(
+                "{} (not green at {}: {reason}{head_note}){}",
+                gate.result,
+                gate_scope(gate),
+                inheritance_suffix(gate)
+            )
+        }
     };
     let base = gate
         .base_pass
@@ -942,15 +950,16 @@ pub fn markdown(
     if !report.gates.is_empty() {
         let _ = writeln!(w, "\n## Gates\n");
         for g in &report.gates {
+            let scope = gate_scope(g);
             let _ = writeln!(
                 w,
-                "- {}: `{}` — {}{}{}{}",
+                "- {}: `{}` — {} at {scope}{}{}{}",
                 g.name,
                 g.command,
                 if g.green_at_head {
-                    "green at head"
+                    "green"
                 } else {
-                    "NOT green at head"
+                    "NOT green"
                 },
                 if g.attested {
                     " (attested)"
@@ -964,6 +973,20 @@ pub fn markdown(
                 discrimination_suffix(g),
                 gate_declaration_suffix(g)
             );
+            if !g.green_at_head {
+                if let Some(head_ev) = g.branch_head_evidence.as_ref().filter(|ev| ev.green) {
+                    if let Some(merged) = g.evaluated_tree.as_deref() {
+                        let _ = writeln!(
+                            w,
+                            "  - passed at branch-head tree {} ({} at {}); prospective merged tree {} requires verification",
+                            short_revision(&head_ev.tree),
+                            head_ev.event_id,
+                            short_revision(&head_ev.revision),
+                            short_revision(merged),
+                        );
+                    }
+                }
+            }
             if let Some(batch) = &g.timing.concurrent_batch {
                 let _ = writeln!(
                     w,
@@ -1081,6 +1104,20 @@ pub fn markdown(
                     "NOT discriminating at head"
                 }
             );
+            if !probe.discriminating_at_head
+                && !probe.undischargeable
+                && probe.baseline_result == "pass"
+                && !matches!(
+                    probe.baseline_timeout_failure,
+                    Some(crate::status::ProbeTimeoutFailure::TimedOut)
+                )
+            {
+                let _ = writeln!(
+                    w,
+                    "  - {}",
+                    probe_blocker_line(&state.change_id, probe, false)
+                );
+            }
         }
         let _ = writeln!(
             w,
@@ -1810,17 +1847,39 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                 );
             }
             Blocker::MergedTreeUnevaluated => {
+                let merged_short = report
+                    .merged_tree
+                    .as_deref()
+                    .map(short_revision)
+                    .unwrap_or("unknown");
                 let _ = writeln!(
                     out,
-                    "  - merging into {} would ship tree {}, which no required gate has run \
-                     against",
-                    state.target_branch,
-                    report
-                        .merged_tree
-                        .as_deref()
-                        .map(short_revision)
-                        .unwrap_or("unknown")
+                    "  - merging into {} would ship prospective merged tree {merged_short}, which \
+                     no required gate has run against",
+                    state.target_branch
                 );
+                if let Some(head_tree) = report.head_tree.as_deref() {
+                    let passed_at_head: Vec<&str> = report
+                        .gates
+                        .iter()
+                        .filter(|gate| {
+                            gate.branch_head_evidence
+                                .as_ref()
+                                .is_some_and(|ev| ev.green)
+                        })
+                        .map(|gate| gate.name.as_str())
+                        .collect();
+                    if !passed_at_head.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "  - branch-head tree {} passed ({}), but {} moved so prospective \
+                             merged tree {merged_short} still needs verification",
+                            short_revision(head_tree),
+                            passed_at_head.join(", "),
+                            state.target_branch
+                        );
+                    }
+                }
                 let _ = writeln!(
                     out,
                     "  - evaluate that merge with `arc verify --against {}`",
@@ -1898,9 +1957,21 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                     let _ = writeln!(out, "  {error}");
                 }
                 for gate in report.gates.iter().filter(|gate| !gate.green_at_head) {
+                    let head_note = gate
+                        .branch_head_evidence
+                        .as_ref()
+                        .filter(|ev| ev.green)
+                        .map(|ev| {
+                            format!(
+                                " (passed at branch-head tree {}, {})",
+                                short_revision(&ev.tree),
+                                ev.event_id
+                            )
+                        })
+                        .unwrap_or_default();
                     let _ = writeln!(
                         out,
-                        "  - Gate `{}` is not green at {}: {}{}",
+                        "  - Gate `{}` is not green at {}: {}{head_note}{}",
                         gate.name,
                         gate_scope(gate),
                         gate.not_green_reason().unwrap_or_default(),
@@ -1929,7 +2000,11 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                         );
                         continue;
                     }
-                    let _ = writeln!(out, "  - {}", probe_blocker_line(probe, true));
+                    let _ = writeln!(
+                        out,
+                        "  - {}",
+                        probe_blocker_line(&state.change_id, probe, true)
+                    );
                 }
             }
             Blocker::SiblingsUnchanged => {
@@ -2074,6 +2149,16 @@ pub fn next_step(report: &StatusReport) -> String {
         ("verify_against", target) => format!("arc verify {change} --against {target}"),
         ("run_probe", name) => match report.probes.iter().find(|probe| probe.name == name) {
             Some(probe) if probe.undischargeable => undischargeable_probe_step(report, probe),
+            Some(probe)
+                if probe.baseline_result == "pass" && probe.baseline_timeout_failure.is_none() =>
+            {
+                format!(
+                    "probe `{name}` passed at base {} (cannot discriminate; standing regression \
+                     suites belong in `arc verify --command` or `.arc/gates.toml`): \
+                     arc brief {change} --withdraw-probe {name} --cause-note <reason>",
+                    probe.baseline_revision
+                )
+            }
             Some(probe)
                 if probe.baseline_result != "fail"
                     || probe.baseline_timeout_failure.is_some()
@@ -2270,14 +2355,38 @@ pub fn gates_owed(report: &StatusReport) -> String {
         .filter(|gate| !gate.green_at_head)
         .collect();
     if owed.is_empty() {
-        let _ = writeln!(out, "gates: every required gate is green at head");
+        if let Some(tree) = report
+            .gates
+            .first()
+            .and_then(|gate| gate.evaluated_tree.as_deref())
+        {
+            let _ = writeln!(
+                out,
+                "gates: every required gate is green at merged tree {}",
+                short_revision(tree)
+            );
+        } else {
+            let _ = writeln!(out, "gates: every required gate is green at head");
+        }
         return out;
     }
     let _ = writeln!(out, "gates owed:");
     for gate in owed {
+        let head_note = gate
+            .branch_head_evidence
+            .as_ref()
+            .filter(|ev| ev.green)
+            .map(|ev| {
+                format!(
+                    " (passed at branch-head tree {}, {})",
+                    short_revision(&ev.tree),
+                    ev.event_id
+                )
+            })
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "  - `{}` at {}: {}{}",
+            "  - `{}` at {}: {}{head_note}{}",
             gate.name,
             gate_scope(gate),
             gate.not_green_reason().unwrap_or_default(),
@@ -2753,7 +2862,11 @@ fn probe_timeout_blocker_reason(
     }
 }
 
-fn probe_blocker_line(probe: &crate::status::ProbeStatus, capitalized: bool) -> String {
+fn probe_blocker_line(
+    change_id: &str,
+    probe: &crate::status::ProbeStatus,
+    capitalized: bool,
+) -> String {
     let label = if capitalized { "Probe" } else { "probe" };
     let baseline_killed = matches!(
         probe.baseline_timeout_failure,
@@ -2788,6 +2901,23 @@ fn probe_blocker_line(probe: &crate::status::ProbeStatus, capitalized: bool) -> 
         {
             specific_issues.push(reason);
         }
+    }
+    if probe.baseline_result == "pass" && !baseline_killed {
+        let mut parts = vec![format!(
+            "baseline passed at `{}` (cannot discriminate this change; standing regression \
+             suites belong in `arc verify --command` or `.arc/gates.toml`; withdraw with \
+             `arc brief {change_id} --withdraw-probe {} --cause-note <reason>`)",
+            probe.baseline_revision, probe.name
+        )];
+        if probe.final_result != "pass" && !final_killed {
+            parts.push(format!(
+                "needs {} at `{}`",
+                if capitalized { "Pass" } else { "pass" },
+                probe.final_revision
+            ));
+        }
+        parts.extend(specific_issues);
+        return format!("{label} `{}`: {}", probe.name, parts.join("; "));
     }
     if specific_issues.is_empty() {
         return format!(
@@ -3758,15 +3888,45 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
             state.target_branch
         ),
     );
+    let merged_tree_detail = {
+        let merged_short = report
+            .merged_tree
+            .as_deref()
+            .map(short_revision)
+            .unwrap_or("unknown");
+        let mut detail = format!(
+            "no required gate has run against prospective merged tree {merged_short} (merging into \
+             `{}`); run `arc verify --against {}`",
+            state.target_branch, state.target_branch
+        );
+        if let Some(head_tree) = report.head_tree.as_deref() {
+            let passed_at_head: Vec<&str> = report
+                .gates
+                .iter()
+                .filter(|gate| {
+                    gate.branch_head_evidence
+                        .as_ref()
+                        .is_some_and(|ev| ev.green)
+                })
+                .map(|gate| gate.name.as_str())
+                .collect();
+            if !passed_at_head.is_empty() {
+                detail.push_str(&format!(
+                    "\nbranch-head tree {} passed ({}), but `{}` moved so prospective merged tree \
+                     {merged_short} still needs verification",
+                    short_revision(head_tree),
+                    passed_at_head.join(", "),
+                    state.target_branch
+                ));
+            }
+        }
+        detail
+    };
     condition(
         &mut out,
         Blocker::MergedTreeUnevaluated,
         "merged tree evaluated",
-        format!(
-            "no required gate has run against the tree merging into `{}` would ship; \
-             run `arc verify --against {}`",
-            state.target_branch, state.target_branch
-        ),
+        merged_tree_detail,
     );
     condition(
         &mut out,
@@ -3836,8 +3996,20 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
             .iter()
             .filter(|gate| !gate.green_at_head)
             .map(|gate| {
+                let head_note = gate
+                    .branch_head_evidence
+                    .as_ref()
+                    .filter(|ev| ev.green)
+                    .map(|ev| {
+                        format!(
+                            " (passed at branch-head tree {}, {})",
+                            short_revision(&ev.tree),
+                            ev.event_id
+                        )
+                    })
+                    .unwrap_or_default();
                 format!(
-                    "gate `{}` is not green at {}: {}{}",
+                    "gate `{}` is not green at {}: {}{head_note}{}",
                     gate.name,
                     gate_scope(gate),
                     gate.not_green_reason().unwrap_or_default(),
@@ -3876,7 +4048,7 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
                         undischargeable_reason(probe)
                     );
                 }
-                probe_blocker_line(probe, false)
+                probe_blocker_line(&state.change_id, probe, false)
             })
             .collect::<Vec<_>>()
             .join("\n"),

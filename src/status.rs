@@ -56,6 +56,18 @@ pub enum Discrimination {
     Undiscriminated,
 }
 
+/// Passing gate evidence at the branch head's own tree when readiness is
+/// evaluating a different prospective merged tree because the target moved.
+/// Additive in `arc-status/27` and `arc-check/4`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchHeadEvidence {
+    pub tree: String,
+    pub revision: String,
+    pub event_id: String,
+    pub result: String,
+    pub green: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct GateStatus {
     #[serde(skip_serializing_if = "is_false")]
@@ -93,6 +105,13 @@ pub struct GateStatus {
     /// Additive in `arc-status/15`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evaluated_tree: Option<String>,
+    /// Passing evidence at the branch head's own tree when `evaluated_tree`
+    /// names a different prospective merged tree. Keeps the passed branch-head
+    /// tree unambiguous beside the required merged tree without changing
+    /// readiness or gate evidence identity. Additive in `arc-status/27` and
+    /// `arc-check/4`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_head_evidence: Option<BranchHeadEvidence>,
     /// The revision the counted evidence was recorded at, named only where it
     /// is not the current head. A gate answers for content, so a run against
     /// another commit holding the tree being evaluated answers for this one;
@@ -1826,6 +1845,12 @@ pub struct StatusReport {
     #[serde(skip)]
     pub observed_target_head: Option<String>,
     pub needs_rebase: bool,
+    /// The tree of `current_head`, when a live repository checkout resolved it.
+    /// Alongside `merged_tree`, this distinguishes branch-head content from a
+    /// prospective merged tree when the target moved. Additive in
+    /// `arc-status/27`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_tree: Option<String>,
     /// The tree a merge into the target would ship, which is what the required
     /// gates have to answer for. It is the head's own tree while the change is
     /// rebased, and content neither branch committed once it is behind. `None`
@@ -3311,6 +3336,42 @@ fn build_report(
         let budget =
             gate.budget_judgement(evidence.map(|e| &e.timing).unwrap_or(&Default::default()));
         let budget_ok = budget.accepted();
+        let branch_head_evidence =
+            evaluated_tree
+                .as_ref()
+                .zip(head_tree.as_deref())
+                .and_then(|(_, branch_head_tree)| {
+                    let matches_head = |entry: &state::VerificationEntry| {
+                        crate::state::verification_event(state, entry)
+                            == crate::model::GateEvent::Integration
+                            && entry
+                                .base_pass
+                                .as_ref()
+                                .is_none_or(|base| base.target == state.target_branch)
+                            && (gate.binds != crate::gates::Binding::Commit
+                                || (entry.against_target.is_none()
+                                    && current_head.as_deref() == Some(entry.revision.as_str())))
+                            && entry.bypass.is_none()
+                            && matches_declaration(entry, gate)
+                            && (gate.environment.is_none() || entry.environment.is_some())
+                            && entry.green_at_head(state.eligible_dirty_tree_waiver())
+                            && gate.budget_judgement(&entry.timing).accepted()
+                    };
+                    state
+                        .gate_evidence_at_tree_matching(
+                            name,
+                            branch_head_tree,
+                            &resolve_tree,
+                            matches_head,
+                        )
+                        .map(|entry| BranchHeadEvidence {
+                            tree: branch_head_tree.to_string(),
+                            revision: entry.revision.clone(),
+                            event_id: entry.event_id.clone(),
+                            result: verification_result_label(Some(entry.result)),
+                            green: true,
+                        })
+                });
         gate_statuses.push(GateStatus {
             batch_acceptance_missing: evidence.is_some_and(|entry| {
                 !crate::gate_concurrency::accepted_here(
@@ -3327,6 +3388,7 @@ fn build_report(
             command: gate.command.clone(),
             declared_by: gate.declared_by.clone(),
             evaluated_tree: evaluated_tree.clone(),
+            branch_head_evidence,
             inherited_from: evidence
                 .map(|e| {
                     if e.bypass.is_some() {
@@ -3896,6 +3958,7 @@ fn build_report(
         current_head,
         observed_target_head: None,
         needs_rebase,
+        head_tree,
         merged_tree,
         latest_patchset,
         review_subject,
