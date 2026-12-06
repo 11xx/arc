@@ -4370,3 +4370,124 @@ fn cross_repo_land_partial_failure_prints_recovery_report_and_recovers() {
         "integrated"
     );
 }
+
+/// Claim: composed `arc land` refuses with exit 24 when a member touches an
+/// enforced excluded sibling, and refuses with exit 3 when a member's
+/// final-round fixing commit is disqualified by touching a newly entered
+/// `[danger]` path.
+#[test]
+fn composed_landing_respects_siblings_excluded_and_final_round_disqualifiers() {
+    // (a) Enforced excluded sibling refuses `arc land` with exit 24.
+    let repo = Repo::new();
+    fs::write(repo.root.join("ok.txt"), "ok\n").unwrap();
+    fs::write(repo.root.join("stable.txt"), "stable\n").unwrap();
+    git(&repo.root, &["add", "ok.txt", "stable.txt"]);
+    git(&repo.root, &["commit", "-m", "chore: seed land siblings"]);
+
+    let change = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "land-excl",
+        "--no-worktree",
+    ])));
+    let brief = "\
+## Ledger
+Composed landing exit 24 check.
+
+## Siblings
+```siblings
+changed ok.txt
+unaffected stable.txt -- do not touch
+```
+
+## Scope
+Edit ok.txt.
+
+## Out of scope
+stable.txt.
+
+## Acceptance
+Composed land refuses with exit 24 when stable.txt is touched.
+";
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &change,
+                "--scaffold",
+                "bounded",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(brief),
+    );
+    fs::write(repo.root.join("ok.txt"), "ok edited\n").unwrap();
+    fs::write(repo.root.join("stable.txt"), "touched\n").unwrap();
+    git(&repo.root, &["add", "ok.txt", "stable.txt"]);
+    git(&repo.root, &["commit", "-m", "feat: touch excluded"]);
+    stdout(repo.arc(&repo.root).args(["snapshot", &change]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change, "--verdict", "approved"]),
+    );
+    repo.arc(&repo.root)
+        .args(["land", &change])
+        .assert()
+        .code(24);
+
+    // (b) Final-round fixing commit touching a newly entered [danger] path refuses `arc land` with exit 3.
+    let repo2 = Repo::new();
+    fs::create_dir_all(repo2.root.join(".arc")).unwrap();
+    fs::create_dir_all(repo2.root.join("danger")).unwrap();
+    fs::write(
+        repo2.root.join(".arc/policy.toml"),
+        "[review]\nrounds = 1\n\n[danger]\npaths = [\"danger/**\"]\n",
+    )
+    .unwrap();
+    fs::write(repo2.root.join("work.txt"), "v0\n").unwrap();
+    fs::write(repo2.root.join("danger/auth.txt"), "auth\n").unwrap();
+    git(
+        &repo2.root,
+        &["add", ".arc/policy.toml", "work.txt", "danger/auth.txt"],
+    );
+    git(&repo2.root, &["commit", "-m", "chore: seed danger land"]);
+    let change2 = opened_change_id(&stdout(repo2.arc(&repo2.root).args([
+        "begin",
+        "land-danger-fix",
+        "--no-worktree",
+    ])));
+    repo2.commit(&repo2.root, "work.txt", "v1\n", "feat: safe edit");
+    stdout(repo2.arc(&repo2.root).args(["snapshot", &change2]));
+    let review = stdout(
+        repo2
+            .arc(&repo2.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &change2,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Fix","severity":"major","blocking":true}]"#),
+    );
+    let finding = review
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+    fs::write(repo2.root.join("work.txt"), "v2\n").unwrap();
+    fs::write(repo2.root.join("danger/auth.txt"), "auth touched\n").unwrap();
+    git(&repo2.root, &["add", "work.txt", "danger/auth.txt"]);
+    git(&repo2.root, &["commit", "-m", "fix: enter danger path"]);
+    stdout(repo2.arc(&repo2.root).args([
+        "resolve", &change2, finding, "--status", "resolved", "--commit", "HEAD",
+    ]));
+    stdout(repo2.arc(&repo2.root).args(["snapshot", &change2]));
+    repo2
+        .arc(&repo2.root)
+        .args(["land", &change2])
+        .assert()
+        .code(3);
+}

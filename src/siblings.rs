@@ -25,7 +25,6 @@ pub enum ExcludedTouched {
 }
 
 impl ExcludedTouched {
-    #[allow(dead_code)]
     pub fn path(&self) -> &str {
         match self {
             Self::Unaffected { path, .. } | Self::Deferred { path, .. } => path,
@@ -51,8 +50,18 @@ impl ExcludedTouched {
 /// patchset's own diff (`merge_base(patchset.base, patchset.head)..patchset.head`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SiblingsStatus {
-    /// True when the bound brief's scaffold declared `siblings = "enforce"`.
+    /// True when the bound brief's scaffold declared `siblings = "enforce"`, or
+    /// when an earlier unwaived enforced exclusion remains active on this change.
     pub enforced: bool,
+    /// Whether `missing_changed` / evaluation errors on the bound brief block
+    /// readiness under `Blocker::SiblingsUnchanged` (exit 22).
+    #[serde(skip)]
+    pub missing_changed_enforced: bool,
+    /// Whether `excluded_touched` (or an evaluation error on a carried-over
+    /// enforced exclusion) blocks readiness under `Blocker::SiblingsExcluded`
+    /// (exit 24).
+    #[serde(skip)]
+    pub excluded_enforced: bool,
     /// Declared `changed` paths not matched by any touched path classified as
     /// `changed` in the patchset's own diff, in declaration order and deduplicated.
     pub missing_changed: Vec<String>,
@@ -71,15 +80,33 @@ pub struct SiblingsStatus {
     /// Present when an enforced `siblings` contract could not be evaluated
     /// (for example, a git merge-base or diff failure, or a pre-BP3 enforcing
     /// brief lacking a valid `siblings` block). Blocks readiness under
-    /// `Blocker::SiblingsUnchanged`.
+    /// `Blocker::SiblingsUnchanged` (or `Blocker::SiblingsExcluded` when only
+    /// carried-over enforced exclusions apply).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 impl SiblingsStatus {
+    /// Whether declared `changed` siblings are enforced on the bound brief.
+    pub fn enforces_missing_changed(&self) -> bool {
+        self.missing_changed_enforced
+    }
+
+    /// Whether touched excluded (`unaffected` or `deferred`) paths are enforced.
+    pub fn enforces_excluded(&self) -> bool {
+        self.excluded_enforced
+    }
+
     /// Whether this status blocks readiness under `Blocker::SiblingsUnchanged`.
     pub fn blocks(&self) -> bool {
-        self.enforced && (!self.missing_changed.is_empty() || self.error.is_some())
+        self.missing_changed_enforced && (!self.missing_changed.is_empty() || self.error.is_some())
+    }
+
+    /// Whether this status blocks readiness under `Blocker::SiblingsExcluded`.
+    pub fn blocks_excluded(&self) -> bool {
+        self.excluded_enforced
+            && (!self.excluded_touched.is_empty()
+                || (!self.missing_changed_enforced && self.error.is_some()))
     }
 }
 
@@ -845,25 +872,9 @@ enum ResolvedRule<'a> {
     Deferred { target: &'a str },
 }
 
-/// Evaluate declared `siblings` entries against the raw touched Git paths of
-/// the current patchset's own diff (`merge_base(base, head)..head`).
-///
-/// Each touched path is classified by its longest matching declared prefix.
-/// Exact-path contradictions on legacy recorded briefs resolve as `changed`
-/// (avoiding retroactive blocking) and are reported in `conflicts`.
-pub(crate) fn evaluate(
-    entries: &[SiblingEntry],
-    enforced: bool,
-    touched_paths: &[Vec<u8>],
-) -> SiblingsStatus {
-    let mut declared_changed: Vec<&str> = Vec::new();
+fn resolve_rules(entries: &[SiblingEntry]) -> (BTreeMap<&str, ResolvedRule<'_>>, Vec<String>) {
     let mut by_path: BTreeMap<&str, Vec<&SiblingEntry>> = BTreeMap::new();
     for entry in entries {
-        if let SiblingEntry::Changed { path } = entry {
-            if !declared_changed.contains(&path.as_str()) {
-                declared_changed.push(path.as_str());
-            }
-        }
         by_path.entry(entry.path()).or_default().push(entry);
     }
 
@@ -889,6 +900,80 @@ pub(crate) fn evaluate(
         };
         rules.insert(path, rule);
     }
+    (rules, conflicts)
+}
+
+/// Report whether `entries` yields at least one effective `unaffected` or
+/// `deferred` rule after resolving legacy exact-path contradictions.
+pub(crate) fn has_exclusions(entries: &[SiblingEntry]) -> bool {
+    let (rules, _) = resolve_rules(entries);
+    rules.values().any(|rule| {
+        matches!(
+            rule,
+            ResolvedRule::Unaffected { .. } | ResolvedRule::Deferred { .. }
+        )
+    })
+}
+
+/// Classify `touched_paths` against `entries` by longest matching prefix and
+/// return every path whose winning rule is `unaffected` or `deferred`.
+pub(crate) fn classify_excluded(
+    entries: &[SiblingEntry],
+    touched_paths: &[Vec<u8>],
+) -> BTreeMap<String, ExcludedTouched> {
+    let (rules, _) = resolve_rules(entries);
+    let mut excluded_by_path: BTreeMap<String, ExcludedTouched> = BTreeMap::new();
+    for touched in touched_paths {
+        let best = rules
+            .iter()
+            .filter(|(declared, _)| path_matches_bytes(declared, touched))
+            .max_by_key(|(declared, _)| declared.len());
+        match best {
+            Some((_, ResolvedRule::Unaffected { reason })) => {
+                let path = String::from_utf8_lossy(touched).into_owned();
+                excluded_by_path.entry(path.clone()).or_insert_with(|| {
+                    ExcludedTouched::Unaffected {
+                        path,
+                        reason: (*reason).to_string(),
+                    }
+                });
+            }
+            Some((_, ResolvedRule::Deferred { target })) => {
+                let path = String::from_utf8_lossy(touched).into_owned();
+                excluded_by_path
+                    .entry(path.clone())
+                    .or_insert_with(|| ExcludedTouched::Deferred {
+                        path,
+                        target: (*target).to_string(),
+                    });
+            }
+            Some((_, ResolvedRule::Changed)) | None => {}
+        }
+    }
+    excluded_by_path
+}
+
+/// Evaluate declared `siblings` entries against the raw touched Git paths of
+/// the current patchset's own diff (`merge_base(base, head)..head`).
+///
+/// Each touched path is classified by its longest matching declared prefix.
+/// Exact-path contradictions on legacy recorded briefs resolve as `changed`
+/// (avoiding retroactive blocking) and are reported in `conflicts`.
+pub(crate) fn evaluate(
+    entries: &[SiblingEntry],
+    enforced: bool,
+    touched_paths: &[Vec<u8>],
+) -> SiblingsStatus {
+    let mut declared_changed: Vec<&str> = Vec::new();
+    for entry in entries {
+        if let SiblingEntry::Changed { path } = entry {
+            if !declared_changed.contains(&path.as_str()) {
+                declared_changed.push(path.as_str());
+            }
+        }
+    }
+
+    let (rules, conflicts) = resolve_rules(entries);
 
     let mut changed_touched: Vec<&[u8]> = Vec::new();
     let mut excluded_by_path: BTreeMap<String, ExcludedTouched> = BTreeMap::new();
@@ -939,6 +1024,8 @@ pub(crate) fn evaluate(
 
     SiblingsStatus {
         enforced,
+        missing_changed_enforced: enforced,
+        excluded_enforced: enforced,
         missing_changed,
         excluded_touched: excluded_by_path.into_values().collect(),
         undeclared_scope: undeclared_set.into_iter().collect(),

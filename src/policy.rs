@@ -240,6 +240,13 @@ impl Danger {
         self.paths.iter().any(|pattern| glob_match(pattern, path))
     }
 
+    /// Whether a raw Git path matches any declared dangerous pattern.
+    pub fn is_dangerous_bytes(&self, path: &[u8]) -> bool {
+        self.paths
+            .iter()
+            .any(|pattern| glob_match_bytes(pattern, path))
+    }
+
     /// Declared patterns every one of `changed` is checked against, returning
     /// the paths that matched. Empty means the change touched nothing the
     /// project called dangerous.
@@ -262,12 +269,16 @@ impl Danger {
 /// Minimal path glob: `**` spans separators, `*` stops at one, everything
 /// else is literal. A trailing `/` matches everything beneath a directory.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
+    glob_match_bytes(pattern, path.as_bytes())
+}
+
+fn glob_match_bytes(pattern: &str, path: &[u8]) -> bool {
     // A trailing `/` names a subtree, which is `/**` — spelled out rather than
     // matched by prefix so wildcards keep working ahead of it.
     if let Some(prefix) = pattern.strip_suffix('/') {
-        return matches_from(format!("{prefix}/**").as_bytes(), path.as_bytes());
+        return matches_from(format!("{prefix}/**").as_bytes(), path);
     }
-    matches_from(pattern.as_bytes(), path.as_bytes())
+    matches_from(pattern.as_bytes(), path)
 }
 
 fn matches_from(pattern: &[u8], path: &[u8]) -> bool {

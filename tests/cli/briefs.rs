@@ -2785,8 +2785,9 @@ Verified cleanly.
 /// classification, so rebasing past an upstream commit touching an `unaffected`
 /// path reports zero `excluded_touched` and zero upstream `undeclared_scope`,
 /// whereas touching an `unaffected` or `deferred` path in the change's own commit
-/// reports it in `excluded_touched` (not `undeclared_scope`) with an advisory
-/// `excluded-scope-touched` and does not block readiness.
+/// reports it in `excluded_touched` (not `undeclared_scope`), blocks readiness
+/// with exit 24 (`siblings-excluded`) when enforced, and emits an advisory
+/// `excluded-scope-touched` without blocking when advisory.
 #[test]
 fn siblings_own_diff_ignores_upstream_rebase_and_splits_excluded_touched() {
     let repo = Repo::new();
@@ -2950,27 +2951,39 @@ Rebasing past upstream edits to src/stable.rs stays clean; own edits to excluded
         },
     ]);
 
-    let check2 = json_stdout(repo.arc(&repo.root).args(["check", &change_id, "--json"]));
-    assert_eq!(check2["ready"], true, "{check2}");
-    assert_eq!(check2["exit_code"], 0, "{check2}");
+    let check2_out = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(24)
+        .get_output()
+        .stdout
+        .clone();
+    let check2: serde_json::Value = serde_json::from_slice(&check2_out).unwrap();
+    assert_eq!(check2["ready"], false, "{check2}");
+    assert_eq!(check2["exit_code"], 24, "{check2}");
+    assert!(
+        check2["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["blocker"] == "siblings-excluded" && b["exit_code"] == 24),
+        "{check2}"
+    );
     assert_eq!(check2["siblings"]["missing_changed"], serde_json::json!([]));
     assert_eq!(check2["siblings"]["excluded_touched"], expected_excluded);
     assert_eq!(
         check2["siblings"]["undeclared_scope"],
         serde_json::json!(["extra.txt"])
     );
-
-    let excluded_adv = check2["advisories"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["code"] == "excluded-scope-touched")
-        .unwrap_or_else(|| panic!("expected excluded-scope-touched advisory in {check2}"));
-    let adv_detail = excluded_adv["detail"].as_str().unwrap();
-    assert!(adv_detail.contains("src/stable.rs"), "{adv_detail}");
-    assert!(adv_detail.contains("unchanged by design"), "{adv_detail}");
-    assert!(adv_detail.contains("src/later.rs"), "{adv_detail}");
-    assert!(adv_detail.contains(&expected_target), "{adv_detail}");
+    assert!(
+        !check2["advisories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["code"] == "excluded-scope-touched"),
+        "enforced exclusion should block rather than emit advisory: {check2}"
+    );
 
     let status2 = json_stdout(repo.arc(&repo.root).args(["status", &change_id]));
     assert_eq!(status2["siblings"]["excluded_touched"], expected_excluded);
@@ -2978,18 +2991,17 @@ Rebasing past upstream edits to src/stable.rs stays clean; own edits to excluded
         status2["siblings"]["undeclared_scope"],
         serde_json::json!(["extra.txt"])
     );
-    assert!(status2["advisories"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|a| a["code"] == "excluded-scope-touched"));
+    assert_eq!(
+        status2["next_action"],
+        serde_json::json!("revert_excluded_sibling:src/later.rs")
+    );
 
     let show_json = json_stdout(repo.arc(&repo.root).args(["show", &change_id, "--json"]));
     assert_eq!(show_json["siblings"]["excluded_touched"], expected_excluded);
 
     let show_text = stdout(repo.arc(&repo.root).args(["show", &change_id]));
     assert!(
-        show_text.contains("Excluded scope touched (advisory):"),
+        show_text.contains("Excluded scope touched (blocking):"),
         "{show_text}"
     );
     assert!(show_text.contains("src/stable.rs"), "{show_text}");
@@ -2997,17 +3009,75 @@ Rebasing past upstream edits to src/stable.rs stays clean; own edits to excluded
     assert!(show_text.contains("src/later.rs"), "{show_text}");
     assert!(show_text.contains(&expected_target), "{show_text}");
 
-    let explain = stdout(
+    let explain_out = repo
+        .arc(&repo.root)
+        .args(["check", &change_id, "--explain"])
+        .assert()
+        .code(24)
+        .get_output()
+        .stdout
+        .clone();
+    let explain = String::from_utf8_lossy(&explain_out);
+    assert!(explain.contains("excluded siblings untouched"), "{explain}");
+    assert!(explain.contains("src/stable.rs"), "{explain}");
+    assert!(explain.contains("src/later.rs"), "{explain}");
+    assert!(
+        explain.contains("Exit code: 24 (siblings-excluded)"),
+        "{explain}"
+    );
+
+    // (c) Advisory brief (no enforcing scaffold) touching excluded paths emits
+    // `excluded-scope-touched` advisory without blocking readiness.
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &change_id,
+                "--cause-note",
+                "switch to advisory siblings",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(brief_body),
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+    let check3 = json_stdout(repo.arc(&repo.root).args(["check", &change_id, "--json"]));
+    assert_eq!(check3["ready"], true, "{check3}");
+    assert_eq!(check3["exit_code"], 0, "{check3}");
+    assert_eq!(check3["siblings"]["enforced"], false);
+    assert_eq!(check3["siblings"]["excluded_touched"], expected_excluded);
+    let excluded_adv = check3["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["code"] == "excluded-scope-touched")
+        .unwrap_or_else(|| panic!("expected excluded-scope-touched advisory in {check3}"));
+    let adv_detail = excluded_adv["detail"].as_str().unwrap();
+    assert!(adv_detail.contains("src/stable.rs"), "{adv_detail}");
+    assert!(adv_detail.contains("unchanged by design"), "{adv_detail}");
+    assert!(adv_detail.contains("src/later.rs"), "{adv_detail}");
+    assert!(adv_detail.contains(&expected_target), "{adv_detail}");
+    let show_advisory = stdout(repo.arc(&repo.root).args(["show", &change_id]));
+    assert!(
+        show_advisory.contains("Excluded scope touched (advisory):"),
+        "{show_advisory}"
+    );
+    let explain_advisory = stdout(
         repo.arc(&repo.root)
             .args(["check", &change_id, "--explain"]),
     );
     assert!(
-        explain.contains("advisory: excluded scope touched:"),
-        "{explain}"
+        explain_advisory.contains("advisory: excluded scope touched:"),
+        "{explain_advisory}"
     );
-    assert!(explain.contains("src/stable.rs"), "{explain}");
-    assert!(explain.contains("src/later.rs"), "{explain}");
-    assert!(explain.contains("Ready to integrate (exit 0)"), "{explain}");
+    assert!(
+        explain_advisory.contains("Ready to integrate (exit 0)"),
+        "{explain_advisory}"
+    );
 }
 
 /// Claim: newly written briefs refuse exact-path directive contradictions in

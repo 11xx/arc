@@ -205,14 +205,7 @@ pub fn required_roles(payload: &Payload) -> Option<Vec<Vec<Role>>> {
             milestone_review_rounds: Some(_),
             ..
         }
-        | BriefRecorded {
-            plan_source:
-                Some(crate::model::PlanSource {
-                    review_rounds: Some(_),
-                    ..
-                }),
-            ..
-        }
+        | BriefRecorded { .. }
         | PatchsetAdded {
             replayed_identical_from: Some(_),
             ..
@@ -224,7 +217,6 @@ pub fn required_roles(payload: &Payload) -> Option<Vec<Vec<Role>>> {
         | ChangeRolesAsserted { .. }
         | MetadataUpdated { .. }
         | Message { .. }
-        | BriefRecorded { .. }
         | ChangelogRecorded { .. }
         | PatchsetAdded { .. }
         | PatchsetAttributionAmended { .. }

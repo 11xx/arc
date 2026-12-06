@@ -1448,23 +1448,30 @@ RUN A CHANGE
   `missing_changed` lists every declared `changed` path not matched by any
   touched path classified as `changed` (in declaration order, deduplicated).
   `excluded_touched` lists every touched path matched as `unaffected` or
-  `deferred` (carrying `path`, `kind`, and `reason` or `target`) and emits an
-  `excluded-scope-touched` advisory. `undeclared_scope` lists every touched
-  path matched by no declared entry (sorted, deduplicated) and is always
-  advisory. Already-recorded legacy briefs holding an exact-path contradiction
-  resolve that path as `changed` (never failing evaluation) and report
-  `conflicts` plus a `siblings-conflict` advisory. When `siblings = "enforce"`
+  `deferred` (carrying `path`, `kind`, and `reason` or `target`). `undeclared_scope`
+  lists every touched path matched by no declared entry (sorted, deduplicated)
+  and is always advisory. Already-recorded legacy briefs holding an exact-path
+  contradiction resolve that path as `changed` (never failing evaluation) and
+  report `conflicts` plus a `siblings-conflict` advisory. When `siblings = "enforce"`
   and `missing_changed` is non-empty (or the enforced block, merge base, or git
   diff cannot be evaluated), `arc check` and `arc integrate` block with exit 22
-  (`siblings-unchanged`), between 12 (`acceptance-probes-not-green`) and 23
-  (`items-unproved`). In advisory mode, untouched `changed` paths emit an
-  advisory without blocking. `arc brief --json`, `arc show --json`, `arc status`,
-  and `arc check --json` expose `siblings` when declared and omit it for briefs
-  with no `siblings` block. Historical and as-of readiness reads skip the
-  siblings check when no checkout is available to diff against. Enforcement
-  belongs to each brief version: a later version written without the enforcing
-  template drops `siblings = "enforce"`, and from v2 onward must record its
-  cause (`--caused-by` or `--cause-note`).
+  (`siblings-unchanged`), between 12 (`acceptance-probes-not-green`) and 24
+  (`siblings-excluded`). When the effective enforced contract has any
+  `excluded_touched` path, `arc check` and `arc integrate` block with exit 24
+  (`siblings-excluded`), between 22 (`siblings-unchanged`) and 23
+  (`items-unproved`). In advisory mode, untouched `changed` paths emit a
+  `siblings-unchanged` advisory and touched excluded paths emit an
+  `excluded-scope-touched` advisory without blocking. `arc brief --json`,
+  `arc show --json`, `arc status`, and `arc check --json` expose `siblings`
+  when declared and omit it for briefs with no `siblings` block (unless an
+  earlier unwaived enforced exclusion is hit or cannot be diffed). Historical
+  and as-of readiness reads skip the siblings check when no checkout is
+  available to diff against. Enforcement belongs to each brief version, and from
+  v2 onward must record its cause (`--caused-by` or `--cause-note`); however, an
+  earlier brief's `unaffected` or `deferred` exclusion remains in force across a
+  later brief that drops `enforce` or removes/relaxes that exclusion unless the
+  later brief holds waiver authority (local briefs always satisfy it; imported
+  briefs require `Role::Waiver`).
 
   Probe cost bounds are opt-in and separate from `[budget] total`. An optional
   `[probes]` table in `.arc/gates.toml` or operator policy declares default
@@ -4079,11 +4086,21 @@ FINAL REVIEW ROUND
   At or beyond the final round, the current authoritative change request
   must name at least one blocking finding at its patchset. Each blocking
   finding must be resolved or deferred. A newer snapshot can contain the
-  recorded repair commits with the same base and brief. An unrelated commit,
-  a contested judgment, an external refusal and other integration blockers
-  still require action. The request retains its verdict. The integration
-  basis records the review and triage, and integration derives
-  `findings-deferred` debt. A missing-review waiver is a separate route.
+  recorded repair commits with the same base and brief. Arc recomputes the
+  unreviewed fix range (`reviewed.head..latest.head`) directly from Git
+  (`--no-renames`, never from recorded footprints) and disqualifies
+  `reviewed_with_findings` if the fix range cannot be diffed, touches any
+  brief-excluded path (`unaffected` or `deferred` under any `siblings` mode,
+  honoring waiver-guarded exclusion persistence across briefs), or touches any
+  newly entered declared `[danger]` path absent from the reviewed patchset's own
+  diff (`merge_base(reviewed.base, reviewed.head)..reviewed.head`). When
+  disqualified, the `review-round-limit` advisory names the disqualifying paths
+  and both exits: revert the out-of-scope edit or defer the finding to a live
+  home, or take an ordinary review pass. An unrelated commit, a contested
+  judgment, an external refusal and other integration blockers still require
+  action. The request retains its verdict. The integration basis records the
+  review and triage, and integration derives `findings-deferred` debt. A
+  missing-review waiver is a separate route.
 
   The lead records a deferral with `arc resolve --status deferred --to HOME`.
   HOME names an available `[project::]series:item`, a hot open todo or
@@ -5864,13 +5881,19 @@ EXIT CODES
       patchset's own diff (`merge_base(base, head)..head`), or when the
       enforced `siblings` block, merge base, or git diff cannot be evaluated;
       in precedence it follows 12 (`acceptance-probes-not-green`) and precedes
-      23 (`items-unproved`) and 4 (`hold-active`).
+      24 (`siblings-excluded`), 23 (`items-unproved`), and 4 (`hold-active`).
+    `arc check` exits 24 (`siblings-excluded`) when the effective enforced
+      `siblings` contract (including unwaived enforced exclusions carried from
+      earlier briefs) has at least one touched `unaffected` or `deferred` path
+      in the patchset's own diff, or when carried-over enforced exclusions
+      cannot be evaluated; in precedence it follows 22 (`siblings-unchanged`)
+      and precedes 23 (`items-unproved`) and 4 (`hold-active`).
     `arc check` exits 23 (`items-unproved`) when a standing item in an active
       local progress series with effective `proof = required` is linked to the
       change and lacks a covering discriminating acceptance probe on the
       current patchset's brief, or when this project's journal cannot be
       resolved or exists but cannot be read (`proof_check_error`); in
-      precedence it follows 22 (`siblings-unchanged`) and precedes 4
+      precedence it follows 24 (`siblings-excluded`) and precedes 4
       (`hold-active`).
     `arc check` exits 13 while the change declares it is iterating.
     `arc check` exits 14 when the tree a merge would ship has no gate
@@ -7709,10 +7732,17 @@ BOUNDED PLANS
       longest matching prefix. Under `siblings = "enforce"` (including
       `bounded`), the block is required at write time and any declared `changed`
       path untouched in the patchset's own diff blocks readiness with exit 22
-      (`siblings-unchanged`); touched `unaffected`/`deferred` paths report in
-      `excluded_touched` (`excluded-scope-touched` advisory), unmatched paths
-      report in `undeclared_scope`, and legacy conflicting briefs resolve
-      contradictions as `changed` with a `siblings-conflict` advisory.
+      (`siblings-unchanged`), and any touched `unaffected`/`deferred` path
+      blocks readiness with exit 24 (`siblings-excluded`, naming each path's
+      reason or deferred target and advising revert or `arc brief`). In
+      advisory mode, touched excluded paths emit an `excluded-scope-touched`
+      advisory without blocking readiness, while still disqualifying unreviewed
+      final-round repair commits (`arc guide repair`). Relaxing or dropping an
+      earlier brief's `unaffected`/`deferred` exclusion takes effect only when
+      the later brief holds waiver authority (local briefs always satisfy it;
+      imported briefs require `Role::Waiver`). Unmatched paths report in
+      `undeclared_scope`, and legacy conflicting briefs resolve contradictions
+      as `changed` with a `siblings-conflict` advisory.
     - Per-item proof: opt in on a local series (`--proof required`) or override
       individual items (`required` or `none`) with `arc progress proof` (see
       `arc guide progress`). Bind acceptance probes to covered items with
@@ -7723,7 +7753,8 @@ BOUNDED PLANS
       (`items-unproved`). Proof scope is this project's journal only.
       Integrated items surface `proved` and `proved_by` in `arc progress`.
     - Readiness precedence: `acceptance-probes-not-green` (12) ->
-      `siblings-unchanged` (22) -> `items-unproved` (23) -> `hold-active` (4).
+      `siblings-unchanged` (22) -> `siblings-excluded` (24) ->
+      `items-unproved` (23) -> `hold-active` (4).
 
   Offline proof cost, budgets, and verification (`arc guide probes`, `arc guide gates`, `arc guide gate-costs`, `arc guide gate-rounds`, `arc verify --help`):
     Match check cost to what it protects:
@@ -8013,6 +8044,11 @@ WHAT ARC WILL NOT DO
       question.
     arc refuses a rewrite map claiming a revision survives as a commit this
       repository does not hold.
+    arc never lets a facts-only imported brief weaken an earlier brief's
+      `unaffected` or `deferred` exclusion without `Role::Waiver`, and never
+      authorizes final-round unreviewed repair commits from recorded footprints
+      or when the Git-recomputed fix range touches brief-excluded or newly
+      entered declared `[danger]` paths.
 
   Judgements arc does not make:
     arc records declared identities and observed models, and holds no
@@ -8268,7 +8304,9 @@ pub(crate) fn blocker_pointers(blockers: &[crate::blockers::Blocker]) -> String 
             Blocker::MergedTreeUnevaluated | Blocker::GatesNotGreen => "rules-evidence",
             Blocker::BlockingFindings => "repair",
             Blocker::NoValidApproval => "debt",
-            Blocker::AcceptanceProbesNotGreen | Blocker::SiblingsUnchanged => "probes",
+            Blocker::AcceptanceProbesNotGreen
+            | Blocker::SiblingsUnchanged
+            | Blocker::SiblingsExcluded => "probes",
             Blocker::ItemsUnproved => "progress",
             Blocker::Closed
             | Blocker::BranchMissing

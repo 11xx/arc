@@ -2112,3 +2112,288 @@ fn production_scope_reads_never_write_instrumentation_paths() {
     );
     assert!(!absent.exists());
 }
+
+/// Invariant I5: an enforced brief declaring `unaffected` or `deferred` paths
+/// blocks `check` and `integrate` with exit 24 (`siblings-excluded`) when those
+/// paths are touched in the change's own diff, and a facts-only imported brief
+/// dropping that exclusion cannot clear exit 24 while a local or waiver-authorized
+/// brief can.
+/// Rejected bad state: touching an enforced `unaffected`/`deferred` sibling path
+/// passes readiness (exit 0), or a facts-only imported brief without `Role::Waiver`
+/// clears exit 24 by dropping enforcement or removing the exclusion.
+#[test]
+fn enforced_siblings_excluded_blocks_and_requires_waiver_to_relax() {
+    let source = Repo::new();
+    fs::write(source.root.join("ok.txt"), "ok\n").unwrap();
+    fs::write(source.root.join("stable.txt"), "stable\n").unwrap();
+    fs::write(source.root.join("later.txt"), "later\n").unwrap();
+    git(&source.root, &["add", "ok.txt", "stable.txt", "later.txt"]);
+    git(&source.root, &["commit", "-m", "chore: seed sibling files"]);
+
+    let series_file = stdout(source.arc(&source.root).args([
+        "progress",
+        "start",
+        "follow",
+        "--title",
+        "Follow-up work",
+        "--item",
+        "Handle later.txt",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let change_id = opened_change_id(&stdout(source.arc(&source.root).args([
+        "begin",
+        "excl-guard",
+        "--no-worktree",
+    ])));
+    let brief_v1 = "\
+## Ledger
+SC2 enforced exclusion witness.
+
+## Siblings
+```siblings
+changed ok.txt
+unaffected stable.txt -- stable contract
+deferred later.txt -> follow:i1
+```
+
+## Scope
+Edit ok.txt only.
+
+## Out of scope
+stable.txt and later.txt.
+
+## Acceptance
+Touching excluded paths blocks with exit 24 until reverted or authorized.
+";
+    stdout(
+        source
+            .arc(&source.root)
+            .args([
+                "brief",
+                &change_id,
+                "--scaffold",
+                "bounded",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(brief_v1),
+    );
+
+    fs::write(source.root.join("ok.txt"), "ok v1\n").unwrap();
+    fs::write(source.root.join("stable.txt"), "touched!\n").unwrap();
+    fs::write(source.root.join("later.txt"), "touched later!\n").unwrap();
+    git(&source.root, &["add", "ok.txt", "stable.txt", "later.txt"]);
+    git(
+        &source.root,
+        &["commit", "-m", "feat: touch excluded paths"],
+    );
+    stdout(
+        source
+            .arc(&source.root)
+            .args(["snapshot", &change_id, "--solo"]),
+    );
+    stdout(source.arc(&source.root).env("ARC_ACTOR", "operator").args([
+        "review",
+        &change_id,
+        "--verdict",
+        "approved",
+    ]));
+
+    // Local enforced brief with touched `unaffected` and `deferred` paths must block with exit 24.
+    let check_local_out = source
+        .arc(&source.root)
+        .args(["check", &change_id, "--json"])
+        .assert()
+        .code(24)
+        .get_output()
+        .stdout
+        .clone();
+    let check_local: serde_json::Value = serde_json::from_slice(&check_local_out).unwrap();
+    assert_eq!(check_local["ready"], false, "{check_local}");
+    assert_eq!(check_local["exit_code"], 24, "{check_local}");
+    assert!(
+        check_local["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["blocker"] == "siblings-excluded" && b["exit_code"] == 24),
+        "{check_local}"
+    );
+    let status_local = json_stdout(
+        source
+            .arc(&source.root)
+            .args(["status", &change_id, "--json"]),
+    );
+    assert!(
+        status_local["next_action"]
+            .as_str()
+            .is_some_and(|a| a.starts_with("revert_excluded_sibling:")),
+        "{status_local}"
+    );
+    let check_human = String::from_utf8_lossy(
+        &source
+            .arc(&source.root)
+            .args(["check", &change_id])
+            .assert()
+            .code(24)
+            .get_output()
+            .stdout,
+    )
+    .into_owned();
+    assert!(
+        check_human.contains("stable.txt")
+            && check_human.contains("stable contract")
+            && check_human.contains("later.txt")
+            && check_human.contains(&format!("{series_file}:i1"))
+            && check_human.contains(&format!("arc brief {change_id}"))
+            && check_human.contains("(revert_excluded_sibling:"),
+        "{check_human}"
+    );
+    source
+        .arc(&source.root)
+        .args(["integrate", &change_id])
+        .assert()
+        .code(24);
+
+    // Export v1 and import into receiver where source has facts + review-authority (NO waiver).
+    let bundle1_path = source.home.join("bundle1.json");
+    stdout(source.arc(&source.root).args([
+        "export",
+        &change_id,
+        "--output",
+        bundle1_path.to_str().unwrap(),
+    ]));
+    let bundle1: serde_json::Value =
+        serde_json::from_slice(&fs::read(&bundle1_path).unwrap()).unwrap();
+    let receiver = Repo::new();
+    deliver_git_objects(&source, &receiver);
+    bind_branch(&receiver, &source, &bundle1);
+    enroll(
+        &receiver,
+        &bundle1,
+        &["facts", "review-authority"],
+        &["operator"],
+        true,
+    );
+    received(&receiver, &bundle1_path, false).assert().success();
+    receiver
+        .arc(&receiver.root)
+        .args(["check", &change_id])
+        .assert()
+        .code(24);
+
+    // On source, record local brief v2 dropping `enforce` and exclusions -> clears locally (waiver_fact=true).
+    let brief_v2 = "Revised scope: stable.txt and later.txt are now in scope.\n";
+    stdout(
+        source
+            .arc(&source.root)
+            .args([
+                "brief",
+                &change_id,
+                "--cause-note",
+                "widen scope locally",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(brief_v2),
+    );
+    source.commit(&source.root, "ok.txt", "ok v2\n", "feat: v2 commit");
+    stdout(
+        source
+            .arc(&source.root)
+            .args(["snapshot", &change_id, "--solo"]),
+    );
+    stdout(source.arc(&source.root).env("ARC_ACTOR", "operator").args([
+        "review",
+        &change_id,
+        "--verdict",
+        "approved",
+    ]));
+    source
+        .arc(&source.root)
+        .args(["check", &change_id])
+        .assert()
+        .success();
+
+    // Import v2 into receiver WITHOUT Role::Waiver: v1's enforced exclusions must remain in force (exit 24).
+    let bundle2_path = source.home.join("bundle2.json");
+    stdout(source.arc(&source.root).args([
+        "export",
+        &change_id,
+        "--output",
+        bundle2_path.to_str().unwrap(),
+    ]));
+    let bundle2: serde_json::Value =
+        serde_json::from_slice(&fs::read(&bundle2_path).unwrap()).unwrap();
+    deliver_git_objects(&source, &receiver);
+    bind_branch(&receiver, &source, &bundle2);
+    received(&receiver, &bundle2_path, false).assert().success();
+    receiver
+        .arc(&receiver.root)
+        .args(["check", &change_id])
+        .assert()
+        .code(24);
+    receiver
+        .arc(&receiver.root)
+        .args(["integrate", &change_id])
+        .assert()
+        .code(24);
+
+    // Now grant Role::Waiver on receiver and import a new waiver-authorized brief v3 -> clears exit 24.
+    let brief_v3 = "Waiver-authorized scope revision.\n";
+    stdout(
+        source
+            .arc(&source.root)
+            .env("ARC_ACTOR", "operator")
+            .args([
+                "brief",
+                &change_id,
+                "--cause-note",
+                "waiver-authorized relaxation",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(brief_v3),
+    );
+    source.commit(&source.root, "ok.txt", "ok v3\n", "feat: v3 commit");
+    stdout(
+        source
+            .arc(&source.root)
+            .args(["snapshot", &change_id, "--solo"]),
+    );
+    stdout(source.arc(&source.root).env("ARC_ACTOR", "operator").args([
+        "review",
+        &change_id,
+        "--verdict",
+        "approved",
+    ]));
+    let bundle3_path = source.home.join("bundle3.json");
+    stdout(source.arc(&source.root).args([
+        "export",
+        &change_id,
+        "--output",
+        bundle3_path.to_str().unwrap(),
+    ]));
+    let bundle3: serde_json::Value =
+        serde_json::from_slice(&fs::read(&bundle3_path).unwrap()).unwrap();
+    deliver_git_objects(&source, &receiver);
+    bind_branch(&receiver, &source, &bundle3);
+    enroll(
+        &receiver,
+        &bundle3,
+        &["facts", "review-authority", "waiver"],
+        &["operator"],
+        true,
+    );
+    received(&receiver, &bundle3_path, false).assert().success();
+    receiver
+        .arc(&receiver.root)
+        .args(["check", &change_id])
+        .assert()
+        .success();
+}

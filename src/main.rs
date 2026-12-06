@@ -938,9 +938,11 @@ enum Cmd {
     /// diff (`merge_base(base, head)..head`) with `--no-renames` (both old and
     /// new paths of a rename count as touched) by longest matching prefix;
     /// scaffolds declaring `siblings = "enforce"` (such as `bounded`) require
-    /// that block at write and block readiness (exit 22) when any declared
-    /// `changed` path is untouched. Forbidden planner coordinates grant no
-    /// credit in text or JSON reads.
+    /// that block at write, block readiness (exit 22) when any declared
+    /// `changed` path is untouched, and block readiness (exit 24) when any
+    /// declared `unaffected` or `deferred` path is touched. Relaxing an earlier
+    /// brief's exclusion on import requires `Role::Waiver`. Forbidden planner
+    /// coordinates grant no credit in text or JSON reads.
     Brief {
         /// Assert a planner on the change when writing a brief (repeatable).
         /// Value: harness:model[#effort] or Name <email>. Without a value,

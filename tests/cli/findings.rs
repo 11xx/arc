@@ -3532,3 +3532,299 @@ fn plain_git_rebase_and_arc_rebase_carry_unchanged_resolutions_and_reopen_altere
         "check must reopen altered rebased patch:\n{check2_alt_out}"
     );
 }
+
+/// Invariant I5: under `[review] rounds = 1`, an unreviewed final-round fixing
+/// commit that touches either a brief-excluded sibling path (even under advisory
+/// siblings) or a newly entered declared `[danger]` path disqualifies
+/// `reviewed_with_findings`, refuses readiness/integration with exit 3, and
+/// surfaces the disqualifying paths and exits in the `review-round-limit` advisory.
+/// Rejected bad state: an unreviewed final-round fixing commit touching a
+/// brief-excluded path or a newly entered `[danger]` path still qualifies for
+/// `reviewed_with_findings` and passes `check` (exit 0).
+#[test]
+fn final_round_repair_disqualifies_excluded_sibling_and_new_danger_paths() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::create_dir_all(repo.root.join("danger")).unwrap();
+    fs::write(
+        repo.root.join(".arc/policy.toml"),
+        "[review]\nrounds = 1\n\n[danger]\npaths = [\"danger/**\"]\n",
+    )
+    .unwrap();
+    fs::write(repo.root.join("work.txt"), "initial\n").unwrap();
+    fs::write(repo.root.join("excluded.txt"), "stable\n").unwrap();
+    fs::write(repo.root.join("danger/secret.txt"), "secret\n").unwrap();
+    git(
+        &repo.root,
+        &[
+            "add",
+            ".arc/policy.toml",
+            "work.txt",
+            "excluded.txt",
+            "danger/secret.txt",
+        ],
+    );
+    git(
+        &repo.root,
+        &["commit", "-m", "chore: seed final-round policy and files"],
+    );
+
+    // (a) Unreviewed fixing commit touching a brief-excluded path (under advisory siblings).
+    let change_excl = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "final-round-excl",
+        "--no-worktree",
+    ])));
+    let advisory_brief = "\
+Advisory brief with excluded sibling.
+
+```siblings
+changed work.txt
+unaffected excluded.txt -- out of scope
+```
+";
+    stdout(
+        repo.arc(&repo.root)
+            .args(["brief", &change_excl, "--body-file", "-"])
+            .write_stdin(advisory_brief),
+    );
+    repo.commit(&repo.root, "work.txt", "v1\n", "feat: initial work");
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_excl]));
+    let review_excl = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &change_excl,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Fix work","severity":"major","blocking":true}]"#),
+    );
+    let finding_excl = review_excl
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+
+    fs::write(repo.root.join("work.txt"), "v1 fixed\n").unwrap();
+    fs::write(repo.root.join("excluded.txt"), "sneaky edit\n").unwrap();
+    git(&repo.root, &["add", "work.txt", "excluded.txt"]);
+    git(
+        &repo.root,
+        &[
+            "commit",
+            "-m",
+            "fix: resolve finding while touching excluded",
+        ],
+    );
+    stdout(repo.arc(&repo.root).args([
+        "resolve",
+        &change_excl,
+        finding_excl,
+        "--status",
+        "resolved",
+        "--commit",
+        "HEAD",
+    ]));
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_excl]));
+
+    let check_excl_out = repo
+        .arc(&repo.root)
+        .args(["check", &change_excl, "--json"])
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let check_excl: serde_json::Value = serde_json::from_slice(&check_excl_out).unwrap();
+    assert_eq!(check_excl["ready"], false, "{check_excl}");
+    assert!(
+        check_excl["reviewed_with_findings"].is_null(),
+        "{check_excl}"
+    );
+    let adv_excl = check_excl["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["code"] == "review-round-limit")
+        .and_then(|a| a["detail"].as_str())
+        .unwrap_or_else(|| panic!("missing review-round-limit advisory in {check_excl}"));
+    assert!(
+        adv_excl.contains("excluded.txt")
+            && adv_excl.contains("out of scope")
+            && adv_excl.contains("defer")
+            && adv_excl.contains("ordinary review"),
+        "unexpected excluded disqualification advisory: {adv_excl}"
+    );
+    repo.arc(&repo.root)
+        .args(["integrate", &change_excl])
+        .assert()
+        .code(3);
+
+    // (b) Unreviewed fixing commit touching a newly entered declared [danger] path.
+    git(&repo.root, &["switch", "master"]);
+    let change_danger = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "final-round-danger",
+        "--no-worktree",
+    ])));
+    repo.commit(
+        &repo.root,
+        "work.txt",
+        "safe work\n",
+        "feat: safe initial work",
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_danger]));
+    let review_danger = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &change_danger,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Fix safe work","severity":"major","blocking":true}]"#),
+    );
+    let finding_danger = review_danger
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+
+    fs::write(repo.root.join("work.txt"), "safe work fixed\n").unwrap();
+    fs::write(repo.root.join("danger/secret.txt"), "touched danger\n").unwrap();
+    git(&repo.root, &["add", "work.txt", "danger/secret.txt"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "fix: resolve finding while entering danger"],
+    );
+    stdout(repo.arc(&repo.root).args([
+        "resolve",
+        &change_danger,
+        finding_danger,
+        "--status",
+        "resolved",
+        "--commit",
+        "HEAD",
+    ]));
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_danger]));
+
+    let check_danger_out = repo
+        .arc(&repo.root)
+        .args(["check", &change_danger, "--json"])
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let check_danger: serde_json::Value = serde_json::from_slice(&check_danger_out).unwrap();
+    assert_eq!(check_danger["ready"], false, "{check_danger}");
+    assert!(
+        check_danger["reviewed_with_findings"].is_null(),
+        "{check_danger}"
+    );
+    let adv_danger = check_danger["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["code"] == "review-round-limit")
+        .and_then(|a| a["detail"].as_str())
+        .unwrap_or_else(|| panic!("missing review-round-limit advisory in {check_danger}"));
+    assert!(
+        adv_danger.contains("danger/secret.txt")
+            && adv_danger.contains("[danger]")
+            && adv_danger.contains("defer")
+            && adv_danger.contains("ordinary review"),
+        "unexpected danger disqualification advisory: {adv_danger}"
+    );
+    repo.arc(&repo.root)
+        .args(["integrate", &change_danger])
+        .assert()
+        .code(3);
+}
+
+/// Claim: under `[review] rounds = 1` with `[danger]` declared, a final-round
+/// fixing commit that edits a `[danger]` path ALREADY touched in the reviewed
+/// patchset's own diff remains eligible for `reviewed_with_findings`, whereas
+/// entering a different `[danger]` path absent from the reviewed diff
+/// disqualifies it.
+#[test]
+fn final_round_repair_allows_already_reviewed_danger_path_and_blocks_new_one() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::create_dir_all(repo.root.join("danger")).unwrap();
+    fs::write(
+        repo.root.join(".arc/policy.toml"),
+        "[review]\nrounds = 1\n\n[danger]\npaths = [\"danger/**\"]\n",
+    )
+    .unwrap();
+    fs::write(repo.root.join("danger/existing.txt"), "v0\n").unwrap();
+    fs::write(repo.root.join("danger/other.txt"), "v0\n").unwrap();
+    git(
+        &repo.root,
+        &[
+            "add",
+            ".arc/policy.toml",
+            "danger/existing.txt",
+            "danger/other.txt",
+        ],
+    );
+    git(&repo.root, &["commit", "-m", "chore: seed danger files"]);
+
+    let change = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "existing-danger-fix",
+        "--no-worktree",
+    ])));
+    repo.commit(
+        &repo.root,
+        "danger/existing.txt",
+        "v1\n",
+        "feat: touch existing danger",
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &change]));
+    let review = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &change,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(
+                r#"[{"summary":"Refine existing danger","severity":"major","blocking":true}]"#,
+            ),
+    );
+    let finding = review
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+
+    // Fixing commit edits ONLY `danger/existing.txt` (already in ps-01's diff) -> qualifies!
+    repo.commit(
+        &repo.root,
+        "danger/existing.txt",
+        "v2\n",
+        "fix: refine existing danger",
+    );
+    stdout(repo.arc(&repo.root).args([
+        "resolve", &change, finding, "--status", "resolved", "--commit", "HEAD",
+    ]));
+    stdout(repo.arc(&repo.root).args(["snapshot", &change]));
+    let check = json_stdout(repo.arc(&repo.root).args(["check", &change, "--json"]));
+    assert_eq!(check["ready"], true, "{check}");
+    assert_eq!(check["reviewed_with_findings"]["limit"], 1, "{check}");
+}

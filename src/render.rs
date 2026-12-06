@@ -1176,7 +1176,7 @@ pub fn markdown(
                 "- All declared `changed` siblings touched in the patchset's own diff."
             );
         } else {
-            let label = if siblings.enforced {
+            let label = if siblings.enforces_missing_changed() {
                 "Missing `changed` siblings (blocking)"
             } else {
                 "Missing `changed` siblings (advisory)"
@@ -1187,7 +1187,12 @@ pub fn markdown(
             }
         }
         if !siblings.excluded_touched.is_empty() {
-            let _ = writeln!(w, "- Excluded scope touched (advisory):");
+            let label = if siblings.enforces_excluded() {
+                "Excluded scope touched (blocking)"
+            } else {
+                "Excluded scope touched (advisory)"
+            };
+            let _ = writeln!(w, "- {label}:");
             for entry in &siblings.excluded_touched {
                 let _ = writeln!(w, "  - {}", entry.format_markdown());
             }
@@ -2087,6 +2092,27 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                     }
                 }
             }
+            Blocker::SiblingsExcluded => {
+                if let Some(siblings) = &report.siblings {
+                    if let Some(error) = &siblings.error {
+                        let _ = writeln!(
+                            out,
+                            "  - enforced `siblings` exclusions could not be evaluated: {error}; \
+                             repair the git repository or revise the brief (`arc brief {}`)",
+                            state.change_id
+                        );
+                    }
+                    for entry in &siblings.excluded_touched {
+                        let _ = writeln!(
+                            out,
+                            "  - excluded sibling {} was touched in the current patchset's own diff; \
+                             revert the out-of-scope edit and snapshot, or revise the brief (`arc brief {}`)",
+                            entry.format_markdown(),
+                            state.change_id
+                        );
+                    }
+                }
+            }
             Blocker::ItemsUnproved => {
                 if let Some(error) = &report.proof_check_error {
                     let _ = writeln!(
@@ -2265,6 +2291,10 @@ pub fn next_step(report: &StatusReport) -> String {
         ("touch_sibling", path) => format!(
             "touch declared `changed` sibling `{path}` and run arc snapshot {change}, \
              or update the brief's `siblings` block with a cause"
+        ),
+        ("revert_excluded_sibling", path) => format!(
+            "revert out-of-scope edit to excluded sibling `{path}` and run arc snapshot {change}, \
+             or revise the brief with a cause: arc brief {change} --cause-note \"...\" --body-file <file>"
         ),
         ("repair_journal", _) => {
             "repair or restore read access to this project's journal so proof-required items can be checked (try `arc journal doctor`)".into()
@@ -2502,6 +2532,7 @@ fn blocker_title(blocker: Blocker) -> &'static str {
         Blocker::GatesNotGreen => "required gates not green",
         Blocker::AcceptanceProbesNotGreen => "acceptance probes not discriminating",
         Blocker::SiblingsUnchanged => "declared changed siblings untouched",
+        Blocker::SiblingsExcluded => "excluded siblings touched",
         Blocker::ItemsUnproved => "proof-required progress items unproved",
         Blocker::HoldActive => "hold active",
     }
@@ -4218,7 +4249,7 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
         report
             .siblings
             .as_ref()
-            .filter(|siblings| siblings.enforced)
+            .filter(|siblings| siblings.enforces_missing_changed())
             .map(|siblings| {
                 let mut lines = Vec::new();
                 if let Some(error) = &siblings.error {
@@ -4233,15 +4264,40 @@ pub fn check_explanation(state: &ChangeState, report: &StatusReport) -> String {
             })
             .unwrap_or_default(),
     );
+    condition(
+        &mut out,
+        Blocker::SiblingsExcluded,
+        "excluded siblings untouched",
+        report
+            .siblings
+            .as_ref()
+            .filter(|siblings| siblings.enforces_excluded())
+            .map(|siblings| {
+                let mut lines = Vec::new();
+                if !siblings.enforces_missing_changed() {
+                    if let Some(error) = &siblings.error {
+                        lines.push(error.clone());
+                    }
+                }
+                lines.extend(siblings.excluded_touched.iter().map(|entry| {
+                    format!(
+                        "excluded sibling {} was touched in the patchset's own diff",
+                        entry.format_markdown()
+                    )
+                }));
+                lines.join("\n")
+            })
+            .unwrap_or_default(),
+    );
     if let Some(siblings) = &report.siblings {
-        if !siblings.enforced && !siblings.missing_changed.is_empty() {
+        if !siblings.enforces_missing_changed() && !siblings.missing_changed.is_empty() {
             let _ = writeln!(
                 out,
                 "        advisory: missing declared `changed` sibling(s): {}",
                 siblings.missing_changed.join(", ")
             );
         }
-        if !siblings.excluded_touched.is_empty() {
+        if !siblings.enforces_excluded() && !siblings.excluded_touched.is_empty() {
             let items = siblings
                 .excluded_touched
                 .iter()

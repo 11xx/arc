@@ -3283,9 +3283,16 @@ fn replayed_approval(
     })
 }
 
+enum ReviewedWithFindingsOutcome {
+    Qualified(crate::model::ReviewedWithFindings),
+    Disqualified(String),
+    Inapplicable,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reviewed_with_findings(
     state: &ChangeState,
+    policy: &PolicyFile,
     cwd: Option<&Path>,
     limit: u32,
     latest: &crate::state::Patchset,
@@ -3294,23 +3301,26 @@ fn reviewed_with_findings(
     open_blocking: &[String],
     external: &[crate::state::ExternalVerdictEntry],
     independent: impl Fn(&crate::state::VerdictEntry) -> bool,
-) -> Option<crate::model::ReviewedWithFindings> {
+) -> ReviewedWithFindingsOutcome {
     use crate::model::{DispositionStatus, ReviewedFinding, ReviewedWithFindings};
 
     if verdict.verdict != Verdict::ChangesRequested || !open_blocking.is_empty() {
-        return None;
+        return ReviewedWithFindingsOutcome::Inapplicable;
     }
-    let reviewed = state
+    let Some(reviewed) = state
         .patchsets
         .iter()
-        .find(|patchset| patchset.id == verdict.patchset_id)?;
+        .find(|patchset| patchset.id == verdict.patchset_id)
+    else {
+        return ReviewedWithFindingsOutcome::Inapplicable;
+    };
     if !independent(verdict)
         || external
             .iter()
             .rfind(|entry| entry.revision == reviewed.head)
             .is_some_and(|entry| entry.verdict != crate::model::ExternalVerdict::Approved)
     {
-        return None;
+        return ReviewedWithFindingsOutcome::Inapplicable;
     }
     let rounds = state
         .verdicts
@@ -3329,7 +3339,7 @@ fn reviewed_with_findings(
         || latest.brief_ref != reviewed.brief_ref
         || latest.base != reviewed.base
     {
-        return None;
+        return ReviewedWithFindingsOutcome::Inapplicable;
     }
 
     let mut entries = Vec::new();
@@ -3347,11 +3357,17 @@ fn reviewed_with_findings(
         };
         if finding.blocking {
             named_blocker |= in_round;
-            let tip = tip?;
+            let Some(tip) = tip else {
+                return ReviewedWithFindingsOutcome::Inapplicable;
+            };
             match tip.status {
                 DispositionStatus::Deferred => {
-                    if !tip.deferral.as_ref()?.permits(&finding.tags) {
-                        return None;
+                    if !tip
+                        .deferral
+                        .as_ref()
+                        .is_some_and(|deferral| deferral.permits(&finding.tags))
+                    {
+                        return ReviewedWithFindingsOutcome::Inapplicable;
                     }
                 }
                 DispositionStatus::Resolved => match resolutions.get(&finding.id) {
@@ -3362,9 +3378,9 @@ fn reviewed_with_findings(
                         fixing_commits.insert(carried.as_str());
                     }
                     Some(ResolutionCommitStatus::Unbound) if reviewed.id == latest.id => {}
-                    _ => return None,
+                    _ => return ReviewedWithFindingsOutcome::Inapplicable,
                 },
-                _ => return None,
+                _ => return ReviewedWithFindingsOutcome::Inapplicable,
             }
         }
         entries.push(ReviewedFinding {
@@ -3375,22 +3391,129 @@ fn reviewed_with_findings(
         });
     }
     if !named_blocker {
-        return None;
+        return ReviewedWithFindingsOutcome::Inapplicable;
     }
     if reviewed.id != latest.id {
-        let cwd = cwd?;
-        if !gitio::is_ancestor(cwd, &reviewed.head, &latest.head).ok()? {
-            return None;
+        let Some(cwd) = cwd else {
+            return ReviewedWithFindingsOutcome::Inapplicable;
+        };
+        if !gitio::is_ancestor(cwd, &reviewed.head, &latest.head).unwrap_or(false) {
+            return ReviewedWithFindingsOutcome::Inapplicable;
         }
-        let added = gitio::range_commits_with_parents(cwd, &reviewed.head, &latest.head).ok()?;
+        let Ok(added) = gitio::range_commits_with_parents(cwd, &reviewed.head, &latest.head) else {
+            return ReviewedWithFindingsOutcome::Inapplicable;
+        };
         if added
             .iter()
             .any(|(id, parents)| parents.len() != 1 || !fixing_commits.contains(id.as_str()))
         {
-            return None;
+            return ReviewedWithFindingsOutcome::Inapplicable;
+        }
+        let Ok(fix_diff) = gitio::raw_tree_diff_between(cwd, &reviewed.head, &latest.head) else {
+            return ReviewedWithFindingsOutcome::Disqualified(format!(
+                "unreviewed fix range {}..{} could not be diffed in Git; \
+                 revert the out-of-scope edit or defer the finding to a live home, \
+                 or take an ordinary review pass",
+                reviewed.head, latest.head
+            ));
+        };
+        let fix_paths: Vec<Vec<u8>> = fix_diff.into_iter().map(|entry| entry.path).collect();
+
+        let mut excluded_hits: BTreeMap<String, crate::siblings::ExcludedTouched> = BTreeMap::new();
+        if let Some(brief_ref) = reviewed.brief_ref.as_ref() {
+            let Some(chain) = unwaived_brief_chain(state, &brief_ref.event_id) else {
+                return ReviewedWithFindingsOutcome::Disqualified(format!(
+                    "bound brief {} could not be resolved to check excluded paths; \
+                     revert the out-of-scope edit or defer the finding to a live home, \
+                     or take an ordinary review pass",
+                    brief_ref.event_id
+                ));
+            };
+            for brief in chain.iter().rev() {
+                match brief_sibling_entries(brief) {
+                    Ok(entries) => {
+                        if !entries.is_empty() {
+                            for (path, hit) in
+                                crate::siblings::classify_excluded(&entries, &fix_paths)
+                            {
+                                excluded_hits.entry(path).or_insert(hit);
+                            }
+                        }
+                    }
+                    Err(err)
+                        if brief.siblings_mode == Some(crate::model::SiblingsMode::Enforce) =>
+                    {
+                        return ReviewedWithFindingsOutcome::Disqualified(format!(
+                            "bound brief `siblings` exclusions could not be evaluated ({err}); \
+                             revert the out-of-scope edit or defer the finding to a live home, \
+                             or take an ordinary review pass"
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        let mut new_danger_hits: BTreeSet<String> = BTreeSet::new();
+        if policy.danger.is_declared() {
+            let fix_danger: Vec<&[u8]> = fix_paths
+                .iter()
+                .map(Vec::as_slice)
+                .filter(|path| policy.danger.is_dangerous_bytes(path))
+                .collect();
+            if !fix_danger.is_empty() {
+                let Ok(reviewed_base) = gitio::merge_base(cwd, &reviewed.base, &reviewed.head)
+                else {
+                    return ReviewedWithFindingsOutcome::Disqualified(format!(
+                        "unreviewed fix range touched [danger] path(s) and reviewed patchset {} \
+                         merge base could not be resolved in Git; revert the out-of-scope edit \
+                         or defer the finding to a live home, or take an ordinary review pass",
+                        reviewed.id
+                    ));
+                };
+                let Ok(reviewed_diff) =
+                    gitio::raw_tree_diff_between(cwd, &reviewed_base, &reviewed.head)
+                else {
+                    return ReviewedWithFindingsOutcome::Disqualified(format!(
+                        "unreviewed fix range touched [danger] path(s) and reviewed patchset {} \
+                         diff could not be computed in Git; revert the out-of-scope edit or defer \
+                         the finding to a live home, or take an ordinary review pass",
+                        reviewed.id
+                    ));
+                };
+                let reviewed_paths: BTreeSet<Vec<u8>> =
+                    reviewed_diff.into_iter().map(|entry| entry.path).collect();
+                for path in fix_danger {
+                    if !reviewed_paths.contains(path) {
+                        new_danger_hits.insert(String::from_utf8_lossy(path).into_owned());
+                    }
+                }
+            }
+        }
+
+        if !excluded_hits.is_empty() || !new_danger_hits.is_empty() {
+            let mut reasons = Vec::new();
+            if !excluded_hits.is_empty() {
+                let items = excluded_hits
+                    .values()
+                    .map(crate::siblings::ExcludedTouched::format_detail)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                reasons.push(format!("brief-excluded path(s): {items}"));
+            }
+            if !new_danger_hits.is_empty() {
+                let items = new_danger_hits.into_iter().collect::<Vec<_>>().join(", ");
+                reasons.push(format!("newly entered [danger] path(s): {items}"));
+            }
+            return ReviewedWithFindingsOutcome::Disqualified(format!(
+                "unreviewed fix range disqualified because it touched {}; \
+                 revert the out-of-scope edit or defer the finding to a live home, \
+                 or take an ordinary review pass",
+                reasons.join("; ")
+            ));
         }
     }
-    Some(ReviewedWithFindings {
+    ReviewedWithFindingsOutcome::Qualified(ReviewedWithFindings {
         verdict: verdict.event_id.clone(),
         reviewed_patchset: reviewed.id.clone(),
         rounds,
@@ -3670,14 +3793,17 @@ fn build_report(
         let edited: BTreeSet<_> = edit.iter().map(|entry| &entry.path).collect();
         drift.iter().all(|entry| !edited.contains(&entry.path))
     };
-    let reviewed_with_findings = if state.is_closed() {
-        state.closure.as_ref().and_then(|closure| {
-            closure
-                .authorization
-                .as_ref()?
-                .reviewed_with_findings
-                .clone()
-        })
+    let (reviewed_with_findings, reviewed_with_findings_disqualification) = if state.is_closed() {
+        (
+            state.closure.as_ref().and_then(|closure| {
+                closure
+                    .authorization
+                    .as_ref()?
+                    .reviewed_with_findings
+                    .clone()
+            }),
+            None,
+        )
     } else if head_matches
         && !external_refuses_this_head
         && !approval_valid
@@ -3688,10 +3814,10 @@ fn build_report(
             .is_some_and(|verdict| verdict.verdict == Verdict::ChangesRequested)
         && round_tree_matches()
     {
-        review_rounds
+        match review_rounds
             .zip(latest_patchset.as_ref())
             .zip(state.latest_verdict())
-            .and_then(|((limit, latest), verdict)| {
+            .map(|((limit, latest), verdict)| {
                 let independent = |entry: &crate::state::VerdictEntry| {
                     if !danger.requires_independent_review(policy) {
                         return true;
@@ -3714,6 +3840,7 @@ fn build_report(
                 };
                 reviewed_with_findings(
                     state,
+                    policy,
                     cwd,
                     limit,
                     latest,
@@ -3723,9 +3850,13 @@ fn build_report(
                     &eligible_external,
                     independent,
                 )
-            })
+            }) {
+            Some(ReviewedWithFindingsOutcome::Qualified(review)) => (Some(review), None),
+            Some(ReviewedWithFindingsOutcome::Disqualified(reason)) => (None, Some(reason)),
+            Some(ReviewedWithFindingsOutcome::Inapplicable) | None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
     if let Some(review) = &reviewed_with_findings {
         advisories.push(Advisory {
@@ -3733,9 +3864,13 @@ fn build_report(
             detail: format!("{} (findings-deferred debt)", review.detail()),
         });
     } else if let Some(rounds) = review_rounds.filter(|_| !state.is_closed()) {
+        let detail = match reviewed_with_findings_disqualification {
+            Some(reason) => format!("final review round {rounds}; {reason}"),
+            None => format!("final review round {rounds}; integration after a change request requires each blocking finding to be resolved or deferred"),
+        };
         advisories.push(Advisory {
             code: "review-round-limit",
-            detail: format!("final review round {rounds}; integration after a change request requires each blocking finding to be resolved or deferred"),
+            detail,
         });
     }
     let replayed_approval =
@@ -4179,7 +4314,9 @@ fn build_report(
         siblings_status_for_change(cwd, state, latest_patchset.as_ref())
     };
     if let Some(siblings_status) = &siblings {
-        if !siblings_status.enforced && !siblings_status.missing_changed.is_empty() {
+        if !siblings_status.enforces_missing_changed()
+            && !siblings_status.missing_changed.is_empty()
+        {
             advisories.push(Advisory {
                 code: "siblings-unchanged",
                 detail: format!(
@@ -4188,7 +4325,7 @@ fn build_report(
                 ),
             });
         }
-        if !siblings_status.excluded_touched.is_empty() {
+        if !siblings_status.enforces_excluded() && !siblings_status.excluded_touched.is_empty() {
             let items = siblings_status
                 .excluded_touched
                 .iter()
@@ -4222,6 +4359,9 @@ fn build_report(
         }
     }
     let siblings_unchanged = siblings.as_ref().is_some_and(SiblingsStatus::blocks);
+    let siblings_excluded = siblings
+        .as_ref()
+        .is_some_and(SiblingsStatus::blocks_excluded);
 
     let footprint_lookup = if allow_git_footprint_fallback {
         match cwd {
@@ -4288,6 +4428,7 @@ fn build_report(
             .map(|probe| probe.discriminating_at_head)
             .collect(),
         siblings_unchanged,
+        siblings_excluded,
         unproved_items: !unproved_items.is_empty() || proof_check_error.is_some(),
         hold_active: !state.holds.is_empty(),
     });
@@ -4382,15 +4523,26 @@ fn build_report(
             format!("run_probe:{}", probe.name)
         } else if siblings
             .as_ref()
-            .is_some_and(|siblings| siblings.enforced && siblings.error.is_some())
+            .is_some_and(|siblings| siblings.enforces_missing_changed() && siblings.error.is_some())
         {
             "repair_siblings".into()
         } else if let Some(path) = siblings
             .as_ref()
-            .filter(|siblings| siblings.enforced)
+            .filter(|siblings| siblings.enforces_missing_changed())
             .and_then(|siblings| siblings.missing_changed.first())
         {
             format!("touch_sibling:{path}")
+        } else if siblings
+            .as_ref()
+            .is_some_and(|siblings| siblings.enforces_excluded() && siblings.error.is_some())
+        {
+            "repair_siblings".into()
+        } else if let Some(entry) = siblings
+            .as_ref()
+            .filter(|siblings| siblings.enforces_excluded())
+            .and_then(|siblings| siblings.excluded_touched.first())
+        {
+            format!("revert_excluded_sibling:{}", entry.path())
         } else if proof_check_error.is_some() {
             "repair_journal".into()
         } else if let Some(item) = unproved_items.first() {
@@ -4469,6 +4621,7 @@ fn build_report(
             .iter()
             .any(|probe| !probe.discriminating_at_head)
         || siblings_unchanged
+        || siblings_excluded
         || !unproved_items.is_empty()
         || proof_check_error.is_some();
     let review_options: Vec<&'static str> = if higher_priority_work
@@ -4702,8 +4855,49 @@ pub fn claim_status_at(
     })
 }
 
+/// Chronological slice of briefs ending at `bound_brief_event_id` starting from
+/// the latest brief in that prefix satisfying [`waiver_fact`] (or index 0 when
+/// none does). Every brief after that start lacks `waiver_fact`, so earlier
+/// exclusions in the slice remain in force across it.
+fn unwaived_brief_chain<'a>(
+    state: &'a ChangeState,
+    bound_brief_event_id: &str,
+) -> Option<&'a [crate::state::Brief]> {
+    let target_idx = state
+        .briefs
+        .iter()
+        .position(|brief| brief.event_id == bound_brief_event_id)?;
+    let tail_start = (0..=target_idx)
+        .rfind(|&idx| {
+            let brief = &state.briefs[idx];
+            waiver_fact(state, &brief.event_id, &brief.origin)
+        })
+        .unwrap_or(0);
+    Some(&state.briefs[tail_start..=target_idx])
+}
+
+fn brief_sibling_entries(
+    brief: &crate::state::Brief,
+) -> std::result::Result<std::borrow::Cow<'_, [crate::model::SiblingEntry]>, String> {
+    if !brief.siblings.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(&brief.siblings));
+    }
+    match crate::siblings::parse_entries(
+        &brief.body,
+        brief.siblings_mode,
+        brief.scaffold.as_deref(),
+    ) {
+        Ok(parsed) => Ok(std::borrow::Cow::Owned(
+            parsed.into_iter().map(|p| p.entry).collect(),
+        )),
+        Err(err) => Err(format!("{err:#}")),
+    }
+}
+
 /// Evaluate the current patchset's bound brief `siblings` block against the
-/// patchset's own raw tree diff (`merge_base(patchset.base, patchset.head)..patchset.head`).
+/// patchset's own raw tree diff (`merge_base(patchset.base, patchset.head)..patchset.head`),
+/// carrying forward any enforced `unaffected`/`deferred` exclusions from earlier
+/// briefs that no subsequent brief with `waiver_fact` released.
 /// Deleted paths and both sides of a rename count as touched because
 /// `raw_tree_diff_between` runs with `--no-renames`.
 fn siblings_status_for_change(
@@ -4714,44 +4908,77 @@ fn siblings_status_for_change(
     let cwd = cwd?;
     let patchset = latest_patchset?;
     let brief_ref = patchset.brief_ref.as_ref()?;
-    let brief = state
-        .briefs
-        .iter()
-        .find(|brief| brief.event_id == brief_ref.event_id)?;
-    let enforced = brief.siblings_mode == Some(crate::model::SiblingsMode::Enforce);
-    let entries: std::borrow::Cow<'_, [crate::model::SiblingEntry]> = if !brief.siblings.is_empty()
-    {
-        std::borrow::Cow::Borrowed(&brief.siblings)
-    } else {
-        match crate::siblings::parse_entries(
-            &brief.body,
-            brief.siblings_mode,
-            brief.scaffold.as_deref(),
-        ) {
-            Ok(parsed) if !parsed.is_empty() => {
-                std::borrow::Cow::Owned(parsed.into_iter().map(|p| p.entry).collect())
-            }
-            Ok(_) => return None,
-            Err(err) if enforced => {
-                return Some(SiblingsStatus {
-                    enforced: true,
-                    missing_changed: Vec::new(),
-                    excluded_touched: Vec::new(),
-                    undeclared_scope: Vec::new(),
-                    conflicts: Vec::new(),
-                    error: Some(format!(
-                        "enforced brief `siblings` block could not be evaluated: {err:#}"
-                    )),
-                });
-            }
-            Err(_) => return None,
-        }
-    };
-    let merge_base = match gitio::merge_base(cwd, &patchset.base, &patchset.head) {
-        Ok(base) => base,
-        Err(err) if enforced => {
+    let chain = unwaived_brief_chain(state, &brief_ref.event_id)?;
+    let (brief, prior_unwaived) = chain.split_last()?;
+    let bound_enforced = brief.siblings_mode == Some(crate::model::SiblingsMode::Enforce);
+
+    let target_entries = match brief_sibling_entries(brief) {
+        Ok(entries) => entries,
+        Err(err) if bound_enforced => {
             return Some(SiblingsStatus {
                 enforced: true,
+                missing_changed_enforced: true,
+                excluded_enforced: true,
+                missing_changed: Vec::new(),
+                excluded_touched: Vec::new(),
+                undeclared_scope: Vec::new(),
+                conflicts: Vec::new(),
+                error: Some(format!(
+                    "enforced brief `siblings` block could not be evaluated: {err}"
+                )),
+            });
+        }
+        Err(_) => std::borrow::Cow::Borrowed(&[][..]),
+    };
+
+    let mut prior_enforced_entries: Vec<std::borrow::Cow<'_, [crate::model::SiblingEntry]>> =
+        Vec::new();
+    let mut prior_enforced_error: Option<String> = None;
+    for earlier in prior_unwaived {
+        if earlier.siblings_mode != Some(crate::model::SiblingsMode::Enforce) {
+            continue;
+        }
+        match brief_sibling_entries(earlier) {
+            Ok(entries) => {
+                if crate::siblings::has_exclusions(&entries) {
+                    prior_enforced_entries.push(entries);
+                }
+            }
+            Err(err) => {
+                if prior_enforced_error.is_none() {
+                    prior_enforced_error = Some(format!(
+                        "prior enforced brief `siblings` block could not be evaluated: {err}"
+                    ));
+                }
+            }
+        }
+    }
+    let has_prior_enforced_exclusions =
+        !prior_enforced_entries.is_empty() || prior_enforced_error.is_some();
+
+    if target_entries.is_empty() && !bound_enforced && !has_prior_enforced_exclusions {
+        return None;
+    }
+    if let Some(error) = prior_enforced_error {
+        return Some(SiblingsStatus {
+            enforced: true,
+            missing_changed_enforced: bound_enforced,
+            excluded_enforced: true,
+            missing_changed: Vec::new(),
+            excluded_touched: Vec::new(),
+            undeclared_scope: Vec::new(),
+            conflicts: Vec::new(),
+            error: Some(error),
+        });
+    }
+
+    let merge_base = match gitio::merge_base(cwd, &patchset.base, &patchset.head) {
+        Ok(base) => base,
+        Err(err) if bound_enforced || has_prior_enforced_exclusions => {
+            return Some(SiblingsStatus {
+                enforced: true,
+                missing_changed_enforced: bound_enforced,
+                excluded_enforced: true,
                 missing_changed: Vec::new(),
                 excluded_touched: Vec::new(),
                 undeclared_scope: Vec::new(),
@@ -4767,9 +4994,11 @@ fn siblings_status_for_change(
     let touched_paths: Vec<Vec<u8>> =
         match gitio::raw_tree_diff_between(cwd, &merge_base, &patchset.head) {
             Ok(diff) => diff.into_iter().map(|entry| entry.path).collect(),
-            Err(err) if enforced => {
+            Err(err) if bound_enforced || has_prior_enforced_exclusions => {
                 return Some(SiblingsStatus {
                     enforced: true,
+                    missing_changed_enforced: bound_enforced,
+                    excluded_enforced: true,
                     missing_changed: Vec::new(),
                     excluded_touched: Vec::new(),
                     undeclared_scope: Vec::new(),
@@ -4782,11 +5011,54 @@ fn siblings_status_for_change(
             }
             Err(_) => return None,
         };
-    Some(crate::siblings::evaluate(
-        &entries,
-        enforced,
-        &touched_paths,
-    ))
+
+    let mut status = if !target_entries.is_empty() || bound_enforced {
+        crate::siblings::evaluate(&target_entries, bound_enforced, &touched_paths)
+    } else {
+        SiblingsStatus {
+            enforced: false,
+            missing_changed_enforced: false,
+            excluded_enforced: false,
+            missing_changed: Vec::new(),
+            excluded_touched: Vec::new(),
+            undeclared_scope: Vec::new(),
+            conflicts: Vec::new(),
+            error: None,
+        }
+    };
+
+    let mut carried_excluded: BTreeMap<String, crate::siblings::ExcludedTouched> = BTreeMap::new();
+    for entries in prior_enforced_entries.iter().rev() {
+        for (path, hit) in crate::siblings::classify_excluded(entries, &touched_paths) {
+            carried_excluded.entry(path).or_insert(hit);
+        }
+    }
+    if !carried_excluded.is_empty() {
+        let mut merged: BTreeMap<String, crate::siblings::ExcludedTouched> = status
+            .excluded_touched
+            .into_iter()
+            .map(|entry| (entry.path().to_string(), entry))
+            .collect();
+        for (path, hit) in &carried_excluded {
+            merged.entry(path.clone()).or_insert_with(|| hit.clone());
+        }
+        status
+            .undeclared_scope
+            .retain(|path| !carried_excluded.contains_key(path));
+        status.excluded_touched = merged.into_values().collect();
+        status.excluded_enforced = true;
+        status.enforced = true;
+    }
+
+    if target_entries.is_empty()
+        && !bound_enforced
+        && status.excluded_touched.is_empty()
+        && status.error.is_none()
+    {
+        return None;
+    }
+
+    Some(status)
 }
 
 /// Active, unretired progress series in this project's journal whose standing
@@ -5507,6 +5779,7 @@ mod tests {
             Blocker::GatesNotGreen,
             Blocker::AcceptanceProbesNotGreen,
             Blocker::SiblingsUnchanged,
+            Blocker::SiblingsExcluded,
             Blocker::ItemsUnproved,
             Blocker::HoldActive,
         ];
@@ -5537,6 +5810,11 @@ mod tests {
             Blocker::SiblingsUnchanged.exit_code(),
             22,
             "the siblings-unchanged blocker must keep its own code"
+        );
+        assert_eq!(
+            Blocker::SiblingsExcluded.exit_code(),
+            24,
+            "the siblings-excluded blocker must keep its own code"
         );
         assert_eq!(
             Blocker::ItemsUnproved.exit_code(),

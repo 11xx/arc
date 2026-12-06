@@ -7146,6 +7146,7 @@ fn queue_dry_run(
                     | status::Blocker::NoValidApproval
                     | status::Blocker::AcceptanceProbesNotGreen
                     | status::Blocker::SiblingsUnchanged
+                    | status::Blocker::SiblingsExcluded
                     | status::Blocker::ItemsUnproved
             )
         }) {
