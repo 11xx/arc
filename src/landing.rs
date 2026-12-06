@@ -56,6 +56,30 @@ pub fn ensure_relatable(a: &ChangeState, b: &ChangeState) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Refuse a cross-repository relation either end can no longer satisfy because
+/// it is already closed. Unlike same-repository relations, cross-repository
+/// partners live in distinct repositories and may target differently named
+/// branches (e.g. `main` vs `master`).
+pub fn ensure_cross_repo_relatable(
+    local: &ChangeState,
+    partner_project: &str,
+    partner: &ChangeState,
+) -> anyhow::Result<()> {
+    if local.is_closed() {
+        anyhow::bail!(
+            "{} is closed; only open changes can be required to land together",
+            local.change_id
+        );
+    }
+    if partner.is_closed() {
+        anyhow::bail!(
+            "{partner_project}::{} is closed; only open changes can be required to land together",
+            partner.change_id
+        );
+    }
+    Ok(())
+}
+
 /// The two ends of a relation as recorded: sorted, distinct.
 pub fn pair(a: &str, b: &str) -> Vec<String> {
     let mut pair = vec![a.to_string(), b.to_string()];

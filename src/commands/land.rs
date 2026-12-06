@@ -326,11 +326,6 @@ pub fn lands_with(
                 partner_project,
                 partner_ref,
             } => {
-                if local_state.is_closed() {
-                    bail!(
-                        "{change_id} is closed; only open changes can be required to land together"
-                    );
-                }
                 let partner_store = &targets[&partner_repo_id].store;
                 let partner_change_id = partner_store
                     .resolve_change(&partner_ref)
@@ -340,12 +335,11 @@ pub fn lands_with(
                         )
                     })?;
                 let partner_state = partner_store.state(&partner_change_id)?;
-                if partner_state.is_closed() {
-                    bail!(
-                        "{partner_project}::{partner_change_id} is closed; only open changes can \
-                         be required to land together"
-                    );
-                }
+                landing::ensure_cross_repo_relatable(
+                    &local_state,
+                    &partner_project,
+                    &partner_state,
+                )?;
                 let key = (partner_repo_id.clone(), partner_change_id.clone());
                 if landings_by_repo[&local_repo_id].has_cross_repo_partner(
                     &change_id,
@@ -2485,7 +2479,7 @@ fn preflight_single_member(
 
     let change_id = &group.member_ids[0];
     let state = store.state(change_id)?;
-    if state.is_closed() {
+    if state.closure.is_some() {
         return refuse(
             Blocker::Closed.exit_code(),
             format!("{}::{change_id} is already closed", group.project),
