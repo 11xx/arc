@@ -1195,6 +1195,49 @@ pub fn markdown(
         }
     }
 
+    if let Some(drift) = &report.scope_drift {
+        let _ = writeln!(w, "\n## Scope drift\n");
+        let brief_note = drift
+            .brief_version
+            .map(|version| format!("v{version}"))
+            .unwrap_or_else(|| "none".to_string());
+        let _ = writeln!(
+            w,
+            "- Current (`{}`): {}; brief {brief_note}, {} patchset(s) since brief",
+            drift.current.patchset_id,
+            crate::scope_drift::format_footprint(&drift.current),
+            drift.patchsets_since_brief
+        );
+        if drift.scope_expanded {
+            let _ = writeln!(w, "- Scope expanded: yes");
+        }
+        for (label, anchor) in [
+            ("Change anchor", drift.change_anchor.as_ref()),
+            ("Brief anchor", drift.brief_anchor.as_ref()),
+        ] {
+            if let Some(anchor) = anchor {
+                let _ = writeln!(
+                    w,
+                    "- {}",
+                    crate::scope_drift::format_anchor_drift(label, anchor)
+                );
+                if !anchor.new_paths.is_empty() {
+                    let _ = writeln!(w, "  - New paths: {}", anchor.new_paths.join(", "));
+                }
+                if !anchor.new_danger_paths.is_empty() {
+                    let _ = writeln!(
+                        w,
+                        "  - New `[danger]` paths: {}",
+                        anchor.new_danger_paths.join(", ")
+                    );
+                }
+            }
+        }
+        for trigger in &drift.advisory_triggers {
+            let _ = writeln!(w, "- Advisory (`scope-growth`): {trigger}");
+        }
+    }
+
     if !report.unproved_items.is_empty() || report.proof_check_error.is_some() {
         let _ = writeln!(w, "\n## Unproved items\n");
         if let Some(error) = &report.proof_check_error {

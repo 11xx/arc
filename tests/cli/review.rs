@@ -930,3 +930,284 @@ fn a_misspelled_anchor_field_refuses_review_snapshot_before_it_records() {
         ));
     assert_eq!(recorded(&repo, &change_id, "anchor-snapshot"), before);
 }
+
+#[test]
+fn two_anchor_scope_drift_lifecycle_across_snapshot_review_show_status_catchup_and_stats() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/policy.toml"),
+        "[danger]\npaths = [\"danger.rs\"]\n",
+    )
+    .unwrap();
+    git(&repo.root, &["add", ".arc/policy.toml"]);
+    git(&repo.root, &["commit", "-m", "test: declare danger path"]);
+
+    let begin = stdout(repo.arc(&repo.root).args(["begin", "drift-lifecycle"]));
+    let change_id = begin
+        .lines()
+        .find_map(|line| line.strip_prefix("change: "))
+        .unwrap()
+        .to_string();
+    let worktree = PathBuf::from(
+        begin
+            .lines()
+            .find_map(|line| line.strip_prefix("worktree: "))
+            .unwrap(),
+    );
+
+    let brief_v1 = "## Scope\nInitial brief.\n\n```siblings\nchanged a.rs\nunaffected excluded.txt -- stay out\n```\n";
+    repo.arc(&worktree)
+        .args(["brief", "drift-lifecycle", "--body-file", "-"])
+        .write_stdin(brief_v1)
+        .assert()
+        .success();
+
+    // ps-01: 10 lines in a.rs. Pre-CR: no anchor, only current footprint.
+    let ten_lines = (1..=10).map(|i| format!("line {i}\n")).collect::<String>();
+    repo.commit(&worktree, "a.rs", &ten_lines, "feat: initial 10 lines");
+    let snap1 = stdout(repo.arc(&worktree).args(["snapshot", "drift-lifecycle"]));
+    assert!(
+        snap1.contains("footprint: 1 file, +10/-0 (10 lines)"),
+        "{snap1}"
+    );
+    assert!(!snap1.contains("drift ("), "{snap1}");
+
+    let status1 = json_stdout(repo.arc(&worktree).args(["status", "drift-lifecycle"]));
+    assert_eq!(status1["schema"], "arc-status/27");
+    assert_eq!(status1["scope_drift"]["current"]["patchset_id"], "ps-01");
+    assert_eq!(status1["scope_drift"]["current"]["total_lines"], 10);
+    assert!(status1["scope_drift"]["change_anchor"].is_null());
+    assert!(status1["scope_drift"]["brief_anchor"].is_null());
+    assert!(status1["scope_drift"]["scope_expanded"].is_null());
+
+    // First changes-requested verdict on ps-01 establishes change anchor.
+    let cr1 = stdout(repo.arc(&worktree).env("ARC_ACTOR", "reviewer").args([
+        "review",
+        "drift-lifecycle",
+        "--verdict",
+        "changes-requested",
+        "--cause",
+        "executor",
+    ]));
+    assert!(
+        cr1.contains("scope drift: 1 file, +10/-0 (10 lines); brief v1, 1 patchset(s) since brief"),
+        "{cr1}"
+    );
+    assert!(
+        cr1.contains("change anchor `ps-01` (brief v1): 10 -> 10 lines"),
+        "{cr1}"
+    );
+
+    // ps-02: expand diff across new paths including declared [danger] and excluded sibling.
+    let twenty_lines = (1..=20)
+        .map(|i| format!("b line {i}\n"))
+        .collect::<String>();
+    let five_lines = "1\n2\n3\n4\n5\n";
+    repo.commit(&worktree, "b.rs", &twenty_lines, "feat: add b.rs");
+    repo.commit(&worktree, "danger.rs", five_lines, "feat: touch danger.rs");
+    repo.commit(
+        &worktree,
+        "excluded.txt",
+        five_lines,
+        "feat: touch excluded.txt",
+    );
+    let snap2 = stdout(repo.arc(&worktree).args(["snapshot", "drift-lifecycle"]));
+    assert!(
+        snap2.contains("footprint: 4 files, +40/-0 (40 lines)"),
+        "{snap2}"
+    );
+    assert!(
+        snap2.contains("drift (change anchor `ps-01` (brief v1): 10 -> 40 lines (+30, 4.00x), 1 -> 4 files (+3 new))"),
+        "{snap2}"
+    );
+    assert!(snap2.contains("new [danger] paths: danger.rs"), "{snap2}");
+
+    // Re-brief v2 and snapshot ps-03 (same head, new brief_ref -> scope-expanded).
+    let brief_v2 = "## Scope\nExpanded brief.\n\n```siblings\nchanged a.rs\nchanged b.rs\nunaffected excluded.txt -- stay out\n```\n";
+    repo.arc(&worktree)
+        .args([
+            "brief",
+            "drift-lifecycle",
+            "--cause-note",
+            "expand after review",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin(brief_v2)
+        .assert()
+        .success();
+    let snap3 = stdout(repo.arc(&worktree).args(["snapshot", "drift-lifecycle"]));
+    assert!(snap3.contains("scope-expanded: yes"), "{snap3}");
+
+    // Second changes-requested verdict on ps-03 creates distinct brief anchor.
+    let cr2 = stdout(repo.arc(&worktree).env("ARC_ACTOR", "reviewer").args([
+        "review",
+        "drift-lifecycle",
+        "--verdict",
+        "changes-requested",
+        "--cause",
+        "brief",
+    ]));
+    assert!(cr2.contains("brief v2, 1 patchset(s) since brief"), "{cr2}");
+    assert!(
+        cr2.contains("change anchor `ps-01` (brief v1): 10 -> 40 lines (+30, 4.00x)"),
+        "{cr2}"
+    );
+    assert!(
+        cr2.contains("brief anchor `ps-03` (brief v2): 40 -> 40 lines"),
+        "{cr2}"
+    );
+    assert!(cr2.contains("new [danger] paths: danger.rs"), "{cr2}");
+    assert!(
+        cr2.contains("excluded scope touched: excluded.txt"),
+        "{cr2}"
+    );
+
+    // ps-04: add c.rs (10 more lines) under v2 so both anchors show non-zero growth.
+    repo.commit(&worktree, "c.rs", &ten_lines, "feat: add c.rs");
+    let snap4 = stdout(repo.arc(&worktree).args(["snapshot", "drift-lifecycle"]));
+    assert!(
+        snap4.contains("change anchor `ps-01` (brief v1): 10 -> 50 lines (+40, 5.00x)"),
+        "{snap4}"
+    );
+    assert!(
+        snap4.contains("brief anchor `ps-03` (brief v2): 40 -> 50 lines (+10, 1.25x)"),
+        "{snap4}"
+    );
+
+    // Verify arc show (text & JSON), arc status, arc review --json, arc catchup (text & JSON), arc stats.
+    let show_md = stdout(repo.arc(&worktree).args(["show", "drift-lifecycle"]));
+    assert!(show_md.contains("## Scope drift"), "{show_md}");
+    assert!(show_md.contains("Change anchor `ps-01`"), "{show_md}");
+    assert!(show_md.contains("Brief anchor `ps-03`"), "{show_md}");
+    assert!(show_md.contains("Scope expanded: yes"), "{show_md}");
+
+    let show_json = json_stdout(
+        repo.arc(&worktree)
+            .args(["show", "drift-lifecycle", "--json"]),
+    );
+    assert_eq!(show_json["schema"], "arc-state/3");
+    assert_eq!(show_json["scope_drift"]["scope_expanded"], true);
+    assert_eq!(show_json["scope_drift"]["brief_version"], 2);
+    assert_eq!(show_json["scope_drift"]["patchsets_since_brief"], 2);
+    assert_eq!(
+        show_json["scope_drift"]["change_anchor"]["anchor_patchset_id"],
+        "ps-01"
+    );
+    assert_eq!(
+        show_json["scope_drift"]["brief_anchor"]["anchor_patchset_id"],
+        "ps-03"
+    );
+    assert_eq!(show_json["patchsets"][0]["footprint"]["files"], 1);
+
+    let review_json =
+        json_stdout(
+            repo.arc(&worktree)
+                .args(["review", "drift-lifecycle", "--json"]),
+        );
+    assert_eq!(review_json["schema"], "arc-review/5");
+    assert_eq!(
+        review_json["scope_drift"]["change_anchor"]["new_danger_paths"],
+        serde_json::json!(["danger.rs"])
+    );
+    assert_eq!(
+        review_json["scope_drift"]["brief_anchor"]["new_paths"],
+        serde_json::json!(["c.rs"])
+    );
+
+    let catchup_text = stdout(repo.arc(&repo.root).args(["catchup"]));
+    assert!(
+        catchup_text.contains(&change_id) && catchup_text.contains("[scope-expanded]"),
+        "{catchup_text}"
+    );
+    let catchup_json = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    assert_eq!(catchup_json["schema"], "arc-catchup/12");
+    let needs_review = catchup_json["ledger"]["needs-review"].as_array().unwrap();
+    assert!(
+        needs_review
+            .iter()
+            .any(|row| row["change_id"] == change_id && row["scope_expanded"] == true),
+        "{catchup_json}"
+    );
+
+    let stats_json =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["stats", "--change", "drift-lifecycle", "--json"]),
+        );
+    assert_eq!(stats_json["schema"], "arc-stats/2");
+    let row = &stats_json["changes"][0];
+    assert_eq!(row["first_reviewed_lines"], 10);
+    assert_eq!(row["final_lines"], 50);
+    assert_eq!(row["post_review_growth_factor"], 5.0);
+    assert_eq!(row["post_review_new_files"], 4);
+    assert_eq!(row["brief_updated_after_review"], true);
+}
+
+#[test]
+fn legacy_patchset_without_footprint_falls_back_on_single_views_and_never_forks_diff_in_catchup() {
+    let repo = Repo::new();
+    let (change_id, worktree, _) = change_with_patchset(&repo, "legacy-fp");
+    repo.arc(&worktree)
+        .env("ARC_ACTOR", "reviewer")
+        .args([
+            "review",
+            "legacy-fp",
+            "--verdict",
+            "changes-requested",
+            "--cause",
+            "executor",
+        ])
+        .assert()
+        .success();
+    repo.commit(&worktree, "extra.txt", "1\n2\n3\n4\n", "feat: expand");
+    stdout(repo.arc(&worktree).args(["snapshot", "legacy-fp"]));
+
+    // Strip recorded `footprint` from every `patchset-added` event file to simulate legacy patchsets.
+    for entry in fs::read_dir(event_dir(&repo, &change_id)).unwrap() {
+        let path = entry.unwrap().path();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if value["event_type"] == "patchset-added" {
+            if let Some(payload) = value.get_mut("payload").and_then(|p| p.as_object_mut()) {
+                payload.remove("footprint");
+            }
+            fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        }
+    }
+
+    // Single-change views fall back to live Git diff.
+    let status = json_stdout(repo.arc(&worktree).args(["status", "legacy-fp"]));
+    assert_eq!(status["scope_drift"]["current"]["files"], 2);
+    assert_eq!(
+        status["scope_drift"]["change_anchor"]["anchor_patchset_id"],
+        "ps-01"
+    );
+    let stats =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["stats", "--change", "legacy-fp", "--json"]),
+        );
+    assert_eq!(stats["changes"][0]["first_reviewed_lines"], 1);
+    assert_eq!(stats["changes"][0]["final_lines"], 5);
+    assert_eq!(stats["changes"][0]["post_review_new_files"], 1);
+
+    // Catchup never runs `git diff` even for legacy patchsets lacking footprint.
+    let trace = repo.home.join("legacy-catchup-trace2.jsonl");
+    stdout(
+        repo.arc(&repo.root)
+            .env("GIT_TRACE2_EVENT", &trace)
+            .args(["catchup", "--json"]),
+    );
+    let diff_runs = fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["event"] == "cmd_name" && event["name"] == "diff")
+        .count();
+    assert_eq!(
+        diff_runs, 0,
+        "catchup must never spawn git diff for legacy patchsets"
+    );
+}

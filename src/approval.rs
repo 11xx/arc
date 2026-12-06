@@ -637,6 +637,7 @@ mod tests {
             journal_refs: Vec::new(),
             thread: None,
             candidate: None,
+            footprint: None,
             provenance_mismatch: None,
             created_at: DateTime::UNIX_EPOCH,
         }

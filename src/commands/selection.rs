@@ -176,6 +176,7 @@ fn patchset_admitted(st: &ChangeState) -> Result<()> {
             thread: None,
             candidate: None,
             rebase_started_at: None,
+            footprint: None,
         },
     )
 }
@@ -859,6 +860,7 @@ fn record_patchset(
         eprintln!("{line}");
     }
     let identity = gitio::commit_identity(&ctx.cwd, commit)?;
+    let footprint = gitio::patchset_footprint(&ctx.cwd, &base, commit).ok();
     let patchset_id = format!("ps-{:02}", st.patchsets.len() + 1);
     let payload = Payload::PatchsetAdded {
         replayed_identical_from: None,
@@ -885,6 +887,7 @@ fn record_patchset(
             selection: selection.event_id.clone(),
         }),
         rebase_started_at: None,
+        footprint,
     };
     super::ensure_append_allowed(st, &payload)?;
     let mut event = ctx.event(store, &st.change_id, payload)?;

@@ -31,6 +31,8 @@ struct ReviewView<'a> {
     /// same available actions as `status` and `inbox`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     review_options: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope_drift: Option<&'a crate::scope_drift::ScopeDrift>,
     #[serde(skip_serializing_if = "is_false")]
     verdict_contested: bool,
     next_action: &'a str,
@@ -128,6 +130,7 @@ pub fn read_review(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {
             .collect(),
         has_valid_approval: report.has_valid_approval,
         review_options: report.review_options.clone(),
+        scope_drift: report.scope_drift.as_ref(),
         verdict_contested: state.verdict_contested(),
         next_action: &report.next_action,
         next_step: crate::render::next_step(&report),
@@ -282,6 +285,47 @@ pub fn read_review(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {
         }
     }
     println!("\n## Review needed\n");
+    if let Some(drift) = view.scope_drift {
+        let brief_note = drift
+            .brief_version
+            .map(|version| format!("v{version}"))
+            .unwrap_or_else(|| "none".to_string());
+        println!(
+            "Scope drift: {} (`{}`); brief {brief_note}, {} patchset(s) since brief{}",
+            crate::scope_drift::format_footprint(&drift.current),
+            drift.current.patchset_id,
+            drift.patchsets_since_brief,
+            if drift.scope_expanded {
+                " [scope-expanded]"
+            } else {
+                ""
+            }
+        );
+        if let Some(change) = &drift.change_anchor {
+            println!(
+                "  {}",
+                crate::scope_drift::format_anchor_drift("change anchor", change)
+            );
+            if !change.new_danger_paths.is_empty() {
+                println!(
+                    "  new [danger] paths: {}",
+                    change.new_danger_paths.join(", ")
+                );
+            }
+        }
+        if let Some(brief) = &drift.brief_anchor {
+            println!(
+                "  {}",
+                crate::scope_drift::format_anchor_drift("brief anchor", brief)
+            );
+            if !brief.new_danger_paths.is_empty() {
+                println!(
+                    "  new [danger] paths since brief anchor: {}",
+                    brief.new_danger_paths.join(", ")
+                );
+            }
+        }
+    }
     println!(
         "Valid approval for current head: {}",
         if view.has_valid_approval { "yes" } else { "no" }
@@ -869,6 +913,11 @@ pub(super) fn snapshot_holding(
                 .unwrap_or(false)
         })
         .map(|previous| previous.id.clone());
+    let footprint = if unchanged_patchset.is_none() {
+        gitio::patchset_footprint(&ctx.cwd, &base_rev, &head).ok()
+    } else {
+        None
+    };
     let payload = Payload::PatchsetAdded {
         budget_raise_ids: st
             .budget_raises
@@ -893,6 +942,7 @@ pub(super) fn snapshot_holding(
         thread,
         candidate: None,
         rebase_started_at,
+        footprint,
     };
     ensure_append_allowed(&st, &payload)?;
     if let Some(patchset_id) = unchanged_patchset {
@@ -947,7 +997,126 @@ pub(super) fn snapshot_holding(
         );
     }
     println!("event: {}", ev.event_id);
+    if let Ok(updated) = store.state(change_id) {
+        let policy = ctx
+            .declarations(&updated)
+            .map(|decl| decl.policy)
+            .unwrap_or_default();
+        if let Some(drift) = crate::scope_drift::derive(
+            &updated,
+            &policy,
+            crate::scope_drift::FootprintLookup::RecordedOrGit(&ctx.cwd),
+        ) {
+            print_snapshot_drift(&drift);
+        }
+    }
     Ok(patchset_id)
+}
+
+fn print_snapshot_drift(drift: &crate::scope_drift::ScopeDrift) {
+    println!(
+        "footprint: {}",
+        crate::scope_drift::format_footprint(&drift.current)
+    );
+    if let Some(change) = &drift.change_anchor {
+        println!(
+            "drift ({})",
+            crate::scope_drift::format_anchor_drift("change anchor", change)
+        );
+        if !change.new_danger_paths.is_empty() {
+            println!(
+                "  new [danger] paths: {}",
+                change.new_danger_paths.join(", ")
+            );
+        }
+    }
+    if let Some(brief) = &drift.brief_anchor {
+        println!(
+            "drift ({})",
+            crate::scope_drift::format_anchor_drift("brief anchor", brief)
+        );
+        if !brief.new_danger_paths.is_empty() {
+            println!(
+                "  new [danger] paths since brief anchor: {}",
+                brief.new_danger_paths.join(", ")
+            );
+        }
+    }
+    if drift.scope_expanded {
+        println!("scope-expanded: yes");
+    }
+    for trigger in &drift.advisory_triggers {
+        println!("advisory (scope-growth): {trigger}");
+    }
+}
+
+fn print_changes_requested_drift(report: &StatusReport) {
+    if let Some(drift) = &report.scope_drift {
+        let brief_note = drift
+            .brief_version
+            .map(|version| format!("v{version}"))
+            .unwrap_or_else(|| "none".to_string());
+        println!(
+            "scope drift: {}; brief {brief_note}, {} patchset(s) since brief",
+            crate::scope_drift::format_footprint(&drift.current),
+            drift.patchsets_since_brief
+        );
+        if let Some(change) = &drift.change_anchor {
+            println!(
+                "  {}",
+                crate::scope_drift::format_anchor_drift("change anchor", change)
+            );
+            if !change.new_paths.is_empty() {
+                println!(
+                    "  new paths ({}): {}",
+                    change.new_paths.len(),
+                    change.new_paths.join(", ")
+                );
+            }
+            if !change.new_danger_paths.is_empty() {
+                println!(
+                    "  new [danger] paths: {}",
+                    change.new_danger_paths.join(", ")
+                );
+            }
+        }
+        if let Some(brief) = &drift.brief_anchor {
+            println!(
+                "  {}",
+                crate::scope_drift::format_anchor_drift("brief anchor", brief)
+            );
+            if !brief.new_paths.is_empty() {
+                println!(
+                    "  new paths since brief anchor ({}): {}",
+                    brief.new_paths.len(),
+                    brief.new_paths.join(", ")
+                );
+            }
+            if !brief.new_danger_paths.is_empty() {
+                println!(
+                    "  new [danger] paths since brief anchor: {}",
+                    brief.new_danger_paths.join(", ")
+                );
+            }
+        }
+        if drift.scope_expanded {
+            println!("  scope-expanded: yes");
+        }
+        for trigger in &drift.advisory_triggers {
+            println!("  advisory (scope-growth): {trigger}");
+        }
+    }
+    if let Some(siblings) = &report.siblings {
+        if !siblings.excluded_touched.is_empty() {
+            let items = siblings
+                .excluded_touched
+                .iter()
+                .map(crate::siblings::ExcludedTouched::format_detail)
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  excluded scope touched: {items}");
+        }
+    }
 }
 
 /// The base a patchset at `head` is recorded against when none is named,
@@ -1844,13 +2013,24 @@ pub(super) fn record_verdict(
     // dangerous surfaces — or where the gate could not be evaluated, the same
     // relation is still what a reader needs to judge the verdict, so it is
     // said rather than left to be inferred.
-    let rejection_named = report_inert_approval(ctx, &store, &change_id).unwrap_or_else(|error| {
-        eprintln!(
-            "warning: verdict {} is recorded; whether it gates could not be evaluated: {error:#}",
-            ev.event_id
-        );
-        false
-    });
+    let post_record_report = store
+        .state(&change_id)
+        .and_then(|updated| ctx.report(&store, &updated));
+    let rejection_named = match &post_record_report {
+        Ok(report) => report_inert_approval_from_report(&change_id, report),
+        Err(error) => {
+            eprintln!(
+                "warning: verdict {} is recorded; whether it gates could not be evaluated: {error:#}",
+                ev.event_id
+            );
+            false
+        }
+    };
+    if verdict == Verdict::ChangesRequested {
+        if let Ok(report) = &post_record_report {
+            print_changes_requested_drift(report);
+        }
+    }
     if !rejection_named {
         if let Some(patchset) = st.patchsets.iter().find(|p| p.id == patchset_id) {
             ctx.warn_verdict_not_independent(patchset, verdict);
@@ -1879,11 +2059,9 @@ pub(super) fn record_verdict(
 ///
 /// Reports whether it said anything, so a caller can tell an approval the gate
 /// rejected from one it let stand.
-fn report_inert_approval(ctx: &Ctx, store: &Store, change_id: &str) -> Result<bool> {
-    let st = store.state(change_id)?;
-    let report = ctx.report(store, &st)?;
+fn report_inert_approval_from_report(change_id: &str, report: &StatusReport) -> bool {
     let Some(reason) = report.approval_rejection_reason.as_deref() else {
-        return Ok(false);
+        return false;
     };
     println!("note: this approval does not gate — {reason}.");
     println!(
@@ -1891,7 +2069,7 @@ fn report_inert_approval(ctx: &Ctx, store: &Store, change_id: &str) -> Result<bo
 `arc integrate {change_id} --debt <reason>`, or obtain a verdict from a \
 different actor."
     );
-    Ok(true)
+    true
 }
 
 fn build_anchor(

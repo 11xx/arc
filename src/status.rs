@@ -2411,6 +2411,11 @@ pub struct StatusReport {
     /// repository diff is available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub siblings: Option<SiblingsStatus>,
+    /// Derived diff footprint and two-anchor post-review scope-drift
+    /// telemetry. Purely advisory; absent when no patchset exists or its
+    /// footprint is unavailable. Additive in `arc-status/27`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_drift: Option<crate::scope_drift::ScopeDrift>,
     /// Standing local progress-series items linked to this change that require
     /// proof and are not covered by a discriminating acceptance probe at head.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2851,10 +2856,52 @@ pub fn build(
     blocks: Vec<String>,
     fork: Option<String>,
 ) -> Result<StatusReport> {
+    build_with_footprint_fallback(
+        state,
+        cwd,
+        declarations,
+        dependency_status,
+        blocks,
+        fork,
+        true,
+    )
+}
+
+/// Build a status report for a multi-change listing (`catchup`, `inbox`,
+/// `workspace`): derives `scope_drift` strictly from recorded patchset
+/// footprints without spawning per-change `git diff` fallbacks.
+pub fn build_for_listing(
+    state: &ChangeState,
+    cwd: &Path,
+    declarations: &Declarations,
+    dependency_status: BlockerStatus,
+    blocks: Vec<String>,
+    fork: Option<String>,
+) -> Result<StatusReport> {
+    build_with_footprint_fallback(
+        state,
+        cwd,
+        declarations,
+        dependency_status,
+        blocks,
+        fork,
+        false,
+    )
+}
+
+fn build_with_footprint_fallback(
+    state: &ChangeState,
+    cwd: &Path,
+    declarations: &Declarations,
+    dependency_status: BlockerStatus,
+    blocks: Vec<String>,
+    fork: Option<String>,
+    allow_git_footprint_fallback: bool,
+) -> Result<StatusReport> {
     let mut selected = state.clone();
     selected.set_review_context(declarations.review_context.clone());
     let state = &selected;
-    let mut report = build_at(
+    let mut report = build_at_with_footprint_fallback(
         state,
         cwd,
         &declarations.gates,
@@ -2864,13 +2911,14 @@ pub fn build(
         blocks,
         Utc::now(),
         fork,
+        allow_git_footprint_fallback,
     )?;
     report.declaration_notes = declarations.notes.clone();
     Ok(report)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_at(
+fn build_at_with_footprint_fallback(
     state: &ChangeState,
     cwd: &Path,
     gates: &GatesFile,
@@ -2880,6 +2928,7 @@ pub fn build_at(
     blocks: Vec<String>,
     now: DateTime<Utc>,
     fork: Option<String>,
+    allow_git_footprint_fallback: bool,
 ) -> Result<StatusReport> {
     let shape = if target_unreadable || state.is_closed() {
         crate::integration::Shape::FfOnly
@@ -2891,7 +2940,7 @@ pub fn build_at(
         )?
         .shape()
     };
-    build_at_with_shape(
+    build_at_with_shape_and_footprint(
         state,
         cwd,
         gates,
@@ -2903,6 +2952,7 @@ pub fn build_at(
         fork,
         shape,
         None,
+        allow_git_footprint_fallback,
     )
 }
 
@@ -2952,6 +3002,37 @@ pub fn build_at_with_shape(
     fork: Option<String>,
     shape: crate::integration::Shape,
     evaluate: Option<CreateEvaluationCheckout<'_>>,
+) -> Result<StatusReport> {
+    build_at_with_shape_and_footprint(
+        state,
+        cwd,
+        gates,
+        policy,
+        target_unreadable,
+        dependency_status,
+        blocks,
+        now,
+        fork,
+        shape,
+        evaluate,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_at_with_shape_and_footprint(
+    state: &ChangeState,
+    cwd: &Path,
+    gates: &GatesFile,
+    policy: &PolicyFile,
+    target_unreadable: bool,
+    dependency_status: BlockerStatus,
+    blocks: Vec<String>,
+    now: DateTime<Utc>,
+    fork: Option<String>,
+    shape: crate::integration::Shape,
+    evaluate: Option<CreateEvaluationCheckout<'_>>,
+    allow_git_footprint_fallback: bool,
 ) -> Result<StatusReport> {
     // A closed change is judged at the head its ledger recorded: its branch
     // may be deleted or reused, and its target is never merged into again.
@@ -3047,6 +3128,7 @@ pub fn build_at_with_shape(
         worktree_dirty,
         danger,
         fork,
+        allow_git_footprint_fallback,
     )?;
     report.observed_target_head = target_head;
     report.advisories.extend(role_advisories);
@@ -3102,6 +3184,7 @@ pub fn build_as_of(
             None => DangerScope::undetermined(state),
         },
         fork,
+        true,
     )
 }
 
@@ -3332,6 +3415,7 @@ fn build_report(
     worktree_dirty: Option<bool>,
     danger: DangerScope,
     fork: Option<String>,
+    allow_git_footprint_fallback: bool,
 ) -> Result<StatusReport> {
     REPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::perf::count("status_reports", 1);
@@ -4109,6 +4193,26 @@ fn build_report(
     }
     let siblings_unchanged = siblings.as_ref().is_some_and(SiblingsStatus::blocks);
 
+    let footprint_lookup = if allow_git_footprint_fallback {
+        match cwd {
+            Some(cwd) => crate::scope_drift::FootprintLookup::RecordedOrGit(cwd),
+            None => crate::scope_drift::FootprintLookup::RecordedOnly,
+        }
+    } else {
+        crate::scope_drift::FootprintLookup::RecordedOnly
+    };
+    let scope_drift = crate::scope_drift::derive(state, policy, footprint_lookup);
+    if !state.is_closed() {
+        if let Some(drift) = &scope_drift {
+            if !drift.advisory_triggers.is_empty() {
+                advisories.push(Advisory {
+                    code: "scope-growth",
+                    detail: drift.advisory_triggers.join("; "),
+                });
+            }
+        }
+    }
+
     let (unproved_items, proof_check_error) = if state.is_closed() {
         (Vec::new(), None)
     } else {
@@ -4488,6 +4592,7 @@ fn build_report(
         declaration_notes: Vec::new(),
         probes: probe_statuses,
         siblings,
+        scope_drift,
         unproved_items,
         proof_check_error,
         blocker_summary,

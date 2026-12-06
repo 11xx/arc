@@ -44,6 +44,7 @@ struct Answers {
     merges: HashMap<Pair, MergeOutcome>,
     ancestors: HashMap<Pair, bool>,
     ranges: HashMap<Pair, Messages>,
+    common_ancestor_ranges: HashSet<Pair>,
     identities: HashMap<Pair, Identities>,
     changed: HashMap<Pair, Vec<String>>,
 }
@@ -112,15 +113,19 @@ pub fn prefetch(cwd: &Path, wanted: &Wanted) {
         .filter_map(|(target, heads)| Some((target, Walk::from(cwd, target, &heads)?)))
         .collect();
 
-    let ranges: Vec<(&Pair, Vec<String>)> = merges
+    let ranges: Vec<(&Pair, Vec<String>, bool)> = merges
         .iter()
         .filter_map(|(asked, (target, head))| {
-            Some((*asked, walks.get(target.as_str())?.range(head)?))
+            let walk = walks.get(target.as_str())?;
+            let line = walk.range(head)?;
+            let has_common_ancestor =
+                line.is_empty() || !walk.boundary(&walk.reached(head)).is_empty();
+            Some((*asked, line, has_common_ancestor))
         })
         .collect();
     let listed: BTreeSet<&str> = ranges
         .iter()
-        .flat_map(|(_, commits)| commits.iter().map(String::as_str))
+        .flat_map(|(_, commits, _)| commits.iter().map(String::as_str))
         .collect();
     let listed: Vec<&str> = listed.into_iter().collect();
     let read: HashMap<&str, super::RawCommit> = read_commits(cwd, &listed)
@@ -218,13 +223,16 @@ pub fn prefetch(cwd: &Path, wanted: &Wanted) {
                 answers.ancestors.insert(pair(head, target), backward);
             }
         }
-        for (asked, commits) in &ranges {
+        for (asked, commits, has_common_ancestor) in &ranges {
             let read: Option<Messages> = commits
                 .iter()
                 .map(|commit| Some((commit.clone(), read.get(commit.as_str())?.message.clone())))
                 .collect();
             if let Some(read) = read {
                 answers.ranges.insert((*asked).clone(), read);
+                if *has_common_ancestor {
+                    answers.common_ancestor_ranges.insert((*asked).clone());
+                }
             }
         }
         for (asked, found) in raw_identities {
@@ -265,6 +273,24 @@ pub(super) fn is_ancestor(cwd: &Path, ancestor: &str, descendant: &str) -> Optio
 pub(super) fn range_messages(cwd: &Path, base: &str, head: &str) -> Option<Messages> {
     with(cwd, |answers| {
         answers.ranges.get(&pair(base, head)).cloned()
+    })
+}
+
+/// Prefetched `target..head` commit messages when the listing walk also proved
+/// `target` and `head` share a common ancestor (so `merge-base..head` equals
+/// `target..head`).
+pub(crate) fn range_messages_since_merge_base(
+    cwd: &Path,
+    target: &str,
+    head: &str,
+) -> Option<Messages> {
+    with(cwd, |answers| {
+        let key = pair(target, head);
+        answers
+            .common_ancestor_ranges
+            .contains(&key)
+            .then(|| answers.ranges.get(&key).cloned())
+            .flatten()
     })
 }
 

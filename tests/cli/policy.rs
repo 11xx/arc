@@ -318,3 +318,124 @@ fn danger_requires_an_independent_verdict_only_under_forbid_self_approval() {
         }
     }
 }
+
+#[test]
+fn policy_scope_growth_advisory_thresholds_emit_advisory_and_never_block_integration() {
+    let repo = Repo::new();
+
+    // Invalid factor (<= 1.0) is refused by `policy write`.
+    let bad = repo.home.join("bad-policy.toml");
+    fs::write(&bad, "[policy]\nscope_growth_advisory_factor = 1.0\n").unwrap();
+    repo.arc(&repo.root)
+        .args(["policy", "write", "--body-file", bad.to_str().unwrap()])
+        .assert()
+        .failure();
+
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/policy.toml"),
+        "[policy]\nscope_growth_advisory_factor = 2.0\nscope_growth_advisory_lines = 10\nscope_new_files_advisory = 2\n",
+    )
+    .unwrap();
+    git(&repo.root, &["add", ".arc/policy.toml"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "test: add advisory scope policy"],
+    );
+
+    let shown = arc_output(&repo, &repo.root, &["policy", "show"]);
+    assert!(
+        shown.contains("policy.scope_growth_advisory_factor = 2 (declared by .arc/policy.toml)"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("policy.scope_growth_advisory_lines = 10 (declared by .arc/policy.toml)"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("policy.scope_new_files_advisory = 2 (declared by .arc/policy.toml)"),
+        "{shown}"
+    );
+
+    let begin = arc_output(&repo, &repo.root, &["begin", "advisory-growth"]);
+    let change_id = begin
+        .lines()
+        .find_map(|line| line.strip_prefix("change: "))
+        .unwrap()
+        .to_string();
+    let worktree = PathBuf::from(
+        begin
+            .lines()
+            .find_map(|line| line.strip_prefix("worktree: "))
+            .unwrap(),
+    );
+
+    // ps-01: 5 lines.
+    repo.commit(&worktree, "a.rs", "1\n2\n3\n4\n5\n", "feat: 5 lines");
+    arc_output(&repo, &worktree, &["snapshot", "advisory-growth"]);
+    repo.arc(&worktree)
+        .env("ARC_ACTOR", "reviewer")
+        .args([
+            "review",
+            "advisory-growth",
+            "--verdict",
+            "changes-requested",
+            "--cause",
+            "executor",
+        ])
+        .assert()
+        .success();
+
+    // ps-02: +6 lines (total 11 = 2.2x), +1 new file -> below 10-line floor and 2-new-file threshold.
+    repo.commit(&worktree, "b.rs", "1\n2\n3\n4\n5\n6\n", "feat: small fix");
+    arc_output(&repo, &worktree, &["snapshot", "advisory-growth"]);
+    let status2 = json_stdout(repo.arc(&worktree).args(["status", "advisory-growth"]));
+    let has_growth2 = status2["advisories"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|item| item["code"] == "scope-growth"));
+    assert!(
+        !has_growth2,
+        "line floor must suppress small-fix noise: {status2}"
+    );
+    assert!(status2["scope_drift"]["scope_expanded"].is_null());
+
+    // ps-03: +10 more lines (total 21 = 4.2x, +16 added) and 2 new files -> trips both thresholds.
+    repo.commit(
+        &worktree,
+        "c.rs",
+        "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
+        "feat: larger expansion",
+    );
+    arc_output(&repo, &worktree, &["snapshot", "advisory-growth"]);
+    let status3 = json_stdout(repo.arc(&worktree).args(["status", "advisory-growth"]));
+    let has_growth3 = status3["advisories"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|item| item["code"] == "scope-growth"));
+    assert!(has_growth3, "expected scope-growth advisory: {status3}");
+    assert_eq!(status3["scope_drift"]["scope_expanded"], true);
+
+    let catchup = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    assert!(
+        catchup["ledger"]["needs-review"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["change_id"] == change_id && row["scope_expanded"] == true),
+        "{catchup}"
+    );
+
+    // Purely advisory: approval still allows check and integrate to succeed.
+    repo.arc(&worktree)
+        .env("ARC_ACTOR", "reviewer")
+        .args(["review", "advisory-growth", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&worktree)
+        .args(["check", "advisory-growth"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", "advisory-growth"])
+        .assert()
+        .success();
+}

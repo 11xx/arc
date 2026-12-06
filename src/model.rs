@@ -1571,6 +1571,11 @@ pub enum Payload {
         /// only on a patchset a rebase recorded without stopping.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rebase_started_at: Option<DateTime<Utc>>,
+        /// Derived diff footprint of the patchset's own diff
+        /// (`merge_base(base, head)..head`) recorded automatically at snapshot
+        /// time for drift telemetry. Never an authorization input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        footprint: Option<PatchsetFootprint>,
     },
     /// An explicit contributor declaration for one patchset. The patchset's
     /// contributor set may change only before its first verdict.
@@ -2829,6 +2834,27 @@ pub struct SelectedRead {
 pub struct PatchsetCandidate {
     pub candidate_id: String,
     pub selection: String,
+}
+
+/// Derived size and touched-path footprint of a patchset's own diff
+/// (`merge_base(base, head)..head` via `git diff --numstat --no-renames`).
+///
+/// Computed automatically when a patchset is recorded for drift telemetry and
+/// preserved verbatim across export, import, and replay. Never an
+/// authorization input.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PatchsetFootprint {
+    pub files: usize,
+    pub insertions: u64,
+    pub deletions: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
+impl PatchsetFootprint {
+    pub fn total_lines(&self) -> u64 {
+        self.insertions.saturating_add(self.deletions)
+    }
 }
 
 /// What a relation attaches to: a change, or a registered candidate.

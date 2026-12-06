@@ -969,7 +969,10 @@ RUN A CHANGE
                                      Prepare a fetched delivery on its paired
                                      authority, as lead; return readiness and
                                      the local judgment still owed.
-  arc snapshot                       Record the current head as a patchset.
+  arc snapshot                       Record the current head as a patchset,
+                                     its own diff footprint (`files`,
+                                     `insertions`, `deletions`, `paths`), and
+                                     post-review scope drift (`arc guide repair`).
                                      A rewrite that invalidated approval
                                      requires a fresh patchset even when the
                                      mapped head already matches the branch.
@@ -1034,6 +1037,10 @@ RUN A CHANGE
   arc policy path                    Print the operator policy path for this repo.
   arc policy write --body-file FILE  Replace that local policy from TOML.
   arc review --verdict <v>           Record a verdict (+ --findings-json -).
+                                     After a `changes-requested` verdict,
+                                     prints scope-drift telemetry against the
+                                     change and brief anchors (`arc guide
+                                     repair`).
                                      An implicit verdict is refused when a
                                      rewrite invalidated the latest patchset's
                                      review head; snapshot that head first.
@@ -4040,6 +4047,34 @@ FINAL REVIEW ROUND
   in head. Git evidence describes content; a behavioral claim needs its own
   check.
 
+SCOPE-DRIFT TELEMETRY
+  Each recorded patchset stores its own diff footprint (`merge_base(base,
+  head)..head` via `git diff --numstat --no-renames`): file count, insertions,
+  deletions, and sorted repo-relative paths. Footprints are purely advisory
+  telemetry — never an authorization input. Legacy patchsets without a recorded
+  footprint fall back to a live Git diff on single-change views (`snapshot`,
+  `review`, `show`, `status`, `stats`) when objects exist and omit drift
+  cleanly otherwise.
+
+  Post-review drift derives from two anchors and never treats `ps-01` as an
+  anchor before an eligible `changes-requested` verdict:
+  - Change anchor: earliest patchset on the change with an eligible
+    `changes-requested` verdict; never resets when a brief is revised.
+  - Brief anchor: earliest patchset with an eligible `changes-requested`
+    verdict sharing the latest patchset's bound brief; reported separately
+    whenever distinct from the change anchor.
+
+  Each anchor reports baseline vs current files and lines, line delta, growth
+  ratio (omitted when baseline lines are 0), newly touched paths, and newly
+  entered declared `[danger]` paths (computed only when `[danger]` is
+  declared), alongside brief version and patchsets since that brief. A derived
+  `scope-expanded` marker (never persisted) is set when the bound brief
+  changed after an earlier eligible `changes-requested` verdict with line or
+  path expansion, or when an opt-in `[policy]` advisory threshold trips
+  (`scope_growth_advisory_factor`, `scope_growth_advisory_lines`,
+  `scope_new_files_advisory`, emitting `scope-growth` advisory; see `arc guide
+  files`). `arc catchup` derives `scope-expanded` strictly from recorded
+  footprints and ledger events without spawning per-change Git diffs.
 
 IDENTICAL REPLAY
   `arc rebase` can carry a local approval through an identical replay, including
@@ -5893,6 +5928,9 @@ FILES
     [policy] debt_count_threshold = <n>          debt turns advisory past n
     [policy] debt_age_threshold_seconds = <n>    or once the oldest is older
     [policy] worktree_free_floor_bytes = <n>     `arc begin` warns below it
+    [policy] scope_growth_advisory_factor = <f>  advisory ratio (> 1.0) vs change anchor
+    [policy] scope_growth_advisory_lines = <n>   advisory added-line floor before factor fires
+    [policy] scope_new_files_advisory = <n>      advisory new-path count since change anchor
     [policy] tiebreak_reviewers = [{ model = "reader#xhigh", since = "<RFC 3339>" }]
       Dated elections: arc guide debt-review
     [policy] review_clearance = "assessed"       what clears: arc guide debt-clearance
@@ -7767,6 +7805,18 @@ SCHEMAS
   without them are valid, an older reader ignores them, and export and
   import keep them as recorded. `arc guide gate-costs` reads them.
 
+  Each `patchset-added` event may carry an optional `footprint` object
+  (`files`, `insertions`, `deletions`, `paths`) derived from the patchset's
+  own `merge_base(base, head)..head` diff at recording time for advisory
+  scope-drift telemetry (`arc guide repair`). It stamps no store format, is
+  ignored by older readers, and is preserved verbatim through export, import,
+  and replay. Derived `scope_drift` objects appear on `arc-state/3`,
+  `arc-status/27`, and `arc-review/5`; `arc-catchup/12` and `arc-inbox/11`
+  carry derived `scope_expanded` on open-change rows; `arc-stats/2` carries
+  retrospective post-review expansion fields (`first_reviewed_lines`,
+  `final_lines`, `post_review_growth_factor`, `post_review_new_files`,
+  `brief_updated_after_review`).
+
   The bypass fields in state, status, check and explain retain historical
   judgements, including check.bypassed; gate authorization uses eligible passes.
 
@@ -8810,6 +8860,7 @@ mod route_tests {
                             "ff-only",
                             "batch-command",
                             "no-renames",
+                            "numstat",
                         ]
                         .contains(&flag.as_str())
                     {

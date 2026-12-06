@@ -80,6 +80,27 @@ pub fn show(ctx: &Ctx) -> Result<i32> {
         &format!("policy.worktree_free_floor_bytes={free_floor}"),
         &policy.sources,
     );
+    let scope_growth_factor = option_value(policy.policy.scope_growth_advisory_factor);
+    print_rule(
+        "policy.scope_growth_advisory_factor",
+        &scope_growth_factor,
+        &format!("policy.scope_growth_advisory_factor={scope_growth_factor}"),
+        &policy.sources,
+    );
+    let scope_growth_lines = option_value(policy.policy.scope_growth_advisory_lines);
+    print_rule(
+        "policy.scope_growth_advisory_lines",
+        &scope_growth_lines,
+        &format!("policy.scope_growth_advisory_lines={scope_growth_lines}"),
+        &policy.sources,
+    );
+    let scope_new_files = option_value(policy.policy.scope_new_files_advisory);
+    print_rule(
+        "policy.scope_new_files_advisory",
+        &scope_new_files,
+        &format!("policy.scope_new_files_advisory={scope_new_files}"),
+        &policy.sources,
+    );
     let provenance = policy.provenance.git_identity.as_str();
     print_rule(
         "provenance.git_identity",
@@ -140,6 +161,9 @@ pub fn show(ctx: &Ctx) -> Result<i32> {
         format!("policy.debt_count_threshold={debt_count_threshold}"),
         format!("policy.debt_age_threshold_seconds={debt_age_threshold}"),
         format!("policy.worktree_free_floor_bytes={free_floor}"),
+        format!("policy.scope_growth_advisory_factor={scope_growth_factor}"),
+        format!("policy.scope_growth_advisory_lines={scope_growth_lines}"),
+        format!("policy.scope_new_files_advisory={scope_new_files}"),
         format!("provenance.git_identity={provenance}"),
     ];
     for (rule, sources) in policy.sources.as_map() {

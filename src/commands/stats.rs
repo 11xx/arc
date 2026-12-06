@@ -60,6 +60,22 @@ struct ChangeStats {
     reworked: bool,
     first_pass_approval: bool,
     patchset_count: usize,
+    /// Total lines (`insertions + deletions`) at the earliest patchset with an
+    /// eligible `changes-requested` verdict; null before any such verdict or
+    /// when the footprint is unavailable.
+    first_reviewed_lines: Option<u64>,
+    /// Total lines (`insertions + deletions`) at the change's latest patchset;
+    /// null when no patchset exists or its footprint is unavailable.
+    final_lines: Option<u64>,
+    /// `final_lines / first_reviewed_lines`, null when either is absent or
+    /// `first_reviewed_lines == 0`.
+    post_review_growth_factor: Option<f64>,
+    /// Number of paths touched in the latest patchset that were absent at the
+    /// earliest eligible `changes-requested` patchset; null when unavailable.
+    post_review_new_files: Option<usize>,
+    /// True when the bound brief changed or a new brief version was recorded
+    /// after the earliest eligible `changes-requested` verdict.
+    brief_updated_after_review: bool,
 }
 
 #[derive(Serialize)]
@@ -1593,7 +1609,7 @@ pub fn stats(ctx: &Ctx, selection: StatsSelection, json: bool, view: StatsView) 
         for (gate, seconds) in observed_gate_runs(&events) {
             gate_runs.entry(gate).or_default().push(seconds);
         }
-        changes.push(change_stats(&events, &state));
+        changes.push(change_stats(&events, &state, Some(&ctx.cwd)));
     }
 
     let aggregate = aggregate_stats(&changes, &gate_runs);
@@ -1610,7 +1626,7 @@ pub fn stats(ctx: &Ctx, selection: StatsSelection, json: bool, view: StatsView) 
     Ok(())
 }
 
-fn change_stats(events: &[Event], state: &ChangeState) -> ChangeStats {
+fn change_stats(events: &[Event], state: &ChangeState, cwd: Option<&Path>) -> ChangeStats {
     let mut findings_by_severity: BTreeMap<String, usize> = BTreeMap::new();
     for finding in state.findings.values() {
         *findings_by_severity
@@ -1623,6 +1639,28 @@ fn change_stats(events: &[Event], state: &ChangeState) -> ChangeStats {
     }
 
     let rework = derive_rework(events);
+    let lookup = match cwd {
+        Some(cwd) => crate::scope_drift::FootprintLookup::RecordedOrGit(cwd),
+        None => crate::scope_drift::FootprintLookup::RecordedOnly,
+    };
+    let latest_ps = state.latest_patchset();
+    let final_fp =
+        latest_ps.and_then(|patchset| crate::scope_drift::resolve_footprint(patchset, lookup));
+    let final_lines = final_fp.as_ref().map(|fp| fp.total_lines());
+    let first_cr_ps = crate::scope_drift::earliest_eligible_cr_patchset(state);
+    let first_cr_fp =
+        first_cr_ps.and_then(|patchset| crate::scope_drift::resolve_footprint(patchset, lookup));
+    let first_reviewed_lines = first_cr_fp.as_ref().map(|fp| fp.total_lines());
+    let post_review_growth_factor = match (first_reviewed_lines, final_lines) {
+        (Some(base), Some(final_total)) if base > 0 => Some(final_total as f64 / base as f64),
+        _ => None,
+    };
+    let post_review_new_files = first_cr_fp
+        .as_ref()
+        .zip(final_fp.as_ref())
+        .map(|(base, final_fp)| crate::scope_drift::new_paths_between(base, final_fp).len());
+    let brief_updated_after_review = brief_updated_after_first_cr(events, state, first_cr_ps);
+
     ChangeStats {
         change_id: state.change_id.clone(),
         slug: state.slug.clone(),
@@ -1639,7 +1677,42 @@ fn change_stats(events: &[Event], state: &ChangeState) -> ChangeStats {
         reworked: rework.completed_rework_rounds > 0,
         first_pass_approval: rework.first_pass_approval,
         patchset_count: state.patchsets.len(),
+        first_reviewed_lines,
+        final_lines,
+        post_review_growth_factor,
+        post_review_new_files,
+        brief_updated_after_review,
     }
+}
+
+fn brief_updated_after_first_cr(
+    events: &[Event],
+    state: &ChangeState,
+    first_cr_ps: Option<&crate::state::Patchset>,
+) -> bool {
+    let Some(anchor) = first_cr_ps else {
+        return false;
+    };
+    if state
+        .latest_patchset()
+        .is_some_and(|latest| latest.brief_ref != anchor.brief_ref)
+    {
+        return true;
+    }
+    let Some(first_cr_index) = events.iter().position(|event| {
+        matches!(
+            &event.payload,
+            Payload::VerdictRecorded {
+                verdict: Verdict::ChangesRequested,
+                ..
+            }
+        ) && state.review_eligible(&event.event_id, &event.repository_id)
+    }) else {
+        return false;
+    };
+    events[first_cr_index + 1..]
+        .iter()
+        .any(|event| matches!(event.payload, Payload::BriefRecorded { .. }))
 }
 
 /// Open → integrated wall time in seconds, if the change has been integrated.
@@ -2032,8 +2105,8 @@ fn severity_name(severity: Severity) -> &'static str {
 
 fn print_table(changes: &[ChangeStats], aggregate: &Aggregate) {
     println!(
-        "{:<28} {:<10} {:>8} {:>8} {:>4} {:>4} {:>10} {:>8}",
-        "change", "state", "wall", "review", "ps", "rw", "first-pass", "findings"
+        "{:<28} {:<10} {:>8} {:>8} {:>4} {:>4} {:>10} {:>8} {:>8}",
+        "change", "state", "wall", "review", "ps", "rw", "first-pass", "findings", "growth"
     );
     for change in changes {
         let wall = change
@@ -2045,8 +2118,12 @@ fn print_table(changes: &[ChangeStats], aggregate: &Aggregate) {
             .map(format_duration)
             .unwrap_or_else(|| "—".into());
         let findings: usize = change.findings_by_severity.values().sum();
+        let growth = change
+            .post_review_growth_factor
+            .map(|factor| format!("{factor:.2}x"))
+            .unwrap_or_else(|| "—".into());
         println!(
-            "{:<28} {:<10} {:>8} {:>8} {:>4} {:>4} {:>10} {:>8}",
+            "{:<28} {:<10} {:>8} {:>8} {:>4} {:>4} {:>10} {:>8} {:>8}",
             truncate(&change.slug, 28),
             change.state,
             wall,
@@ -2058,7 +2135,8 @@ fn print_table(changes: &[ChangeStats], aggregate: &Aggregate) {
             } else {
                 "no"
             },
-            findings
+            findings,
+            growth
         );
     }
 
@@ -2235,6 +2313,7 @@ mod tests {
                     thread: None,
                     candidate: None,
                     rebase_started_at: None,
+                    footprint: None,
                 },
             ),
             event(
@@ -2421,6 +2500,7 @@ mod tests {
                 thread: None,
                 candidate: None,
                 rebase_started_at: rebase_started.map(at),
+                footprint: None,
             },
         )
     }
@@ -2781,6 +2861,7 @@ mod tests {
                 thread: None,
                 candidate: None,
                 rebase_started_at: None,
+                footprint: None,
             },
         )
     }

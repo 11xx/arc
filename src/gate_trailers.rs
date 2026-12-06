@@ -294,6 +294,11 @@ pub fn read_range(
     target_head: &str,
     change_head: &str,
 ) -> std::result::Result<GateTrailers, Vec<String>> {
+    if let Some(messages) =
+        crate::gitio::listing::range_messages_since_merge_base(cwd, target_head, change_head)
+    {
+        return parse_messages(&messages);
+    }
     let base = match crate::gitio::merge_base(cwd, target_head, change_head) {
         Ok(base) => base,
         Err(error) => {

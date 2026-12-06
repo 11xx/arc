@@ -64,6 +64,10 @@ pub struct Patchset {
     /// selection that permitted it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<crate::model::PatchsetCandidate>,
+    /// Derived diff footprint of this patchset's own diff recorded at snapshot
+    /// time for drift telemetry. Absent on legacy patchsets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footprint: Option<crate::model::PatchsetFootprint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance_mismatch: Option<bool>,
     pub created_at: DateTime<Utc>,
@@ -2923,6 +2927,7 @@ pub fn reduce_with_repository(
                 candidate,
                 inherited_authors,
                 rebase_started_at: _,
+                footprint,
             } => {
                 if let Some(claim_id) = claim_id {
                     crate::ids::validate_id_component(claim_id)?;
@@ -2993,6 +2998,7 @@ pub fn reduce_with_repository(
                     journal_refs: journal_refs.clone(),
                     thread: thread.clone(),
                     candidate: candidate.clone(),
+                    footprint: footprint.clone(),
                     provenance_mismatch,
                     created_at: ev.created_at,
                 });

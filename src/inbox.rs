@@ -164,6 +164,17 @@ pub struct InboxRow {
     /// bucket name explains them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Derived marker (never persisted): true when the bound brief changed
+    /// after an earlier eligible `changes-requested` verdict with diff
+    /// expansion, or an opt-in `[policy]` scope-growth advisory threshold
+    /// tripped. Derived solely from recorded patchset footprints and ledger
+    /// events.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scope_expanded: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The `arc-inbox/8` rollup: a lead-facing queue derived entirely from
@@ -286,6 +297,10 @@ impl Inbox {
     /// report carries the reused readiness/blocker/claim derivations so no
     /// policy is reimplemented here.
     pub fn absorb(&mut self, state: &ChangeState, report: &StatusReport) {
+        let scope_expanded = report
+            .scope_drift
+            .as_ref()
+            .is_some_and(|drift| drift.scope_expanded);
         let row = |next_actor: &str| InboxRow {
             change_id: state.change_id.clone(),
             title: state.title.clone(),
@@ -302,6 +317,7 @@ impl Inbox {
             debt_ineligible: None,
             reason: None,
             review_options: report.review_options.clone(),
+            scope_expanded,
         };
         let claim_row = |claim: &ClaimStatus| {
             let next_actor = if claim.owner.harness.is_empty() {
@@ -325,6 +341,7 @@ impl Inbox {
                 debt_ineligible: None,
                 reason: None,
                 review_options: Vec::new(),
+                scope_expanded,
             }
         };
 
@@ -440,6 +457,7 @@ impl Inbox {
             debt_ineligible: debt.and_then(|debt| debt.ineligible.clone()),
             reason: None,
             review_options: Vec::new(),
+            scope_expanded: false,
         });
         // Recomputed from the rows themselves rather than tallied alongside
         // them, so the split can never disagree with what it splits.

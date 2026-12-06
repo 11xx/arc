@@ -2117,6 +2117,9 @@ fn show(
                 if let Some(siblings) = &report.siblings {
                     value["siblings"] = serde_json::to_value(siblings)?;
                 }
+                if let Some(scope_drift) = &report.scope_drift {
+                    value["scope_drift"] = serde_json::to_value(scope_drift)?;
+                }
                 if !report.unproved_items.is_empty() {
                     value["unproved_items"] = serde_json::to_value(&report.unproved_items)?;
                 }

@@ -345,6 +345,9 @@ struct PolicyLayerPolicy {
     debt_count_threshold: Option<usize>,
     debt_age_threshold_seconds: Option<u64>,
     worktree_free_floor_bytes: Option<u64>,
+    scope_growth_advisory_factor: Option<f64>,
+    scope_growth_advisory_lines: Option<u64>,
+    scope_new_files_advisory: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -387,6 +390,18 @@ pub fn validate_operator_text(text: &str) -> Result<()> {
             policy.tiebreak_reviewers,
             "operator policy",
         )?;
+        if let Some(factor) = policy.scope_growth_advisory_factor {
+            validate_scope_growth_advisory_factor(factor, "operator policy")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_scope_growth_advisory_factor(value: f64, origin: &str) -> Result<()> {
+    if !value.is_finite() || value <= 1.0 {
+        anyhow::bail!(
+            "{origin}: policy.scope_growth_advisory_factor must be a finite number greater than 1.0 (got {value})"
+        );
     }
     Ok(())
 }
@@ -492,6 +507,9 @@ fn layered_with_operator(operator: &Path, project: Option<(String, String)>) -> 
     let mut debt_count_threshold = Vec::new();
     let mut debt_age_threshold_seconds = Vec::new();
     let mut worktree_free_floor_bytes = Vec::new();
+    let mut scope_growth_advisory_factor = Vec::new();
+    let mut scope_growth_advisory_lines = Vec::new();
+    let mut scope_new_files_advisory = Vec::new();
     let mut checklist = Vec::new();
     let mut checklist_seen = BTreeSet::new();
     let mut paths = Vec::new();
@@ -601,6 +619,25 @@ fn layered_with_operator(operator: &Path, project: Option<(String, String)>) -> 
                 worktree_free_floor_bytes.push(value);
                 sources.record(format!("policy.worktree_free_floor_bytes={value}"), &source);
             }
+            if let Some(value) = raw.scope_growth_advisory_factor {
+                validate_scope_growth_advisory_factor(value, &source)?;
+                scope_growth_advisory_factor.push(value);
+                sources.record(
+                    format!("policy.scope_growth_advisory_factor={value}"),
+                    &source,
+                );
+            }
+            if let Some(value) = raw.scope_growth_advisory_lines {
+                scope_growth_advisory_lines.push(value);
+                sources.record(
+                    format!("policy.scope_growth_advisory_lines={value}"),
+                    &source,
+                );
+            }
+            if let Some(value) = raw.scope_new_files_advisory {
+                scope_new_files_advisory.push(value);
+                sources.record(format!("policy.scope_new_files_advisory={value}"), &source);
+            }
         }
         if let Some(raw) = layer.review {
             if let Some(rounds) = raw.rounds {
@@ -691,6 +728,9 @@ fn layered_with_operator(operator: &Path, project: Option<(String, String)>) -> 
     policy.debt_count_threshold = debt_count_threshold.into_iter().min();
     policy.debt_age_threshold_seconds = debt_age_threshold_seconds.into_iter().min();
     policy.worktree_free_floor_bytes = worktree_free_floor_bytes.into_iter().max();
+    policy.scope_growth_advisory_factor = scope_growth_advisory_factor.into_iter().reduce(f64::min);
+    policy.scope_growth_advisory_lines = scope_growth_advisory_lines.into_iter().min();
+    policy.scope_new_files_advisory = scope_new_files_advisory.into_iter().min();
     review.checklist = checklist;
     danger.paths = paths;
     danger.acknowledged_safe = acknowledged_safe;
@@ -817,6 +857,21 @@ pub struct Policy {
     /// refusal — the operator decides with the number, not instead of it.
     #[serde(default)]
     pub worktree_free_floor_bytes: Option<u64>,
+    /// Advisory-only post-review growth ratio threshold relative to the change
+    /// anchor (`latest.total_lines / anchor.total_lines`). Validated finite and
+    /// greater than `1.0`. Never blocks integration.
+    #[serde(default)]
+    pub scope_growth_advisory_factor: Option<f64>,
+    /// Advisory-only minimum added-line floor since the change anchor before
+    /// `scope_growth_advisory_factor` fires (or on its own when no factor is
+    /// declared). Never blocks integration.
+    #[serde(default)]
+    pub scope_growth_advisory_lines: Option<u64>,
+    /// Advisory-only minimum count of newly touched paths since the change
+    /// anchor that triggers a `scope-growth` advisory. Never blocks
+    /// integration.
+    #[serde(default)]
+    pub scope_new_files_advisory: Option<usize>,
 }
 
 impl Policy {
@@ -1039,5 +1094,33 @@ mod tests {
         assert!(validate_operator_text("[trailers]\nauto = false\n").is_ok());
         assert!(validate_operator_text("[trailers]\nauto = \"yes\"\n").is_err());
         assert!(validate_operator_text("[trailers]\nunknown = true\n").is_err());
+    }
+
+    #[test]
+    fn scope_growth_advisory_thresholds_validate_and_layer_strictest() {
+        assert!(validate_operator_text("[policy]\nscope_growth_advisory_factor = 1.0\n").is_err());
+        assert!(validate_operator_text("[policy]\nscope_growth_advisory_factor = 0.5\n").is_err());
+        assert!(validate_operator_text("[policy]\nscope_growth_advisory_factor = nan\n").is_err());
+        assert!(validate_operator_text("[policy]\nscope_growth_advisory_factor = inf\n").is_err());
+        assert!(validate_operator_text("[policy]\nscope_growth_advisory_factor = 1.5\n").is_ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        let operator = dir.path().join("operator-policy.toml");
+        fs::write(
+            &operator,
+            "[policy]\nscope_growth_advisory_factor = 1.5\nscope_growth_advisory_lines = 40\nscope_new_files_advisory = 2\n",
+        )
+        .unwrap();
+        let layered = layered_with_operator(
+            &operator,
+            Some((
+                ".arc/policy.toml".into(),
+                "[policy]\nscope_growth_advisory_factor = 2.0\nscope_growth_advisory_lines = 25\nscope_new_files_advisory = 4\n".into(),
+            )),
+        )
+        .unwrap();
+        assert_eq!(layered.policy.scope_growth_advisory_factor, Some(1.5));
+        assert_eq!(layered.policy.scope_growth_advisory_lines, Some(25));
+        assert_eq!(layered.policy.scope_new_files_advisory, Some(2));
     }
 }

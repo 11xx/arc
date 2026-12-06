@@ -746,7 +746,7 @@ fn collect_inbox_with_reports(
         if state.is_closed() {
             continue;
         }
-        let report = ctx.report_with_states(state, &states)?;
+        let report = ctx.report_with_states_for_listing(state, &states)?;
         inbox.absorb(state, &report);
         reports.insert(state.change_id.clone(), report);
     }
@@ -848,8 +848,13 @@ pub fn inbox(ctx: &Ctx, assigned_to: Option<String>, json: bool) -> Result<()> {
                         )
                     })
                     .unwrap_or_default();
+                let expanded = if row.scope_expanded {
+                    " [scope-expanded]"
+                } else {
+                    ""
+                };
                 println!(
-                    "  {}  {} → {}{}{}",
+                    "  {}  {} → {}{}{}{expanded}",
                     row.change_id,
                     row.title,
                     row.next_actor,
@@ -1320,7 +1325,15 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, json: bool) -> Result<i
         }
         println!("{name} ({}):", rows.len());
         for row in rows.iter().take(limit) {
-            println!("  {}  {} → {}", row.change_id, row.title, row.next_actor);
+            let expanded = if row.scope_expanded {
+                " [scope-expanded]"
+            } else {
+                ""
+            };
+            println!(
+                "  {}  {} → {}{expanded}",
+                row.change_id, row.title, row.next_actor
+            );
             if let Some(report) = reports.get(&row.change_id) {
                 instruction_blockers.extend_from_slice(report.blockers());
             }

@@ -74,6 +74,7 @@ mod review_context;
 mod review_independence;
 mod review_ladder;
 mod rewrite;
+mod scope_drift;
 mod selection;
 mod session_store;
 mod siblings;
@@ -766,13 +767,18 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Derived ledger analytics: stage, review, and gate durations, each landing's
-    /// round trip, and how often provenance is recorded
+    /// Derived ledger analytics: stage, review, and gate durations, post-review
+    /// diff expansion, each landing's round trip, and how often provenance is
+    /// recorded
     ///
     /// Aggregate reads name unreadable changes with their errors on stderr and retain
-    /// readable changes; a selected unreadable change fails Records no events; ledger reads
+    /// readable changes; a selected unreadable change fails. Records no events; ledger reads
     /// do not require a parseable append policy.
     /// Gate costs use command `run_ms`, falling back to `duration_ms` for older events.
+    /// Per-change rows (`arc-stats/2`) include retrospective post-first-CR expansion
+    /// (`first_reviewed_lines`, `final_lines`, `post_review_growth_factor`,
+    /// `post_review_new_files`, `brief_updated_after_review`), reading recorded patchset
+    /// footprints first with live-Git fallback only when absent.
     Stats {
         /// Report a single change
         #[arg(long, id = "change_flag", conflicts_with_all = ["tag", "all"])]
@@ -1884,6 +1890,8 @@ enum Cmd {
     /// latest effective author records a fresh patchset. An equal or omitted subject
     /// preserves that patchset and its attribution; the unchanged output names the
     /// effective subject. Earlier verdicts remain bound to their original patchsets.
+    /// Each recorded patchset stores its own `merge_base(base, head)..head` diff
+    /// footprint and prints compact footprint and post-review scope-drift lines.
     Snapshot {
         /// Change to act on. Omitted, it is inferred from the current branch,
         /// then from the worktree the command runs in
@@ -3803,6 +3811,9 @@ enum Cmd {
     /// missing, a placeholder or a session id; valid models omit it.
     ///
     /// Human ledger sections name guide topics for the blockers already observed.
+    /// Open changes with post-review scope expansion carry a derived `[scope-expanded]`
+    /// marker (`scope_expanded` in JSON), computed solely from recorded patchset
+    /// footprints and ledger events without per-change Git diffs.
     /// A journal project outside Git reports its journal without a ledger;
     /// ledger, replica and worktrees are null in JSON.
     ///

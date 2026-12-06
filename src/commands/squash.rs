@@ -56,6 +56,7 @@ pub fn squash(
             thread: None,
             candidate: None,
             rebase_started_at: None,
+            footprint: None,
         },
     )?;
     let worktree = gitio::worktree_for_branch(&ctx.cwd, &st.branch)?.with_context(|| {

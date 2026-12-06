@@ -3543,6 +3543,80 @@ pub fn raw_tree_diff_between(cwd: &Path, left: &str, right: &str) -> Result<Vec<
     parse_raw_tree_diff(&raw)
 }
 
+/// Derived diff footprint (`files`, `insertions`, `deletions`, and sorted
+/// repo-relative UTF-8 lossy `paths`) of a patchset's own diff
+/// (`merge_base(base, head)..head`) via `git diff --numstat --no-renames`.
+pub fn patchset_footprint(
+    cwd: &Path,
+    base: &str,
+    head: &str,
+) -> Result<crate::model::PatchsetFootprint> {
+    let mb = merge_base(cwd, base, head)?;
+    diff_footprint_between(cwd, &mb, head)
+}
+
+/// Derived diff footprint between two commits or trees via
+/// `git diff -z --numstat --no-renames`.
+pub fn diff_footprint_between(
+    cwd: &Path,
+    left: &str,
+    right: &str,
+) -> Result<crate::model::PatchsetFootprint> {
+    let raw = git_bytes(
+        cwd,
+        &[
+            "-c",
+            "diff.relative=false",
+            "diff",
+            "-z",
+            "--numstat",
+            "--no-renames",
+            left,
+            right,
+        ],
+    )?;
+    parse_numstat_z(&raw)
+}
+
+fn parse_numstat_z(raw: &[u8]) -> Result<crate::model::PatchsetFootprint> {
+    let mut insertions: u64 = 0;
+    let mut deletions: u64 = 0;
+    let mut paths = BTreeSet::new();
+    for record in raw.split(|&byte| byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let mut fields = record.splitn(3, |&byte| byte == b'\t');
+        let (Some(added), Some(deleted), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if let Ok(count) = std::str::from_utf8(added)
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok())
+            .ok_or(())
+        {
+            insertions = insertions.saturating_add(count);
+        }
+        if let Ok(count) = std::str::from_utf8(deleted)
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok())
+            .ok_or(())
+        {
+            deletions = deletions.saturating_add(count);
+        }
+        paths.insert(String::from_utf8_lossy(path).into_owned());
+    }
+    let paths: Vec<String> = paths.into_iter().collect();
+    Ok(crate::model::PatchsetFootprint {
+        files: paths.len(),
+        insertions,
+        deletions,
+        paths,
+    })
+}
+
 /// Equal old and new entries on every changed path prove an identical edit,
 /// including modes, deletions, binary content and submodule identities.
 pub(crate) fn identical_change_diff(
@@ -5446,5 +5520,21 @@ mod tests {
             Some("[budget]\ntotal = '2s'\n")
         );
         close_object_readers();
+    }
+
+    #[test]
+    fn parse_numstat_z_counts_text_binary_and_sorts_paths() {
+        let raw = b"12\t3\tsrc/z.rs\x00-\t-\tassets/logo.bin\x004\t0\tsrc/a.rs\x00";
+        let fp = parse_numstat_z(raw).unwrap();
+        assert_eq!(fp.files, 3);
+        assert_eq!(fp.insertions, 16);
+        assert_eq!(fp.deletions, 3);
+        assert_eq!(fp.total_lines(), 19);
+        assert_eq!(fp.paths, vec!["assets/logo.bin", "src/a.rs", "src/z.rs"]);
+
+        let empty = parse_numstat_z(b"").unwrap();
+        assert_eq!(empty.files, 0);
+        assert_eq!(empty.total_lines(), 0);
+        assert!(empty.paths.is_empty());
     }
 }

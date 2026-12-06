@@ -1096,15 +1096,35 @@ impl Ctx {
         state: &ChangeState,
         states: &BTreeMap<String, ChangeState>,
     ) -> Result<StatusReport> {
+        self.report_with_states_mode(state, states, false)
+    }
+
+    /// Build one open change's status report inside a multi-change listing
+    /// (`catchup`, `inbox`, `workspace`), reading recorded patchset footprints
+    /// only so listing never spawns per-change Git diff fallbacks.
+    pub(crate) fn report_with_states_for_listing(
+        &self,
+        state: &ChangeState,
+        states: &BTreeMap<String, ChangeState>,
+    ) -> Result<StatusReport> {
+        self.report_with_states_mode(state, states, true)
+    }
+
+    fn report_with_states_mode(
+        &self,
+        state: &ChangeState,
+        states: &BTreeMap<String, ChangeState>,
+        listing: bool,
+    ) -> Result<StatusReport> {
         let declarations = crate::declarations::for_change(&self.cwd, state)?;
-        let mut report = status::build(
-            state,
-            &self.cwd,
-            &declarations,
-            dependency_status(state, states),
-            changes_blocked_by(&state.change_id, states),
-            fork::fork_slug_for_branch(&self.cwd, &state.branch)?,
-        )?;
+        let dep_status = dependency_status(state, states);
+        let blocks = changes_blocked_by(&state.change_id, states);
+        let fork = fork::fork_slug_for_branch(&self.cwd, &state.branch)?;
+        let mut report = if listing {
+            status::build_for_listing(state, &self.cwd, &declarations, dep_status, blocks, fork)?
+        } else {
+            status::build(state, &self.cwd, &declarations, dep_status, blocks, fork)?
+        };
         report.require_provisional_replay(crate::provisional::obsolete_ancestry(
             &self.cwd, state, states,
         )?);
