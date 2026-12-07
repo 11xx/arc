@@ -897,6 +897,62 @@ impl DebtMissing {
     }
 }
 
+/// How urgent or risky a change's review obligation is to drain, orthogonal to
+/// what review coverage is missing (`DebtMissing`).
+///
+/// Declaration order is queue order: highest importance first (`Critical < High
+/// < Normal < Low` in derived `Ord`). Use [`Self::higher`] and
+/// [`Self::meets_minimum`] rather than `<` / `>` directly so comparisons stay
+/// unambiguous.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+#[clap(rename_all = "kebab-case")]
+pub enum DebtImportance {
+    /// Highest-risk or urgent obligation; drained first.
+    Critical,
+    /// Elevated risk or blast radius; minimum for declared danger surfaces.
+    High,
+    /// Ordinary review obligation (default when undeclared without danger).
+    Normal,
+    /// Low-risk or routine work; still owed until discharged.
+    Low,
+}
+
+impl DebtImportance {
+    /// Every rank, in queue order (highest importance first).
+    pub const ALL: [DebtImportance; 4] = [
+        DebtImportance::Critical,
+        DebtImportance::High,
+        DebtImportance::Normal,
+        DebtImportance::Low,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::High => "high",
+            Self::Normal => "normal",
+            Self::Low => "low",
+        }
+    }
+
+    /// Return the more urgent of two importance ranks.
+    pub fn higher(self, other: Self) -> Self {
+        if self <= other {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// Whether `self` is at least as urgent as `minimum`.
+    pub fn meets_minimum(self, minimum: Self) -> bool {
+        self <= minimum
+    }
+}
+
 /// Why routing does not count a read as independent of its author. A closed
 /// set arc validates and never computes: routing assesses a reviewer against
 /// the authors, and arc keeps the names it was given. Declaration order is
@@ -1840,6 +1896,19 @@ pub enum Payload {
         /// what shipped, discharges it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         extent: Option<crate::extent::Extent>,
+    },
+    /// An explicit importance rank recorded for a change's review obligation,
+    /// orthogonal to deficit kind and never discharging or weakening the debt.
+    ///
+    /// Attaches to the change so re-declaring debt on a later patchset keeps
+    /// its rank; `debt_event_id` records which in-force debt event stood when
+    /// this rank was declared.
+    #[serde(rename = "debt-importance-declared")]
+    DebtImportanceDeclared {
+        rank: DebtImportance,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        debt_event_id: String,
     },
     /// Dirty-tree evidence allowed to count, for one revision.
     ///
@@ -3484,7 +3553,8 @@ pub fn append_permission(payload: &Payload) -> AppendPermission {
         | Payload::ForgePrState { .. } => AppendPermission::AnyPhaseFact,
         Payload::ChangelogRecorded { .. }
         | Payload::AuditDebtDeclared { .. }
-        | Payload::DebtDeclared { .. } => {
+        | Payload::DebtDeclared { .. }
+        | Payload::DebtImportanceDeclared { .. } => {
             AppendPermission::OpenOrIntegratedFact
         }
         Payload::AuditVerdictRecorded { .. }

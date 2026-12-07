@@ -1058,7 +1058,7 @@ fn integrate_provisionally_inner(
                 // Judged as the execution would, and shown as a plan: the
                 // change reads as it would with the declaration, and nothing
                 // is written.
-                let planned = declaration.planned();
+                let planned = declaration.planned_with_importance(debt.importance);
                 if !args.json {
                     for line in planned.describe() {
                         println!("dry-run: {line}");
@@ -1087,8 +1087,28 @@ fn integrate_provisionally_inner(
                     }
                 };
                 written_debt = receipt.event_written_over(&state).map(str::to_string);
+                let debt_event_id = receipt.event_id.clone();
                 *debt_effect = Some((receipt, details));
                 state = store.state(&state.change_id)?;
+                if let Some(rank) = debt.importance {
+                    let rank_op = || {
+                        super::audit::record_debt_importance_locked(
+                            ctx,
+                            &store,
+                            &state,
+                            rank,
+                            None,
+                            &debt_event_id,
+                        )
+                    };
+                    if args.json {
+                        let (res, _) = crate::operation_output::capture(rank_op);
+                        res?;
+                    } else {
+                        rank_op()?;
+                    }
+                    state = store.state(&state.change_id)?;
+                }
             }
         }
     }

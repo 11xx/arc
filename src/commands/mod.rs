@@ -1643,6 +1643,10 @@ pub struct QueryArgs {
     pub harness: Option<String>,
     /// Only changes carrying an undischarged review obligation.
     pub debt: bool,
+    /// With `debt`, only obligations whose effective importance is one of these ranks.
+    pub debt_importance: Vec<DebtImportance>,
+    /// With `debt`, only obligations whose effective importance is at least this rank.
+    pub debt_min_importance: Option<DebtImportance>,
     /// Only changes whose gating approval is still owed corroboration.
     pub provisional: bool,
     /// Print the reads each integrated change received instead of the
@@ -1833,6 +1837,7 @@ mod tests {
             audit_findings: Default::default(),
             debt: None,
             superseded_debt: None,
+            debt_importance_history: Vec::new(),
             blocked_on_stages: Vec::new(),
             verifications: Vec::new(),
             post_integration_verifications: Vec::new(),

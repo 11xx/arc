@@ -9,6 +9,7 @@ struct DebtEntry {
     /// What the obligation says is missing. `None` on one recorded before
     /// kinds were kept, whose meaning is legacy independent-review debt.
     missing: Option<DebtMissing>,
+    importance: DebtImportance,
     production: Option<DebtProduction>,
     coverage: Option<Vec<DebtCoverage>>,
     ineligible: Option<crate::state::DebtRead>,
@@ -28,9 +29,10 @@ impl DebtEntry {
 
     fn detail(&self) -> String {
         format!(
-            "{} ({}): owed: {}; {}; surfaces: {}{}",
+            "{} ({}): [{}] owed: {}; {}; surfaces: {}{}",
             self.change_id,
             crate::render::one_line(&self.title),
+            self.importance.as_str(),
             crate::render::one_line(&self.reason),
             crate::render::debt_line(
                 self.missing,
@@ -51,6 +53,7 @@ impl DebtEntry {
 pub(crate) struct DebtSummary {
     entries: Vec<DebtEntry>,
     by_kind: Vec<crate::inbox::DebtKindCount>,
+    by_importance: Vec<crate::inbox::DebtImportanceCount>,
     oldest_age_seconds: u64,
     surfaces: Vec<String>,
     unknown_surface_entries: usize,
@@ -72,9 +75,10 @@ impl DebtSummary {
             }
         };
         format!(
-            "{} outstanding ({}); oldest {}; surfaces ({}): {}{}",
+            "{} outstanding ({}); by importance: {}; oldest {}; surfaces ({}): {}{}",
             self.entries.len(),
             crate::inbox::DebtKindCount::render(&self.by_kind),
+            crate::inbox::DebtImportanceCount::render(&self.by_importance),
             crate::journal::format_age(self.oldest_age_seconds),
             self.surfaces.len(),
             surfaces,
@@ -102,12 +106,18 @@ impl DebtSummary {
                 );
                 match &entry.review_subject {
                     Some(subject) => println!(
-                        "  {}: {}; {}",
+                        "  {}: [{}] {}; {}",
                         entry.change_id,
+                        entry.importance.as_str(),
                         crate::render::review_subject_detail(subject),
                         production
                     ),
-                    None => println!("  {}: {}", entry.change_id, production),
+                    None => println!(
+                        "  {}: [{}] {}",
+                        entry.change_id,
+                        entry.importance.as_str(),
+                        production
+                    ),
                 }
             }
         }
@@ -196,6 +206,7 @@ pub(crate) fn collect_debts(
             title: state.title.clone(),
             reason: debt.reason.clone(),
             missing: debt.missing,
+            importance: debt.importance.rank,
             production: debt.production.clone(),
             coverage: debt.coverage.clone(),
             ineligible: debt.ineligible.clone(),
@@ -206,8 +217,22 @@ pub(crate) fn collect_debts(
             surfaces: surfaces.of(state, debt),
         });
     }
-    entries.sort_by(|a, b| a.change_id.cmp(&b.change_id));
-    let entries = crate::inbox::below_floor_first(entries, |entry| entry.ineligible.as_ref());
+    entries.sort_by(|a, b| {
+        crate::inbox::debt_sort_key(
+            a.importance,
+            a.missing,
+            a.ineligible.as_ref(),
+            Some(a.declared_at),
+            &a.change_id,
+        )
+        .cmp(&crate::inbox::debt_sort_key(
+            b.importance,
+            b.missing,
+            b.ineligible.as_ref(),
+            Some(b.declared_at),
+            &b.change_id,
+        ))
+    });
     let oldest = entries
         .iter()
         .map(|entry| entry.declared_at)
@@ -250,6 +275,9 @@ pub(crate) fn collect_debts(
     };
     Ok(DebtSummary {
         by_kind: crate::inbox::debt_kind_counts(entries.iter().map(|entry| entry.missing)),
+        by_importance: crate::inbox::debt_importance_counts(
+            entries.iter().map(|entry| entry.importance),
+        ),
         entries,
         oldest_age_seconds,
         surfaces: surfaces.into_iter().collect(),
@@ -834,6 +862,12 @@ pub fn inbox(ctx: &Ctx, assigned_to: Option<String>, json: bool) -> Result<()> {
                     "  by kind: {}",
                     crate::inbox::DebtKindCount::render(&inbox.debt_owed_by_kind)
                 );
+                if !inbox.debt_owed_by_importance.is_empty() {
+                    println!(
+                        "  by importance: {}",
+                        crate::inbox::DebtImportanceCount::render(&inbox.debt_owed_by_importance)
+                    );
+                }
             }
             for row in rows {
                 let claim_details = row
@@ -873,8 +907,12 @@ pub fn inbox(ctx: &Ctx, assigned_to: Option<String>, json: bool) -> Result<()> {
                     );
                 }
                 if name == "debt-owed" {
+                    let importance = row
+                        .debt_importance
+                        .unwrap_or(DebtImportance::Normal)
+                        .as_str();
                     println!(
-                        "    {}",
+                        "    [{importance}] {}",
                         crate::render::debt_line(
                             row.debt_missing,
                             row.debt_production.as_ref(),

@@ -95,9 +95,9 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use commands::{fork, AnchorArgs, Ctx, ListFormat, QueryArgs};
 use model::{
-    ActorSource, DebtMissing, DispositionStatus, ExternalVerdict, GateEvent, MessageSeverity,
-    MessageType, ProbePhase, ReviewCause, ReviewQualifier, RunOutcome, Severity, Side, Verdict,
-    VerdictRelationKind, VerifyResult,
+    ActorSource, DebtImportance, DebtMissing, DispositionStatus, ExternalVerdict, GateEvent,
+    MessageSeverity, MessageType, ProbePhase, ReviewCause, ReviewQualifier, RunOutcome, Severity,
+    Side, Verdict, VerdictRelationKind, VerifyResult,
 };
 use std::path::{Path, PathBuf};
 
@@ -582,6 +582,26 @@ enum Cmd {
         /// Only changes that integrated owing a review nobody has recorded yet
         #[arg(long = "debt")]
         debt: bool,
+        /// With --debt, only owed obligations whose effective importance matches
+        /// one of these ranks (repeatable)
+        #[arg(
+            long = "importance",
+            value_enum,
+            value_name = "RANK",
+            requires = "debt",
+            conflicts_with = "min_importance"
+        )]
+        importance: Vec<DebtImportance>,
+        /// With --debt, only owed obligations whose effective importance is at
+        /// least this rank (`critical` > `high` > `normal` > `low`)
+        #[arg(
+            long = "min-importance",
+            value_enum,
+            value_name = "RANK",
+            requires = "debt",
+            conflicts_with = "importance"
+        )]
+        min_importance: Option<DebtImportance>,
         /// Only changes whose gating approval was recorded as owed
         /// corroboration and has not received it — from an independent
         /// approval of the same patchset, or from an audit
@@ -3127,6 +3147,18 @@ enum Cmd {
         /// `--json` carries the same receipt
         #[arg(long = "debt", value_name = "REASON")]
         debt: Option<String>,
+        /// Explicit triage importance rank for the debt (`critical`, `high`,
+        /// `normal`, `low`). Recorded as a separate append-only fact without
+        /// altering the debt event or integration authorization. Changes opened
+        /// `--dangerous` or touching declared `[danger]` paths carry a minimum
+        /// effective rank of `high`
+        #[arg(
+            long = "importance",
+            value_enum,
+            value_name = "RANK",
+            requires = "debt"
+        )]
+        debt_importance: Option<DebtImportance>,
         /// What kind of deficit the debt records. Omitted, arc derives it from
         /// the ledger; a declared kind wins, because arc cannot tell a merge
         /// resolution from a repair. `ineligible-review` records that a read
@@ -3278,7 +3310,13 @@ enum Cmd {
         #[arg(long = "no-trailers", conflicts_with_all = ["recover", "abandon"])]
         no_trailers: bool,
     },
-    /// Record a review obligation this change carries but has not discharged
+    /// Record a review obligation this change carries, or set its triage importance rank
+    ///
+    /// Pass `--reason` to declare a debt (optionally alongside `--importance`
+    /// and `--note`), or pass `--importance` alone to rank an in-force debt
+    /// without altering its bound patchset or discharge rules. Importance is
+    /// orthogonal to deficit kind (`arc guide debt-recovery`) and never weakens
+    /// or discharges an obligation.
     ///
     /// A waiver binds to the patchset's review head, following only
     /// signature-only and role-addition rewrites. Any other message or content
@@ -3298,13 +3336,25 @@ enum Cmd {
     Debt {
         /// Change that owes the review
         change: String,
-        /// What review is owed, and why it could not run. The debt already
+        /// What review is owed, and why it could not run. Required unless
+        /// `--importance` is given to rank an in-force debt. The debt already
         /// in force, declared again unchanged, is reused rather than recorded
         /// twice. Extents compare at their signature-only or role-addition
         /// successors; confirmation syncs the unchanged backing publication.
         /// Imported obligations confirm the event in its backing import batch.
-        #[arg(long)]
-        reason: String,
+        #[arg(long, required_unless_present = "importance")]
+        reason: Option<String>,
+        /// Explicit triage importance rank for this change's review debt
+        /// (`critical`, `high`, `normal`, `low`). Attaches to the change and
+        /// carries forward across debt re-declarations without modifying the
+        /// debt event or its patchset binding. Changes opened `--dangerous` or
+        /// integrated touching a declared `[danger]` path carry a minimum
+        /// effective rank of `high`.
+        #[arg(long, value_enum)]
+        importance: Option<DebtImportance>,
+        /// Optional explanation recorded beside `--importance`
+        #[arg(long, value_name = "WHY", requires = "importance")]
+        note: Option<String>,
         /// What kind of deficit this records. Omitted, arc derives it from the
         /// ledger; a declared kind wins, because arc cannot tell a merge
         /// resolution from a repair. `ineligible-review` records that a read
@@ -3316,14 +3366,14 @@ enum Cmd {
         /// `findings-deferred` and `replayed-unread` are derived only:
         /// final-round integration and `arc land` record them respectively, and
         /// declaring it is refused
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, requires = "reason")]
         kind: Option<DebtMissing>,
         /// The verdict or audit event of the read an `ineligible-review` debt
         /// names: a verdict on the patchset the debt covers or, once the
         /// change integrated, an audit of what shipped. Omitted, the latest
         /// such verdict, else the latest audit. Refused when there is
         /// neither, or the event is not one of them
-        #[arg(long = "read", value_name = "EVENT")]
+        #[arg(long = "read", value_name = "EVENT", requires = "reason")]
         read: Option<String>,
         /// Why routing did not count that read: an `agent-routing assess
         /// --json` file (schema `agent-routing-assessment/1` or `/2`). arc
@@ -3332,16 +3382,21 @@ enum Cmd {
         /// floor. The record reads as assessed. A file under which that read
         /// would discharge the debt is refused: without `review_clearance`
         /// its independence decides, under it the read's clearance does
-        #[arg(long = "assessment", value_name = "FILE", conflicts_with_all = ["qualifiers", "route_version"])]
+        #[arg(long = "assessment", value_name = "FILE", requires = "reason", conflicts_with_all = ["qualifiers", "route_version"])]
         assessment: Option<PathBuf>,
         /// A qualifier named by hand, repeatable: `same-model`, `same-family`,
         /// `below-floor`, `floor-unknown`, `reviewer-unseated`. The record
         /// reads as declared, which nothing corroborates
-        #[arg(long = "qualifier", value_name = "QUALIFIER", value_enum)]
+        #[arg(
+            long = "qualifier",
+            value_name = "QUALIFIER",
+            value_enum,
+            requires = "reason"
+        )]
         qualifiers: Vec<ReviewQualifier>,
         /// The routing version that assessed the read, with `--qualifier`.
         /// Recorded as a coordinate and nothing else
-        #[arg(long = "route-version", value_name = "VERSION")]
+        #[arg(long = "route-version", value_name = "VERSION", requires = "reason")]
         route_version: Option<String>,
         /// What the owed review must cover: the whole subject, which is the
         /// patchset the debt binds to (once the change closed, what shipped;
@@ -3354,6 +3409,7 @@ enum Cmd {
             long = "extent",
             value_enum,
             value_name = "whole",
+            requires = "reason",
             conflicts_with = "extent_paths"
         )]
         extent: Option<crate::extent::WholeExtent>,
@@ -3363,7 +3419,7 @@ enum Cmd {
         /// to every matching path with its blob at the subject's revision,
         /// and in the diff domain to each deletion with its blob at the base.
         /// The glob is never stored. A glob matching nothing is refused
-        #[arg(long = "extent-paths", value_name = "GLOB", num_args = 1..)]
+        #[arg(long = "extent-paths", value_name = "GLOB", num_args = 1.., requires = "reason")]
         extent_paths: Vec<String>,
         /// Entries `--extent-paths` leaves out, as globs resolved the same
         /// way and recorded as the extent's exclusions. A glob matching
@@ -3373,7 +3429,12 @@ enum Cmd {
         /// The extent's domain: `diff`, the change from its patchset's base
         /// to its head (the default), or `tree`, the candidate tree at that
         /// head. A read of one domain never covers an obligation of the other
-        #[arg(long = "extent-domain", value_enum, value_name = "DOMAIN")]
+        #[arg(
+            long = "extent-domain",
+            value_enum,
+            value_name = "DOMAIN",
+            requires = "reason"
+        )]
         extent_domain: Option<crate::extent::Domain>,
     },
     /// Record a review performed after integration (never a late verdict)
@@ -7551,6 +7612,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             commit,
             forge,
             debt,
+            importance,
+            min_importance,
             provisional,
             assurance,
             stale,
@@ -7570,6 +7633,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                         actor,
                         harness,
                         debt,
+                        debt_importance: importance,
+                        debt_min_importance: min_importance,
                         provisional,
                         assurance,
                         stale,
@@ -8714,6 +8779,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             expect_basis,
             shape,
             debt,
+            debt_importance,
             debt_kind,
             read,
             assessment,
@@ -8767,6 +8833,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                             qualifiers,
                             route_version,
                         },
+                        importance: debt_importance,
                     }),
                     no_trailers,
                 },
@@ -8775,6 +8842,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         Cmd::Debt {
             change,
             reason,
+            importance,
+            note,
             kind,
             read,
             assessment,
@@ -8797,7 +8866,16 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 extent_exclude,
                 extent_domain,
             )?;
-            commands::declare_debt(&ctx, &change, reason, kind, &inputs, extent.as_ref())?;
+            commands::declare_debt(
+                &ctx,
+                &change,
+                reason,
+                kind,
+                &inputs,
+                extent.as_ref(),
+                importance,
+                note,
+            )?;
             Ok(0)
         }
         Cmd::Audit {

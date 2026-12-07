@@ -330,27 +330,127 @@ fn bind_assessment_to(
     }
 }
 
-/// Record the obligation. Allowed while open (declared at integration time)
-/// and after integration (discovered later).
+/// Record the obligation, rank an in-force debt's importance, or both.
+/// Allowed while open (declared at integration time) and after integration
+/// (discovered or ranked later).
+#[allow(clippy::too_many_arguments)]
 pub fn declare_debt(
     ctx: &Ctx,
     reference: &str,
-    reason: String,
+    reason: Option<String>,
     kind: Option<DebtMissing>,
     inputs: &IneligibleInputs,
     extent: Option<&crate::extent::ExtentInput>,
+    importance: Option<DebtImportance>,
+    note: Option<String>,
 ) -> Result<()> {
-    let reason = reason.trim();
-    if reason.is_empty() {
-        bail!("--reason must say what review is owed and why it could not run");
+    let reason = match reason {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                bail!("--reason must say what review is owed and why it could not run");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let note = match note {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                bail!("--note must not be empty");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    if reason.is_none() && importance.is_none() {
+        bail!("provide --reason to declare debt or --importance to rank an in-force debt");
     }
     let store = ctx.store()?;
     let change_id = store.resolve_change(reference)?;
     let _transition = store.lock_transition(&change_id)?;
     let st = store.state(&change_id)?;
-    plan_debt_with(ctx, &store, &st, reason, kind, inputs, extent)?
-        .declare(&store)
-        .map(|_| ())
+    match (reason, importance) {
+        (Some(reason), importance) => {
+            let receipt =
+                plan_debt_with(ctx, &store, &st, &reason, kind, inputs, extent)?.declare(&store)?;
+            if let Some(rank) = importance {
+                let st = store.state(&change_id)?;
+                record_debt_importance_locked(ctx, &store, &st, rank, note, &receipt.event_id)?;
+            }
+            Ok(())
+        }
+        (None, Some(rank)) => {
+            let Some(debt) = st.debt.as_ref() else {
+                if st.superseded_debt.is_some() {
+                    bail!(
+                        "{change_id}'s review waiver was retired by an approval; no debt is currently in force"
+                    );
+                }
+                bail!("{change_id} has no review debt in force; declare one with --reason first");
+            };
+            if debt.standing == crate::state::DebtStanding::Discharged {
+                bail!("{change_id}'s review debt is already discharged and cannot be ranked");
+            }
+            let debt_event_id = debt.event_id.clone();
+            record_debt_importance_locked(ctx, &store, &st, rank, note, &debt_event_id)?;
+            Ok(())
+        }
+        (None, None) => unreachable!(),
+    }
+}
+
+/// Record an explicit importance rank against an in-force debt event while the
+/// caller holds the change transition lock. Repeating the same rank, note, and
+/// declarer is idempotent and writes nothing.
+pub(super) fn record_debt_importance_locked(
+    ctx: &Ctx,
+    store: &Store,
+    st: &ChangeState,
+    rank: DebtImportance,
+    note: Option<String>,
+    debt_event_id: &str,
+) -> Result<String> {
+    let payload = Payload::DebtImportanceDeclared {
+        rank,
+        note: note.clone(),
+        debt_event_id: debt_event_id.to_string(),
+    };
+    ensure_append_allowed(st, &payload)?;
+    let mut event = ctx.event(store, &st.change_id, payload)?;
+    if let Some(existing) = st.debt_importance_history.last().filter(|entry| {
+        entry.rank == rank
+            && entry.note == note
+            && entry.declared_by == event.actor
+            && entry.on_behalf_of == event.on_behalf_of
+    }) {
+        crate::operation_println!(
+            "debt importance already {} ({})",
+            rank.as_str(),
+            existing.event_id
+        );
+        return Ok(existing.event_id.clone());
+    }
+    store.append_local_event(&mut event)?;
+    let updated = store.state(&st.change_id)?;
+    let effective = updated.compute_debt_importance();
+    if effective.rank != rank {
+        let by = effective
+            .danger
+            .as_ref()
+            .map(crate::state::DebtImportanceDanger::label)
+            .unwrap_or_else(|| "declared danger".to_string());
+        crate::operation_println!(
+            "debt importance declared {} (effective {}: {by})",
+            rank.as_str(),
+            effective.rank.as_str()
+        );
+    } else {
+        crate::operation_println!("debt importance set to {}", rank.as_str());
+    }
+    crate::operation_println!("event: {}", event.event_id);
+    Ok(event.event_id.clone())
 }
 
 /// What a debt declaration observed about its event: the event, and whether
@@ -621,8 +721,12 @@ impl DebtPlan {
     }
 
     /// The debt as a plan reports it, whose event is the one already in the
-    /// ledger or none until `declare` writes it.
-    pub fn planned(&self) -> crate::integration::PlannedDebt {
+    /// ledger or none until `declare` writes it, carrying any requested
+    /// importance rank.
+    pub fn planned_with_importance(
+        &self,
+        importance: Option<DebtImportance>,
+    ) -> crate::integration::PlannedDebt {
         crate::integration::PlannedDebt {
             disposition: if self.restated.is_some() {
                 crate::integration::DebtDisposition::AlreadyDeclared
@@ -634,6 +738,7 @@ impl DebtPlan {
             patchset_id: self.patchset_id.clone(),
             event_id: self.restated.as_ref().map(|debt| debt.event_id.clone()),
             ineligible: self.ineligible.clone(),
+            importance,
         }
     }
 

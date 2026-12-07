@@ -749,6 +749,140 @@ impl DebtStanding {
     }
 }
 
+/// Where a review obligation's effective importance rank came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DebtImportanceSource {
+    /// Set by an explicit `debt-importance-declared` event (at or above any
+    /// danger minimum).
+    Declared,
+    /// Raised to `high` by the project's declared `[danger]` paths or a
+    /// `--dangerous` opening above the default or a lower declared rank.
+    Danger,
+    /// Neither an explicit declaration nor a danger minimum applies (`normal`).
+    Default,
+}
+
+impl DebtImportanceSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Declared => "declared",
+            Self::Danger => "danger",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// Ledger-recorded danger fact that sets a minimum importance of `high`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DebtImportanceDanger {
+    pub rule: DangerRule,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
+impl DebtImportanceDanger {
+    pub fn label(&self) -> String {
+        match self.rule {
+            DangerRule::Escalated => "opened --dangerous".to_string(),
+            DangerRule::DeclaredPath if !self.paths.is_empty() => {
+                format!("declared path: {}", self.paths.join(", "))
+            }
+            DangerRule::DeclaredPath => "declared path".to_string(),
+            other => format!("{other:?}").to_lowercase(),
+        }
+    }
+}
+
+/// One recorded explicit importance declaration on a change's review debt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DebtImportanceEntry {
+    pub event_id: String,
+    pub rank: DebtImportance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The debt event in force when this rank was declared (provenance only).
+    pub against: String,
+    pub declared_by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub declared_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Effective importance rank for a review obligation, derived from the latest
+/// explicit declaration (if any) and ledger-recorded danger facts alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DebtImportanceView {
+    pub rank: DebtImportance,
+    pub source: DebtImportanceSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared: Option<DebtImportanceEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub danger: Option<DebtImportanceDanger>,
+}
+
+impl Default for DebtImportanceView {
+    fn default() -> Self {
+        Self {
+            rank: DebtImportance::Normal,
+            source: DebtImportanceSource::Default,
+            declared: None,
+            danger: None,
+        }
+    }
+}
+
+impl DebtImportanceView {
+    /// Human-readable one-line summary of effective rank and provenance.
+    pub fn label(&self, current_debt_event_id: Option<&str>) -> String {
+        let mut details = Vec::new();
+        match self.source {
+            DebtImportanceSource::Default => details.push("default".to_string()),
+            DebtImportanceSource::Danger => {
+                if let Some(danger) = &self.danger {
+                    details.push(danger.label());
+                }
+                if let Some(declared) = &self.declared {
+                    let mut text = format!(
+                        "declared {} by {}",
+                        declared.rank.as_str(),
+                        declared.declared_by
+                    );
+                    if let Some(note) = &declared.note {
+                        text.push_str(&format!(": {}", crate::render::one_line(note)));
+                    }
+                    if current_debt_event_id.is_some_and(|id| id != declared.against) {
+                        text.push_str(&format!("; against {}", declared.against));
+                    }
+                    details.push(text);
+                }
+            }
+            DebtImportanceSource::Declared => {
+                if let Some(declared) = &self.declared {
+                    let mut text = format!("declared by {}", declared.declared_by);
+                    if let Some(note) = &declared.note {
+                        text.push_str(&format!(": {}", crate::render::one_line(note)));
+                    }
+                    if current_debt_event_id.is_some_and(|id| id != declared.against) {
+                        text.push_str(&format!("; against {}", declared.against));
+                    }
+                    details.push(text);
+                }
+                if let Some(danger) = &self.danger {
+                    details.push(danger.label());
+                }
+            }
+        }
+        format!("{} ({})", self.rank.as_str(), details.join("; "))
+    }
+}
+
 /// A declared review obligation and where it stands.
 #[derive(Debug, Clone, Serialize)]
 pub struct Debt {
@@ -818,6 +952,9 @@ pub struct Debt {
     /// predicate once every event is in. `discharged_by` is the discharger
     /// only when this is [`DebtStanding::Discharged`].
     pub standing: DebtStanding,
+    /// Effective triage importance rank, orthogonal to `missing` and
+    /// `standing`, computed from ledger facts alone.
+    pub importance: DebtImportanceView,
 }
 
 /// The read an `ineligible-review` debt names, as the ledger reads it now.
@@ -1878,6 +2015,10 @@ pub struct ChangeState {
     /// so that a different privilege scope or clearance context can restore it.
     #[serde(skip)]
     pub(crate) superseded_debt: Option<Box<Debt>>,
+    /// Chronological history of explicit debt importance declarations on this
+    /// change, oldest first. Carried forward across debt re-declarations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub debt_importance_history: Vec<DebtImportanceEntry>,
     /// The latest dirty-tree waiver, which counts only while it names the
     /// current head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2651,6 +2792,7 @@ pub fn reduce_with_repository(
                     audit_findings: BTreeMap::new(),
                     debt: None,
                     superseded_debt: None,
+                    debt_importance_history: Vec::new(),
                     blocked_on_stages: Vec::new(),
                     lands_with: Vec::new(),
                     cross_repo_lands_with: Vec::new(),
@@ -3481,6 +3623,7 @@ pub fn reduce_with_repository(
                     discharged_by_event_id: None,
                     discharge_extent: None,
                     standing: DebtStanding::Declared,
+                    importance: DebtImportanceView::default(),
                 });
             }
             Payload::DebtDeclared {
@@ -3527,6 +3670,25 @@ pub fn reduce_with_repository(
                     discharged_by_event_id: None,
                     discharge_extent: None,
                     standing: DebtStanding::Declared,
+                    importance: DebtImportanceView::default(),
+                });
+            }
+            Payload::DebtImportanceDeclared {
+                rank,
+                note,
+                debt_event_id,
+            } => {
+                state.debt_importance_history.push(DebtImportanceEntry {
+                    event_id: ev.event_id.clone(),
+                    rank: *rank,
+                    note: note.clone(),
+                    against: debt_event_id.clone(),
+                    declared_by: ev.actor.clone(),
+                    on_behalf_of: ev.on_behalf_of.clone(),
+                    model: ev.model.clone(),
+                    harness: ev.harness.clone(),
+                    session: ev.session.clone(),
+                    declared_at: ev.created_at,
                 });
             }
             Payload::AuditVerdictRecorded {
@@ -4328,6 +4490,7 @@ pub fn reduce_with_repository(
                         discharged_by_event_id: None,
                         discharge_extent: None,
                         standing: DebtStanding::Declared,
+                        importance: DebtImportanceView::default(),
                     });
                 }
                 closure.authorization = authorization.clone();
@@ -5747,6 +5910,7 @@ impl ChangeState {
             .closure
             .as_ref()
             .and_then(|closure| closure.integrator.clone());
+        let importance = self.compute_debt_importance();
         let current = self.debt.as_mut().expect("held debt");
         if let (Some(production), Some(integrator)) = (current.production.as_mut(), integrator) {
             production.integrator = Some(integrator);
@@ -5758,6 +5922,54 @@ impl ChangeState {
         current.discharged_by = discharged_by.map(|(_, coverage)| coverage);
         current.ineligible = read;
         current.standing = standing;
+        current.importance = importance;
+    }
+
+    /// Compute the effective importance rank from ledger facts alone: the
+    /// latest explicit declaration (if any) combined with a hard `high`
+    /// minimum when the change was opened `--dangerous` or integrated touching
+    /// a project-declared `[danger]` path.
+    pub(crate) fn compute_debt_importance(&self) -> DebtImportanceView {
+        let declared = self.debt_importance_history.last().cloned();
+        let recorded_danger = self
+            .closure
+            .as_ref()
+            .and_then(|closure| closure.authorization.as_ref())
+            .and_then(|auth| auth.danger.as_ref());
+        let danger = match recorded_danger {
+            Some(scope) if scope.rule == DangerRule::Escalated => Some(DebtImportanceDanger {
+                rule: DangerRule::Escalated,
+                paths: Vec::new(),
+            }),
+            Some(scope) if scope.rule == DangerRule::DeclaredPath => Some(DebtImportanceDanger {
+                rule: DangerRule::DeclaredPath,
+                paths: scope.paths.clone(),
+            }),
+            _ if self.dangerous => Some(DebtImportanceDanger {
+                rule: DangerRule::Escalated,
+                paths: Vec::new(),
+            }),
+            _ => None,
+        };
+        let (rank, source) = match (declared.as_ref().map(|entry| entry.rank), danger.as_ref()) {
+            (Some(rank), Some(_)) => {
+                let effective = rank.higher(DebtImportance::High);
+                if effective == rank {
+                    (effective, DebtImportanceSource::Declared)
+                } else {
+                    (effective, DebtImportanceSource::Danger)
+                }
+            }
+            (None, Some(_)) => (DebtImportance::High, DebtImportanceSource::Danger),
+            (Some(rank), None) => (rank, DebtImportanceSource::Declared),
+            (None, None) => (DebtImportance::Normal, DebtImportanceSource::Default),
+        };
+        DebtImportanceView {
+            rank,
+            source,
+            declared,
+            danger,
+        }
     }
 
     /// The verdict or audit that discharges `debt`: the first audit, else the
@@ -8127,5 +8339,245 @@ mod tests {
                 assert_eq!(debt.partial_coverage[0].reason, "revision-mismatch");
             }
         }
+    }
+
+    #[test]
+    fn debt_importance_helpers_order_consistently() {
+        use DebtImportance::*;
+        assert_eq!(Critical.higher(High), Critical);
+        assert_eq!(Low.higher(High), High);
+        assert_eq!(Normal.higher(Low), Normal);
+        assert_eq!(High.higher(Critical), Critical);
+
+        assert!(Critical.meets_minimum(High));
+        assert!(High.meets_minimum(High));
+        assert!(!Normal.meets_minimum(High));
+        assert!(!Low.meets_minimum(High));
+        assert!(Low.meets_minimum(Low));
+    }
+
+    #[test]
+    fn importance_events_never_alter_standing_outstanding_or_discharge() {
+        let base_events = extent_fixture();
+        let debt_id = base_events[2].event_id.clone();
+        let baseline = reduce(&base_events).unwrap();
+        assert_eq!(baseline.debt_standing(), Some(DebtStanding::Owed));
+        assert!(baseline.debt_outstanding());
+        assert!(baseline.debt.as_ref().unwrap().discharged_by.is_none());
+
+        let sequences: &[&[DebtImportance]] = &[
+            &[DebtImportance::Low],
+            &[DebtImportance::Critical, DebtImportance::Low],
+            &[
+                DebtImportance::High,
+                DebtImportance::Normal,
+                DebtImportance::Low,
+                DebtImportance::Critical,
+            ],
+        ];
+        for seq in sequences {
+            let mut events = base_events.clone();
+            for &rank in *seq {
+                events.push(ev(
+                    "fix",
+                    Payload::DebtImportanceDeclared {
+                        rank,
+                        note: Some("triaged".into()),
+                        debt_event_id: debt_id.clone(),
+                    },
+                ));
+            }
+            let ranked = reduce(&events).unwrap();
+            assert_eq!(ranked.debt_standing(), baseline.debt_standing());
+            assert_eq!(ranked.debt_outstanding(), baseline.debt_outstanding());
+            assert_eq!(
+                ranked.debt.as_ref().unwrap().discharged_by_event_id,
+                baseline.debt.as_ref().unwrap().discharged_by_event_id
+            );
+            assert_eq!(
+                ranked.debt.as_ref().unwrap().missing,
+                baseline.debt.as_ref().unwrap().missing
+            );
+            assert_eq!(
+                ranked.debt.as_ref().unwrap().importance.rank,
+                *seq.last().unwrap()
+            );
+            assert_eq!(ranked.debt_importance_history.len(), seq.len());
+
+            // Same discharging audit still discharges regardless of rank sequence.
+            events.push(extent_audit(scoped_extent("b0b0b0b0b0", "a1a1a1a1a1")));
+            let discharged = reduce(&events).unwrap();
+            assert_eq!(discharged.debt_standing(), Some(DebtStanding::Discharged));
+            assert!(!discharged.debt_outstanding());
+        }
+    }
+
+    #[test]
+    fn danger_minimum_truth_table_and_carry_forward() {
+        let with_danger = |rule: DangerRule,
+                           paths: Vec<String>,
+                           opened_dangerous: bool,
+                           declared: Option<DebtImportance>| {
+            let mut open = opened("fix");
+            if let Payload::ChangeOpened { dangerous, .. } = &mut open.payload {
+                *dangerous = opened_dangerous;
+            }
+            let patch = ev(
+                "fix",
+                serde_json::from_value(serde_json::json!({
+                    "event_type": "patchset-added",
+                    "patchset_id": "ps-01",
+                    "base": "b0b0b0b0b0",
+                    "head": "a1a1a1a1a1"
+                }))
+                .unwrap(),
+            );
+            let debt = ev(
+                "fix",
+                Payload::DebtDeclared {
+                    reason: "review owed".into(),
+                    patchset_id: Some("ps-01".into()),
+                    missing: DebtMissing::NothingRead,
+                    coverage: Vec::new(),
+                    production: Some(test_production()),
+                    ineligible: None,
+                    replayed: None,
+                    extent: None,
+                },
+            );
+            let debt_id = debt.event_id.clone();
+            let auth: AuthorizationBasis = serde_json::from_value(serde_json::json!({
+                "gate_evidence": {},
+                "prerequisites": [],
+                "blocking_findings": [],
+                "holds": [],
+                "gates": {},
+                "policy": {
+                    "forbid_self_approval": true,
+                    "require_declared_actor": false,
+                    "provenance_git_identity": "default"
+                },
+                "danger": {
+                    "dangerous": matches!(rule, DangerRule::Escalated | DangerRule::DeclaredPath | DangerRule::NotDeclared | DangerRule::Undetermined),
+                    "rule": rule,
+                    "paths": paths
+                },
+                "audit_debt_event_id": debt_id
+            }))
+            .unwrap();
+            let integrated = ev(
+                "fix",
+                Payload::ChangeIntegrated {
+                    authority_grant_event_id: None,
+                    provisional_resolutions: Vec::new(),
+                    integrated_commit: "a1a1a1a1a1".into(),
+                    source_patchset_id: "ps-01".into(),
+                    source_head: "a1a1a1a1a1".into(),
+                    target_branch: "master".into(),
+                    target_before: "b0b0b0b0b0".into(),
+                    authorization: Some(auth),
+                    already_contained: false,
+                    shape: None,
+                    started_at: None,
+                    landing: None,
+                },
+            );
+            let mut events = vec![open, patch, debt, integrated];
+            if let Some(rank) = declared {
+                events.push(ev(
+                    "fix",
+                    Payload::DebtImportanceDeclared {
+                        rank,
+                        note: Some("note".into()),
+                        debt_event_id: debt_id.clone(),
+                    },
+                ));
+            }
+            (reduce(&events).unwrap(), events, debt_id)
+        };
+
+        // NotDeclared, Untouched, and Undetermined never raise above normal.
+        for rule in [
+            DangerRule::NotDeclared,
+            DangerRule::Untouched,
+            DangerRule::Undetermined,
+        ] {
+            let (state, _, _) = with_danger(rule, vec![], false, None);
+            let imp = &state.debt.as_ref().unwrap().importance;
+            assert_eq!(imp.rank, DebtImportance::Normal, "{rule:?}");
+            assert_eq!(imp.source, DebtImportanceSource::Default, "{rule:?}");
+            assert!(imp.danger.is_none(), "{rule:?}");
+        }
+
+        // DeclaredPath raises undeclared to high (source: danger).
+        let (state, _, _) = with_danger(
+            DangerRule::DeclaredPath,
+            vec!["src/gpu.rs".into()],
+            false,
+            None,
+        );
+        let imp = &state.debt.as_ref().unwrap().importance;
+        assert_eq!(imp.rank, DebtImportance::High);
+        assert_eq!(imp.source, DebtImportanceSource::Danger);
+        assert_eq!(imp.danger.as_ref().unwrap().paths, vec!["src/gpu.rs"]);
+
+        // DeclaredPath resists low while preserving declared rank & note.
+        let (state, _, _) = with_danger(
+            DangerRule::DeclaredPath,
+            vec!["src/gpu.rs".into()],
+            false,
+            Some(DebtImportance::Low),
+        );
+        let imp = &state.debt.as_ref().unwrap().importance;
+        assert_eq!(imp.rank, DebtImportance::High);
+        assert_eq!(imp.source, DebtImportanceSource::Danger);
+        assert_eq!(imp.declared.as_ref().unwrap().rank, DebtImportance::Low);
+
+        // DeclaredPath accepts high (source: declared) and critical (source: declared).
+        let (state, _, _) = with_danger(
+            DangerRule::DeclaredPath,
+            vec!["src/gpu.rs".into()],
+            false,
+            Some(DebtImportance::High),
+        );
+        let imp = &state.debt.as_ref().unwrap().importance;
+        assert_eq!(imp.rank, DebtImportance::High);
+        assert_eq!(imp.source, DebtImportanceSource::Declared);
+
+        let (state, mut events, first_debt_id) = with_danger(
+            DangerRule::DeclaredPath,
+            vec!["src/gpu.rs".into()],
+            false,
+            Some(DebtImportance::Critical),
+        );
+        let imp = &state.debt.as_ref().unwrap().importance;
+        assert_eq!(imp.rank, DebtImportance::Critical);
+        assert_eq!(imp.source, DebtImportanceSource::Declared);
+
+        // Re-declaring debt carries the rank forward and preserves `against`.
+        events.push(ev(
+            "fix",
+            Payload::DebtDeclared {
+                reason: "re-declared after integration".into(),
+                patchset_id: None,
+                missing: DebtMissing::NothingRead,
+                coverage: Vec::new(),
+                production: Some(test_production()),
+                ineligible: None,
+                replayed: None,
+                extent: None,
+            },
+        ));
+        let redeclared = reduce(&events).unwrap();
+        let imp = &redeclared.debt.as_ref().unwrap().importance;
+        assert_eq!(imp.rank, DebtImportance::Critical);
+        assert_eq!(imp.declared.as_ref().unwrap().against, first_debt_id);
+
+        // Escalated (--dangerous) raises to high even with NotDeclared policy.
+        let (state, _, _) = with_danger(DangerRule::NotDeclared, vec![], true, None);
+        let imp = &state.debt.as_ref().unwrap().importance;
+        assert_eq!(imp.rank, DebtImportance::High);
+        assert_eq!(imp.source, DebtImportanceSource::Danger);
+        assert_eq!(imp.danger.as_ref().unwrap().rule, DangerRule::Escalated);
     }
 }

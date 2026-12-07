@@ -1657,6 +1657,11 @@ pub fn markdown(
             } else {
                 let _ = writeln!(w, "  - Record: legacy");
             }
+            let _ = writeln!(
+                w,
+                "  - Importance: {}",
+                debt.importance.label(Some(&debt.event_id))
+            );
             if let Some(production) = &debt.production {
                 let _ = writeln!(w, "  - Produced: {}", debt_production_label(production));
             }
@@ -3403,6 +3408,22 @@ pub(crate) fn event_kind_summary(payload: &Payload) -> (&'static str, String) {
                     .unwrap_or_default(),
                 extent_label(extent.as_ref())
             ),
+        ),
+        Payload::DebtImportanceDeclared {
+            rank,
+            note,
+            debt_event_id,
+        } => (
+            "debt-importance-declared",
+            match note {
+                Some(note) => format!(
+                    "{} (against {}): {}",
+                    rank.as_str(),
+                    debt_event_id,
+                    one_line(note)
+                ),
+                None => format!("{} (against {})", rank.as_str(), debt_event_id),
+            },
         ),
         Payload::AuditVerdictRecorded {
             revision,

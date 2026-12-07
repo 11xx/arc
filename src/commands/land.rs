@@ -2992,6 +2992,7 @@ fn land_multi_repo(
                     reason: args.debt.clone().unwrap_or_default(),
                     kind: None,
                     read: Default::default(),
+                    importance: None,
                 });
             super::gatekeeping::integrate(
                 &step_ctx,

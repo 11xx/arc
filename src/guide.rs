@@ -3440,10 +3440,10 @@ REVIEW COVERAGE AND DEBT
   (`replayed` beside the debt). The edit was read and the context it landed
   in was not, so only an audit of the integrated revision discharges it; a
   verdict on the original patchset never does. A member no approval covers
-  carries the kind the ledger gives instead. The kind is the weight,
-  carried as a label rather than a number: `arc query --debt` works through
-  the list above in order, then by age, and every summary row splits its
-  count by kind rather than reporting one total.
+  carries the kind the ledger gives instead. Queues order by effective
+  importance first (`arc guide debt-recovery`), then work through the list
+  above in order, then by age; summary rows split counts by kind and
+  importance rather than reporting one total.
 
   An `ineligible-review` declaration names a read that does not count as
   independent. Under assessed clearance a findings approval also derives this
@@ -3628,6 +3628,8 @@ REVIEW COVERAGE AND DEBT
     arc inbox                       debt-owed bucket, including closed changes
     arc catchup                     the same, with each reason and review subject
     arc query --debt                change IDs alone, for scripting
+                                    (--importance <rank>... or
+                                     --min-importance <rank> narrows by rank)
     arc query --provisional         approvals still owed corroboration
                                     (query filters on flags alone; the acting
                                      identity never narrows a read, so --debt
@@ -3751,6 +3753,55 @@ REVIEW COVERAGE AND DEBT
   the read is judged by the actor, session and harness it records; commit
   trailers are declared text and never supply the missing model.
   That policy governs approval authority, not independent coverage.
+
+IMPORTANCE
+  Deficit kind measures how much review coverage is missing; importance
+  measures how urgent or risky what shipped is to drain. The two axes are
+  strictly orthogonal:
+
+    critical    highest-risk or urgent obligation; drained first
+    high        elevated risk or blast radius; minimum for declared danger
+    normal      ordinary obligation (default when undeclared without danger)
+    low         low-risk or routine work; still owed until discharged
+
+  Importance never discharges, weakens, or excuses a review obligation, never
+  overwrites `missing`, and never alters integration authorization or
+  `--expect-basis`. A `low` debt remains `owed` until an eligible read
+  discharges it.
+
+  Rank an obligation at declaration, at integration, or afterwards without
+  rewriting commits or altering patchset bindings:
+
+    arc debt <change> --reason <why> --importance <rank> [--note <why>]
+    arc debt <change> --importance <rank> [--note <why>]
+    arc integrate <change> --debt <why> --importance <rank>
+
+  Ranking writes an append-only `debt-importance-declared` event naming the
+  in-force debt event as provenance (`against`). The latest rank attaches to
+  the change and carries forward across later debt re-declarations on newer
+  patchsets so re-declaring never silently downgrades a rank. Repeating the
+  same rank, note, and declarer is idempotent and writes nothing. Ranking a
+  change with no debt in force (none declared, retired waiver, or already
+  discharged) refuses without writing.
+
+  DANGER MINIMUM. Derived on every read from ledger facts alone (never written
+  as an event): a change opened `--dangerous` (`escalated`) or integrated
+  touching a project-declared `[danger]` path (`declared-path`) has a hard
+  minimum effective rank of `high`. Undeclared (`not-declared`), untouched,
+  and undetermined danger scopes do not raise the rank. Declaring `low` or
+  `normal` on a dangerous change records the declaration and note verbatim
+  while effective rank stays `high` (`source: danger`); declaring `critical`
+  raises it above the minimum (`source: declared`).
+
+  QUEUES AND FILTERING. `arc query --debt`, `arc inbox`, `arc catchup`, and
+  `arc workspace backlog` share one queue order: effective importance
+  (`critical`..`low`), then deficit kind (`nothing-read`..`findings-deferred`),
+  then `below-floor` reads within `ineligible-review`, then oldest declaration
+  first, then `change_id`. Narrow `arc query --debt` with repeatable
+  `--importance <rank>` or `--min-importance <rank>`. `arc show`, `arc
+  status`, `arc check`, `arc explain`, and JSON views expose effective `rank`,
+  `source` (`declared`, `danger`, `default`), `declared`, `danger`, and
+  `debt_importance_history` (on `arc show --json`).
 
 REVIEW CLEARANCE
   Without `[policy] review_clearance = "assessed"`, identity, independence
@@ -8012,6 +8063,15 @@ SCHEMAS
   `.transitions/<successor>`, retained until source retirement. These files
   are recovery evidence, separate from versioned journal events.
 
+  `debt-importance-declared` is an optional append-only change event that
+  stamps no store format and authorizes nothing (import requires `Facts` and a
+  matching debt event in the change's combined history). Derived `debt.importance`
+  objects (`rank`, `source`, optional `declared` and `danger`) appear on
+  `arc-state/3` (with `debt_importance_history`), `arc-status/27`, `arc-check/4`
+  (`debt_importance`), and `arc-explain/2`; flat importance fields and count
+  splits appear on `arc-inbox/11`, `arc-catchup/12`, `arc-workspace-backlog/19`,
+  `arc-workspace-report/3`, and `arc-integration-plan/1` (`debt.importance`).
+
   Internal:
     store format 9                   .git/arc/config.json and the change ledger
     store format 10                  base-pass baselines and reuse evidence
@@ -8088,7 +8148,9 @@ WHAT ARC WILL NOT DO
     arc holds no ranking of its own: it never scores the coordinates a debt
       records, and joins or orders models only against the dated ladder a
       destination commits for assessed clearance (`arc guide
-      debt-clearance`).
+      debt-clearance`). Debt importance (`arc guide debt-recovery`) is an
+      explicit caller-declared label whose only automatic input is the
+      project's own declared `[danger]` judgement.
     arc never infers an identity from a branch or a directory name.
     arc never claims a recipient read anything.
 

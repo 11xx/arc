@@ -1,5 +1,5 @@
-use crate::model::{DebtCoverage, DebtMissing, DebtProduction, Severity, Verdict};
-use crate::state::{ChangeState, ClaimIdentity};
+use crate::model::{DebtCoverage, DebtImportance, DebtMissing, DebtProduction, Severity, Verdict};
+use crate::state::{ChangeState, ClaimIdentity, DebtImportanceSource};
 use crate::status::{ClaimStatus, StatusReport};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -159,6 +159,15 @@ pub struct InboxRow {
     /// not count it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub debt_ineligible: Option<crate::state::DebtRead>,
+    /// Effective triage importance rank on a debt row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debt_importance: Option<DebtImportance>,
+    /// Where `debt_importance` came from (`declared`, `danger`, or `default`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debt_importance_source: Option<DebtImportanceSource>,
+    /// When the debt was declared, kept for canonical queue ordering only.
+    #[serde(skip)]
+    pub debt_declared_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Why this change sits here, when the bucket cannot say so by name.
     /// Carried by `unclassified` rows, which exist precisely because no
     /// bucket name explains them.
@@ -211,6 +220,10 @@ pub struct Inbox {
     /// which is the question a lead picking the next one is asking.
     #[serde(rename = "debt-owed-by-kind")]
     pub debt_owed_by_kind: Vec<DebtKindCount>,
+    /// The debt-owed count split by effective importance rank, highest first,
+    /// omitting ranks nothing owes.
+    #[serde(rename = "debt-owed-by-importance")]
+    pub debt_owed_by_importance: Vec<DebtImportanceCount>,
     /// Open changes no other bucket claimed. Every bucket is an independent
     /// predicate, so a state none of them anticipated lands nowhere and the
     /// queue reports empty while work waits. This bucket makes that failure
@@ -260,6 +273,7 @@ impl Inbox {
             stalled: Vec::new(),
             debt_owed: Vec::new(),
             debt_owed_by_kind: Vec::new(),
+            debt_owed_by_importance: Vec::new(),
             unclassified: Vec::new(),
             deferred: Vec::new(),
             finding_deferrals: Vec::new(),
@@ -315,6 +329,9 @@ impl Inbox {
             debt_coverage: None,
             debt_production: None,
             debt_ineligible: None,
+            debt_importance: None,
+            debt_importance_source: None,
+            debt_declared_at: None,
             reason: None,
             review_options: report.review_options.clone(),
             scope_expanded,
@@ -339,6 +356,9 @@ impl Inbox {
                 debt_coverage: None,
                 debt_production: None,
                 debt_ineligible: None,
+                debt_importance: None,
+                debt_importance_source: None,
+                debt_declared_at: None,
                 reason: None,
                 review_options: Vec::new(),
                 scope_expanded,
@@ -425,10 +445,21 @@ impl Inbox {
             .sort_by_key(|row| std::cmp::Reverse(row.priority));
         self.stalled
             .sort_by_key(|row| std::cmp::Reverse(row.priority));
-        self.debt_owed
-            .sort_by_key(|row| std::cmp::Reverse(row.priority));
-        self.debt_owed = below_floor_first(std::mem::take(&mut self.debt_owed), |row| {
-            row.debt_ineligible.as_ref()
+        self.debt_owed.sort_by(|a, b| {
+            debt_sort_key(
+                a.debt_importance.unwrap_or(DebtImportance::Normal),
+                a.debt_missing,
+                a.debt_ineligible.as_ref(),
+                a.debt_declared_at,
+                &a.change_id,
+            )
+            .cmp(&debt_sort_key(
+                b.debt_importance.unwrap_or(DebtImportance::Normal),
+                b.debt_missing,
+                b.debt_ineligible.as_ref(),
+                b.debt_declared_at,
+                &b.change_id,
+            ))
         });
         self.unclassified
             .sort_by_key(|row| std::cmp::Reverse(row.priority));
@@ -455,6 +486,9 @@ impl Inbox {
             debt_coverage: debt.and_then(|debt| debt.coverage.clone()),
             debt_production: debt.and_then(|debt| debt.production.clone()),
             debt_ineligible: debt.and_then(|debt| debt.ineligible.clone()),
+            debt_importance: debt.map(|debt| debt.importance.rank),
+            debt_importance_source: debt.map(|debt| debt.importance.source),
+            debt_declared_at: debt.map(|debt| debt.declared_at),
             reason: None,
             review_options: Vec::new(),
             scope_expanded: false,
@@ -463,34 +497,79 @@ impl Inbox {
         // them, so the split can never disagree with what it splits.
         self.debt_owed_by_kind =
             debt_kind_counts(self.debt_owed.iter().map(|row| row.debt_missing));
+        self.debt_owed_by_importance = debt_importance_counts(
+            self.debt_owed
+                .iter()
+                .map(|row| row.debt_importance.unwrap_or(DebtImportance::Normal)),
+        );
     }
 }
 
-/// Order the `ineligible-review` entries of a list among the positions that
-/// kind holds there, a `below-floor` read first and every other order kept.
-/// Entries of other kinds stay where they were, so a list ordered by anything
-/// else keeps that order.
-pub fn below_floor_first<T>(
-    items: Vec<T>,
-    read: impl Fn(&T) -> Option<&crate::state::DebtRead>,
-) -> Vec<T> {
-    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
-    let positions: Vec<usize> = (0..slots.len())
-        .filter(|&index| {
-            slots[index]
-                .as_ref()
-                .is_some_and(|item| read(item).is_some())
-        })
-        .collect();
-    let mut picked: Vec<T> = positions
-        .iter()
-        .filter_map(|&index| slots[index].take())
-        .collect();
-    picked.sort_by_key(|item| !read(item).is_some_and(|read| read.below_floor()));
-    for (&index, item) in positions.iter().zip(picked) {
-        slots[index] = Some(item);
+/// Canonical queue order for owed review debt, shared across `query --debt`,
+/// `inbox`, `catchup`, and `workspace backlog`:
+/// 1. effective importance (`critical` .. `low`),
+/// 2. deficit kind (`nothing-read` .. `findings-deferred`),
+/// 3. within `ineligible-review`, `below-floor` reads first,
+/// 4. oldest declaration first (`declared_at` ascending),
+/// 5. `change_id` ascending for deterministic ties.
+pub fn debt_sort_key<'a>(
+    importance: DebtImportance,
+    missing: Option<DebtMissing>,
+    ineligible: Option<&crate::state::DebtRead>,
+    declared_at: Option<chrono::DateTime<chrono::Utc>>,
+    change_id: &'a str,
+) -> (
+    DebtImportance,
+    DebtMissing,
+    bool,
+    Option<chrono::DateTime<chrono::Utc>>,
+    &'a str,
+) {
+    (
+        importance,
+        missing.unwrap_or(DebtMissing::IndependentReview),
+        !ineligible.is_some_and(crate::state::DebtRead::below_floor),
+        declared_at,
+        change_id,
+    )
+}
+
+/// One effective importance rank and how many outstanding obligations carry it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DebtImportanceCount {
+    pub importance: String,
+    pub count: usize,
+}
+
+/// Obligations counted by effective importance, highest first, omitting ranks
+/// nothing owes.
+pub fn debt_importance_counts(
+    ranks: impl IntoIterator<Item = DebtImportance>,
+) -> Vec<DebtImportanceCount> {
+    let mut counts: BTreeMap<DebtImportance, usize> = BTreeMap::new();
+    for rank in ranks {
+        *counts.entry(rank).or_default() += 1;
     }
-    slots.into_iter().flatten().collect()
+    DebtImportance::ALL
+        .iter()
+        .filter_map(|rank| {
+            counts.get(rank).map(|count| DebtImportanceCount {
+                importance: rank.as_str().to_string(),
+                count: *count,
+            })
+        })
+        .collect()
+}
+
+impl DebtImportanceCount {
+    /// A split rendered as `critical 1, high 2, normal 3`.
+    pub fn render(counts: &[DebtImportanceCount]) -> String {
+        counts
+            .iter()
+            .map(|entry| format!("{} {}", entry.importance, entry.count))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// One kind of deficit and how many outstanding obligations carry it.
@@ -558,4 +637,101 @@ pub fn changes_requested(state: &ChangeState) -> bool {
     state
         .latest_patchset()
         .is_none_or(|patchset| patchset.created_at <= verdict.created_at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn debt_sort_key_orders_importance_then_kind_then_age_then_id() {
+        let older = Some(Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap());
+        let newer = Some(Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap());
+
+        let mut rows = [
+            (
+                "low-nothing",
+                DebtImportance::Low,
+                Some(DebtMissing::NothingRead),
+                older,
+            ),
+            (
+                "normal-indep",
+                DebtImportance::Normal,
+                Some(DebtMissing::IndependentReview),
+                older,
+            ),
+            (
+                "normal-nothing-new",
+                DebtImportance::Normal,
+                Some(DebtMissing::NothingRead),
+                newer,
+            ),
+            (
+                "normal-nothing-old",
+                DebtImportance::Normal,
+                Some(DebtMissing::NothingRead),
+                older,
+            ),
+            (
+                "critical-indep",
+                DebtImportance::Critical,
+                Some(DebtMissing::IndependentReview),
+                newer,
+            ),
+            (
+                "high-findings",
+                DebtImportance::High,
+                Some(DebtMissing::FindingsDeferred),
+                newer,
+            ),
+        ];
+        rows.sort_by(|a, b| {
+            debt_sort_key(a.1, a.2, None, a.3, a.0).cmp(&debt_sort_key(b.1, b.2, None, b.3, b.0))
+        });
+        let ids: Vec<&str> = rows.iter().map(|r| r.0).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "critical-indep",
+                "high-findings",
+                "normal-nothing-old",
+                "normal-nothing-new",
+                "normal-indep",
+                "low-nothing",
+            ]
+        );
+    }
+
+    #[test]
+    fn debt_importance_counts_follow_queue_order_and_omit_zeros() {
+        let counts = debt_importance_counts([
+            DebtImportance::Low,
+            DebtImportance::Critical,
+            DebtImportance::Low,
+            DebtImportance::High,
+        ]);
+        assert_eq!(
+            counts,
+            vec![
+                DebtImportanceCount {
+                    importance: "critical".into(),
+                    count: 1,
+                },
+                DebtImportanceCount {
+                    importance: "high".into(),
+                    count: 1,
+                },
+                DebtImportanceCount {
+                    importance: "low".into(),
+                    count: 2,
+                },
+            ]
+        );
+        assert_eq!(
+            DebtImportanceCount::render(&counts),
+            "critical 1, high 1, low 2"
+        );
+    }
 }

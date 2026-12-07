@@ -963,27 +963,46 @@ pub fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
                     .as_deref()
                     .is_none_or(|harness| state.opened_harness.as_deref() == Some(harness))
                 && (!args.debt || state.debt_outstanding())
+                && (args.debt_importance.is_empty()
+                    || state
+                        .debt
+                        .as_ref()
+                        .is_some_and(|debt| args.debt_importance.contains(&debt.importance.rank)))
+                && args.debt_min_importance.is_none_or(|min| {
+                    state
+                        .debt
+                        .as_ref()
+                        .is_some_and(|debt| debt.importance.rank.meets_minimum(min))
+                })
                 && (!args.provisional || state.provisional_approval_outstanding())
         })
         .collect::<Vec<_>>();
 
-    // Debt is worked through weakest coverage first, and among equals oldest
-    // first. Any other selection keeps its change-id order, which is what a
-    // caller scripting against `arc query` already reads.
+    // Debt is worked through highest effective importance first, then weakest
+    // coverage, then below-floor reads, then oldest first. Any other selection
+    // keeps its change-id order, which is what a caller scripting against
+    // `arc query` already reads.
     let mut selected = selected;
     if args.debt {
-        selected.sort_by_key(|state| {
-            let debt = state.debt.as_ref();
-            (
-                debt.and_then(|debt| debt.missing)
-                    .unwrap_or(DebtMissing::IndependentReview),
-                // Within `ineligible-review`, a read below the author's floor
-                // is the weakest and goes first.
-                !debt
-                    .and_then(|debt| debt.ineligible.as_ref())
-                    .is_some_and(|read| read.below_floor()),
-                debt.map(|debt| debt.declared_at),
+        selected.sort_by(|a, b| {
+            let da = a.debt.as_ref();
+            let db = b.debt.as_ref();
+            crate::inbox::debt_sort_key(
+                da.map(|d| d.importance.rank)
+                    .unwrap_or(DebtImportance::Normal),
+                da.and_then(|d| d.missing),
+                da.and_then(|d| d.ineligible.as_ref()),
+                da.map(|d| d.declared_at),
+                &a.change_id,
             )
+            .cmp(&crate::inbox::debt_sort_key(
+                db.map(|d| d.importance.rank)
+                    .unwrap_or(DebtImportance::Normal),
+                db.and_then(|d| d.missing),
+                db.and_then(|d| d.ineligible.as_ref()),
+                db.map(|d| d.declared_at),
+                &b.change_id,
+            ))
         });
     }
 
@@ -2115,6 +2134,8 @@ pub(super) fn list_row(
         // deficit, what review the work did have, and who produced it. Null
         // together when the change owes nothing.
         "debt_missing": state.debt.as_ref().and_then(|debt| debt.missing).map(DebtMissing::as_str),
+        "debt_importance": state.debt.as_ref().map(|debt| debt.importance.rank.as_str()),
+        "debt_importance_source": state.debt.as_ref().map(|debt| debt.importance.source.as_str()),
         "debt_coverage": state.debt.as_ref().and_then(|debt| debt.coverage.clone()),
         "debt_production": state.debt.as_ref().and_then(|debt| debt.production.clone()),
         "debt_ineligible": state.debt.as_ref().and_then(|debt| debt.ineligible.clone()),

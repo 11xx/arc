@@ -81,6 +81,10 @@ struct CheckOutput<'a> {
     /// extent, each listed on its own beside the obligation.
     #[serde(skip_serializing_if = "<[crate::state::PartialCoverage]>::is_empty")]
     debt_partial_coverage: &'a [crate::state::PartialCoverage],
+    /// Effective triage importance of the change's review debt, when one is in
+    /// force.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debt_importance: Option<&'a crate::state::DebtImportanceView>,
 }
 
 #[derive(serde::Serialize)]
@@ -6617,6 +6621,7 @@ pub struct DebtDeclaration {
     pub reason: String,
     pub kind: Option<DebtMissing>,
     pub read: super::audit::IneligibleInputs,
+    pub importance: Option<DebtImportance>,
 }
 
 /// Everything an integration was asked for beyond which changes to land.
@@ -7662,6 +7667,7 @@ fn integrate_one(
         }
         return Ok(code);
     }
+    let mut pending_final_round_importance: Option<DebtImportance> = None;
     if super::fork::fork_slug_for_branch(&ctx.cwd, &st.branch)?.is_none() {
         if let Some(debt) = debt {
             let final_round = st
@@ -7671,7 +7677,9 @@ fn integrate_one(
                     .report_for_integration(&store, &st, &target, shape)?
                     .reviewed_with_findings
                     .is_some();
-            if !final_round {
+            if final_round {
+                pending_final_round_importance = debt.importance;
+            } else {
                 let receipt = super::audit::declare_debt_locked(
                     ctx,
                     &store,
@@ -7683,6 +7691,17 @@ fn integrate_one(
                 expect_basis = expect_basis
                     .map(|prior| prior.after_declaring(receipt.event_written_over(&st)));
                 st = store.state(&change_id)?;
+                if let Some(rank) = debt.importance {
+                    super::audit::record_debt_importance_locked(
+                        ctx,
+                        &store,
+                        &st,
+                        rank,
+                        None,
+                        &receipt.event_id,
+                    )?;
+                    st = store.state(&change_id)?;
+                }
                 st.target_branch = target.clone();
             }
         }
@@ -8129,6 +8148,26 @@ fn integrate_one(
         crate::base_pass::record(ctx, &store, &ev, &st, || Ok(ctx.declarations(&st)?.gates))
     {
         eprintln!("warning: integration recorded; baseline unavailable: {error:#}");
+    }
+    if let Some(rank) = pending_final_round_importance {
+        let importance_result = store.state(&change_id).and_then(|integrated| {
+            super::audit::record_debt_importance_locked(
+                ctx,
+                &store,
+                &integrated,
+                rank,
+                None,
+                &ev.event_id,
+            )
+        });
+        if let Err(error) = importance_result {
+            eprintln!(
+                "warning: integration recorded; could not record debt importance ({}): {error:#}. Run `arc debt {} --importance {}`.",
+                rank.as_str(),
+                change_id,
+                rank.as_str(),
+            );
+        }
     }
     // Git updates the checkout before the ledger records the closure.
     // Retention and worktree cleanup are post-closure maintenance and may
@@ -9231,17 +9270,30 @@ fn project_debt(
     if st
         .latest_verdict()
         .is_some_and(|verdict| verdict.verdict == crate::model::Verdict::ChangesRequested)
-        && ctx
+    {
+        if let Some(reviewed) = ctx
             .report_for_integration(store, st, &st.target_branch, shape)?
             .reviewed_with_findings
-            .is_some()
-    {
-        return Ok((st.clone(), None));
+        {
+            let planned = debt.importance.map(|rank| crate::integration::PlannedDebt {
+                disposition: crate::integration::DebtDisposition::WouldDeclare,
+                kind: crate::model::DebtMissing::FindingsDeferred,
+                reason: reviewed.detail(),
+                patchset_id: st.latest_patchset().map(|patchset| patchset.id.clone()),
+                event_id: None,
+                ineligible: None,
+                importance: Some(rank),
+            });
+            return Ok((st.clone(), planned));
+        }
     }
     let plan = super::audit::plan_debt(ctx, store, st, &debt.reason, debt.kind, &debt.read)?;
     let mut projected = plan.projected(store, st)?;
     projected.target_branch = st.target_branch.clone();
-    Ok((projected, Some(plan.planned())))
+    Ok((
+        projected,
+        Some(plan.planned_with_importance(debt.importance)),
+    ))
 }
 
 /// A plan names no event for a debt still to be declared.
@@ -9995,6 +10047,7 @@ fn check(
                 .filter_map(|gate| Some((gate.name.as_str(), gate.bypass.as_ref()?)))
                 .collect(),
             debt_partial_coverage: partial_coverage,
+            debt_importance: report.debt.as_ref().map(|debt| &debt.importance),
         };
         println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(code);
@@ -10030,6 +10083,12 @@ fn check(
     }
     render_changelog_none(changelog_none.as_deref());
     render::advisories(&report);
+    if let Some(debt) = &report.debt {
+        println!(
+            "debt importance: {}",
+            debt.importance.label(Some(&debt.event_id))
+        );
+    }
     for read in partial_coverage {
         println!("debt: {}", read.label());
     }

@@ -782,6 +782,8 @@ struct BacklogSummary {
     /// about what any of it owes. Derived from each row's effective kind, so
     /// grouping rows by `effective_missing` reproduces this split.
     debt_owed_by_kind: Vec<crate::inbox::DebtKindCount>,
+    /// The debt count split by effective importance rank, highest first.
+    debt_owed_by_importance: Vec<crate::inbox::DebtImportanceCount>,
     /// Obligations counted under the legacy default: their events recorded
     /// no kind, and the meaning every reader gives them is independent-review
     /// debt. A subset of `debt_owed`, not a separate population.
@@ -832,6 +834,12 @@ impl BacklogSummary {
                     .iter()
                     .flat_map(|project| project.debt_owed.iter())
                     .map(|debt| Some(debt.effective_missing)),
+            ),
+            debt_owed_by_importance: crate::inbox::debt_importance_counts(
+                projects
+                    .iter()
+                    .flat_map(|project| project.debt_owed.iter())
+                    .map(|debt| debt.importance),
             ),
             legacy_debt_owed: projects
                 .iter()
@@ -909,8 +917,16 @@ impl BacklogSummary {
             (open, 0) => format!("; {open} open workbenches"),
             (open, stale) => format!("; {open} open workbenches ({stale} stale)"),
         };
+        let importance = if self.debt_owed_by_importance.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " [importance: {}]",
+                crate::inbox::DebtImportanceCount::render(&self.debt_owed_by_importance)
+            )
+        };
         println!(
-            "summary: {} projects; {} needs-review; {} debt-owed{} ({}); {} no-patchset; journal {} open, {} later, {} feature-request{pending}{unknown}{questions}{workbenches}; {} deferred; {} unreachable",
+            "summary: {} projects; {} needs-review; {} debt-owed{} ({}){importance}; {} no-patchset; journal {} open, {} later, {} feature-request{pending}{unknown}{questions}{workbenches}; {} deferred; {} unreachable",
             self.projects,
             self.needs_review,
             self.debt_owed,
@@ -1052,6 +1068,10 @@ struct DebtOwed {
     /// Whether the obligation carries its kind. An obligation without one
     /// cannot be filtered by what it owes.
     typed: bool,
+    /// Effective triage importance rank, orthogonal to deficit kind.
+    importance: DebtImportance,
+    /// Where `importance` came from (`declared`, `danger`, or `default`).
+    importance_source: crate::state::DebtImportanceSource,
     /// What review the shipped work did have, at the coordinates it was cast
     /// at. Absent on the legacy shape.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2414,8 +2434,9 @@ fn workspace_backlog(
         }
         for change in &project.debt_owed {
             println!(
-                "  debt-owed     {}  {}d, {}, {}{}{}",
+                "  debt-owed     {}  [{}] {}d, {}, {}{}{}",
                 change.change_id,
+                change.importance.as_str(),
                 change.age_days,
                 crate::render::debt_line(
                     Some(change.effective_missing),
@@ -3454,6 +3475,8 @@ fn ledger_queues(root: &Path, anchor: Option<&Path>) -> Result<LedgerQueues> {
                         DebtMissingBasis::LegacyDefault
                     },
                     typed: debt.missing.is_some(),
+                    importance: debt.importance.rank,
+                    importance_source: debt.importance.source,
                     coverage: debt.coverage.clone(),
                     ineligible: debt.ineligible.clone(),
                     production: debt.production.clone(),
@@ -3499,8 +3522,22 @@ fn ledger_queues(root: &Path, anchor: Option<&Path>) -> Result<LedgerQueues> {
     }
     needs_review.sort_by(|a, b| a.change_id.cmp(&b.change_id));
     no_patchset.sort();
-    debt_owed.sort_by(|a, b| a.change_id.cmp(&b.change_id));
-    let debt_owed = crate::inbox::below_floor_first(debt_owed, |debt| debt.ineligible.as_ref());
+    debt_owed.sort_by(|a, b| {
+        crate::inbox::debt_sort_key(
+            a.importance,
+            Some(a.effective_missing),
+            a.ineligible.as_ref(),
+            Some(a.declared_at),
+            &a.change_id,
+        )
+        .cmp(&crate::inbox::debt_sort_key(
+            b.importance,
+            Some(b.effective_missing),
+            b.ineligible.as_ref(),
+            Some(b.declared_at),
+            &b.change_id,
+        ))
+    });
     Ok(LedgerQueues {
         shared_surfaces: shared_surfaces(&debt_owed),
         needs_review,
@@ -3876,6 +3913,8 @@ mod report {
         change_id: String,
         title: String,
         kind: String,
+        importance: String,
+        importance_source: String,
         reason: String,
         patchset_id: Option<String>,
         declared_at: String,
@@ -4465,6 +4504,10 @@ mod report {
                     title: debt_titles.get(&change_id).cloned().unwrap_or_default(),
                     change_id,
                     kind: text(debt, "effective_missing"),
+                    importance: opt_text(debt, "importance")
+                        .unwrap_or_else(|| "normal".to_string()),
+                    importance_source: opt_text(debt, "importance_source")
+                        .unwrap_or_else(|| "default".to_string()),
                     reason: text(debt, "reason"),
                     patchset_id: debt
                         .get("patchset_id")
@@ -4641,9 +4684,20 @@ mod report {
         sections
             .in_flight
             .sort_by(|a, b| (&a.project, &a.change_id).cmp(&(&b.project, &b.change_id)));
-        sections
-            .review_owed
-            .sort_by(|a, b| (&a.project, &a.change_id).cmp(&(&b.project, &b.change_id)));
+        sections.review_owed.sort_by(|a, b| {
+            let rank = |name: &str| match name {
+                "critical" => 0u8,
+                "high" => 1,
+                "normal" => 2,
+                "low" => 3,
+                _ => 2,
+            };
+            (rank(&a.importance), &a.project, &a.change_id).cmp(&(
+                rank(&b.importance),
+                &b.project,
+                &b.change_id,
+            ))
+        });
         sections.needs_person.sort_by(|a, b| {
             (&a.project, &a.asked_at, &a.question).cmp(&(&b.project, &b.asked_at, &b.question))
         });
@@ -4891,9 +4945,10 @@ mod report {
             }
             for debt in &self.sections.review_owed {
                 println!(
-                    "review owed  {}  {}  {}",
+                    "review owed  {}  {}  [{}]  {}",
                     debt.project,
                     debt.change_id,
+                    debt.importance,
                     debt.implementer_label()
                 );
             }

@@ -224,6 +224,7 @@ fn role_of(payload: &Payload) -> Option<Role> {
         | Payload::IntegrationAsserted { .. }
         | Payload::DebtDeclared { .. }
         | Payload::AuditDebtDeclared { .. }
+        | Payload::DebtImportanceDeclared { .. }
         | Payload::ChangeClosed { .. } => Some(Role::Integrator),
         Payload::RunDispatched { .. } => Some(Role::Orchestrator),
         _ => None,

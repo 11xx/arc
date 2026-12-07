@@ -382,6 +382,9 @@ pub struct PlannedDebt {
     /// count it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ineligible: Option<crate::model::IneligibleRead>,
+    /// Explicit triage importance rank requested for this debt, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importance: Option<crate::model::DebtImportance>,
 }
 
 impl PlannedDebt {
@@ -411,6 +414,9 @@ impl PlannedDebt {
                 line.push_str(&format!("; route {version}"));
             }
             lines.push(line);
+        }
+        if let Some(rank) = self.importance {
+            lines.push(format!("  would rank {}", rank.as_str()));
         }
         lines
     }
@@ -1344,6 +1350,7 @@ mod tests {
             patchset_id: Some("ps-1".to_string()),
             event_id: event_id.map(str::to_string),
             ineligible: None,
+            importance: None,
         }
     }
 

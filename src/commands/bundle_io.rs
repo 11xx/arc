@@ -1957,6 +1957,52 @@ fn validate_import_candidate(
     // of its history: what follows them is judged as following a closure.
     let repository_events = combined_repository_events(store, repository)?;
     let candidate = crate::landing::joined(&candidate, &repository_events);
+    let debt_events: BTreeSet<&str> = candidate
+        .iter()
+        .filter_map(|event| match &event.payload {
+            Payload::DebtDeclared { .. } | Payload::AuditDebtDeclared { .. } => {
+                Some(event.event_id.as_str())
+            }
+            Payload::ChangeIntegrated {
+                authorization:
+                    Some(crate::model::AuthorizationBasis {
+                        reviewed_with_findings: Some(_),
+                        ..
+                    }),
+                ..
+            } => Some(event.event_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    for event in &candidate {
+        if !new_events.contains(&event.event_id) {
+            continue;
+        }
+        if let Payload::DebtImportanceDeclared {
+            note,
+            debt_event_id,
+            ..
+        } = &event.payload
+        {
+            if let Some(note) = note {
+                if note.trim().is_empty() {
+                    bail!(
+                        "bundled event {} carries a blank debt importance note on {}; nothing was imported",
+                        event.event_id,
+                        validated.bundle.change_id
+                    );
+                }
+            }
+            if debt_event_id.trim().is_empty() || !debt_events.contains(debt_event_id.as_str()) {
+                bail!(
+                    "bundled event {} declares debt importance against unknown or non-debt event {:?} on {}; nothing was imported",
+                    event.event_id,
+                    debt_event_id,
+                    validated.bundle.change_id
+                );
+            }
+        }
+    }
     let mut projected = state::reduce_with_repository(&candidate, rewrites, &repository_events)
         .context("combined local and bundled known events are not replayable")?;
     let combined_rewrites = crate::rewrite::RewriteMap::from_events(repository_events.iter())?;

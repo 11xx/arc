@@ -352,6 +352,10 @@ pub enum Detail {
         /// since (`discharged_later_by`).
         #[serde(skip_serializing_if = "Option::is_none")]
         debt_standing: Option<DebtStanding>,
+        /// Effective importance rank at the explained boundary, derived from
+        /// recorded importance declarations and ledger danger facts alone.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        importance: Option<Box<crate::state::DebtImportanceView>>,
     },
     AuditVerdict {
         event_id: String,
@@ -409,6 +413,13 @@ pub enum Detail {
         debt_reason: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         missing: Option<DebtMissing>,
+    },
+    DebtImportanceDeclared {
+        event_id: String,
+        rank: crate::model::DebtImportance,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        against: String,
     },
     Read {
         event_id: String,
@@ -1521,6 +1532,7 @@ fn coverage_slot(
                     ineligible: debt.ineligible.clone().map(Box::new),
                     discharged_later_by,
                     debt_standing,
+                    importance: Some(Box::new(debt.importance.clone())),
                 },
             ));
             if let Some(discharge) =
@@ -1543,6 +1555,7 @@ fn coverage_slot(
                 ineligible: None,
                 discharged_later_by: None,
                 debt_standing: None,
+                importance: None,
             },
         )),
         None => rows.push(row(
@@ -1557,6 +1570,7 @@ fn coverage_slot(
                 ineligible: None,
                 discharged_later_by: None,
                 debt_standing: None,
+                importance: None,
             },
         )),
     }
@@ -1583,6 +1597,7 @@ fn unintegrated_debt_slot(state: &ChangeState, not_accepted: &str) -> Slot {
                 ineligible: debt.ineligible.clone().map(Box::new),
                 discharged_later_by: None,
                 debt_standing: state.debt_standing(),
+                importance: Some(Box::new(debt.importance.clone())),
             },
         )],
         Standing::absent(not_accepted),
@@ -1721,6 +1736,19 @@ fn later_knowledge(events: &[Event], discharge: Option<&Discharge>, at: Option<&
                     event_id: event.event_id.clone(),
                     debt_reason: reason.clone(),
                     missing: None,
+                },
+            )),
+            Payload::DebtImportanceDeclared {
+                rank,
+                note,
+                debt_event_id,
+            } => rows.push(row(
+                Standing::recorded(),
+                Detail::DebtImportanceDeclared {
+                    event_id: event.event_id.clone(),
+                    rank: *rank,
+                    note: note.clone(),
+                    against: debt_event_id.clone(),
                 },
             )),
             _ => {}
@@ -2087,6 +2115,7 @@ fn describe(detail: &Detail) -> String {
             ineligible,
             discharged_later_by,
             debt_standing,
+            importance,
         } => {
             let Some(event_id) = event_id else {
                 return "debt".to_string();
@@ -2103,6 +2132,12 @@ fn describe(detail: &Detail) -> String {
                     .map(|missing| missing.as_str().to_string())
                     .unwrap_or_else(|| "not recorded (legacy debt)".to_string())
             ));
+            if let Some(importance) = importance {
+                text.push_str(&format!(
+                    "; importance {}",
+                    importance.label(Some(event_id))
+                ));
+            }
             text.push_str(&format!(
                 "; coverage {}",
                 match coverage {
@@ -2218,6 +2253,21 @@ fn describe(detail: &Detail) -> String {
                 .map(|missing| format!(" (missing {})", missing.as_str()))
                 .unwrap_or_default()
         ),
+        Detail::DebtImportanceDeclared {
+            event_id,
+            rank,
+            note,
+            against,
+        } => match note {
+            Some(note) => format!(
+                "debt importance declared `{event_id}`: {} (against `{against}`): {note}",
+                rank.as_str()
+            ),
+            None => format!(
+                "debt importance declared `{event_id}`: {} (against `{against}`)",
+                rank.as_str()
+            ),
+        },
         Detail::Read {
             event_id,
             record,
