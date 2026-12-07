@@ -1341,10 +1341,14 @@ pub enum JournalCmd {
     /// slots so numbers never shift (`M of N answered`; optional `handle`,
     /// `slot`, `status`, `answer`, and `suggestion_summary` in JSON). Without
     /// `--handle`, prints no slot numbers. `--json` carries the same, for
-    /// building the prompt without parsing text. Indented code and unrecorded
-    /// fenced question and answer examples are prose; recorded entry, question,
-    /// and answer markers terminate an open fence, and a heading repeating an
-    /// entry ID already met is a quotation.
+    /// building the prompt without parsing text. `--html` renders static,
+    /// script-free embeddable HTML (`--out FILE`, `--fragment` without the
+    /// document wrapper); private text refuses fail-closed by default unless
+    /// `--strip-private` replaces stretches with placeholders or
+    /// `--keep-private` keeps them for local operator display. Indented code
+    /// and unrecorded fenced question and answer examples are prose; recorded
+    /// entry, question, and answer markers terminate an open fence, and a
+    /// heading repeating an entry ID already met is a quotation.
     /// Records no events; ledger reads do not require a parseable append policy.
     /// Recorded models that are missing, placeholders or session ids print as
     /// model not recorded, qualified by the harness when it is established.
@@ -1356,8 +1360,26 @@ pub enum JournalCmd {
         #[arg(long, value_name = "OPAQUE")]
         handle: Option<String>,
         /// Emit structured JSON instead of text
-        #[arg(long)]
+        #[arg(long, conflicts_with = "html")]
         json: bool,
+        /// Render the ballot or open question queue as static embeddable HTML
+        #[arg(long, conflicts_with = "json")]
+        html: bool,
+        /// Write HTML output to this file instead of stdout (requires `--html`)
+        #[arg(long, value_name = "FILE", requires = "html")]
+        out: Option<PathBuf>,
+        /// Emit only `<style>...</style>` and `<div class="arc-ballot">...</div>`
+        /// without `<!DOCTYPE html>`, `<html>`, `<head>`, or `<body>` (requires `--html`)
+        #[arg(long, requires = "html")]
+        fragment: bool,
+        /// Replace detected private stretches with kind placeholders instead of
+        /// refusing (requires `--html`)
+        #[arg(long, conflicts_with = "keep_private", requires = "html")]
+        strip_private: bool,
+        /// Render private text verbatim (HTML-escaped) for local operator display,
+        /// reporting kept stretch count on stderr when non-zero (requires `--html`)
+        #[arg(long, requires = "html")]
+        keep_private: bool,
     },
     /// Settle one open question, or answer a handle-grouped ballot in batch.
     /// Each answer append carries its own block digest and precise timestamp,
@@ -2530,7 +2552,26 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             &supersedes,
             &attach,
         ),
-        JournalCmd::Questions { handle, json } => questions(ctx, handle.as_deref(), json),
+        JournalCmd::Questions {
+            handle,
+            json,
+            html,
+            out,
+            fragment,
+            strip_private,
+            keep_private,
+        } => {
+            let html_output = html.then_some(page::QuestionsHtmlOutput {
+                out: out.as_deref(),
+                fragment,
+                private: match (strip_private, keep_private) {
+                    (true, _) => page::PrivateText::Strip,
+                    (_, true) => page::PrivateText::Keep,
+                    _ => page::PrivateText::Refuse,
+                },
+            });
+            questions(ctx, handle.as_deref(), json, html_output)
+        }
         JournalCmd::Events { limit } => events(ctx, limit),
         JournalCmd::Catchup {
             limit,
@@ -10922,7 +10963,12 @@ fn format_milestone_wave_post_wait_readiness(
 
 /// Every unanswered question across the journal, or a numbered ballot grouped
 /// by delivery `--handle`.
-fn questions(ctx: &Ctx, handle: Option<&str>, json: bool) -> Result<i32> {
+fn questions(
+    ctx: &Ctx,
+    handle: Option<&str>,
+    json: bool,
+    html_output: Option<page::QuestionsHtmlOutput<'_>>,
+) -> Result<i32> {
     let handle = match handle {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -11013,6 +11059,10 @@ fn questions(ctx: &Ctx, handle: Option<&str>, json: bool) -> Result<i32> {
             })?
         );
         return Ok(0);
+    }
+
+    if let Some(html_output) = html_output {
+        return page::render_questions(ctx, &dir, handle, &views, html_output);
     }
 
     if let Some(handle) = handle {

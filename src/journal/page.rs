@@ -16,8 +16,9 @@ use super::{
     ensure_storage_settled, entry_id_kind, heading_from_topic, is_global_dir, locate_artifact,
     lock_journal_transition, markdown_syntax_line, missing_write_target, newest_live_under,
     parse_artifact_name, pins, quoted_entry_line, read_events, read_located_body_in,
-    recorded_anchor, recorded_entry, registered_project_in, resolve, resolve_dir, valid_topic,
-    AddressJournal, Amendments, ArtifactLocation, EntryScan, JournalAddress, JournalEvent,
+    recorded_anchor, recorded_entry, registered_project_in, resolve, resolve_dir,
+    short_artifact_topic, valid_topic, AddressJournal, Amendments, ArtifactLocation, EntryScan,
+    JournalAddress, JournalEvent, QuestionView,
 };
 use crate::commands::Ctx;
 use anyhow::{bail, Context, Result};
@@ -716,6 +717,25 @@ impl PagePrivacy {
                 "{file} holds text or unverifiable image metadata a published page must not carry:\n{listed}\n\
                  pass --strip-private to replace private text and strip image metadata, or remove it from the \
                  artifact with `arc journal redact {file}`"
+            );
+        }
+        Ok(self.findings)
+    }
+
+    fn finish_questions(self, subject: &str) -> Result<Vec<(String, Finding)>> {
+        if !self.findings.is_empty() && self.mode == PrivateText::Refuse {
+            let listed = self
+                .findings
+                .iter()
+                .map(|(place, finding)| {
+                    format!("  {place}: {} {}", finding.kind.label(), finding.text)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!(
+                "{subject} holds private text:\n{listed}\n\
+                 pass --strip-private to replace private text with placeholders, or \
+                 --keep-private to render it verbatim for local operator display"
             );
         }
         Ok(self.findings)
@@ -1507,6 +1527,656 @@ fn refuse_active_content(html: &str) -> Result<()> {
     Ok(())
 }
 
+/// Static, script-free styles scoped strictly to `.arc-ballot` and its
+/// descendants. Targets no root document elements, uses no viewport-height
+/// units or full-height rules, leaves `.arc-ballot` transparent and borderless
+/// for seamless embedding, and reads T3 theme variables with standalone
+/// fallbacks.
+const BALLOT_STYLE: &str = "\
+.arc-ballot {
+  width: 100%;
+  max-width: 728px;
+  box-sizing: border-box;
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--foreground, #1f2328);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.arc-ballot *,
+.arc-ballot *::before,
+.arc-ballot *::after {
+  box-sizing: border-box;
+}
+.arc-ballot code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 0.9em;
+  background: var(--code-background, #eff1f3);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.arc-ballot-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.arc-ballot-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.arc-ballot-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--foreground, #1f2328);
+}
+.arc-ballot-progress {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-foreground, #59636e);
+}
+.arc-ballot-empty {
+  background: var(--card, #f6f8fa);
+  border: 1px solid var(--border, #d0d7de);
+  border-radius: var(--radius, 8px);
+  padding: 16px;
+  color: var(--muted-foreground, #59636e);
+}
+.arc-ballot-item {
+  background: var(--card, #f6f8fa);
+  border: 1px solid var(--border, #d0d7de);
+  border-radius: var(--radius, 8px);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.arc-ballot-item.is-answered {
+  border-left: 3px solid var(--success, #1a7f37);
+}
+.arc-ballot-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+.arc-ballot-item-lead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.arc-ballot-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--accent, #0969da);
+  color: var(--accent-foreground, #ffffff);
+}
+.arc-ballot-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--border, #d0d7de);
+  background: var(--muted, #eaeef2);
+  color: var(--foreground, #1f2328);
+}
+.arc-ballot-status-answered {
+  color: var(--success, #1a7f37);
+  border-color: var(--success, #1a7f37);
+  background: transparent;
+}
+.arc-ballot-status-open {
+  color: var(--warning, #9a6700);
+  border-color: var(--warning, #9a6700);
+  background: var(--warning-surface, #fff8c5);
+}
+.arc-ballot-topic {
+  font-weight: 600;
+  color: var(--foreground, #1f2328);
+}
+.arc-ballot-placement,
+.arc-ballot-settle,
+.arc-ballot-meta {
+  font-size: 12px;
+  color: var(--muted-foreground, #59636e);
+}
+.arc-ballot-prompt {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--foreground, #1f2328);
+}
+.arc-ballot-options {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.arc-ballot-option {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border, #d0d7de);
+  border-radius: calc(var(--radius, 8px) - 2px);
+}
+.arc-ballot-option.is-selected {
+  background: var(--accent-surface, #ddf4ff);
+  border-color: var(--accent, #0969da);
+}
+.arc-ballot-option-key {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-weight: 600;
+  color: var(--accent, #0969da);
+  flex-shrink: 0;
+}
+.arc-ballot-option-text {
+  color: var(--foreground, #1f2328);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.arc-ballot-option-count {
+  font-size: 12px;
+  color: var(--muted-foreground, #59636e);
+  background: var(--muted, #eaeef2);
+  border-radius: 999px;
+  padding: 1px 7px;
+  flex-shrink: 0;
+}
+.arc-ballot-answer {
+  padding: 8px 10px;
+  border-radius: calc(var(--radius, 8px) - 2px);
+  border: 1px solid var(--success, #1a7f37);
+  background: var(--accent-surface, #ddf4ff);
+  font-size: 13px;
+}
+.arc-ballot-answer.is-off-menu {
+  border-color: var(--warning, #9a6700);
+  background: var(--warning-surface, #fff8c5);
+}
+.arc-ballot-answer-label {
+  font-weight: 600;
+  color: var(--success, #1a7f37);
+}
+.arc-ballot-answer.is-off-menu .arc-ballot-answer-label {
+  color: var(--warning, #9a6700);
+}
+.arc-ballot-answer-time {
+  font-size: 12px;
+  color: var(--muted-foreground, #59636e);
+}
+.arc-ballot-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border, #d0d7de);
+  font-size: 13px;
+}
+.arc-ballot-suggestion-summary {
+  font-weight: 600;
+  color: var(--foreground, #1f2328);
+}
+.arc-ballot-suggestion-summary.is-split {
+  color: var(--warning, #9a6700);
+}
+.arc-ballot-suggestion-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.arc-ballot-suggestion-opt {
+  font-weight: 600;
+}
+.arc-ballot-suggestion-by,
+.arc-ballot-suggestion-note {
+  color: var(--muted-foreground, #59636e);
+}
+.arc-ballot-waited {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  padding: 6px 10px;
+  border-radius: calc(var(--radius, 8px) - 2px);
+  background: var(--warning-surface, #fff8c5);
+  border: 1px solid var(--border, #d0d7de);
+  font-size: 12px;
+  color: var(--foreground, #1f2328);
+}
+.arc-ballot-waited-label {
+  font-weight: 600;
+  color: var(--warning, #9a6700);
+}
+.arc-ballot-hint {
+  font-size: 12px;
+  color: var(--muted-foreground, #59636e);
+  padding: 4px 0;
+}
+";
+
+/// Output controls for `arc journal questions --html`.
+pub(super) struct QuestionsHtmlOutput<'a> {
+    pub(super) out: Option<&'a Path>,
+    pub(super) fragment: bool,
+    pub(super) private: PrivateText,
+}
+
+/// Render a handle-grouped ballot or open question queue as static embeddable
+/// HTML, failing closed on detected private text unless `--strip-private` or
+/// `--keep-private` is passed.
+pub(super) fn render_questions(
+    ctx: &Ctx,
+    dir: &Path,
+    handle: Option<&str>,
+    views: &[QuestionView],
+    output: QuestionsHtmlOutput<'_>,
+) -> Result<i32> {
+    let mut run = Run::new(ctx);
+    let (_, scanner) = run.reader(dir);
+    let (html, findings) =
+        draw_questions_html(scanner, handle, views, output.fragment, output.private)?;
+    write_output(output.out, &html)?;
+    match (output.private, findings.len()) {
+        (PrivateText::Strip, count) if count > 0 => {
+            eprintln!(
+                "replaced {count} private stretch{}",
+                if count == 1 { "" } else { "es" }
+            );
+        }
+        (PrivateText::Keep, count) if count > 0 => {
+            eprintln!(
+                "kept {count} private stretch{}",
+                if count == 1 { "" } else { "es" }
+            );
+        }
+        _ => {}
+    }
+    Ok(0)
+}
+
+fn draw_questions_html(
+    scanner: Rc<Scanner>,
+    handle: Option<&str>,
+    views: &[QuestionView],
+    fragment: bool,
+    private: PrivateText,
+) -> Result<(String, Vec<(String, Finding)>)> {
+    let mut privacy = PagePrivacy {
+        mode: private,
+        scanner,
+        findings: Vec::new(),
+        unreadable_metadata: Vec::new(),
+    };
+    let rendered_handle = handle.map(|raw| privacy.text(Some("handle"), raw));
+    let answered_count = views
+        .iter()
+        .filter(|view| view.status == Some("answered"))
+        .count();
+
+    let mut body = String::from("<div class=\"arc-ballot\">\n");
+    body.push_str("<div class=\"arc-ballot-header\">\n<div class=\"arc-ballot-title-row\">\n");
+    if let Some(h) = rendered_handle.as_deref() {
+        body.push_str(&format!(
+            "<h2 class=\"arc-ballot-title\">Ballot <code>{}</code></h2>\n",
+            escape(h)
+        ));
+        body.push_str(&format!(
+            "<span class=\"arc-ballot-progress\">{answered_count} of {} answered</span>\n",
+            views.len()
+        ));
+    } else {
+        body.push_str("<h2 class=\"arc-ballot-title\">Open Questions</h2>\n");
+        body.push_str(&format!(
+            "<span class=\"arc-ballot-progress\">{} awaiting settlement</span>\n",
+            views.len()
+        ));
+    }
+    body.push_str("</div>\n</div>\n");
+
+    if views.is_empty() {
+        if let Some(h) = rendered_handle.as_deref() {
+            body.push_str(&format!(
+                "<div class=\"arc-ballot-empty\">No questions recorded under handle <code>{}</code>.</div>\n",
+                escape(h)
+            ));
+        } else {
+            body.push_str(
+                "<div class=\"arc-ballot-empty\">No questions awaiting settlement.</div>\n",
+            );
+        }
+    }
+
+    for view in views {
+        let question = &view.question;
+        let q_label = match view.slot {
+            Some(slot) if handle.is_some() => format!("slot {slot} ({})", question.question),
+            _ => question.question.clone(),
+        };
+        let is_answered = view.status == Some("answered");
+        let topic = privacy.text(Some(&format!("{q_label} topic")), &question.topic);
+        let file = privacy.text(Some(&format!("{q_label} file")), &question.file);
+        let qid = privacy.text(Some(&format!("{q_label} id")), &question.question);
+        let placement = privacy.text(Some(&format!("{q_label} placement")), &question.placement);
+        let settle_by_raw = question.settle_by.as_deref().unwrap_or("person");
+        let settle_by = privacy.text(Some(&format!("{q_label} settle_by")), settle_by_raw);
+        let heading = question
+            .heading
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| privacy.text(Some(&format!("{q_label} heading")), text));
+
+        body.push_str(&format!(
+            "<section class=\"arc-ballot-item {}\">\n",
+            if is_answered {
+                "is-answered"
+            } else {
+                "is-open"
+            }
+        ));
+        body.push_str(
+            "<div class=\"arc-ballot-item-head\">\n<div class=\"arc-ballot-item-lead\">\n",
+        );
+        if handle.is_some() {
+            if let Some(slot) = view.slot {
+                body.push_str(&format!("<span class=\"arc-ballot-slot\">{slot}</span>\n"));
+            }
+            let status = view.status.unwrap_or("open");
+            let status_class = if status == "answered" {
+                "arc-ballot-status-answered"
+            } else {
+                "arc-ballot-status-open"
+            };
+            body.push_str(&format!(
+                "<span class=\"arc-ballot-badge {status_class}\">{}</span>\n",
+                escape(status)
+            ));
+        } else {
+            body.push_str(&format!(
+                "<span class=\"arc-ballot-badge arc-ballot-delivery\">{}</span>\n",
+                escape(question.delivery.label())
+            ));
+        }
+        body.push_str(&format!(
+            "<span class=\"arc-ballot-topic\">{}</span>\n",
+            escape(&topic)
+        ));
+        if !placement.is_empty() {
+            body.push_str(&format!(
+                "<span class=\"arc-ballot-placement\">{}</span>\n",
+                escape(&placement)
+            ));
+        }
+        body.push_str("</div>\n");
+        if !is_answered {
+            body.push_str(&format!(
+                "<span class=\"arc-ballot-settle\">settle by: {}</span>\n",
+                escape(&settle_by)
+            ));
+        }
+        body.push_str("</div>\n");
+
+        if let Some(prompt) = heading {
+            body.push_str(&format!(
+                "<p class=\"arc-ballot-prompt\">{}</p>\n",
+                escape(&prompt)
+            ));
+        }
+        body.push_str(&format!(
+            "<div class=\"arc-ballot-meta\"><code>{}</code> in <code>{}</code></div>\n",
+            escape(&qid),
+            escape(&file)
+        ));
+
+        if !question.options.is_empty() {
+            body.push_str("<ul class=\"arc-ballot-options\">\n");
+            for (idx, option) in question.options.iter().enumerate() {
+                let key = if handle.is_some() && idx < 26 {
+                    format!("{})", (b'a' + idx as u8) as char)
+                } else {
+                    "-".to_string()
+                };
+                let selected = view
+                    .answer
+                    .as_ref()
+                    .is_some_and(|ans| !ans.off_menu && ans.option == option.option);
+                let opt_text = privacy.text(Some(&format!("{q_label} option")), &option.option);
+                body.push_str(&format!(
+                    "<li class=\"arc-ballot-option{}\">\
+                     <span class=\"arc-ballot-option-key\">{}</span>\
+                     <span class=\"arc-ballot-option-text\">{}</span>\
+                     <span class=\"arc-ballot-option-count\">{} argued</span>\
+                     </li>\n",
+                    if selected { " is-selected" } else { "" },
+                    escape(&key),
+                    escape(&opt_text),
+                    option.positions
+                ));
+            }
+            body.push_str("</ul>\n");
+        }
+
+        if let Some(ans) = &view.answer {
+            let ans_text = privacy.text(Some(&format!("{q_label} answer")), &ans.option);
+            let settled_at = privacy.text(Some(&format!("{q_label} settled_at")), &ans.settled_at);
+            if ans.off_menu {
+                body.push_str(&format!(
+                    "<div class=\"arc-ballot-answer is-off-menu\">\
+                     <span class=\"arc-ballot-answer-label\">Answered (other):</span> \
+                     <span class=\"arc-ballot-answer-value\">{}</span> \
+                     <span class=\"arc-ballot-answer-time\">({})</span>\
+                     </div>\n",
+                    escape(&ans_text),
+                    escape(&settled_at)
+                ));
+            } else {
+                body.push_str(&format!(
+                    "<div class=\"arc-ballot-answer\">\
+                     <span class=\"arc-ballot-answer-label\">Answered:</span> \
+                     <span class=\"arc-ballot-answer-value\">{}</span> \
+                     <span class=\"arc-ballot-answer-time\">({})</span>\
+                     </div>\n",
+                    escape(&ans_text),
+                    escape(&settled_at)
+                ));
+            }
+        }
+
+        if view.suggestion_summary.is_some() || !view.suggestions.is_empty() {
+            body.push_str("<div class=\"arc-ballot-suggestions\">\n");
+            if let Some(summary) = &view.suggestion_summary {
+                if summary.kind == "consensus" {
+                    let opt = privacy.text(
+                        Some(&format!("{q_label} suggestion summary")),
+                        summary.option.as_deref().unwrap_or(""),
+                    );
+                    body.push_str(&format!(
+                        "<div class=\"arc-ballot-suggestion-summary is-consensus\">\
+                         Suggestions: consensus on <strong>{}</strong> ({})\
+                         </div>\n",
+                        escape(&opt),
+                        summary.total
+                    ));
+                } else {
+                    let breakdown: Vec<String> = summary
+                        .counts
+                        .iter()
+                        .map(|count| {
+                            let opt = privacy.text(
+                                Some(&format!("{q_label} suggestion summary")),
+                                &count.option,
+                            );
+                            format!("{} {}", escape(&opt), count.count)
+                        })
+                        .collect();
+                    body.push_str(&format!(
+                        "<div class=\"arc-ballot-suggestion-summary is-split\">\
+                         Suggestions: split ({})\
+                         </div>\n",
+                        breakdown.join(", ")
+                    ));
+                }
+            }
+            if !view.suggestions.is_empty() {
+                body.push_str("<ul class=\"arc-ballot-suggestion-list\">\n");
+                for suggestion in &view.suggestions {
+                    let opt = privacy.text(
+                        Some(&format!("{q_label} suggestion option")),
+                        &suggestion.option,
+                    );
+                    let by = privacy.text(
+                        Some(&format!("{q_label} suggestion author")),
+                        &suggestion.by,
+                    );
+                    let note = suggestion
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(|text| {
+                            privacy.text(Some(&format!("{q_label} suggestion note")), text)
+                        });
+                    body.push_str(&format!(
+                        "<li><span class=\"arc-ballot-suggestion-opt\">{}</span> \
+                         <span class=\"arc-ballot-suggestion-by\">by {}</span>",
+                        escape(&opt),
+                        escape(&by)
+                    ));
+                    if let Some(note) = note {
+                        body.push_str(&format!(
+                            " <span class=\"arc-ballot-suggestion-note\">— {}</span>",
+                            escape(&note)
+                        ));
+                    }
+                    body.push_str("</li>\n");
+                }
+                body.push_str("</ul>\n");
+            }
+            body.push_str("</div>\n");
+        }
+
+        if let Some(waited_by) = &view.waited_by {
+            let mut parts =
+                Vec::with_capacity(waited_by.series_items.len() + waited_by.milestone_waves.len());
+            for waiter in &waited_by.series_items {
+                let series_topic = privacy.text(
+                    Some(&format!("{q_label} waiter series")),
+                    &short_artifact_topic(&waiter.series),
+                );
+                let item_id = privacy.text(Some(&format!("{q_label} waiter item")), &waiter.item);
+                let item_title =
+                    privacy.text(Some(&format!("{q_label} waiter title")), &waiter.title);
+                if item_title.is_empty() {
+                    parts.push(format!(
+                        "<span class=\"arc-ballot-waiter\"><code>{}:{}</code></span>",
+                        escape(&series_topic),
+                        escape(&item_id)
+                    ));
+                } else {
+                    parts.push(format!(
+                        "<span class=\"arc-ballot-waiter\"><code>{}:{}</code> ({})</span>",
+                        escape(&series_topic),
+                        escape(&item_id),
+                        escape(&item_title)
+                    ));
+                }
+            }
+            for waiter in &waited_by.milestone_waves {
+                let ms_topic = privacy.text(
+                    Some(&format!("{q_label} waiter milestone")),
+                    &short_artifact_topic(&waiter.milestone),
+                );
+                let wave_id = privacy.text(Some(&format!("{q_label} waiter wave")), &waiter.wave);
+                let wave_title = waiter
+                    .title
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                    .map(|t| privacy.text(Some(&format!("{q_label} waiter title")), t));
+                match wave_title {
+                    Some(title) => parts.push(format!(
+                        "<span class=\"arc-ballot-waiter\">milestone <code>{}</code> wave <code>{}</code> ({})</span>",
+                        escape(&ms_topic),
+                        escape(&wave_id),
+                        escape(&title)
+                    )),
+                    None => parts.push(format!(
+                        "<span class=\"arc-ballot-waiter\">milestone <code>{}</code> wave <code>{}</code></span>",
+                        escape(&ms_topic),
+                        escape(&wave_id)
+                    )),
+                }
+            }
+            if !parts.is_empty() {
+                body.push_str(&format!(
+                    "<div class=\"arc-ballot-waited\"><span class=\"arc-ballot-waited-label\">Waited on by:</span> {}</div>\n",
+                    parts.join(", ")
+                ));
+            }
+        }
+
+        body.push_str("</section>\n");
+    }
+
+    if let Some(h) = rendered_handle.as_deref() {
+        if answered_count < views.len() {
+            body.push_str(&format!(
+                "<div class=\"arc-ballot-hint\">Reply with <code>&lt;slot&gt;&lt;letter&gt;</code>, \
+                 <code>&lt;slot&gt;=&lt;option&gt;</code>, or <code>&lt;slot&gt; other &lt;text&gt;</code> \
+                 — <code>arc journal answer --handle {} --batch -</code>.</div>\n",
+                escape(h)
+            ));
+        }
+    }
+    body.push_str("</div>\n");
+
+    let subject = match handle {
+        Some(h) => format!("ballot {h}"),
+        None => "open questions".to_string(),
+    };
+    let findings = privacy.finish_questions(&subject)?;
+
+    let html = if fragment {
+        format!("<style>\n{BALLOT_STYLE}</style>\n{body}")
+    } else {
+        let title = match rendered_handle.as_deref() {
+            Some(h) => format!("Ballot {h}"),
+            None => "Open Questions".to_string(),
+        };
+        format!(
+            "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+             <title>{}</title>\n<style>\n{BALLOT_STYLE}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
+            escape(&title)
+        )
+    };
+    refuse_active_content(&html)?;
+    Ok((html, findings))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1572,5 +2242,129 @@ mod tests {
              <li><a href=\"#a\">a</a>\n<ol>\n<li><a href=\"#a1\">a1</a></li>\n<li><a href=\"#a2\">a2</a></li>\n</ol>\n</li>\n\
              <li><a href=\"#b\">b</a></li>\n</ol>\n</nav>\n</details>\n"
         );
+    }
+
+    #[test]
+    fn ballot_style_meets_t3_embed_constraints() {
+        let lower = BALLOT_STYLE.to_ascii_lowercase();
+        assert!(!lower.contains("html"), "CSS must not mention html");
+        assert!(!lower.contains("body"), "CSS must not mention body");
+        assert!(!lower.contains("vh"), "CSS must not use vh units");
+        assert!(
+            !lower.contains("height: 100%") && !lower.contains("height:100%"),
+            "CSS must not use height: 100%"
+        );
+        refuse_active_content(BALLOT_STYLE).unwrap();
+
+        let root_block = BALLOT_STYLE
+            .split(".arc-ballot {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect(".arc-ballot rule");
+        assert!(root_block.contains("width: 100%;"));
+        assert!(root_block.contains("max-width: 728px;"));
+        assert!(root_block.contains("box-sizing: border-box;"));
+        for prop in ["background", "border", "padding"] {
+            assert!(
+                !root_block
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(prop)),
+                ".arc-ballot must not set {prop}:\n{root_block}"
+            );
+        }
+
+        let item_block = BALLOT_STYLE
+            .split(".arc-ballot-item {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect(".arc-ballot-item rule");
+        assert!(item_block.contains("background: var(--card, #f6f8fa);"));
+        assert!(item_block.contains("border: 1px solid var(--border, #d0d7de);"));
+        assert!(item_block.contains("border-radius: var(--radius, 8px);"));
+        assert!(item_block.contains("padding: 16px;"));
+
+        for var in [
+            "--card",
+            "--foreground",
+            "--muted",
+            "--muted-foreground",
+            "--border",
+            "--accent",
+            "--accent-foreground",
+            "--accent-surface",
+            "--success",
+            "--warning",
+            "--warning-surface",
+            "--code-background",
+            "--radius",
+            "--font-sans",
+            "--font-mono",
+        ] {
+            assert!(
+                BALLOT_STYLE.contains(var),
+                "BALLOT_STYLE missing T3 variable {var}"
+            );
+        }
+    }
+
+    #[test]
+    fn ballot_html_handles_empty_states_and_past_26_options() {
+        let scanner = Rc::new(Scanner::new(Vec::<PathBuf>::new()));
+        let (empty_ballot, findings) = draw_questions_html(
+            Rc::clone(&scanner),
+            Some("b0"),
+            &[],
+            true,
+            PrivateText::Refuse,
+        )
+        .unwrap();
+        assert!(findings.is_empty());
+        assert!(empty_ballot.starts_with("<style>\n"));
+        assert!(empty_ballot.contains("No questions recorded under handle <code>b0</code>."));
+        assert!(!empty_ballot.contains("class=\"arc-ballot-hint\""));
+
+        let (empty_open, _) =
+            draw_questions_html(Rc::clone(&scanner), None, &[], false, PrivateText::Refuse)
+                .unwrap();
+        assert!(empty_open.starts_with("<!DOCTYPE html>\n"));
+        assert!(empty_open.contains("No questions awaiting settlement."));
+
+        let options: Vec<super::super::QuestionOption> = (0..28)
+            .map(|i| super::super::QuestionOption {
+                option: format!("opt-{i}"),
+                positions: i % 3,
+            })
+            .collect();
+        let view = QuestionView {
+            slot: Some(1),
+            status: Some("open"),
+            question: super::super::OpenQuestion {
+                file: "20261207T000000Z-demo-discussion.md".to_string(),
+                topic: "demo".to_string(),
+                question: "q-1".to_string(),
+                placement: "closing".to_string(),
+                settle_by: None,
+                heading: Some("Pick <script>alert(1)</script> & \"safe\"".to_string()),
+                actor: None,
+                on_behalf_of: None,
+                asked_at: "2026-12-07T00:00:00Z".to_string(),
+                delivery: super::super::DeliveryState::Delivered,
+                deliveries: Vec::new(),
+                options,
+            },
+            answer: None,
+            suggestions: Vec::new(),
+            suggestion_summary: None,
+            waited_by: None,
+        };
+        let (html, _) =
+            draw_questions_html(scanner, Some("b1"), &[view], true, PrivateText::Refuse).unwrap();
+        assert!(html.contains("<span class=\"arc-ballot-option-key\">a)</span>"));
+        assert!(html.contains("<span class=\"arc-ballot-option-key\">z)</span>"));
+        assert!(html.contains(
+            "<span class=\"arc-ballot-option-key\">-</span><span class=\"arc-ballot-option-text\">opt-26</span>"
+        ));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;safe&quot;"));
+        assert!(!html.to_ascii_lowercase().contains("<script"));
     }
 }

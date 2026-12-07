@@ -9983,8 +9983,13 @@ mod tests {
                     questions_help.contains("waited_by")
                         && questions_help.contains("waited on by:")
                         && questions_help.contains("--handle")
-                        && questions_help.contains("suggestion_summary"),
-                    "journal questions --help must document waited_by and handle ballots:\n{questions_help}"
+                        && questions_help.contains("suggestion_summary")
+                        && questions_help.contains("--html")
+                        && questions_help.contains("--out")
+                        && questions_help.contains("--fragment")
+                        && questions_help.contains("--strip-private")
+                        && questions_help.contains("--keep-private"),
+                    "journal questions --help must document waited_by, handle ballots, and HTML rendering:\n{questions_help}"
                 );
                 let answer_help = journal
                     .find_subcommand_mut("answer")

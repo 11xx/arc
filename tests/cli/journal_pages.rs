@@ -811,3 +811,473 @@ fn untitled_block_opening_heading_titles_block_without_duplicating_and_respects_
     );
     assert!(!html.contains("nas.local"), "{html}");
 }
+
+/// Claim: `arc journal questions --html` renders static, script-free,
+/// T3-embeddable HTML ballots (with immutable `1..N` slots under `--handle`,
+/// zero slots when unanchored), honors fail-closed privacy (`Refuse` by default,
+/// `--strip-private`, `--keep-private`), escapes HTML special characters, and
+/// refuses invalid flag combinations.
+#[test]
+fn ob2_html_ballot_rendering_and_privacy() {
+    let repo = Repo::new();
+    let disc = PathBuf::from(
+        stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    "note",
+                    "ballot-html",
+                    "--kind",
+                    "discussion",
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("# Ballot HTML discussion\n"),
+        )
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .to_string();
+
+    let journal_dir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+    let pose = |placement: &str, options: &[&str], body: &str| -> String {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.args(["journal", "question", &disc, "--placement", placement]);
+        for opt in options {
+            cmd.args(["--option", opt]);
+        }
+        cmd.args(["--body-file", "-"])
+            .write_stdin(body.to_string())
+            .assert()
+            .success();
+        journal_event_log(&journal_dir)
+            .iter()
+            .rev()
+            .find(|e| e["event"] == "question" && e["file"].as_str() == Some(&disc))
+            .and_then(|e| e["question_id"].as_str())
+            .unwrap()
+            .to_string()
+    };
+
+    // Slot 1: will be settled via an offered option, with argued positions and consensus suggestions.
+    let q1 = pose("closing", &["alpha", "beta"], "Choose primary route?\n");
+    // Slot 2: stays open, carries a private local path, split suggestions, and a same-journal waiter.
+    let q2 = pose(
+        "opening",
+        &["index", "ignore"],
+        "Should we read /home/alice/secret/file.rs?\n",
+    );
+    // Slot 3: stays open, carries HTML special characters in heading and options.
+    let q3 = pose(
+        "closing",
+        &["safe & \"quoted\"", "<script>alert(1)</script>"],
+        "Handle <script>alert(1)</script> & \"quotes\"?\n",
+    );
+    // Slot 4: will be settled off-menu via `--other`.
+    let q4 = pose("closing", &["yes", "no"], "Pick fallback policy?\n");
+
+    // Argue positions on q1 and q2 so argued-branch counts are non-zero.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--question",
+            &q1,
+            "--option",
+            "alpha",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Alpha is simpler.\n")
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--question",
+            &q2,
+            "--option",
+            "index",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Index keeps lookup fast.\n")
+        .assert()
+        .success();
+
+    // Consensus suggestions on q1; split suggestions on q2.
+    for (q, opt, reason) in [
+        (&q1, "alpha", "Simpler."),
+        (&q1, "alpha", "Agreed."),
+        (&q2, "index", "Fast."),
+        (&q2, "ignore", "Safer."),
+    ] {
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "suggest",
+                &disc,
+                "--question",
+                q,
+                "--option",
+                opt,
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(format!("{reason}\n"))
+            .assert()
+            .success();
+    }
+
+    // Attach a same-journal progress waiter on q2.
+    let series = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "ballot-html-work",
+        "--title",
+        "Ballot HTML work",
+        "--item",
+        "Render ballot cards",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    repo.arc(&repo.root)
+        .args(["progress", "wait", &series, "i1", &disc, "--question", &q2])
+        .assert()
+        .success();
+
+    // Deliver all four questions under handle `b1` in slot order 1..4.
+    for q in [&q1, &q2, &q3, &q4] {
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "delivered",
+                &disc,
+                "--question",
+                q,
+                "--to",
+                "person",
+                "--handle",
+                "b1",
+            ])
+            .assert()
+            .success();
+    }
+
+    // Settle slot 1 (alpha) and slot 4 (off-menu other).
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "answer",
+            &disc,
+            "--question",
+            &q1,
+            "--option",
+            "alpha",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Take alpha.\n")
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "answer",
+            &disc,
+            "--question",
+            &q4,
+            "--other",
+            "defer & revisit",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Revisit after telemetry.\n")
+        .assert()
+        .success();
+
+    // 1. Partially answered ballot with `--handle b1 --html --keep-private`.
+    let kept = repo
+        .arc(&repo.root)
+        .args([
+            "journal",
+            "questions",
+            "--handle",
+            "b1",
+            "--html",
+            "--keep-private",
+        ])
+        .output()
+        .unwrap();
+    assert!(kept.status.success(), "{kept:?}");
+    let kept_html = String::from_utf8_lossy(&kept.stdout);
+    let kept_err = String::from_utf8_lossy(&kept.stderr);
+    assert!(kept_html.starts_with("<!DOCTYPE html>\n"), "{kept_html}");
+    assert!(kept_html.contains("2 of 4 answered"), "{kept_html}");
+    for slot in 1..=4 {
+        assert!(
+            kept_html.contains(&format!("<span class=\"arc-ballot-slot\">{slot}</span>")),
+            "missing slot {slot}:\n{kept_html}"
+        );
+    }
+    assert!(
+        kept_html.contains("arc-ballot-status-answered"),
+        "{kept_html}"
+    );
+    assert!(kept_html.contains("arc-ballot-status-open"), "{kept_html}");
+    assert!(
+        kept_html.contains("<span class=\"arc-ballot-option-key\">a)</span>"),
+        "{kept_html}"
+    );
+    assert!(
+        kept_html.contains("<span class=\"arc-ballot-option-key\">b)</span>"),
+        "{kept_html}"
+    );
+    assert!(kept_html.contains("1 argued"), "{kept_html}");
+    assert!(kept_html.contains("0 argued"), "{kept_html}");
+    assert!(
+        kept_html.contains("consensus on <strong>alpha</strong> (2)"),
+        "{kept_html}"
+    );
+    assert!(
+        kept_html.contains("split (index 1, ignore 1)"),
+        "{kept_html}"
+    );
+    assert!(kept_html.contains("ballot-html-work:i1"), "{kept_html}");
+    assert!(kept_html.contains("Render ballot cards"), "{kept_html}");
+    assert!(kept_html.contains("Answered (other):"), "{kept_html}");
+    assert!(kept_html.contains("defer &amp; revisit"), "{kept_html}");
+    assert!(
+        kept_html.contains("/home/alice/secret/file.rs"),
+        "{kept_html}"
+    );
+    assert!(
+        kept_err.contains("kept 1 private stretch"),
+        "expected kept private stretch count on stderr, got: {kept_err:?}"
+    );
+    // HTML special characters are escaped and never emitted raw.
+    assert!(
+        kept_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+        "{kept_html}"
+    );
+    assert!(
+        kept_html.contains("safe &amp; &quot;quoted&quot;"),
+        "{kept_html}"
+    );
+    assert!(
+        !kept_html.to_ascii_lowercase().contains("<script"),
+        "{kept_html}"
+    );
+
+    // 2. Default `--handle b1 --html` refuses fail-closed and writes zero bytes to `--out`.
+    let refused_path = repo.home.join("refused-ballot.html");
+    let _ = fs::remove_file(&refused_path);
+    let refused = repo
+        .arc(&repo.root)
+        .args([
+            "journal",
+            "questions",
+            "--handle",
+            "b1",
+            "--html",
+            "--out",
+            refused_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        refused.stdout.is_empty(),
+        "refusal must write zero bytes to stdout"
+    );
+    assert!(!refused_path.exists(), "refusal must not create --out file");
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_err.contains("/home/alice/secret/file.rs"),
+        "{refused_err}"
+    );
+    assert!(refused_err.contains("--strip-private"), "{refused_err}");
+    assert!(refused_err.contains("--keep-private"), "{refused_err}");
+
+    // 3. `--strip-private --out <path>` replaces private text with `[local path]` and writes HTML.
+    let stripped_path = repo.home.join("stripped-ballot.html");
+    let _ = fs::remove_file(&stripped_path);
+    let stripped = repo
+        .arc(&repo.root)
+        .args([
+            "journal",
+            "questions",
+            "--handle",
+            "b1",
+            "--html",
+            "--strip-private",
+            "--out",
+            stripped_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(stripped.status.success(), "{stripped:?}");
+    assert!(
+        stripped.stdout.is_empty(),
+        "--out must not print HTML to stdout"
+    );
+    let stripped_err = String::from_utf8_lossy(&stripped.stderr);
+    assert!(
+        stripped_err.contains("replaced 1 private stretch"),
+        "{stripped_err}"
+    );
+    let stripped_html = fs::read_to_string(&stripped_path).unwrap();
+    assert!(stripped_html.contains("[local path]"), "{stripped_html}");
+    assert!(
+        !stripped_html.contains("/home/alice/secret/file.rs"),
+        "{stripped_html}"
+    );
+
+    // 4. `--fragment` omits document wrapper and obeys strict T3 embeddable CSS rules.
+    let frag = repo
+        .arc(&repo.root)
+        .args([
+            "journal",
+            "questions",
+            "--handle",
+            "b1",
+            "--html",
+            "--fragment",
+            "--keep-private",
+        ])
+        .output()
+        .unwrap();
+    assert!(frag.status.success(), "{frag:?}");
+    let frag_html = String::from_utf8_lossy(&frag.stdout);
+    let frag_lower = frag_html.to_ascii_lowercase();
+    assert!(frag_html.starts_with("<style>\n"), "{frag_html}");
+    assert!(
+        frag_html.contains("<div class=\"arc-ballot\">"),
+        "{frag_html}"
+    );
+    for forbidden_wrapper in ["<!doctype", "<html", "<head", "<body"] {
+        assert!(
+            !frag_lower.contains(forbidden_wrapper),
+            "fragment must omit {forbidden_wrapper}:\n{frag_html}"
+        );
+    }
+    for forbidden_active in [
+        "<script",
+        "<iframe",
+        "<form",
+        "<object",
+        "<embed",
+        "<input",
+        "http-equiv",
+    ] {
+        assert!(
+            !frag_lower.contains(forbidden_active),
+            "fragment must omit {forbidden_active}:\n{frag_html}"
+        );
+    }
+    let style_block = frag_html
+        .split("<style>\n")
+        .nth(1)
+        .and_then(|rest| rest.split("</style>").next())
+        .expect("fragment style block");
+    let style_lower = style_block.to_ascii_lowercase();
+    assert!(
+        !style_lower.contains("html"),
+        "CSS must not target html:\n{style_block}"
+    );
+    assert!(
+        !style_lower.contains("body"),
+        "CSS must not target body:\n{style_block}"
+    );
+    assert!(
+        !style_lower.contains("vh"),
+        "CSS must not use vh units:\n{style_block}"
+    );
+    assert!(
+        !style_lower.contains("height: 100%") && !style_lower.contains("height:100%"),
+        "CSS must not use height: 100%:\n{style_block}"
+    );
+    let root_rule = style_block
+        .split(".arc-ballot {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect(".arc-ballot CSS rule");
+    for prop in ["background", "border", "padding"] {
+        assert!(
+            !root_rule
+                .lines()
+                .any(|line| line.trim_start().starts_with(prop)),
+            ".arc-ballot must not set {prop}:\n{root_rule}"
+        );
+    }
+    for var in [
+        "--card",
+        "--foreground",
+        "--border",
+        "--radius",
+        "--font-sans",
+        "--font-mono",
+    ] {
+        assert!(style_block.contains(var), "CSS missing T3 var {var}");
+    }
+
+    // 5. Unanchored `arc journal questions --html --keep-private` omits slot numbers.
+    let open = repo
+        .arc(&repo.root)
+        .args(["journal", "questions", "--html", "--keep-private"])
+        .output()
+        .unwrap();
+    assert!(open.status.success(), "{open:?}");
+    let open_html = String::from_utf8_lossy(&open.stdout);
+    assert!(
+        !open_html.contains("class=\"arc-ballot-slot\""),
+        "{open_html}"
+    );
+    assert!(
+        !open_html.contains("class=\"arc-ballot-hint\""),
+        "{open_html}"
+    );
+    assert!(open_html.contains("Open Questions"), "{open_html}");
+    assert!(open_html.contains(&q2), "{open_html}");
+    assert!(open_html.contains(&q3), "{open_html}");
+    assert!(
+        !open_html.contains(&q1),
+        "answered q1 must not appear in open queue:\n{open_html}"
+    );
+    assert!(
+        !open_html.contains(&q4),
+        "answered q4 must not appear in open queue:\n{open_html}"
+    );
+
+    // 6. Invalid flag combinations are cleanly refused.
+    let dummy_out = repo.home.join("never.html");
+    for bad_args in [
+        vec!["journal", "questions", "--html", "--json"],
+        vec!["journal", "questions", "--fragment"],
+        vec!["journal", "questions", "--out", dummy_out.to_str().unwrap()],
+        vec!["journal", "questions", "--strip-private"],
+        vec!["journal", "questions", "--keep-private"],
+        vec![
+            "journal",
+            "questions",
+            "--html",
+            "--strip-private",
+            "--keep-private",
+        ],
+    ] {
+        let out = repo.arc(&repo.root).args(&bad_args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "expected refusal for {bad_args:?}, got success"
+        );
+    }
+    assert!(!dummy_out.exists());
+}

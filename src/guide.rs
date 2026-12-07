@@ -711,6 +711,8 @@ SETTLE A QUESTION (before it is work)
   arc journal position <file> --body-file - [--stance <for|against|amend>]
   arc journal question <file> --placement opening|closing --option <a> --option <b> --body-file -
   arc journal questions [--handle <h>] Open questions, or handle ballot (1..N).
+    --html [--out FILE] [--fragment]   Static HTML ballot; fails closed on
+    [--strip-private | --keep-private] private text unless stripped or kept.
   arc journal delivered <file> --question <id> --to person|anyone|delegate:<name>
     --handle <opaque>                  Record delivery; shared handle groups a ballot.
   arc journal scaffolds [--show <n>]   What a write adds, before it does.
