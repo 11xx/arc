@@ -1330,8 +1330,12 @@ pub enum JournalCmd {
     /// Every open question, across the journal. arc records what agents cannot
     /// settle alone; it does not ask. This is the view an agent
     /// reads to raise the question through its own harness prompt — file, id,
-    /// placement, the options to offer, and which branches were already
-    /// argued — and `answer` is where the reply comes back. `--json` carries
+    /// placement, the options to offer, which branches were already
+    /// argued, and any same-journal active progress items or open gated
+    /// milestone waves waiting on it (`waited on by:` in text; optional
+    /// `waited_by` with `series_items` and `milestone_waves` in
+    /// `arc-journal-questions/4` JSON, omitted when empty) — and `answer` is
+    /// where the reply comes back. `--json` carries
     /// the same, for building the prompt without parsing text. Indented code
     /// and unrecorded fenced question and answer examples are prose; recorded
     /// entry, question, and answer markers terminate an open fence, and a
@@ -1351,6 +1355,11 @@ pub enum JournalCmd {
     /// to a reopened question remain distinct during revision exchange. Branches
     /// that lost stay in the file: a branch argued and not taken is the only
     /// record that the alternative was explored rather than never considered.
+    /// After recording the answer, prints one line per active standing progress
+    /// item and open gated milestone wave in the same journal whose wait named
+    /// the question (`no longer waits on <id>`) with its derived post-answer
+    /// readiness (`ready` or remaining blockers), ignoring retired series,
+    /// closed milestones, and non-standing items.
     /// Use `arc journal answer <file> --question <id> --option <chosen>
     /// --body-file -`
     Answer {
@@ -9027,6 +9036,9 @@ fn answer(
         }
     }
     append_event(ctx, &dir, &event)?;
+    let mut post_events = events;
+    post_events.push(event);
+    drop(_transition);
     println!("{}", path.display());
     if !unargued.is_empty() {
         let branches = if unargued.len() == 1 {
@@ -9053,6 +9065,16 @@ fn answer(
             "warning: {question_id} was answered with {answer}, departing from standing \
              suggestions ({named})"
         );
+    }
+    match released_wait_lines(ctx, &dir, &post_events, filename, question_id, now) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Err(error) => {
+            eprintln!("warning: could not report released waits: {error:#}");
+        }
     }
     Ok(0)
 }
@@ -9758,16 +9780,384 @@ struct OpenQuestions {
     questions: Vec<QuestionView>,
 }
 
+/// Same-journal progress items and gated milestone waves waiting on one question.
+#[derive(Default, Serialize)]
+struct QuestionWaitedBy {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    series_items: Vec<SeriesItemWaiter>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    milestone_waves: Vec<MilestoneWaveWaiter>,
+}
+
+impl QuestionWaitedBy {
+    fn is_empty(&self) -> bool {
+        self.series_items.is_empty() && self.milestone_waves.is_empty()
+    }
+}
+
+/// One standing open progress item whose `waits_on` targets a question.
+#[derive(Serialize)]
+struct SeriesItemWaiter {
+    series: String,
+    item: String,
+    title: String,
+}
+
+/// One gated wave of an open milestone whose `after_question` targets a question.
+#[derive(Serialize)]
+struct MilestoneWaveWaiter {
+    milestone: String,
+    wave: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
 /// One question as the queue reports it: the question's own shape plus the
-/// suggestions standing on it. The shared question projections (inventory,
-/// catchup, and the workspace backlog) keep their shape; a suggestion belongs
-/// to the view a decider reads, not to the artifact record.
+/// suggestions standing on it and any same-journal work waiting on it. The
+/// shared question projections (inventory, catchup, and the workspace backlog)
+/// keep their shape; suggestions and waits belong to the view a decider reads,
+/// not to the artifact record.
 #[derive(Serialize)]
 struct QuestionView {
     #[serde(flatten)]
     question: OpenQuestion,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     suggestions: Vec<Suggestion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waited_by: Option<QuestionWaitedBy>,
+}
+
+fn standing_series_waiter_matches(item: &series::Item, file: &str, question_id: &str) -> bool {
+    item.stands()
+        && item.state != series::ItemState::Done
+        && item
+            .waits_on
+            .as_ref()
+            .is_some_and(|wait| wait.file == file && wait.question == question_id)
+}
+
+fn gated_milestone_wave_matches(
+    ms: &milestone::Milestone,
+    wave: &milestone::Wave,
+    file: &str,
+    question_id: &str,
+) -> bool {
+    wave.gated.unwrap_or(!ms.advisory_waves)
+        && wave
+            .after_question
+            .as_ref()
+            .is_some_and(|gate| gate.file == file && gate.question == question_id)
+}
+
+fn short_artifact_topic(file: &str) -> String {
+    parse_artifact_name(file)
+        .map(|(_, topic, _)| topic)
+        .unwrap_or_else(|| file.to_string())
+}
+
+/// Build the reverse index from `(discussion_file, question_id)` to every
+/// active same-journal standing series item and open gated milestone wave
+/// waiting on it.
+fn waited_by_index(events: &[JournalEvent]) -> HashMap<(String, String), QuestionWaitedBy> {
+    let mut index: HashMap<(String, String), QuestionWaitedBy> = HashMap::new();
+    for series in series::active_in(events) {
+        for item in series.items {
+            if !item.stands() || item.state == series::ItemState::Done {
+                continue;
+            }
+            if let Some(wait) = item.waits_on {
+                index
+                    .entry((wait.file, wait.question))
+                    .or_default()
+                    .series_items
+                    .push(SeriesItemWaiter {
+                        series: series.file.clone(),
+                        item: item.id,
+                        title: item.title,
+                    });
+            }
+        }
+    }
+    for ms in milestone::active_in(events) {
+        for wave in ms.waves {
+            if !wave.gated.unwrap_or(!ms.advisory_waves) {
+                continue;
+            }
+            if let Some(gate) = wave.after_question {
+                index
+                    .entry((gate.file, gate.question))
+                    .or_default()
+                    .milestone_waves
+                    .push(MilestoneWaveWaiter {
+                        milestone: ms.file.clone(),
+                        wave: wave.id,
+                        title: wave.title,
+                    });
+            }
+        }
+    }
+    index
+}
+
+fn format_waited_by_line(waited_by: &QuestionWaitedBy) -> String {
+    let mut parts =
+        Vec::with_capacity(waited_by.series_items.len() + waited_by.milestone_waves.len());
+    for waiter in &waited_by.series_items {
+        let topic = short_artifact_topic(&waiter.series);
+        if waiter.title.is_empty() {
+            parts.push(format!("{topic}:{}", waiter.item));
+        } else {
+            parts.push(format!("{topic}:{} ({})", waiter.item, waiter.title));
+        }
+    }
+    for waiter in &waited_by.milestone_waves {
+        let topic = short_artifact_topic(&waiter.milestone);
+        match waiter.title.as_deref().filter(|t| !t.is_empty()) {
+            Some(title) => parts.push(format!("milestone {topic} wave {} ({title})", waiter.wave)),
+            None => parts.push(format!("milestone {topic} wave {}", waiter.wave)),
+        }
+    }
+    parts.join(", ")
+}
+
+/// Derive human-readable release lines for every active standing series item
+/// and open gated milestone wave in the same journal whose wait named
+/// `(filename, question_id)`, evaluated against `post_events`.
+fn released_wait_lines(
+    ctx: &Ctx,
+    dir: &Path,
+    post_events: &[JournalEvent],
+    filename: &str,
+    question_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<String>> {
+    use crate::commands::milestone::matrix;
+    use crate::commands::progress::reader::{Ledger, PersonQuestions, Reader, Registry};
+
+    let active_series = series::active_in(post_events);
+    let matched_series: Vec<(&series::Series, Vec<&series::Item>)> = active_series
+        .iter()
+        .filter_map(|series| {
+            let items: Vec<&series::Item> = series
+                .items
+                .iter()
+                .filter(|item| standing_series_waiter_matches(item, filename, question_id))
+                .collect();
+            (!items.is_empty()).then_some((series, items))
+        })
+        .collect();
+
+    let active_milestones = milestone::active_in(post_events);
+    let matched_milestones: Vec<(&milestone::Milestone, Vec<usize>)> = active_milestones
+        .iter()
+        .filter_map(|ms| {
+            let wave_indices: Vec<usize> = ms
+                .waves
+                .iter()
+                .enumerate()
+                .filter(|(_, wave)| gated_milestone_wave_matches(ms, wave, filename, question_id))
+                .map(|(idx, _)| idx)
+                .collect();
+            (!wave_indices.is_empty()).then_some((ms, wave_indices))
+        })
+        .collect();
+
+    if matched_series.is_empty() && matched_milestones.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let matched_series_files: HashSet<&str> = matched_series
+        .iter()
+        .map(|(series, _)| series.file.as_str())
+        .collect();
+
+    let local_ledger = Ledger::local(ctx);
+    let registry = Registry::lazy();
+    registry.seed_events(dir, post_events.to_vec());
+    let own_slug = registry.slug_of(dir).map(str::to_string);
+
+    let need_milestones = !matched_milestones.is_empty()
+        || active_milestones.iter().any(|ms| {
+            ms.tracks.iter().any(|track| {
+                track.role == milestone::TrackRole::Critical
+                    && track
+                        .reference
+                        .project
+                        .as_deref()
+                        .is_none_or(|slug| own_slug.as_deref() == Some(slug))
+                    && matched_series_files.contains(track.reference.file.as_str())
+            })
+        });
+
+    let milestone_reports = if need_milestones {
+        matrix::build_with_registry(
+            dir,
+            post_events,
+            &local_ledger,
+            &registry,
+            None,
+            false,
+            false,
+            now,
+        )?
+    } else {
+        Vec::new()
+    };
+
+    let questions = PersonQuestions::new(dir, post_events);
+    let reader = Reader::new(
+        &local_ledger,
+        dir,
+        own_slug.as_deref(),
+        post_events,
+        &registry,
+        &questions,
+        now,
+    );
+
+    let mut lines = Vec::new();
+
+    for (series, items) in matched_series {
+        let mut rows = reader.rows(series)?;
+        for report in &milestone_reports {
+            for track in &report.tracks {
+                let is_local_match = track.role == milestone::TrackRole::Critical
+                    && track.unavailable.is_none()
+                    && track
+                        .project
+                        .as_deref()
+                        .is_none_or(|slug| own_slug.as_deref() == Some(slug))
+                    && track.file == series.file;
+                if !is_local_match {
+                    continue;
+                }
+                for row in &mut rows {
+                    if let Some(ms_row) = track.items.iter().find(|r| r.id == row.id) {
+                        for blocker in &ms_row.blocked_by {
+                            if !row.blocked_by.contains(blocker) {
+                                row.blocked_by.push(blocker.clone());
+                            }
+                        }
+                        if !row.blocked_by.is_empty()
+                            && matches!(row.readiness, "ready" | "claimed")
+                        {
+                            row.readiness = "blocked";
+                        }
+                    }
+                }
+            }
+        }
+
+        let topic = short_artifact_topic(&series.file);
+        for item in items {
+            let Some(row) = rows.iter().find(|row| row.id == item.id) else {
+                continue;
+            };
+            let label = if item.title.is_empty() {
+                format!("{topic}:{}", item.id)
+            } else {
+                format!("{topic}:{} ({})", item.id, item.title)
+            };
+            let status = format_item_post_wait_readiness(row);
+            lines.push(format!(
+                "{label}: no longer waits on {question_id}; {status}"
+            ));
+        }
+    }
+
+    for (ms, wave_indices) in matched_milestones {
+        let Some(report) = milestone_reports.iter().find(|r| r.file == ms.file) else {
+            continue;
+        };
+        let topic = short_artifact_topic(&ms.file);
+        for idx in wave_indices {
+            let Some(wave) = report.waves.get(idx) else {
+                continue;
+            };
+            let label = match wave.title.as_deref().filter(|t| !t.is_empty()) {
+                Some(title) => format!("milestone {topic} wave {} ({title})", wave.id),
+                None => format!("milestone {topic} wave {}", wave.id),
+            };
+            let status = format_milestone_wave_post_wait_readiness(report, idx);
+            lines.push(format!(
+                "{label}: no longer waits on {question_id}; {status}"
+            ));
+        }
+    }
+
+    Ok(lines)
+}
+
+fn format_item_post_wait_readiness(row: &crate::commands::progress::reader::ItemRow) -> String {
+    match row.readiness {
+        "ready" => "ready".to_string(),
+        "blocked" => {
+            if row.blocked_by.is_empty() {
+                "blocked".to_string()
+            } else {
+                let blockers: Vec<String> = row
+                    .blocked_by
+                    .iter()
+                    .map(crate::commands::progress::reader::Blocker::display_short)
+                    .collect();
+                format!("still blocked by {}", blockers.join(", "))
+            }
+        }
+        "claimed" => match &row.claimed {
+            Some(claim) => format!("claimed by {}", claim.owner),
+            None => "claimed".to_string(),
+        },
+        "in-flight" => match &row.change {
+            Some(change) => format!("in-flight ({change}, {})", row.stage),
+            None => format!("in-flight ({})", row.stage),
+        },
+        "complete" => format!("complete ({})", row.stage),
+        other => other.to_string(),
+    }
+}
+
+fn format_milestone_wave_post_wait_readiness(
+    report: &crate::commands::milestone::matrix::MilestoneReport,
+    idx: usize,
+) -> String {
+    let mut blockers = Vec::new();
+    for earlier in &report.waves[..idx] {
+        let incomplete = earlier
+            .critical
+            .items
+            .saturating_sub(earlier.critical.complete);
+        if incomplete > 0 {
+            blockers.push(format!(
+                "wave {} ({incomplete} incomplete critical)",
+                earlier.id
+            ));
+        }
+        if earlier.effective_gated && earlier.question_answered == Some(false) {
+            if let Some(gate) = &earlier.after_question {
+                blockers.push(format!(
+                    "wave {} (waiting on {})",
+                    earlier.id, gate.question
+                ));
+            }
+        }
+    }
+    if idx > 0 {
+        for track in &report.tracks {
+            if track.role == milestone::TrackRole::Critical {
+                if let Some(reason) = &track.unavailable {
+                    blockers.push(format!(
+                        "critical track {} unavailable ({reason})",
+                        track.display_name()
+                    ));
+                }
+            }
+        }
+    }
+    if blockers.is_empty() {
+        "ready".to_string()
+    } else {
+        format!("still blocked by {}", blockers.join(", "))
+    }
 }
 
 /// Every unanswered question across the journal.
@@ -9778,11 +10168,19 @@ struct QuestionView {
 fn questions(ctx: &Ctx, json: bool) -> Result<i32> {
     let dir = resolve_dir(&ctx.cwd)?;
     let events = read_events(&dir)?;
+    let mut waited_by_map = waited_by_index(&events);
     let open: Vec<QuestionView> = questions_from(&dir, &events, false)?
         .into_iter()
-        .map(|question| QuestionView {
-            suggestions: suggestions_from(&events, &question.file, &question.question),
-            question,
+        .map(|question| {
+            let suggestions = suggestions_from(&events, &question.file, &question.question);
+            let waited_by = waited_by_map
+                .remove(&(question.file.clone(), question.question.clone()))
+                .filter(|waiters| !waiters.is_empty());
+            QuestionView {
+                question,
+                suggestions,
+                waited_by,
+            }
         })
         .collect();
     if json {
@@ -9823,6 +10221,9 @@ fn questions(ctx: &Ctx, json: bool) -> Result<i32> {
         }
         for suggestion in &view.suggestions {
             println!("    suggested: {} by {}", suggestion.option, suggestion.by);
+        }
+        if let Some(waited_by) = &view.waited_by {
+            println!("    waited on by: {}", format_waited_by_line(waited_by));
         }
         println!(
             "    answer: arc journal answer {} --question {} --option <choice> --body-file -",

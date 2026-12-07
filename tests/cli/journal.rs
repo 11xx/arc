@@ -19313,3 +19313,613 @@ fn bulk_consume_requires_kind_refuses_mixed_previews_dry_run_and_is_atomic() {
         .failure()
         .stderr(predicates::str::contains("already consumed"));
 }
+
+/// Claim: `arc journal questions` reports active same-journal `progress` items
+/// and open gated `milestone` waves waiting on each open question (omitting
+/// `waited_by` when empty and ignoring non-standing items, retired series, and
+/// closed milestones), and `arc journal answer` reports each released waiter
+/// honestly with `"no longer waits on <id>"` plus its derived post-answer
+/// readiness (`ready` vs remaining blockers).
+#[test]
+fn ob0_waited_by_and_honest_release_reporting() {
+    let repo = Repo::new();
+    let disc = discussion_named(&repo, "routing-choice", "# Routing choice?\n");
+    let q_waited = pose_choice(&repo, &disc, &["alpha", "beta"]);
+    let q_plain = pose_choice(&repo, &disc, &["left", "right"]);
+
+    // Active series with:
+    // - i1: unmet prerequisite (not waiting on q_waited)
+    // - i2: standing item waiting on q_waited with no other blockers -> ready
+    // - i3: standing item waiting on q_waited AND depends on i1 -> still blocked
+    // - i4: dropped item that previously waited on q_waited -> ignored
+    // - i5: done item that previously waited on q_waited -> ignored
+    let active_series = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "active-work",
+        "--title",
+        "Active work",
+        "--item",
+        "Prerequisite work",
+        "--item",
+        "Unblocked task",
+        "--item",
+        "Dependent task",
+        "--item",
+        "Dropped task",
+        "--item",
+        "Done task",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+
+    repo.arc(&repo.root)
+        .args(["progress", "depend", &active_series, "i3", "--on", "i1"])
+        .assert()
+        .success();
+    for item in ["i2", "i3", "i4", "i5"] {
+        repo.arc(&repo.root)
+            .args([
+                "progress",
+                "wait",
+                &active_series,
+                item,
+                &disc,
+                "--question",
+                &q_waited,
+            ])
+            .assert()
+            .success();
+    }
+    repo.arc(&repo.root)
+        .args([
+            "progress",
+            "drop",
+            &active_series,
+            "i4",
+            "--reason",
+            "obsolete",
+        ])
+        .assert()
+        .success();
+    let done_conclusion = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "conclusion", "done-item", "--body-file", "-"])
+            .write_stdin("# Done\n\nResolved out of band.\n"),
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let done_conclusion_name = std::path::Path::new(&done_conclusion)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    repo.arc(&repo.root)
+        .args([
+            "progress",
+            "done",
+            &active_series,
+            "i5",
+            "--note",
+            "completed",
+            "--by",
+            &done_conclusion_name,
+        ])
+        .assert()
+        .success();
+
+    // Retired series with an item waiting on q_waited -> ignored everywhere.
+    let retired_series = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "retired-work",
+        "--title",
+        "Retired work",
+        "--item",
+        "Retired waiter",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    repo.arc(&repo.root)
+        .args([
+            "progress",
+            "wait",
+            &retired_series,
+            "i1",
+            &disc,
+            "--question",
+            &q_waited,
+        ])
+        .assert()
+        .success();
+    let retire_conclusion = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "conclusion",
+                "retired-series",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Retired\n\nSeries closed.\n"),
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .to_string();
+    let retire_conclusion_name = std::path::Path::new(&retire_conclusion)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    repo.arc(&repo.root)
+        .args([
+            "progress",
+            "retire",
+            &retired_series,
+            "--by",
+            &retire_conclusion_name,
+        ])
+        .assert()
+        .success();
+
+    // Open milestone with:
+    // - w1 (ready once q_waited is answered, because wave index 0 has no earlier waves)
+    // - w2 (still blocked by incomplete critical item in w1 after q_waited is answered)
+    let open_ms = stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "start",
+        "ship-plan",
+        "--title",
+        "Ship plan",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    repo.arc(&repo.root)
+        .args([
+            "milestone",
+            "wave",
+            "add",
+            &open_ms,
+            "w1",
+            "--title",
+            "Foundation",
+            "--after-question",
+            &format!("{disc}:{q_waited}"),
+        ])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "milestone",
+            "wave",
+            "add",
+            &open_ms,
+            "w2",
+            "--title",
+            "Rollout",
+            "--after-question",
+            &format!("{disc}:{q_waited}"),
+        ])
+        .assert()
+        .success();
+
+    // Attach a local critical track with an open item in w1 so w2 remains blocked by w1.
+    let wave_series = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "wave-track",
+        "--title",
+        "Wave track",
+        "--item",
+        "Foundation task",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    repo.arc(&repo.root)
+        .args(["progress", "waves", "add", &wave_series, "w1"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["progress", "wave", &wave_series, "i1", "w1"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "milestone",
+            "track",
+            "add",
+            &open_ms,
+            &wave_series,
+            "--role",
+            "critical",
+        ])
+        .assert()
+        .success();
+
+    // Closed milestone whose wave waited on q_waited -> ignored everywhere.
+    let closed_ms = stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "start",
+        "closed-plan",
+        "--title",
+        "Closed plan",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    repo.arc(&repo.root)
+        .args([
+            "milestone",
+            "wave",
+            "add",
+            &closed_ms,
+            "w1",
+            "--title",
+            "Abandoned wave",
+            "--after-question",
+            &format!("{disc}:{q_waited}"),
+        ])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["milestone", "close", &closed_ms, "--note", "superseded"])
+        .assert()
+        .success();
+
+    // 1. Verify `arc journal questions --json` surfaces waited_by only for active waiters.
+    let queue = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "questions", "--json"]),
+    );
+    assert_eq!(queue["schema"], "arc-journal-questions/4", "{queue}");
+    let rows = queue["questions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{queue}");
+
+    let waited_row = rows
+        .iter()
+        .find(|row| row["question"] == q_waited.as_str())
+        .expect("waited question in queue");
+    let plain_row = rows
+        .iter()
+        .find(|row| row["question"] == q_plain.as_str())
+        .expect("plain question in queue");
+    assert!(
+        plain_row.get("waited_by").is_none(),
+        "question with no waiters must omit waited_by: {plain_row}"
+    );
+
+    let waited_by = &waited_row["waited_by"];
+    let series_items = waited_by["series_items"]
+        .as_array()
+        .expect("series_items array");
+    assert_eq!(
+        series_items.len(),
+        2,
+        "only open standing items i2 and i3 should appear: {waited_by}"
+    );
+    assert_eq!(series_items[0]["series"], active_series);
+    assert_eq!(series_items[0]["item"], "i2");
+    assert_eq!(series_items[0]["title"], "Unblocked task");
+    assert_eq!(series_items[1]["series"], active_series);
+    assert_eq!(series_items[1]["item"], "i3");
+    assert_eq!(series_items[1]["title"], "Dependent task");
+
+    let milestone_waves = waited_by["milestone_waves"]
+        .as_array()
+        .expect("milestone_waves array");
+    assert_eq!(
+        milestone_waves.len(),
+        2,
+        "only open milestone waves w1 and w2 should appear: {waited_by}"
+    );
+    assert_eq!(milestone_waves[0]["milestone"], open_ms);
+    assert_eq!(milestone_waves[0]["wave"], "w1");
+    assert_eq!(milestone_waves[0]["title"], "Foundation");
+    assert_eq!(milestone_waves[1]["milestone"], open_ms);
+    assert_eq!(milestone_waves[1]["wave"], "w2");
+    assert_eq!(milestone_waves[1]["title"], "Rollout");
+
+    // 2. Verify human `arc journal questions` prints a compact `waited on by:` line.
+    let human = stdout(repo.arc(&repo.root).args(["journal", "questions"]));
+    let waited_lines: Vec<&str> = human
+        .lines()
+        .filter(|line| line.contains("waited on by:"))
+        .collect();
+    assert_eq!(
+        waited_lines.len(),
+        1,
+        "only the waited question should print waited on by: {human}"
+    );
+    let waited_line = waited_lines[0];
+    assert!(
+        waited_line.contains("active-work:i2 (Unblocked task)"),
+        "{waited_line}"
+    );
+    assert!(
+        waited_line.contains("active-work:i3 (Dependent task)"),
+        "{waited_line}"
+    );
+    assert!(
+        waited_line.contains("milestone ship-plan wave w1 (Foundation)"),
+        "{waited_line}"
+    );
+    assert!(
+        waited_line.contains("milestone ship-plan wave w2 (Rollout)"),
+        "{waited_line}"
+    );
+    assert!(!waited_line.contains("i4"), "{waited_line}");
+    assert!(!waited_line.contains("i5"), "{waited_line}");
+    assert!(!waited_line.contains("retired-work"), "{waited_line}");
+    assert!(!waited_line.contains("closed-plan"), "{waited_line}");
+
+    // 3. Answer q_waited and verify honest release reporting.
+    let answer_out = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "answer",
+                &disc,
+                "--question",
+                &q_waited,
+                "--option",
+                "alpha",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Choose alpha.\n"),
+    );
+
+    let i2_line = answer_out
+        .lines()
+        .find(|line| line.contains("active-work:i2"))
+        .unwrap_or_else(|| panic!("missing i2 release line:\n{answer_out}"));
+    assert!(
+        i2_line.contains(&format!("no longer waits on {q_waited}")),
+        "{i2_line}"
+    );
+    assert!(i2_line.ends_with("; ready"), "{i2_line}");
+    assert!(!i2_line.contains("still blocked"), "{i2_line}");
+
+    let i3_line = answer_out
+        .lines()
+        .find(|line| line.contains("active-work:i3"))
+        .unwrap_or_else(|| panic!("missing i3 release line:\n{answer_out}"));
+    assert!(
+        i3_line.contains(&format!("no longer waits on {q_waited}")),
+        "{i3_line}"
+    );
+    assert!(i3_line.contains("still blocked by"), "{i3_line}");
+    assert!(i3_line.contains("i1"), "{i3_line}");
+    assert!(!i3_line.contains("; ready"), "{i3_line}");
+
+    let w1_line = answer_out
+        .lines()
+        .find(|line| line.contains("milestone ship-plan wave w1"))
+        .unwrap_or_else(|| panic!("missing w1 release line:\n{answer_out}"));
+    assert!(
+        w1_line.contains(&format!("no longer waits on {q_waited}")),
+        "{w1_line}"
+    );
+    assert!(w1_line.contains("ready"), "{w1_line}");
+    assert!(!w1_line.contains("blocked"), "{w1_line}");
+
+    let w2_line = answer_out
+        .lines()
+        .find(|line| line.contains("milestone ship-plan wave w2"))
+        .unwrap_or_else(|| panic!("missing w2 release line:\n{answer_out}"));
+    assert!(
+        w2_line.contains(&format!("no longer waits on {q_waited}")),
+        "{w2_line}"
+    );
+    assert!(w2_line.contains("still blocked by"), "{w2_line}");
+    assert!(w2_line.contains("wave w1"), "{w2_line}");
+    assert!(!w2_line.contains("; ready"), "{w2_line}");
+
+    // Dropped item, done item, retired series, and closed milestone are all omitted.
+    assert!(!answer_out.contains("active-work:i4"), "{answer_out}");
+    assert!(!answer_out.contains("active-work:i5"), "{answer_out}");
+    assert!(!answer_out.contains("retired-work"), "{answer_out}");
+    assert!(!answer_out.contains("closed-plan"), "{answer_out}");
+
+    // Answering a question with no waiters emits no release lines.
+    let plain_answer = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "answer",
+                &disc,
+                "--question",
+                &q_plain,
+                "--option",
+                "left",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Choose left.\n"),
+    );
+    assert!(
+        !plain_answer.contains("no longer waits on"),
+        "{plain_answer}"
+    );
+}
+
+/// Claim: `arc journal answer` layers cross-track gated wave barriers from open
+/// local milestones onto standing series items waiting on the settled question,
+/// and omits `split` and `transferred` items from both `waited_by` and release
+/// reporting.
+#[test]
+fn journal_answer_layers_milestone_wave_blockers_and_skips_split_transferred() {
+    let repo = Repo::new();
+    let disc = discussion_named(&repo, "wave-choice", "# Wave choice?\n");
+    let q = pose_choice(&repo, &disc, &["now", "later"]);
+
+    let series_a = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "track-a",
+        "--title",
+        "Track A",
+        "--item",
+        "W1 blocker",
+        "--item",
+        "W2 waiter",
+        "--item",
+        "Split waiter",
+        "--item",
+        "Transfer waiter",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let series_b = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "track-b",
+        "--title",
+        "Track B",
+        "--item",
+        "Placeholder",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+
+    // Put i1 in w1 and i2 in w2 on track-a (track-a itself does NOT gate waves).
+    for wave in ["w1", "w2"] {
+        repo.arc(&repo.root)
+            .args(["progress", "waves", "add", &series_a, wave])
+            .assert()
+            .success();
+    }
+    repo.arc(&repo.root)
+        .args(["progress", "wave", &series_a, "i1", "w1"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["progress", "wave", &series_a, "i2", "w2"])
+        .assert()
+        .success();
+
+    for item in ["i2", "i3", "i4"] {
+        repo.arc(&repo.root)
+            .args(["progress", "wait", &series_a, item, &disc, "--question", &q])
+            .assert()
+            .success();
+    }
+
+    // Split i3 and transfer i4 to series_b; neither should remain a waiter.
+    repo.arc(&repo.root)
+        .args([
+            "progress",
+            "split",
+            &series_a,
+            "i3",
+            "--into",
+            "Part one",
+            "--into",
+            "Part two",
+            "--reason",
+            "too large",
+        ])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "progress", "transfer", &series_a, "i4", "--to", &series_b, "--reason", "moved",
+        ])
+        .assert()
+        .success();
+
+    // Open milestone with default gated waves w1 -> w2 attaches track-a as critical.
+    let ms = stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "start",
+        "gated-ms",
+        "--title",
+        "Gated MS",
+        "--wave",
+        "w1=First",
+        "--wave",
+        "w2=Second",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    repo.arc(&repo.root)
+        .args([
+            "milestone",
+            "track",
+            "add",
+            &ms,
+            &series_a,
+            "--role",
+            "critical",
+        ])
+        .assert()
+        .success();
+
+    let queue = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "questions", "--json"]),
+    );
+    let waiters = queue["questions"][0]["waited_by"]["series_items"]
+        .as_array()
+        .expect("series_items");
+    assert_eq!(waiters.len(), 1, "{queue}");
+    assert_eq!(waiters[0]["item"], "i2");
+
+    let answer_out = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "answer",
+                &disc,
+                "--question",
+                &q,
+                "--option",
+                "now",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Now.\n"),
+    );
+    let i2_line = answer_out
+        .lines()
+        .find(|line| line.contains("track-a:i2"))
+        .unwrap_or_else(|| panic!("missing track-a:i2 line:\n{answer_out}"));
+    assert!(
+        i2_line.contains(&format!("no longer waits on {q}")),
+        "{i2_line}"
+    );
+    assert!(i2_line.contains("still blocked by"), "{i2_line}");
+    assert!(i2_line.contains("wave w1"), "{i2_line}");
+    assert!(!i2_line.ends_with("; ready"), "{i2_line}");
+    assert!(!answer_out.contains("track-a:i3"), "{answer_out}");
+    assert!(!answer_out.contains("track-a:i4"), "{answer_out}");
+}

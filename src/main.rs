@@ -3924,6 +3924,8 @@ enum Cmd {
     /// also resolve from their journal directory; project writes name the checkout they
     /// need. --global works from any directory. Outside Git, `journal bind` creates
     /// a durable project. ARC_JOURNAL_DIR writes record no project binding.
+    /// `journal questions` surfaces same-journal progress and milestone waits; `journal
+    /// answer` reports cleared waits with derived post-answer readiness.
     Journal {
         /// Target the operator journal at <ai-home>/arc/journals/global, from
         /// any directory. All journal kinds share this scope. With promote,
@@ -9957,6 +9959,39 @@ mod tests {
                         "{name} must have exactly one classification"
                     );
                 }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn journal_questions_and_answer_help_document_wait_reporting() {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let mut root = Cli::command();
+                let journal = root.find_subcommand_mut("journal").unwrap();
+                let questions_help = journal
+                    .find_subcommand_mut("questions")
+                    .unwrap()
+                    .render_long_help()
+                    .to_string();
+                assert!(
+                    questions_help.contains("waited_by")
+                        && questions_help.contains("waited on by:"),
+                    "journal questions --help must document waited_by:\n{questions_help}"
+                );
+                let answer_help = journal
+                    .find_subcommand_mut("answer")
+                    .unwrap()
+                    .render_long_help()
+                    .to_string();
+                assert!(
+                    answer_help.contains("no longer waits on")
+                        && answer_help.contains("derived post-answer"),
+                    "journal answer --help must document wait release reporting:\n{answer_help}"
+                );
             })
             .unwrap()
             .join()

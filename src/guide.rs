@@ -710,12 +710,12 @@ SETTLE A QUESTION (before it is work)
   arc journal note <topic> --kind discussion --body-file -
   arc journal position <file> --body-file - [--stance <for|against|amend>]
   arc journal question <file> --placement opening|closing --option <a> --option <b> --body-file -
-  arc journal questions                Every question waiting on a person.
+  arc journal questions                Every open question and same-journal waiters.
   arc journal delivered <file> --question <id> --to person|anyone|delegate:<name>
     --handle <opaque>                  Record that you asked somebody.
   arc journal scaffolds [--show <n>]   What a write adds, before it does.
   arc journal answer <file> --question <id> --option <choice> --body-file -
-    --other "<answer>"                 Settle it outside the options offered.
+    --other "<answer>"                 Settle outside the options; reports cleared waits.
   arc journal discussion <file>        Read stances, branches, and open questions.
                                        The file is read hot or cold from the project
                                        journal; ORIENT shows how to find one.
@@ -902,9 +902,14 @@ SETTLE A QUESTION (before it is work)
   records exactly that, instead of a question holding open against a person
   who was never the only possible answerer. Raising it is still the agent's
   job, through whatever prompt its harness offers — `arc journal questions
-  --json` carries the settle-by, the options, and the branches already
-  argued, which is everything a prompt needs — and `answer` is where the
-  reply comes back. Once you have raised it, `delivered <file> --question
+  --json` carries the settle-by, the options, the branches already argued, and
+  optional `waited_by` (`series_items` and `milestone_waves` in the same journal,
+  shown as `waited on by:` in text), which is everything a prompt needs — and
+  `answer` is where the reply comes back. After recording an answer, `answer`
+  reports every active standing progress item and open gated milestone wave in
+  the same journal whose wait named that question (`no longer waits on <id>`)
+  together with its derived readiness (`ready` or remaining blockers), skipping
+  retired series, closed milestones, and non-standing items. Once you have raised it, `delivered <file> --question
   <id> --to person|anyone|delegate:<name>` records that you did; arc keeps
   the fact and sends nothing. Every question view then reports `delivery`:
   `unasked` means prompting work remains, `delivered` means the reply is
@@ -7884,7 +7889,7 @@ SCHEMAS
     `arc-sandbox-diff/1`             arc sandbox diff --json
     `arc-replica-id/1`               arc replica id --json
     `arc-replica/2`                  arc replica status --json
-    `arc-journal-questions/4`        arc journal questions --json
+    `arc-journal-questions/4`        arc journal questions --json; optional waited_by
     `journal-discussion/5`           arc journal discussion --json
     `journal-source/2`               arc journal source --json
     `arc-journal-filed/1`            arc journal filed --json
