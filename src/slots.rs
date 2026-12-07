@@ -793,10 +793,56 @@ impl Shell {
     }
 }
 
-/// The use holder: run the command it was given in this process group,
+/// Wait until the direct command `pid` exits (leaving it unreaped via `WNOWAIT`
+/// so its PID and process group stay reserved), reaping any adopted orphaned
+/// descendants that exit while the command is still running.
+fn wait_for_direct_child(
+    pid: u32,
+    subreaper: bool,
+    observation: &mut crate::verification_timing::CommandReport,
+    early_user: &mut u64,
+    early_system: &mut u64,
+) -> Option<libc::siginfo_t> {
+    use crate::verification_timing::wait_usage;
+    loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        let (idtype, id) = if subreaper {
+            (libc::P_ALL, 0)
+        } else {
+            (libc::P_PID, pid)
+        };
+        // SAFETY: waitid initializes info and leaves the exited child unreaped.
+        let rc =
+            unsafe { libc::waitid(idtype, id, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) };
+        if rc != 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return None;
+        }
+        // SAFETY: waitid succeeded and initialized info.
+        let info = unsafe { info.assume_init() };
+        let exited = unsafe { info.si_pid() };
+        if !subreaper || exited as u32 == pid {
+            return Some(info);
+        }
+        if exited > 0 {
+            crate::gate_work::check_gate_affinity(&mut observation.timing, exited as u32);
+            if let Ok(Some((_, u, s))) = wait_usage(exited, 0) {
+                *early_user += u;
+                *early_system += s;
+            }
+        } else {
+            return None;
+        }
+    }
+}
+
+/// The use holder: run the command it was given in its own detached session,
 /// report its exit, then keep the inherited use lock until no descendant is
 /// left. As a child subreaper it inherits every descendant whose parent
-/// exits, including ones that detach into another session.
+/// exits, including ones that detach into another session, and reaps exited
+/// adopted orphans promptly while the command is running.
 pub fn holder_main() -> ! {
     use crate::verification_timing::{host_at_start, monotonic_ns, wait_usage, CommandReport};
     use std::io::Write;
@@ -858,7 +904,16 @@ pub fn holder_main() -> ! {
         .env_remove(STOP_FD)
         .env_remove(STOP_ON_DISCONNECT);
     if control.is_some() {
-        command.process_group(0);
+        // SAFETY: `setsid` is async-signal-safe and requires no borrowed
+        // memory; a newly forked child is never a process group leader.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     let host_sample = crate::gate_work::HostSample::start();
     let pending_counter = crate::instruction_counter::prepare(&mut command);
@@ -883,6 +938,8 @@ pub fn holder_main() -> ! {
             }
         }
     }
+    let mut early_user = 0_u64;
+    let mut early_system = 0_u64;
     if let (Some(control), Ok(child)) = (control, &spawned) {
         let pid = child.id();
         let stop = std::thread::spawn(move || {
@@ -902,19 +959,13 @@ pub fn holder_main() -> ! {
             }
             explicit
         });
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        // SAFETY: waitid initializes info and leaves the command's PID reserved.
-        if unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid,
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        } == 0
-        {
-            // SAFETY: waitid initialized info.
-            let info = unsafe { info.assume_init() };
+        if let Some(info) = wait_for_direct_child(
+            pid,
+            subreaper,
+            &mut observation,
+            &mut early_user,
+            &mut early_system,
+        ) {
             let status = unsafe { info.si_status() };
             crate::gate_work::check_gate_affinity(&mut observation.timing, pid);
             observation.status = Some(if info.si_code == libc::CLD_EXITED {
@@ -927,13 +978,24 @@ pub fn holder_main() -> ! {
             host.unrestricted = false;
         }
         let _ = stop.join();
+    } else if let Ok(child) = &spawned {
+        if subreaper {
+            let _ = wait_for_direct_child(
+                child.id(),
+                true,
+                &mut observation,
+                &mut early_user,
+                &mut early_system,
+            );
+        }
     }
     let command_group = spawned.as_ref().ok().map(std::process::Child::id);
-    let (raw, mut user, mut system, mut complete) =
-        match spawned.and_then(|child| wait_usage(child.id() as i32, 0)) {
-            Ok(Some((raw, user, system))) => (raw, user, system, subreaper),
-            _ => (127 << 8, 0, 0, false),
-        };
+    let (raw, mut user, mut system, mut complete) = match spawned
+        .and_then(|child| wait_usage(child.id() as i32, 0))
+    {
+        Ok(Some((raw, user, system))) => (raw, user + early_user, system + early_system, subreaper),
+        _ => (127 << 8, early_user, early_system, false),
+    };
     observation.status = Some(raw);
     // Reap adopted children already done before publishing the leader's exit.
     // A complete report accompanies that exit whenever no descendant remains.
@@ -1033,7 +1095,7 @@ fn captured(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0);
+        .detached_session();
     let mut group = shell.spawn().context("cannot start command")?;
     let mut stdout = group.child().stdout.take().context("stdout unavailable")?;
     let mut stderr = group.child().stderr.take().context("stderr unavailable")?;
@@ -1471,7 +1533,7 @@ impl Leased {
             .args(["-c", script])
             .current_dir(&self.path)
             .stdin(Stdio::null())
-            .process_group(0);
+            .detached_session();
         let _storage = crate::warm_worktree::prepare_command(&mut shell.command, &self.path)?;
         let _watch =
             crate::interruption::Watch::start().context("cannot watch for interruption")?;

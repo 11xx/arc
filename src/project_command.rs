@@ -112,6 +112,22 @@ impl Command {
         self.inner.process_group(group);
         self
     }
+    /// Place the child in a new session and process group (`setsid`), detaching
+    /// it from any controlling terminal so background project commands cannot
+    /// suspend on `SIGTTIN`/`SIGTTOU`.
+    pub fn detached_session(&mut self) -> &mut Self {
+        // SAFETY: `setsid` is async-signal-safe and requires no borrowed
+        // memory; a newly forked child is never a process group leader.
+        unsafe {
+            self.inner.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        self
+    }
     pub unsafe fn pre_exec<F>(&mut self, callback: F) -> &mut Self
     where
         F: FnMut() -> io::Result<()> + Send + Sync + 'static,

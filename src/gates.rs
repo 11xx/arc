@@ -644,7 +644,7 @@ pub(crate) fn environment_probe_with_prepared(
         .arg(probe)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0);
+        .detached_session();
     if let Some(fd) = pinned_cwd {
         command.env_remove("PWD");
         // SAFETY: `fchdir` is async-signal-safe and `fd` remains open in the
@@ -1536,7 +1536,7 @@ fn selector_output(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
+        .detached_session()
         .counted_spawn()?;
     let mut child = SelectorChild(child);
     let mut stdin = child

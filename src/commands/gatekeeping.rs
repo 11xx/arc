@@ -6413,7 +6413,7 @@ fn run_gate_in_shell(
         .arg(format!("exec 2>&1\n{cmd}"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .process_group(0);
+        .detached_session();
     if let Some(fd) = pinned_cwd {
         command.env_remove("PWD");
         // SAFETY: `fchdir` is async-signal-safe and `fd` remains open in the

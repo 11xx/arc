@@ -1059,3 +1059,91 @@ fn status_and_show_name_the_slot_and_its_holder() {
     let shown = stdout(repo.arc(&repo.root).args(["show", &change]));
     assert!(shown.contains("(released)"), "{shown}");
 }
+
+/// Claim: while a gate command is still running under the subreaper holder,
+/// exited orphaned grandchildren are reaped promptly so process-group probes
+/// observe their exit. Rejects a holder that leaves dead orphans as zombies
+/// until the main gate shell terminates.
+#[test]
+fn holder_reaps_orphaned_grandchild_while_gate_runs() {
+    let repo = pool(1, "");
+    let (change, path) = begin(&repo, "reap-orphan");
+    repo.commit(&path, "work.txt", "work\n", "feat: work");
+    stdout(repo.arc(&path).args(["snapshot", &change]));
+    let script = r#"
+import errno, os, subprocess, sys, time
+
+child = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import os, subprocess, sys; "
+        "os.setpgrp(); "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.05)']); "
+        "sys.exit(0)",
+    ],
+    start_new_session=False,
+)
+pgid = child.pid
+child.wait()
+deadline = time.monotonic() + 3.0
+while time.monotonic() < deadline:
+    try:
+        os.kill(-pgid, 0)
+    except OSError as error:
+        if error.errno == errno.ESRCH:
+            sys.exit(0)
+        raise
+    time.sleep(0.02)
+sys.stderr.write(f"orphaned grandchild kept process group {pgid} alive as zombie\n")
+sys.exit(1)
+"#;
+    let probe = repo.home.join("reap_orphan.py");
+    fs::write(&probe, script).unwrap();
+    let gate = format!("python3 {}", probe.display());
+    repo.arc(&path)
+        .args(["verify", &change, "--command", &gate])
+        .assert()
+        .success();
+}
+
+/// Claim: gate commands run in a new session (`setsid`) detached from the
+/// caller's session and controlling terminal so tools probing `/dev/tty` or
+/// terminal attributes cannot suspend on `SIGTTIN`/`SIGTTOU`. Rejects a gate
+/// placed only in a background process group inside the caller's session.
+#[test]
+fn gate_command_detaches_from_controlling_terminal() {
+    let repo = pool(1, "");
+    let (change, path) = begin(&repo, "detach-ctty");
+    repo.commit(&path, "work.txt", "work\n", "feat: work");
+    stdout(repo.arc(&path).args(["snapshot", &change]));
+    let caller_sid = unsafe { libc::getsid(0) };
+    assert!(caller_sid > 0, "caller sid unavailable: {caller_sid}");
+    let out_file = repo.home.join("gate-session.txt");
+    let script = format!(
+        "import os\nopen({:?}, 'w').write(f'{{os.getsid(0)}} {{os.getpgrp()}}')\n",
+        out_file.display().to_string()
+    );
+    let probe = repo.home.join("gate_session.py");
+    fs::write(&probe, script).unwrap();
+    let gate = format!("python3 {}", probe.display());
+    repo.arc(&path)
+        .args(["verify", &change, "--command", &gate])
+        .assert()
+        .success();
+    let recorded = fs::read_to_string(&out_file).unwrap();
+    let parts: Vec<i32> = recorded
+        .split_whitespace()
+        .map(|part| part.parse().unwrap())
+        .collect();
+    assert_eq!(parts.len(), 2, "unexpected session output: {recorded:?}");
+    let (gate_sid, gate_pgrp) = (parts[0], parts[1]);
+    assert_ne!(
+        gate_sid, caller_sid,
+        "gate stayed in caller's session ({caller_sid}) instead of detaching via setsid"
+    );
+    assert_eq!(
+        gate_sid, gate_pgrp,
+        "gate session leader ({gate_sid}) should lead its own process group ({gate_pgrp})"
+    );
+}
