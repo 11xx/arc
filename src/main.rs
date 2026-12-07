@@ -3924,8 +3924,10 @@ enum Cmd {
     /// also resolve from their journal directory; project writes name the checkout they
     /// need. --global works from any directory. Outside Git, `journal bind` creates
     /// a durable project. ARC_JOURNAL_DIR writes record no project binding.
-    /// `journal questions` surfaces same-journal progress and milestone waits; `journal
-    /// answer` reports cleared waits with derived post-answer readiness.
+    /// `journal questions` surfaces same-journal progress and milestone waits
+    /// and groups `--handle` ballots into numbered slots; `journal answer`
+    /// settles single questions or `--handle --batch` ballots and reports
+    /// cleared waits with derived post-answer readiness.
     Journal {
         /// Target the operator journal at <ai-home>/arc/journals/global, from
         /// any directory. All journal kinds share this scope. With promote,
@@ -9979,8 +9981,10 @@ mod tests {
                     .to_string();
                 assert!(
                     questions_help.contains("waited_by")
-                        && questions_help.contains("waited on by:"),
-                    "journal questions --help must document waited_by:\n{questions_help}"
+                        && questions_help.contains("waited on by:")
+                        && questions_help.contains("--handle")
+                        && questions_help.contains("suggestion_summary"),
+                    "journal questions --help must document waited_by and handle ballots:\n{questions_help}"
                 );
                 let answer_help = journal
                     .find_subcommand_mut("answer")
@@ -9989,8 +9993,27 @@ mod tests {
                     .to_string();
                 assert!(
                     answer_help.contains("no longer waits on")
-                        && answer_help.contains("derived post-answer"),
-                    "journal answer --help must document wait release reporting:\n{answer_help}"
+                        && answer_help.contains("derived post-answer")
+                        && answer_help.contains("--handle")
+                        && answer_help.contains("--batch")
+                        && answer_help.contains("--on-behalf-of")
+                        && answer_help.contains(
+                            "validated as a whole, applied in slot order, safe to re-run"
+                        ),
+                    "journal answer --help must document wait release and batch answering:\n{answer_help}"
+                );
+                assert!(
+                    !answer_help.to_ascii_lowercase().contains("atomic"),
+                    "journal answer --help must not claim atomicity:\n{answer_help}"
+                );
+                let delivered_help = journal
+                    .find_subcommand_mut("delivered")
+                    .unwrap()
+                    .render_long_help()
+                    .to_string();
+                assert!(
+                    delivered_help.contains("numbered ballot in first-delivery order"),
+                    "journal delivered --help must document handle ballot grouping:\n{delivered_help}"
                 );
             })
             .unwrap()

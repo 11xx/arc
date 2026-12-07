@@ -1327,50 +1327,67 @@ pub enum JournalCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Every open question, across the journal. arc records what agents cannot
-    /// settle alone; it does not ask. This is the view an agent
-    /// reads to raise the question through its own harness prompt — file, id,
-    /// placement, the options to offer, which branches were already
-    /// argued, and any same-journal active progress items or open gated
+    /// Every open question, across the journal, or one handle-grouped ballot.
+    /// arc records what agents cannot settle alone; it does not ask. This is
+    /// the view an agent reads to raise the question through its own harness
+    /// prompt — file, id, placement, the options to offer, which branches were
+    /// already argued, and any same-journal active progress items or open gated
     /// milestone waves waiting on it (`waited on by:` in text; optional
     /// `waited_by` with `series_items` and `milestone_waves` in
     /// `arc-journal-questions/4` JSON, omitted when empty) — and `answer` is
-    /// where the reply comes back. `--json` carries
-    /// the same, for building the prompt without parsing text. Indented code
-    /// and unrecorded fenced question and answer examples are prose; recorded
-    /// entry, question, and answer markers terminate an open fence, and a
-    /// heading repeating an entry ID already met is a quotation.
+    /// where the reply comes back. With `--handle <opaque>`, groups every
+    /// question delivered under that handle within this journal into immutable
+    /// numbered slots (`1..N`) ordered by first delivery, including settled
+    /// slots so numbers never shift (`M of N answered`; optional `handle`,
+    /// `slot`, `status`, `answer`, and `suggestion_summary` in JSON). Without
+    /// `--handle`, prints no slot numbers. `--json` carries the same, for
+    /// building the prompt without parsing text. Indented code and unrecorded
+    /// fenced question and answer examples are prose; recorded entry, question,
+    /// and answer markers terminate an open fence, and a heading repeating an
+    /// entry ID already met is a quotation.
     /// Records no events; ledger reads do not require a parseable append policy.
     /// Recorded models that are missing, placeholders or session ids print as
     /// model not recorded, qualified by the harness when it is established.
     /// JSON production identities retain raw models with model_recorded: false
     /// when missing, placeholders or session ids; valid models omit the flag.
     Questions {
+        /// Group questions delivered under this handle into a numbered ballot
+        /// (`1..N`) in first-delivery order (including settled slots)
+        #[arg(long, value_name = "OPAQUE")]
+        handle: Option<String>,
         /// Emit structured JSON instead of text
         #[arg(long)]
         json: bool,
     },
-    /// Settle an open question by choosing one of its options. Each answer
-    /// append carries its own block digest and precise timestamp, so answers
-    /// to a reopened question remain distinct during revision exchange. Branches
-    /// that lost stay in the file: a branch argued and not taken is the only
-    /// record that the alternative was explored rather than never considered.
-    /// After recording the answer, prints one line per active standing progress
-    /// item and open gated milestone wave in the same journal whose wait named
-    /// the question (`no longer waits on <id>`) with its derived post-answer
-    /// readiness (`ready` or remaining blockers), ignoring retired series,
-    /// closed milestones, and non-standing items.
-    /// Use `arc journal answer <file> --question <id> --option <chosen>
-    /// --body-file -`
+    /// Settle one open question, or answer a handle-grouped ballot in batch.
+    /// Each answer append carries its own block digest and precise timestamp,
+    /// so answers to a reopened question remain distinct during revision
+    /// exchange. Branches that lost stay in the file: a branch argued and not
+    /// taken is the only record that the alternative was explored rather than
+    /// never considered. After recording an answer, prints one line per active
+    /// standing progress item and open gated milestone wave in the same journal
+    /// whose wait named the question (`no longer waits on <id>`) with its
+    /// derived post-answer readiness (`ready` or remaining blockers), ignoring
+    /// retired series, closed milestones, and non-standing or integrated items.
+    /// Single mode: `arc journal answer <file> --question <id> --option <chosen>
+    /// --body-file -` (or `--other "<answer>"`). Batch mode: `arc journal answer
+    /// --handle <opaque> --batch <file|-> [--body-file <file>]`, reading lines
+    /// `<slot><letter>`, `<slot>=<option>`, or `<slot> other <text>` (blank
+    /// lines and `#` comments ignored). Batch answering is validated as a
+    /// whole, applied in slot order, safe to re-run: invalid, conflicting, or
+    /// ambiguous single-letter lines refuse with zero writes, while exact-same
+    /// already-settled slots report `already settled` and skip. Pass global
+    /// `--on-behalf-of <subject>` when a lead records an operator's reply.
     Answer {
-        /// Artifact filename inside the journal dir (a name, not a path)
-        filename: String,
-        /// The question being settled
+        /// Artifact filename inside the journal dir (a name, not a path;
+        /// required in single mode, omitted with `--handle` and `--batch`)
+        filename: Option<String>,
+        /// The question being settled (required in single mode)
         #[arg(long)]
-        question: String,
+        question: Option<String>,
         /// The option chosen; must be one the question offered. A typo is
         /// refused rather than silently recorded as an answer nobody offered
-        #[arg(long, required_unless_present = "other", conflicts_with = "other")]
+        #[arg(long, conflicts_with = "other")]
         option: Option<String>,
         /// An answer none of the offered options expressed, in the answerer's
         /// own words. Recorded as settling the question and as evidence the
@@ -1380,11 +1397,20 @@ pub enum JournalCmd {
         #[arg(long, value_name = "ANSWER")]
         other: Option<String>,
         /// Body source: a file path, or '-' for stdin (why, written verbatim
-        /// below a tool-computed `### Answer` heading)
-        /// Target availability is checked before reading and again under the
-        /// transition lock.
+        /// below a tool-computed `### Answer` heading). Required in single
+        /// mode; optional shared rationale in `--batch` mode (empty when
+        /// omitted; cannot be `-` when `--batch -` reads stdin).
         #[arg(long)]
-        body_file: String,
+        body_file: Option<String>,
+        /// Delivery handle grouping the ballot slots to answer in `--batch`
+        /// mode
+        #[arg(long, value_name = "OPAQUE")]
+        handle: Option<String>,
+        /// Batch reply file, or '-' for stdin (`<slot><letter>`,
+        /// `<slot>=<option>`, or `<slot> other <text>` per line; requires
+        /// `--handle`)
+        #[arg(long, value_name = "FILE")]
+        batch: Option<String>,
     },
     /// Suggest one of a question's options without settling it. A suggestion
     /// carries the suggesting identity and its reason, shows beside the
@@ -1414,8 +1440,10 @@ pub enum JournalCmd {
     /// question view reports `delivery: unknown|unasked|delivered|answered`.
     /// Deliveries accumulate — asking twice records twice and erases nothing —
     /// and a question waiting on one named delegate accepts only that
-    /// delegate. Use `arc journal delivered <file> --question <id> --to
-    /// person|anyone|delegate:<name> [--handle <opaque>]`
+    /// delegate. Questions sharing a `--handle` form a numbered ballot in
+    /// first-delivery order within one journal. Use `arc journal delivered
+    /// <file> --question <id> --to person|anyone|delegate:<name> [--handle
+    /// <opaque>]`
     Delivered {
         /// Artifact filename inside the journal dir (a name, not a path)
         filename: String,
@@ -2427,13 +2455,17 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             option,
             other,
             body_file,
-        } => answer(
+            handle,
+            batch,
+        } => answer_dispatch(
             ctx,
-            &filename,
-            &question,
+            filename.as_deref(),
+            question.as_deref(),
             option.as_deref(),
             other.as_deref(),
-            &body_file,
+            body_file.as_deref(),
+            handle.as_deref(),
+            batch.as_deref(),
         ),
         JournalCmd::Suggest {
             filename,
@@ -2498,7 +2530,7 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             &supersedes,
             &attach,
         ),
-        JournalCmd::Questions { json } => questions(ctx, json),
+        JournalCmd::Questions { handle, json } => questions(ctx, handle.as_deref(), json),
         JournalCmd::Events { limit } => events(ctx, limit),
         JournalCmd::Catchup {
             limit,
@@ -5024,6 +5056,8 @@ struct Retracted {
 struct Settlement {
     id: String,
     option: Option<String>,
+    off_menu: bool,
+    ts: String,
     actor: Option<String>,
     on_behalf_of: Option<String>,
 }
@@ -5068,6 +5102,8 @@ impl Amendments {
                         .push(Settlement {
                             id,
                             option: event.option.clone(),
+                            off_menu: event.off_menu.unwrap_or(false),
+                            ts: event.ts.clone(),
                             actor: event.actor.clone(),
                             on_behalf_of: event.on_behalf_of.clone(),
                         });
@@ -5225,6 +5261,25 @@ impl Amendments {
         recorded: Option<&'a str>,
     ) -> Option<&'a str> {
         self.field(&format!("answer:{question}"), field, recorded)
+    }
+
+    /// The standing settlement's effective choice, off-menu flag, and timestamp
+    /// when the question is currently settled.
+    fn standing_answer(&self, question: &str) -> Option<(String, bool, String)> {
+        if !self.answer_stands(question) {
+            return None;
+        }
+        let settlement = self.settlement(question)?;
+        let target = format!("answer:{question}");
+        if let Some(corrected) = self.latest(&target, "option") {
+            Some((corrected.value.clone(), false, settlement.ts.clone()))
+        } else {
+            Some((
+                settlement.option.clone()?,
+                settlement.off_menu,
+                settlement.ts.clone(),
+            ))
+        }
     }
 
     /// Whether the position an event recorded was withdrawn.
@@ -8900,6 +8955,118 @@ fn question(
     Ok(0)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn answer_dispatch(
+    ctx: &Ctx,
+    filename: Option<&str>,
+    question_id: Option<&str>,
+    option: Option<&str>,
+    other: Option<&str>,
+    body_file: Option<&str>,
+    handle: Option<&str>,
+    batch: Option<&str>,
+) -> Result<i32> {
+    if handle.is_some() || batch.is_some() {
+        let Some(handle) = handle else {
+            bail!("--batch requires --handle <opaque>");
+        };
+        let Some(batch) = batch else {
+            bail!("--handle requires --batch <file|->");
+        };
+        let handle = handle.trim();
+        if handle.is_empty() {
+            bail!("--handle must not be empty");
+        }
+        if filename.is_some() {
+            bail!(
+                "do not pass a filename with --handle and --batch; target discussions come from the handle's slots"
+            );
+        }
+        if question_id.is_some() || option.is_some() || other.is_some() {
+            bail!(
+                "do not combine --question, --option, or --other with --batch; put each slot's reply in the batch input"
+            );
+        }
+        if batch == "-" && body_file == Some("-") {
+            bail!(
+                "--batch - and --body-file - cannot both read stdin; pass a file path for one of them"
+            );
+        }
+        return batch_answer(ctx, handle, batch, body_file);
+    }
+
+    let Some(filename) = filename else {
+        bail!(
+            "pass <filename> and --question <id> to answer one question, or --handle <opaque> --batch <file|-> for a batch"
+        );
+    };
+    let Some(question_id) = question_id else {
+        bail!("--question <id> is required when answering a single question");
+    };
+    if option.is_none() && other.is_none() {
+        bail!("--option or --other is required when answering a single question");
+    }
+    let Some(body_file) = body_file else {
+        bail!("--body-file <file|-> is required when answering a single question");
+    };
+    answer(ctx, filename, question_id, option, other, body_file)
+}
+
+fn unargued_closing_branches(
+    events: &[JournalEvent],
+    filename: &str,
+    question_id: &str,
+    placement: Option<&str>,
+    offered: &[String],
+) -> Vec<String> {
+    if placement != Some("closing") {
+        return Vec::new();
+    }
+    let argued: HashSet<&str> = events
+        .iter()
+        .filter(|event| {
+            event.event == "position"
+                && event.file.as_deref() == Some(filename)
+                && event.question_id.as_deref() == Some(question_id)
+        })
+        .filter_map(|event| event.option.as_deref())
+        .collect();
+    offered
+        .iter()
+        .filter(|offered| !argued.contains(offered.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn print_answer_advisories(
+    question_id: &str,
+    chosen_display: &str,
+    unargued: &[String],
+    departed: &[Suggestion],
+) {
+    if !unargued.is_empty() {
+        let branches = if unargued.len() == 1 {
+            "one branch"
+        } else {
+            "branches"
+        };
+        println!(
+            "warning: {question_id} was answered with {branches} never argued ({})",
+            unargued.join(", ")
+        );
+    }
+    if !departed.is_empty() {
+        let named = departed
+            .iter()
+            .map(|suggestion| format!("{} by {}", suggestion.option, suggestion.by))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "warning: {question_id} was answered with {chosen_display}, departing from standing suggestions ({named})"
+        );
+    }
+}
+
 /// Settle an open question by choosing one of the options it offered.
 ///
 /// The losing branches are not deleted. A branch that was argued and not taken
@@ -8969,34 +9136,21 @@ fn answer(
     if Amendments::collect(&events, filename).answer_stands(question_id) {
         bail!("{question_id} is already answered; open a successor question to revisit it");
     }
-    let mut unargued: Vec<String> = Vec::new();
-    if posed.placement.as_deref() == Some("closing") {
-        let argued: HashSet<&str> = events
-            .iter()
-            .filter(|event| {
-                event.event == "position"
-                    && event.file.as_deref() == Some(filename)
-                    && event.question_id.as_deref() == Some(question_id)
-            })
-            .filter_map(|event| event.option.as_deref())
-            .collect();
-        let missing: Vec<&str> = offered
-            .iter()
-            .map(String::as_str)
-            .filter(|offered| !argued.contains(offered))
-            .collect();
-        // A warning, like every other thing this surface says about
-        // participation. Enforcing it would measure the typed binding rather
-        // than the arguing: a discussion whose positions argue every branch on
-        // the merits without carrying the two flags would be refused, while a
-        // thin position filed under each losing branch would satisfy it —
-        // which is the choice-between-labels the requirement exists to
-        // prevent. The answerer is told what was never argued and decides
-        // whether that matters.
-        if !missing.is_empty() {
-            unargued = missing.iter().map(|option| option.to_string()).collect();
-        }
-    }
+    // A warning, like every other thing this surface says about
+    // participation. Enforcing it would measure the typed binding rather
+    // than the arguing: a discussion whose positions argue every branch on
+    // the merits without carrying the two flags would be refused, while a
+    // thin position filed under each losing branch would satisfy it —
+    // which is the choice-between-labels the requirement exists to
+    // prevent. The answerer is told what was never argued and decides
+    // whether that matters.
+    let unargued = unargued_closing_branches(
+        &events,
+        filename,
+        question_id,
+        posed.placement.as_deref(),
+        &offered,
+    );
 
     let now = Utc::now();
     let ts = now.to_rfc3339_opts(SecondsFormat::Nanos, true);
@@ -9010,8 +9164,8 @@ fn answer(
         Chosen::Offered(option) => Some(option),
         Chosen::OffMenu(_) => None,
     };
-    let departed: Vec<&Suggestion> = suggestions
-        .iter()
+    let departed: Vec<Suggestion> = suggestions
+        .into_iter()
         .filter(|suggestion| chosen_option != Some(suggestion.option.as_str()))
         .collect();
     let heading = match chosen {
@@ -9040,32 +9194,11 @@ fn answer(
     post_events.push(event);
     drop(_transition);
     println!("{}", path.display());
-    if !unargued.is_empty() {
-        let branches = if unargued.len() == 1 {
-            "one branch"
-        } else {
-            "branches"
-        };
-        println!(
-            "warning: {question_id} was answered with {branches} never argued ({})",
-            unargued.join(", ")
-        );
-    }
-    if !departed.is_empty() {
-        let named = departed
-            .iter()
-            .map(|suggestion| format!("{} by {}", suggestion.option, suggestion.by))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let answer = match chosen {
-            Chosen::Offered(option) => option,
-            Chosen::OffMenu(answer) => answer,
-        };
-        println!(
-            "warning: {question_id} was answered with {answer}, departing from standing \
-             suggestions ({named})"
-        );
-    }
+    let chosen_display = match chosen {
+        Chosen::Offered(option) => option,
+        Chosen::OffMenu(answer) => answer,
+    };
+    print_answer_advisories(question_id, chosen_display, &unargued, &departed);
     match released_wait_lines(ctx, &dir, &post_events, filename, question_id, now) {
         Ok(lines) => {
             for line in lines {
@@ -9074,6 +9207,463 @@ fn answer(
         }
         Err(error) => {
             eprintln!("warning: could not report released waits: {error:#}");
+        }
+    }
+    Ok(0)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BatchChoice {
+    Letter(char),
+    ExactOption(String),
+    Other(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BatchEntry {
+    line_no: usize,
+    slot: usize,
+    choice: BatchChoice,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResolvedChoice {
+    Offered(String),
+    OffMenu(String),
+}
+
+impl ResolvedChoice {
+    fn display_text(&self) -> &str {
+        match self {
+            Self::Offered(option) | Self::OffMenu(option) => option.as_str(),
+        }
+    }
+
+    fn display_summary(&self) -> String {
+        match self {
+            Self::Offered(option) => option.clone(),
+            Self::OffMenu(text) => format!("(other) {text}"),
+        }
+    }
+}
+
+/// Parse batch answer lines (`<slot><letter>`, `<slot>=<option>`, or
+/// `<slot> other <single-line answer>`), ignoring blank lines and `#` comments.
+fn parse_batch_entries(input: &str) -> Result<Vec<BatchEntry>> {
+    let mut entries = Vec::new();
+    let mut seen_slots: HashMap<usize, usize> = HashMap::new();
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line_no = idx + 1;
+        if raw_line.contains('\r') {
+            bail!("batch line {line_no}: line must not contain bare carriage returns");
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let digit_len = trimmed
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digit_len == 0 {
+            bail!(
+                "batch line {line_no}: expected `<slot><letter>`, `<slot>=<option>`, or `<slot> other <text>`, got {trimmed:?}"
+            );
+        }
+        let slot: usize = trimmed[..digit_len].parse().with_context(|| {
+            format!(
+                "batch line {line_no}: invalid slot number {:?}",
+                &trimmed[..digit_len]
+            )
+        })?;
+        if slot == 0 {
+            bail!("batch line {line_no}: slot numbers start at 1, got 0");
+        }
+        let rest = &trimmed[digit_len..];
+        let choice = if let Some(option) = rest.strip_prefix('=') {
+            if option.trim().is_empty() {
+                bail!("batch line {line_no}: missing option name after `{slot}=`");
+            }
+            BatchChoice::ExactOption(option.to_string())
+        } else if rest.len() == 1 && rest.as_bytes()[0].is_ascii_alphabetic() {
+            BatchChoice::Letter(rest.as_bytes()[0].to_ascii_lowercase() as char)
+        } else if rest.starts_with(char::is_whitespace) {
+            let after_ws = rest.trim_start();
+            if after_ws == "other" {
+                bail!("batch line {line_no}: `<slot> other <text>` must say what the answer is");
+            } else if let Some(text_raw) = after_ws
+                .strip_prefix("other")
+                .filter(|tail| tail.starts_with(char::is_whitespace))
+            {
+                let text = text_raw.trim();
+                if text.is_empty() {
+                    bail!(
+                        "batch line {line_no}: `<slot> other <text>` must say what the answer is"
+                    );
+                }
+                BatchChoice::Other(text.to_string())
+            } else {
+                bail!(
+                    "batch line {line_no}: expected `<slot><letter>`, `<slot>=<option>`, or `<slot> other <text>`, got {trimmed:?}"
+                );
+            }
+        } else {
+            bail!(
+                "batch line {line_no}: expected `<slot><letter>`, `<slot>=<option>`, or `<slot> other <text>`, got {trimmed:?}"
+            );
+        };
+        if let Some(prev_line) = seen_slots.insert(slot, line_no) {
+            bail!(
+                "batch line {line_no}: duplicate entry for slot {slot} (already given on line {prev_line})"
+            );
+        }
+        entries.push(BatchEntry {
+            line_no,
+            slot,
+            choice,
+        });
+    }
+    if entries.is_empty() {
+        bail!("batch input contains no answers");
+    }
+    Ok(entries)
+}
+
+fn resolve_letter_option(slot: usize, letter: char, offered: &[String]) -> Result<String> {
+    if offered.is_empty() {
+        bail!("slot {slot} offers no options");
+    }
+    if offered.len() > 26 {
+        bail!(
+            "slot {slot}: letter shorthand `{slot}{letter}` is unavailable for questions with more than 26 options ({}); use `{slot}=<option>` instead",
+            offered.len()
+        );
+    }
+    for (idx, opt) in offered.iter().enumerate() {
+        let positional = (b'a' + idx as u8) as char;
+        if opt.len() == 1
+            && opt.as_bytes()[0].is_ascii_alphabetic()
+            && opt.as_bytes()[0].to_ascii_lowercase() as char != positional
+        {
+            bail!(
+                "slot {slot}: shorthand `{slot}{letter}` is ambiguous because option {} ({opt:?}) is a single ASCII letter differing from its positional letter `{positional}`; use `{slot}=<option>` instead",
+                idx + 1
+            );
+        }
+    }
+    let idx = (letter as u8 - b'a') as usize;
+    offered.get(idx).cloned().ok_or_else(|| {
+        let max_letter = (b'a' + (offered.len() - 1) as u8) as char;
+        anyhow::anyhow!(
+            "slot {slot}: letter `{letter}` is out of range (valid letters: a..={max_letter}; offered: {})",
+            offered.join(", ")
+        )
+    })
+}
+
+/// Answer one or more slots of a handle-grouped ballot.
+///
+/// Validated as a whole before any write, applied in ascending slot order, and
+/// safe to re-run: already-settled slots carrying the exact same choice are
+/// skipped cleanly, while any conflict or invalid line refuses with zero writes.
+fn batch_answer(ctx: &Ctx, handle: &str, batch_file: &str, body_file: Option<&str>) -> Result<i32> {
+    let batch_text = read_body_verbatim(batch_file)?;
+    let body = match body_file {
+        Some(path) => read_body_verbatim(path)?,
+        None => String::new(),
+    };
+    let mut entries = parse_batch_entries(&batch_text)?;
+    entries.sort_by_key(|entry| entry.slot);
+
+    let dir = resolve_dir(&ctx.cwd)?;
+    let _transition = lock_journal_transition(&dir)?;
+    let events = read_events(&dir)?;
+    let slots = ballot_slots(&events, handle);
+    if slots.is_empty() {
+        bail!("no questions recorded under handle {handle:?}");
+    }
+
+    let amendments_by_file = Amendments::collect_by_file(&events);
+    let unamended = Amendments::default();
+    let mut targets: HashMap<String, (PathBuf, String, Vec<String>)> = HashMap::new();
+
+    enum PlannedAction {
+        AlreadySettled {
+            slot: usize,
+            question_id: String,
+            choice: ResolvedChoice,
+        },
+        Apply {
+            slot: usize,
+            filename: String,
+            path: PathBuf,
+            topic: String,
+            question_id: String,
+            placement: Option<String>,
+            offered: Vec<String>,
+            choice: ResolvedChoice,
+        },
+    }
+
+    let mut plan = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(slot_info) = slots.get(entry.slot - 1) else {
+            bail!(
+                "batch line {}: slot {} does not exist on handle {handle:?} (valid slots: 1..={})",
+                entry.line_no,
+                entry.slot,
+                slots.len()
+            );
+        };
+        if !targets.contains_key(&slot_info.file) {
+            let (_hot, path, topic) = open_discussion_for_answer(ctx, &slot_info.file)?;
+            let artifact = std::fs::read_to_string(&path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            let (_, unrecorded_answers) =
+                unrecorded_question_blocks(&artifact, &events, &slot_info.file);
+            targets.insert(slot_info.file.clone(), (path, topic, unrecorded_answers));
+        }
+        let (path, topic, unrecorded_answers) = &targets[&slot_info.file];
+        if unrecorded_answers
+            .iter()
+            .any(|id| id == &slot_info.question)
+        {
+            bail!(
+                "slot {} ({}) has a visible answer block with no typed event; repair the journal before settling it again",
+                entry.slot,
+                slot_info.question
+            );
+        }
+
+        let choice = match entry.choice {
+            BatchChoice::Letter(ch) => {
+                ResolvedChoice::Offered(resolve_letter_option(entry.slot, ch, &slot_info.options)?)
+            }
+            BatchChoice::ExactOption(opt) => {
+                if !slot_info.options.iter().any(|value| value == &opt) {
+                    bail!(
+                        "slot {} ({}): {opt:?} is not one of the options offered ({}); use `{} other <answer>` to answer outside them",
+                        entry.slot,
+                        slot_info.question,
+                        slot_info.options.join(", "),
+                        entry.slot
+                    );
+                }
+                ResolvedChoice::Offered(opt)
+            }
+            BatchChoice::Other(text) => ResolvedChoice::OffMenu(text),
+        };
+
+        let amendments = amendments_by_file
+            .get(&slot_info.file)
+            .unwrap_or(&unamended);
+        if let Some((existing_option, existing_off_menu, _ts)) =
+            amendments.standing_answer(&slot_info.question)
+        {
+            let matches = match &choice {
+                ResolvedChoice::Offered(opt) => !existing_off_menu && existing_option == *opt,
+                ResolvedChoice::OffMenu(text) => existing_off_menu && existing_option == *text,
+            };
+            if matches {
+                plan.push(PlannedAction::AlreadySettled {
+                    slot: entry.slot,
+                    question_id: slot_info.question.clone(),
+                    choice,
+                });
+            } else {
+                let existing_display = if existing_off_menu {
+                    format!("(other) {existing_option}")
+                } else {
+                    existing_option
+                };
+                bail!(
+                    "slot {} ({}) is already answered with {existing_display}; cannot change it to {} (retract the existing answer or open a successor question)",
+                    entry.slot,
+                    slot_info.question,
+                    choice.display_summary()
+                );
+            }
+        } else {
+            plan.push(PlannedAction::Apply {
+                slot: entry.slot,
+                filename: slot_info.file.clone(),
+                path: path.clone(),
+                topic: topic.clone(),
+                question_id: slot_info.question.clone(),
+                placement: slot_info.placement.clone(),
+                offered: slot_info.options.clone(),
+                choice,
+            });
+        }
+    }
+
+    enum BatchOutcome {
+        AlreadySettled {
+            slot: usize,
+            question_id: String,
+            choice: ResolvedChoice,
+        },
+        Applied {
+            slot: usize,
+            filename: String,
+            path: PathBuf,
+            question_id: String,
+            choice: ResolvedChoice,
+            unargued: Vec<String>,
+            departed: Vec<Suggestion>,
+            now: DateTime<Utc>,
+        },
+    }
+
+    let mut post_events = events;
+    let mut landed: Vec<usize> = Vec::new();
+    let mut outcomes: Vec<BatchOutcome> = Vec::with_capacity(plan.len());
+    let (harness, _) = identity(ctx);
+    let attr = attribution(ctx, harness.as_deref());
+
+    let landed_context = |slot: usize, landed: &[usize]| -> String {
+        let done: Vec<String> = landed.iter().map(ToString::to_string).collect();
+        format!(
+            "batch stopped at slot {slot} after landing slot(s) {}; re-run the same batch to apply remaining slots",
+            done.join(", ")
+        )
+    };
+
+    for action in plan {
+        match action {
+            PlannedAction::AlreadySettled {
+                slot,
+                question_id,
+                choice,
+            } => {
+                outcomes.push(BatchOutcome::AlreadySettled {
+                    slot,
+                    question_id,
+                    choice,
+                });
+            }
+            PlannedAction::Apply {
+                slot,
+                filename,
+                path,
+                topic,
+                question_id,
+                placement,
+                offered,
+                choice,
+            } => {
+                let unargued = unargued_closing_branches(
+                    &post_events,
+                    &filename,
+                    &question_id,
+                    placement.as_deref(),
+                    &offered,
+                );
+                let suggestions = suggestions_from(&post_events, &filename, &question_id);
+                let chosen_option = match &choice {
+                    ResolvedChoice::Offered(option) => Some(option.as_str()),
+                    ResolvedChoice::OffMenu(_) => None,
+                };
+                let departed: Vec<Suggestion> = suggestions
+                    .into_iter()
+                    .filter(|suggestion| chosen_option != Some(suggestion.option.as_str()))
+                    .collect();
+
+                let now = Utc::now();
+                let ts = now.to_rfc3339_opts(SecondsFormat::Nanos, true);
+                let who = heading_stamp(attr.clone(), &ts);
+                let heading = match &choice {
+                    ResolvedChoice::Offered(option) => {
+                        format!("### Answer {question_id} = {option} ({who})")
+                    }
+                    ResolvedChoice::OffMenu(text) => {
+                        format!("### Answer {question_id} = (none offered) {text} ({who})")
+                    }
+                };
+                if let Err(err) = append_block(&path, &heading, &body) {
+                    return if landed.is_empty() {
+                        Err(err)
+                    } else {
+                        Err(err.context(landed_context(slot, &landed)))
+                    };
+                }
+
+                let mut event = JournalEvent::base(ctx, now, &topic, "answer");
+                event.file = Some(filename.clone());
+                event.question_id = Some(question_id.clone());
+                event.digest = Some(crate::journal_exchange::body_digest(&block_bytes(
+                    &heading, &body,
+                )));
+                match &choice {
+                    ResolvedChoice::Offered(option) => event.option = Some(option.clone()),
+                    ResolvedChoice::OffMenu(text) => {
+                        event.option = Some(text.clone());
+                        event.off_menu = Some(true);
+                    }
+                }
+                if let Err(err) = append_event(ctx, &dir, &event) {
+                    return if landed.is_empty() {
+                        Err(err)
+                    } else {
+                        Err(err.context(landed_context(slot, &landed)))
+                    };
+                }
+                post_events.push(event);
+                landed.push(slot);
+                outcomes.push(BatchOutcome::Applied {
+                    slot,
+                    filename,
+                    path,
+                    question_id,
+                    choice,
+                    unargued,
+                    departed,
+                    now,
+                });
+            }
+        }
+    }
+    drop(_transition);
+
+    for outcome in outcomes {
+        match outcome {
+            BatchOutcome::AlreadySettled {
+                slot,
+                question_id,
+                choice,
+            } => {
+                println!(
+                    "slot {slot} ({question_id}): already settled with {}",
+                    choice.display_summary()
+                );
+            }
+            BatchOutcome::Applied {
+                slot,
+                filename,
+                path,
+                question_id,
+                choice,
+                unargued,
+                departed,
+                now,
+            } => {
+                println!(
+                    "slot {slot} ({question_id}): answered with {} ({})",
+                    choice.display_summary(),
+                    path.display()
+                );
+                print_answer_advisories(&question_id, choice.display_text(), &unargued, &departed);
+                match released_wait_lines(ctx, &dir, &post_events, &filename, &question_id, now) {
+                    Ok(lines) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("warning: could not report released waits: {error:#}");
+                    }
+                }
+            }
         }
     }
     Ok(0)
@@ -9770,6 +10360,8 @@ fn suggestion_identity(event: &JournalEvent) -> String {
 struct OpenQuestions {
     schema: &'static str,
     dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handle: Option<String>,
     /// Where this journal began recording deliveries. A reader cannot
     /// interpret `delivery: unknown` without it: the state means the question
     /// predates the record, and only the boundary says which questions those
@@ -9778,6 +10370,123 @@ struct OpenQuestions {
     #[serde(skip_serializing_if = "Option::is_none")]
     question_delivery: Option<Capability>,
     questions: Vec<QuestionView>,
+}
+
+/// Settled answer carried on an answered slot in a handle-grouped ballot.
+#[derive(Serialize)]
+struct QuestionAnswer {
+    option: String,
+    off_menu: bool,
+    settled_at: String,
+}
+
+#[derive(Serialize)]
+struct SuggestionCount {
+    option: String,
+    count: usize,
+}
+
+/// Consensus or split across standing suggestions on one question.
+#[derive(Serialize)]
+struct SuggestionSummary {
+    kind: &'static str,
+    total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    option: Option<String>,
+    counts: Vec<SuggestionCount>,
+}
+
+fn summarize_suggestions(
+    suggestions: &[Suggestion],
+    offered: &[QuestionOption],
+) -> Option<SuggestionSummary> {
+    if suggestions.is_empty() {
+        return None;
+    }
+    let mut tally: HashMap<&str, usize> = HashMap::new();
+    for suggestion in suggestions {
+        *tally.entry(suggestion.option.as_str()).or_default() += 1;
+    }
+    let mut counts: Vec<SuggestionCount> = Vec::new();
+    for option in offered {
+        if let Some(count) = tally.remove(option.option.as_str()) {
+            counts.push(SuggestionCount {
+                option: option.option.clone(),
+                count,
+            });
+        }
+    }
+    for suggestion in suggestions {
+        if let Some(count) = tally.remove(suggestion.option.as_str()) {
+            counts.push(SuggestionCount {
+                option: suggestion.option.clone(),
+                count,
+            });
+        }
+    }
+    let (kind, option) = if counts.len() == 1 {
+        ("consensus", Some(counts[0].option.clone()))
+    } else {
+        ("split", None)
+    };
+    Some(SuggestionSummary {
+        kind,
+        total: suggestions.len(),
+        option,
+        counts,
+    })
+}
+
+struct BallotSlot {
+    slot: usize,
+    file: String,
+    question: String,
+    placement: Option<String>,
+    options: Vec<String>,
+}
+
+/// Every question in this journal with at least one `question-delivered` event
+/// carrying exact `handle`, assigned immutable 1-based slots in order of each
+/// question's first delivery under `handle`.
+fn ballot_slots(events: &[JournalEvent], handle: &str) -> Vec<BallotSlot> {
+    let posed: HashMap<(&str, &str), &JournalEvent> = events
+        .iter()
+        .filter(|event| event.known() && event.event == "question")
+        .filter_map(|event| {
+            Some((
+                (event.file.as_deref()?, event.question_id.as_deref()?),
+                event,
+            ))
+        })
+        .collect();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut slots = Vec::new();
+    for event in events {
+        if !(event.known()
+            && event.event == "question-delivered"
+            && event.handle.as_deref() == Some(handle))
+        {
+            continue;
+        }
+        let (Some(file), Some(question)) = (event.file.as_deref(), event.question_id.as_deref())
+        else {
+            continue;
+        };
+        let Some(posed_event) = posed.get(&(file, question)) else {
+            continue;
+        };
+        if !seen.insert((file, question)) {
+            continue;
+        }
+        slots.push(BallotSlot {
+            slot: slots.len() + 1,
+            file: file.to_string(),
+            question: question.to_string(),
+            placement: posed_event.placement.clone(),
+            options: posed_event.options.clone().unwrap_or_default(),
+        });
+    }
+    slots
 }
 
 /// Same-journal progress items and gated milestone waves waiting on one question.
@@ -9819,10 +10528,18 @@ struct MilestoneWaveWaiter {
 /// not to the artifact record.
 #[derive(Serialize)]
 struct QuestionView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
     #[serde(flatten)]
     question: OpenQuestion,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer: Option<QuestionAnswer>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     suggestions: Vec<Suggestion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggestion_summary: Option<SuggestionSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     waited_by: Option<QuestionWaitedBy>,
 }
@@ -9855,14 +10572,54 @@ fn short_artifact_topic(file: &str) -> String {
         .unwrap_or_else(|| file.to_string())
 }
 
+fn item_change_is_integrated(
+    item: &series::Item,
+    local_ledger: &crate::commands::progress::reader::Ledger,
+    registry: &crate::commands::progress::reader::Registry,
+    dir: &Path,
+) -> bool {
+    let Some(change) = item.change.as_deref() else {
+        return false;
+    };
+    let foreign = item
+        .project
+        .as_deref()
+        .filter(|slug| registry.slug_of(dir) != Some(*slug));
+    let state = match foreign {
+        None => local_ledger.state(change).ok().flatten(),
+        Some(slug) => registry
+            .get(slug)
+            .and_then(|project| project.ledger.state(change).ok().flatten()),
+    };
+    state.is_some_and(|s| {
+        s.closure
+            .as_ref()
+            .is_some_and(|c| c.outcome == crate::model::Closure::Integrated)
+    })
+}
+
 /// Build the reverse index from `(discussion_file, question_id)` to every
 /// active same-journal standing series item and open gated milestone wave
-/// waiting on it.
-fn waited_by_index(events: &[JournalEvent]) -> HashMap<(String, String), QuestionWaitedBy> {
+/// waiting on it, excluding items whose linked change is already integrated.
+fn waited_by_index(
+    ctx: &Ctx,
+    dir: &Path,
+    events: &[JournalEvent],
+) -> HashMap<(String, String), QuestionWaitedBy> {
+    use crate::commands::progress::reader::{Ledger, Registry};
+
     let mut index: HashMap<(String, String), QuestionWaitedBy> = HashMap::new();
+    let local_ledger = Ledger::local(ctx);
+    let registry = Registry::lazy();
     for series in series::active_in(events) {
         for item in series.items {
             if !item.stands() || item.state == series::ItemState::Done {
+                continue;
+            }
+            if item.waits_on.is_none() {
+                continue;
+            }
+            if item_change_is_integrated(&item, &local_ledger, &registry, dir) {
                 continue;
             }
             if let Some(wait) = item.waits_on {
@@ -10053,6 +10810,9 @@ fn released_wait_lines(
             let Some(row) = rows.iter().find(|row| row.id == item.id) else {
                 continue;
             };
+            if row.stage == "integrated" {
+                continue;
+            }
             let label = if item.title.is_empty() {
                 format!("{topic}:{}", item.id)
             } else {
@@ -10160,47 +10920,194 @@ fn format_milestone_wave_post_wait_readiness(
     }
 }
 
-/// Every unanswered question across the journal.
-///
-/// A question is the one thing arc holds that no model may settle, and until
-/// now nothing listed them: an agent had to open each discussion to find one.
-/// The signal that most needs a person was the only one with no queue.
-fn questions(ctx: &Ctx, json: bool) -> Result<i32> {
+/// Every unanswered question across the journal, or a numbered ballot grouped
+/// by delivery `--handle`.
+fn questions(ctx: &Ctx, handle: Option<&str>, json: bool) -> Result<i32> {
+    let handle = match handle {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("--handle must not be empty");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
     let dir = resolve_dir(&ctx.cwd)?;
     let events = read_events(&dir)?;
-    let mut waited_by_map = waited_by_index(&events);
-    let open: Vec<QuestionView> = questions_from(&dir, &events, false)?
-        .into_iter()
-        .map(|question| {
-            let suggestions = suggestions_from(&events, &question.file, &question.question);
-            let waited_by = waited_by_map
-                .remove(&(question.file.clone(), question.question.clone()))
-                .filter(|waiters| !waiters.is_empty());
-            QuestionView {
-                question,
-                suggestions,
-                waited_by,
-            }
-        })
-        .collect();
+    let mut waited_by_map = waited_by_index(ctx, &dir, &events);
+
+    let views: Vec<QuestionView> = if let Some(handle) = handle {
+        let slots = ballot_slots(&events, handle);
+        let mut by_key: HashMap<(String, String), OpenQuestion> =
+            questions_from(&dir, &events, true)?
+                .into_iter()
+                .map(|question| ((question.file.clone(), question.question.clone()), question))
+                .collect();
+        let amendments_by_file = Amendments::collect_by_file(&events);
+        let unamended = Amendments::default();
+        slots
+            .into_iter()
+            .filter_map(|slot_info| {
+                let question = by_key.remove(&(slot_info.file, slot_info.question))?;
+                let amendments = amendments_by_file.get(&question.file).unwrap_or(&unamended);
+                let answer = amendments.standing_answer(&question.question).map(
+                    |(option, off_menu, settled_at)| QuestionAnswer {
+                        option,
+                        off_menu,
+                        settled_at,
+                    },
+                );
+                let status = if answer.is_some() { "answered" } else { "open" };
+                let suggestions = suggestions_from(&events, &question.file, &question.question);
+                let suggestion_summary = summarize_suggestions(&suggestions, &question.options);
+                let waited_by = if answer.is_none() {
+                    waited_by_map
+                        .remove(&(question.file.clone(), question.question.clone()))
+                        .filter(|waiters| !waiters.is_empty())
+                } else {
+                    None
+                };
+                Some(QuestionView {
+                    slot: Some(slot_info.slot),
+                    status: Some(status),
+                    question,
+                    answer,
+                    suggestions,
+                    suggestion_summary,
+                    waited_by,
+                })
+            })
+            .collect()
+    } else {
+        questions_from(&dir, &events, false)?
+            .into_iter()
+            .map(|question| {
+                let suggestions = suggestions_from(&events, &question.file, &question.question);
+                let suggestion_summary = summarize_suggestions(&suggestions, &question.options);
+                let waited_by = waited_by_map
+                    .remove(&(question.file.clone(), question.question.clone()))
+                    .filter(|waiters| !waiters.is_empty());
+                QuestionView {
+                    slot: None,
+                    status: None,
+                    question,
+                    answer: None,
+                    suggestions,
+                    suggestion_summary,
+                    waited_by,
+                }
+            })
+            .collect()
+    };
+
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&OpenQuestions {
                 schema: "arc-journal-questions/4",
                 dir: dir.display().to_string(),
+                handle: handle.map(str::to_string),
                 question_delivery: capability(&events, QUESTION_DELIVERY_CAPABILITY),
-                questions: open,
+                questions: views,
             })?
         );
         return Ok(0);
     }
-    if open.is_empty() {
+
+    if let Some(handle) = handle {
+        if views.is_empty() {
+            println!("no questions recorded under handle {handle}");
+            return Ok(0);
+        }
+        let answered_count = views
+            .iter()
+            .filter(|view| view.status == Some("answered"))
+            .count();
+        println!(
+            "ballot {handle} ({answered_count} of {} answered):",
+            views.len()
+        );
+        for view in &views {
+            let slot = view.slot.unwrap_or(0);
+            let question = &view.question;
+            let status = view.status.unwrap_or("open");
+            if status == "answered" {
+                println!(
+                    "  {slot}. [answered]  {}  {}  {}",
+                    question.topic,
+                    question.placement,
+                    question.heading.as_deref().unwrap_or("")
+                );
+            } else {
+                let settle_by = match &question.settle_by {
+                    None => "person".to_string(),
+                    Some(value) => value.clone(),
+                };
+                println!(
+                    "  {slot}. [open]  {}  {}  {}  settle by: {}",
+                    question.topic,
+                    question.placement,
+                    question.heading.as_deref().unwrap_or(""),
+                    settle_by
+                );
+            }
+            println!("    {} in {}", question.question, question.file);
+            for (idx, option) in question.options.iter().enumerate() {
+                if idx < 26 {
+                    let letter = (b'a' + idx as u8) as char;
+                    println!(
+                        "    {letter}) {} ({} argued)",
+                        option.option, option.positions
+                    );
+                } else {
+                    println!("    - {} ({} argued)", option.option, option.positions);
+                }
+            }
+            if let Some(ans) = &view.answer {
+                if ans.off_menu {
+                    println!("    answered: (other) {} ({})", ans.option, ans.settled_at);
+                } else {
+                    println!("    answered: {} ({})", ans.option, ans.settled_at);
+                }
+            }
+            if let Some(summary) = &view.suggestion_summary {
+                match summary.kind {
+                    "consensus" => {
+                        let opt = summary.option.as_deref().unwrap_or("");
+                        println!("    suggestions: consensus on {opt} ({})", summary.total);
+                    }
+                    _ => {
+                        let breakdown: Vec<String> = summary
+                            .counts
+                            .iter()
+                            .map(|count| format!("{} {}", count.option, count.count))
+                            .collect();
+                        println!("    suggestions: split ({})", breakdown.join(", "));
+                    }
+                }
+            }
+            for suggestion in &view.suggestions {
+                println!("    suggested: {} by {}", suggestion.option, suggestion.by);
+            }
+            if let Some(waited_by) = &view.waited_by {
+                println!("    waited on by: {}", format_waited_by_line(waited_by));
+            }
+        }
+        if answered_count < views.len() {
+            println!(
+                "answer batch: arc journal answer --handle {handle} --batch -  (lines: `<slot><letter>`, `<slot>=<option>`, or `<slot> other <text>`)"
+            );
+        }
+        return Ok(0);
+    }
+
+    if views.is_empty() {
         println!("no question is awaiting settlement");
         return Ok(0);
     }
-    println!("questions awaiting settlement ({}):", open.len());
-    for view in &open {
+    println!("questions awaiting settlement ({}):", views.len());
+    for view in &views {
         let question = &view.question;
         let settle_by = match &question.settle_by {
             None => "person".to_string(),
@@ -23531,5 +24438,59 @@ mod ownership_regressions {
             assert!(ids.questions.is_empty(), "{body}");
             assert!(ids.answers.is_empty(), "{body}");
         }
+    }
+
+    #[test]
+    fn batch_parser_and_letter_disambiguation_rules() {
+        let entries = parse_batch_entries("# comment\n\n1A\n2=exact opt\n3 other custom line\n")
+            .expect("valid batch");
+        assert_eq!(
+            entries,
+            vec![
+                BatchEntry {
+                    line_no: 3,
+                    slot: 1,
+                    choice: BatchChoice::Letter('a'),
+                },
+                BatchEntry {
+                    line_no: 4,
+                    slot: 2,
+                    choice: BatchChoice::ExactOption("exact opt".to_string()),
+                },
+                BatchEntry {
+                    line_no: 5,
+                    slot: 3,
+                    choice: BatchChoice::Other("custom line".to_string()),
+                },
+            ]
+        );
+        assert!(parse_batch_entries("3 other bad\rline\n").is_err());
+        assert!(parse_batch_entries("0a\n").is_err());
+        assert!(parse_batch_entries("1=\n").is_err());
+
+        // Single-letter options matching their own positional letter are unambiguous.
+        let matching = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(resolve_letter_option(1, 'a', &matching).unwrap(), "a");
+        assert_eq!(resolve_letter_option(1, 'b', &matching).unwrap(), "b");
+
+        // Any single-letter option differing from its positional letter is refused.
+        let swapped = vec!["b".to_string(), "a".to_string()];
+        let err = resolve_letter_option(1, 'a', &swapped)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ambiguous") && err.contains("1=<option>"),
+            "{err}"
+        );
+
+        // Questions with >26 options disable letter shorthand.
+        let many: Vec<String> = (1..=27).map(|i| format!("opt-{i}")).collect();
+        let err = resolve_letter_option(2, 'a', &many)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("more than 26") && err.contains("2=<option>"),
+            "{err}"
+        );
     }
 }

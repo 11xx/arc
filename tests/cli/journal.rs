@@ -19923,3 +19923,630 @@ fn journal_answer_layers_milestone_wave_blockers_and_skips_split_transferred() {
     assert!(!answer_out.contains("track-a:i3"), "{answer_out}");
     assert!(!answer_out.contains("track-a:i4"), "{answer_out}");
 }
+
+/// Claim: `arc journal questions --handle <h>` groups delivered questions across
+/// discussions into immutable 1-based slots ordered by first delivery (including
+/// settled slots so numbers never shift, while unanchored `questions` omits
+/// slots), surfaces consensus/split `suggestion_summary` and `waited_by`, and
+/// `arc journal answer --handle <h> --batch <file|->` validates all specs before
+/// writing, applies in slot order, reports cleared waits, skips exact-same
+/// already-settled slots idempotently, refuses conflicts or ambiguous
+/// single-letter shorthands with zero writes, and returns retracted slots to
+/// `open` at the same slot number.
+#[test]
+fn ob1_handle_grouped_ballots_and_idempotent_batch_answer() {
+    let repo = Repo::new();
+    let disc1 = discussion_named(&repo, "ballot-one", "# Ballot discussion one\n");
+    let disc2 = discussion_named(&repo, "ballot-two", "# Ballot discussion two\n");
+    let disc_other = discussion_named(&repo, "ballot-unrelated", "# Unrelated discussion\n");
+
+    let q1 = pose_choice(&repo, &disc1, &["alpha", "beta"]);
+    let q2 = pose_choice(&repo, &disc1, &["yes", "no"]);
+    let q3 = pose_choice(&repo, &disc2, &["fast", "safe"]);
+    let q_unrelated = pose_choice(&repo, &disc_other, &["keep", "drop"]);
+
+    // Consensus suggestions on q1 (two voices recommending `alpha`), split on q2.
+    suggest_option(&repo, &disc1, &q1, "alpha", "Cleaner.", "kimi-k3#high");
+    suggest_option(&repo, &disc1, &q1, "alpha", "Agreed.", "gpt-6#high");
+    suggest_option(&repo, &disc1, &q2, "yes", "Ship it.", "kimi-k3#high");
+    suggest_option(&repo, &disc1, &q2, "no", "Wait.", "gpt-6#high");
+
+    // Attach same-journal progress waits on q1 and q3 so batch answering exercises
+    // OB0 wait-release reporting.
+    let series = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "ballot-work",
+        "--title",
+        "Ballot work",
+        "--item",
+        "Wait on slot one",
+        "--item",
+        "Wait on slot three",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+    repo.arc(&repo.root)
+        .args(["progress", "wait", &series, "i1", &disc1, "--question", &q1])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["progress", "wait", &series, "i2", &disc2, "--question", &q3])
+        .assert()
+        .success();
+
+    // Deliver q1, q2, q3 under handle `b1`, then re-deliver q1 under `b1` (must keep slot 1).
+    for (file, q, handle) in [
+        (&disc1, &q1, "b1"),
+        (&disc1, &q2, "b1"),
+        (&disc2, &q3, "b1"),
+        (&disc1, &q1, "b1"),
+        (&disc_other, &q_unrelated, "other-ballot"),
+    ] {
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "delivered",
+                file,
+                "--question",
+                q,
+                "--to",
+                "person",
+                "--handle",
+                handle,
+            ])
+            .assert()
+            .success();
+    }
+
+    // 1. Unanchored `questions` prints no slot numbers and omits handle/slot fields.
+    let unanchored_text = stdout(repo.arc(&repo.root).args(["journal", "questions"]));
+    for slot_prefix in ["  1. ", "  2. ", "  3. "] {
+        assert!(
+            !unanchored_text.contains(slot_prefix),
+            "unanchored questions must not emit slot numbers:\n{unanchored_text}"
+        );
+    }
+    let unanchored_json =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "questions", "--json"]),
+        );
+    assert_eq!(unanchored_json["schema"], "arc-journal-questions/4");
+    assert!(unanchored_json.get("handle").is_none(), "{unanchored_json}");
+    for q in unanchored_json["questions"].as_array().unwrap() {
+        assert!(q.get("slot").is_none(), "{q}");
+        assert!(q.get("status").is_none(), "{q}");
+    }
+
+    // 2. Handle-grouped ballot view (`--handle b1`) shows immutable slots 1..3,
+    // excludes q_unrelated, surfaces consensus/split suggestions and waited_by.
+    let ballot_json = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "questions",
+        "--handle",
+        "b1",
+        "--json",
+    ]));
+    assert_eq!(ballot_json["schema"], "arc-journal-questions/4");
+    assert_eq!(ballot_json["handle"], "b1");
+    let items = ballot_json["questions"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{ballot_json}");
+    assert_eq!(items[0]["slot"], 1);
+    assert_eq!(items[0]["question"], q1);
+    assert_eq!(items[0]["status"], "open");
+    assert!(items[0].get("answer").is_none(), "{ballot_json}");
+    assert_eq!(items[0]["suggestion_summary"]["kind"], "consensus");
+    assert_eq!(items[0]["suggestion_summary"]["option"], "alpha");
+    assert_eq!(items[0]["suggestion_summary"]["total"], 2);
+    assert_eq!(items[0]["waited_by"]["series_items"][0]["item"], "i1");
+
+    assert_eq!(items[1]["slot"], 2);
+    assert_eq!(items[1]["question"], q2);
+    assert_eq!(items[1]["status"], "open");
+    assert_eq!(items[1]["suggestion_summary"]["kind"], "split");
+    assert_eq!(items[1]["suggestion_summary"]["total"], 2);
+
+    assert_eq!(items[2]["slot"], 3);
+    assert_eq!(items[2]["question"], q3);
+    assert_eq!(items[2]["status"], "open");
+    assert_eq!(items[2]["waited_by"]["series_items"][0]["item"], "i2");
+
+    let ballot_text = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "questions", "--handle", "b1"]),
+    );
+    assert!(
+        ballot_text.contains("ballot b1 (0 of 3 answered):"),
+        "{ballot_text}"
+    );
+    assert!(ballot_text.contains("  1. [open]"), "{ballot_text}");
+    assert!(ballot_text.contains("  2. [open]"), "{ballot_text}");
+    assert!(ballot_text.contains("  3. [open]"), "{ballot_text}");
+    assert!(ballot_text.contains("a) alpha"), "{ballot_text}");
+    assert!(ballot_text.contains("b) beta"), "{ballot_text}");
+    assert!(
+        ballot_text.contains("suggestions: consensus on alpha (2)"),
+        "{ballot_text}"
+    );
+    assert!(
+        ballot_text.contains("suggestions: split (yes 1, no 1)"),
+        "{ballot_text}"
+    );
+    assert!(
+        ballot_text.contains("waited on by: ballot-work:i1"),
+        "{ballot_text}"
+    );
+    assert!(
+        ballot_text.contains("arc journal answer --handle b1 --batch -"),
+        "{ballot_text}"
+    );
+    assert!(!ballot_text.contains(&q_unrelated), "{ballot_text}");
+
+    // 3. Partial batch answer (with comments/blank lines and --on-behalf-of):
+    // settles slot 1 (`alpha`) and slot 3 (`other custom answer`), leaves slot 2 open.
+    let batch_reply =
+        "# partial ballot reply\n\n1a\n  # off-menu for slot 3\n3 other custom answer\n";
+    let batch_out = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "--on-behalf-of",
+                "operator",
+                "journal",
+                "answer",
+                "--handle",
+                "b1",
+                "--batch",
+                "-",
+            ])
+            .write_stdin(batch_reply),
+    );
+    assert!(
+        batch_out.contains(&format!("slot 1 ({q1}): answered with alpha")),
+        "{batch_out}"
+    );
+    assert!(
+        batch_out.contains(&format!(
+            "slot 3 ({q3}): answered with (other) custom answer"
+        )),
+        "{batch_out}"
+    );
+    assert!(
+        batch_out.contains(&format!(
+            "ballot-work:i1 (Wait on slot one): no longer waits on {q1}; ready"
+        )),
+        "{batch_out}"
+    );
+    assert!(
+        batch_out.contains(&format!(
+            "ballot-work:i2 (Wait on slot three): no longer waits on {q3}; ready"
+        )),
+        "{batch_out}"
+    );
+
+    // Slot 2 stays slot 2 (open); slots 1 and 3 show `answered` with progress `2 of 3 answered`.
+    let mid_json = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "questions",
+        "--handle",
+        "b1",
+        "--json",
+    ]));
+    let mid_items = mid_json["questions"].as_array().unwrap();
+    assert_eq!(mid_items.len(), 3, "{mid_json}");
+    assert_eq!(mid_items[0]["slot"], 1);
+    assert_eq!(mid_items[0]["status"], "answered");
+    assert_eq!(mid_items[0]["answer"]["option"], "alpha");
+    assert_eq!(mid_items[0]["answer"]["off_menu"], false);
+    assert!(mid_items[0]["answer"]["settled_at"].is_string());
+    assert!(mid_items[0].get("waited_by").is_none(), "{mid_json}");
+
+    assert_eq!(mid_items[1]["slot"], 2);
+    assert_eq!(mid_items[1]["status"], "open");
+    assert!(mid_items[1].get("answer").is_none(), "{mid_json}");
+
+    assert_eq!(mid_items[2]["slot"], 3);
+    assert_eq!(mid_items[2]["status"], "answered");
+    assert_eq!(mid_items[2]["answer"]["option"], "custom answer");
+    assert_eq!(mid_items[2]["answer"]["off_menu"], true);
+    assert!(mid_items[2]["answer"]["settled_at"].is_string());
+    assert!(mid_items[2].get("waited_by").is_none(), "{mid_json}");
+
+    let mid_text = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "questions", "--handle", "b1"]),
+    );
+    assert!(
+        mid_text.contains("ballot b1 (2 of 3 answered):"),
+        "{mid_text}"
+    );
+    assert!(mid_text.contains("  1. [answered]"), "{mid_text}");
+    assert!(mid_text.contains("  2. [open]"), "{mid_text}");
+    assert!(mid_text.contains("  3. [answered]"), "{mid_text}");
+    assert!(mid_text.contains("answered: alpha"), "{mid_text}");
+    assert!(
+        mid_text.contains("answered: (other) custom answer"),
+        "{mid_text}"
+    );
+
+    // 4. Idempotent retry: re-running the exact same batch reports `already settled`
+    // and writes zero duplicate Markdown blocks or answer events.
+    let dir = journal_dir(&repo);
+    let disc1_before = fs::read_to_string(dir.join(&disc1)).unwrap();
+    let disc2_before = fs::read_to_string(dir.join(&disc2)).unwrap();
+    let events_before = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+
+    let retry_out = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "answer", "--handle", "b1", "--batch", "-"])
+            .write_stdin(batch_reply),
+    );
+    assert!(
+        retry_out.contains(&format!("slot 1 ({q1}): already settled with alpha")),
+        "{retry_out}"
+    );
+    assert!(
+        retry_out.contains(&format!(
+            "slot 3 ({q3}): already settled with (other) custom answer"
+        )),
+        "{retry_out}"
+    );
+    assert_eq!(fs::read_to_string(dir.join(&disc1)).unwrap(), disc1_before);
+    assert_eq!(fs::read_to_string(dir.join(&disc2)).unwrap(), disc2_before);
+    assert_eq!(
+        fs::read_to_string(dir.join("events.jsonl")).unwrap(),
+        events_before
+    );
+
+    // 5. Conflicting batch (`1b` conflicts with settled `alpha`, `2a` is valid open):
+    // whole batch refuses with zero writes so slot 2 stays open.
+    repo.arc(&repo.root)
+        .args(["journal", "answer", "--handle", "b1", "--batch", "-"])
+        .write_stdin("1b\n2a\n")
+        .assert()
+        .failure()
+        .stderr(
+            predicates::str::contains("slot 1").and(predicates::str::contains("already answered")),
+        );
+    assert_eq!(fs::read_to_string(dir.join(&disc1)).unwrap(), disc1_before);
+    assert_eq!(
+        fs::read_to_string(dir.join("events.jsonl")).unwrap(),
+        events_before
+    );
+
+    // 6. Ambiguous single-letter shorthand (`["b", "a"]`): `1a` refuses instructing `1=<option>`
+    // with zero writes, while `1=a` succeeds and chooses `a`.
+    let disc_ambig = discussion_named(&repo, "ballot-ambig", "# Ambiguous letters\n");
+    let q_ambig = pose_choice(&repo, &disc_ambig, &["b", "a"]);
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "delivered",
+            &disc_ambig,
+            "--question",
+            &q_ambig,
+            "--to",
+            "person",
+            "--handle",
+            "b-ambig",
+        ])
+        .assert()
+        .success();
+    let ambig_events_before = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    repo.arc(&repo.root)
+        .args(["journal", "answer", "--handle", "b-ambig", "--batch", "-"])
+        .write_stdin("1a\n")
+        .assert()
+        .failure()
+        .stderr(
+            predicates::str::contains("ambiguous").and(predicates::str::contains("1=<option>")),
+        );
+    assert_eq!(
+        fs::read_to_string(dir.join("events.jsonl")).unwrap(),
+        ambig_events_before
+    );
+    let exact_out = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "answer", "--handle", "b-ambig", "--batch", "-"])
+            .write_stdin("1=a\n"),
+    );
+    assert!(
+        exact_out.contains(&format!("slot 1 ({q_ambig}): answered with a")),
+        "{exact_out}"
+    );
+    let ambig_json = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "questions",
+        "--handle",
+        "b-ambig",
+        "--json",
+    ]));
+    assert_eq!(ambig_json["questions"][0]["status"], "answered");
+    assert_eq!(ambig_json["questions"][0]["answer"]["option"], "a");
+    assert_eq!(ambig_json["questions"][0]["answer"]["off_menu"], false);
+
+    // 7. Retracting slot 1's answer returns slot 1 to `open` at slot `1`.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "retract",
+            &disc1,
+            "--target",
+            &format!("answer:{q1}"),
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Reopening slot 1.\n")
+        .assert()
+        .success();
+    let after_retract = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "questions",
+        "--handle",
+        "b1",
+        "--json",
+    ]));
+    let retracted_items = after_retract["questions"].as_array().unwrap();
+    assert_eq!(retracted_items[0]["slot"], 1);
+    assert_eq!(retracted_items[0]["question"], q1);
+    assert_eq!(retracted_items[0]["status"], "open");
+    assert!(
+        retracted_items[0].get("answer").is_none(),
+        "{after_retract}"
+    );
+    assert_eq!(retracted_items[1]["slot"], 2);
+    assert_eq!(retracted_items[1]["status"], "open");
+    assert_eq!(retracted_items[2]["slot"], 3);
+    assert_eq!(retracted_items[2]["status"], "answered");
+}
+
+/// Claim: batch answering rejects mismatched flag combinations, duplicate slots,
+/// unknown slots, and malformed lines with zero writes; consumed discussions
+/// retain their ballot slot; and handle deliveries survive journal export/import
+/// with identical slot ordering in the recipient journal.
+#[test]
+fn ob1_batch_answer_validation_and_exchange_handle_roundtrip() {
+    let repo = Repo::new();
+    let disc1 = discussion_named(&repo, "val-one", "# Validation one\n");
+    let disc2 = discussion_named(&repo, "val-two", "# Validation two\n");
+    let q1 = pose_choice(&repo, &disc1, &["opt-a", "opt-b"]);
+    let q2 = pose_choice(&repo, &disc2, &["opt-c", "opt-d"]);
+
+    for (file, q) in [(&disc1, &q1), (&disc2, &q2)] {
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "delivered",
+                file,
+                "--question",
+                q,
+                "--to",
+                "person",
+                "--handle",
+                "h-val",
+            ])
+            .assert()
+            .success();
+    }
+
+    // Mismatched flag combinations refuse cleanly.
+    for (args, expected) in [
+        (vec!["journal", "answer", "--batch", "-"], "--handle"),
+        (vec!["journal", "answer", "--handle", "h-val"], "--batch"),
+        (
+            vec![
+                "journal", "answer", &disc1, "--handle", "h-val", "--batch", "-",
+            ],
+            "do not pass a filename",
+        ),
+        (
+            vec![
+                "journal",
+                "answer",
+                "--handle",
+                "h-val",
+                "--batch",
+                "-",
+                "--question",
+                &q1,
+            ],
+            "do not combine",
+        ),
+        (
+            vec![
+                "journal",
+                "answer",
+                "--handle",
+                "h-val",
+                "--batch",
+                "-",
+                "--body-file",
+                "-",
+            ],
+            "cannot both read stdin",
+        ),
+    ] {
+        repo.arc(&repo.root)
+            .args(&args)
+            .write_stdin("1a\n")
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(expected));
+    }
+
+    // Invalid batch bodies refuse with zero writes.
+    let dir = journal_dir(&repo);
+    let events_before = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    for (stdin, expected) in [
+        ("1a\n1b\n", "duplicate entry for slot 1"),
+        ("9a\n", "does not exist"),
+        ("1 other   \n", "must say what the answer is"),
+        ("# only comments\n\n", "contains no answers"),
+        ("nonsense\n", "expected"),
+    ] {
+        repo.arc(&repo.root)
+            .args(["journal", "answer", "--handle", "h-val", "--batch", "-"])
+            .write_stdin(stdin)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(expected));
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("events.jsonl")).unwrap(),
+        events_before
+    );
+
+    // Export both discussions and import into a paired second repo: handle
+    // deliveries travel with the discussions and reconstruct slots 1..2
+    // identically.
+    let recipient = Repo::new();
+    crate::journal_exchange::pair(&repo, &recipient, "alpha", "beta");
+    let bundle = repo.home.join("handle-ballot.json");
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "export",
+            &disc1,
+            &disc2,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    recipient
+        .arc(&recipient.root)
+        .args(["journal", "import", bundle.to_str().unwrap()])
+        .assert()
+        .success();
+    let imported = json_stdout(recipient.arc(&recipient.root).args([
+        "journal",
+        "questions",
+        "--handle",
+        "h-val",
+        "--json",
+    ]));
+    assert_eq!(imported["handle"], "h-val");
+    let imported_slots = imported["questions"].as_array().unwrap();
+    assert_eq!(imported_slots.len(), 2, "{imported}");
+    assert_eq!(imported_slots[0]["slot"], 1);
+    assert_eq!(imported_slots[0]["question"], q1);
+    assert_eq!(imported_slots[1]["slot"], 2);
+    assert_eq!(imported_slots[1]["question"], q2);
+
+    // Consumed discussion (`--drop-questions`) keeps its slot in `--handle` view.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "consume",
+            &disc2,
+            "--outcome",
+            "superseded",
+            "--drop-questions",
+            "--note",
+            "Superseded by another thread.",
+        ])
+        .assert()
+        .success();
+    let after_consume = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "questions",
+        "--handle",
+        "h-val",
+        "--json",
+    ]));
+    assert_eq!(after_consume["questions"].as_array().unwrap().len(), 2);
+    assert_eq!(after_consume["questions"][1]["slot"], 2);
+    assert_eq!(after_consume["questions"][1]["question"], q2);
+}
+
+/// Claim: standing progress items whose linked change is already `integrated`
+/// are excluded from both `waited_by` on `arc journal questions` and
+/// post-answer wait-release reporting in `arc journal answer`.
+#[test]
+fn ob0_polish_integrated_linked_item_excluded_from_waited_by_and_release() {
+    let repo = Repo::new();
+    let disc = discussion_named(&repo, "integrated-wait", "# Integrated wait check\n");
+    let q = pose_choice(&repo, &disc, &["go", "hold"]);
+
+    let series = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "ship-series",
+        "--title",
+        "Ship series",
+        "--item",
+        "Already integrated task",
+        "--item",
+        "Still waiting task",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .trim()
+    .to_string();
+
+    for item in ["i1", "i2"] {
+        repo.arc(&repo.root)
+            .args(["progress", "wait", &series, item, &disc, "--question", &q])
+            .assert()
+            .success();
+    }
+
+    // Open, snapshot, verify, approve, and integrate a change linked to i1.
+    repo.redeclare_gates("[gates.ok]\ncommand = \"true\"\n");
+    repo.arc(&repo.root)
+        .args(["begin", "done-change", "--item", "ship-series:i1"])
+        .assert()
+        .success();
+    let worktree = repo.home.join(".worktrees").join("repo-done-change");
+    repo.commit(&worktree, "shipped.txt", "ok\n", "feat: shipped");
+    repo.arc(&worktree)
+        .args(["snapshot", "done-change"])
+        .assert()
+        .success();
+    repo.arc(&worktree)
+        .args(["verify", "done-change", "--all"])
+        .assert()
+        .success();
+    repo.arc(&worktree)
+        .args(["review", "done-change", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", "done-change"])
+        .assert()
+        .success();
+
+    // `waited_by` must list only i2, omitting already-integrated i1.
+    let queue = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "questions", "--json"]),
+    );
+    let waiters = queue["questions"][0]["waited_by"]["series_items"]
+        .as_array()
+        .expect("series_items");
+    assert_eq!(waiters.len(), 1, "{queue}");
+    assert_eq!(waiters[0]["item"], "i2");
+
+    // Answering reports only i2, omitting already-integrated i1.
+    let answer_out = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "answer",
+                &disc,
+                "--question",
+                &q,
+                "--option",
+                "go",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Go.\n"),
+    );
+    assert!(answer_out.contains("ship-series:i2"), "{answer_out}");
+    assert!(!answer_out.contains("ship-series:i1"), "{answer_out}");
+}
