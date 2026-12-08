@@ -753,13 +753,13 @@ impl DebtStanding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DebtImportanceSource {
-    /// Set by an explicit `debt-importance-declared` event (at or above any
-    /// danger minimum).
+    /// Set by an explicit `debt-importance-declared` event (not overridden by a
+    /// danger floor).
     Declared,
-    /// Raised to `high` by the project's declared `[danger]` paths or a
-    /// `--dangerous` opening above the default or a lower declared rank.
+    /// Set by a ledger-recorded danger fact (`declared-path` default when
+    /// undeclared, or `escalated` `high` floor).
     Danger,
-    /// Neither an explicit declaration nor a danger minimum applies (`normal`).
+    /// Neither an explicit declaration nor a danger fact applies (`normal`).
     Default,
 }
 
@@ -773,7 +773,8 @@ impl DebtImportanceSource {
     }
 }
 
-/// Ledger-recorded danger fact that sets a minimum importance of `high`.
+/// Ledger-recorded danger fact that sets a `high` default (`declared-path`) or
+/// hard `high` floor (`escalated`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DebtImportanceDanger {
     pub rule: DangerRule,
@@ -846,7 +847,13 @@ impl DebtImportanceView {
             DebtImportanceSource::Default => details.push("default".to_string()),
             DebtImportanceSource::Danger => {
                 if let Some(danger) = &self.danger {
-                    details.push(danger.label());
+                    if danger.rule == DangerRule::DeclaredPath
+                        && !self.rank.meets_minimum(DebtImportance::High)
+                    {
+                        details.push(format!("danger default high: {}", danger.label()));
+                    } else {
+                        details.push(danger.label());
+                    }
                 }
                 if let Some(declared) = &self.declared {
                     let mut text = format!(
@@ -875,7 +882,13 @@ impl DebtImportanceView {
                     details.push(text);
                 }
                 if let Some(danger) = &self.danger {
-                    details.push(danger.label());
+                    if danger.rule == DangerRule::DeclaredPath
+                        && !self.rank.meets_minimum(DebtImportance::High)
+                    {
+                        details.push(format!("danger default high: {}", danger.label()));
+                    } else {
+                        details.push(danger.label());
+                    }
                 }
             }
         }
@@ -5926,9 +5939,11 @@ impl ChangeState {
     }
 
     /// Compute the effective importance rank from ledger facts alone: the
-    /// latest explicit declaration (if any) combined with a hard `high`
-    /// minimum when the change was opened `--dangerous` or integrated touching
-    /// a project-declared `[danger]` path.
+    /// latest explicit declaration (if any) combined with ledger-recorded
+    /// danger facts. A project-declared `[danger]` path (`declared-path`)
+    /// defaults undeclared debt to `high` and yields to an explicit
+    /// declaration while retaining danger provenance; `--dangerous`
+    /// (`escalated`) holds a hard `high` floor.
     pub(crate) fn compute_debt_importance(&self) -> DebtImportanceView {
         let declared = self.debt_importance_history.last().cloned();
         let recorded_danger = self
@@ -5952,7 +5967,7 @@ impl ChangeState {
             _ => None,
         };
         let (rank, source) = match (declared.as_ref().map(|entry| entry.rank), danger.as_ref()) {
-            (Some(rank), Some(_)) => {
+            (Some(rank), Some(d)) if d.rule == DangerRule::Escalated => {
                 let effective = rank.higher(DebtImportance::High);
                 if effective == rank {
                     (effective, DebtImportanceSource::Declared)
@@ -5960,6 +5975,7 @@ impl ChangeState {
                     (effective, DebtImportanceSource::Danger)
                 }
             }
+            (Some(rank), Some(_)) => (rank, DebtImportanceSource::Declared),
             (None, Some(_)) => (DebtImportance::High, DebtImportanceSource::Danger),
             (Some(rank), None) => (rank, DebtImportanceSource::Declared),
             (None, None) => (DebtImportance::Normal, DebtImportanceSource::Default),
@@ -8521,7 +8537,8 @@ mod tests {
         assert_eq!(imp.source, DebtImportanceSource::Danger);
         assert_eq!(imp.danger.as_ref().unwrap().paths, vec!["src/gpu.rs"]);
 
-        // DeclaredPath resists low while preserving declared rank & note.
+        // DeclaredPath yields to an explicit low declaration while keeping
+        // danger provenance and rendering the overridden danger default.
         let (state, _, _) = with_danger(
             DangerRule::DeclaredPath,
             vec!["src/gpu.rs".into()],
@@ -8529,9 +8546,17 @@ mod tests {
             Some(DebtImportance::Low),
         );
         let imp = &state.debt.as_ref().unwrap().importance;
-        assert_eq!(imp.rank, DebtImportance::High);
-        assert_eq!(imp.source, DebtImportanceSource::Danger);
+        assert_eq!(imp.rank, DebtImportance::Low);
+        assert_eq!(imp.source, DebtImportanceSource::Declared);
         assert_eq!(imp.declared.as_ref().unwrap().rank, DebtImportance::Low);
+        assert_eq!(imp.danger.as_ref().unwrap().rule, DangerRule::DeclaredPath);
+        assert_eq!(imp.danger.as_ref().unwrap().paths, vec!["src/gpu.rs"]);
+        assert!(
+            imp.label(None)
+                .contains("danger default high: declared path: src/gpu.rs"),
+            "{}",
+            imp.label(None)
+        );
 
         // DeclaredPath accepts high (source: declared) and critical (source: declared).
         let (state, _, _) = with_danger(
@@ -8573,11 +8598,24 @@ mod tests {
         assert_eq!(imp.rank, DebtImportance::Critical);
         assert_eq!(imp.declared.as_ref().unwrap().against, first_debt_id);
 
-        // Escalated (--dangerous) raises to high even with NotDeclared policy.
+        // Escalated (--dangerous) raises to high even with NotDeclared policy
+        // and keeps its hard high floor against an explicit low declaration.
         let (state, _, _) = with_danger(DangerRule::NotDeclared, vec![], true, None);
         let imp = &state.debt.as_ref().unwrap().importance;
         assert_eq!(imp.rank, DebtImportance::High);
         assert_eq!(imp.source, DebtImportanceSource::Danger);
+        assert_eq!(imp.danger.as_ref().unwrap().rule, DangerRule::Escalated);
+
+        let (state, _, _) = with_danger(
+            DangerRule::Escalated,
+            vec![],
+            true,
+            Some(DebtImportance::Low),
+        );
+        let imp = &state.debt.as_ref().unwrap().importance;
+        assert_eq!(imp.rank, DebtImportance::High);
+        assert_eq!(imp.source, DebtImportanceSource::Danger);
+        assert_eq!(imp.declared.as_ref().unwrap().rank, DebtImportance::Low);
         assert_eq!(imp.danger.as_ref().unwrap().rule, DangerRule::Escalated);
     }
 }

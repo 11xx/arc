@@ -153,8 +153,9 @@ pub fn required_roles(payload: &Payload) -> Option<Vec<Vec<Role>>> {
             );
             roles
         }
-        DebtDeclared { .. } | AuditDebtDeclared { .. } => vec![vec![DebtInput, Waiver]],
-        DebtImportanceDeclared { .. } => vec![vec![Facts]],
+        DebtDeclared { .. } | AuditDebtDeclared { .. } | DebtImportanceDeclared { .. } => {
+            vec![vec![DebtInput, Waiver]]
+        }
         // Historical bypasses retain their transport capability, without granting authority.
         DirtyTreeWaived { .. } | VerificationBypassed { .. } | HoldReleased { .. } => {
             vec![vec![Waiver]]

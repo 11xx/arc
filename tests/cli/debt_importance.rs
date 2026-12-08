@@ -330,7 +330,8 @@ fn declared_danger_path_and_dangerous_flag_enforce_high_minimum() {
         "src/gpu/mem.rs"
     );
 
-    // Declaring low keeps effective rank at high while retaining declared rank & note.
+    // Declaring low on a declared-path danger change overrides the high default
+    // while retaining danger provenance and leaving the debt owed.
     let low_out = stdout(repo.arc(&repo.root).args([
         "debt",
         "gpu-fix",
@@ -340,19 +341,48 @@ fn declared_danger_path_and_dangerous_flag_enforce_high_minimum() {
         "comment-only edit",
     ]));
     assert!(
-        low_out.contains("declared low (effective high"),
+        low_out.contains(
+            "debt importance set to low (danger default high: declared path: src/gpu/mem.rs)"
+        ),
         "{low_out}"
     );
     let after_low = json_stdout(repo.arc(&repo.root).args(["show", "gpu-fix", "--json"]));
-    assert_eq!(after_low["debt"]["importance"]["rank"], "high");
-    assert_eq!(after_low["debt"]["importance"]["source"], "danger");
+    assert_eq!(after_low["debt"]["importance"]["rank"], "low");
+    assert_eq!(after_low["debt"]["importance"]["source"], "declared");
     assert_eq!(after_low["debt"]["importance"]["declared"]["rank"], "low");
     assert_eq!(
         after_low["debt"]["importance"]["declared"]["note"],
         "comment-only edit"
     );
+    assert_eq!(
+        after_low["debt"]["importance"]["danger"]["rule"],
+        "declared-path"
+    );
+    assert_eq!(
+        after_low["debt"]["importance"]["danger"]["paths"][0],
+        "src/gpu/mem.rs"
+    );
+    assert_eq!(after_low["debt"]["standing"], "owed");
+    let show_low_text = stdout(repo.arc(&repo.root).args(["show", "gpu-fix"]));
+    assert!(
+        show_low_text.contains("danger default high: declared path: src/gpu/mem.rs"),
+        "{show_low_text}"
+    );
 
-    // Declaring critical raises effective rank above danger minimum.
+    // A second undeclared declared-path debt stays high and sorts ahead of the
+    // explicitly downgraded low debt.
+    let (_, _) = begin_and_snapshot(&repo, "gpu-real", "src/gpu/alloc.rs", &[]);
+    integrate_with_debt(&repo, "gpu-real", &[]);
+    let debt_queue = json_stdout(repo.arc(&repo.root).args(["query", "--debt", "--json"]));
+    let slugs: Vec<&str> = debt_queue
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["slug"].as_str().unwrap())
+        .collect();
+    assert_eq!(slugs, vec!["gpu-real", "gpu-fix"], "{debt_queue}");
+
+    // Declaring critical raises effective rank above the default.
     repo.arc(&repo.root)
         .args(["debt", "gpu-fix", "--importance", "critical"])
         .assert()
@@ -391,6 +421,28 @@ fn declared_danger_path_and_dangerous_flag_enforce_high_minimum() {
     assert_eq!(escalated["debt"]["importance"]["source"], "danger");
     assert_eq!(
         escalated["debt"]["importance"]["danger"]["rule"],
+        "escalated"
+    );
+
+    // Explicit --dangerous keeps its hard high floor against a low declaration.
+    let esc_low = stdout(plain.arc(&plain.root).args([
+        "debt",
+        "plain-esc",
+        "--importance",
+        "low",
+        "--note",
+        "attempt lower",
+    ]));
+    assert!(
+        esc_low.contains("declared low (effective high: opened --dangerous)"),
+        "{esc_low}"
+    );
+    let esc_after = json_stdout(plain.arc(&plain.root).args(["show", "plain-esc", "--json"]));
+    assert_eq!(esc_after["debt"]["importance"]["rank"], "high");
+    assert_eq!(esc_after["debt"]["importance"]["source"], "danger");
+    assert_eq!(esc_after["debt"]["importance"]["declared"]["rank"], "low");
+    assert_eq!(
+        esc_after["debt"]["importance"]["danger"]["rule"],
         "escalated"
     );
 }
@@ -838,7 +890,117 @@ fn authorized_import_requires_facts_role_for_importance_and_views_display_it() {
         .assert()
         .code(18);
 
-    // Publisher granting facts + debt-input admits the bundle cleanly.
+    // Publisher granting only facts (without debt-input or waiver) refuses the
+    // debt-importance-declared event, even when the base change + debt already exist!
+    let receiver_facts_only = Repo::new();
+    deliver_git_objects(&source, &receiver_facts_only);
+    receiver_facts_only.declare_gates_locally(&format!(
+        "[[replica.publishers]]\nprincipal='channel'\nsource_replica_id='{repo_id}'\n[[replica.publishers.origins]]\nreplica_id='{repo_id}'\nroles=['facts', 'debt-input']\nactors=[]\n"
+    ));
+    receiver_facts_only
+        .arc(&receiver_facts_only.root)
+        .args([
+            "import",
+            bundle_path.to_str().unwrap(),
+            "--publisher",
+            "channel",
+            "--received-sha256",
+            &sha,
+        ])
+        .assert()
+        .success();
+
+    // Now record a second importance change on source and export a bundle
+    // containing only the new debt-importance-declared delta event.
+    source
+        .arc(&source.root)
+        .args([
+            "debt",
+            "auth-imp",
+            "--importance",
+            "low",
+            "--note",
+            "lowered after triage",
+        ])
+        .assert()
+        .success();
+    let delta_bundle = source.home.join("auth-imp-delta.json");
+    source
+        .arc(&source.root)
+        .args([
+            "export",
+            "auth-imp",
+            "--output",
+            delta_bundle.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let delta_bytes = fs::read(&delta_bundle).unwrap();
+    let delta_sha = {
+        use std::io::Write;
+        let mut child = std::process::Command::new("sha256sum")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&delta_bytes)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+
+    // Restrict the publisher to `facts` only: importing the new
+    // `debt-importance-declared` event must refuse (exit 18).
+    receiver_facts_only.declare_gates_locally(&format!(
+        "[[replica.publishers]]\nprincipal='channel'\nsource_replica_id='{repo_id}'\n[[replica.publishers.origins]]\nreplica_id='{repo_id}'\nroles=['facts']\nactors=[]\n"
+    ));
+    receiver_facts_only
+        .arc(&receiver_facts_only.root)
+        .args([
+            "import",
+            delta_bundle.to_str().unwrap(),
+            "--publisher",
+            "channel",
+            "--received-sha256",
+            &delta_sha,
+        ])
+        .assert()
+        .code(18);
+
+    // Granting `waiver` alongside `facts` (with explicit actor allowlist)
+    // admits `debt-importance-declared` cleanly.
+    receiver_facts_only.declare_gates_locally(&format!(
+        "[[replica.publishers]]\nprincipal='channel'\nsource_replica_id='{repo_id}'\n[[replica.publishers.origins]]\nreplica_id='{repo_id}'\nroles=['facts', 'waiver']\nactors=['tester']\n"
+    ));
+    receiver_facts_only
+        .arc(&receiver_facts_only.root)
+        .args([
+            "import",
+            delta_bundle.to_str().unwrap(),
+            "--publisher",
+            "channel",
+            "--received-sha256",
+            &delta_sha,
+        ])
+        .assert()
+        .success();
+    let after_delta = json_stdout(
+        receiver_facts_only
+            .arc(&receiver_facts_only.root)
+            .args(["show", &change_id, "--json"]),
+    );
+    assert_eq!(after_delta["debt"]["importance"]["rank"], "low");
+
+    // Publisher granting facts + debt-input admits the original bundle cleanly.
     let receiver_ok = Repo::new();
     deliver_git_objects(&source, &receiver_ok);
     receiver_ok.declare_gates_locally(&format!(

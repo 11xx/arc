@@ -446,6 +446,16 @@ pub(super) fn record_debt_importance_locked(
             rank.as_str(),
             effective.rank.as_str()
         );
+    } else if let Some(danger) = effective
+        .danger
+        .as_ref()
+        .filter(|_| !effective.rank.meets_minimum(DebtImportance::High))
+    {
+        crate::operation_println!(
+            "debt importance set to {} (danger default high: {})",
+            rank.as_str(),
+            danger.label()
+        );
     } else {
         crate::operation_println!("debt importance set to {}", rank.as_str());
     }

@@ -912,7 +912,7 @@ impl DebtMissing {
 pub enum DebtImportance {
     /// Highest-risk or urgent obligation; drained first.
     Critical,
-    /// Elevated risk or blast radius; minimum for declared danger surfaces.
+    /// Elevated risk or blast radius; default for declared danger paths and floor for `--dangerous` changes.
     High,
     /// Ordinary review obligation (default when undeclared without danger).
     Normal,

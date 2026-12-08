@@ -3760,7 +3760,8 @@ IMPORTANCE
   strictly orthogonal:
 
     critical    highest-risk or urgent obligation; drained first
-    high        elevated risk or blast radius; minimum for declared danger
+    high        elevated risk or blast radius; default for `[danger]` paths
+                and floor for `--dangerous` changes
     normal      ordinary obligation (default when undeclared without danger)
     low         low-risk or routine work; still owed until discharged
 
@@ -3784,14 +3785,19 @@ IMPORTANCE
   change with no debt in force (none declared, retired waiver, or already
   discharged) refuses without writing.
 
-  DANGER MINIMUM. Derived on every read from ledger facts alone (never written
-  as an event): a change opened `--dangerous` (`escalated`) or integrated
-  touching a project-declared `[danger]` path (`declared-path`) has a hard
-  minimum effective rank of `high`. Undeclared (`not-declared`), untouched,
-  and undetermined danger scopes do not raise the rank. Declaring `low` or
-  `normal` on a dangerous change records the declaration and note verbatim
-  while effective rank stays `high` (`source: danger`); declaring `critical`
-  raises it above the minimum (`source: declared`).
+  DANGER DEFAULT AND FLOOR. Derived on every read from ledger facts alone
+  (never written as an event): a change integrated touching a project-declared
+  `[danger]` path (`declared-path`) defaults undeclared debt to `high`
+  (`source: danger`) and yields to an explicit declaration (`low`, `normal`,
+  `high`, or `critical`, `source: declared`) while keeping `danger` provenance
+  in JSON and text (`danger default high: ...`). A change opened `--dangerous`
+  (`escalated`) holds a hard `high` floor: declaring `low` or `normal` records
+  the declaration and note verbatim while effective rank stays `high`
+  (`source: danger`), and declaring `critical` raises it above the floor
+  (`source: declared`). Undeclared (`not-declared`), untouched, and
+  undetermined danger scopes do not raise the rank. Neither rule alters the
+  underlying audit obligation or integration authorization. On bundle import,
+  `debt-importance-declared` requires `debt-input` or `waiver` authority.
 
   QUEUES AND FILTERING. `arc query --debt`, `arc inbox`, `arc catchup`, and
   `arc workspace backlog` share one queue order: effective importance

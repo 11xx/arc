@@ -3149,9 +3149,10 @@ enum Cmd {
         debt: Option<String>,
         /// Explicit triage importance rank for the debt (`critical`, `high`,
         /// `normal`, `low`). Recorded as a separate append-only fact without
-        /// altering the debt event or integration authorization. Changes opened
-        /// `--dangerous` or touching declared `[danger]` paths carry a minimum
-        /// effective rank of `high`
+        /// altering the debt event or integration authorization. Changes
+        /// touching declared `[danger]` paths default to `high` when undeclared
+        /// (overridable by an explicit declaration); changes opened
+        /// `--dangerous` carry a hard `high` floor
         #[arg(
             long = "importance",
             value_enum,
@@ -3347,9 +3348,10 @@ enum Cmd {
         /// Explicit triage importance rank for this change's review debt
         /// (`critical`, `high`, `normal`, `low`). Attaches to the change and
         /// carries forward across debt re-declarations without modifying the
-        /// debt event or its patchset binding. Changes opened `--dangerous` or
-        /// integrated touching a declared `[danger]` path carry a minimum
-        /// effective rank of `high`.
+        /// debt event or its patchset binding. Changes integrated touching a
+        /// declared `[danger]` path default to `high` when undeclared
+        /// (overridable by an explicit declaration); changes opened
+        /// `--dangerous` carry a hard `high` floor.
         #[arg(long, value_enum)]
         importance: Option<DebtImportance>,
         /// Optional explanation recorded beside `--importance`
