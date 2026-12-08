@@ -825,8 +825,38 @@ enum Cmd {
         /// first-patchset approval rate over closed-out changes (whose first
         /// patchset was approved without a rework round), patchsets
         /// contributed, rework rounds they opened, and verdicts issued.
-        #[arg(long = "by-model", conflicts_with_all = ["provenance", "round_trip"])]
+        #[arg(long = "by-model", conflicts_with_all = ["reviews", "provenance", "round_trip"])]
         by_model: bool,
+        /// Cross-generation review telemetry keyed lexically by `(reviewer, author)`
+        /// pair alongside per-reviewer subtotals, derived purely from ledger facts.
+        /// With `--json`, `arc-stats-reviews/1`.
+        ///
+        /// Reports verdicts by kind, distinct-CR-patchset rounds opened (never
+        /// panel-inflated verdict counts), findings split strictly into inline
+        /// (verdict-attributed) vs standalone (event-actor-attributed without
+        /// unlinked verdict joins), blocking and severity counts, disposition
+        /// counts with `recorded_pushback_share` (`(obsolete + accepted_risk +
+        /// disputed) / disposed`, keeping `deferred` separate), and pair-level
+        /// `post_first_cr_growth` read strictly from recorded footprints with zero
+        /// Git forks. Rows are ordered lexically by coordinate, never by a metric.
+        /// Dispositions record compliance and pushback, not finding truth, and
+        /// post-review growth reflects reviewer, author, and lead together.
+        #[arg(long, conflicts_with_all = ["provenance", "round_trip"])]
+        reviews: bool,
+        /// Include only records at or after this UTC instant (`YYYY-MM-DD`,
+        /// journal stamp `YYYYMMDDTHHMMSSZ`, or RFC 3339). Supported on default,
+        /// `--by-model`, and `--reviews` views; echoed as `window` in JSON.
+        /// On `--reviews`, filters verdicts, findings, and dispositions by event
+        /// timestamp and change-level rounds and post-first-CR growth by the
+        /// change's earliest eligible `changes-requested` timestamp.
+        #[arg(long, value_name = "TS", conflicts_with_all = ["provenance", "round_trip"])]
+        since: Option<String>,
+        /// Include only records at or before this UTC instant (`YYYY-MM-DD`
+        /// inclusive end of day, journal stamp `YYYYMMDDTHHMMSSZ`, or RFC 3339).
+        /// Supported on default, `--by-model`, and `--reviews` views; echoed as
+        /// `window` in JSON.
+        #[arg(long, value_name = "TS", conflicts_with_all = ["provenance", "round_trip"])]
+        until: Option<String>,
         /// How often each provenance record was written, one line per class,
         /// each count beside the population it was counted in. With `--json`,
         /// `arc-stats-provenance/1`.
@@ -7737,6 +7767,9 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             tag,
             all,
             by_model,
+            reviews,
+            since,
+            until,
             provenance,
             round_trip,
             json,
@@ -7754,11 +7787,12 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 // `--change` placed before it never reaches that check.
                 (Some(_), Some(_)) => bail!("--change and --tag are mutually exclusive"),
             };
-            let view = match (by_model, provenance, round_trip) {
-                (true, _, _) => commands::StatsView::ByModel,
-                (_, true, _) => commands::StatsView::Provenance,
-                (_, _, true) => commands::StatsView::RoundTrip,
-                _ => commands::StatsView::Changes,
+            let view = match (by_model, reviews, provenance, round_trip) {
+                (true, _, _, _) => commands::StatsView::ByModel { since, until },
+                (_, true, _, _) => commands::StatsView::Reviews { since, until },
+                (_, _, true, _) => commands::StatsView::Provenance,
+                (_, _, _, true) => commands::StatsView::RoundTrip,
+                _ => commands::StatsView::Changes { since, until },
             };
             commands::stats(&ctx, selection, json, view)?;
             Ok(0)

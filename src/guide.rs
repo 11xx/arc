@@ -608,7 +608,16 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          `open`, `closed`, and `superseded`), first-patchset
                          approval rate over closed-out changes, patchsets,
                          rework rounds caused, and verdicts, with counts beside
-                         every rate (`arc-stats-by-model/2`).
+                         every rate (`arc-stats-by-model/2`; accepts
+                         `--since`/`--until`).
+  arc stats --reviews    Lexically ordered `(reviewer, author)` pairs and
+                         per-reviewer subtotals (`arc-stats-reviews/1`,
+                         accepting `--since`/`--until`): verdicts by kind,
+                         distinct-CR-patchset rounds opened, inline vs
+                         standalone findings under their own actors,
+                         dispositions with `recorded_pushback_share` keeping
+                         `deferred` separate, and pair-level recorded-only
+                         post-first-CR growth with zero Git forks.
   arc stats --provenance How often each provenance record was written where it
                          could have been — falsifications, journal links,
                          rejected alternatives, plan-linked briefs, cited
@@ -7931,8 +7940,9 @@ SCHEMAS
     `arc-gates/1`                    arc gates --json
     `arc-gate-paths/1`               arc gates paths --json
     `arc-workspace-gates/1`          arc workspace gates --json
-    `arc-stats/2`                    arc stats --json
-    `arc-stats-by-model/2`           arc stats --by-model --json
+    `arc-stats/2`                    arc stats --json (optional `window` with `--since`/`--until`)
+    `arc-stats-by-model/2`           arc stats --by-model --json (optional `window` with `--since`/`--until`)
+    `arc-stats-reviews/1`            arc stats --reviews --json (lexical `(reviewer, author)` pairs + subtotals, `window`)
     `arc-stats-provenance/1`         arc stats --provenance --json
     `arc-stats-round-trip/1`         arc stats --round-trip --json
     `arc-cost/1`                     arc cost show --json

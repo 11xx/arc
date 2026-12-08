@@ -1047,3 +1047,438 @@ fn stats_by_model_labeled_session_alias_flag_model_conflicts_immediately_and_per
     assert_eq!(r_bare["identity_kind"], "label");
     assert_eq!(r_bare["patchsets"], 2);
 }
+
+/// Claim: `arc stats --reviews` (`arc-stats-reviews/1`) keys rows lexically by
+/// `(reviewer, author)` plus per-reviewer subtotals, uses distinct-CR-patchset
+/// rounds (not panel verdict count), keeps standalone findings under their own
+/// event actor without joining onto verdicts, separates `deferred` from
+/// `recorded_pushback_share`, and computes pair-only `post_first_cr_growth`
+/// strictly via `RecordedOnly` with zero Git diff forks.
+#[test]
+fn stats_reviews_reports_lexical_pairs_rounds_attribution_pushback_and_zero_git_fork_growth() {
+    let repo = Repo::new();
+    let neon = "antigravity:gemini-4-neon#xhigh";
+    let opus = "claude:claude-opus-5-5#high";
+    let sol = "codex:gpt-6.2-sol#medium";
+
+    // Create a hot todo so a finding can be deferred cleanly.
+    let todo_out = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "todo", "deferred-home", "--body-file", "-"])
+            .write_stdin("# Deferred home\n\nTarget home for deferred finding.\n"),
+    );
+    let todo_file = PathBuf::from(todo_out.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    // Change 1 (authored by Neon, reviewed by Sol with a 2-verdict CR panel on
+    // ps-01, 5 inline findings across dispositions, 1 unlinked standalone
+    // finding filed directly by Neon as lead, and 2->6 line growth on ps-02).
+    let (c1, wt1) = begin_with_worktree(&repo, "reviews-c1", |cmd| {
+        cmd.args(["--actor", "lead", "--on-behalf-of", neon]);
+    });
+    commit_file(&repo, &wt1, "c1.txt", "line1\nline2\n", "feat: c1 v1");
+    repo.arc(&wt1)
+        .args(["--actor", "lead", "--on-behalf-of", neon, "snapshot"])
+        .assert()
+        .success();
+
+    let rev1 = stdout(
+        repo.arc(&wt1)
+            .args([
+                "--actor",
+                "lead",
+                "--on-behalf-of",
+                sol,
+                "review",
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(
+                r#"[
+                    {"summary":"Real bug","severity":"major","blocking":true},
+                    {"summary":"Speculative claim","severity":"minor","blocking":true},
+                    {"summary":"Later cleanup","severity":"minor","blocking":true},
+                    {"summary":"Disputed claim","severity":"major","blocking":true},
+                    {"summary":"Open note","severity":"note","blocking":false}
+                ]"#,
+            ),
+    );
+    let fids: Vec<&str> = rev1
+        .lines()
+        .filter_map(|line| line.strip_prefix("finding: "))
+        .collect();
+    assert_eq!(fids.len(), 5, "{rev1}");
+
+    // Second CR verdict on the SAME ps-01 (panel / re-read): verdicts = 2,
+    // rounds_opened must still be 1!
+    repo.arc(&wt1)
+        .args([
+            "--actor",
+            "lead",
+            "--on-behalf-of",
+            sol,
+            "review",
+            "--verdict",
+            "changes-requested",
+            "--cause",
+            "brief",
+        ])
+        .assert()
+        .success();
+
+    // Standalone finding filed by Neon (lead) WITHOUT --on-behalf-of: must
+    // attribute to Neon, NOT Sol!
+    repo.arc(&wt1)
+        .args([
+            "--actor",
+            "lead",
+            "--harness",
+            "antigravity",
+            "--model",
+            "gemini-4-neon#xhigh",
+            "finding",
+            &c1,
+            "--severity",
+            "minor",
+            "--summary",
+            "Lead transcribed note",
+        ])
+        .assert()
+        .success();
+
+    // Grow diff from 2 lines to 6 lines on ps-02 and record distinct dispositions.
+    commit_file(
+        &repo,
+        &wt1,
+        "c1.txt",
+        "line1\nline2\nline3\nline4\nline5\nline6\n",
+        "fix: expand c1",
+    );
+    repo.arc(&wt1)
+        .args([
+            "resolve", &c1, fids[0], "--status", "resolved", "--commit", "HEAD",
+        ])
+        .assert()
+        .success();
+    repo.arc(&wt1)
+        .args(["resolve", &c1, fids[1], "--status", "obsolete"])
+        .assert()
+        .success();
+    repo.arc(&wt1)
+        .args([
+            "resolve", &c1, fids[2], "--status", "deferred", "--to", &todo_file,
+        ])
+        .assert()
+        .success();
+    repo.arc(&wt1)
+        .args(["resolve", &c1, fids[3], "--status", "disputed"])
+        .assert()
+        .success();
+    repo.arc(&wt1)
+        .args(["--actor", "lead", "--on-behalf-of", neon, "snapshot"])
+        .assert()
+        .success();
+
+    // Change 2 (authored by Neon, reviewed by Sol, footprint stripped on disk
+    // to simulate a legacy change -> counts in `growth_unavailable` without
+    // spawning Git).
+    let (c2, wt2) = begin_with_worktree(&repo, "reviews-legacy", |cmd| {
+        cmd.args(["--actor", "lead", "--on-behalf-of", neon]);
+    });
+    commit_file(&repo, &wt2, "c2.txt", "a\nb\n", "feat: c2 v1");
+    repo.arc(&wt2)
+        .args(["--actor", "lead", "--on-behalf-of", neon, "snapshot"])
+        .assert()
+        .success();
+    repo.arc(&wt2)
+        .args([
+            "--actor",
+            "lead",
+            "--on-behalf-of",
+            sol,
+            "review",
+            "--verdict",
+            "changes-requested",
+            "--cause",
+            "executor",
+        ])
+        .assert()
+        .success();
+    // Strip `footprint` from c2's patchset event file to simulate a legacy change.
+    let c2_events_dir = repo.root.join(".git/arc/changes").join(&c2).join("events");
+    for entry in fs::read_dir(&c2_events_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "json") {
+            let mut val: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            if val["event_type"] == "patchset-added" {
+                val.as_object_mut().unwrap().remove("footprint");
+                fs::write(&path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+            }
+        }
+    }
+
+    // Change 3 (authored by Neon, approved by Opus: Opus has 0% CR, Sol has
+    // 100% CR; lexical order must still put Opus BEFORE Sol).
+    let (_c3, wt3) = begin_with_worktree(&repo, "reviews-c3", |cmd| {
+        cmd.args(["--actor", "lead", "--on-behalf-of", neon]);
+    });
+    commit_file(&repo, &wt3, "c3.txt", "ok\n", "feat: c3");
+    repo.arc(&wt3)
+        .args(["--actor", "lead", "--on-behalf-of", neon, "snapshot"])
+        .assert()
+        .success();
+    repo.arc(&wt3)
+        .args([
+            "--actor",
+            "lead",
+            "--on-behalf-of",
+            opus,
+            "review",
+            "--verdict",
+            "approved",
+        ])
+        .assert()
+        .success();
+
+    let git_trace = repo.home.join("stats-reviews-trace2.jsonl");
+    let trace_out = repo
+        .arc(&repo.root)
+        .env("GIT_TRACE2_EVENT", &git_trace)
+        .args(["stats", "--reviews", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stats: serde_json::Value = serde_json::from_slice(&trace_out.stdout).unwrap();
+    let diff_runs = fs::read_to_string(&git_trace)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["event"] == "cmd_name" && event["name"] == "diff")
+        .count();
+    assert_eq!(
+        diff_runs, 0,
+        "arc stats --reviews must never spawn git diff even for legacy footprintless patchsets"
+    );
+    assert_eq!(stats["schema"], "arc-stats-reviews/1", "{stats}");
+    let raw_json = String::from_utf8_lossy(&trace_out.stdout).to_lowercase();
+    assert!(!raw_json.contains("precision"), "{stats}");
+    assert!(!raw_json.contains("noise"), "{stats}");
+    assert!(!raw_json.contains("quality"), "{stats}");
+
+    // Lexical order on reviewers: antigravity < claude < codex regardless of CR rate.
+    let reviewers: Vec<&str> = stats["reviewers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["reviewer"].as_str().unwrap())
+        .collect();
+    assert_eq!(reviewers, vec![neon, opus, sol], "{stats}");
+
+    // Standalone finding filed by Neon without --on-behalf-of credits Neon, not Sol.
+    let neon_row = &stats["reviewers"][0];
+    assert_eq!(neon_row["findings"]["inline"], 0, "{neon_row}");
+    assert_eq!(neon_row["findings"]["standalone"], 1, "{neon_row}");
+    assert_eq!(neon_row["verdicts"]["total"], 0, "{neon_row}");
+
+    // Sol × Neon pair row:
+    // - 3 CR verdicts (2 panel CRs on c1 ps-01 + 1 CR on c2 ps-01)
+    // - rounds_opened = 2 (1 distinct CR patchset on c1 + 1 on c2; NOT 3!)
+    // - findings: 5 inline, 0 standalone, 4 blocking
+    // - dispositions: resolved=1, obsolete=1, deferred=1, disputed=1, undisposed=1
+    //   recorded_pushback_share = 2/4 (0.5), deferred excluded from numerator
+    // - post_first_cr_growth: n=1 (c1: 2->6 => 3.0x, +4 lines), growth_unavailable=1 (c2)
+    let sol_neon = stats["pairs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["reviewer"] == sol && row["author"] == neon)
+        .unwrap_or_else(|| panic!("missing (sol, neon) row in {stats}"));
+    assert_eq!(sol_neon["verdicts"]["total"], 3, "{sol_neon}");
+    assert_eq!(sol_neon["verdicts"]["changes_requested"], 3, "{sol_neon}");
+    assert_eq!(sol_neon["rounds_opened"], 2, "{sol_neon}");
+    assert_eq!(sol_neon["changes_with_cr"], 2, "{sol_neon}");
+    assert_eq!(sol_neon["findings"]["inline"], 5, "{sol_neon}");
+    assert_eq!(sol_neon["findings"]["standalone"], 0, "{sol_neon}");
+    assert_eq!(sol_neon["findings"]["blocking"], 4, "{sol_neon}");
+    assert_eq!(sol_neon["dispositions"]["resolved"], 1, "{sol_neon}");
+    assert_eq!(sol_neon["dispositions"]["obsolete"], 1, "{sol_neon}");
+    assert_eq!(sol_neon["dispositions"]["deferred"], 1, "{sol_neon}");
+    assert_eq!(sol_neon["dispositions"]["disputed"], 1, "{sol_neon}");
+    assert_eq!(sol_neon["dispositions"]["undisposed"], 1, "{sol_neon}");
+    assert_eq!(sol_neon["dispositions"]["still_open"], 2, "{sol_neon}");
+    assert_eq!(
+        sol_neon["dispositions"]["recorded_pushback_share"]["count"], 2,
+        "{sol_neon}"
+    );
+    assert_eq!(
+        sol_neon["dispositions"]["recorded_pushback_share"]["of"], 4,
+        "{sol_neon}"
+    );
+    assert_eq!(sol_neon["post_first_cr_growth"]["n"], 1, "{sol_neon}");
+    assert_eq!(
+        sol_neon["post_first_cr_growth"]["growth_unavailable"], 1,
+        "{sol_neon}"
+    );
+    assert_eq!(
+        sol_neon["post_first_cr_growth"]["median_factor"], 3.0,
+        "{sol_neon}"
+    );
+    assert_eq!(
+        sol_neon["post_first_cr_growth"]["median_added_lines"], 4,
+        "{sol_neon}"
+    );
+
+    // Reviewer subtotal omits pair-level post_first_cr_growth.
+    let sol_sub = &stats["reviewers"][2];
+    assert!(sol_sub.get("post_first_cr_growth").is_none(), "{sol_sub}");
+    assert_eq!(sol_sub["rounds_opened"], 2, "{sol_sub}");
+
+    // Text output renders cleanly and prints the honesty note.
+    let text = stdout(repo.arc(&repo.root).args(["stats", "--reviews"]));
+    assert!(
+        text.contains("Dispositions record compliance and pushback, not finding truth"),
+        "{text}"
+    );
+}
+
+/// Claim: `--since` and `--until` slice `arc stats`, `arc stats --by-model`,
+/// and `arc stats --reviews`, echo `window` in JSON, and refuse inverted bounds.
+#[test]
+fn stats_since_until_windows_filter_changes_by_model_and_reviews() {
+    let repo = Repo::new();
+    let neon = "antigravity:gemini-4-neon#xhigh";
+    let opus = "claude:claude-opus-5-5#high";
+
+    let rewrite_timestamps = |change_id: &str, ts: &str| {
+        let dir = repo
+            .root
+            .join(".git/arc/changes")
+            .join(change_id)
+            .join("events");
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "json") {
+                let mut val: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                val["created_at"] = serde_json::json!(ts);
+                fs::write(&path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+            }
+        }
+    };
+
+    let (c_jan, wt_jan) = begin_with_worktree(&repo, "win-jan", |cmd| {
+        cmd.args(["--actor", "lead", "--on-behalf-of", neon]);
+    });
+    commit_file(&repo, &wt_jan, "jan.txt", "jan\n", "feat: jan");
+    repo.arc(&wt_jan)
+        .args(["--actor", "lead", "--on-behalf-of", neon, "snapshot"])
+        .assert()
+        .success();
+    repo.arc(&wt_jan)
+        .args([
+            "--actor",
+            "lead",
+            "--on-behalf-of",
+            opus,
+            "review",
+            "--verdict",
+            "approved",
+        ])
+        .assert()
+        .success();
+    rewrite_timestamps(&c_jan, "2026-01-05T12:00:00Z");
+
+    let (c_feb, wt_feb) = begin_with_worktree(&repo, "win-feb", |cmd| {
+        cmd.args(["--actor", "lead", "--on-behalf-of", neon]);
+    });
+    commit_file(&repo, &wt_feb, "feb.txt", "feb\n", "feat: feb");
+    repo.arc(&wt_feb)
+        .args(["--actor", "lead", "--on-behalf-of", neon, "snapshot"])
+        .assert()
+        .success();
+    repo.arc(&wt_feb)
+        .args([
+            "--actor",
+            "lead",
+            "--on-behalf-of",
+            opus,
+            "review",
+            "--verdict",
+            "changes-requested",
+            "--cause",
+            "executor",
+        ])
+        .assert()
+        .success();
+    rewrite_timestamps(&c_feb, "2026-02-10T12:00:00Z");
+
+    let s_changes = json_stdout(repo.arc(&repo.root).args([
+        "stats",
+        "--since",
+        "2026-02-01",
+        "--until",
+        "2026-02-28",
+        "--json",
+    ]));
+    assert_eq!(
+        s_changes["changes"].as_array().unwrap().len(),
+        1,
+        "{s_changes}"
+    );
+    assert_eq!(s_changes["changes"][0]["change_id"], c_feb, "{s_changes}");
+    assert!(s_changes["window"]["since"].is_string(), "{s_changes}");
+
+    let s_model = json_stdout(repo.arc(&repo.root).args([
+        "stats",
+        "--by-model",
+        "--since",
+        "2026-02-01",
+        "--until",
+        "2026-02-28",
+        "--json",
+    ]));
+    assert_eq!(find_row(&s_model, opus)["verdicts"], 1, "{s_model}");
+    assert!(s_model["window"]["until"].is_string(), "{s_model}");
+
+    let s_rev = json_stdout(repo.arc(&repo.root).args([
+        "stats",
+        "--reviews",
+        "--since",
+        "2026-02-01",
+        "--until",
+        "2026-02-28",
+        "--json",
+    ]));
+    assert_eq!(s_rev["reviewers"][0]["verdicts"]["total"], 1, "{s_rev}");
+    assert_eq!(
+        s_rev["reviewers"][0]["verdicts"]["changes_requested"], 1,
+        "{s_rev}"
+    );
+    assert_eq!(s_rev["reviewers"][0]["rounds_opened"], 1, "{s_rev}");
+    assert_eq!(
+        s_rev["window"]["change_time_basis"], "first-eligible-cr-timestamp",
+        "{s_rev}"
+    );
+
+    // Inverted window refuses cleanly.
+    repo.arc(&repo.root)
+        .args([
+            "stats",
+            "--reviews",
+            "--since",
+            "2026-03-01",
+            "--until",
+            "2026-02-01",
+        ])
+        .assert()
+        .failure();
+}
