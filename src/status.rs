@@ -4470,6 +4470,10 @@ fn build_report(
         crate::scope_drift::FootprintLookup::RecordedOnly
     };
     let scope_drift = crate::scope_drift::derive(state, policy, footprint_lookup);
+    let scope_growth_tripped = !state.is_closed()
+        && scope_drift
+            .as_ref()
+            .is_some_and(crate::scope_drift::ScopeDrift::routing_growth_tripped);
     if !state.is_closed() {
         if let Some(drift) = &scope_drift {
             if !drift.advisory_triggers.is_empty() {
@@ -4597,7 +4601,11 @@ fn build_report(
         } else if !head_matches || !approved_head_matches {
             "snapshot".into()
         } else if !open_blocking.is_empty() {
-            "resolve_findings".into()
+            if scope_growth_tripped && !state.iterating {
+                "triage_scope_growth".into()
+            } else {
+                "resolve_findings".into()
+            }
         } else if let Some(hold) = state.holds.values().next() {
             format!("release_hold:{}", hold.hold_event_id)
         } else if !budget_errors.is_empty() {
@@ -4666,8 +4674,13 @@ fn build_report(
         } else if let Some(action) = refusing_verdict_action {
             // A current refusal is an action in its own right. Debt defers a
             // missing review; it cannot route around a reviewer who read this
-            // patchset and declined it.
-            action.into()
+            // patchset and declined it. When a declared scope-growth threshold
+            // has tripped under the current brief, route to lead triage first.
+            if scope_growth_tripped && action == "changes_requested" {
+                "triage_scope_growth".into()
+            } else {
+                action.into()
+            }
         } else if let Some(reason) = approval_rejection_reason
             .as_ref()
             .filter(|_| !round_satisfies_review)
@@ -4693,6 +4706,11 @@ fn build_report(
             // disqualification exits or an explicit extra review pass rather
             // than an automated coordinator dispatching round N+1.
             "triage_round_limit".into()
+        } else if scope_growth_tripped {
+            // A declared `[policy]` scope-growth threshold tripped under the
+            // current brief: route to lead triage (cleared by recording a new
+            // brief version) without blocking integration authorization.
+            "triage_scope_growth".into()
         } else if danger.requires_independent_review(policy) {
             // Policy requires an independent verdict; debt is not an option the
             // lead may take from guidance alone, and unknown danger stays
@@ -4732,6 +4750,7 @@ fn build_report(
         || state.iterating
         || approval_satisfied
         || at_review_round_limit
+        || scope_growth_tripped
         || local_verdict_refuses_this_head
         || external_refuses_this_head
         || approval_rejection_reason.is_some()
@@ -5337,6 +5356,14 @@ impl StatusReport {
         self.review_rounds
             .zip(self.review_rounds_completed)
             .is_some_and(|(limit, completed)| completed >= limit)
+    }
+
+    /// True when a declared `[policy]` scope-growth threshold tripped under
+    /// the latest patchset's current brief.
+    pub fn scope_growth_tripped(&self) -> bool {
+        self.scope_drift
+            .as_ref()
+            .is_some_and(crate::scope_drift::ScopeDrift::routing_growth_tripped)
     }
 }
 

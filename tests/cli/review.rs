@@ -1211,3 +1211,208 @@ fn legacy_patchset_without_footprint_falls_back_on_single_views_and_never_forks_
         "catchup must never spawn git diff for legacy patchsets"
     );
 }
+
+/// Claim: when a declared `[policy]` scope-growth advisory threshold trips
+/// under the current brief, `arc status` reports `next_action =
+/// triage_scope_growth` with empty `review_options` and `arc inbox` routes
+/// `needs-review` and `changes-requested` to `lead`; recording a new brief
+/// version and snapshot clears routing while keeping cumulative
+/// `scope_expanded` visible; and approval/integration remain unblocked.
+#[test]
+fn scope_growth_advisory_routes_status_and_inbox_to_lead_and_resets_on_brief_update() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/policy.toml"),
+        "[policy]\nforbid_self_approval = true\nscope_growth_advisory_factor = 2.0\nscope_growth_advisory_lines = 20\n\n[danger]\npaths = [\"work.txt\"]\n",
+    )
+    .unwrap();
+    fs::write(repo.root.join("work.txt"), "seed\n").unwrap();
+    git(&repo.root, &["add", ".arc/policy.toml", "work.txt"]);
+    git(&repo.root, &["commit", "-m", "chore: seed growth policy"]);
+
+    let cid = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "growth-route",
+        "--no-worktree",
+    ])));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["brief", &cid, "--body-file", "-"])
+            .write_stdin("# Brief v1\n\nInitial bounded scope.\n"),
+    );
+    let ten_lines: String = (1..=10).map(|i| format!("l{i}\n")).collect();
+    repo.commit(&repo.root, "work.txt", &ten_lines, "feat: v1");
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
+
+    // Round 1 CR on ps-01 (10 lines).
+    let rev1 = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &cid,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Fix v1","severity":"major","blocking":true}]"#),
+    );
+    let f1 = rev1
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+
+    // Expand diff from 10 to 40 lines (+30 >= 20, 4.0x >= 2.0x) on ps-02.
+    let forty_lines: String = (1..=40).map(|i| format!("l{i}\n")).collect();
+    repo.commit(&repo.root, "work.txt", &forty_lines, "fix: expand diff");
+    stdout(repo.arc(&repo.root).args([
+        "resolve", &cid, f1, "--status", "resolved", "--commit", "HEAD",
+    ]));
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
+
+    // (1) Post-repair bloated ps-02 -> status `triage_scope_growth`, inbox `lead` (not `reviewer`).
+    let status_bloated = json_stdout(repo.arc(&repo.root).args(["status", &cid, "--json"]));
+    assert_eq!(
+        status_bloated["next_action"], "triage_scope_growth",
+        "{status_bloated}"
+    );
+    assert!(
+        status_bloated["review_options"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{status_bloated}"
+    );
+    assert!(
+        !status_bloated["scope_drift"]["brief_advisory_triggers"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{status_bloated}"
+    );
+    let inbox_bloated = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert_eq!(
+        inbox_bloated["needs-review"][0]["next_actor"], "lead",
+        "{inbox_bloated}"
+    );
+
+    // (2) CR #2 on bloated ps-02 with open blocking finding -> still `triage_scope_growth`
+    // and inbox `changes-requested` routes to `lead` (not `implementer`).
+    let rev2 = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &cid,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Still bloated","severity":"major","blocking":true}]"#),
+    );
+    let f2 = rev2
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+    let status_cr2 = json_stdout(repo.arc(&repo.root).args(["status", &cid, "--json"]));
+    assert_eq!(
+        status_cr2["next_action"], "triage_scope_growth",
+        "{status_cr2}"
+    );
+    let inbox_cr2 = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert_eq!(
+        inbox_cr2["changes-requested"][0]["next_actor"], "lead",
+        "{inbox_cr2}"
+    );
+
+    // (3) Lead resolves f2, records brief v2, and snapshots ps-03 -> routing clears
+    // back to `request_review` / `reviewer`, while cumulative `scope_expanded` stays true!
+    stdout(
+        repo.arc(&repo.root)
+            .args(["resolve", &cid, f2, "--status", "obsolete"]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &cid,
+                "--cause-note",
+                "Re-scoped after lead triage",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Brief v2\n\nExplicitly re-scoped after lead triage.\n"),
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
+
+    let status_rebased = json_stdout(repo.arc(&repo.root).args(["status", &cid, "--json"]));
+    assert_eq!(
+        status_rebased["next_action"], "request_review",
+        "{status_rebased}"
+    );
+    assert_eq!(
+        status_rebased["scope_drift"]["scope_expanded"], true,
+        "{status_rebased}"
+    );
+    assert!(
+        status_rebased["scope_drift"]
+            .get("brief_advisory_triggers")
+            .is_none(),
+        "{status_rebased}"
+    );
+    let inbox_rebased = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert_eq!(
+        inbox_rebased["needs-review"][0]["next_actor"], "reviewer",
+        "{inbox_rebased}"
+    );
+
+    // (4) Approval on a growth-tripped change STILL allows integration unchanged.
+    git(&repo.root, &["checkout", "master"]);
+    let cid2 = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "growth-approved",
+        "--no-worktree",
+    ])));
+    repo.commit(&repo.root, "work.txt", &ten_lines, "feat: v1");
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid2]));
+    stdout(repo.arc(&repo.root).env("ARC_ACTOR", "reviewer").args([
+        "review",
+        &cid2,
+        "--verdict",
+        "changes-requested",
+        "--cause",
+        "executor",
+    ]));
+    repo.commit(&repo.root, "work.txt", &forty_lines, "fix: expand");
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid2]));
+    let st_before = json_stdout(repo.arc(&repo.root).args(["status", &cid2, "--json"]));
+    assert_eq!(
+        st_before["next_action"], "triage_scope_growth",
+        "{st_before}"
+    );
+
+    // Independent approval clears readiness and integrates without being blocked by scope drift.
+    stdout(repo.arc(&repo.root).env("ARC_ACTOR", "reviewer").args([
+        "review",
+        &cid2,
+        "--verdict",
+        "approved",
+    ]));
+    let st_approved = json_stdout(repo.arc(&repo.root).args(["status", &cid2, "--json"]));
+    assert_eq!(st_approved["next_action"], "integrate", "{st_approved}");
+    assert_eq!(st_approved["integrate_ready"], true, "{st_approved}");
+    repo.arc(&repo.root)
+        .args(["check", &cid2])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &cid2])
+        .assert()
+        .success();
+}

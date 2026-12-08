@@ -4248,8 +4248,16 @@ SCOPE-DRIFT TELEMETRY
   path expansion, or when an opt-in `[policy]` advisory threshold trips
   (`scope_growth_advisory_factor`, `scope_growth_advisory_lines`,
   `scope_new_files_advisory`, emitting `scope-growth` advisory; see `arc guide
-  files`). `arc catchup` derives `scope-expanded` strictly from recorded
-  footprints and ledger events without spawning per-change Git diffs.
+  files`). When an advisory threshold trips relative to the earliest eligible
+  `changes-requested` patchset under the latest patchset's current brief
+  (`brief_advisory_triggers`), `arc status` routes non-approved open work to
+  `next_action = triage_scope_growth` (with empty `review_options`) and `arc
+  inbox` routes `needs-review` and `changes-requested` rows to `lead` rather
+  than `reviewer` or `implementer`; recording a new brief version and snapshot
+  re-bases routing while `change_anchor` and `scope-expanded` remain cumulative.
+  Scope-growth routing never blocks integration authorization. `arc catchup`
+  derives `scope-expanded` strictly from recorded footprints and ledger events
+  without spawning per-change Git diffs.
 
 IDENTICAL REPLAY
   `arc rebase` can carry a local approval through an identical replay, including

@@ -121,9 +121,25 @@ pub struct ScopeDrift {
     /// advisory threshold tripped.
     #[serde(default, skip_serializing_if = "is_false")]
     pub scope_expanded: bool,
-    /// Advisory messages for each `[policy]` scope-growth threshold tripped.
+    /// Advisory messages for each `[policy]` scope-growth threshold tripped
+    /// against `change_anchor` (cumulative across the change).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub advisory_triggers: Vec<String>,
+    /// Advisory messages for each `[policy]` scope-growth threshold tripped
+    /// against the earliest eligible `changes-requested` patchset under the
+    /// latest patchset's bound brief (unfiltered by `change_anchor`). Used for
+    /// read-side lead routing so recording a new brief version re-bases
+    /// routing while `change_anchor` and `scope_expanded` stay cumulative.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub brief_advisory_triggers: Vec<String>,
+}
+
+impl ScopeDrift {
+    /// True when at least one declared `[policy]` scope-growth advisory
+    /// threshold has tripped under the latest patchset's current brief.
+    pub fn routing_growth_tripped(&self) -> bool {
+        !self.brief_advisory_triggers.is_empty()
+    }
 }
 
 /// Patchset IDs on `state` carrying at least one eligible `changes-requested`
@@ -293,7 +309,8 @@ pub fn derive(
         Some(build_anchor_drift(anchor_ps, &baseline, &latest_fp, policy))
     });
 
-    let brief_anchor = earliest_eligible_cr_patchset_for_brief(state, &latest.brief_ref)
+    let current_brief_anchor_ps = earliest_eligible_cr_patchset_for_brief(state, &latest.brief_ref);
+    let brief_anchor = current_brief_anchor_ps
         .filter(|brief_ps| change_anchor_ps.is_none_or(|change_ps| change_ps.id != brief_ps.id))
         .and_then(|brief_ps| {
             let baseline = resolve_footprint(brief_ps, lookup)?;
@@ -304,6 +321,17 @@ pub fn derive(
         .as_ref()
         .map(|anchor| evaluate_advisory_triggers(anchor, policy))
         .unwrap_or_default();
+
+    let brief_advisory_triggers = match (current_brief_anchor_ps, change_anchor_ps) {
+        (Some(brief_ps), Some(change_ps)) if brief_ps.id == change_ps.id => {
+            advisory_triggers.clone()
+        }
+        (Some(_), _) => brief_anchor
+            .as_ref()
+            .map(|anchor| evaluate_advisory_triggers(anchor, policy))
+            .unwrap_or_default(),
+        (None, _) => Vec::new(),
+    };
 
     let brief_expanded =
         change_anchor_ps
@@ -323,6 +351,7 @@ pub fn derive(
         brief_anchor,
         scope_expanded,
         advisory_triggers,
+        brief_advisory_triggers,
     })
 }
 
@@ -729,5 +758,75 @@ mod tests {
             FootprintLookup::RecordedOnly
         )
         .is_none());
+    }
+
+    #[test]
+    fn brief_advisory_triggers_clear_on_new_brief_while_cumulative_scope_expanded_persists() {
+        let mut policy = PolicyFile::default();
+        policy.policy.scope_growth_advisory_factor = Some(2.0);
+        policy.policy.scope_growth_advisory_lines = Some(10);
+
+        let mut events = vec![
+            open_event(),
+            brief_event("b-1", 1),
+            patchset_event("p-1", 2, "ps-01", Some("b-1"), Some(fp(10, 0, &["a.rs"]))),
+            cr_event("v-1", 3, "ps-01"),
+            patchset_event(
+                "p-2",
+                4,
+                "ps-02",
+                Some("b-1"),
+                Some(fp(30, 0, &["a.rs", "b.rs"])),
+            ),
+        ];
+        let tripped = derive(
+            &reduce(&events).unwrap(),
+            &policy,
+            FootprintLookup::RecordedOnly,
+        )
+        .unwrap();
+        assert!(tripped.routing_growth_tripped());
+        assert_eq!(tripped.brief_advisory_triggers.len(), 1);
+        assert!(tripped.scope_expanded);
+
+        // Recording a new brief version and snapshotting re-bases routing
+        // (`brief_advisory_triggers` clears) while cumulative `scope_expanded`
+        // and `advisory_triggers` stay visible.
+        events.push(brief_event("b-2", 5));
+        events.push(patchset_event(
+            "p-3",
+            6,
+            "ps-03",
+            Some("b-2"),
+            Some(fp(30, 0, &["a.rs", "b.rs"])),
+        ));
+        let rebased = derive(
+            &reduce(&events).unwrap(),
+            &policy,
+            FootprintLookup::RecordedOnly,
+        )
+        .unwrap();
+        assert!(!rebased.routing_growth_tripped());
+        assert!(rebased.brief_advisory_triggers.is_empty());
+        assert!(rebased.scope_expanded);
+        assert_eq!(rebased.advisory_triggers.len(), 1);
+
+        // A new CR under brief v2 followed by 2x growth re-trips routing.
+        events.push(cr_event("v-2", 7, "ps-03"));
+        events.push(patchset_event(
+            "p-4",
+            8,
+            "ps-04",
+            Some("b-2"),
+            Some(fp(70, 0, &["a.rs", "b.rs", "c.rs"])),
+        ));
+        let retripped = derive(
+            &reduce(&events).unwrap(),
+            &policy,
+            FootprintLookup::RecordedOnly,
+        )
+        .unwrap();
+        assert!(retripped.routing_growth_tripped());
+        assert_eq!(retripped.brief_advisory_triggers.len(), 1);
     }
 }

@@ -1,10 +1,17 @@
 [policy]
 forbid_self_approval = true
+# Route post-review expansion to lead triage before another automated round.
+scope_growth_advisory_factor = 2.0
+scope_growth_advisory_lines = 400
 # OpenAI and Anthropic are the only accessible frontier labs for this election.
 # The operator elects Sol 6.1 xhigh to break mixed-lab review ties.
 tiebreak_reviewers = [
   { model = "gpt-6.1-sol#xhigh", since = "2026-11-04T00:00:00Z" },
 ]
+
+[review]
+# Repo-wide cap on review-repair rounds; per-change or plan blocks may override.
+rounds = 2
 
 [provenance]
 git_identity = "shared"
