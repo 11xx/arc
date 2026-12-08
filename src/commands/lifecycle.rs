@@ -856,9 +856,6 @@ pub fn set_review_rounds(
 ) -> Result<()> {
     let store = ctx.store()?;
     let (change_id, _transition, state) = locked_state(&store, reference)?;
-    if state.is_closed() {
-        bail!("cannot set review-rounds on closed change {change_id}");
-    }
     let (count, unlimited) = match rounds {
         crate::model::ReviewRoundsArg::Count(n) => (Some(n), false),
         crate::model::ReviewRoundsArg::Unlimited => (None, true),
@@ -866,15 +863,13 @@ pub fn set_review_rounds(
     let reason = reason
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty());
-    let mut event = ctx.event(
-        &store,
-        &change_id,
-        Payload::ReviewRoundsSet {
-            rounds: count,
-            unlimited,
-            reason,
-        },
-    )?;
+    let payload = Payload::ReviewRoundsSet {
+        rounds: count,
+        unlimited,
+        reason,
+    };
+    ensure_append_allowed(&state, &payload)?;
+    let mut event = ctx.event(&store, &change_id, payload)?;
     store.append_local_event(&mut event)?;
     println!("review-rounds: {rounds}");
     println!("event: {}", event.event_id);

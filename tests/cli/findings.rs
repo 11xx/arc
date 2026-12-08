@@ -4588,7 +4588,8 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
     repo.arc(&repo.root)
         .args(["review-rounds", &cid, "5"])
         .assert()
-        .failure();
+        .failure()
+        .stderr(predicates::str::contains("open-only"));
 
     // (b) Repo declaring `[review] rounds = 1`: `begin --review-rounds unlimited` lifts both
     // the repo cap and the built-in 2-round brake; normal opening + mid-change `review-rounds 3`

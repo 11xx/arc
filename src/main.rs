@@ -9898,6 +9898,7 @@ mod tests {
             "take",
             "metadata",
             "iterating",
+            "review-rounds",
             "import",
             "claim",
             "release-claim",
