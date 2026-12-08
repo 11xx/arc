@@ -389,19 +389,27 @@ impl Inbox {
             classified = true;
         } else {
             // A reviewer assignment exists to produce an approval. When the
-            // report is already ready under an in-force waiver, assigning a
-            // reviewer would route the same change into two buckets — one
-            // asking for a review nobody needs and one asking for the merge
-            // that is next. The pending obligation stays visible through the
-            // status approval_waived_by_debt flag and the debt row, which
-            // absorb_debt records whether or not this change is still open.
-            let ready_under_waiver = report.integrate_ready() && report.approval_waived_by_debt;
-            if needs_review(state) && !ready_under_waiver {
+            // report is already ready under an in-force waiver or a qualifying
+            // final-round review, assigning a reviewer would route the same
+            // change into two buckets — one asking for a review nobody needs
+            // and one asking for the merge that is next. Pending debt
+            // obligations stay visible through the status flags and the debt
+            // row. At or past a declared `[review] rounds` limit, routing also
+            // hands unresolved or disqualified work to the lead rather than
+            // dispatching another automated review or repair loop.
+            let ready_without_review = report.integrate_ready()
+                && (report.approval_waived_by_debt || report.reviewed_with_findings.is_some());
+            let round_limit_to_lead =
+                report.at_review_round_limit() || report.reviewed_with_findings.is_some();
+            if needs_review(state) && !ready_without_review {
                 let actor = if state.latest_patchset().is_none() {
                     "implementer"
-                } else if report.next_action == "declare_debt" {
-                    // The debt choice is the lead's: it records a judgment
-                    // about coverage, which is exactly the role boundary.
+                } else if round_limit_to_lead
+                    || report.next_action == "declare_debt"
+                    || report.next_action == "triage_round_limit"
+                {
+                    // Debt declarations and round-limit decisions belong to the
+                    // lead, not an automated reviewer dispatch.
                     "lead"
                 } else {
                     "reviewer"
@@ -410,7 +418,12 @@ impl Inbox {
                 classified = true;
             }
             if changes_requested(state) {
-                self.changes_requested.push(row("implementer"));
+                let actor = if report.at_review_round_limit() {
+                    "lead"
+                } else {
+                    "implementer"
+                };
+                self.changes_requested.push(row(actor));
                 classified = true;
             }
             if report.integrate_ready() {

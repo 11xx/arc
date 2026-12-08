@@ -2274,6 +2274,10 @@ impl Serialize for Readiness {
 pub struct StatusReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_rounds: Option<u32>,
+    /// Distinct patchsets with an eligible change request when `review_rounds`
+    /// is in force on an open change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_rounds_completed: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub final_round_max_lines: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3319,6 +3323,23 @@ enum ReviewedWithFindingsOutcome {
     Inapplicable,
 }
 
+fn eligible_cr_rounds(
+    state: &ChangeState,
+    independent: &impl Fn(&crate::state::VerdictEntry) -> bool,
+) -> u32 {
+    state
+        .verdicts
+        .iter()
+        .filter(|entry| {
+            entry.verdict == Verdict::ChangesRequested
+                && state.review_eligible(&entry.event_id, &entry.origin_replica_id)
+                && independent(entry)
+        })
+        .map(|entry| &entry.patchset_id)
+        .collect::<BTreeSet<_>>()
+        .len() as u32
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reviewed_with_findings(
     state: &ChangeState,
@@ -3331,7 +3352,7 @@ fn reviewed_with_findings(
     resolutions: &BTreeMap<String, ResolutionCommitStatus>,
     open_blocking: &[String],
     external: &[crate::state::ExternalVerdictEntry],
-    independent: impl Fn(&crate::state::VerdictEntry) -> bool,
+    independent: &impl Fn(&crate::state::VerdictEntry) -> bool,
 ) -> ReviewedWithFindingsOutcome {
     use crate::model::{DispositionStatus, ReviewedFinding, ReviewedWithFindings};
 
@@ -3353,17 +3374,7 @@ fn reviewed_with_findings(
     {
         return ReviewedWithFindingsOutcome::Inapplicable;
     }
-    let rounds = state
-        .verdicts
-        .iter()
-        .filter(|entry| {
-            entry.verdict == Verdict::ChangesRequested
-                && state.review_eligible(&entry.event_id, &entry.origin_replica_id)
-                && independent(entry)
-        })
-        .map(|entry| &entry.patchset_id)
-        .collect::<BTreeSet<_>>()
-        .len() as u32;
+    let rounds = eligible_cr_rounds(state, independent);
     if rounds < limit
         || latest.approved_head != latest.head
         || reviewed.approved_head != reviewed.head
@@ -3873,6 +3884,32 @@ fn build_report(
         let edited: BTreeSet<_> = edit.iter().map(|entry| &entry.path).collect();
         drift.iter().all(|entry| !edited.contains(&entry.path))
     };
+    let verdict_is_independent = |entry: &crate::state::VerdictEntry| {
+        if !danger.requires_independent_review(policy) {
+            return true;
+        }
+        state
+            .patchsets
+            .iter()
+            .find(|patchset| patchset.id == entry.patchset_id)
+            .is_some_and(|patchset| {
+                approval::self_approval_rejection(
+                    patchset,
+                    entry.effective_author(),
+                    entry.author_assumed(),
+                    &entry.judged_models(),
+                    implementers.get(&patchset.id).map_or(&[], Vec::as_slice),
+                    state.verdict_tiebreak(entry).is_some(),
+                )
+                .is_none()
+            })
+    };
+    let review_rounds_completed = review_rounds
+        .filter(|_| !state.is_closed())
+        .map(|_| eligible_cr_rounds(state, &verdict_is_independent));
+    let at_review_round_limit = review_rounds
+        .zip(review_rounds_completed)
+        .is_some_and(|(limit, completed)| completed >= limit);
     let (reviewed_with_findings, reviewed_with_findings_disqualification) = if state.is_closed() {
         (
             state.closure.as_ref().and_then(|closure| {
@@ -3898,26 +3935,6 @@ fn build_report(
             .zip(latest_patchset.as_ref())
             .zip(state.latest_verdict())
             .map(|((limit, latest), verdict)| {
-                let independent = |entry: &crate::state::VerdictEntry| {
-                    if !danger.requires_independent_review(policy) {
-                        return true;
-                    }
-                    state
-                        .patchsets
-                        .iter()
-                        .find(|patchset| patchset.id == entry.patchset_id)
-                        .is_some_and(|patchset| {
-                            approval::self_approval_rejection(
-                                patchset,
-                                entry.effective_author(),
-                                entry.author_assumed(),
-                                &entry.judged_models(),
-                                implementers.get(&patchset.id).map_or(&[], Vec::as_slice),
-                                state.verdict_tiebreak(entry).is_some(),
-                            )
-                            .is_none()
-                        })
-                };
                 reviewed_with_findings(
                     state,
                     policy,
@@ -3929,7 +3946,7 @@ fn build_report(
                     &resolution_statuses,
                     &open_blocking,
                     &eligible_external,
-                    independent,
+                    &verdict_is_independent,
                 )
             }) {
             Some(ReviewedWithFindingsOutcome::Qualified(review)) => (Some(review), None),
@@ -4670,6 +4687,12 @@ fn build_report(
             // readiness this same report computes. The debt record and the
             // approval_waived_by_debt flag still say what authorized this.
             "integrate".into()
+        } else if at_review_round_limit {
+            // At or past the declared `[review] rounds` limit without a
+            // qualifying final-round integration: the lead decides between the
+            // disqualification exits or an explicit extra review pass rather
+            // than an automated coordinator dispatching round N+1.
+            "triage_round_limit".into()
         } else if danger.requires_independent_review(policy) {
             // Policy requires an independent verdict; debt is not an option the
             // lead may take from guidance alone, and unknown danger stays
@@ -4708,6 +4731,7 @@ fn build_report(
     let review_options: Vec<&'static str> = if higher_priority_work
         || state.iterating
         || approval_satisfied
+        || at_review_round_limit
         || local_verdict_refuses_this_head
         || external_refuses_this_head
         || approval_rejection_reason.is_some()
@@ -4752,6 +4776,7 @@ fn build_report(
         .map(|(_, verdict)| verdict.event_id.clone());
     Ok(StatusReport {
         review_rounds,
+        review_rounds_completed,
         final_round_max_lines,
         reviewed_with_findings,
         replayed_approval,
@@ -5303,6 +5328,15 @@ impl StatusReport {
     /// True exactly when the change carries no blocker.
     pub fn integrate_ready(&self) -> bool {
         self.readiness.ready()
+    }
+
+    /// True when a `[review] rounds` limit is in force on an open change and
+    /// at least that many distinct patchsets received an eligible change
+    /// request.
+    pub fn at_review_round_limit(&self) -> bool {
+        self.review_rounds
+            .zip(self.review_rounds_completed)
+            .is_some_and(|(limit, completed)| completed >= limit)
     }
 }
 

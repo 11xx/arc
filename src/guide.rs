@@ -4173,7 +4173,12 @@ FINAL REVIEW ROUND
   guarded by brief exclusions and `[danger]`, failing closed on Git error). When
   disqualified, the `review-round-limit` advisory names the disqualifying paths
   or line count and limit and both exits: revert or shrink the edit or defer
-  the finding to a live home, or take an ordinary review pass. An unrelated
+  the finding to a live home, or take an ordinary review pass. At or past the
+  declared round limit, `arc status` reports `review_rounds_completed` (and
+  `next_action = triage_round_limit` when disqualified without another blocker)
+  and `arc inbox` suppresses `needs-review` once `reviewed_with_findings` is
+  integrate-ready or routes remaining `needs-review` and `changes-requested`
+  rows to `lead` rather than `reviewer` or `implementer`. An unrelated
   commit, a contested judgment, an external refusal and other integration
   blockers still require action. The request retains its verdict. The
   integration basis records the review and triage, and integration derives

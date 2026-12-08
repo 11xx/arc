@@ -4203,3 +4203,194 @@ fn final_round_max_lines_counts_binary_as_zero_and_keeps_danger_guard() {
         .unwrap();
     assert!(adv.contains("danger/blob.bin"), "{adv}");
 }
+
+/// Claim: under `[review] rounds = 1`, once the round limit is reached, `arc inbox`
+/// suppresses `needs-review` when `reviewed_with_findings` is integrate-ready and
+/// routes remaining `needs-review` and `changes-requested` rows to `lead` (never
+/// `reviewer` or `implementer`), while undeclared repos keep ordinary routing.
+#[test]
+fn inbox_and_status_route_round_limited_changes_to_lead() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/policy.toml"),
+        "[policy]\nforbid_self_approval = true\n\n[review]\nrounds = 1\nfinal_round_max_lines = 4\n\n[danger]\npaths = [\"work.txt\"]\n",
+    )
+    .unwrap();
+    fs::write(repo.root.join("work.txt"), "seed\n").unwrap();
+    git(&repo.root, &["add", ".arc/policy.toml", "work.txt"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "chore: seed round routing policy"],
+    );
+
+    let cid = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "round-cap-inbox",
+        "--no-worktree",
+    ])));
+    repo.commit(&repo.root, "work.txt", "v1\n", "feat: initial change");
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
+
+    // Before any CR: ordinary reviewer routing applies.
+    let inbox_before = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let nr_before = inbox_before["needs-review"].as_array().unwrap();
+    assert_eq!(nr_before.len(), 1, "{inbox_before}");
+    assert_eq!(nr_before[0]["next_actor"], "reviewer", "{inbox_before}");
+
+    // Round 1 eligible independent CR -> at round limit!
+    let rev = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &cid,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Fix v1","severity":"major","blocking":true}]"#),
+    );
+    let finding = rev
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+
+    // (a) CR at round limit routes `changes-requested` to `lead`, not `implementer`.
+    let status_cr = json_stdout(repo.arc(&repo.root).args(["status", &cid, "--json"]));
+    assert_eq!(status_cr["review_rounds"], 1, "{status_cr}");
+    assert_eq!(status_cr["review_rounds_completed"], 1, "{status_cr}");
+    let inbox_cr = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let cr_rows = inbox_cr["changes-requested"].as_array().unwrap();
+    assert_eq!(cr_rows.len(), 1, "{inbox_cr}");
+    assert_eq!(cr_rows[0]["next_actor"], "lead", "{inbox_cr}");
+    assert!(
+        inbox_cr["needs-review"].as_array().unwrap().is_empty(),
+        "{inbox_cr}"
+    );
+
+    // (b) Bounded repair snapshot qualifies for `reviewed_with_findings` ->
+    // `ready-to-integrate` (`lead`) ONLY, zero `needs-review` / `reviewer` rows.
+    repo.commit(&repo.root, "work.txt", "v2\n", "fix: bounded repair");
+    stdout(repo.arc(&repo.root).args([
+        "resolve", &cid, finding, "--status", "resolved", "--commit", "HEAD",
+    ]));
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
+
+    let status_ok = json_stdout(repo.arc(&repo.root).args(["status", &cid, "--json"]));
+    assert_eq!(status_ok["next_action"], "integrate", "{status_ok}");
+    assert!(
+        !status_ok["reviewed_with_findings"].is_null(),
+        "{status_ok}"
+    );
+    let inbox_ok = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert!(
+        inbox_ok["needs-review"].as_array().unwrap().is_empty(),
+        "qualified final-round change must not ask for another review: {inbox_ok}"
+    );
+    let ready_rows = inbox_ok["ready-to-integrate"].as_array().unwrap();
+    assert_eq!(ready_rows.len(), 1, "{inbox_ok}");
+    assert_eq!(ready_rows[0]["next_actor"], "lead", "{inbox_ok}");
+
+    // (c) Disqualified repair (exceeds `final_round_max_lines = 4`) ->
+    // status sets `triage_round_limit` with empty `review_options`, and inbox
+    // routes `needs-review` to `lead` (never `reviewer`).
+    repo.commit(
+        &repo.root,
+        "work.txt",
+        "v2\nline1\nline2\nline3\nline4\nline5\n",
+        "fix: oversized repair",
+    );
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
+
+    let status_disq = json_stdout(repo.arc(&repo.root).args(["status", &cid, "--json"]));
+    assert!(
+        status_disq["reviewed_with_findings"].is_null(),
+        "{status_disq}"
+    );
+    assert_eq!(
+        status_disq["next_action"], "triage_round_limit",
+        "{status_disq}"
+    );
+    assert!(
+        status_disq["review_options"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{status_disq}"
+    );
+    let inbox_disq = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let nr_disq = inbox_disq["needs-review"].as_array().unwrap();
+    assert_eq!(nr_disq.len(), 1, "{inbox_disq}");
+    assert_eq!(nr_disq[0]["next_actor"], "lead", "{inbox_disq}");
+    assert!(
+        inbox_disq["ready-to-integrate"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{inbox_disq}"
+    );
+
+    // (d) Undeclared repo (no `[review] rounds`) keeps ordinary `implementer` / `reviewer` routing.
+    let plain = Repo::new();
+    fs::create_dir_all(plain.root.join(".arc")).unwrap();
+    fs::write(
+        plain.root.join(".arc/policy.toml"),
+        "[policy]\nforbid_self_approval = true\n\n[danger]\npaths = [\"work.txt\"]\n",
+    )
+    .unwrap();
+    fs::write(plain.root.join("work.txt"), "seed\n").unwrap();
+    git(&plain.root, &["add", ".arc/policy.toml", "work.txt"]);
+    git(&plain.root, &["commit", "-m", "chore: seed plain danger"]);
+
+    let plain_cid = opened_change_id(&stdout(plain.arc(&plain.root).args([
+        "begin",
+        "plain-routing",
+        "--no-worktree",
+    ])));
+    plain.commit(&plain.root, "work.txt", "v1\n", "feat: v1");
+    stdout(plain.arc(&plain.root).args(["snapshot", &plain_cid]));
+    let plain_rev = stdout(
+        plain
+            .arc(&plain.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &plain_cid,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Fix","severity":"major","blocking":true}]"#),
+    );
+    let plain_finding = plain_rev
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+    let plain_inbox_cr = json_stdout(plain.arc(&plain.root).args(["inbox", "--json"]));
+    assert_eq!(
+        plain_inbox_cr["changes-requested"][0]["next_actor"], "implementer",
+        "{plain_inbox_cr}"
+    );
+    plain.commit(&plain.root, "work.txt", "v2\n", "fix: v2");
+    stdout(plain.arc(&plain.root).args([
+        "resolve",
+        &plain_cid,
+        plain_finding,
+        "--status",
+        "resolved",
+        "--commit",
+        "HEAD",
+    ]));
+    stdout(plain.arc(&plain.root).args(["snapshot", &plain_cid]));
+    let plain_inbox_nr = json_stdout(plain.arc(&plain.root).args(["inbox", "--json"]));
+    assert_eq!(
+        plain_inbox_nr["needs-review"][0]["next_actor"], "reviewer",
+        "{plain_inbox_nr}"
+    );
+}
