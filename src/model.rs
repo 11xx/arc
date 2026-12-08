@@ -36,6 +36,41 @@ impl std::fmt::Display for OperationFailure {
 }
 impl std::error::Error for OperationFailure {}
 
+/// One-off review-round limit accepted on the CLI (`--review-rounds` and
+/// `arc review-rounds`): either a positive round count (`1`, `2`, ...) or
+/// `unlimited` to lift the built-in routing brake and any policy round cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewRoundsArg {
+    Count(std::num::NonZeroU32),
+    Unlimited,
+}
+
+impl std::fmt::Display for ReviewRoundsArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Count(n) => write!(f, "{n}"),
+            Self::Unlimited => f.write_str("unlimited"),
+        }
+    }
+}
+
+impl std::str::FromStr for ReviewRoundsArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed == "unlimited" {
+            return Ok(Self::Unlimited);
+        }
+        trimmed
+            .parse::<std::num::NonZeroU32>()
+            .map(Self::Count)
+            .map_err(|_| {
+                format!("invalid review rounds `{raw}`: expected a positive integer or `unlimited`")
+            })
+    }
+}
+
 /// The envelope version emitted by ordinary events.
 pub const SCHEMA_VERSION: u32 = 7;
 
@@ -1511,6 +1546,10 @@ pub enum Payload {
         /// milestone(s) at `begin --item`. Additive: absent when none applied.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         review_rounds: Option<std::num::NonZeroU32>,
+        /// True when `begin --review-rounds unlimited` explicitly lifted the
+        /// built-in routing loop brake and any policy round cap.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        review_rounds_unlimited: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         milestone_review_rounds: Option<std::num::NonZeroU32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1909,6 +1948,17 @@ pub enum Payload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
         debt_event_id: String,
+    },
+    /// One-off mid-change override of the effective review-round limit for this
+    /// change, recorded without modifying repository configuration.
+    #[serde(rename = "review-rounds-set")]
+    ReviewRoundsSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rounds: Option<std::num::NonZeroU32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unlimited: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Dirty-tree evidence allowed to count, for one revision.
     ///
@@ -3514,6 +3564,7 @@ pub fn append_permission(payload: &Payload) -> AppendPermission {
     match payload {
         Payload::ChangeCheckoutBound { .. }
         | Payload::MetadataUpdated { .. }
+        | Payload::ReviewRoundsSet { .. }
         | Payload::BriefRecorded { .. }
         | Payload::ChangeRolesAsserted { .. }
         | Payload::PatchsetAdded { .. }

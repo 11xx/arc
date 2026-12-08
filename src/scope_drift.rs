@@ -452,6 +452,7 @@ mod tests {
                 inherited_brief_scaffold: None,
                 inherited_must_read: Vec::new(),
                 review_rounds: None,
+                review_rounds_unlimited: false,
                 milestone_review_rounds: None,
                 final_round_max_lines: None,
                 milestone_final_round_max_lines: None,

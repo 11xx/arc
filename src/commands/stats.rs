@@ -3381,6 +3381,7 @@ mod tests {
                 Payload::ChangeOpened {
                     milestone_review_rounds: None,
                     review_rounds: None,
+                    review_rounds_unlimited: false,
                     final_round_max_lines: None,
                     milestone_final_round_max_lines: None,
                     dangerous: false,
@@ -3751,6 +3752,7 @@ mod tests {
             Payload::ChangeOpened {
                 milestone_review_rounds: None,
                 review_rounds: None,
+                review_rounds_unlimited: false,
                 final_round_max_lines: None,
                 milestone_final_round_max_lines: None,
                 dangerous: false,

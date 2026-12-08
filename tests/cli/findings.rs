@@ -4394,3 +4394,326 @@ fn inbox_and_status_route_round_limited_changes_to_lead() {
         "{plain_inbox_nr}"
     );
 }
+
+/// Claim: undeclared repositories default to a 2-round read-side routing loop
+/// brake (`routing_review_rounds = 2`) without enabling `reviewed_with_findings`
+/// integration authorization; one-off `arc review-rounds <change> <N|unlimited>`
+/// (lead-only) and `arc begin --review-rounds unlimited` override the brake
+/// without editing config files.
+#[test]
+fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/policy.toml"),
+        "[policy]\nforbid_self_approval = true\n\n[danger]\npaths = [\"work.txt\"]\n",
+    )
+    .unwrap();
+    fs::write(repo.root.join("work.txt"), "seed\n").unwrap();
+    git(&repo.root, &["add", ".arc/policy.toml", "work.txt"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "chore: seed undeclared rounds policy"],
+    );
+
+    let cid = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "default-brake",
+        "--no-worktree",
+    ])));
+    repo.commit(&repo.root, "work.txt", "v1\n", "feat: v1");
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
+
+    // Round 1 CR: below the built-in 2-round routing brake -> normal implementer/reviewer routing.
+    let r1 = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &cid,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Fix 1","severity":"major","blocking":true}]"#),
+    );
+    let f1 = r1
+        .lines()
+        .find_map(|l| l.strip_prefix("finding: "))
+        .unwrap();
+    let st_r1 = json_stdout(repo.arc(&repo.root).args(["status", &cid, "--json"]));
+    assert!(st_r1.get("review_rounds").is_none(), "{st_r1}");
+    assert_eq!(st_r1["routing_review_rounds"], 2, "{st_r1}");
+    assert_eq!(st_r1["review_rounds_completed"], 1, "{st_r1}");
+    let in_r1 = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert_eq!(
+        in_r1["changes-requested"][0]["next_actor"], "implementer",
+        "{in_r1}"
+    );
+
+    repo.commit(&repo.root, "work.txt", "v2\n", "fix: r1");
+    stdout(repo.arc(&repo.root).args([
+        "resolve", &cid, f1, "--status", "resolved", "--commit", "HEAD",
+    ]));
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
+    let in_r1_fix = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert_eq!(
+        in_r1_fix["needs-review"][0]["next_actor"], "reviewer",
+        "{in_r1_fix}"
+    );
+
+    // Round 2 CR: hits built-in 2-round brake -> routes to lead, never loosens integrate!
+    let r2 = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &cid,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Fix 2","severity":"major","blocking":true}]"#),
+    );
+    let f2 = r2
+        .lines()
+        .find_map(|l| l.strip_prefix("finding: "))
+        .unwrap();
+    let in_r2_cr = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert_eq!(
+        in_r2_cr["changes-requested"][0]["next_actor"], "lead",
+        "{in_r2_cr}"
+    );
+
+    // After repair snapshot ps-03: status reports triage_round_limit, inbox routes to lead,
+    // AND `arc check` STILL refuses (exit 3) because `reviewed_with_findings` is NOT enabled.
+    repo.commit(&repo.root, "work.txt", "v3\n", "fix: r2");
+    stdout(repo.arc(&repo.root).args([
+        "resolve", &cid, f2, "--status", "resolved", "--commit", "HEAD",
+    ]));
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
+    let st_r2 = json_stdout(repo.arc(&repo.root).args(["status", &cid, "--json"]));
+    assert!(st_r2.get("review_rounds").is_none(), "{st_r2}");
+    assert_eq!(st_r2["routing_review_rounds"], 2, "{st_r2}");
+    assert_eq!(st_r2["review_rounds_completed"], 2, "{st_r2}");
+    assert!(st_r2["reviewed_with_findings"].is_null(), "{st_r2}");
+    assert_eq!(st_r2["next_action"], "triage_round_limit", "{st_r2}");
+    assert!(
+        st_r2["review_options"].as_array().is_none_or(Vec::is_empty),
+        "{st_r2}"
+    );
+    let in_r2_fix = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert_eq!(
+        in_r2_fix["needs-review"][0]["next_actor"], "lead",
+        "{in_r2_fix}"
+    );
+    repo.arc(&repo.root).args(["check", &cid]).assert().code(3);
+
+    // Non-lead role is refused on `arc review-rounds`.
+    repo.arc(&repo.root)
+        .args(["--role", "implementer", "review-rounds", &cid, "4"])
+        .assert()
+        .failure();
+    repo.arc(&repo.root)
+        .args(["--role", "reviewer", "review-rounds", &cid, "4"])
+        .assert()
+        .failure();
+
+    // Lead extends one-off mid-change to 4: resumes reviewer routing while keeping
+    // `review_rounds` unset (never enabling unreviewed-repair merging on an undeclared repo).
+    repo.arc(&repo.root)
+        .args([
+            "review-rounds",
+            &cid,
+            "4",
+            "--reason",
+            "extra targeted passes",
+        ])
+        .assert()
+        .success();
+    let st_ext = json_stdout(repo.arc(&repo.root).args(["status", &cid, "--json"]));
+    assert!(st_ext.get("review_rounds").is_none(), "{st_ext}");
+    assert_eq!(st_ext["routing_review_rounds"], 4, "{st_ext}");
+    assert_eq!(st_ext["next_action"], "request_review", "{st_ext}");
+    let in_ext = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert_eq!(
+        in_ext["needs-review"][0]["next_actor"], "reviewer",
+        "{in_ext}"
+    );
+
+    // Mid-change `unlimited` lifts the routing cap completely.
+    repo.arc(&repo.root)
+        .args([
+            "review-rounds",
+            &cid,
+            "unlimited",
+            "--reason",
+            "operator request",
+        ])
+        .assert()
+        .success();
+    let st_unlim = json_stdout(repo.arc(&repo.root).args(["status", &cid, "--json"]));
+    assert!(
+        st_unlim.get("routing_review_rounds").is_none(),
+        "{st_unlim}"
+    );
+    assert_eq!(st_unlim["next_action"], "request_review", "{st_unlim}");
+
+    // Breaking after repair snapshot ps-03 with explicit review debt ships cleanly.
+    repo.arc(&repo.root)
+        .args([
+            "debt",
+            &cid,
+            "--reason",
+            "stop after 2 rounds, audit ps-03 later",
+        ])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["check", &cid])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &cid])
+        .assert()
+        .success();
+
+    // Closed change refuses `arc review-rounds`.
+    repo.arc(&repo.root)
+        .args(["review-rounds", &cid, "5"])
+        .assert()
+        .failure();
+
+    // (b) Repo declaring `[review] rounds = 1`: `begin --review-rounds unlimited` lifts both
+    // the repo cap and the built-in 2-round brake; normal opening + mid-change `review-rounds 3`
+    // raises both `review_rounds` and `routing_review_rounds` to 3.
+    let declared = Repo::new();
+    fs::create_dir_all(declared.root.join(".arc")).unwrap();
+    fs::write(
+        declared.root.join(".arc/policy.toml"),
+        "[policy]\nforbid_self_approval = true\n\n[review]\nrounds = 1\n\n[danger]\npaths = [\"work.txt\"]\n",
+    )
+    .unwrap();
+    fs::write(declared.root.join("work.txt"), "seed\n").unwrap();
+    git(&declared.root, &["add", ".arc/policy.toml", "work.txt"]);
+    git(&declared.root, &["commit", "-m", "chore: seed rounds=1"]);
+
+    let u_cid = opened_change_id(&stdout(declared.arc(&declared.root).args([
+        "begin",
+        "open-unlimited",
+        "--review-rounds",
+        "unlimited",
+        "--no-worktree",
+    ])));
+    declared.commit(&declared.root, "work.txt", "u1\n", "feat: u1");
+    stdout(declared.arc(&declared.root).args(["snapshot", &u_cid]));
+    stdout(
+        declared
+            .arc(&declared.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &u_cid,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+            ]),
+    );
+    declared.commit(&declared.root, "work.txt", "u2\n", "fix: u2");
+    stdout(declared.arc(&declared.root).args(["snapshot", &u_cid]));
+    stdout(
+        declared
+            .arc(&declared.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &u_cid,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+            ]),
+    );
+    declared.commit(&declared.root, "work.txt", "u3\n", "fix: u3");
+    stdout(declared.arc(&declared.root).args(["snapshot", &u_cid]));
+    let u_st = json_stdout(
+        declared
+            .arc(&declared.root)
+            .args(["status", &u_cid, "--json"]),
+    );
+    assert!(u_st.get("review_rounds").is_none(), "{u_st}");
+    assert!(u_st.get("routing_review_rounds").is_none(), "{u_st}");
+    assert_eq!(u_st["next_action"], "request_review", "{u_st}");
+    let u_in = json_stdout(declared.arc(&declared.root).args(["inbox", "--json"]));
+    assert_eq!(u_in["needs-review"][0]["next_actor"], "reviewer", "{u_in}");
+
+    // Normal change under rounds=1 extended mid-change to 3 updates both caps to 3.
+    git(&declared.root, &["checkout", "master"]);
+    let d_cid = opened_change_id(&stdout(declared.arc(&declared.root).args([
+        "begin",
+        "extend-declared",
+        "--no-worktree",
+    ])));
+    declared.commit(&declared.root, "work.txt", "d1\n", "feat: d1");
+    stdout(declared.arc(&declared.root).args(["snapshot", &d_cid]));
+    let d_r1 = stdout(
+        declared
+            .arc(&declared.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &d_cid,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Fix d1","severity":"major","blocking":true}]"#),
+    );
+    let d_f1 = d_r1
+        .lines()
+        .find_map(|l| l.strip_prefix("finding: "))
+        .unwrap();
+    declared.commit(&declared.root, "work.txt", "d2\n", "fix: d2");
+    stdout(declared.arc(&declared.root).args([
+        "resolve", &d_cid, d_f1, "--status", "resolved", "--commit", "HEAD",
+    ]));
+    stdout(declared.arc(&declared.root).args(["snapshot", &d_cid]));
+    let d_before = json_stdout(
+        declared
+            .arc(&declared.root)
+            .args(["status", &d_cid, "--json"]),
+    );
+    assert_eq!(d_before["review_rounds"], 1, "{d_before}");
+    assert!(!d_before["reviewed_with_findings"].is_null(), "{d_before}");
+
+    declared
+        .arc(&declared.root)
+        .args([
+            "review-rounds",
+            &d_cid,
+            "3",
+            "--reason",
+            "need deeper check",
+        ])
+        .assert()
+        .success();
+    let d_after = json_stdout(
+        declared
+            .arc(&declared.root)
+            .args(["status", &d_cid, "--json"]),
+    );
+    assert_eq!(d_after["review_rounds"], 3, "{d_after}");
+    assert_eq!(d_after["routing_review_rounds"], 3, "{d_after}");
+    assert!(d_after["reviewed_with_findings"].is_null(), "{d_after}");
+    assert_eq!(d_after["next_action"], "request_review", "{d_after}");
+}

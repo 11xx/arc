@@ -116,7 +116,7 @@ pub use hooks::{
 };
 pub use lifecycle::{
     begin, blocker_status_cmd, brief, is_blocked, iterating, list, metadata, query, read_metadata,
-    show_selection, status_cmd,
+    set_review_rounds, show_selection, status_cmd,
 };
 pub(crate) use lifecycle::{print_projected, status_output};
 pub use messaging::{catchup, inbox, message, messages};
@@ -1777,6 +1777,8 @@ mod tests {
             milestone_review_rounds: None,
             review_round_origin: Default::default(),
             review_rounds: None,
+            review_rounds_unlimited: false,
+            review_rounds_override: None,
             final_round_max_lines: None,
             milestone_final_round_max_lines: None,
             budget_raises: Vec::new(),

@@ -4161,8 +4161,17 @@ FINAL REVIEW ROUND
   patchset's brief, the matching local milestone default captured at opening,
   and the repository policy; imported openings and briefs require `Role::Waiver`
   to override destination policy. Without a declaration the ordinary review
-  route applies. Arc counts distinct patchsets with eligible change requests. A
-  later verdict can still supersede a request.
+  route applies for integration authorization (`reviewed_with_findings` stays
+  opt-in), while `arc status` and `arc inbox` apply a built-in 2-round
+  read-side routing loop brake (`routing_review_rounds = 2`) that hands open
+  changes to `lead` after two distinct change-request patchsets rather than
+  auto-dispatching another reviewer or implementer round. Override any cap
+  for one change without editing config files via `arc begin --review-rounds
+  <N|unlimited>` or mid-change via `arc review-rounds <change> <N|unlimited>
+  [--reason TEXT]` (lead-only; requires `Role::Waiver` on import; on undeclared
+  repositories setting a count mid-change extends only the routing brake and
+  never enables `reviewed_with_findings`). Arc counts distinct patchsets with
+  eligible change requests. A later verdict can still supersede a request.
 
   Optional `[review] final_round_max_lines = N` (positive integer, no default,
   no new-file cap; layered minimum-wins across project and operator policy)

@@ -3764,22 +3764,32 @@ fn payload_uses_final_round_max_lines(payload: &Payload) -> bool {
         Payload::ChangeOpened {
             final_round_max_lines,
             milestone_final_round_max_lines,
+            review_rounds_unlimited,
             ..
-        } => final_round_max_lines.is_some() || milestone_final_round_max_lines.is_some(),
+        } => {
+            final_round_max_lines.is_some()
+                || milestone_final_round_max_lines.is_some()
+                || *review_rounds_unlimited
+        }
         Payload::BriefRecorded { plan_source, .. } => plan_source
             .as_ref()
             .is_some_and(|plan| plan.final_round_max_lines.is_some()),
+        Payload::ReviewRoundsSet { .. } => true,
         _ => false,
     }
 }
 
 fn has_final_round_max_lines_semantics(value: &serde_json::Value) -> bool {
+    if value.get("event_type").and_then(serde_json::Value::as_str) == Some("review-rounds-set") {
+        return true;
+    }
     match value {
         serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
             (matches!(
                 key.as_str(),
                 "final_round_max_lines" | "milestone_final_round_max_lines"
             ) && !value.is_null())
+                || (key == "review_rounds_unlimited" && value == &serde_json::Value::Bool(true))
                 || has_final_round_max_lines_semantics(value)
         }),
         serde_json::Value::Array(values) => values.iter().any(has_final_round_max_lines_semantics),

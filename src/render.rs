@@ -3425,6 +3425,26 @@ pub(crate) fn event_kind_summary(payload: &Payload) -> (&'static str, String) {
                 None => format!("{} (against {})", rank.as_str(), debt_event_id),
             },
         ),
+        Payload::ReviewRoundsSet {
+            rounds,
+            unlimited,
+            reason,
+        } => (
+            "review-rounds-set",
+            {
+                let value = if *unlimited {
+                    "unlimited".to_string()
+                } else if let Some(n) = rounds {
+                    n.to_string()
+                } else {
+                    "unset".to_string()
+                };
+                match reason {
+                    Some(reason) => format!("{value}: {}", one_line(reason)),
+                    None => value,
+                }
+            },
+        ),
         Payload::AuditVerdictRecorded {
             revision,
             verdict,

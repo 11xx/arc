@@ -2270,12 +2270,24 @@ impl Serialize for Readiness {
     }
 }
 
+/// Built-in default read-side routing loop brake applied to open changes when
+/// no explicit `[review] rounds` cap or `unlimited` override is in force.
+/// Governs `status`/`inbox` lead handoff only — never enables
+/// `reviewed_with_findings` integration authorization on undeclared repos.
+pub const DEFAULT_ROUTING_REVIEW_ROUNDS: u32 = 2;
+
 #[derive(Debug, Serialize)]
 pub struct StatusReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_rounds: Option<u32>,
-    /// Distinct patchsets with an eligible change request when `review_rounds`
-    /// is in force on an open change.
+    /// Effective read-side routing loop brake for this open change: matches
+    /// explicit `review_rounds` when declared, `None` when explicitly set to
+    /// `unlimited`, and defaults to `DEFAULT_ROUTING_REVIEW_ROUNDS` (2) when
+    /// undeclared. Never alters `integrate` authorization.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_review_rounds: Option<u32>,
+    /// Distinct patchsets with an eligible change request when a round limit
+    /// or routing loop brake is in force on an open change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_rounds_completed: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3214,11 +3226,18 @@ fn waiver_fact(state: &ChangeState, event: &str, origin: &str) -> bool {
         .is_none_or(|scope| scope.permits(event, origin, crate::import_authorization::Role::Waiver))
 }
 
-fn round_limit(
+/// Resolve `(review_rounds, routing_review_rounds)`:
+/// - `review_rounds` is the explicitly declared `[review] rounds` cap that
+///   authorizes `reviewed_with_findings` integration (strictly opt-in; never
+///   synthesized in undeclared repos).
+/// - `routing_review_rounds` is the read-side routing loop brake: matches any
+///   explicit count, becomes `None` when explicitly overridden to `unlimited`,
+///   and defaults to [`DEFAULT_ROUTING_REVIEW_ROUNDS`] (2) when undeclared.
+fn round_limits(
     state: &ChangeState,
     reviewed: Option<&crate::state::Patchset>,
     policy: &PolicyFile,
-) -> Option<u32> {
+) -> (Option<u32>, Option<u32>) {
     let (event, origin) = &state.review_round_origin;
     let opening_eligible = waiver_fact(state, event, origin);
     let plan_limit = reviewed
@@ -3231,13 +3250,46 @@ fn round_limit(
         })
         .filter(|brief| waiver_fact(state, &brief.event_id, &brief.origin))
         .and_then(|brief| brief.plan_source.as_ref()?.review_rounds);
-    state
-        .review_rounds
-        .filter(|_| opening_eligible)
-        .or(plan_limit)
-        .or(state.milestone_review_rounds.filter(|_| opening_eligible))
-        .or(policy.review.rounds)
-        .map(std::num::NonZeroU32::get)
+    let opening_unlimited = opening_eligible && state.review_rounds_unlimited;
+    let base_declared = if opening_unlimited {
+        None
+    } else {
+        state
+            .review_rounds
+            .filter(|_| opening_eligible)
+            .or(plan_limit)
+            .or(state.milestone_review_rounds.filter(|_| opening_eligible))
+            .or(policy.review.rounds)
+            .map(std::num::NonZeroU32::get)
+    };
+
+    let mid_override = state
+        .review_rounds_override
+        .as_ref()
+        .filter(|ov| waiver_fact(state, &ov.event_id, &ov.origin_replica_id));
+    if let Some(ov) = mid_override {
+        if ov.unlimited {
+            return (None, None);
+        }
+        if let Some(rounds) = ov.rounds.map(std::num::NonZeroU32::get) {
+            // Only adjust `review_rounds` (integration shortcut) when this
+            // change/repo already opted into `[review] rounds`; on undeclared
+            // repos, extending rounds extends only the routing brake so
+            // requesting extra review never enables unreviewed-repair merging.
+            let auth_rounds = base_declared.map(|_| rounds);
+            return (auth_rounds, Some(rounds));
+        }
+    }
+
+    if opening_unlimited {
+        (None, None)
+    } else if let Some(rounds) = base_declared {
+        (Some(rounds), Some(rounds))
+    } else if state.is_closed() {
+        (None, None)
+    } else {
+        (None, Some(DEFAULT_ROUTING_REVIEW_ROUNDS))
+    }
 }
 
 fn final_round_max_lines_limit(
@@ -3716,7 +3768,7 @@ fn build_report(
             .iter()
             .find(|patchset| patchset.id == verdict.patchset_id)
     });
-    let review_rounds = round_limit(
+    let (review_rounds, routing_review_rounds) = round_limits(
         state,
         reviewed_patchset.or(latest_patchset.as_ref()),
         policy,
@@ -3904,10 +3956,10 @@ fn build_report(
                 .is_none()
             })
     };
-    let review_rounds_completed = review_rounds
-        .filter(|_| !state.is_closed())
-        .map(|_| eligible_cr_rounds(state, &verdict_is_independent));
-    let at_review_round_limit = review_rounds
+    let review_rounds_completed = (!state.is_closed()
+        && (review_rounds.is_some() || routing_review_rounds.is_some()))
+    .then(|| eligible_cr_rounds(state, &verdict_is_independent));
+    let at_review_round_limit = routing_review_rounds
         .zip(review_rounds_completed)
         .is_some_and(|(limit, completed)| completed >= limit);
     let (reviewed_with_findings, reviewed_with_findings_disqualification) = if state.is_closed() {
@@ -3970,6 +4022,16 @@ fn build_report(
             code: "review-round-limit",
             detail,
         });
+    } else if at_review_round_limit {
+        if let Some(limit) = routing_review_rounds {
+            advisories.push(Advisory {
+                code: "review-round-limit",
+                detail: format!(
+                    "routing loop brake reached at {limit} change-request round(s); decide next step as lead, run an explicit review, declare debt on a repair snapshot, or extend with `arc review-rounds {} <N|unlimited>`",
+                    state.slug
+                ),
+            });
+        }
     }
     let replayed_approval =
         replayed_approval.filter(|_| approval_valid && !approval_waived_by_debt);
@@ -4795,6 +4857,7 @@ fn build_report(
         .map(|(_, verdict)| verdict.event_id.clone());
     Ok(StatusReport {
         review_rounds,
+        routing_review_rounds,
         review_rounds_completed,
         final_round_max_lines,
         reviewed_with_findings,
@@ -5349,11 +5412,11 @@ impl StatusReport {
         self.readiness.ready()
     }
 
-    /// True when a `[review] rounds` limit is in force on an open change and
-    /// at least that many distinct patchsets received an eligible change
-    /// request.
+    /// True when a review-round routing cap (explicit or built-in default) is
+    /// in force on an open change and at least that many distinct patchsets
+    /// received an eligible change request.
     pub fn at_review_round_limit(&self) -> bool {
-        self.review_rounds
+        self.routing_review_rounds
             .zip(self.review_rounds_completed)
             .is_some_and(|(limit, completed)| completed >= limit)
     }

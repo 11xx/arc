@@ -157,7 +157,10 @@ pub fn required_roles(payload: &Payload) -> Option<Vec<Vec<Role>>> {
             vec![vec![DebtInput, Waiver]]
         }
         // Historical bypasses retain their transport capability, without granting authority.
-        DirtyTreeWaived { .. } | VerificationBypassed { .. } | HoldReleased { .. } => {
+        DirtyTreeWaived { .. }
+        | VerificationBypassed { .. }
+        | HoldReleased { .. }
+        | ReviewRoundsSet { .. } => {
             vec![vec![Waiver]]
         }
         // A suspension binds only the store that recorded it; carrying one
@@ -201,6 +204,10 @@ pub fn required_roles(payload: &Payload) -> Option<Vec<Vec<Role>>> {
         | ReadyToSend { .. } => vec![vec![Integration]],
         ChangeOpened {
             review_rounds: Some(_),
+            ..
+        }
+        | ChangeOpened {
+            review_rounds_unlimited: true,
             ..
         }
         | ChangeOpened {

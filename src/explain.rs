@@ -421,6 +421,15 @@ pub enum Detail {
         note: Option<String>,
         against: String,
     },
+    ReviewRoundsSet {
+        event_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rounds: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unlimited: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     Read {
         event_id: String,
         record: String,
@@ -1751,6 +1760,19 @@ fn later_knowledge(events: &[Event], discharge: Option<&Discharge>, at: Option<&
                     against: debt_event_id.clone(),
                 },
             )),
+            Payload::ReviewRoundsSet {
+                rounds,
+                unlimited,
+                reason,
+            } => rows.push(row(
+                Standing::recorded(),
+                Detail::ReviewRoundsSet {
+                    event_id: event.event_id.clone(),
+                    rounds: rounds.map(std::num::NonZeroU32::get),
+                    unlimited: *unlimited,
+                    reason: reason.clone(),
+                },
+            )),
             _ => {}
         }
     }
@@ -2268,6 +2290,24 @@ fn describe(detail: &Detail) -> String {
                 rank.as_str()
             ),
         },
+        Detail::ReviewRoundsSet {
+            event_id,
+            rounds,
+            unlimited,
+            reason,
+        } => {
+            let value = if *unlimited {
+                "unlimited".to_string()
+            } else if let Some(n) = rounds {
+                n.to_string()
+            } else {
+                "unset".to_string()
+            };
+            match reason {
+                Some(reason) => format!("review-rounds set `{event_id}`: {value}: {reason}"),
+                None => format!("review-rounds set `{event_id}`: {value}"),
+            }
+        }
         Detail::Read {
             event_id,
             record,

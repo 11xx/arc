@@ -24,7 +24,7 @@ pub fn begin(
     from_fork: Option<String>,
     dangerous: bool,
     iterating: bool,
-    review_rounds: Option<std::num::NonZeroU32>,
+    review_rounds: Option<crate::model::ReviewRoundsArg>,
     final_round_max_lines: Option<std::num::NonZeroU64>,
     recovery_role: Option<&str>,
     planned_by: Vec<String>,
@@ -557,7 +557,14 @@ pub fn begin(
             from_fork: fork_provenance.clone(),
             dangerous,
             inherited_brief_scaffold: inherited_contract.brief_scaffold.clone(),
-            review_rounds,
+            review_rounds: match review_rounds {
+                Some(crate::model::ReviewRoundsArg::Count(n)) => Some(n),
+                _ => None,
+            },
+            review_rounds_unlimited: matches!(
+                review_rounds,
+                Some(crate::model::ReviewRoundsArg::Unlimited)
+            ),
             milestone_review_rounds: inherited_contract.review_rounds,
             final_round_max_lines,
             milestone_final_round_max_lines: inherited_contract.final_round_max_lines,
@@ -835,6 +842,41 @@ pub fn iterating(ctx: &Ctx, reference: &str, off: bool) -> Result<()> {
     let mut event = ctx.event(&store, &change_id, Payload::IterationScopeSet { iterating })?;
     store.append_local_event(&mut event)?;
     println!("iterating: {iterating}");
+    println!("event: {}", event.event_id);
+    Ok(())
+}
+
+/// Record a one-off mid-change review-round limit (`N` or `unlimited`) on an
+/// open change without modifying repository policy files.
+pub fn set_review_rounds(
+    ctx: &Ctx,
+    reference: &str,
+    rounds: crate::model::ReviewRoundsArg,
+    reason: Option<String>,
+) -> Result<()> {
+    let store = ctx.store()?;
+    let (change_id, _transition, state) = locked_state(&store, reference)?;
+    if state.is_closed() {
+        bail!("cannot set review-rounds on closed change {change_id}");
+    }
+    let (count, unlimited) = match rounds {
+        crate::model::ReviewRoundsArg::Count(n) => (Some(n), false),
+        crate::model::ReviewRoundsArg::Unlimited => (None, true),
+    };
+    let reason = reason
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let mut event = ctx.event(
+        &store,
+        &change_id,
+        Payload::ReviewRoundsSet {
+            rounds: count,
+            unlimited,
+            reason,
+        },
+    )?;
+    store.append_local_event(&mut event)?;
+    println!("review-rounds: {rounds}");
     println!("event: {}", event.event_id);
     Ok(())
 }
@@ -2427,7 +2469,7 @@ fn begin_adoption_recipe(
     profile: &str,
     dangerous: bool,
     iterating: bool,
-    review_rounds: Option<std::num::NonZeroU32>,
+    review_rounds: Option<crate::model::ReviewRoundsArg>,
     final_round_max_lines: Option<std::num::NonZeroU64>,
     blocked_by: &[String],
     tags: &[String],

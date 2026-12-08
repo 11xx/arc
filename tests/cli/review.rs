@@ -1234,6 +1234,8 @@ fn scope_growth_advisory_routes_status_and_inbox_to_lead_and_resets_on_brief_upd
     let cid = opened_change_id(&stdout(repo.arc(&repo.root).args([
         "begin",
         "growth-route",
+        "--review-rounds",
+        "unlimited",
         "--no-worktree",
     ])));
     stdout(

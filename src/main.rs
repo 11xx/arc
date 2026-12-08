@@ -410,9 +410,12 @@ enum Cmd {
         /// skips the comparison of the target with its upstream
         #[arg(long)]
         base: Option<String>,
-        /// Final review round for this change. Overrides plan, milestone and repository defaults
-        #[arg(long)]
-        review_rounds: Option<std::num::NonZeroU32>,
+        /// Review-round limit for this change (`<N>` or `unlimited`). A
+        /// positive integer sets both the routing brake and final-round
+        /// integration threshold; `unlimited` lifts the built-in 2-round
+        /// routing brake and any policy round cap without editing config files
+        #[arg(long, value_name = "N|unlimited")]
+        review_rounds: Option<crate::model::ReviewRoundsArg>,
         /// Maximum changed lines in an unreviewed final-round fix range for this change. Overrides plan, milestone and repository defaults
         #[arg(long)]
         final_round_max_lines: Option<std::num::NonZeroU64>,
@@ -1380,6 +1383,23 @@ enum Cmd {
         /// Clear the iteration declaration
         #[arg(long)]
         off: bool,
+    },
+    /// Override the review-round limit for one open change without editing config files
+    ///
+    /// Lead-only. Sets a positive round count (`1`, `2`, ...) or `unlimited`
+    /// to extend or lift the built-in 2-round routing loop brake (and any
+    /// declared `[review] rounds` cap) on this change alone. On repositories
+    /// without a declared `[review] rounds` policy, setting a count extends
+    /// only the routing brake and never enables unreviewed-repair merging.
+    ReviewRounds {
+        /// Open change whose review-round limit is updated
+        change: String,
+        /// New round limit: a positive integer (`3`, `4`, ...) or `unlimited`
+        #[arg(value_name = "N|unlimited")]
+        rounds: crate::model::ReviewRoundsArg,
+        /// Optional reason recorded beside the override
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Machine-readable status report (the versioned arc-status/27 schema).
     ///
@@ -6778,6 +6798,9 @@ fn role_refusal(role: ExecutionRole, command: &Cmd) -> Option<(&'static str, &'s
     // Brief reads are open to every role, while writes are lead-only; the
     // handler must inspect --body-file, so Brief cannot live in this deny-list.
     if role != ExecutionRole::Lead {
+        if matches!(command, Cmd::ReviewRounds { .. }) {
+            return Some(("review-rounds", "lead"));
+        }
         if matches!(
             command,
             Cmd::Begin {
@@ -8011,6 +8034,14 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         }
         Cmd::Iterating { change, off } => {
             commands::iterating(&ctx, &change, off)?;
+            Ok(0)
+        }
+        Cmd::ReviewRounds {
+            change,
+            rounds,
+            reason,
+        } => {
+            commands::set_review_rounds(&ctx, &change, rounds, reason)?;
             Ok(0)
         }
         Cmd::Status {

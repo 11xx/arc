@@ -1907,6 +1907,20 @@ impl SlotRecord {
     }
 }
 
+/// One mid-change per-change override of the effective review-round limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewRoundsOverride {
+    pub event_id: String,
+    #[serde(skip)]
+    pub origin_replica_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rounds: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlimited: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// The current state of one change, derived by replaying its events in
 /// ULID order. The event ledger is authoritative; this is a view.
 #[derive(Debug, Clone, Serialize)]
@@ -1985,6 +1999,11 @@ pub struct ChangeState {
     pub review_round_origin: (String, String),
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_rounds: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_rounds_unlimited: bool,
+    /// Latest mid-change one-off review-rounds override (`arc review-rounds`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_rounds_override: Option<ReviewRoundsOverride>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone_review_rounds: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2738,6 +2757,7 @@ pub fn reduce_with_repository(
                 dangerous,
                 inherited_brief_scaffold,
                 review_rounds,
+                review_rounds_unlimited,
                 milestone_review_rounds,
                 final_round_max_lines,
                 milestone_final_round_max_lines,
@@ -2783,6 +2803,8 @@ pub fn reduce_with_repository(
                     inherited_brief_scaffold: inherited_brief_scaffold.clone(),
                     review_round_origin: (ev.event_id.clone(), ev.repository_id.clone()),
                     review_rounds: *review_rounds,
+                    review_rounds_unlimited: *review_rounds_unlimited,
+                    review_rounds_override: None,
                     milestone_review_rounds: *milestone_review_rounds,
                     final_round_max_lines: *final_round_max_lines,
                     milestone_final_round_max_lines: *milestone_final_round_max_lines,
@@ -3702,6 +3724,19 @@ pub fn reduce_with_repository(
                     harness: ev.harness.clone(),
                     session: ev.session.clone(),
                     declared_at: ev.created_at,
+                });
+            }
+            Payload::ReviewRoundsSet {
+                rounds,
+                unlimited,
+                reason,
+            } => {
+                state.review_rounds_override = Some(ReviewRoundsOverride {
+                    event_id: ev.event_id.clone(),
+                    origin_replica_id: ev.repository_id.clone(),
+                    rounds: *rounds,
+                    unlimited: *unlimited,
+                    reason: reason.clone(),
                 });
             }
             Payload::AuditVerdictRecorded {
@@ -7030,6 +7065,7 @@ mod tests {
             Payload::ChangeOpened {
                 milestone_review_rounds: None,
                 review_rounds: None,
+                review_rounds_unlimited: false,
                 final_round_max_lines: None,
                 milestone_final_round_max_lines: None,
                 dangerous: false,
