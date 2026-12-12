@@ -142,9 +142,11 @@ pub enum Kind {
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Change whose revised brief governs the assignment
     pub change: String,
     /// Exact dispatch event ID on this change
     pub dispatch: String,
+    /// Evidence of sending the correction, receiving it, or using it in a completed result
     pub kind: Kind,
     /// Current operator correction brief event ID
     #[arg(long)]
