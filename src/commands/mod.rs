@@ -106,7 +106,8 @@ pub use forge_cmd::{
     forge_pr_state, ForgeIngestArgs,
 };
 pub use gate_reports::{
-    compare_gates, gate_paths, gate_report, init_budgets, measure_gates, over_budgets,
+    compare_gates, gate_pair, gate_paths, gate_report, init_budgets, measure_gates, over_budgets,
+    PairSelection,
 };
 pub(crate) use gatekeeping::dependency_order;
 pub use gatekeeping::{

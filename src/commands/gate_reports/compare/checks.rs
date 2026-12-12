@@ -103,7 +103,7 @@ struct Diagnostic {
 }
 
 #[derive(Serialize)]
-pub(super) struct Report {
+pub(in crate::commands::gate_reports) struct Report {
     attribution: &'static str,
     base: Source,
     head: Source,
@@ -114,8 +114,8 @@ pub(super) struct Report {
 }
 
 #[derive(Serialize, Default)]
-struct Source {
-    status: &'static str,
+pub(in crate::commands::gate_reports) struct Source {
+    pub(in crate::commands::gate_reports) status: &'static str,
     gate: Option<String>,
     event_id: Option<String>,
     manifest_sha256: Option<String>,
@@ -159,7 +159,7 @@ struct Fact {
     actual: Option<i64>,
 }
 
-fn token(s: &str) -> bool {
+pub(in crate::commands::gate_reports) fn token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 512 && s.chars().all(|c| c.is_alphanumeric() || "_:-".contains(c))
 }
 
@@ -217,14 +217,48 @@ fn load(side: &Endpoint, spec: Option<&str>, store: Option<&Store>, now: i64) ->
         return Err("foreign-store");
     }
     let bytes = read_file(path)?;
-    let sha = hex::encode(Sha256::digest(&bytes));
+    validate(
+        &bytes,
+        Stream {
+            gate,
+            event: Some(event),
+            tree: fact.tested_tree.as_deref(),
+            started: side.started_ms,
+            finished: fact.recorded_ms,
+            exit: fact.exit_code,
+            bytes: output.observed_bytes,
+            sha256: &output.observed_sha256,
+        },
+        now,
+    )
+}
+
+/// A transient observation has a bounded stream and time span but no ledger event.
+pub(in crate::commands::gate_reports) struct Stream<'a> {
+    pub gate: &'a str,
+    pub event: Option<&'a str>,
+    pub tree: Option<&'a str>,
+    pub started: Option<i64>,
+    pub finished: i64,
+    pub exit: Option<i32>,
+    pub bytes: u64,
+    pub sha256: &'a str,
+}
+
+pub(in crate::commands::gate_reports) fn validate(
+    bytes: &[u8],
+    run: Stream<'_>,
+    now: i64,
+) -> Checked<Source> {
+    if bytes.len() as u64 > LIMIT {
+        return Err("oversized");
+    }
+    let sha = hex::encode(Sha256::digest(bytes));
     let line = format!("{SCHEMA} {sha}\n");
-    if output.observed_bytes != line.len() as u64
-        || output.observed_sha256 != hex::encode(Sha256::digest(line))
-    {
+    if run.bytes != line.len() as u64 || run.sha256 != hex::encode(Sha256::digest(line)) {
         return Err("digest-mismatch");
     }
-    let m: Manifest = serde_json::from_slice(&bytes).map_err(|_| "invalid-manifest")?;
+    let m: Manifest = serde_json::from_slice(bytes).map_err(|_| "invalid-manifest")?;
     if m.schema != SCHEMA
         || !valid_digest(&m.runner)
         || !token(&m.scope)
@@ -235,17 +269,18 @@ fn load(side: &Endpoint, spec: Option<&str>, store: Option<&Store>, now: i64) ->
     {
         return Err("invalid-manifest");
     }
-    if fact.tested_tree.as_deref() != Some(&m.tested_tree)
-        || !crate::gitio::is_full_object_id(&m.tested_tree)
-    {
+    if run.event.is_none() && m.workers != 1 {
+        return Err("worker-mismatch");
+    }
+    if run.tree != Some(&m.tested_tree) || !crate::gitio::is_full_object_id(&m.tested_tree) {
         return Err("wrong-tree");
     }
     if m.captured_ms < now - WEEK_MS {
         return Err("expired");
     }
     if m.captured_ms > now
-        || m.captured_ms > fact.recorded_ms
-        || side.started_ms.is_none_or(|start| m.captured_ms < start)
+        || m.captured_ms > run.finished
+        || run.started.is_none_or(|start| m.captured_ms < start)
     {
         return Err("outside-run");
     }
@@ -256,10 +291,10 @@ fn load(side: &Endpoint, spec: Option<&str>, store: Option<&Store>, now: i64) ->
     }
     let mut source = Source {
         status: "complete",
-        gate: Some(gate.clone()),
-        event_id: Some(event.to_owned()),
+        gate: Some(run.gate.to_string()),
+        event_id: run.event.map(str::to_owned),
         manifest_sha256: Some(sha),
-        observed_sha256: Some(output.observed_sha256.clone()),
+        observed_sha256: Some(run.sha256.to_owned()),
         captured_ms: Some(m.captured_ms),
         runner: Some(m.runner),
         profile: Some(m.profile),
@@ -315,7 +350,7 @@ fn load(side: &Endpoint, spec: Option<&str>, store: Option<&Store>, now: i64) ->
         "empty-selection"
     } else if source.finished != source.requested {
         "incomplete-run"
-    } else if (fact.exit_code == Some(0)) == failed {
+    } else if (run.exit == Some(0)) == failed {
         "exit-mismatch"
     } else {
         "complete"
@@ -451,7 +486,30 @@ pub(super) fn report(
     };
     let base = read(&parent.base, files[0]);
     let head = read(&parent.head, files[1]);
-    let reasons = differences(&base, &head, &parent.pairs);
+    reduce(base, head, &parent.pairs, "explicit", vec![])
+}
+
+pub(in crate::commands::gate_reports) fn transient(
+    sources: [Option<Source>; 2],
+    reasons: Reasons,
+) -> Report {
+    let [base, head] = sources.map(|s| {
+        s.unwrap_or_else(|| Source {
+            status: "missing",
+            ..Default::default()
+        })
+    });
+    reduce(base, head, &[], "diagnostic", reasons)
+}
+
+fn reduce(
+    base: Source,
+    head: Source,
+    pairs: &[super::Pair],
+    attribution: &'static str,
+    mut reasons: Reasons,
+) -> Report {
+    reasons.extend(differences(&base, &head, pairs));
     let mut pairs = Vec::new();
     let mut unmatched = 0;
     for key in base
@@ -494,7 +552,7 @@ pub(super) fn report(
         "incomplete"
     };
     Report {
-        attribution: "explicit",
+        attribution,
         base,
         head,
         reasons,
@@ -505,9 +563,10 @@ pub(super) fn report(
 }
 
 impl Report {
-    pub(super) fn render(&self) {
+    pub(in crate::commands::gate_reports) fn render(&self) {
         println!(
-            "explicit checks  base {}  head {}  coverage {}  unmatched {}  {}",
+            "{} checks  base {}  head {}  coverage {}  unmatched {}  {}",
+            self.attribution,
             self.base.status,
             self.head.status,
             self.coverage,

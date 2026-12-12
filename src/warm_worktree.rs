@@ -500,6 +500,22 @@ pub fn declares_prepare_command(checkout: &Path) -> bool {
         .is_some_and(|command| !command.trim().is_empty())
 }
 
+/// Disposable diagnostics have no stable cache or persistent build directory.
+pub(crate) fn disposable_preparation(text: &str) -> Result<Option<(String, u64)>> {
+    configuration(text)?
+        .map(|(hook, timeout)| {
+            anyhow::ensure!(
+                hook.mode == Mode::SourceBound,
+                "persistent preparation unsupported"
+            );
+            Ok((
+                hook.command.context("missing preparation command")?,
+                timeout,
+            ))
+        })
+        .transpose()
+}
+
 fn configuration(text: &str) -> Result<Option<(Hook, u64)>> {
     let config: Configuration = toml::from_str(text).context("invalid .arc/worktrees.toml")?;
     let Some(prepare) = config.prepare else {

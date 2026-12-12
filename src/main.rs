@@ -4590,6 +4590,75 @@ enum ExternalCmd {
 
 #[derive(Subcommand)]
 enum GatesCmd {
+    /// Preview or explicitly run a private diagnostic on a patchset's base and head
+    ///
+    /// Run with --preview first. Review both local commits, the destination
+    /// declaration, commands, order and limits. Repeat the same selection with
+    /// --execute TOKEN within five minutes. The token binds the displayed
+    /// inputs. Each invocation authorizes one serial sequence without retries.
+    /// Reads and previews never launch project commands. No verification,
+    /// acceptance, approval or budget credit is recorded. Keep output private.
+    ///
+    /// The latest open local patchset must still match its branch. Its target
+    /// must be the primary branch. Only an integration gate of its profile
+    /// with matching committed declarations qualifies. Inputs are regular
+    /// tracked files without Git administration, hooks, filters or overlays.
+    /// Linux isolation requires bubblewrap, user and PID namespaces, prlimit
+    /// and setpriv with Landlock. Each launch has read-only source and system
+    /// tools, a fresh bounded /tmp, no network and a fixed environment.
+    /// Source-bound preparation runs in private storage before each command.
+    /// Persistent builds, external roots, selectors, commit gates and trailer
+    /// inputs are unsupported. On refusal inspect the named inputs or run
+    /// the printed selection manually in a suitable disposable environment.
+    ///
+    /// Default coverage is one command per side. --checks reads arc-checks/1
+    /// from /tmp/checks.json when the declaration writes that file and emits
+    /// only its digest line (see arc gates compare --help). The runner gets
+    /// ARC_DIAGNOSTIC_TREE and must use private mode and one worker. Setup
+    /// must be silent for this transport. For order controls
+    /// select a standalone ./PATH libtest harness with --check. --after adds
+    /// one same-process serial run per side. Only observed exact order counts.
+    /// A different result suggests order sensitivity, never a cause.
+    /// Side 0 is base, 1 is head. One launch includes setup, any preparation
+    /// and one probe or command. The shortest of the remaining time, gate
+    /// execution limit and preparation timeout applies to the whole launch.
+    /// At most six launches each get 64 KiB combined output including framing,
+    /// 8 MiB writable tmpfs, 64 processes per user and 512 MiB address space
+    /// per process. Each source image holds up to 256 files and 16 MiB.
+    /// Admission waits at most one second. Load over twice the logical cores
+    /// or less than 32 MiB free in the cache stops dispatch. A missing probe
+    /// leaves environment equivalence unknown. An isolated runner can still
+    /// misreport its own checks. Timings are observations under these limits.
+    /// Exit zero means a preview or all planned commands were observed,
+    /// including test failures. Stops and incomplete evidence exit nonzero.
+    Pair {
+        /// Open local change with a current patchset
+        change: String,
+        /// Integration gate declared at the destination
+        #[arg(long)]
+        gate: String,
+        /// Show the inputs and issue a short-lived execution token
+        #[arg(long, required_unless_present = "execute", conflicts_with = "execute")]
+        preview: bool,
+        /// Run the reviewed plan once with its matching preview token
+        #[arg(long, value_name = "TOKEN")]
+        execute: Option<String>,
+        /// Require the declared runner's private manifest
+        #[arg(long, conflicts_with = "check")]
+        checks: bool,
+        /// Select an exact serial libtest name (repeat for a second name)
+        #[arg(long, value_name = "UNIT_OR_CLI:NAME")]
+        check: Vec<String>,
+        /// Also run this exact predecessor before the check in one process
+        #[arg(long, requires = "check", value_name = "NAME")]
+        after: Option<String>,
+        /// Total seconds including admission and preparation (1 to 60)
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=60))]
+        seconds: u64,
+        /// Emit arc-gate-pair/1 JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Compare two local verification receipts offline
     ///
     /// Supply BASE and HEAD as full CHANGE_ID:EVENT_ID references. Use a
@@ -7577,6 +7646,29 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         }
         Cmd::Gates { cmd, json } => match cmd {
             None => commands::gate_report(&ctx, json),
+            Some(GatesCmd::Pair {
+                change,
+                gate,
+                preview: _,
+                execute,
+                checks,
+                check,
+                after,
+                seconds,
+                json: local,
+            }) => commands::gate_pair(
+                &ctx,
+                commands::PairSelection {
+                    change,
+                    gate,
+                    checks,
+                    check,
+                    after,
+                    seconds,
+                },
+                execute.as_deref(),
+                json || local,
+            ),
             Some(GatesCmd::Compare {
                 base,
                 head,

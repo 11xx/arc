@@ -2327,3 +2327,169 @@ fn compare_checks_keeps_parent_gaps_and_explicit_interruptions() {
     assert_eq!(report["checks"]["reasons"], report["pairs"][0]["reasons"]);
     assert_eq!(report["checks"]["pairs"][0]["outcome"], "unresolved");
 }
+
+fn pair_request(repo: &Repo, id: &str) -> AssertCommand {
+    let mut cmd = repo.arc(&repo.root);
+    cmd.args(["gates", "pair", id, "--gate", "unit", "--json"]);
+    cmd
+}
+
+fn pair_refusal(cmd: &mut AssertCommand) -> Value {
+    let output = cmd.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema"], "arc-gate-pair/1");
+    assert!(report["stop"].is_string(), "{report}");
+    assert_eq!(report["comparison"], "unresolved");
+    report
+}
+
+/// A preview cannot run even a destination probe. Its token must cover the
+/// whole selection and target commit, including a move with an identical tree.
+#[test]
+fn pair_requires_separate_fresh_authorization_and_preserves_the_ledger() {
+    let repo = Repo::new();
+    repo.redeclare_gates(
+        "[gates.unit]\ncommand='touch ran'\nenvironment='touch probed'\ntimeout='2s'\n",
+    );
+    let (id, wt, head) = change_with_patchset(&repo, "paired");
+    let before = tree_bytes(&repo.root.join(".git/arc"));
+    for flags in [
+        vec![],
+        vec!["--preview", "--execute", "x"],
+        vec!["--preview", "--seconds", "0"],
+        vec!["--preview", "--seconds", "61"],
+        vec!["--preview", "--after", "test"],
+    ] {
+        pair_request(&repo, &id).args(flags).assert().code(2);
+    }
+    let preview = json_stdout(pair_request(&repo, &id).arg("--preview"));
+    assert_eq!(
+        preview["basis"]["subjects"][0]["revision"],
+        repo.head(&repo.root)
+    );
+    assert_eq!(preview["basis"]["subjects"][1]["revision"], head);
+    assert_eq!(preview["basis"]["limits"]["launch_ms"], 2000);
+    assert_eq!(preview["basis"]["jobs"].as_array().unwrap().len(), 4);
+    assert_eq!(preview["attempts"], json!([]));
+    let token = preview["token"].as_str().unwrap();
+    let changed =
+        pair_refusal(pair_request(&repo, &id).args(["--execute", token, "--seconds", "28"]));
+    assert!(changed["stop"].as_str().unwrap().contains("drift"));
+    git(
+        &repo.root,
+        &[
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "test: advance destination",
+        ],
+    );
+    let stale = pair_refusal(pair_request(&repo, &id).args(["--execute", token]));
+    assert!(stale["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|a| a["status"] == "skipped"));
+    assert_eq!(before, tree_bytes(&repo.root.join(".git/arc")));
+    for path in [&wt, &repo.root] {
+        assert!(!path.join("ran").exists() && !path.join("probed").exists());
+    }
+}
+
+/// A changed declaration, a missing exact harness and a symlink cannot
+/// nominate programs or supply a checkout for a paired command.
+#[test]
+fn pair_refuses_changed_commands_missing_runners_and_symlink_inputs() {
+    let repo = declared("./absent");
+    let (id, wt, _) = change_with_patchset(&repo, "unsupported");
+    let missing = pair_refusal(pair_request(&repo, &id).args(["--preview", "--check", "unit:a"]));
+    assert!(
+        missing["stop"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable standalone runner"),
+        "{missing}"
+    );
+    std::os::unix::fs::symlink("/", wt.join("out")).unwrap();
+    repo.commit(&wt, "fixture", "ok", "test: symlink");
+    stdout(repo.arc(&wt).args(["snapshot", &id]));
+    let linked = pair_refusal(pair_request(&repo, &id).arg("--preview"));
+    assert!(
+        linked["stop"].as_str().unwrap().contains("regular source"),
+        "{linked}"
+    );
+    repo.commit(
+        &wt,
+        ".arc/gates.toml",
+        "[gates.unit]\ncommand='true'\n",
+        "test: substitute command",
+    );
+    stdout(repo.arc(&wt).args(["snapshot", &id]));
+    let changed = pair_refusal(pair_request(&repo, &id).arg("--preview"));
+    assert!(
+        changed["stop"]
+            .as_str()
+            .unwrap()
+            .contains("declaration mismatch"),
+        "{changed}"
+    );
+}
+
+/// The diagnostic shares gate admission with verification. An occupied
+/// exclusive name cannot be bypassed, even for the first preparation.
+#[test]
+fn pair_admission_refusal_keeps_both_sides_unexecuted() {
+    use std::os::fd::AsRawFd;
+    let repo = Repo::new();
+    repo.redeclare_gates("[gates.unit]\ncommand='true'\nexclusive='serial'\nadmission='100ms'\n");
+    let (id, _, _) = change_with_patchset(&repo, "busy");
+    let preview = json_stdout(pair_request(&repo, &id).arg("--preview"));
+    let locks = repo.home.join(".local/ai/arc/exclusive");
+    fs::create_dir_all(&locks).unwrap();
+    let lock =
+        fs::File::create(locks.join(format!("{}.lock", hex::encode(Sha256::digest(b"serial")))))
+            .unwrap();
+    // SAFETY: the fixture retains its open lock through execution.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let result = pair_refusal(
+        pair_request(&repo, &id).args(["--execute", preview["token"].as_str().unwrap()]),
+    );
+    assert_eq!(result["stop"], "not-admitted", "{result}");
+    assert_eq!(result["attempts"].as_array().unwrap().len(), 2);
+    assert!(result["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|a| a["status"] == "skipped"));
+}
+
+/// An inherited Landlock domain can deny namespace setup. No fallback may
+/// invoke the project directly in the caller's checkout or shared temporary root.
+#[test]
+fn pair_requires_the_private_namespace_before_running_project_code() {
+    let repo = declared(
+        "test \"$PWD\" = /src && test ! -d .git && test \"$HOME\" = /tmp && ! touch created",
+    );
+    let (id, _, _) = change_with_patchset(&repo, "isolated");
+    let preview = json_stdout(pair_request(&repo, &id).arg("--preview"));
+    let before = tree_bytes(&repo.root);
+    let result = json_stdout_any_status(
+        pair_request(&repo, &id).args(["--execute", preview["token"].as_str().unwrap()]),
+    );
+    if result["stop"].is_null() {
+        assert!(
+            result["attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["status"] == "pass"),
+            "{result}"
+        );
+    } else {
+        assert_eq!(result["stop"], "isolation or setup unavailable", "{result}");
+        assert_eq!(result["attempts"][0]["phase"], "setup");
+        assert_eq!(result["attempts"][1]["status"], "skipped");
+    }
+    assert_eq!(before, tree_bytes(&repo.root));
+}

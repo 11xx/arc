@@ -1,7 +1,7 @@
 //! Pair immutable verification facts. A run start records a selection, which
 //! may be narrower than the required set even when every terminal is present.
 
-mod checks;
+pub(super) mod checks;
 pub(in crate::commands) use checks::{BoundCheck, Expected};
 
 use super::*;

@@ -6654,6 +6654,7 @@ GATES
   is compared. A candidate describes a difference under recorded conditions
   and grants no clearance. Optional manifests join exact checks. Symptom
   matches require complete diagnostics. Timings cannot prove order.
+  For explicit paired execution see `arc gates pair --help`.
 
   `arc gates paths [--json]` reports tracked paths, affected gates and why
   coverage is mandatory, using one `git ls-files` with no ledger reads or
@@ -8350,8 +8351,9 @@ SCHEMAS
     `arc-chain/5`                    arc chain --json
     `arc-candidate/1`                arc candidate show|list --json
     `arc-gates/1`                    arc gates --json
-    `arc-gate-paths/1`               arc gates paths --json
-    `arc-gate-comparison/1`          arc gates compare --json
+    `arc-gate-paths/1` arc gates paths --json
+    `arc-gate-comparison/1` arc gates compare --json
+    `arc-gate-pair/1` arc gates pair --json
     `arc-checks/1`  private runner manifest
     `arc-workspace-gates/1`          arc workspace gates --json
     `arc-stats/2`                    arc stats --json (optional `window` with `--since`/`--until`)
@@ -8770,7 +8772,7 @@ RUN A CHANGE
   arc begin <slug>               open it
   arc brief <change>             record what it must do, then edit and commit
   arc snapshot                   record the patchset
-  arc gates [measure|compare]    inspect costs, measure gates or compare receipts
+  arc gates [measure|compare|pair]  costs, measurements, receipts and paired runs
   arc verify --all               run the gates and record the evidence
   arc check                      preflight integration
   arc integrate                  land it once review is settled

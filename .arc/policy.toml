@@ -135,6 +135,9 @@ paths = [
   "src/gate_concurrency.rs",
   "src/commands/gatekeeping/together.rs",
   "src/commands/gate_reports/concurrent.rs",
+  # Paired controls own diagnostic admission, isolation and resource limits.
+  "src/commands/gate_reports/pair.rs",
+  "src/commands/gate_reports/pair/isolated.rs",
   "src/verification_timing.rs",
   # Host locks decide that two runs of a gate never overlap; a lock released
   # early lets a pass stand that a concurrent run disturbed.

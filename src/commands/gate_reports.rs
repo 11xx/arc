@@ -5,6 +5,8 @@ mod compare;
 pub use compare::compare_gates;
 pub(super) use compare::{BoundCheck, Expected};
 mod concurrent;
+mod pair;
+pub use pair::{gate_pair, PairSelection};
 pub(super) mod landing;
 use serde::Serialize;
 

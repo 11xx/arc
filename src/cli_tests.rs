@@ -34,6 +34,7 @@ fn every_leaf_command_has_an_io_classification() {
         "review",
         "external verdict",
         "publication",
+        "gates pair",
         "gates raise",
         "gates suspend",
         "gates resume",
