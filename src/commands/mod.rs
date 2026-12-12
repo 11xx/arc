@@ -105,7 +105,9 @@ pub use forge_cmd::{
     forge_checks, forge_declare, forge_ingest, forge_link, forge_observe, forge_observe_example,
     forge_pr_state, ForgeIngestArgs,
 };
-pub use gate_reports::{gate_paths, gate_report, init_budgets, measure_gates, over_budgets};
+pub use gate_reports::{
+    compare_gates, gate_paths, gate_report, init_budgets, measure_gates, over_budgets,
+};
 pub(crate) use gatekeeping::dependency_order;
 pub use gatekeeping::{
     check_selection, close, done, hold, integrate, rebase, release_hold, snapshot_with_verify,
@@ -175,6 +177,7 @@ pub(crate) const SHARED_READ_COMMANDS: &[&str] = &[
     "catchup",
     "stats",
     "gates",
+    "gates compare",
     "workspace gates",
     "resume",
     "cost show",
@@ -218,6 +221,7 @@ pub(crate) const READ_ONLY_COMMANDS: &[&str] = &[
     "catchup",
     "stats",
     "gates",
+    "gates compare",
     "gates measure",
     "gates paths",
     "gates over",

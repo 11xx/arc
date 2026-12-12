@@ -1,6 +1,8 @@
 //! Gate declarations beside observations from per-change verification events.
 
 use super::*;
+mod compare;
+pub use compare::compare_gates;
 mod concurrent;
 pub(super) mod landing;
 use serde::Serialize;

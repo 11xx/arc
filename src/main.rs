@@ -4517,6 +4517,30 @@ enum ExternalCmd {
 
 #[derive(Subcommand)]
 enum GatesCmd {
+    /// Compare two local verification receipts offline
+    ///
+    /// Supply BASE and HEAD as full CHANGE_ID:EVENT_ID references. Use a
+    /// verification-run-started event for its whole selection or a terminal
+    /// event for just that observation (see arc events). A full lowercase
+    /// Git commit ID marks a requested revision with no selected evidence.
+    /// Arc never chooses another attempt, checks out code, runs a probe or
+    /// records evidence. Exit zero means the report was produced, including
+    /// when coverage is incomplete or failures are present.
+    ///
+    /// Only clean direct observations with matching recorded inputs can
+    /// suggest a new failure or recovery. Missing declaration or environment
+    /// identity leaves a pair incomparable. Failures on both sides do not
+    /// establish a common cause. Budgets are shown as recorded, independently
+    /// of command results. See arc guide gates.
+    Compare {
+        /// Baseline change and event, or a revision without evidence
+        base: String,
+        /// Head change and event, or a revision without evidence
+        head: String,
+        /// Emit arc-gate-comparison/1 JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Record a patchset-bound budget increase; see arc guide gates
     Raise {
         /// Gate whose declared budget increases
@@ -7443,6 +7467,11 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         }
         Cmd::Gates { cmd, json } => match cmd {
             None => commands::gate_report(&ctx, json),
+            Some(GatesCmd::Compare {
+                base,
+                head,
+                json: local,
+            }) => commands::compare_gates(&ctx, &base, &head, json || local),
             Some(GatesCmd::Paths { json: paths_json }) => {
                 commands::gate_paths(&ctx, json || paths_json)
             }

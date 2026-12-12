@@ -1554,3 +1554,328 @@ fn landing_percentiles_require_determined_window_positions() {
         }
     }
 }
+
+fn comparison_fixture() -> (Repo, String, String) {
+    let repo = Repo::new();
+    repo.redeclare_gates(
+        r#"[budget]
+total = '10s'
+[gates.unit]
+command = 'if [ -n "$ARC_TEST_COMPARE_MARKER" ]; then touch "$ARC_TEST_COMPARE_MARKER"; fi; test ! -e broken.txt || { echo private-diagnostic; exit 1; }'
+environment = 'if [ -n "$ARC_TEST_COMPARE_MARKER" ]; then touch "$ARC_TEST_COMPARE_MARKER"; fi; printf %s "$ARC_TEST_ENV"'
+budget = '5s'
+timeout = '3s'
+"#,
+    );
+    let (base, clean, _) = change_with_patchset(&repo, "clean");
+    let (head, broken, _) = change_with_patchset(&repo, "broken");
+    for (path, success) in [(&clean, true), (&broken, false)] {
+        let run = repo
+            .arc(path)
+            .env("ARC_TEST_ENV", "one")
+            .args(["verify", "--all", "--rerun"])
+            .assert();
+        if success {
+            run.success();
+        } else {
+            run.code(1);
+        }
+    }
+    (repo, base, head)
+}
+
+fn last_reference(repo: &Repo, id: &str, kind: &str) -> String {
+    let event = fs::read_dir(event_dir(repo, id))
+        .unwrap()
+        .filter_map(|entry| {
+            let value: Value =
+                serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap();
+            (value["event_type"] == kind).then(|| value["event_id"].as_str().unwrap().to_owned())
+        })
+        .max()
+        .unwrap();
+    format!("{id}:{event}")
+}
+
+fn compare(repo: &Repo, base: &str, head: &str) -> Value {
+    let marker = repo.home.join("unexpected-execution");
+    let report = json_stdout(
+        repo.arc(&repo.root)
+            .env("ARC_TEST_COMPARE_MARKER", &marker)
+            .args(["gates", "compare", base, head, "--json"]),
+    );
+    assert!(
+        !marker.exists(),
+        "comparison executed the gate or its environment probe"
+    );
+    report
+}
+
+#[test]
+fn compare_direct_runs_is_offline_and_environment_sensitive() {
+    let (repo, clean, broken) = comparison_fixture();
+    let base = last_reference(&repo, &clean, "verification-run-started");
+    let head = last_reference(&repo, &broken, "verification-run-started");
+    let event = last_reference(&repo, &broken, "verification-recorded");
+    let decision = || {
+        let check = json_stdout_any_status(
+            repo.arc(&repo.root)
+                .env("ARC_TEST_ENV", "one")
+                .args(["check", &broken, "--json"]),
+        );
+        let show = json_stdout(repo.arc(&repo.root).args(["show", &broken, "--json"]));
+        (check["gates"].clone(), show["verifications"].clone())
+    };
+    let previous = decision();
+    assert!(previous.0.is_array() && previous.1.is_array());
+    let git = repo.root.join(".git");
+    let before = tree_bytes(&git);
+    let report = compare(&repo, &base, &head);
+    assert_eq!(report["schema"], "arc-gate-comparison/1");
+    assert_eq!(
+        report["pairs"][0]["outcome"], "new-failure-candidate",
+        "{report}"
+    );
+    assert_eq!(report["base"]["observations"]["unit"]["observed"], true);
+    assert_eq!(report["head"]["observations"]["unit"]["exit_code"], 1);
+    assert_eq!(report["coverage"], "required-set-unknown");
+    assert!(!report.to_string().contains("private-diagnostic"));
+    let text = stdout(
+        repo.arc(&repo.root)
+            .args(["gates", "compare", &base, &event]),
+    );
+    assert!(
+        text.contains("new-failure-candidate") && text.contains("required-set-unknown"),
+        "{text}"
+    );
+    assert_eq!(before, tree_bytes(&git));
+    assert_eq!(previous, decision());
+    rewrite_event(&repo, &broken, "verification-recorded", |v| {
+        v["environment"]["identity"] = json!(format!("sha256:{}", "a".repeat(64)));
+    });
+    let pair = &compare(&repo, &base, &event)["pairs"][0];
+    assert_eq!(pair["outcome"], "incomparable");
+    assert_eq!(pair["reasons"], json!(["environment-mismatch"]));
+}
+
+#[test]
+fn compare_never_promotes_reuse_or_absent_controls() {
+    let (repo, clean, broken) = comparison_fixture();
+    let first = last_reference(&repo, &clean, "verification-run-started");
+    let head = last_reference(&repo, &broken, "verification-run-started");
+    let path = repo.home.join(".worktrees/repo-clean");
+    repo.arc(&path)
+        .env("ARC_TEST_ENV", "one")
+        .args(["verify", "--all", "--skip-green"])
+        .assert()
+        .success();
+    let reused = last_reference(&repo, &clean, "verification-reused");
+    let report = compare(&repo, &reused, &head);
+    assert_eq!(report["base"]["observations"]["unit"]["kind"], "reused");
+    assert_eq!(report["base"]["observations"]["unit"]["observed"], false);
+    assert_eq!(report["pairs"][0]["outcome"], "incomparable");
+    assert_eq!(
+        compare(&repo, &first, &head)["pairs"][0]["outcome"],
+        "new-failure-candidate"
+    );
+    let missing = compare(&repo, &repo.head(&repo.root), &head);
+    assert_eq!(missing["coverage"], "incomplete");
+    assert_eq!(missing["pairs"][0]["reasons"], json!(["missing-base"]));
+    assert_eq!(missing["head"]["observations"]["unit"]["result"], "fail");
+}
+
+#[test]
+fn compare_distinguishes_missing_recording_from_missing_terminal() {
+    let (repo, clean, broken) = comparison_fixture();
+    let base = last_reference(&repo, &clean, "verification-run-started");
+    let head = last_reference(&repo, &broken, "verification-run-started");
+    rewrite_event(&repo, &broken, "verification-recorded", |v| {
+        v.as_object_mut().unwrap().remove("tested_tree");
+    });
+    let legacy = compare(&repo, &base, &head);
+    assert_eq!(legacy["pairs"][0]["outcome"], "incomparable");
+    assert_eq!(
+        legacy["head"]["observations"]["unit"]["reasons"],
+        json!(["missing-tested-tree"])
+    );
+    copy_event(&repo, &broken, "verification-run-started", |_| {});
+    let interrupted = last_reference(&repo, &broken, "verification-run-started");
+    let report = compare(&repo, &base, &interrupted);
+    assert_eq!(
+        report["head"]["observations"]["unit"]["kind"],
+        "missing-terminal"
+    );
+    assert_eq!(report["coverage"], "incomplete");
+    assert_eq!(report["pairs"][0]["outcome"], "incomparable");
+}
+
+#[test]
+fn compare_requires_matching_context_and_clean_direct_evidence() {
+    let (repo, clean, broken) = comparison_fixture();
+    let base = last_reference(&repo, &clean, "verification-run-started");
+    let head = last_reference(&repo, &broken, "verification-run-started");
+    let event = last_reference(&repo, &broken, "verification-recorded");
+    let path = event_dir(&repo, &broken).join(format!("{}.json", event.split_once(':').unwrap().1));
+    let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (key, value, reason) in [
+        ("command", json!("true"), "command-mismatch"),
+        (
+            "declaration",
+            json!(format!("sha256:{}", "b".repeat(64))),
+            "declaration-mismatch",
+        ),
+        (
+            "target_revision",
+            json!(repo.head(&repo.home.join(".worktrees/repo-clean"))),
+            "binding-mismatch",
+        ),
+        ("hostname", json!("another-host"), "runner-mismatch"),
+        ("execution_limit_ms", json!(2), "limit-mismatch"),
+        ("worktree_dirty", json!(true), "dirty-tree"),
+        ("tree_moved", json!(true), "tree-moved"),
+        ("attested", json!(true), "attested"),
+        ("result", json!("not-admitted"), "not-admitted"),
+        ("environment", Value::Null, "unverified-environment"),
+        ("run_ms", Value::Null, "missing-execution"),
+    ] {
+        let mut changed = original.clone();
+        // Replay validates the redundant work identity and tree facts first.
+        if matches!(key, "declaration" | "hostname") && changed["work_identity"].is_object() {
+            changed["work_identity"][key] = value.clone();
+        }
+        if changed["work_tree"].is_object() {
+            match key {
+                "worktree_dirty" => changed["work_tree"]["clean"] = json!(false),
+                "tree_moved" => changed["work_tree"]["unmoved"] = json!(false),
+                _ => {}
+            }
+        }
+        changed[key] = value;
+        fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let report = compare(&repo, &base, &head);
+        let pair = &report["pairs"][0];
+        assert_eq!(pair["outcome"], "incomparable", "{key}: {pair}");
+        assert!(
+            pair["reasons"].as_array().unwrap().contains(&json!(reason)),
+            "{key}: {pair}"
+        );
+    }
+    fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+    rewrite_event(&repo, &broken, "verification-run-started", |v| {
+        v["mode"] = json!("parallel");
+    });
+    assert_eq!(
+        compare(&repo, &base, &head)["pairs"][0]["reasons"],
+        json!(["mode-mismatch"])
+    );
+}
+
+#[test]
+fn compare_revision_only_does_not_create_a_store_or_guess_a_run() {
+    let repo = Repo::new();
+    let revision = repo.head(&repo.root);
+    let git = repo.root.join(".git");
+    let before = tree_bytes(&git);
+    let report = json_stdout(repo.arc(&repo.root).env("ARC_SESSION", "unknown").args([
+        "gates",
+        "--json",
+        "compare",
+        &revision,
+        &"0".repeat(40),
+    ]));
+    assert_eq!(report["pairs"], json!([]));
+    assert_eq!(report["coverage"], "incomplete");
+    assert_eq!(report["base"]["reasons"], json!(["no-receipt-selected"]));
+    repo.arc(&repo.root)
+        .args(["gates", "compare", "HEAD", &revision])
+        .assert()
+        .failure();
+    assert_eq!(before, tree_bytes(&git));
+}
+
+#[test]
+fn compare_probe_phases_keep_their_expected_results() {
+    let repo = Repo::new();
+    let id = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "phases"])));
+    let wt = repo.home.join(".worktrees/repo-phases");
+    let base = repo.head(&wt);
+    repo.arc(&wt)
+        .args([
+            "brief",
+            &id,
+            "--body-file",
+            "-",
+            "--probes-json",
+            r#"[{"name":"marker","command":"test -f marker"}]"#,
+        ])
+        .write_stdin("marker contract\n")
+        .assert()
+        .success();
+    repo.arc(&wt)
+        .args(["verify", "--probe", "marker", "--probe-phase", "baseline"])
+        .assert()
+        .success();
+    let baseline = last_reference(&repo, &id, "verification-recorded");
+    repo.commit(&wt, "marker", "present\n", "test: add marker");
+    repo.arc(&wt).arg("snapshot").assert().success();
+    repo.arc(&wt)
+        .args(["verify", "--probe", "marker"])
+        .assert()
+        .success();
+    let final_run = last_reference(&repo, &id, "verification-recorded");
+    let report = compare(&repo, &baseline, &final_run);
+    let pair = &report["pairs"][0];
+    let name = pair["name"].as_str().unwrap();
+    assert_eq!(pair["outcome"], "incomparable");
+    assert_eq!(
+        report["base"]["observations"][name]["required_revision"],
+        base
+    );
+    assert_eq!(
+        report["head"]["observations"][name]["required_revision"],
+        repo.head(&wt)
+    );
+    assert_eq!(
+        report["base"]["observations"][name]["expected_result"],
+        "fail"
+    );
+    assert_eq!(
+        report["head"]["observations"][name]["expected_result"],
+        "pass"
+    );
+}
+
+#[test]
+fn compare_matching_gaps_do_not_establish_matching_inputs() {
+    let (repo, clean, broken) = comparison_fixture();
+    let base = last_reference(&repo, &clean, "verification-recorded");
+    let head = last_reference(&repo, &broken, "verification-recorded");
+    assert_eq!(
+        compare(&repo, &head, &base)["pairs"][0]["outcome"],
+        "recovery-candidate"
+    );
+    for change in [&clean, &broken] {
+        rewrite_event(&repo, change, "verification-recorded", |v| {
+            let fields = v.as_object_mut().unwrap();
+            for key in [
+                "environment",
+                "declaration",
+                "work_identity",
+                "work_reference",
+            ] {
+                fields.remove(key);
+            }
+        });
+    }
+    let report = compare(&repo, &base, &head);
+    assert_eq!(report["pairs"][0]["outcome"], "incomparable");
+    assert_eq!(
+        report["pairs"][0]["reasons"],
+        json!(["missing-declaration", "unverified-environment"])
+    );
+    let wrong_change = format!("{clean}:{}", head.split_once(':').unwrap().1);
+    repo.arc(&repo.root)
+        .args(["gates", "compare", &base, &wrong_change])
+        .assert()
+        .failure();
+}

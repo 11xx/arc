@@ -6475,6 +6475,14 @@ GATES
   report exits 16. JSON is `arc-gates/1`, including `confine`.
   See `arc guide gate-costs` and `arc guide gate-confinement`.
 
+  `arc gates compare BASE HEAD [--json]` pairs recorded observations by gate
+  or exact ad hoc command. See `arc gates compare --help` for references.
+  A run lists its selection, which can be a subset. The full required set is
+  unknown. Missing terminals leave execution unknown. Reuse, selector skips,
+  bypasses and attestations supply no fresh execution. Only selected evidence
+  is compared. A candidate describes a difference under recorded conditions
+  and grants no clearance.
+
   `arc gates paths [--json]` reports tracked paths, affected gates and why
   coverage is mandatory, using one `git ls-files` with no ledger reads or
   per-path commands. JSON `arc-gate-paths/1` has `paths` rows (`path`, `gates`,
@@ -8094,6 +8102,7 @@ SCHEMAS
     `arc-candidate/1`                arc candidate show|list --json
     `arc-gates/1`                    arc gates --json
     `arc-gate-paths/1`               arc gates paths --json
+    `arc-gate-comparison/1`          arc gates compare --json
     `arc-workspace-gates/1`          arc workspace gates --json
     `arc-stats/2`                    arc stats --json (optional `window` with `--since`/`--until`)
     `arc-stats-by-model/2`           arc stats --by-model --json (optional `window` with `--since`/`--until`)
@@ -8511,7 +8520,7 @@ RUN A CHANGE
   arc begin <slug>               open it
   arc brief <change>             record what it must do, then edit and commit
   arc snapshot                   record the patchset
-  arc gates; arc gates measure   inspect gate costs; measure without evidence
+  arc gates [measure|compare]    inspect costs, measure gates or compare receipts
   arc verify --all               run the gates and record the evidence
   arc check                      preflight integration
   arc integrate                  land it once review is settled
