@@ -401,6 +401,7 @@ acknowledged_safe = [
   "src/commands/progress/reader.rs",
   "src/commands/progress/settlement.rs",
   "src/commands/progress/settlement/deployment.rs",
+  "src/commands/progress/settlement/conclusion.rs",
   "src/commands/progress/view.rs",
   "src/commands/milestone/matrix.rs",
   "src/commands/milestone/view.rs",

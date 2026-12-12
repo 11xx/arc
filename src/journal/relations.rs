@@ -1,6 +1,7 @@
 //! Explicit evidence links. A journal edge is local to the bundle. An event
 //! citation is checked against the local ledger only when it is available.
 use super::*;
+use anyhow::ensure;
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum, PartialEq)]
@@ -341,4 +342,207 @@ pub(super) fn inspect(dir: &Path, events: &[JournalEvent], problems: &mut Vec<Do
             }
         }
     }
+}
+
+/// A scope reference points at a judgment. Neither the relation's reason
+/// nor its body can supply a decision or an answer.
+pub(crate) struct SettlementReference {
+    pub history: Value,
+    pub content: Option<String>,
+}
+
+pub(crate) fn settlement_references(
+    dir: &Path,
+    events: &[JournalEvent],
+    root: &str,
+) -> Vec<SettlementReference> {
+    let mut verified = HashMap::new();
+    let history = std::cell::OnceCell::new();
+    let mut references = Vec::new();
+    for event in events {
+        let Some(link) = &event.relation else {
+            continue;
+        };
+        let Some(portion) = link
+            .portion
+            .as_deref()
+            .and_then(|s| s.strip_prefix("arc-settlement/1 "))
+        else {
+            continue;
+        };
+        let (scope, answer) = portion
+            .split_once(' ')
+            .map_or((portion, None), |(name, digest)| (name, Some(digest)));
+        if scope != root {
+            continue;
+        }
+        let Some(source) = event.file.as_deref() else {
+            continue;
+        };
+        let mut row = describe(event, events);
+        row.as_object_mut().unwrap().remove("relation");
+        row["corrected"] = json!(!row["corrected"].as_array().is_some_and(Vec::is_empty));
+        for withdrawal in row["withdrawals"].as_array_mut().unwrap() {
+            withdrawal.as_object_mut().unwrap().remove("reason");
+        }
+        row["reference"] = json!({"file":link.file,"question":link.entry,"basis":link.basis,
+            "answer":answer.filter(|s|valid_digest(s))});
+        let mut content = None;
+        let check = (|| -> Result<()> {
+            ensure!(
+                link.kind == Kind::Supports
+                    && link.condition.is_none()
+                    && link.change.is_none()
+                    && link.residual.is_none(),
+                "expected an unconditional scope reference"
+            );
+            let file = link.file.as_deref().context("missing judgment reference")?;
+            ensure!(
+                *history.get_or_init(|| deployment::check_history(events).is_ok()),
+                "ambiguous or unbound evidence history"
+            );
+            ensure!(
+                *verified
+                    .entry(source)
+                    .or_insert_with(|| deployment::verify_file(dir, events, source).is_ok()),
+                "unverified reference block"
+            );
+            row["verified_reference"] = json!(true);
+            ensure_storage_settled(dir, events, file)?;
+            refuse_pending_successor(dir, events, file)?;
+            ensure!(relocation(events, file).is_none(), "relocated judgment");
+            let body = std::io::read_to_string(
+                open_artifact_body_nofollow(dir, file)?.context("judgment unavailable")?,
+            )?;
+            let current =
+                link.basis.as_deref() == Some(&crate::journal_exchange::body_digest(&body));
+            let held: Vec<_> = events
+                .iter()
+                .filter(|e| e.file.as_deref() == Some(file))
+                .cloned()
+                .collect();
+            let mut notes = held.iter().filter(|e| e.event == "note" && e.known());
+            let note = notes.next().context("missing judgment origin")?;
+            ensure!(notes.next().is_none(), "ambiguous judgment origin");
+            let operator = |e: &JournalEvent| {
+                e.actor.as_deref().is_some_and(|actor| {
+                    !actor.trim().is_empty()
+                        && !crate::coordinate::is_placeholder(actor)
+                        && e.on_behalf_of.as_deref().unwrap_or(actor) == "operator"
+                })
+            };
+            match (
+                series::bare_artifact_kind(file).as_deref(),
+                link.entry.as_deref(),
+                answer,
+            ) {
+                (Some("decision"), None, None) => {
+                    row["author"] = json!(RecordedIdentity::from(note));
+                    row["represented"] = json!(note.on_behalf_of);
+                    row["decided_at"] = json!(note.ts);
+                    ensure!(current, "decision basis changed");
+                    // Creation alone names no body digest. The operator's
+                    // reference must attest these exact decision bytes.
+                    ensure!(
+                        operator(note) && operator(event),
+                        "missing operator authority"
+                    );
+                    row["authority"] = json!("operator");
+                    let (_, text) = body
+                        .strip_prefix("# ")
+                        .and_then(|s| s.split_once('\n'))
+                        .context("expected headed decision")?;
+                    content = Some(text.trim().to_owned());
+                }
+                (Some("discussion"), Some(q), Some(digest)) if valid_digest(digest) => {
+                    let mut amendments = Amendments::default();
+                    let mut posed = None;
+                    let mut chosen = None;
+                    for e in &held {
+                        if e.question_id.as_deref() == Some(q) {
+                            match e.event.as_str() {
+                                "question" if posed.is_none() && e.known() => posed = Some(e),
+                                "answer"
+                                    if posed.is_some()
+                                        && e.known()
+                                        && !amendments.answer_stands(q) =>
+                                {
+                                    if e.digest.as_deref() == Some(digest) {
+                                        ensure!(chosen.replace(e).is_none(), "ambiguous answer");
+                                    }
+                                }
+                                "question" | "answer" => bail!("conflicting answer history"),
+                                _ => {}
+                            }
+                        }
+                        amendments.observe(e);
+                    }
+                    let posed = posed.context("missing question")?;
+                    let chosen = chosen.context("missing cited answer")?;
+                    let id = chosen
+                        .settlement_id()
+                        .context("missing settlement identity")?;
+                    row["author"] = json!(RecordedIdentity::from(chosen));
+                    row["represented"] = json!(chosen.on_behalf_of);
+                    row["decided_at"] = json!(chosen.ts);
+                    row["settlement"] = json!(id);
+                    row["mandate"] = json!({"by":RecordedIdentity::from(posed),"represented":posed.on_behalf_of,"settle_by":posed.settle_by});
+                    let sections = crate::journal_exchange::sections(&body, &held)?;
+                    ensure!(
+                        sections.iter().any(|s| s.id == format!("answer:{q}:{id}")
+                            && crate::journal_exchange::body_digest(&body[s.start..s.end])
+                                == digest),
+                        "answer bytes unavailable"
+                    );
+                    content = chosen.option.clone();
+                    ensure!(
+                        amendments.settlement_id(q) == Some(&id) && amendments.answer_stands(q),
+                        "answer withdrawn or superseded"
+                    );
+                    ensure!(
+                        amendments.corrected_fields(q).is_empty()
+                            && amendments
+                                .corrected_fields(&format!("answer:{q}"))
+                                .is_empty(),
+                        "corrected question or answer"
+                    );
+                    ensure!(current, "discussion basis changed");
+                    match posed.settle_by.as_deref() {
+                        None | Some("person") if operator(chosen) => {
+                            row["authority"] = json!("operator")
+                        }
+                        Some(name) if name.starts_with("delegate:") && operator(posed) => {
+                            let delegate = &name["delegate:".len()..];
+                            ensure!(
+                                !crate::coordinate::is_placeholder(delegate)
+                                    && chosen.actor.as_deref() == Some(delegate)
+                                    && chosen.on_behalf_of.is_none()
+                                    && chosen.off_menu != Some(true)
+                                    && posed
+                                        .options
+                                        .iter()
+                                        .flatten()
+                                        .any(|o| Some(o) == chosen.option.as_ref()),
+                                "answer outside delegated mandate"
+                            );
+                            row["authority"] = json!("delegate");
+                        }
+                        _ => bail!("missing operator or delegated authority"),
+                    }
+                }
+                _ => bail!("expected a decision or exact discussion answer"),
+            }
+            ensure!(!is_consumed(events, file), "judgment consumed");
+            ensure!(row["corrected"] == false, "reference corrected");
+            Ok(())
+        })();
+        if let Err(error) = check {
+            row["error"] = json!(error.to_string());
+        }
+        references.push(SettlementReference {
+            history: row,
+            content,
+        });
+    }
+    references
 }

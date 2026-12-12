@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+mod conclusion;
 mod deployment;
 
 const SETTLEMENT_SCHEMA: &str = "arc-settlement/1";
@@ -32,6 +33,7 @@ struct Project {
     dir: PathBuf,
     ledger: Ledger,
     log: OnceCell<Reading<Vec<JournalEvent>>>,
+    stamp: OnceCell<(u64, std::time::SystemTime)>,
 }
 
 impl Project {
@@ -42,6 +44,12 @@ impl Project {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
+    fn revision(&self) -> Result<(u64, std::time::SystemTime)> {
+        let meta = self.dir.join("events.jsonl").symlink_metadata()?;
+        ensure!(meta.is_file(), "journal unavailable");
+        Ok((meta.len(), meta.modified()?))
+    }
+
     fn read(&self) -> Result<Vec<JournalEvent>> {
         for path in [&self.dir, &self.dir.join("events.jsonl")] {
             let meta = path
@@ -49,22 +57,27 @@ impl Project {
                 .with_context(|| format!("cannot inspect {}", path.display()))?;
             ensure!(!meta.is_symlink(), "redirected journal");
         }
+        let _ = self.stamp.set(self.revision()?);
         crate::perf::count("journal_projections", 1);
         journal::read_events_strict_in(&self.dir)?.context("missing journal log")
     }
 
-    fn storage(&self, file: &str) -> Result<&'static str> {
+    fn storage(&self, file: &str) -> Result<(&'static str, std::fs::File)> {
         ensure!(
             series::bare_artifact_kind(file).is_some(),
             "invalid artifact name"
         );
         journal::ensure_storage_settled(&self.dir, self.events()?, file)?;
-        journal::open_artifact_body_nofollow(&self.dir, file)?.context("artifact unavailable")?;
-        Ok(if self.dir.join(file).try_exists()? {
-            "live"
-        } else {
-            "archived"
-        })
+        let handle = journal::open_artifact_body_nofollow(&self.dir, file)?
+            .context("artifact unavailable")?;
+        Ok((
+            if self.dir.join(file).try_exists()? {
+                "live"
+            } else {
+                "archived"
+            },
+            handle,
+        ))
     }
 }
 
@@ -83,6 +96,10 @@ struct Report {
     items: Vec<Value>,
     changes: Vec<Value>,
     deployments: Vec<Value>,
+    obligations: Vec<conclusion::Obligation>,
+    judgments: Vec<Value>,
+    coverage_judgment: &'static str,
+    conclusion: Value,
     unknowns: Vec<Value>,
 }
 
@@ -146,6 +163,7 @@ impl Scope {
                 .map_or_else(|| Ledger::none(&route.journal_dir), Ledger::at),
             dir: route.journal_dir,
             log: OnceCell::new(),
+            stamp: OnceCell::new(),
         });
         Ok(id)
     }
@@ -166,9 +184,25 @@ impl Scope {
                 let mut fact = json!({"project":project, "file":file});
                 if let Ok(events) = p.events() {
                     fact["consumed"] = json!(journal::is_consumed(events, file));
+                    let mut history = Vec::new();
+                    for e in events.iter().filter(|e| e.file.as_deref() == Some(file)) {
+                        if matches!(e.event.as_str(), "consumed" | "reopened") {
+                            history.push(json!({
+                                "event": e.event, "id": e.consumption_id(), "reopens": e.reopens,
+                                "at": e.timestamp(), "writer": journal::RecordedIdentity::from(e)
+                            }));
+                        }
+                    }
+                    fact["dispositions"] = Value::Array(history);
                 }
-                match p.storage(file) {
-                    Ok(storage) => fact["storage"] = json!(storage),
+                match p
+                    .storage(file)
+                    .and_then(|(storage, handle)| Ok((storage, journal::body_digest_file(handle)?)))
+                {
+                    Ok((storage, digest)) => {
+                        fact["storage"] = json!(storage);
+                        fact["digest"] = json!(digest);
+                    }
                     Err(error) => self.report.gap(&fact, format!("{error:#}")),
                 }
                 fact
@@ -188,7 +222,7 @@ impl Scope {
                 "question unavailable",
             );
         }
-        json!({"discussion":discussion,"question":question,"facts":facts})
+        json!({"discussion":discussion,"question":question,"facts":facts,"settlement":facts.as_ref().and_then(|f| f.settlement.as_ref())})
     }
 
     fn register(&mut self, project: usize, s: series::Series) -> Rc<series::Series> {
@@ -365,7 +399,7 @@ impl Scope {
             "deployment_applicability":"unknown",
             "standing":item.stands(), "proof_required":item.stands() && s.item_requires_proof(item), "proof":proof,
             "key":key, "in_root":self.roots.contains(&(project,key.series.clone())),
-            "title":item.title,"state":item.state,"note":item.note,"wave":item.wave,
+            "title":item.title,"state":item.state,"state_at":item.state_at,"note":item.note,"wave":item.wave,
             "source":source,"waits_on":wait,"resolved_by":item.resolved_by,"resolution":resolution,
             "link":link,"unmapped":unmapped,"depends_on":item.depends_on,"split_into":item.split_into,
             "transferred_from":item.transferred_from,"transferred_to":item.transferred_to,
@@ -439,7 +473,10 @@ impl Scope {
             self.item(&key, &s, item);
             if let Some(to) = &item.transferred_to {
                 match self.destination(&key, to) {
-                    Ok(dest) => stack.push(Step::Enter(dest)),
+                    Ok(dest) => {
+                        self.report.items[self.selected[&key]]["destination"] = json!(dest);
+                        stack.push(Step::Enter(dest));
+                    }
                     Err(error) => self
                         .report
                         .gap(to, format!("transfer unresolved: {error:#}")),
@@ -478,6 +515,7 @@ impl Scope {
                     .gap(json!({"repository":id}), format!("{error:#}"));
             }
         }
+        let incomplete_inputs = !self.report.unknowns.is_empty();
         deployment::project(&self.projects, &self.selected, &mut self.report);
         for (id, p) in self.projects.iter().enumerate() {
             let slugs: Vec<_> = self
@@ -489,6 +527,7 @@ impl Scope {
                 .projects
                 .push(json!({"project":id,"journal_dir":p.dir,"slugs":slugs}));
         }
+        conclusion::project(&self.projects, &mut self.report, incomplete_inputs);
         self.report
     }
 }
@@ -499,6 +538,7 @@ pub(crate) fn report(ctx: &Ctx, root: Root<'_>, json: bool) -> Result<i32> {
         dir: journal::resolve_dir(&ctx.cwd)?,
         ledger: Ledger::local(ctx),
         log: OnceCell::new(),
+        stamp: OnceCell::new(),
     });
     let selected = scope.select(root)?;
     scope.walk(selected);
@@ -507,7 +547,6 @@ pub(crate) fn report(ctx: &Ctx, root: Root<'_>, json: bool) -> Result<i32> {
         #[derive(Serialize)]
         struct Document {
             schema: &'static str,
-            coverage_judgment: &'static str,
             partial: bool,
             #[serde(flatten)]
             report: Report,
@@ -516,7 +555,6 @@ pub(crate) fn report(ctx: &Ctx, root: Root<'_>, json: bool) -> Result<i32> {
             "{}",
             serde_json::to_string_pretty(&Document {
                 schema: SETTLEMENT_SCHEMA,
-                coverage_judgment: "missing",
                 partial: !report.unknowns.is_empty(),
                 report,
             })?
@@ -527,9 +565,18 @@ pub(crate) fn report(ctx: &Ctx, root: Root<'_>, json: bool) -> Result<i32> {
         } else {
             " (partial)"
         };
-        println!("Settlement intent{status} · coverage judgment missing");
+        println!(
+            "Settlement intent{status} · coverage judgment {} · local {} · whole {}",
+            report.coverage_judgment,
+            report.conclusion["local"].as_str().unwrap(),
+            report.conclusion["whole"].as_str().unwrap()
+        );
+        let obligations: Vec<_> = report.obligations.iter().map(|o| json!(o)).collect();
         for (kind, rows) in [
+            ("conclusion", std::slice::from_ref(&report.conclusion)),
             ("root", std::slice::from_ref(&report.root)),
+            ("judgment", report.judgments.as_slice()),
+            ("obligation", obligations.as_slice()),
             ("project", report.projects.as_slice()),
             ("series", report.series.as_slice()),
             ("item", report.items.as_slice()),
@@ -564,11 +611,13 @@ impl Repository {
             .context("repository unavailable")?;
         let events = store.repository_events()?;
         let mut workers: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-        for round in crate::commands::run::rounds(&events) {
-            let Some(crate::commands::run::RunSubject::Change { id }) = round.subject else {
+        let rounds = crate::commands::run::rounds(&events);
+        let mut has_deferrals = false;
+        for round in &rounds {
+            let Some(crate::commands::run::RunSubject::Change { id }) = &round.subject else {
                 continue;
             };
-            if !self.changes.contains_key(&id) {
+            if !self.changes.contains_key(id) {
                 continue;
             }
             let Payload::RunDispatched {
@@ -579,12 +628,31 @@ impl Repository {
             else {
                 continue;
             };
-            workers.entry(id).or_default().push(json!({
+            has_deferrals |= round
+                .ending
+                .as_ref()
+                .is_some_and(|e| !e.deferred.is_empty());
+            workers.entry(id.clone()).or_default().push(json!({
                 "dispatch":round.dispatch.event_id, "route":route,"brief":brief_event_id,
                 "at":round.dispatch.created_at,
-                "binding":round.binding.map(|b|json!({"event":b.event.event_id,"conflicted":!b.conflicts.is_empty(),"role":b.role})),
-                "ending":round.ending.map(|e|json!({"event":e.event.event_id,"at":e.event.created_at,"outcome":e.outcome})),
+                "binding":round.binding.as_ref().map(|b|json!({"event":b.event.event_id,"conflicted":!b.conflicts.is_empty(),"role":b.role})),
+                "ending":round.ending.as_ref().map(|e|json!({"event":e.event.event_id,"at":e.event.created_at,"outcome":e.outcome})),
             }));
+        }
+        if has_deferrals {
+            for open in crate::commands::run::open_deferrals(&events) {
+                if let Some(crate::commands::run::RunSubject::Change { id }) = open.subject {
+                    if let Some(linked) = self.changes.get(&id) {
+                        conclusion::worker_deferral(
+                            report,
+                            linked,
+                            self.project,
+                            &open.dispatch_event_id,
+                            &open.finding,
+                        );
+                    }
+                }
+            }
         }
         for (change, mut linked) in self.changes {
             let subject = report.changes[linked.row].clone();
@@ -593,7 +661,20 @@ impl Repository {
             let result = read.held_events(&change).and_then(|events| {
                 ensure!(!events.is_empty(), "change absent from ledger");
                 let state = read.project(&events)?;
+                conclusion::ledger(report, &linked, self.project, &state);
                 let row = &mut report.changes[linked.row];
+                row["revision"] = json!(crate::journal_exchange::body_digest(
+                    &serde_json::to_string(events.as_slice())?
+                ));
+                row["guard_history"] = json!(state.guard_decisions);
+                if crate::operator_corrections::applies(&state) {
+                    row["operator_corrections"] = json!(crate::operator_corrections::derive(
+                        &state,
+                        &rounds,
+                        project.events().ok().map(|e| (project.dir.as_path(), e)),
+                        false
+                    ));
+                }
                 row["stage"] = json!(recorded_stage(&state, &mut linked.stage));
                 row["closure"] = json!(state.closure.as_ref().map(|c| c.outcome));
                 let history = History {
@@ -648,6 +729,10 @@ impl History<'_> {
         );
         if let Some(c) = &state.closure {
             row["closure_event"] = json!(c.event_id);
+            row["review_waiver"] = json!(c
+                .authorization
+                .as_ref()
+                .and_then(|a| a.audit_debt_event_id.as_ref()));
             row["superseded_by"] = json!(c.superseded_by);
         }
         row["set_aside"] = json!(state.set_aside);

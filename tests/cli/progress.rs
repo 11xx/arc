@@ -5596,3 +5596,590 @@ fn deployment_checks_the_cited_after_integration_receipt() {
     }
     assert_eq!(read()["changes"], before["changes"]);
 }
+
+fn settlement(repo: &Repo, root: &str) -> serde_json::Value {
+    let route = if root.ends_with("-milestone.md") {
+        "milestone"
+    } else {
+        "progress"
+    };
+    json_stdout(
+        repo.arc(&repo.root)
+            .args([route, root, "--settlement", "--json"]),
+    )
+}
+
+fn declaration(repo: &Repo, cwd: &Path, file: &str, item: &str, fact: serde_json::Value) -> String {
+    deployment(
+        repo,
+        cwd,
+        file,
+        serde_json::json!({
+            "series":file,"item":item,"deliverable":"thing","destination":"local","observer":"tester",
+            "basis":"report","at":"2026-01-01T00:00:01Z","fact":fact
+        }),
+    )
+}
+
+fn scope_reference(
+    repo: &Repo,
+    cwd: &Path,
+    file: &str,
+    root: &str,
+    target: &str,
+    suffix: &str,
+) -> String {
+    let view = json_stdout(repo.arc(cwd).args([
+        "journal",
+        "reconcile",
+        target.split('#').next().unwrap(),
+        "--json",
+    ]));
+    stdout(
+        repo.arc(cwd)
+            .args([
+                "journal",
+                "evidence",
+                file,
+                "--relation",
+                "supports",
+                "--ref",
+                target,
+                "--basis",
+                view["items"][0]["body_digest"].as_str().unwrap(),
+                "--portion",
+                &format!("arc-settlement/1 {root}{suffix}"),
+                "--reason",
+                "private rationale",
+                "--actor",
+                "operator",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("private citation"),
+    )
+    .split_whitespace()
+    .last()
+    .unwrap()
+    .into()
+}
+
+fn judgment(doc: &serde_json::Value, project: usize, verdict: &str, exceptions: &[&str]) -> String {
+    let carry: Vec<_> = doc["obligations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["project"] == project && exceptions.iter().any(|kind| o["kind"] == *kind))
+        .map(|o| &o["exception"])
+        .collect();
+    serde_json::json!({"settlement":{"project":project,"basis":doc["conclusion"]["basis"],"verdict":verdict,"carry":carry}}).to_string()
+}
+
+fn decide(repo: &Repo, cwd: &Path, source: &str, root: &str, topic: &str, content: &str) -> String {
+    let decision = stdout(
+        repo.arc(cwd)
+            .args([
+                "journal",
+                "decision",
+                topic,
+                "--no-scaffold",
+                "--actor",
+                "operator",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(content.to_owned()),
+    );
+    let file = Path::new(decision.trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    scope_reference(repo, cwd, source, root, file, "")
+}
+
+fn withdraw(repo: &Repo, cwd: &Path, file: &str, id: &str) {
+    stdout(
+        repo.arc(cwd)
+            .args([
+                "journal",
+                "retract",
+                file,
+                "--target",
+                id,
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("private withdrawal"),
+    );
+}
+
+#[test]
+fn settlement_requires_exact_exclusions_and_invalidates_changed_intent() {
+    let repo = Repo::new();
+    let cwd = &repo.root;
+    let plan = write_journal_artifact(&repo, cwd, "plan", "promise", "# Original\n");
+    let file = progress(
+        &repo,
+        cwd,
+        &[
+            "start",
+            "deliver",
+            "--title",
+            "Deliver",
+            "--follows",
+            &plan,
+            "--item",
+            "A",
+            "--item",
+            "B",
+        ],
+    );
+    let file = file.lines().next().unwrap();
+    let read = || settlement(&repo, file);
+    let by = write_journal_artifact(
+        &repo,
+        cwd,
+        "conclusion",
+        "claim",
+        "# Everything is complete\n",
+    );
+    progress(&repo, cwd, &["done", file, "i1", "--by", &by]);
+    progress(&repo, cwd, &["drop", file, "i2", "--reason", "removed"]);
+    declaration(&repo, cwd, file, "i1", "not-applicable".into());
+    let doc = read();
+    assert_eq!(doc["conclusion"]["whole"], "open");
+    let first = decide(
+        &repo,
+        cwd,
+        file,
+        file,
+        "partial",
+        &judgment(&doc, 0, "accept", &[]),
+    );
+    assert_eq!(read()["coverage_judgment"], "accepted");
+    assert_eq!(read()["conclusion"]["local"], "open");
+    let second = decide(
+        &repo,
+        cwd,
+        file,
+        file,
+        "scoped",
+        &judgment(&doc, 0, "accept", &["exclusion"]),
+    );
+    assert_eq!(read()["coverage_judgment"], "conflicting");
+    withdraw(&repo, cwd, file, &first);
+    assert_eq!(read()["conclusion"]["complete"], true);
+    let before = report(&repo, cwd, &[file]);
+    start(&repo, cwd, "unrelated", &["Unlinked"]);
+    assert_eq!(read()["conclusion"]["complete"], true);
+    fs::write(journal_dir(&repo, cwd).join(&plan), "# Amended\n").unwrap();
+    let stale = read();
+    assert_eq!(stale["coverage_judgment"], "stale");
+    assert_eq!(stale["conclusion"]["whole"], "open");
+    assert_ne!(doc["conclusion"]["basis"], stale["conclusion"]["basis"]);
+    withdraw(&repo, cwd, file, &second);
+    assert_eq!(read()["coverage_judgment"], "missing");
+    assert_eq!(before, report(&repo, cwd, &[file]));
+    let plain = progress(&repo, cwd, &[file, "--settlement", "--plain"]);
+    assert!(plain.contains("withdrawn") && !plain.contains("private"));
+}
+
+#[test]
+fn settlement_binds_delegation_to_the_exact_standing_answer() {
+    let repo = Repo::new();
+    let cwd = &repo.root;
+    let file = start(&repo, cwd, "delivery", &["A"]);
+    let by = write_journal_artifact(&repo, cwd, "conclusion", "claim", "# Result\n");
+    progress(&repo, cwd, &["done", &file, "i1", "--by", &by]);
+    declaration(&repo, cwd, &file, "i1", "not-applicable".into());
+    let read = || settlement(&repo, &file);
+    let choice = judgment(&read(), 0, "accept", &[]);
+    let no_authority = write_journal_artifact(&repo, cwd, "decision", "stranger", &choice);
+    let unsupported = scope_reference(&repo, cwd, &file, &file, &no_authority, "");
+    assert_eq!(read()["coverage_judgment"], "unconfirmed");
+    withdraw(&repo, cwd, &file, &unsupported);
+    let (_, discussion) = journal_artifact(&repo, "review-scope", "discussion", "# Scope\n");
+    stdout(
+        repo.arc(cwd)
+            .args([
+                "journal",
+                "question",
+                &discussion,
+                "--actor",
+                "operator",
+                "--placement",
+                "opening",
+                "--settle-by",
+                "delegate",
+                "--delegate",
+                "Lead",
+                "--option",
+                &choice,
+                "--option",
+                "decline",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Settle the named scope?"),
+    );
+    let view = json_stdout(
+        repo.arc(cwd)
+            .args(["journal", "discussion", &discussion, "--json"]),
+    );
+    let q = view["questions"][0]["id"].as_str().unwrap();
+    let answer = |actor| {
+        stdout(
+            repo.arc(cwd)
+                .args([
+                    "journal",
+                    "answer",
+                    &discussion,
+                    "--question",
+                    q,
+                    "--option",
+                    &choice,
+                    "--actor",
+                    actor,
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("private answer"),
+        );
+        let events = journal_event_log(&journal_dir(&repo, cwd));
+        let digest = events
+            .iter()
+            .rev()
+            .find(|e| e["event"] == "answer")
+            .unwrap()["digest"]
+            .as_str()
+            .unwrap();
+        scope_reference(
+            &repo,
+            cwd,
+            &file,
+            &file,
+            &format!("{discussion}#{q}"),
+            &format!(" {digest}"),
+        )
+    };
+    let wrong = answer("Other");
+    assert_eq!(read()["conclusion"]["local"], "open");
+    withdraw(&repo, cwd, &file, &wrong);
+    withdraw(&repo, cwd, &discussion, &format!("answer:{q}"));
+    let right = answer("Lead");
+    let accepted = read();
+    assert_eq!(accepted["conclusion"]["whole"], "ready", "{accepted}");
+    assert!(accepted["judgments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|j| j["authority"] == "delegate" && j["author"]["actor"] == "Lead"));
+    withdraw(&repo, cwd, &discussion, &format!("answer:{q}"));
+    let withdrawn = read();
+    assert_eq!(withdrawn["conclusion"]["whole"], "open");
+    assert!(withdrawn.to_string().contains("answer withdrawn"));
+    assert!(!withdrawn.to_string().contains("private answer"));
+    withdraw(&repo, cwd, &file, &right);
+    let fresh = answer("Lead");
+    assert_eq!(read()["conclusion"]["complete"], true);
+    withdraw(&repo, cwd, &file, &fresh);
+    assert_eq!(read()["conclusion"]["local"], "open");
+}
+
+#[test]
+fn settlement_separates_acknowledged_transfer_from_partner_completion() {
+    use serde_json::json;
+    let repo = Repo::new();
+    let cwd = &repo.root;
+    let remote = sibling_project(&repo, "peer");
+    let local = start(&repo, cwd, "local", &["Transfer", "Host"]);
+    let peer = start(&repo, &remote, "other", &["Outside scope"]);
+    progress(
+        &repo,
+        cwd,
+        &[
+            "transfer",
+            &local,
+            "i1",
+            "--to",
+            &format!("peer::{peer}"),
+            "--reason",
+            "other owner",
+        ],
+    );
+    let ms = stdout(
+        repo.arc(cwd)
+            .args(["milestone", "start", "release", "--title", "Release"]),
+    );
+    let ms = ms.trim();
+    stdout(
+        repo.arc(cwd)
+            .args(["milestone", "track", "add", ms, &local]),
+    );
+    let by = write_journal_artifact(&repo, &remote, "conclusion", "claim", "# Delivered\n");
+    progress(&repo, &remote, &["done", &peer, "i2", "--by", &by]);
+    let build = json!({"digest":format!("sha256:{}","a".repeat(64))});
+    let target = declaration(
+        &repo,
+        &remote,
+        &peer,
+        "i2",
+        json!({"required":{"expected":build,"restart":false}}),
+    );
+    let host_by = write_journal_artifact(&repo, cwd, "conclusion", "host-done", "# Delivered\n");
+    progress(&repo, cwd, &["done", &local, "i2", "--by", &host_by]);
+    let requirement = declaration(
+        &repo,
+        cwd,
+        &local,
+        "i2",
+        json!({"required":{"expected":build,"restart":false,"partner":target}}),
+    );
+    let measure = |at: &str, compatibility: Option<serde_json::Value>| {
+        deployment(
+            &repo,
+            cwd,
+            &local,
+            json!({
+                "series":local,"item":"i2","deliverable":"thing","destination":"local",
+                "observer":"tester","basis":"report","at":at,
+                "fact":{"observed":{"file":local,"requirement":requirement,"outcome":"measured",
+                    "resolved":"local","installed":build,"compatibility":compatibility}}
+            }),
+        )
+    };
+    measure("2026-01-01T00:00:02Z", None);
+    stdout(
+        repo.arc(cwd)
+            .args(["milestone", "close", ms, "--note", "Claimed finished"]),
+    );
+    let read = || settlement(&repo, ms);
+    let initial = read();
+    assert_eq!(initial["items"].as_array().unwrap().len(), 3);
+    let local_judgment = judgment(&initial, 0, "accept", &["handoff", "compatibility"]);
+    decide(&repo, cwd, &local, ms, "host", &local_judgment);
+    assert_eq!(read()["conclusion"]["local"], "open");
+    let ack = decide(
+        &repo,
+        &remote,
+        &peer,
+        ms,
+        "take",
+        &judgment(&initial, 1, "acknowledge", &[]),
+    );
+    let acknowledged = read();
+    assert_eq!(
+        acknowledged["conclusion"]["local"], "ready-with-carry",
+        "{acknowledged}"
+    );
+    assert_eq!(acknowledged["conclusion"]["whole"], "open");
+    withdraw(&repo, &remote, &peer, &ack);
+    let reject = decide(
+        &repo,
+        &remote,
+        &peer,
+        ms,
+        "refuse",
+        &judgment(&initial, 1, "reject", &[]),
+    );
+    assert_eq!(read()["conclusion"]["local"], "open");
+    assert_eq!(read()["projects"][1]["judgment"], "rejected");
+    withdraw(&repo, &remote, &peer, &reject);
+    decide(
+        &repo,
+        &remote,
+        &peer,
+        ms,
+        "accept",
+        &judgment(&initial, 1, "accept", &[]),
+    );
+    assert_eq!(read()["conclusion"]["whole"], "open");
+    assert_eq!(read()["conclusion"]["local"], "ready-with-carry");
+    let observed = deployment(
+        &repo,
+        &remote,
+        &peer,
+        json!({"series":peer,"item":"i2","deliverable":"thing",
+        "destination":"local","observer":"tester","basis":"report","at":"2026-01-01T00:00:02Z",
+        "fact":{"observed":{"file":peer,"requirement":target,"outcome":"measured","installed":build,"resolved":"local"}}}),
+    );
+    assert_eq!(
+        read()["deployments"][0]["compatibility"],
+        "missing-compatibility"
+    );
+    assert_eq!(read()["conclusion"]["whole"], "open");
+    measure(
+        "2026-01-01T00:00:03Z",
+        Some(json!({"observation":observed,"witness":"paired"})),
+    );
+    let complete = read();
+    assert_eq!(complete["conclusion"]["complete"], true, "{complete}");
+    assert_eq!(complete["conclusion"]["whole"], "ready");
+    withdraw(&repo, &remote, &peer, &observed);
+    assert_eq!(read()["conclusion"]["whole"], "open");
+    withdraw(&repo, &remote, &peer, &target);
+    assert_eq!(read()["coverage_judgment"], "stale");
+}
+
+#[test]
+fn settlement_discharge_keeps_the_independent_deferred_finding() {
+    let repo = Repo::new();
+    let cwd = &repo.root;
+    fs::create_dir_all(cwd.join(".arc")).unwrap();
+    repo.commit(
+        cwd,
+        ".arc/policy.toml",
+        "[policy]\nforbid_self_approval=true\n",
+        "policy: separate reviewers",
+    );
+    let file = start(&repo, cwd, "joint", &["One", "Two"]);
+    start(&repo, cwd, "backlog", &["Follow up"]);
+    let (change, wt, _) = change_with_patchset(&repo, "shared");
+    for item in ["i1", "i2"] {
+        progress(&repo, cwd, &["link", &file, item, &change]);
+        declaration(&repo, cwd, &file, item, "not-applicable".into());
+    }
+    stdout(
+        repo.arc(&wt)
+            .args(["finding", &change, "--summary", "Future investigation"]),
+    );
+    let findings = json_stdout(
+        repo.arc(&wt)
+            .args(["findings", &change, "--format", "json"]),
+    );
+    let id = findings["findings"][0]["id"].as_str().unwrap();
+    stdout(repo.arc(&wt).args([
+        "resolve",
+        &change,
+        id,
+        "--status",
+        "deferred",
+        "--to",
+        "backlog:i1",
+    ]));
+    stdout(repo.arc(&wt).args([
+        "integrate",
+        &change,
+        "--debt",
+        "fixture",
+        "--importance",
+        "low",
+    ]));
+    let dispatch = |subject: &str| {
+        stdout(repo.arc(cwd).args([
+            "run",
+            "dispatch",
+            "--route",
+            "r",
+            "--worktree",
+            "w",
+            "--change",
+            subject,
+        ]))
+        .lines()
+        .find_map(|line| line.strip_prefix("event: "))
+        .unwrap()
+        .to_owned()
+    };
+    let deferred = repo.home.join("deferred.json");
+    fs::write(
+        &deferred,
+        r#"[{"id":"def-open","summary":"private issue","why":"future scope"}]"#,
+    )
+    .unwrap();
+    for subject in [change.as_str(), "unrelated"] {
+        stdout(
+            repo.arc(cwd)
+                .args([
+                    "run",
+                    "end",
+                    &dispatch(subject),
+                    "--outcome",
+                    "completed",
+                    "--deferred-json",
+                ])
+                .arg(&deferred),
+        );
+    }
+    let read = || settlement(&repo, &file);
+    let before = read();
+    let rows = |doc: &serde_json::Value, kind: &str| {
+        doc["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["kind"] == kind)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let debts = rows(&before, "review-debt");
+    assert_eq!(debts.len(), 1, "{before}");
+    assert_eq!(debts[0]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(debts[0]["standing"], "owed");
+    assert_eq!(
+        before["changes"][0]["review_waiver"],
+        debts[0]["subject"]["event"]
+    );
+    assert_eq!(debts[0]["subject"]["importance"]["rank"], "low");
+    assert_eq!(rows(&before, "review-finding")[0]["standing"], "deferred");
+    decide(
+        &repo,
+        cwd,
+        &file,
+        &file,
+        "carry",
+        &judgment(
+            &before,
+            0,
+            "accept",
+            &["proof", "review-debt", "review-finding", "worker-finding"],
+        ),
+    );
+    let approved = read();
+    assert_eq!(
+        approved["conclusion"]["local"], "ready-with-carry",
+        "{approved}"
+    );
+    assert_eq!(approved["conclusion"]["complete"], false);
+    assert_eq!(
+        json_stdout(repo.arc(cwd).args(["status", &change, "--json"]))["debt_outstanding"],
+        true
+    );
+    stdout(repo.arc(cwd).env("ARC_ACTOR", "Auditor").args([
+        "audit",
+        &change,
+        "--verdict",
+        "approved",
+    ]));
+    let after = read();
+    let debts = rows(&after, "review-debt");
+    assert_eq!(debts[0]["standing"], "discharged");
+    assert!(debts[0]["subject"]["discharge"].is_string());
+    assert_eq!(debts[0]["carried"], false);
+    let findings = rows(&after, "review-finding");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["carried"], true);
+    assert!(findings[0]["subject"]["home"].to_string().contains(":i1"));
+    assert_eq!(after["conclusion"]["local"], "ready-with-carry");
+    let workers = rows(&after, "worker-finding");
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0]["carried"], true);
+    assert_eq!(workers[0]["items"].as_array().unwrap().len(), 2);
+    assert!(!after.to_string().contains("private issue"));
+    stdout(repo.arc(cwd).args([
+        "run",
+        "end",
+        &dispatch(&change),
+        "--outcome",
+        "completed",
+        "--collects",
+        "def-open",
+    ]));
+    let collected = read();
+    assert!(rows(&collected, "worker-finding").is_empty());
+    assert_eq!(
+        rows(&collected, "review-finding")[0]["standing"],
+        "deferred"
+    );
+}

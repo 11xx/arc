@@ -8077,9 +8077,91 @@ SETTLEMENT
   A closed change can be abandoned or superseded. A transferred item leaves
   the progress count even when its destination is unavailable. A done item
   can still have an open filing. Retirement and milestone closure describe
-  history. Coverage judgment stays missing even for an empty scope or a
-  complete progress bar. The report changes no state and establishes neither
-  deployment nor authority to conclude.
+  history. Use `conclusion.local` for the lead's answer and
+  `conclusion.whole` for the entire selection. A complete progress
+  bar supplies no coverage judgment. The report makes no decisions,
+  grants no permissions and changes no state.
+
+  Read `coverage_judgment` for the root and each project's `judgment`
+  for that owner's share. Inspect `judgments` for the exact reference,
+  author, represented subject, mandate, recording time and scope. A
+  reference points to a decision or answer. Evidence alone cannot
+  supply the choice. The identities are recorded claims. Arc authenticates
+  neither a person nor a delegation.
+
+  To cite an explicit judgment, read the named root with --settlement
+  --json. Copy `conclusion.basis`, the deciding project number and only
+  the approved `exception` IDs from that project's `obligations`. Record
+  the following object as the entire body below a decision's H1, or as
+  the exact single-line option chosen on a discussion question. Use
+  lowercase sha256: digests and at most 65536 bytes of JSON.
+
+    {"settlement":{"basis":"sha256:HEX","project":0,
+                   "verdict":"accept","carry":[]}}
+
+  `accept` covers this owner's selected items and declared requirements,
+  subject to the listed exceptions. `acknowledge` accepts responsibility
+  for the handoff only. `reject` records disagreement. Both require empty
+  carry. For a decision use `arc journal decision` with --no-scaffold.
+  The decision and its exact digest citation both need an explicit
+  operator attribution (actor operator, or a named recorder acting
+  --on-behalf-of operator). The creation event alone binds no body bytes.
+  A person question needs a standing operator answer. Alternatively an
+  operator-attributed question may name a lead with --settle-by delegate
+  --delegate NAME. The answer must be by that actor directly and select
+  an offered scope object. An unrestricted question supplies no mandate.
+
+  In the deciding project's journal cite the decision or discussion
+  from a live artifact, such as the series or a separate successor.
+  Use a separate artifact from the judgment and from any plan, source
+  or resolution whose exact body belongs to the basis. Use
+  `arc journal evidence FILE --relation supports --ref TARGET
+  --basis DIGEST --portion "arc-settlement/1 ROOT" --reason WHY
+  --body-file -`. ROOT is the exact series or milestone filename,
+  including for a foreign owner's reference. TARGET is a local decision
+  filename. For an answer use DISCUSSION#QUESTION as TARGET and append
+  a space and that answer event's block digest inside the portion
+  quotes. Read the answer digest with `arc journal events`. DIGEST is the
+  entire target artifact's body_digest from `arc journal reconcile`.
+  Keep this reference unconditional and separate from any ledger link.
+  The reference writer and the answer author are independent.
+
+  Inspect every conflicting, invalid or unconfirmed citation. Revoke
+  an obsolete reference with `arc journal retract` by its evidence ID.
+  A withdrawn or corrected answer, changed target bytes, consumed
+  judgment or unverifiable evidence requires a fresh reference. A new
+  answer cannot inherit an old citation. Distinct standing judgments
+  conflict even if one was recorded later. Stale scope judgments remain
+  historical. Re-read after a change in intent, project selection, item
+  state, linked subject, required targets or exceptions. Each project
+  gives its observed journal revision. A changed log during the read
+  leaves settlement open. There is no atomic cross-project snapshot.
+
+  `ready` needs accepted coverage and the required evidence.
+  `ready-with-carry` identifies explicitly permitted residual work.
+  `open` means a required judgment, handoff or result is outstanding.
+  To conclude locally while a partner is unfinished, carry that exact
+  handoff and obtain the partner's acknowledgment or acceptance on the
+  same basis. A measured local installation may also carry its exact
+  compatibility obligation with a selected foreign partner. The whole
+  still needs a witnessed transition and every owner's acceptance.
+  `complete` also requires no carried work. A named drop is an exclusion
+  only when explicitly permitted. Empty scope, missing required proof,
+  unconfirmed delivery, unsettled waits and deployment gaps stay open.
+  Unmapped optional probes can be carried, never counted as proved.
+  Use `arc guide ending` for outstanding work.
+
+  Inspect each obligation's subject, affected items and standing.
+  Review debt, finding dispositions and worker deferrals have separate
+  identities. A low importance rank, a handoff, a permitted exception
+  and a guard decision leave debt standing unchanged. Discharge names
+  the read that cleared the debt. A deferred finding retains its own
+  home and remains visible after discharge. The recorded review waiver
+  identifies the debt used at integration, when recorded. A worker
+  deferral stays open until collected on its own subject. Active lane
+  and source claims describe ownership only. Guard history and operator
+  corrections describe the recorded scope. Neither settles it. Release
+  debt checks and publication remain independent.
 
   Read each item's current `standing` and `proof_required` separately from
   its `proof`. A resolution citation may document a non-code outcome.
