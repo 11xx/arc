@@ -27,6 +27,7 @@ mod common;
 mod confinement;
 mod context;
 mod contribution;
+mod coordinate;
 mod correspondence;
 mod cost;
 mod cost_backend_sets;

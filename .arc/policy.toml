@@ -374,6 +374,8 @@ acknowledged_safe = [
   "src/journal/series.rs",
   "src/commands/progress.rs",
   # Progress and milestone projections describe item readiness for display.
+  "src/commands/coordinate.rs",
+  "src/commands/coordinate/view.rs",
   "src/commands/progress/reader.rs",
   "src/commands/progress/view.rs",
   "src/commands/milestone/matrix.rs",
@@ -382,6 +384,7 @@ acknowledged_safe = [
   # Scope growth advises on review routing without changing readiness.
   "src/scope_drift.rs",
   # CLI acceptance probes write only isolated fixture journals and ledgers.
+  "tests/cli/coordinate.rs",
   "tests/cli/progress.rs",
   # CLI acceptance probes write only isolated fixture journals.
   "tests/cli/guide_topics.rs",

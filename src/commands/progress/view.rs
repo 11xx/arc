@@ -625,6 +625,7 @@ mod tests {
             claimed: None,
             wave: None,
             depends_on: Vec::new(),
+            before_barrier: None,
             readiness: match stage {
                 "integrated" | "done" => "complete",
                 "dropped" | "split" | "transferred" => "inactive",

@@ -103,6 +103,9 @@ pub(crate) struct ItemRow {
     /// Derived readiness: `ready`, `claimed`, `blocked`, `waiting`,
     /// `in-flight`, `complete`, or `inactive`.
     pub(crate) readiness: &'static str,
+    /// Series readiness and blocker count before a milestone adds barriers.
+    #[serde(skip)]
+    pub(crate) before_barrier: Option<(&'static str, usize)>,
     /// Unsatisfied prerequisites or gated wave barriers blocking this item.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) blocked_by: Vec<Blocker>,
@@ -271,6 +274,7 @@ impl ItemRow {
             claimed: None,
             wave: item.wave.clone(),
             depends_on: item.depends_on.iter().map(ToString::to_string).collect(),
+            before_barrier: None,
             readiness: match item.state {
                 ItemState::Open => "ready",
                 ItemState::Done => "complete",
@@ -444,6 +448,8 @@ pub(crate) struct Ledger {
     label: String,
     repo: Option<PathBuf>,
     opener: Opener,
+    /// Coordination projects all spans separately and consumes only item readiness.
+    coordination: bool,
     store: OnceLock<std::result::Result<Option<Store>, String>>,
     /// Each change's newest dispatch with no recorded end, gathered once
     /// from the repository events the change's reduction already read.
@@ -492,6 +498,7 @@ impl Ledger {
             label: place.display().to_string(),
             repo,
             opener: Box::new(opener),
+            coordination: false,
             store: OnceLock::new(),
             dispatches: OnceLock::new(),
         }
@@ -502,7 +509,7 @@ impl Ledger {
         (self.opener)()
     }
 
-    fn store(&self) -> Result<Option<&Store>> {
+    pub(crate) fn store(&self) -> Result<Option<&Store>> {
         match self
             .store
             .get_or_init(|| (self.opener)().map_err(|error| format!("{error:#}")))
@@ -579,6 +586,9 @@ impl Ledger {
                 .then(|| format!("{} via {}", claim.owner.actor, claim.owner.harness))
         });
         row.stage = recorded_stage(&state, &mut row);
+        if self.coordination {
+            return Ok(row);
+        }
         if row.stage == "integrated" && row.proof_required {
             if let Some((series_file, _)) = proof_item {
                 let probes = self.proved_by_probes(&state, series_file, &item.id);
@@ -748,6 +758,19 @@ pub(crate) struct Registered {
 }
 
 impl Registered {
+    pub(crate) fn local(ctx: &Ctx, dir: PathBuf) -> Self {
+        Self {
+            label: ctx.cwd.display().to_string(),
+            slug: String::new(),
+            journal_dir: dir,
+            ledger: Ledger {
+                coordination: true,
+                ..Ledger::local(ctx)
+            },
+            events: OnceLock::new(),
+        }
+    }
+
     /// Read this project's journal events, caching the result for the lifetime
     /// of the report.
     pub(crate) fn events(&self) -> std::result::Result<&[JournalEvent], &str> {
@@ -795,6 +818,19 @@ impl Registry {
                 events: OnceLock::new(),
             })
             .collect()
+    }
+
+    /// Use the checkout's read-only ledger for links back to its journal,
+    /// including when a foreign track refers to the checkout by slug.
+    pub(crate) fn for_coordination(ctx: &Ctx, dir: &Path) -> Result<Self> {
+        let mut registry = Self::read()?;
+        for project in registry.projects.get_mut().into_iter().flatten() {
+            if same_dir(dir, &project.journal_dir) {
+                project.ledger = Ledger::local(ctx);
+            }
+            project.ledger.coordination = true;
+        }
+        Ok(registry)
     }
 
     pub(crate) fn of(projects: Vec<crate::registry::Project>) -> Self {
@@ -1191,7 +1227,9 @@ impl<'a> Reader<'a> {
             }
             if row.in_flight() {
                 row.readiness = "in-flight";
-                continue;
+                if !self.home.coordination {
+                    continue;
+                }
             }
             let mut blockers = Vec::new();
             // 1. Explicit prerequisite edges.
@@ -1206,6 +1244,12 @@ impl<'a> Reader<'a> {
                     &mut visiting,
                     &mut blockers,
                 );
+            }
+            // Coordination retains unresolved prerequisite evidence even
+            // after work starts, without changing series readiness.
+            if row.in_flight() {
+                row.blocked_by = blockers;
+                continue;
             }
             // 2. Gated wave barrier: an item in a gated wave waits on every
             // standing item in earlier declared waves that is not yet complete.

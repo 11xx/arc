@@ -14437,7 +14437,7 @@ fn artifact_claims(events: &[JournalEvent], file: &str) -> Vec<ArtifactClaim> {
 }
 
 /// The claims on an artifact that nothing has ended, oldest first.
-fn open_artifact_claims(events: &[JournalEvent], file: &str) -> Vec<ArtifactClaim> {
+pub(crate) fn open_artifact_claims(events: &[JournalEvent], file: &str) -> Vec<ArtifactClaim> {
     artifact_claims(events, file)
         .into_iter()
         .filter(ArtifactClaim::is_open)
@@ -15207,7 +15207,7 @@ pub(crate) fn live_lanes_in(events: &[JournalEvent], now: DateTime<Utc>) -> Vec<
         .collect()
 }
 
-fn lanes_from_journal(events: &[JournalEvent], now: DateTime<Utc>) -> Vec<LaneEntry> {
+pub(crate) fn lanes_from_journal(events: &[JournalEvent], now: DateTime<Utc>) -> Vec<LaneEntry> {
     struct ActiveLane {
         topic: String,
         owner: LaneOwner,
@@ -19426,16 +19426,24 @@ pub fn artifact_digest(ctx: &Ctx, reference: &str) -> Result<String> {
 pub(crate) fn transition_lineage(ctx: &Ctx, reference: &str) -> Result<Vec<String>> {
     let location = locate_artifact(ctx, reference)?;
     let events = read_events(&location.hot)?;
+    Ok(transition_lineage_in(&location.hot, &events, reference))
+}
+
+/// Follow published transitions in an already selected journal observation.
+pub(crate) fn transition_lineage_in(
+    dir: &Path,
+    events: &[JournalEvent],
+    reference: &str,
+) -> Vec<String> {
+    let file = split_qualified(reference).map_or(reference, |(_, file)| file);
     let edges: Vec<(&str, &str)> = events
         .iter()
         .filter(|event| {
-            event.known()
-                && event.event == "transition"
-                && event.creates_artifact(&location.hot, &events)
+            event.known() && event.event == "transition" && event.creates_artifact(dir, events)
         })
         .filter_map(|event| Some((event.supersedes.as_deref()?, event.file.as_deref()?)))
         .collect();
-    let mut chain = std::collections::VecDeque::from([location.file.as_str()]);
+    let mut chain = std::collections::VecDeque::from([file]);
     while let Some(&(source, _)) = edges
         .iter()
         .find(|(_, successor)| Some(successor) == chain.front())
@@ -19457,10 +19465,10 @@ pub(crate) fn transition_lineage(ctx: &Ctx, reference: &str) -> Result<Vec<Strin
     let prefix = split_qualified(reference)
         .map(|(dir, _)| format!("{dir}{REFERENCE_SEPARATOR}"))
         .unwrap_or_default();
-    Ok(chain
+    chain
         .into_iter()
         .map(|file| format!("{prefix}{file}"))
-        .collect())
+        .collect()
 }
 
 /// Validate that a reference identifies an existing plan in the hot journal

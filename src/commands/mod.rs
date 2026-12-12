@@ -11,6 +11,7 @@ mod changelog;
 pub(crate) mod checkpoint;
 mod claims;
 mod config_cmd;
+pub(crate) mod coordinate;
 mod cost;
 mod cost_commit;
 mod cost_liveness;
@@ -187,6 +188,7 @@ pub(crate) const SHARED_READ_COMMANDS: &[&str] = &[
     "journal open",
     "progress",
     "progress list",
+    "coordinate",
     "milestone",
     "workspace progress",
     "workspace milestones",
@@ -267,6 +269,7 @@ pub(crate) const READ_ONLY_COMMANDS: &[&str] = &[
     "workspace milestones",
     "progress",
     "progress list",
+    "coordinate",
     "milestone",
     "restack",
     "journal dir",

@@ -8081,6 +8081,7 @@ SCHEMAS
     `arc-workspace-report/3`         arc workspace report|watch; projects[].git_health; optional library, progress, milestones
     `arc-workspace-inventory/2`      arc workspace inventory --json
     `arc-workspace-pins/1`           arc workspace pins --json
+    `arc-coordination/1`             arc coordinate --json
     `arc-progress/1`                 arc progress --json
     `arc-milestone/1`                arc milestone --json
     `arc-workspace-progress/1`       arc workspace progress --json
@@ -8510,6 +8511,7 @@ KEEP WHAT YOU LEARN
   arc journal todo, arc fr       separate work; arc feedback <project> for tool friction
   arc journal memory             project facts; --global for operator practices
   arc journal workbench <slug>   working material for later sessions; cache dirs are rebuildable
+  arc coordinate                 assignments, leases and dependencies in one scope
   arc progress, arc milestone    series and multi-track milestones, on request
 
 END A SESSION

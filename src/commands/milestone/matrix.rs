@@ -600,6 +600,7 @@ fn build_one(
                 if !effective_gated {
                     continue;
                 }
+                let before = (row.readiness, row.blocked_by.len());
                 let mut changed = false;
                 if idx > 0 {
                     for earlier_blockers in &incomplete_by_wave[..idx] {
@@ -639,6 +640,7 @@ fn build_one(
                     }
                 }
                 if changed {
+                    row.before_barrier = Some(before);
                     recompute_readiness(row);
                 }
             }

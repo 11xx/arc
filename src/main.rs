@@ -4085,6 +4085,34 @@ enum Cmd {
     #[command(alias = "series")]
     Progress(commands::progress::ProgressArgs),
 
+    /// Show assignments, leases and dependencies for one explicit scope
+    ///
+    /// Select one series or milestone in this journal, a change, or one exact
+    /// dispatch. A project qualifier names a unique registered label or slug.
+    /// A dispatch selects only that span, even when its executor resumed.
+    /// Series and milestone items keep every link to shared work. Only recorded
+    /// links select work. Related series, routes, checkouts and shared sessions
+    /// do not expand the selection.
+    ///
+    /// Each series item names its journal, series and item through its track.
+    /// Changes and dispatches are unique by repository and local ID. Each
+    /// dispatch carries every distinct binding, with no winner on conflict.
+    /// Each change shows its recorded base and latest patchset revision.
+    /// Journal revisions hash the replayed events of journals read for items
+    /// and claims. Missing readings have no revision.
+    ///
+    /// Series blockers and additional milestone barriers are separate from
+    /// ledger prerequisites and symmetric lands-with partners. Series and
+    /// milestone scopes include dispatches naming their files, source files
+    /// and linked changes. Dependency edges alone do not select assignments.
+    /// Missing local selections and unreadable local ledgers fail the read.
+    ///
+    /// Ownership is advisory. A dispatch records no process liveness. Readings
+    /// share an observation time for leases but are not an atomic workspace
+    /// snapshot. Unavailable dependencies remain unknown with reasons.
+    /// See `arc guide rules-runs`, `rules-claims`, `progress` and `milestones`.
+    Coordinate(commands::coordinate::CoordinateArgs),
+
     /// Read milestones or record their waves, tracks, checkpoints, and closure
     Milestone(commands::milestone::MilestoneArgs),
     /// Cross-harness project and operator journals over plain Markdown.
@@ -9541,6 +9569,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         Cmd::Fr { write } => journal::feature_request(&ctx, write),
         Cmd::Feedback(args) => commands::feedback::run(&ctx, args),
         Cmd::Progress(args) => commands::progress::run(&ctx, args),
+        Cmd::Coordinate(args) => commands::coordinate::run(&ctx, args),
         Cmd::Milestone(args) => commands::milestone::run(&ctx, args),
         Cmd::Journal { cmd, global } => journal::run(&ctx, cmd, global),
     }
