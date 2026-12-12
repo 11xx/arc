@@ -1535,3 +1535,156 @@ fn scope_growth_advisory_routes_status_and_inbox_to_lead_and_resets_on_brief_upd
         .assert()
         .success();
 }
+
+#[test]
+fn resolve_batch_refuses_bad_items_and_duplicate_aliases_before_writing() {
+    use serde_json::json;
+    let repo = Repo::new();
+    let slug = "invalid-batch";
+    let change = disposition_change(&repo, slug);
+    let (first, alias) = finding_target(&repo, slug);
+    let (second, _) = finding_target(&repo, slug);
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "closed-home", "--target", "master"]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["close", "closed-home", "--abandoned"]),
+    );
+    let good = json!({"finding": first, "status": "obsolete", "reason": "duplicate"});
+    let before = event_count(&repo, &change);
+    let reject = |input: String| {
+        repo.arc(&repo.root)
+            .args(["resolve", slug, "--batch-json", "-"])
+            .write_stdin(input.clone())
+            .assert()
+            .failure()
+            .stdout("");
+        assert_eq!(event_count(&repo, &change), before, "{input}");
+    };
+    for input in [
+        "[]",
+        "{}",
+        "[",
+        "[null]",
+        r#"[["id","obsolete","why",null,null,null,null]]"#,
+    ] {
+        reject(input.into());
+    }
+    for bad in [
+        good.clone(),
+        json!({"finding":alias, "status":"resolved", "reason":"same finding"}),
+        json!({"finding":"absent", "status":"resolved", "reason":"typo"}),
+        json!({"finding":second, "status":"closed", "reason":"unknown"}),
+        json!({"finding":second, "status":"disputed"}),
+        json!({"finding":second, "status":"resolved", "reason":" \t "}),
+        json!({"finding":second, "status":"resolved", "reason":"why", "typo":true}),
+        json!({"finding":second, "status":"resolved", "reason":"why", "commit":"missing-ref"}),
+        json!({"finding":second, "status":"resolved", "reason":"why", "evidence_event":alias}),
+        json!({"finding":second, "status":"obsolete", "reason":"why", "to":slug}),
+        json!({"finding":second, "status":"deferred", "reason":"why"}),
+        json!({"finding":second, "status":"deferred", "reason":"why", "to":slug}),
+        json!({"finding":second, "status":"deferred", "reason":"why", "to":"missing-home"}),
+        json!({"finding":second, "status":"deferred", "reason":"why", "to":"closed-home"}),
+    ] {
+        reject(json!([good, bad]).to_string());
+    }
+    for extra in [
+        vec![&*first],
+        vec!["--status", "obsolete"],
+        vec!["--evidence", "shared"],
+    ] {
+        repo.arc(&repo.root)
+            .args(["resolve", slug, "--batch-json", "-"])
+            .args(extra)
+            .write_stdin(json!([good]).to_string())
+            .assert()
+            .code(2);
+    }
+    assert_eq!(event_count(&repo, &change), before);
+}
+
+#[test]
+fn resolve_batch_checks_each_role_and_deferral_and_preserves_local_evidence() {
+    use serde_json::json;
+    let repo = Repo::new();
+    let slug = "batch-home";
+    let change = disposition_change(&repo, slug);
+    let (first, _) = finding_target(&repo, slug);
+    let verified = verification_event_id(&repo, slug);
+    let safety = stdout(repo.arc(&repo.root).args([
+        "finding",
+        slug,
+        "--summary",
+        "protect data",
+        "--blocking",
+        "--tag",
+        "data-safety",
+    ]));
+    let second = safety
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "later", "--target", "master"]),
+    );
+    let before = event_count(&repo, &change);
+    let batch = json!([
+        {"finding":first, "status":"accepted-risk", "reason":"gate covers the main case","evidence_event":verified},
+        {"finding":second, "status":"deferred", "reason":"needs a migration","to":"later","override_data_safety":"isolated fixture"}
+    ]);
+    for role in ["implementer", "reviewer"] {
+        repo.arc(&repo.root)
+            .env("ARC_ROLE", role)
+            .args(["resolve", slug, "--batch-json", "-"])
+            .write_stdin(batch.to_string())
+            .assert()
+            .code(9);
+    }
+    for (key, value) in [
+        ("override_data_safety", json!(null)),
+        ("override_data_safety", json!(" ")),
+        ("commit", json!("HEAD")),
+    ] {
+        let mut invalid = batch.clone();
+        invalid[1][key] = value;
+        repo.arc(&repo.root)
+            .args(["resolve", slug, "--batch-json", "-"])
+            .write_stdin(invalid.to_string())
+            .assert()
+            .failure();
+    }
+    assert_eq!(event_count(&repo, &change), before);
+    let path = repo.home.join("batch.json");
+    fs::write(&path, batch.to_string()).unwrap();
+    let report = stdout(
+        repo.arc(&repo.root)
+            .args(["resolve", slug, "--batch-json"])
+            .arg(&path),
+    );
+    assert_eq!(event_count(&repo, &change), before + 2);
+    let ids: Vec<_> = report
+        .lines()
+        .filter_map(|line| line.strip_prefix("event: "))
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids[0] < ids[1]);
+    let state = json_stdout(repo.arc(&repo.root).args(["show", slug, "--json"]));
+    for (i, id) in [first.as_str(), second].into_iter().enumerate() {
+        let entry = &state["findings"][id]["dispositions"][0];
+        assert_eq!(entry["event_id"], ids[i]);
+        assert_eq!(entry["status"], batch[i]["status"]);
+        assert_eq!(entry["evidence"], batch[i]["reason"]);
+        assert_eq!(entry["gating_eligible"], true);
+    }
+    assert_eq!(
+        state["findings"][&first]["dispositions"][0]["evidence_event_id"],
+        verified
+    );
+    assert_eq!(
+        state["findings"][second]["dispositions"][0]["deferral"]["data_safety_override"],
+        "isolated fixture"
+    );
+}

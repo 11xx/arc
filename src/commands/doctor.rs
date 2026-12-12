@@ -535,7 +535,7 @@ fn inspect_change(
     // Events a change read would refuse, without a problem of their own here.
     let mut misfiled = false;
     let events_dir = change_dir.join("events");
-    let entries = match fs::read_dir(&events_dir) {
+    let entries = match crate::store::event_entries(&events_dir) {
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {

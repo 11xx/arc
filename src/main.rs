@@ -2127,17 +2127,36 @@ enum Cmd {
     /// This survival check applies only to review findings on open changes,
     /// not to closed changes or audit findings.
     /// A disposition is not a verdict and discharges no review debt.
-    #[command(allow_missing_positional = true)]
+    #[command(
+        override_usage = "arc resolve [OPTIONS] [CHANGE] <FINDING> --status <STATUS>\n       arc resolve [OPTIONS] [CHANGE] --batch-json <FILE|->"
+    )]
     Resolve {
         /// Change to act on. Omitted, it is inferred from the current branch,
         /// then from the worktree the command runs in
+        #[arg(
+            required_unless_present = "batch_json",
+            value_name = "CHANGE_OR_FINDING"
+        )]
         change: Option<String>,
         /// The finding being disposed of
-        finding: String,
+        finding: Option<String>,
+        /// Record a nonempty JSON array of dispositions from a file or stdin (-)
+        ///
+        /// Each object requires finding, status and a nonblank reason (stored as evidence).
+        /// Optional strings commit, evidence_event, to and override_data_safety
+        /// follow the corresponding flags. Only a lead may defer. Unknown fields,
+        /// repeated findings (including aliases) or any invalid item reject the
+        /// whole batch. Events are published together in input order. Multiple
+        /// events require Linux with hard links and atomic directory exchange
+        /// on the ledger filesystem.
+        ///
+        /// [{"finding":"<id>","status":"disputed","reason":"Probe still fails"}]
+        #[arg(long, value_name = "FILE|-", conflicts_with_all = ["finding", "status", "to", "override_data_safety", "commit", "evidence", "evidence_event"])]
+        batch_json: Option<String>,
         /// How the finding stands. Resolved, accepted-risk, obsolete and deferred
         /// release a blocking finding
-        #[arg(long, value_enum)]
-        status: DispositionStatus,
+        #[arg(long, value_enum, required_unless_present = "batch_json")]
+        status: Option<DispositionStatus>,
         /// Existing home for a deferred finding: [project::]series:item, a journal todo or feature request, or an open change
         #[arg(long)]
         to: Option<String>,
@@ -6795,7 +6814,11 @@ enum CostCmd {
     },
 }
 
-fn role_refusal(role: ExecutionRole, command: &Cmd) -> Option<(&'static str, &'static str)> {
+fn role_refusal(
+    role: ExecutionRole,
+    command: &Cmd,
+    batch: &[commands::review::Resolution],
+) -> Option<(&'static str, &'static str)> {
     // Brief reads are open to every role, while writes are lead-only; the
     // handler must inspect --body-file, so Brief cannot live in this deny-list.
     if role != ExecutionRole::Lead {
@@ -6824,10 +6847,14 @@ fn role_refusal(role: ExecutionRole, command: &Cmd) -> Option<(&'static str, &'s
     match role {
         ExecutionRole::Lead => None,
         ExecutionRole::Reviewer => match command {
-            Cmd::Resolve {
-                status: DispositionStatus::Deferred,
-                ..
-            } => Some(("resolve --status deferred", "lead")),
+            Cmd::Resolve { status, .. }
+                if *status == Some(DispositionStatus::Deferred)
+                    || batch
+                        .iter()
+                        .any(|item| item.status == DispositionStatus::Deferred) =>
+            {
+                Some(("resolve --status deferred", "lead"))
+            }
             Cmd::Accept { .. } => Some(("accept", "lead")),
             Cmd::Integrate { .. } => Some(("integrate", "lead")),
             Cmd::Land { .. } => Some(("land", "lead")),
@@ -7414,7 +7441,15 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         guide::print();
         return Ok(0);
     };
-    if let Some((command, required)) = role_refusal(role, &cmd) {
+    // An implementer cannot resolve even one finding. Refuse before opening input.
+    let batch = match &cmd {
+        Cmd::Resolve {
+            batch_json: Some(source),
+            ..
+        } if role != ExecutionRole::Implementer => commands::review::read_resolutions(source)?,
+        _ => Vec::new(),
+    };
+    if let Some((command, required)) = role_refusal(role, &cmd, &batch) {
         if let Cmd::Accept {
             publisher,
             received_sha256,
@@ -8469,8 +8504,9 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             Ok(0)
         }
         Cmd::Resolve {
-            change,
+            mut change,
             finding,
+            batch_json,
             status,
             to,
             override_data_safety,
@@ -8478,20 +8514,22 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             evidence,
             evidence_event,
         } => {
-            let change = infer(change.as_deref())?;
-            commands::resolve(
-                &ctx,
-                &change,
-                finding,
-                status,
-                commit,
-                evidence,
-                evidence_event,
-                commands::review::DeferralRequest {
+            let items = if batch_json.is_some() {
+                batch
+            } else {
+                // With one positional, the change is inferred.
+                let finding = finding.or_else(|| change.take()).expect("required by clap");
+                vec![commands::review::Resolution {
+                    finding,
+                    status: status.expect("required by clap"),
                     to,
-                    data_safety_override: override_data_safety,
-                },
-            )?;
+                    override_data_safety,
+                    commit,
+                    evidence,
+                    evidence_event,
+                }]
+            };
+            commands::resolve(&ctx, &infer(change.as_deref())?, items)?;
             Ok(0)
         }
         Cmd::Review {

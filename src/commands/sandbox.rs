@@ -371,7 +371,7 @@ fn write_config(ctx: &Ctx, path: &Path) -> Result<()> {
 fn ledger_events(root: &Path) -> Result<BTreeSet<String>> {
     let mut events = BTreeSet::new();
     for (scope, dir) in scopes(root)? {
-        let entries = match fs::read_dir(&dir) {
+        let entries = match crate::store::event_entries(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {

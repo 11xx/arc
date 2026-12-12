@@ -925,9 +925,24 @@ pub(crate) fn read_import_batch(path: &Path) -> Result<ImportBatch> {
     Ok(batch)
 }
 
+/// A batch replaces the directory as a unit. If its old hard links were
+/// retired during enumeration, discard the possibly truncated listing.
+/// Every name in a complete listing remains readable in the new directory.
+pub(crate) fn event_entries(dir: &Path) -> std::io::Result<Vec<std::io::Result<fs::DirEntry>>> {
+    use std::os::unix::fs::MetadataExt;
+    loop {
+        let before = fs::metadata(dir)?;
+        let entries = fs::read_dir(dir)?.collect();
+        let after = fs::metadata(dir)?;
+        if (before.dev(), before.ino()) == (after.dev(), after.ino()) {
+            return Ok(entries);
+        }
+    }
+}
+
 fn event_file_stems(dir: &Path) -> Result<BTreeSet<String>> {
     let _phase = crate::perf::phase("enumerate");
-    let entries = match fs::read_dir(dir) {
+    let entries = match event_entries(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", dir.display())),
@@ -1811,6 +1826,73 @@ impl Store {
         self.write_event(event)
     }
 
+    /// Publish a single change's local facts together. Hard links preserve
+    /// existing records byte for byte, including fields this reader ignores.
+    /// The ledger lock excludes other writers throughout staging and exchange.
+    pub(crate) fn append_local_events(&self, events: &mut [LocalEvent]) -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        let change = match events {
+            [] => bail!("empty event batch"),
+            [event] => return self.append_local_event(event),
+            [first, ..] => first.change_id.clone(),
+        };
+        ids::validate_id_component(&change)?;
+        if events
+            .iter()
+            .any(|ev| ev.change_id != change || !ev.event_id.is_empty())
+        {
+            bail!("a batch requires unissued local events for one change");
+        }
+        let _ledger = self.lock_event_ids()?;
+        let live = self.events_dir(&change);
+        create_private_dir_all(&live)?;
+        anyhow::ensure!(
+            fs::symlink_metadata(&live)?.is_dir(),
+            "invalid events directory"
+        );
+        let parent = live.parent().expect("events directory has a parent");
+        let staging = parent.join(format!(".events-{}.tmp", ids::new_identifier()));
+        fs::DirBuilder::new().mode(0o700).create(&staging)?;
+        let staged = (|| -> Result<()> {
+            for entry in fs::read_dir(&live)? {
+                let entry = entry?;
+                anyhow::ensure!(
+                    entry.file_type()?.is_file(),
+                    "unexpected entry in {}",
+                    live.display()
+                );
+                fs::hard_link(entry.path(), staging.join(entry.file_name()))?;
+            }
+            for event in events.iter_mut() {
+                self.issue_identity(event)?;
+                let body = self.event_bytes(event)?;
+                let mut file = File::create_new(staging.join(format!("{}.json", event.event_id)))?;
+                file.write_all(&body)?;
+                file.sync_all()?;
+            }
+            File::open(&staging)?.sync_all()?;
+            exchange_event_dirs(&staging, &live)
+        })();
+        if let Err(error) = staged {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error).context("cannot publish event batch");
+        }
+        forget_shared_reads(Some(&live));
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .context("event batch published but directory sync failed")?;
+        for event in events {
+            crate::feed::ledger_written(&live.join(format!("{}.json", event.event_id)));
+        }
+        if let Err(error) = fs::remove_dir_all(&staging) {
+            eprintln!(
+                "warning: batch published but cannot retire {}: {error}",
+                staging.display()
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn append_local_repository_event(&self, event: &mut LocalEvent) -> Result<()> {
         let _ledger = self.lock_event_ids()?;
         if !event.event_id.is_empty() {
@@ -1924,8 +2006,11 @@ impl Store {
     /// Resolve a comment or finding event ID, then a finding ID, exactly or by
     /// unique prefix.
     pub fn resolve_discussion_event(&self, change_id: &str, needle: &str) -> Result<Event> {
+        Self::resolve_discussion_event_in(&self.load_events(change_id)?, needle)
+    }
+
+    pub(crate) fn resolve_discussion_event_in(events: &[Event], needle: &str) -> Result<Event> {
         ids::validate_id_component(needle)?;
-        let events = self.load_events(change_id)?;
         let matches = events
             .iter()
             .filter(|event| {
@@ -2114,7 +2199,7 @@ impl Store {
         self.write_event(event)
     }
 
-    fn write_event(&self, event: &Event) -> Result<()> {
+    fn event_bytes(&self, event: &Event) -> Result<Vec<u8>> {
         crate::gate_work::validate_event(event)?;
         #[cfg(test)]
         if let Some((issued, release)) = LOCAL_PUBLICATION_PAUSE.take() {
@@ -2127,11 +2212,16 @@ impl Store {
         self.stamp_format_for(&event.payload)?;
         ids::validate_id_component(&event.change_id)?;
         ids::validate_id_component(&event.event_id)?;
+        let mut body = serde_json::to_vec_pretty(event)?;
+        body.push(b'\n');
+        Ok(body)
+    }
+
+    fn write_event(&self, event: &Event) -> Result<()> {
+        let body = self.event_bytes(event)?;
         let dir = self.events_dir(&event.change_id);
         create_private_dir_all(&dir)?;
         let path = dir.join(format!("{}.json", event.event_id));
-        let mut body = serde_json::to_vec_pretty(event)?;
-        body.push(b'\n');
         write_exclusive(&path, &body)
             .with_context(|| format!("cannot append event {}", event.event_id))
     }
@@ -2568,7 +2658,7 @@ impl Store {
         };
         for change in entries {
             let events = change?.path().join("events");
-            let event_entries = match fs::read_dir(&events) {
+            let event_entries = match event_entries(&events) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
@@ -3130,7 +3220,7 @@ impl Store {
             return None;
         }
         let _phase = crate::perf::phase("enumerate");
-        let entries = fs::read_dir(self.events_dir(change_id)).ok()?;
+        let entries = event_entries(&self.events_dir(change_id)).ok()?;
         crate::perf::ledger("change", "enumerations", 1);
         let mut events = Vec::new();
         for entry in entries {
@@ -3248,7 +3338,7 @@ impl Store {
         ids::validate_id_component(change_id)?;
         let _phase = crate::perf::phase("enumerate");
         let dir = self.events_dir(change_id);
-        let entries = match fs::read_dir(&dir) {
+        let entries = match event_entries(&dir) {
             Ok(entries) => Some(entries),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
@@ -3989,6 +4079,33 @@ fn create_private_dir(path: &Path) -> Result<()> {
     create_private_dir_all(path)
 }
 
+#[cfg(target_os = "linux")]
+fn exchange_event_dirs(staging: &Path, live: &Path) -> Result<()> {
+    let from = std::ffi::CString::new(staging.as_os_str().as_encoded_bytes())?;
+    let to = std::ffi::CString::new(live.as_os_str().as_encoded_bytes())?;
+    // SAFETY: both NUL-terminated paths remain valid throughout the syscall.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("atomic event directory exchange failed");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exchange_event_dirs(_: &Path, _: &Path) -> Result<()> {
+    bail!("atomic event directory exchange requires Linux")
+}
+
 fn create_private_dir_all(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
@@ -4359,6 +4476,23 @@ mod tests {
         let mut later = ordering_draft("later");
         store.append_local_event(&mut later).unwrap();
         assert!(later.event_id > second.event.event_id);
+    }
+
+    #[test]
+    fn a_failure_issuing_the_second_identity_publishes_no_part_of_a_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let mut seed = ordering_draft("local");
+        store.append_local_event(&mut seed).unwrap();
+        let mut events = [ordering_draft("local"), ordering_draft("local")];
+        EVENT_ID_CANDIDATE.set(Some(ulid::Ulid::from(u128::MAX)));
+        assert!(store.append_local_events(&mut events).is_err());
+        assert!(!events[0].event_id.is_empty());
+        assert!(events[1].event_id.is_empty());
+        assert_eq!(
+            store.event_file_ids("local").unwrap(),
+            BTreeSet::from([seed.event_id.clone()])
+        );
     }
 
     #[test]

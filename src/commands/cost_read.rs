@@ -25,7 +25,7 @@ fn record_id(scope: &str, path: &Path) -> String {
 }
 
 fn paths(directory: &Path, scope: &str, gaps: &mut Vec<Value>) -> Vec<std::path::PathBuf> {
-    let entries = match std::fs::read_dir(directory) {
+    let entries = match crate::store::event_entries(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(_) => {

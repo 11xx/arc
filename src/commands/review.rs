@@ -1499,12 +1499,13 @@ pub fn reply(ctx: &Ctx, reference: &str, parent_event_id: String, body: String) 
     Ok(())
 }
 
-fn validate_evidence_event_id(store: &Store, change_id: &str, requested: &str) -> Result<String> {
+fn validate_evidence_event_id(
+    events: &[Event],
+    change_id: &str,
+    requested: &str,
+) -> Result<String> {
     crate::ids::validate_id_component(requested)?;
-    let event = store
-        .load_events(change_id)?
-        .into_iter()
-        .find(|event| event.event_id == requested)
+    let event = events.iter().find(|event| event.event_id == requested)
         .with_context(|| {
             format!(
                 "no event {requested:?} on change {change_id:?}; --evidence-event must name an event on this change"
@@ -1517,7 +1518,7 @@ fn validate_evidence_event_id(store: &Store, change_id: &str, requested: &str) -
         let actual = crate::render::event_kind_summary(&event.payload).0;
         bail!("event {requested} is a {actual}, not a verification");
     }
-    Ok(event.event_id)
+    Ok(event.event_id.clone())
 }
 
 pub(crate) fn finding_home(
@@ -1562,25 +1563,92 @@ pub(crate) fn require_open_finding_home(store: &Store, source: &str, target: &st
     Ok(())
 }
 
-pub struct DeferralRequest {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resolution {
+    pub finding: String,
+    pub status: DispositionStatus,
+    #[serde(rename = "reason")]
+    pub evidence: Option<String>,
+    pub evidence_event: Option<String>,
+    pub commit: Option<String>,
     pub to: Option<String>,
-    pub data_safety_override: Option<String>,
+    pub override_data_safety: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn resolve(
-    ctx: &Ctx,
-    reference: &str,
-    finding: String,
-    disposition: DispositionStatus,
-    commit: Option<String>,
-    evidence: Option<String>,
-    evidence_event_id: Option<String>,
-    request: DeferralRequest,
-) -> Result<()> {
+pub fn read_resolutions(source: &str) -> Result<Vec<Resolution>> {
+    let text = read_body_file_verbatim(source)?;
+    let raw: Vec<&serde_json::value::RawValue> = serde_json::from_str(&text)
+        .context("--batch-json requires a JSON array of dispositions")?;
+    anyhow::ensure!(
+        !raw.is_empty(),
+        "--batch-json requires at least one disposition"
+    );
+    raw.into_iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            let number = index + 1;
+            anyhow::ensure!(
+                raw.get().starts_with('{'),
+                "disposition {number} must be an object"
+            );
+            let item: Resolution = serde_json::from_str(raw.get())
+                .with_context(|| format!("invalid disposition {number}"))?;
+            anyhow::ensure!(
+                item.evidence
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty()),
+                "disposition {number} requires a nonblank reason"
+            );
+            Ok(item)
+        })
+        .collect()
+}
+
+pub fn resolve(ctx: &Ctx, reference: &str, items: Vec<Resolution>) -> Result<()> {
     let store = ctx.store()?;
     let (change_id, _transition, st) = locked_state(&store, reference)?;
-    let (finding_id, audit) = match store.resolve_discussion_event(&change_id, &finding) {
+    let history = store.load_events(&change_id)?;
+    let mut seen = BTreeSet::new();
+    let mut events = Vec::with_capacity(items.len());
+    let mut reports = Vec::with_capacity(items.len());
+    for item in items {
+        let status = item.status;
+        let (finding_id, payload) = disposition_payload(ctx, &store, &st, &history, item)?;
+        anyhow::ensure!(
+            seen.insert(finding_id.clone()),
+            "duplicate finding {finding_id}"
+        );
+        ensure_append_allowed(&st, &payload)?;
+        events.push(ctx.event(&store, &change_id, payload)?);
+        reports.push((finding_id, status));
+    }
+    store.append_local_events(&mut events)?;
+    for ((finding_id, status), event) in reports.into_iter().zip(events) {
+        println!("finding: {finding_id} → {status:?}");
+        println!("event: {}", event.event_id);
+    }
+    Ok(())
+}
+
+fn disposition_payload(
+    ctx: &Ctx,
+    store: &Store,
+    st: &ChangeState,
+    history: &[Event],
+    item: Resolution,
+) -> Result<(String, Payload)> {
+    let change_id = &st.change_id;
+    let Resolution {
+        finding,
+        status: disposition,
+        commit,
+        evidence,
+        evidence_event,
+        to,
+        override_data_safety,
+    } = item;
+    let (finding_id, audit) = match Store::resolve_discussion_event_in(history, &finding) {
         Ok(event) => match event.payload {
             Payload::FindingAdded { finding_id, .. } => (finding_id, false),
             Payload::AuditFindingAdded { finding_id, .. } => (finding_id, true),
@@ -1602,9 +1670,9 @@ pub fn resolve(
         ),
         Err(error) => return Err(error),
     };
-    let evidence_event_id = evidence_event_id
+    let evidence_event_id = evidence_event
         .as_deref()
-        .map(|requested| validate_evidence_event_id(&store, &change_id, requested))
+        .map(|requested| validate_evidence_event_id(history, change_id, requested))
         .transpose()?;
     let commit = match commit {
         Some(c) => Some(gitio::rev_parse(&ctx.cwd, &c)?),
@@ -1615,9 +1683,9 @@ pub fn resolve(
     } else {
         &st.findings[&finding_id]
     };
-    let deferral = match (disposition, request.to) {
+    let deferral = match (disposition, to) {
         (DispositionStatus::Deferred, Some(to)) => {
-            let override_reason = request.data_safety_override;
+            let override_reason = override_data_safety;
             if override_reason
                 .as_deref()
                 .is_some_and(|reason| reason.trim().is_empty())
@@ -1635,12 +1703,12 @@ pub fn resolve(
                 bail!("a deferred disposition cannot cite a fixing commit");
             }
             Some(crate::model::FindingDeferral {
-                home: finding_home(ctx, &store, &change_id, &to)?,
+                home: finding_home(ctx, store, change_id, &to)?,
                 data_safety_override: override_reason,
             })
         }
         (DispositionStatus::Deferred, None) => bail!("deferred requires --to <HOME>"),
-        (_, None) if request.data_safety_override.is_none() => None,
+        (_, None) if override_data_safety.is_none() => None,
         _ => bail!("--to and --override-data-safety require --status deferred"),
     };
     let integrated = st
@@ -1693,12 +1761,7 @@ pub fn resolve(
             supersedes,
         }
     };
-    ensure_append_allowed(&st, &payload)?;
-    let mut ev = ctx.event(&store, &change_id, payload)?;
-    store.append_local_event(&mut ev)?;
-    println!("finding: {finding_id} → {disposition:?}");
-    println!("event: {}", ev.event_id);
-    Ok(())
+    Ok((finding_id, payload))
 }
 
 pub struct ReviewArgs {

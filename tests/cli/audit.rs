@@ -4811,3 +4811,70 @@ fn mapped_debt_reaffirmation_confirms_the_unchanged_backing_event() {
         );
     }
 }
+
+#[test]
+fn resolve_batch_distinguishes_shipped_and_audit_dispositions_atomically() {
+    use serde_json::json;
+    let repo = repo_forbidding_self_approval();
+    let slug = "batch-shipped";
+    let wt = self_approved_change(&repo, slug);
+    let open = file_minor_finding(&repo, &wt, slug, "open at shipment");
+    let released = file_minor_finding(&repo, &wt, slug, "already fixed");
+    stdout(
+        repo.arc(&wt)
+            .args(["resolve", slug, &released, "--status", "resolved"]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["integrate", slug, "--debt", "quota"]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "Reviewer")
+            .args([
+                "audit",
+                slug,
+                "--verdict",
+                "changes-requested",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"audit edge","severity":"minor"}]"#),
+    );
+    let show = || json_stdout(repo.arc(&repo.root).args(["show", slug, "--json"]));
+    let before = show();
+    let audit = before["audit_findings"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    let mut batch = json!([
+        {"finding":audit,"status":"obsolete","reason":"path removed"},
+        {"finding":released,"status":"resolved","reason":"follow-up","commit":"HEAD"}
+    ]);
+    repo.arc(&repo.root)
+        .args(["resolve", slug, "--batch-json", "-"])
+        .write_stdin(batch.to_string())
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("was resolved when change"));
+    assert_eq!(show()["audit_findings"], before["audit_findings"]);
+    batch[1]["finding"] = json!(open);
+    stdout(
+        repo.arc(&repo.root)
+            .args(["resolve", slug, "--batch-json", "-"])
+            .write_stdin(batch.to_string()),
+    );
+    let after = show();
+    assert_eq!(
+        after["audit_findings"][audit]["dispositions"][0]["evidence"],
+        "path removed"
+    );
+    assert_eq!(after["findings"][&open]["dispositions"], json!([]));
+    assert_eq!(
+        after["findings"][&open]["after_integration"][0]["evidence"],
+        "follow-up"
+    );
+    assert_eq!(after["findings"][&released], before["findings"][&released]);
+}

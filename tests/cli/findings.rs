@@ -4721,3 +4721,82 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
     assert!(d_after["reviewed_with_findings"].is_null(), "{d_after}");
     assert_eq!(d_after["next_action"], "request_review", "{d_after}");
 }
+
+#[test]
+fn resolve_batch_keeps_disputes_blocking_and_checks_commit_survival() {
+    use serde_json::json;
+    let repo = Repo::new();
+    let slug = "batch-survival";
+    let (_, wt, _) = change_with_patchset(&repo, slug);
+    let review = stdout(
+        repo.arc(&wt)
+            .args([
+                "review",
+                slug,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(
+                r#"[{"summary":"fix","severity":"major","blocking":true},
+                        {"summary":"dispute","severity":"major","blocking":true}]"#,
+            ),
+    );
+    let ids: Vec<_> = review
+        .lines()
+        .filter_map(|line| line.strip_prefix("finding: "))
+        .collect();
+    let (fixed, disputed) = (ids[0], ids[1]);
+    repo.commit(&wt, "fix.txt", "repair\n", "fix: cover edge case");
+    let head = repo.head(&wt);
+    stdout(
+        repo.arc(&wt)
+            .args(["resolve", "--batch-json", "-"])
+            .write_stdin(
+                json!([
+                    {"finding":fixed,"status":"resolved","reason":"repair landed","commit":"HEAD"},
+                    {"finding":disputed,"status":"disputed","reason":"cannot reproduce"}
+                ])
+                .to_string(),
+            ),
+    );
+    let blockers = || {
+        json_stdout(repo.arc(&wt).args(["status", slug, "--json"]))["open_blocking_findings"]
+            .clone()
+    };
+    assert_eq!(blockers(), json!([disputed]));
+    git(&wt, &["revert", "--no-edit", &head]);
+    stdout(repo.arc(&wt).args(["snapshot", slug]));
+    let reopened = blockers();
+    assert_eq!(reopened.as_array().unwrap().len(), 2);
+    assert!(reopened.as_array().unwrap().contains(&json!(fixed)));
+
+    // An inferred single finding and a reviewer batch each supersede one tip.
+    stdout(repo.arc(&wt).args([
+        "resolve",
+        fixed,
+        "--status",
+        "still-open",
+        "--evidence",
+        "reverted",
+    ]));
+    stdout(
+        repo.arc(&wt)
+            .env("ARC_ROLE", "reviewer")
+            .args(["resolve", "--change", slug, "--batch-json", "-"])
+            .write_stdin(
+                json!([{"finding":fixed,"status":"obsolete","reason":"requirement removed"}])
+                    .to_string(),
+            ),
+    );
+    assert_eq!(blockers(), json!([disputed]));
+    let show = json_stdout(repo.arc(&wt).args(["show", slug, "--json"]));
+    let entries = &show["findings"][fixed]["dispositions"];
+    assert_eq!(entries[0]["commit"], head);
+    assert_eq!(entries[1]["supersedes"], json!([entries[0]["event_id"]]));
+    assert_eq!(entries[2]["supersedes"], json!([entries[1]["event_id"]]));
+    assert_eq!(entries[2]["evidence"], "requirement removed");
+}

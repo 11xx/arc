@@ -1087,6 +1087,8 @@ RUN A CHANGE
                                      one left open when the change shipped.
                                      `arc findings` lists findings, and no
                                      command reads a single one.
+    --batch-json <file|->            Dispose of several findings atomically.
+                                     See `arc resolve --help` for the JSON array.
     --evidence-event <id>            Cite the verification run that justifies it.
                                      On an open change, a `resolved` disposition
                                      citing `--commit` stands across `git rebase`
