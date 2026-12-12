@@ -1,7 +1,7 @@
 //! Exact local links for the full startup read. Every index is relative to
 //! its recorded parent. Journal and repository payloads stay off the wire.
 
-use super::{event_id, Anchor, ChangeState, Ctx, States, Store, View};
+use super::{event_id, Anchor, ChangeState, Ctx, Fact, States, Store, View};
 use crate::commands::progress::reader::{recorded_stage, ItemRow};
 use crate::commands::run::{self, RunSubject};
 use crate::ids;
@@ -129,6 +129,16 @@ pub(super) fn inspect(ctx: &Ctx, anchor: Anchor<'_>, view: &mut View) {
             None
         }
     };
+    let subject = match (anchor, &selected) {
+        (Anchor::Artifact(file), _) => (file, None),
+        (_, Some((plan, id))) => (plan.file.as_str(), Some(*id)),
+        _ => return,
+    };
+    view.evidence.subject(&(
+        view.selection,
+        local.dir.as_os_str().as_encoded_bytes(),
+        subject,
+    ));
     let mut states = States::new();
     if let (Some(store), Some((plan, id))) = (&store, &selected) {
         // Explicit item lookup has no reverse change search. A damaged
@@ -172,10 +182,15 @@ pub(super) fn inspect(ctx: &Ctx, anchor: Anchor<'_>, view: &mut View) {
     let mut links = Links::default();
     if let Anchor::Artifact(file) = anchor {
         links.source(&local, file, None, json!({"at":"artifact","index":0}), view);
+        let mut evidence = std::mem::take(&mut view.evidence);
         view.rows(
             "questions",
-            journal::question_facts_in(&local.events, file).map(|facts| json!(facts)),
+            journal::question_facts_in(&local.events, file).map(|facts| {
+                evidence.question(&facts);
+                json!(facts)
+            }),
         );
+        view.evidence = evidence;
         for state in states
             .values()
             .filter(|state| ids::validate_id_component(&state.change_id).is_ok())
@@ -200,6 +215,7 @@ pub(super) fn inspect(ctx: &Ctx, anchor: Anchor<'_>, view: &mut View) {
     );
     for id in links.changes.clone() {
         if let Some(state) = states.get(&id) {
+            view.evidence.claim(state);
             links.provenance(&local, state, view);
         } else {
             view.gap("linked-change-unavailable");
@@ -389,11 +405,17 @@ impl Body {
                 ("inaccessible", None)
             }
         };
+        let claim = journal::active_artifact_claim(&local.events, name, local.now);
+        view.evidence.add(Fact::Sources, &(name, &digest));
+        if let Some(c) = &claim {
+            view.evidence
+                .add(Fact::Claim, &(name, &c.owner, &c.at, c.expires_at));
+        }
         Self {
             storage,
             digest,
             consumed: journal::is_consumed(&local.events, name),
-            active: journal::active_artifact_claim(&local.events, name, local.now).is_some(),
+            active: claim.is_some(),
         }
     }
 }
@@ -563,10 +585,19 @@ impl Links {
                             target.file == plan.file && target.item == item.id
                         })
                     })
+                    .inspect(|l| {
+                        view.evidence.add(
+                            Fact::Claim,
+                            &(&l.owner, &l.opened_at, &l.last_activity, l.ttl_seconds),
+                        )
+                    })
                     .count();
                 let wait = item.waits_on.as_ref().map(|w| {
                     let facts = journal::question_facts(&local.events, &w.file, &w.question);
-                    if facts.is_none() {
+                    view.evidence.add(Fact::Waits, &w);
+                    if let Some(q) = &facts {
+                        view.evidence.question(q);
+                    } else {
                         view.gap("question-unavailable");
                     }
                     facts
@@ -580,6 +611,25 @@ impl Links {
                 } else {
                     recorded.stage
                 };
+                let key = (&plan.file, &item.id);
+                view.evidence.add(
+                    Fact::Items,
+                    &(
+                        key,
+                        stage,
+                        &item.state,
+                        plan.retired.is_some(),
+                        id,
+                        &item.source,
+                        &item.resolved_by,
+                        plan.effective_proof(item),
+                        live,
+                    ),
+                );
+                view.evidence.add(
+                    Fact::Prerequisites,
+                    &(key, &item.wave, &item.depends_on, &prereqs, &waves, &gates),
+                );
                 rows.push(json!({
                     "stage":stage, "series_note":position,"id":(item.id.len()<=32).then_some(&item.id),
                     "state":item.state,"retired":plan.retired.is_some(),"change_id":id,
@@ -633,10 +683,18 @@ impl Links {
                 ) {
                     view.gap("operator-ruling-unconfirmed");
                 }
+                view.evidence.add(
+                    Fact::CorrectionStanding,
+                    &(&state.change_id, &c.brief, &c.source.previous, c.standing),
+                );
                 let mut pending = 0;
                 let mut stale = 0;
                 let mut uncertain = 0;
                 for a in &c.assignments {
+                    let key = (&state.change_id, &c.brief, &a.dispatch);
+                    view.evidence
+                        .add(Fact::CorrectionDelivery, &(key, a.delivery));
+                    view.evidence.add(Fact::CorrectionResult, &(key, a.result));
                     pending += usize::from(a.delivery != "acknowledged" && a.result == "open");
                     stale += usize::from(a.result == "stale");
                     uncertain += usize::from(
@@ -722,6 +780,14 @@ impl Links {
                 }
                 _ => continue,
             };
+            view.evidence.add(
+                Fact::Activity,
+                &(
+                    &dispatch.event_id,
+                    round.binding.as_ref().map(|b| &b.event.event_id),
+                    round.ending.as_ref().map(|e| &e.event.event_id),
+                ),
+            );
             let binding = match round.binding {
                 None => {
                     unbound += 1;
@@ -747,6 +813,7 @@ impl Links {
                 "liveness": "unknown", "outcome": end.map(|e| e.outcome),
                 "ending": end.and_then(|e| event_id(&e.event.event_id)), "open_deferrals": count
             });
+            view.evidence.add(Fact::Activity, &row);
             if let Some(links) = affected.remove(&dispatch.event_id) {
                 row["operator_correction"] = links[0].clone();
                 if links.len() > 1 {
@@ -924,7 +991,13 @@ fn milestone_gates(
             .filter(|w| gated(w))
             .filter_map(|w| w.after_question.as_ref())
         {
-            match journal::question_facts(&local.events, &question.file, &question.question) {
+            let facts = journal::question_facts(&local.events, &question.file, &question.question);
+            view.evidence
+                .add(Fact::Waits, &(&question.file, &question.question));
+            if let Some(q) = &facts {
+                view.evidence.question(q);
+            }
+            match facts {
                 Some(q) if matches!(q.delivery, journal::DeliveryState::Answered) => {
                     questions.satisfied += 1
                 }

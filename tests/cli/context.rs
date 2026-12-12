@@ -2575,6 +2575,8 @@ fn startup_counts_omitted_choices_and_cannot_hide_an_unreadable_competitor() {
         assert_eq!(v["omitted"]["choices"], 1);
     }
     assert_eq!(startup(&repo, &work, &[])["change_id"], id);
+    let selected = ["--subject-only", &id];
+    let prior = compared(&repo, &work, &selected, "session-a", None);
     let broken = begin_change(&repo, "broken", None);
     let event = fs::read_dir(event_dir(&repo, &broken))
         .unwrap()
@@ -2599,6 +2601,10 @@ fn startup_counts_omitted_choices_and_cannot_hide_an_unreadable_competitor() {
     assert!(scoped["gaps"]
         .to_string()
         .contains("provisional-ancestry-unchecked"));
+    let narrow = compared(&repo, &work, &selected, "session-a", Some(&prior));
+    assert_eq!(narrow["comparison"]["state"], "observed-only");
+    assert_eq!(narrow["comparison"]["invalidated"], serde_json::json!([]));
+    assert!(narrow["status"].is_null());
     let damaged = startup(&repo, &work, &["--subject-only", &broken]);
     assert_eq!(damaged["selection"], "ledger-inaccessible");
     assert!(damaged["change_id"].is_null());
@@ -2862,6 +2868,8 @@ fn startup_subject_only_observes_proof_amendment_without_routing_a_snapshot() {
     let work = repo.home.join(".worktrees/repo-proof");
     repo.commit(&work, "local", "one", "test: work");
     stdout(repo.arc(&work).arg("snapshot"));
+    let proof = |prior| compared(&repo, &work, &["--subject-only", &id], "session-a", prior);
+    let required = proof(None);
     for count in [1, 0] {
         let full = startup(&repo, &work, &[&id]);
         let scoped = startup(&repo, &work, &["--subject-only", &id]);
@@ -2876,6 +2884,11 @@ fn startup_subject_only_observes_proof_amendment_without_routing_a_snapshot() {
             );
         }
     }
+    let amended = proof(Some(&required));
+    assert!(amended["comparison"]["invalidated"]
+        .to_string()
+        .contains("proof"));
+    assert!(amended["status"].is_null());
 }
 
 #[test]
@@ -3077,6 +3090,25 @@ fn startup_activity_recovers_planning_through_archive_and_retraction() {
     );
     let answered = item();
     assert_eq!(answered["items"][0]["wait"]["state"], "answered");
+    let observed = |prior| {
+        compared(
+            &repo,
+            &repo.root,
+            &["--item", "road:i1"],
+            "session-a",
+            prior,
+        )
+    };
+    let settled = observed(None);
+    let wrong = compared(
+        &repo,
+        &repo.root,
+        &["--item", "road:i2"],
+        "session-a",
+        Some(&settled),
+    );
+    assert_eq!(wrong["comparison"]["state"], "unavailable");
+
     assert_eq!(
         answered["items"][0]["milestones"]["question_gates"]["satisfied"],
         1
@@ -3101,6 +3133,19 @@ fn startup_activity_recovers_planning_through_archive_and_retraction() {
                 "-",
             ])
             .write_stdin("CANARY\n"),
+    );
+    let reopened = observed(Some(&settled));
+    let changed = reopened["comparison"]["invalidated"].to_string();
+    assert!(
+        changed.contains("waits")
+            && changed.contains("prerequisites")
+            && changed.contains("sources"),
+        "{reopened}"
+    );
+    assert_eq!(reopened["items"][0]["wait"]["state"], "retracted");
+    assert_eq!(
+        reopened["items"][0]["milestones"]["question_gates"]["pending"],
+        1
     );
     let open = startup_dispatch(&repo, "--change", &id);
     let unrelated = startup_dispatch(&repo, "--journal", &decoy);
@@ -3135,7 +3180,32 @@ fn startup_activity_recovers_planning_through_archive_and_retraction() {
         }
         snapshot
     };
+    let next = observed(None);
+    let (path, pin) = prior_file(&repo, format!("{next}\n").as_bytes());
     let held = files();
+    let fresh = startup(
+        &repo,
+        &repo.root,
+        &[
+            "--item",
+            "road:i1",
+            "--actor",
+            "tester",
+            "--harness",
+            "test",
+            "--session",
+            "session-a",
+            "--role",
+            "lead",
+            "--startup-context",
+            "generation-CANARY",
+            "--since",
+            path.to_str().unwrap(),
+            "--since-sha256",
+            &pin,
+        ],
+    );
+    assert_eq!(fresh["comparison"]["state"], "observed-only");
     let decision = startup(&repo, &repo.root, &["--journal", &discussion]);
     assert_eq!(decision["questions"][0]["state"], "retracted");
     assert_eq!(decision["items"][0]["id"], "i1");
@@ -3413,6 +3483,16 @@ fn startup_activity_bounds_repeated_items_runs_and_untrusted_inputs() {
     stdout(&mut link);
     let view = startup(&repo, &repo.root, &[&id]);
     assert_eq!(view["activity"]["open"], 16, "{view}");
+    let observation = compared(&repo, &repo.root, &[&id], "session-a", None);
+    let next = compared(&repo, &repo.root, &[&id], "session-a", Some(&observation));
+    assert_eq!(next["comparison"]["prior_incomplete"], true);
+    assert_eq!(next["incomplete"], true);
+    for field in ["runs", "items"] {
+        assert_eq!(
+            next[field].as_array().unwrap().len() as u64 + next["omitted"][field].as_u64().unwrap(),
+            16
+        );
+    }
     for field in ["runs", "items"] {
         assert_eq!(
             view[field].as_array().unwrap().len() as u64 + view["omitted"][field].as_u64().unwrap(),
@@ -3504,4 +3584,344 @@ fn startup_activity_rootless_and_explicit_lookup_do_not_select_peers() {
     ] {
         repo.arc(&repo.root).args(args).assert().failure();
     }
+}
+
+fn prior_file(repo: &Repo, bytes: &[u8]) -> (PathBuf, String) {
+    let file = repo.home.join("CANARY-prior.json");
+    fs::write(&file, bytes).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    (file, hex::encode(Sha256::digest(bytes)))
+}
+
+pub(super) fn compared(
+    repo: &Repo,
+    cwd: &Path,
+    subject: &[&str],
+    session: &str,
+    prior: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut cmd = repo.arc(cwd);
+    cmd.args([
+        "resume",
+        "--startup",
+        "--json",
+        "--actor",
+        "tester",
+        "--harness",
+        if session == "session-a" {
+            "test"
+        } else {
+            "other"
+        },
+        "--session",
+        session,
+        "--startup-context",
+        "generation-CANARY",
+    ])
+    .args(subject);
+    if let Some(prior) = prior {
+        let (file, pin) = prior_file(repo, format!("{prior}\n").as_bytes());
+        cmd.arg("--since").arg(file).arg("--since-sha256").arg(pin);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let body = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        body.len() <= 8192
+            && !body.to_lowercase().contains("canary")
+            && !body.contains(&*repo.home.display().to_string()),
+        "{body}"
+    );
+    serde_json::from_str(&body).unwrap()
+}
+
+#[test]
+fn startup_delta_rechecks_time_target_and_checkout_without_an_append() {
+    let repo = Repo::new();
+    let (id, work, head) = change_with_patchset(&repo, "timed");
+    stdout(repo.arc(&work).args(["claim", "--ttl", "2s"]));
+    let count = event_count(&repo, &id);
+    let read = |session, prior| compared(&repo, &work, &[&id], session, prior);
+    let first = read("session-a", None);
+    assert_eq!(first["comparison"]["state"], "unavailable");
+    assert_eq!(first["observation"]["schema"], "arc-observation/1");
+    assert_eq!(first["claim"]["active"], true);
+    assert_eq!(first["claim"]["owner"], "caller");
+    assert_eq!(first["snapshot"]["head"], head);
+    let same = read("session-a", Some(&first));
+    assert_eq!(same["comparison"]["reader_changed"], false, "{same}");
+    assert_eq!(same["comparison"]["invalidated"], serde_json::json!([]));
+    let switched = read("replacement-CANARY", Some(&first));
+    assert_eq!(switched["comparison"]["reader_changed"], true);
+    assert_eq!(switched["claim"]["owner"], "other");
+    assert_eq!(switched["comparison"]["invalidated"], serde_json::json!([]));
+    let scoped = compared(&repo, &work, &["--subject-only", &id], "session-a", None);
+    git(&repo.root, &["update-ref", "refs/heads/master", &head]);
+    fs::write(work.join("CANARY"), "private").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let moved = read("replacement-CANARY", Some(&first));
+    assert_eq!(moved["status"]["target_head"], head);
+    let narrow = compared(
+        &repo,
+        &work,
+        &["--subject-only", &id],
+        "session-a",
+        Some(&scoped),
+    );
+    assert!(narrow["status"].is_null());
+    assert!(narrow["gaps"]
+        .to_string()
+        .contains("peer-changes-unchecked"));
+    for v in [moved, narrow] {
+        assert_eq!(v["claim"]["expired"], true);
+        assert_eq!(v["checkout"]["dirty"], true);
+        let changed = v["comparison"]["invalidated"].as_array().unwrap();
+        for name in ["target", "claim", "checkout"] {
+            assert!(changed.iter().any(|f| f == name), "{v}");
+        }
+    }
+    assert_eq!(event_count(&repo, &id), count);
+}
+
+#[test]
+fn startup_delta_requires_private_pinned_matching_evidence_and_preserves_the_fresh_read() {
+    let repo = Repo::new();
+    let (id, work, head) = change_with_patchset(&repo, "current");
+    let other = begin_change(&repo, "other", None);
+    stdout(repo.arc(&work).arg("claim"));
+    let identity = [
+        "--actor",
+        "tester",
+        "--harness",
+        "test",
+        "--session",
+        "session-a",
+        "--startup-context",
+        "generation-CANARY",
+    ];
+    let cmd = |flags: &[&str]| {
+        let mut cmd = repo.arc(&work);
+        cmd.args(["resume", "--startup", &id]).args(flags);
+        cmd
+    };
+    let out = cmd(&identity).arg("--json").output().unwrap();
+    let current: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let (path, pin) = prior_file(&repo, &out.stdout);
+    let read = |flags: &[&str], file: &Path, digest: Option<&str>| {
+        let mut c = cmd(flags);
+        c.arg("--json").arg("--since").arg(file);
+        if let Some(pin) = digest {
+            c.arg("--since-sha256").arg(pin);
+        }
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty() && out.stdout.len() <= 8192,
+            "{out:?}"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!v.to_string().contains("CANARY"));
+        assert_eq!(v["head"], head);
+        assert_eq!(v["status"], current["status"]);
+        assert_eq!(v["comparison"], serde_json::json!({"state":"unavailable"}));
+        v
+    };
+    let text = stdout(
+        cmd(&identity)
+            .arg("--since")
+            .arg(&path)
+            .arg("--since-sha256")
+            .arg(&pin),
+    );
+    assert!(text.contains("observed-only") && !text.contains("CANARY") && text.len() <= 8192);
+    assert_eq!(fs::read(&path).unwrap(), out.stdout);
+    assert!(startup(&repo, &work, &[&id]).get("comparison").is_none());
+    for subject in [vec![&*other], vec!["--subject-only", &id]] {
+        let v = compared(&repo, &work, &subject, "session-a", Some(&current));
+        assert_eq!(v["comparison"]["state"], "unavailable");
+    }
+    prior_file(&repo, &out.stdout);
+    for (index, value) in [(1, "actor-CANARY"), (7, "different"), (7, "unknown")] {
+        let mut flags = identity;
+        flags[index] = value;
+        read(&flags, &path, Some(&pin));
+    }
+    let inherited = read(&identity[6..], &path, Some(&pin));
+    assert_eq!(inherited["claim"]["owner"], "unknown");
+    assert!(inherited.get("observation").is_none());
+    let mut role = identity.to_vec();
+    role.extend(["--role", "implementer"]);
+    read(&role, &path, Some(&pin));
+    read(&identity, &path, None);
+    read(&identity, &path, Some(&"a".repeat(64)));
+    let link = repo.home.join("CANARY-link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    read(&identity, &link, Some(&pin));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    read(&identity, &path, Some(&pin));
+    fs::remove_file(&path).unwrap();
+    read(&identity, &path, Some(&pin));
+    for bytes in [b"{CANARY".to_vec(), vec![b'x'; 8193]] {
+        let (file, digest) = prior_file(&repo, &bytes);
+        read(&identity, &file, Some(&digest));
+    }
+    for (field, value) in [
+        ("/schema", serde_json::json!("arc-startup/0")),
+        ("/change_id", serde_json::json!(other)),
+        ("/status/action", serde_json::json!("CANARY")),
+        ("/omitted", serde_json::json!({"CANARY": 1})),
+        (
+            "/observation/schema",
+            serde_json::json!("arc-observation/0"),
+        ),
+        ("/observation/captured_ms", serde_json::json!(1)),
+        ("/observation/captured_ms", serde_json::json!(i64::MAX)),
+        (
+            "/observation/facts",
+            serde_json::json!({"CANARY":"private"}),
+        ),
+        ("/observation/facts/head", serde_json::json!("CANARY")),
+        ("/observation", serde_json::Value::Null),
+    ] {
+        let mut bad = current.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        let (file, digest) = prior_file(&repo, &serde_json::to_vec(&bad).unwrap());
+        read(&identity, &file, Some(&digest));
+    }
+    let help = stdout(repo.arc(&work).args(["resume", "--help"]));
+    for flag in ["--since", "--since-sha256", "--startup-context"] {
+        assert!(help.contains(flag));
+        repo.arc(&work)
+            .args(["resume", &id, flag, "not-startup"])
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
+fn startup_delta_finds_an_older_import_below_the_latest_event() {
+    let source = Repo::new();
+    let (id, work, _) = change_with_patchset(&source, "older");
+    let destination = Repo::new();
+    deliver_git_objects(&source, &destination);
+    let deliver = |name: &str| {
+        let bundle = source.home.join(name);
+        stdout(
+            source
+                .arc(&work)
+                .args(["export", &id, "--output"])
+                .arg(&bundle),
+        );
+        stdout(
+            destination
+                .arc(&destination.root)
+                .arg("import")
+                .arg(&bundle),
+        );
+    };
+    deliver("initial");
+    stdout(
+        source
+            .arc(&work)
+            .args(["keep", &id, "--kind", "constraint", "--body", "CANARY"]),
+    );
+    stdout(
+        destination
+            .arc(&destination.root)
+            .args(["hold", &id, "--reason", "CANARY"]),
+    );
+    let observe = |prior| compared(&destination, &destination.root, &[&id], "session-a", prior);
+    let before = observe(None);
+    let latest = || {
+        let bundle = destination.home.join("events.json");
+        stdout(
+            destination
+                .arc(&destination.root)
+                .args(["export", &id, "--output"])
+                .arg(&bundle),
+        );
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
+        v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["event_id"].as_str().unwrap().to_owned())
+            .max()
+            .unwrap()
+    };
+    let last = latest();
+    deliver("later");
+    assert_eq!(latest(), last);
+    let after = observe(Some(&before));
+    assert_eq!(after["kept"][0]["kind"], "constraint");
+    assert!(
+        after["comparison"]["invalidated"]
+            .to_string()
+            .contains("constraints"),
+        "{after}"
+    );
+}
+
+#[test]
+fn startup_delta_separates_active_guard_decisions_from_review_and_routing() {
+    let (repo, work, id) = super::review::guarded_change();
+    let rationale = super::review::keep_rationale(&repo, &work, &id);
+    let status = json_stdout(repo.arc(&work).arg("status"));
+    let before = compared(&repo, &work, &[&id], "session-a", None);
+    stdout(
+        repo.arc(&work).args([
+            "guard-decision",
+            &id,
+            "scope-growth",
+            "narrow-repair",
+            "--basis",
+            status["review_guards"]["scope_growth"]["token"]
+                .as_str()
+                .unwrap(),
+            "--rationale-event",
+            &rationale,
+        ]),
+    );
+    let after = compared(&repo, &work, &[&id], "replacement-CANARY", Some(&before));
+    assert_eq!(after["status"], before["status"]);
+    assert_eq!(after["guards"]["round_decision"]["state"], "pending");
+    assert_eq!(after["guards"]["growth_decision"]["state"], "decided");
+    let changes = after["comparison"]["invalidated"].to_string();
+    assert!(
+        changes.contains("scope-growth")
+            && !changes.contains("round-limit")
+            && !changes.contains("review"),
+        "{after}"
+    );
+}
+
+#[test]
+fn startup_delta_tracks_unpinned_local_source_bytes_and_rejects_other_subjects() {
+    let repo = Repo::new();
+    let (dir, file) = journal_artifact(&repo, "private-canary", "todo", "first CANARY\n");
+    let (_, decoy) = journal_artifact(&repo, "decoy", "todo", "first CANARY\n");
+    let log = dir.join("events.jsonl");
+    let events = fs::read(&log).unwrap();
+    let read =
+        |name: &str, prior| compared(&repo, &repo.root, &["--journal", name], "session-a", prior);
+    let first = read(&file, None);
+    let other = read(&decoy, Some(&first));
+    assert_eq!(other["comparison"]["state"], "unavailable");
+    fs::write(dir.join(&file), "second CANARY\n").unwrap();
+    let changed = read(&file, Some(&first));
+    assert_eq!(changed["sources"], first["sources"]);
+    assert_eq!(changed["sources"][0]["digest"], "unrecorded");
+    assert_eq!(
+        changed["comparison"]["invalidated"],
+        serde_json::json!(["sources"])
+    );
+    assert_eq!(fs::read(&log).unwrap(), events);
+    fs::remove_file(dir.join(&file)).unwrap();
+    let missing = read(&file, Some(&changed));
+    assert!(missing["gaps"].to_string().contains("source-missing"));
+    assert!(missing["incomplete"].as_bool().unwrap());
+    fs::write(log, "{CANARY").unwrap();
+    let damaged = read(&file, Some(&changed));
+    assert_eq!(damaged["comparison"]["state"], "unavailable");
+    assert_eq!(damaged["selection"], "journal-inaccessible");
+    assert!(damaged.get("observation").is_none());
 }

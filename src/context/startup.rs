@@ -13,6 +13,10 @@ use std::fs;
 use std::path::Path;
 
 mod activity;
+mod delta;
+
+pub(crate) use delta::Comparison;
+use delta::Fact;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Anchor<'a> {
@@ -27,6 +31,8 @@ type States = BTreeMap<String, ChangeState>;
 
 #[derive(Serialize)]
 struct View {
+    #[serde(skip)]
+    evidence: delta::Evidence,
     #[serde(skip)]
     subject_only: bool,
     schema: &'static str,
@@ -46,6 +52,7 @@ struct View {
 impl View {
     fn new(role: ExecutionRole, subject_only: bool) -> Self {
         Self {
+            evidence: delta::Evidence::default(),
             subject_only,
             schema: SCHEMA,
             selection: "ledger-inaccessible",
@@ -132,6 +139,7 @@ impl View {
             );
         }
         for key in [
+            "comparison",
             "claim",
             "checkout",
             "head",
@@ -195,6 +203,9 @@ impl View {
             self.omit_hidden_item_sources();
             let body = self.render(json);
             if body.len() < LIMIT {
+                if json && self.facts.contains_key("observation") {
+                    return delta::bind_output(&self);
+                }
                 return body;
             }
             self.incomplete = true;
@@ -264,15 +275,16 @@ fn text(value: &Value) -> String {
 pub(crate) fn print(
     ctx: &Ctx,
     role: ExecutionRole,
-    arg: Option<&str>,
-    flag: Option<&str>,
+    (arg, flag): (Option<&str>, Option<&str>),
     anchor: Option<Anchor<'_>>,
     subject_only: bool,
     json: bool,
+    comparison: Comparison,
 ) {
     // A status read must not refresh a checkout's index.
     std::env::set_var("GIT_OPTIONAL_LOCKS", "0");
     let mut view = View::new(role, subject_only);
+    view.evidence = comparison.start(ctx, role, subject_only);
     if let Some(anchor) = anchor {
         activity::inspect(ctx, anchor, &mut view);
     } else if observe(ctx, arg, flag, &mut view).is_err() {
@@ -280,6 +292,9 @@ pub(crate) fn print(
     }
     if subject_only {
         view.gap("peer-changes-unchecked");
+    }
+    if comparison.requested() {
+        comparison.finish(&mut view, json);
     }
     println!("{}", view.bounded(json));
 }
@@ -511,6 +526,13 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
     let (branch, path) = matches(state);
     let agreed = !state.is_closed() && confirmed(state);
     view.change_id = Some(state.change_id.clone());
+    view.evidence.subject(&(
+        "change",
+        &store.repository_id,
+        &state.change_id,
+        &state.review_round_origin,
+    ));
+    view.evidence.change(state);
     view.safe_read = "log";
     view.incomplete = false;
     if state.is_closed() {
@@ -615,6 +637,10 @@ fn describe(
         } else {
             "other"
         };
+        view.evidence.add(
+            Fact::Claim,
+            &(timing.active, timing.stale, timing.expired, &timing.stage),
+        );
         json!({
             "owner": owner, "active": timing.active, "stale": timing.stale,
             "expired": timing.expired, "stage": timing.stage
@@ -821,6 +847,12 @@ fn local_status(
     let state = selected.as_ref();
     let head = gitio::branch_head(cwd, &state.branch).ok();
     let target = gitio::branch_head(cwd, &state.target_branch).ok();
+    if let Some(target) = &target {
+        view.evidence
+            .add(Fact::Target, &(&state.target_branch, target));
+    } else if view.evidence.enabled() {
+        view.gap("target-unavailable");
+    }
     let mut defer = false;
     if declarations
         .gates
@@ -910,6 +942,9 @@ fn guards(report: &status::StatusReport, basis: &str, view: &mut View) {
             "conflicting_history": entry.conflicting_history,
         })
     };
+    if let Some(d) = decisions {
+        view.evidence.add(Fact::GuardBasis, &d.basis);
+    }
     let round = decisions.and_then(|d| d.round_limit.as_ref());
     let scope = decisions.and_then(|d| d.scope_growth.as_ref());
     let pending = (rounds && round.is_none_or(|e| e.state != "decided"))
@@ -968,6 +1003,7 @@ fn project_status(report: &status::StatusReport, view: &mut View) {
 }
 
 fn project_references(state: &ChangeState, report: &status::StatusReport, view: &mut View) {
+    view.evidence.report(report);
     view.rows("probes", report.probes.iter().enumerate().map(|(i,p)| {
         json!({
             "index": i, "brief_version": p.brief_version,

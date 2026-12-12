@@ -2920,6 +2920,8 @@ enum Cmd {
         /// incomplete result is a successful read. See arc guide orient.
         #[arg(long, conflicts_with_all = ["get", "fields"])]
         startup: bool,
+        #[command(flatten)]
+        comparison: context::startup::Comparison,
         /// Inspect an exact CHANGE or --change without checking peers. Always
         /// incomplete. Supply fresh --actor, --harness and --session together
         /// to compare the claim. See arc guide orient for routing limits.
@@ -6854,13 +6856,11 @@ fn parse_cli() -> Result<(Cli, bool), clap::Error> {
     let mut cli = Cli::from_arg_matches(&matches)?;
     // A host entering a new context can inherit all three declarations
     // from the previous caller. Only a complete set of flags is a fresh
-    // comparison input for exact subject inspection.
+    // comparison input for exact subject inspection or a prior view.
     if matches!(
-        cli.cmd,
-        Some(Cmd::Resume {
-            subject_only: true,
-            ..
-        })
+        &cli.cmd,
+        Some(Cmd::Resume { subject_only, comparison, .. })
+            if *subject_only || comparison.requested()
     ) {
         let resume = matches.subcommand_matches("resume");
         if !typed_on_command_line(resume, "harness")
@@ -8581,6 +8581,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         }
         Cmd::Resume {
             startup: true,
+            comparison,
             subject_only,
             journal,
             item,
@@ -8596,14 +8597,14 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             context::startup::print(
                 &ctx,
                 role,
-                change.as_deref(),
-                flag_change.as_deref(),
+                (change.as_deref(), flag_change.as_deref()),
                 journal
                     .as_deref()
                     .map(context::startup::Anchor::Artifact)
                     .or_else(|| item.as_deref().map(context::startup::Anchor::Item)),
                 subject_only,
                 json,
+                comparison,
             );
             Ok(0)
         }

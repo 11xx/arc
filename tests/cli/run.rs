@@ -1790,3 +1790,135 @@ fn operator_correction_import_requires_exact_change_brief_dispatch_binding_and_a
         "imported"
     );
 }
+
+#[test]
+fn startup_delta_tracks_ruling_delivery_and_completed_result_independently() {
+    use super::context::compared;
+    let repo = Repo::new();
+    let id = begin_change(&repo, "affected", None);
+    let old = initial_contract(&repo, &id);
+    let live = assigned(&repo, &id, &old);
+    let binding = bind_assignment(&repo, &live, "worker-canary");
+    let (dir, file, q) = correction_question(&repo);
+    let digest = operator_answer(&repo, &file, &q, &dir);
+    let read = |prior| compared(&repo, &repo.root, &[&id], "session-a", prior);
+    let initial = read(None);
+    let new = event_id(&stdout(repo.arc(&repo.root).args([
+        "brief",
+        &id,
+        "--body",
+        "private-brief-canary",
+        "--caused-by",
+        &format!("operator:{old}:{file}:{q}:{digest}"),
+    ])));
+    let pending = read(Some(&initial));
+    assert!(pending["comparison"]["invalidated"]
+        .to_string()
+        .contains("brief"));
+    assert_eq!(pending["operator_corrections"][0]["standing"], "operative");
+    let record = |kind: &str, receipt: &str| {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.args([
+            "run",
+            "correction",
+            &id,
+            &live,
+            kind,
+            "--brief-event",
+            &new,
+            "--binding-event",
+            &binding,
+            "--evidence",
+            receipt,
+        ]);
+        cmd
+    };
+    let check = |prior: &serde_json::Value, changed: &str, delivery: &str, result: &str| {
+        for session in ["session-a", "replacement-canary"] {
+            let view = compared(&repo, &repo.root, &[&id], session, Some(prior));
+            let changes = view["comparison"]["invalidated"].as_array().unwrap();
+            for name in [
+                "correction-standing",
+                "correction-delivery",
+                "correction-result",
+            ] {
+                assert_eq!(changes.iter().any(|v| v == name), name == changed, "{view}");
+            }
+            let link = &view["runs"][0]["operator_correction"];
+            assert_eq!(link["brief"], new);
+            assert_eq!(link["delivery"], delivery);
+            assert_eq!(link["result"], result);
+        }
+    };
+    stdout(&mut record("delivered", "send-1"));
+    check(&pending, "correction-delivery", "unconfirmed", "open");
+    let sent = read(None);
+    stdout(&mut record("acknowledged", "ack-1"));
+    check(&sent, "correction-delivery", "acknowledged", "open");
+    let acknowledged = read(None);
+    let ending = event_id(&stdout(repo.arc(&repo.root).args([
+        "run",
+        "end",
+        &live,
+        "--outcome",
+        "completed",
+    ])));
+    check(&acknowledged, "correction-result", "acknowledged", "stale");
+    let stale = read(None);
+    assert!(stale["gaps"].to_string().contains("correction-follow-up"));
+    stdout(record("result", "completed-1").args(["--ending-event", &ending]));
+    check(
+        &stale,
+        "correction-result",
+        "acknowledged",
+        "reported-current",
+    );
+    let operative = read(None);
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "retract",
+                &file,
+                "--target",
+                &format!("answer:{q}"),
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("withdraw\n"),
+    );
+    for session in ["session-a", "replacement-canary"] {
+        let view = compared(&repo, &repo.root, &[&id], session, Some(&operative));
+        let changes = view["comparison"]["invalidated"].to_string();
+        assert!(
+            changes.contains("correction-standing")
+                && changes.contains("correction-result")
+                && !changes.contains("correction-delivery"),
+            "{view}"
+        );
+        assert_eq!(
+            view["operator_corrections"][0]["standing"],
+            "withdrawn-or-changed"
+        );
+        assert_eq!(
+            view["runs"][0]["operator_correction"]["result"],
+            "historical"
+        );
+        assert!(view["gaps"]
+            .to_string()
+            .contains("operator-ruling-unconfirmed"));
+    }
+    let scoped = compared(
+        &repo,
+        &repo.root,
+        &["--subject-only", &id],
+        "session-a",
+        None,
+    );
+    assert!(scoped["gaps"]
+        .to_string()
+        .contains("operator-corrections-unchecked"));
+    assert!(!scoped["observation"]["facts"]
+        .to_string()
+        .contains("correction"));
+}

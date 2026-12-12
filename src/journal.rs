@@ -11804,6 +11804,11 @@ pub(crate) fn operator_answer(
 /// Settlement and delivery facts without looking up the question's prose.
 #[derive(Serialize)]
 pub(crate) struct QuestionFacts {
+    // Startup compares successive settlements without exposing the choice.
+    #[serde(skip)]
+    pub(crate) settlement: Option<String>,
+    #[serde(skip)]
+    pub(crate) choice: Option<(String, bool, String)>,
     question_event: usize,
     state: &'static str,
     pub(crate) delivery: DeliveryState,
@@ -11826,6 +11831,8 @@ pub(crate) fn question_facts(
     let answered = amendments.answer_stands(id);
     let deliveries = question_deliveries(events, file, id).len();
     Some(QuestionFacts {
+        settlement: amendments.settlement_id(id).map(str::to_owned),
+        choice: amendments.standing_answer(id),
         question_event: position,
         state: if answered {
             "answered"
