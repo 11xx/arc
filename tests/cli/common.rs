@@ -817,7 +817,10 @@ pub(crate) fn assert_export_format(bundle: &serde_json::Value) {
         .arg(file)
         .assert()
         .failure()
-        .stderr(predicates::str::contains("bundle was written by a newer arc"));
+        .stderr(predicates::str::contains(
+            "bundle was written by a newer arc",
+        ));
+    assert!(!receiver.root.join(".git/arc/imports").exists());
     assert_eq!(bundle["store_format"], WRITER_FORMAT);
 }
 
