@@ -3757,6 +3757,7 @@ fn gate_checkout(ctx: &Ctx, store: &Store, attempt: &str, commit: &str) -> Resul
             pool,
             &declaration,
             &crate::slots::LeaseRequest {
+                wait_for_warm: false,
                 change_id: Some(attempt),
                 branch: Some(&branch),
                 target: commit,

@@ -7418,7 +7418,17 @@ SLOTS
   `documentation`; then built revisions that cannot be compared; then cold
   slots (no matching build, or no checkout). Ties keep slot order. A slot
   whose state cannot be read is never handed out, and a free slot still in
-  use is skipped. Exhaustion refuses with the slot table.
+  use is skipped. Only when no slot is available and a warm is acquiring or
+  holds exclusive use does begin wait. It watches pool changes without the
+  pool lock for up to 3 s total, then ranks and checks availability again.
+  Active changes and landing attempts never yield to begin. Exhaustion
+  refuses with the slot table. Retry after a warm finishes or use --worktree.
+
+  Before creating the branch, a slot begin with a path-stable preparation
+  command reserves its shared cache. This separate wait lasts up to 3 s,
+  whoever holds the cache. A busy cache at the deadline, or a local target
+  that moved during allocation when no --base was given, releases the
+  untouched reservation and refuses. Retry begin without slot recovery.
 
   An absent checkout is created with `git worktree add`. A present one must
   be owned, clean, detached, hold no open change and carry no ignored path
@@ -7480,8 +7490,8 @@ SLOTS
   checkout detached at the target and reusable records `built` and frees the
   slot; anything else keeps the lease in phase `warming` and prints the
   `recover` command, which detaches the clean checkout where it stands and
-  frees it. A running warm's slot is leased, so begin skips it. Warming
-  takes one slot at a time; `--limit` (default 1) bounds how many. Without
+  frees it. Begin can take the slot only after release. Warming takes one
+  slot at a time; `--limit` (default 1) bounds how many. Without
   `warm`, it refuses naming the key.
 
   With `warm_after_integrate = true`, a successful `arc integrate` starts one

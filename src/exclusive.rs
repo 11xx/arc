@@ -102,40 +102,12 @@ pub fn acquire(
                 request.name
             );
         }
-        let fd = file.as_raw_fd();
-        let parent = std::process::id();
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "The Arc admission waiter owns supervision, not a project program."
-        )]
-        let mut command = crate::child_command::command(std::env::current_exe()?);
-        command
-            .arg(WAITER)
-            .arg(fd.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        // SAFETY: only async-signal-safe calls run before exec. The helper cannot
-        // remain blocked after its launcher dies, including a death during spawn.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
-                    || libc::getppid() != parent as i32
-                    || libc::fcntl(fd, libc::F_SETFD, 0) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut waiter = Waiter(command.spawn().context("cannot start exclusive wait")?);
-        let ready = waiter
-            .0
-            .stdout
-            .as_ref()
-            .context("exclusive wait pipe unavailable")?;
-        let remaining = request.admission.saturating_sub(started.elapsed());
-        if !wait_readable(ready.as_raw_fd(), Some(remaining))? {
+        if !wait_for_lock(
+            &file,
+            started
+                .checked_add(request.admission)
+                .context("admission duration is too large")?,
+        )? {
             eprintln!(
                 "exclusive {:?}: not-admitted after {:.3}s",
                 request.name,
@@ -143,7 +115,6 @@ pub fn acquire(
             );
             return Ok((None, started.elapsed().as_millis() as u64));
         }
-        anyhow::ensure!(waiter.0.wait()?.success(), "exclusive lock wait failed");
     }
     crate::gitio::forget_answers();
     let owner = Owner {
@@ -157,6 +128,52 @@ pub fn acquire(
     serde_json::to_writer(&mut file, &owner)?;
     file.flush()?;
     Ok((Some(file), started.elapsed().as_millis() as u64))
+}
+
+/// Wait for an exclusive flock on the caller's open file description.
+/// On timeout the caller must drop the file: the waiter may have acquired
+/// the lock just before it was stopped.
+pub(crate) fn wait_for_lock(file: &File, deadline: Instant) -> Result<bool> {
+    let fd = file.as_raw_fd();
+    let parent = std::process::id();
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "The Arc admission waiter owns supervision, not a project program."
+    )]
+    let mut command = crate::child_command::command(std::env::current_exe()?);
+    command
+        .arg(WAITER)
+        .arg(fd.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: only async-signal-safe calls run before exec. The helper cannot
+    // remain blocked after its launcher dies, including a death during spawn.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+                || libc::getppid() != parent as i32
+                || libc::fcntl(fd, libc::F_SETFD, 0) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut waiter = Waiter(command.spawn().context("cannot start exclusive wait")?);
+    let ready = waiter
+        .0
+        .stdout
+        .as_ref()
+        .context("exclusive wait pipe unavailable")?;
+    if !wait_readable(
+        ready.as_raw_fd(),
+        Some(deadline.saturating_duration_since(Instant::now())),
+    )? {
+        return Ok(false);
+    }
+    anyhow::ensure!(waiter.0.wait()?.success(), "exclusive lock wait failed");
+    Ok(true)
 }
 
 /// Wait for pipe data or EOF, with no recurring wakeup.

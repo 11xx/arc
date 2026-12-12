@@ -353,6 +353,7 @@ pub fn begin(
                 pool,
                 declaration,
                 &crate::slots::LeaseRequest {
+                    wait_for_warm: true,
                     change_id: Some(&change_id),
                     branch: Some(&branch_name),
                     target: &base_rev,
@@ -365,7 +366,35 @@ pub fn begin(
                 .iter()
                 .find(|(worktree, _)| *worktree == path)
                 .map(|(_, change)| change.as_str());
-            if let Err(error) = leased.switch(&ctx.cwd, declaration, &base_rev, open_change) {
+            let reserved = (|| -> Result<_> {
+                let cache = crate::warm_worktree::reserve_slot_cache(&ctx.cwd, &base_rev)?;
+                if base_from_target
+                    && gitio::fresh_branch_head(&ctx.cwd, &target_branch)? != base_rev
+                {
+                    bail!("target moved during slot allocation; retry begin");
+                }
+                // A different slot can become available while begin
+                // waits for a warm. Recheck its previous holder.
+                let open_change = match open_change {
+                    Some(id) if store.state(id)?.is_closed() => None,
+                    other => other,
+                };
+                Ok((cache, open_change))
+            })();
+            let (cache, open_change) = match reserved {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    // Only our token has changed. No checkout or branch has
+                    // been touched, so there is nothing to recover.
+                    leased
+                        .pool
+                        .free(&leased.name, &leased.token)
+                        .with_context(|| leased.kept())?;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = leased.switch(&ctx.cwd, declaration, &base_rev, open_change, cache)
+            {
                 return Err(error.context(leased.kept()));
             }
             let path = leased.path.display().to_string();

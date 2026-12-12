@@ -572,6 +572,7 @@ pub fn warm(ctx: &Ctx, target: Option<&str>, limit: u32) -> Result<()> {
     while warmed < limit {
         let pool = Pool::declared(&ctx.cwd, &declaration)?;
         let request = slots::LeaseRequest {
+            wait_for_warm: false,
             change_id: None,
             branch: None,
             target: &target,
@@ -611,10 +612,12 @@ pub fn warm(ctx: &Ctx, target: Option<&str>, limit: u32) -> Result<()> {
             leased.name,
             leased.path.display()
         );
+        let kept = leased.kept();
+        let name = leased.name.clone();
         if let Err(error) = leased.warm(&ctx.cwd, &declaration, &script, open_change) {
-            return Err(error.context(leased.kept()));
+            return Err(error.context(kept));
         }
-        println!("warmed {}: built {short}", leased.name);
+        println!("warmed {name}: built {short}");
         warmed += 1;
     }
     Ok(())

@@ -35,6 +35,7 @@ pub const STATUS_SCHEMA: &str = "arc-slots/1";
 const POOL_FILE: &str = "pool.json";
 const POOL_LOCK: &str = "pool.lock";
 const MAX_SIZE: u32 = 32;
+pub(crate) const HANDOFF: Duration = Duration::from_secs(3);
 /// The argument that runs arc as a slot's use holder.
 pub const HOLDER: &str = "__slot-hold";
 const STATUS_FD: &str = "ARC_SLOT_STATUS_FD";
@@ -1239,6 +1240,7 @@ pub fn rank(
 /// What a lease asks of the pool: a change and its branch, or, with
 /// neither, a warm.
 pub struct LeaseRequest<'a> {
+    pub wait_for_warm: bool,
     pub change_id: Option<&'a str>,
     pub branch: Option<&'a str>,
     pub target: &'a str,
@@ -1301,6 +1303,87 @@ pub enum Selected {
     },
 }
 
+/// Arm under the pool lock, then sleep without it. Slot state is published
+/// by rename. A failed warm can also drop exclusive use without publishing.
+struct WarmWatch(OwnedFd);
+
+impl WarmWatch {
+    fn arm(pool: &Pool, warming: &[(String, Phase)]) -> Result<Self> {
+        // SAFETY: inotify_init1 takes flags only and returns a new descriptor.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: the successful call returned a fresh descriptor.
+        let watch = Self(unsafe { OwnedFd::from_raw_fd(fd) });
+        watch.add(&pool.root, libc::IN_MOVED_TO)?;
+        for (name, _) in warming {
+            let path = use_lock_path(&pool.checkout(name));
+            if path.exists() {
+                watch.add(&path, libc::IN_CLOSE_WRITE | libc::IN_DONT_FOLLOW)?;
+            }
+        }
+        Ok(watch)
+    }
+
+    fn add(&self, path: &Path, mask: u32) -> Result<()> {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        // SAFETY: the watch owns the descriptor and name is NUL-terminated.
+        if unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), name.as_ptr(), mask) } < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("cannot watch {}", path.display()));
+        }
+        Ok(())
+    }
+
+    fn wait(
+        &self,
+        pool: &Pool,
+        warming: &[(String, Phase)],
+        deadline: &mut Option<Instant>,
+    ) -> Result<bool> {
+        // A read-only shared probe cannot wake this watch on close. A
+        // retained failed lease with no exclusive holder needs recovery.
+        let running = warming.iter().any(|(name, phase)| {
+            // Leasing precedes acquisition of exclusive use. A probe in
+            // that gap could itself prevent the warmer from acquiring it.
+            if *phase == Phase::Leasing {
+                return true;
+            }
+            let path = use_lock_path(&pool.checkout(name));
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(path)
+                .is_ok_and(|file| {
+                    matches!(
+                        file.try_lock_shared(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    )
+                })
+        });
+        if !running {
+            // Publication can race the probe after dropping the pool lock.
+            let changed =
+                crate::exclusive::wait_readable(self.0.as_raw_fd(), Some(Duration::ZERO))?;
+            if changed {
+                deadline.get_or_insert_with(|| Instant::now() + HANDOFF);
+            }
+            return Ok(changed);
+        }
+        let end = deadline.get_or_insert_with(|| {
+            eprintln!("waiting for slot warming (up to {}s)", HANDOFF.as_secs());
+            Instant::now() + HANDOFF
+        });
+        crate::exclusive::wait_readable(
+            self.0.as_raw_fd(),
+            Some(end.saturating_duration_since(Instant::now())),
+        )?;
+        // Even at the deadline, take a final snapshot of the pool.
+        Ok(true)
+    }
+}
+
 /// Lease the best-ranked free slot `eligible` accepts and whose use lock is
 /// free, under the pool lock, then take its use lock exclusively.
 pub fn select(
@@ -1308,34 +1391,82 @@ pub fn select(
     pool: Pool,
     declaration: &Declaration,
     request: &LeaseRequest<'_>,
-    identity: &str,
+    initial_identity: &str,
     eligible: impl Fn(&Pool, &SlotState) -> bool,
 ) -> Result<Selected> {
+    let mut deadline = None;
     let mut busy: Vec<String> = Vec::new();
-    loop {
+    let mut ranking_identity = Some(initial_identity.to_owned());
+    'select: loop {
         let (name, token) = {
             let _lock = pool.lock()?;
             let mut candidates = Vec::new();
             let mut table = Vec::new();
             let mut passed_over = 0;
+            let mut warming = Vec::new();
             for name in pool.names() {
                 match pool.read(&name) {
                     Ok(state) if state.is_free() && !busy.contains(&name) => {
                         if eligible(&pool, &state) {
+                            // Refresh the ranking input only once a slot
+                            // is available, never on every warm phase.
+                            let Some(digest) = &ranking_identity else {
+                                drop(_lock);
+                                ranking_identity =
+                                    Some(identity(&gitio::toplevel(cwd)?, declaration)?);
+                                continue 'select;
+                            };
                             let rank =
-                                rank(&pool, cwd, &state, request.target, declaration, identity);
+                                rank(&pool, cwd, &state, request.target, declaration, digest);
                             candidates.push((rank, state));
                         } else {
                             passed_over += 1;
                         }
                     }
-                    Ok(state) => table.push(describe(&state, busy.contains(&name))),
+                    Ok(state) => {
+                        if request.wait_for_warm
+                            && matches!(
+                                state.phase,
+                                Phase::Leasing | Phase::Switching | Phase::Warming
+                            )
+                            && state.lease.as_ref().is_some_and(|lease| {
+                                lease.change_id.is_none() && lease.branch.is_none()
+                            })
+                        {
+                            warming.push((name.clone(), state.phase));
+                        }
+                        table.push(describe(&state, busy.contains(&name)));
+                    }
                     Err(error) => table.push(format!("{name}  unreadable: {error:#}")),
                 }
             }
             candidates.sort_by_key(|(rank, _)| *rank);
             let Some((_, mut state)) = candidates.into_iter().next() else {
+                let watch =
+                    if !warming.is_empty() && deadline.is_none_or(|end| Instant::now() < end) {
+                        match WarmWatch::arm(&pool, &warming) {
+                            Ok(watch) => Some(watch),
+                            Err(error) => {
+                                table.push(format!("cannot watch slot warming: {error:#}"));
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                 drop(_lock);
+                if let Some(watch) = watch {
+                    if watch.wait(&pool, &warming, &mut deadline)? {
+                        let current = Pool::existing(cwd, &pool.root)?;
+                        anyhow::ensure!(
+                            current.id == pool.id && current.size == pool.size,
+                            "slot pool changed while waiting for warming"
+                        );
+                        ranking_identity = None;
+                        busy.clear();
+                        continue;
+                    }
+                }
                 return Ok(Selected::None {
                     pool,
                     table,
@@ -1410,10 +1541,20 @@ impl Leased {
         declaration: &Declaration,
         base: &str,
         open_change: Option<&str>,
+        cache: Option<File>,
     ) -> Result<()> {
         self.place(cwd, declaration, base, open_change)?;
-        crate::warm_worktree::prepare(&self.path)?;
-        Ok(())
+        crate::warm_worktree::prepare_reserved(&self.path, cache)?;
+        let state = self.pool.read(&self.name)?;
+        self.pool.require_owned(cwd, &state)?;
+        let lease = state.lease.context("slot lease vanished")?;
+        anyhow::ensure!(
+            lease.token == self.token
+                && gitio::fresh_read(|| gitio::current_branch(&self.path))? == lease.branch
+                && gitio::fresh_read(|| gitio::head(&self.path))? == base,
+            "slot checkout moved during begin"
+        );
+        require_reusable(&self.path, &self.name, &declaration.retain)
     }
 
     /// Put the slot at `base`, on the lease's branch or, for a warm,
@@ -1513,7 +1654,7 @@ impl Leased {
     /// shares this lease's exclusive use. A successful run that leaves the
     /// checkout reusable records `built`, and the lease is freed.
     pub fn warm(
-        &self,
+        self,
         cwd: &Path,
         declaration: &Declaration,
         script: &str,
@@ -1572,7 +1713,16 @@ impl Leased {
         }
         require_reusable(&self.path, &self.name, &declaration.retain)?;
         record_built(&self.path)?;
-        self.pool.free(&self.name, &self.token)
+        // Publish availability only after this warm has surrendered both
+        // storage and use. Selection cannot see the free state in between.
+        drop(_storage);
+        drop(shell);
+        self.pool.update(&self.name, &self.token, |state| {
+            drop(self._use);
+            state.lease = None;
+            state.phase = Phase::Free;
+        })?;
+        Ok(())
     }
 
     /// Hold `commit` detached in the slot for a landing's gate run: create

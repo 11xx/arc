@@ -365,8 +365,9 @@ enum Cmd {
     /// best-ranked free slot is switched to a new branch at the target, its
     /// retained build kept unless the toolchain identity changed. A slot that
     /// is not owned, clean, detached and free of unlisted ignored paths
-    /// refuses and keeps its lease; an exhausted pool refuses with its table
-    /// (arc guide slots).
+    /// refuses and keeps its lease. With no slot available, begin waits up
+    /// to 3 s for a running warm before refusing with the slot table. A
+    /// shared preparation cache has its own 3 s wait (arc guide slots).
     ///
     /// Without --base, the change derives its base from the local target:
     /// its head, or under --adopt the adopted branch's merge base with it.

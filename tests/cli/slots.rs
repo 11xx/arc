@@ -227,7 +227,8 @@ fn exhausted_pool_refuses_with_the_slot_table() {
         .stderr(
             predicates::str::contains("no free slot")
                 .and(predicates::str::contains("slot-01"))
-                .and(predicates::str::contains(first.as_str())),
+                .and(predicates::str::contains(first.as_str()))
+                .and(predicates::str::contains("waiting for slot warming").not()),
         );
     let lease = lease_of(&repo, 0);
     assert_eq!(lease["change_id"], first.as_str());
@@ -808,36 +809,216 @@ fn warm_builds_the_best_stale_free_slot() {
     }
 }
 
-/// Claim: a running warm holds its slot exclusively: a concurrent begin
-/// skips that slot, or refuses when no other is free, while the warm
-/// command, running under a holder that shares the warm's exclusive use,
-/// starts and completes. Rejects a holder that waits for the lock its
-/// launcher holds, and a begin that takes a slot being warmed.
-#[test]
-fn a_running_warm_holds_its_slot_against_begin() {
-    let repo = pool(
-        2,
-        "warm = 'touch \"$HOME/warm-started\"; i=0; while [ ! -e \"$HOME/warm-go\" ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done; test -e \"$HOME/warm-go\"'\n",
-    );
-    let target = repo.head(&repo.root);
-    let mut warm = spawn_arc(&repo, &repo.root, &["slots", "warm"]);
+/// Hold the warm command or its shared preparation cache until released.
+fn blocked_warm(size: u32, preparing: bool) -> (Repo, Child, fs::File) {
+    let block =
+        r#"exec 3<"$HOME/warm-go"; touch "$HOME/warm-started"; timeout 60 cat <&3 >/dev/null"#;
+    let config = if preparing {
+        format!(
+            r#"warm = 'true'
+[prepare]
+mode = "path-stable"
+command = 'if [ "${{ARC_WORKTREE_PATH##*/}}" = slot-01 ] && [ ! -e "$HOME/warm-started" ]; then {block}; else touch "$HOME/began"; fi'
+"#
+        )
+    } else {
+        format!("warm = '{block}'\n")
+    };
+    let repo = pool(size, &config);
+    assert!(Command::new("mkfifo")
+        .arg(repo.home.join("warm-go"))
+        .status()
+        .unwrap()
+        .success());
+    let release = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(repo.home.join("warm-go"))
+        .unwrap();
+    let mut warm = spawn_arc_keeping_stderr(&repo, &repo.root, &["slots", "warm"], "warmer");
     wait_until("the warm command starts", || {
+        assert!(
+            warm.try_wait().unwrap().is_none(),
+            "{}",
+            child_stderr(&mut warm)
+        );
         repo.home.join("warm-started").exists()
     });
+    (repo, warm, release)
+}
+
+fn finish_warm(release: fs::File, warm: &mut Child) {
+    drop(release);
+    assert!(wait_for_exit(warm).success(), "{}", child_stderr(warm));
+}
+
+/// Use the contention notice as a barrier: the warmer cannot finish before
+/// the other process reaches the operation under test.
+fn waiting_begin(repo: &Repo, reason: &str) -> Child {
+    let mut child =
+        spawn_arc_keeping_stderr(repo, &repo.root, &["begin", "next", "--slot"], "beginner");
+    let mut reader = BufReader::new(child.stderr.as_mut().unwrap());
+    let mut seen = String::new();
+    while !seen.contains(reason) {
+        if reader.read_line(&mut seen).unwrap() == 0 {
+            panic!("begin exited before {reason}: {seen}");
+        }
+    }
+    child
+}
+
+/// A successful warm hands off only after release. The new lease and
+/// checkout must match begin's target even when the warm built another tip.
+#[test]
+fn begin_waits_for_warm_release_and_switches_to_its_own_target() {
+    let (repo, mut warm, release) = blocked_warm(1, false);
+    let token = lease_of(&repo, 0)["token"].clone();
+    repo.commit(&repo.root, "new", "new", "test: advance target");
+    let mut child = waiting_begin(&repo, "waiting for slot warming");
+    assert_eq!(lease_of(&repo, 0)["token"], token);
+    finish_warm(release, &mut warm);
+    assert!(
+        wait_for_exit(&mut child).success(),
+        "{}",
+        child_stderr(&mut child)
+    );
+    assert_ne!(lease_of(&repo, 0)["token"], token);
+    assert_eq!(repo.head(&slot(&repo, 1)), repo.head(&repo.root));
+    assert_eq!(
+        git_out(&slot(&repo, 1), &["branch", "--show-current"]),
+        "arc/next"
+    );
+}
+
+/// A change can release a different slot while a warm is running.
+#[test]
+fn begin_rechecks_a_change_that_closed_during_the_wait() {
+    let (repo, mut warm, release) = blocked_warm(2, false);
+    let (active, path) = begin(&repo, "beside");
+    let mut child = waiting_begin(&repo, "waiting for slot warming");
+    close_abandoned(&repo, &active);
+    assert!(
+        wait_for_exit_within(&mut child, Duration::from_secs(15)).success(),
+        "{}",
+        child_stderr(&mut child)
+    );
+    assert_eq!(git_out(&path, &["branch", "--show-current"]), "arc/next");
+    assert!(use_lock_busy(&slot(&repo, 1)));
+    finish_warm(release, &mut warm);
+}
+
+#[test]
+fn begin_refuses_a_target_that_moves_during_warm_handoff() {
+    let (repo, mut warm, release) = blocked_warm(1, false);
+    let mut child = waiting_begin(&repo, "waiting for slot warming");
+    repo.commit(&repo.root, "new", "new", "test: advance target");
+    finish_warm(release, &mut warm);
+    assert!(!wait_for_exit(&mut child).success());
+    assert!(child_stderr(&mut child).contains("target moved"));
+    assert!(lease_of(&repo, 0).is_null());
+    assert!(git_out(&repo.root, &["branch", "--list", "arc/next"]).is_empty());
+}
+
+/// A wakeup grants no authority. A failed dirty warm keeps its original
+/// lease. A clean release whose owner was replaced cannot be reused either.
+#[test]
+fn begin_rechecks_dirty_and_unowned_warm_checkouts() {
+    for dirty in [true, false] {
+        let (repo, mut warm, release) = blocked_warm(1, false);
+        let path = slot(&repo, 1);
+        let token = lease_of(&repo, 0)["token"].clone();
+        let mut child = waiting_begin(&repo, "waiting for slot warming");
+        if dirty {
+            fs::write(path.join("unfinished"), "work").unwrap();
+        } else {
+            let record = path.with_extension("json");
+            let mut state: serde_json::Value =
+                serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+            state["owner"]["token"] = "foreign-owner".into();
+            fs::write(&record, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        }
+        drop(release);
+        assert_eq!(wait_for_exit(&mut warm).success(), !dirty);
+        assert!(!wait_for_exit(&mut child).success());
+        let stderr = child_stderr(&mut child);
+        if dirty {
+            assert!(stderr.contains("no free slot"), "{stderr}");
+            assert_eq!(lease_of(&repo, 0)["token"], token);
+            assert_eq!(fs::read_to_string(path.join("unfinished")).unwrap(), "work");
+        } else {
+            assert!(
+                stderr.contains("arc reuses only a checkout it owns"),
+                "{stderr}"
+            );
+        }
+        assert!(detached(&path));
+        assert!(git_out(&repo.root, &["branch", "--list", "arc/next"]).is_empty());
+    }
+}
+
+#[test]
+fn begin_waits_for_shared_preparation_on_the_other_free_slot() {
+    let (repo, mut warm, release) = blocked_warm(2, true);
+    let mut child = waiting_begin(&repo, "waiting for shared preparation cache");
+    assert!(!repo.home.join("began").exists());
+    finish_warm(release, &mut warm);
+    assert!(
+        wait_for_exit(&mut child).success(),
+        "{}",
+        child_stderr(&mut child)
+    );
+    assert!(repo.home.join("began").exists());
+    assert_eq!(lease_of(&repo, 1)["branch"], "arc/next");
+    assert!(lease_of(&repo, 0).is_null());
+}
+
+#[test]
+fn busy_preparation_cache_timeout_leaves_no_lease_or_branch() {
+    let (repo, mut warm, release) = blocked_warm(2, true);
+    let mut child =
+        spawn_arc_keeping_stderr(&repo, &repo.root, &["begin", "next", "--slot"], "beginner");
+    assert!(!wait_for_exit_within(&mut child, Duration::from_secs(15)).success());
+    let stderr = child_stderr(&mut child);
+    finish_warm(release, &mut warm);
+    assert!(
+        stderr.contains("preparation cache lease is busy"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("slots recover"), "{stderr}");
+    assert!(lease_of(&repo, 1).is_null());
+    assert!(git_out(&repo.root, &["branch", "--list", "arc/next"]).is_empty());
+    begin(&repo, "next");
+}
+
+/// A running warm keeps its slot exclusively. Begin takes another free
+/// slot immediately, then refuses with the table when warming outlasts
+/// the wait. Neither lease can be displaced.
+#[test]
+fn a_running_warm_holds_its_slot_against_begin() {
+    let (repo, mut warm, release) = blocked_warm(2, false);
+    let target = repo.head(&repo.root);
     assert!(use_lock_busy(&slot(&repo, 1)));
 
-    let (_, taken) = begin(&repo, "beside");
-    assert_eq!(taken, slot(&repo, 2), "begin took the slot being warmed");
+    let token = lease_of(&repo, 0)["token"].clone();
+    repo.arc(&repo.root)
+        .args(["begin", "beside", "--slot"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("waiting for slot warming").not());
+    let active = lease_of(&repo, 1);
+    assert_eq!(active["branch"], "arc/beside");
     repo.arc(&repo.root)
         .args(["begin", "crowded", "--slot"])
         .assert()
         .failure()
         .stderr(
-            predicates::str::contains("no free slot").and(predicates::str::contains("warming")),
+            predicates::str::contains("no free slot")
+                .and(predicates::str::contains("waiting for slot warming")),
         );
+    assert_eq!(lease_of(&repo, 0)["token"], token);
+    assert_eq!(lease_of(&repo, 1), active);
 
-    fs::write(repo.home.join("warm-go"), "").unwrap();
-    assert!(wait_for_exit(&mut warm).success(), "the warm failed");
+    finish_warm(release, &mut warm);
     let slots = status(&repo);
     assert_eq!(slots["slots"][0]["built"]["revision"], target);
     assert!(slots["slots"][0]["lease"].is_null());
@@ -873,7 +1054,11 @@ fn a_failing_warm_keeps_its_lease_until_recovered() {
         .args(["begin", "blocked", "--slot"])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("no free slot"));
+        .stderr(
+            predicates::str::contains("no free slot")
+                .and(predicates::str::contains("waiting for slot warming").not()),
+        );
+    assert_eq!(lease_of(&repo, 0), slots["slots"][0]["lease"]);
 
     stdout(&mut repo.arc_shell(&repo.root, &recover_command(&stderr)));
     let slots = status(&repo);

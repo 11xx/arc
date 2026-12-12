@@ -297,9 +297,48 @@ fn read_config_text(
     Ok(text)
 }
 
+/// Reserve the shared cache before creating the branch. Only path-stable
+/// hooks require it: source-bound preparation can always continue cold.
+/// Build storage is still acquired without waiting, so this reservation
+/// cannot wait on a writer that already holds the build lease.
+pub(crate) fn reserve_slot_cache(cwd: &Path, base: &str) -> Result<Option<File>> {
+    let Some(text) = gitio::file_at(cwd, base, CONFIG)? else {
+        return Ok(None);
+    };
+    let Ok(Some((hook, timeout))) = configuration(&text) else {
+        // Preparation in the populated checkout diagnoses malformed hooks.
+        return Ok(None);
+    };
+    if hook.mode != Mode::PathStable || hook.command.is_none() {
+        return Ok(None);
+    }
+    let cache = owned_cache(&gitio::common_dir(cwd)?, &cache_key(&hook, timeout))?;
+    let file = open_lease(&cache.join("lease"), "preparation cache")?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let bound = crate::slots::HANDOFF;
+            eprintln!(
+                "waiting for shared preparation cache (up to {}s)",
+                bound.as_secs()
+            );
+            if !crate::exclusive::wait_for_lock(&file, Instant::now() + bound)? {
+                bail!("preparation cache lease is busy; retry begin when preparation finishes");
+            }
+        }
+        Err(error) => return Err(error).context("cannot lease preparation cache"),
+    }
+    gitio::forget_answers();
+    Ok(Some(file))
+}
+
 /// Prepare a checkout. Source-bound cache failures continue cold; persistent
 /// storage failures and source, index or HEAD mutations refuse further use.
 pub fn prepare(path: &Path) -> Result<()> {
+    prepare_reserved(path, None)
+}
+
+pub(crate) fn prepare_reserved(path: &Path, cache: Option<File>) -> Result<()> {
     let text = match fs::read_to_string(path.join(CONFIG)) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -318,7 +357,7 @@ pub fn prepare(path: &Path) -> Result<()> {
     };
     let path = fs::canonicalize(path).context("cannot resolve preparation checkout")?;
     if hook.0.mode == Mode::PathStable {
-        if stable::prepare(&path, &hook)? {
+        if stable::prepare(&path, &hook, cache)? {
             crate::slots::record_built(&path)?;
         }
         return Ok(());
@@ -1036,7 +1075,7 @@ fn acquire_lease(path: &Path, kind: &str) -> Result<File> {
     acquire_lease_with_mode(path, kind, false)
 }
 
-fn acquire_lease_with_mode(path: &Path, kind: &str, wait: bool) -> Result<File> {
+fn open_lease(path: &Path, kind: &str) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1048,6 +1087,11 @@ fn acquire_lease_with_mode(path: &Path, kind: &str, wait: bool) -> Result<File> 
     if !file.metadata()?.file_type().is_file() {
         bail!("{kind} lease is not a regular file");
     }
+    Ok(file)
+}
+
+fn acquire_lease_with_mode(path: &Path, kind: &str, wait: bool) -> Result<File> {
+    let file = open_lease(path, kind)?;
     loop {
         if wait {
             crate::interruption::check()?;

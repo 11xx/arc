@@ -145,7 +145,7 @@ impl Storage {
     /// Run the preparation command, if one is declared, reporting whether
     /// it ran and succeeded.
     fn prepare(&mut self, path: &Path, source: &Source, hook: &Hook, timeout: u64) -> Result<bool> {
-        self.prepare_with_wait(path, None, None, source, hook, timeout, false)
+        self.prepare_with_wait(path, None, None, source, hook, timeout, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -158,12 +158,24 @@ impl Storage {
         hook: &Hook,
         timeout: u64,
         wait: bool,
+        reserved: Option<File>,
     ) -> Result<bool> {
         let Some(command) = hook.command.as_deref() else {
             self.require_complete()?;
             return Ok(false);
         };
-        let cache_lease = lease_with_mode(&self.cache, wait)?;
+        let cache_lease = if let Some(file) = reserved {
+            use std::os::unix::fs::MetadataExt;
+            let held = file.metadata()?;
+            let current = fs::symlink_metadata(self.cache.join("lease"))?;
+            anyhow::ensure!(
+                (held.dev(), held.ino()) == (current.dev(), current.ino()),
+                "preparation cache changed during slot checkout"
+            );
+            file
+        } else {
+            lease_with_mode(&self.cache, wait)?
+        };
         self.guard.files.push(cache_lease);
         let incomplete = &self.incomplete;
         let mut marker = OpenOptions::new()
@@ -248,10 +260,15 @@ fn resolve_directory(path: &Path) -> Result<PathBuf> {
 
 /// Prepare stable storage, reporting whether a preparation command ran and
 /// succeeded.
-pub(super) fn prepare(path: &Path, (hook, timeout): &(Hook, u64)) -> Result<bool> {
+pub(super) fn prepare(
+    path: &Path,
+    (hook, timeout): &(Hook, u64),
+    reserved: Option<File>,
+) -> Result<bool> {
     let source = Source::observe(path)?;
     let mut storage = Storage::open(path, hook, *timeout)?;
-    let prepared = storage.prepare(path, &source, hook, *timeout)?;
+    let prepared =
+        storage.prepare_with_wait(path, None, None, &source, hook, *timeout, false, reserved)?;
     eprintln!(
         "worktree preparation: path-stable storage {}",
         storage.build.display()
@@ -301,6 +318,7 @@ pub(super) fn prepare_and_hold(
         hook,
         *timeout,
         true,
+        None,
     )? && pinned.is_none()
     {
         crate::slots::record_built(path)?;
