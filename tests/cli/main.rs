@@ -44,6 +44,7 @@ mod cost_share_pricing;
 mod cost_span_split;
 mod cost_subject_membership;
 mod cross_links;
+mod debt_discovery;
 mod debt_importance;
 mod debt_plan;
 mod debt_standing;

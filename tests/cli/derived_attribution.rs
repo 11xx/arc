@@ -1123,3 +1123,32 @@ fn mechanical_replay_preserves_human_contribution_trailers() {
         "{trailers}"
     );
 }
+
+#[test]
+fn debt_discovery_finds_each_completed_executor_by_session_and_model() {
+    let f = Fixture::new();
+    f.run(COORDINATE, "codex", "executor-one", 0, 20);
+    f.commit("one", 10, Some(COORDINATE));
+    f.run("claude:other-writer#high", "claude", "executor-two", 30, 50);
+    f.commit("two", 40, Some("claude:other-writer#high"));
+    f.snapshot();
+    stdout(
+        f.repo
+            .arc(&f.repo.root)
+            .args(["integrate", &f.change, "--debt", "owed"]),
+    );
+    for (session, model) in [
+        ("executor-one", "writer-model"),
+        ("executor-two", "other-writer"),
+    ] {
+        let result = json_stdout(f.lead().args([
+            "debt-list",
+            "--production-session",
+            session,
+            "--author",
+            model,
+            "--packet",
+        ]));
+        assert_eq!(result["items"][0]["change_id"], f.change, "{result:#}");
+    }
+}

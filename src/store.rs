@@ -3104,7 +3104,9 @@ impl Store {
     }
 
     /// Every readable change's state, and a warning naming each unreadable one.
-    fn read_states(&self) -> Result<(BTreeMap<String, crate::state::ChangeState>, Vec<String>)> {
+    pub(crate) fn read_states(
+        &self,
+    ) -> Result<(BTreeMap<String, crate::state::ChangeState>, Vec<String>)> {
         let read = self.read()?;
         read.rewrites()?;
         let mut states = BTreeMap::new();

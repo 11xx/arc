@@ -355,36 +355,49 @@ pub fn template(ctx: &Ctx, kind: ItemKind, references: &[String]) -> Result<()> 
             bail!("change {change_id} is named twice; a template holds one item per change");
         }
         let st = store.state(&change_id)?;
-        let subject = match kind {
-            ItemKind::Verdict => serde_json::to_value(verdict_subject(&store.repository_id, &st)?)?,
-            ItemKind::Audit => serde_json::to_value(audit_subject(&store.repository_id, &st)?)?,
-        };
-        items.push(serde_json::json!({
-            "key": item_key(kind, &subject, &issued_at),
-            "kind": kind.as_str(),
-            "subject": subject,
-            "verdict": null,
-            "judged_at": null,
-            "causes": [],
-            "body": null,
-            "findings": [],
-            "dispositions": [],
-            "assessment": null,
-        }));
-        if kind == ItemKind::Audit {
-            let item = items.last_mut().expect("just pushed");
-            item["extent"] = serde_json::Value::Null;
-        }
+        items.push(template_item(&store.repository_id, &st, kind, &issued_at)?);
     }
-    let template = serde_json::json!({
+    let template = envelope(&issued_at, items);
+    println!("{}", serde_json::to_string_pretty(&template)?);
+    Ok(())
+}
+
+pub(super) fn template_item(
+    origin: &str,
+    st: &ChangeState,
+    kind: ItemKind,
+    issued_at: &str,
+) -> Result<serde_json::Value> {
+    let subject = match kind {
+        ItemKind::Verdict => serde_json::to_value(verdict_subject(origin, st)?)?,
+        ItemKind::Audit => serde_json::to_value(audit_subject(origin, st)?)?,
+    };
+    let mut item = serde_json::json!({
+        "key": item_key(kind, &subject, issued_at),
+        "kind": kind.as_str(),
+        "subject": subject,
+        "verdict": null,
+        "judged_at": null,
+        "causes": [],
+        "body": null,
+        "findings": [],
+        "dispositions": [],
+        "assessment": null,
+    });
+    if kind == ItemKind::Audit {
+        item["extent"] = serde_json::Value::Null;
+    }
+    Ok(item)
+}
+
+pub(super) fn envelope(issued_at: &str, items: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({
         "schema": SCHEMA,
         "issued_at": issued_at,
         "vocabulary": vocabulary(),
         "reviewer": {"harness": null, "session": null, "model": null},
         "items": items,
-    });
-    println!("{}", serde_json::to_string_pretty(&template)?);
-    Ok(())
+    })
 }
 
 #[derive(Deserialize)]

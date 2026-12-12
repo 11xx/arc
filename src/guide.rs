@@ -3640,6 +3640,8 @@ REVIEW COVERAGE AND DEBT
 
     arc inbox                       debt-owed bucket, including closed changes
     arc catchup                     the same, with each reason and review subject
+    arc debt-list                   owed reviews in inbox order
+    arc debt-list --packet          export the filtered queue for audit
     arc query --debt                change IDs alone, for scripting
                                     (--importance <rank>... or
                                      --min-importance <rank> narrows by rank)
@@ -3650,6 +3652,31 @@ REVIEW COVERAGE AND DEBT
     arc diff <change> --integrated  the exact range that landed, for an audit
     arc audit <change> --verdict <v>          record a post-integration review
     arc findings <change> --audit             what an audit raised
+
+  Use `arc debt-list --help` for the filters. For example,
+
+    arc debt-list --min-importance high --kind nothing-read --json
+    arc debt-list --production-session <id> --author <model> --packet
+
+  Each filter applies to the change. A planner's session can select work by
+  another author. Session evidence includes the shipped patchset's retained
+  executors and the bound plan's planners. Author models come from ledger
+  implementers, never commit trailers. A role coordinate alone establishes
+  no session. JSON `items` carry the effective kind, recorded debt facts and
+  the session and model sets used for selection under `origins`. Changes
+  whose missing coordinates leave a filter undecided appear by ID only in
+  `unresolved` (stderr in text), outside the selected batch.
+
+  A packet adds each integration's base, head, base..head range, diff
+  footprint and shipped patchset's bound brief (null when unbound). A
+  missing integration base or shipped patchset, unreadable diff or dangling
+  brief reference refuses the export. The packet's `receipt` holds an
+  `arc-review-receipt/1` in the same order, null for an empty selection.
+  Its `issued_at` is the newest selected change event or integration
+  closure time, keeping identical histories reproducible. Extract `receipt`,
+  fill it as in `arc receipt --help`, then submit that object with
+  `arc audit --receipt <file>`.
+  Export records nothing and confers no review authority.
 
   A debt stands in one of three states, and every view that shows it reads
   the same one. `declared`: the change has not integrated, so nothing is owed
@@ -7932,6 +7959,8 @@ SCHEMAS
     `arc-trailers/1`                 arc trailers --json
     `arc-status/27`                  arc status
     `arc-assurance/1`                arc query --assurance --json
+    `arc-debt-list/1`                arc debt-list --json
+    `arc-audit-packet/1`             arc debt-list --packet
     `arc-check/4`                    arc check --json
     `arc-inbox/11`                   arc inbox --json
     `arc-catchup/12`                 arc catchup --json; git_health config problems
@@ -8397,7 +8426,7 @@ REVIEW
   a debt that stays owed.
   Approval binds its patchset. An identical replay can carry it.
   Gates must cover the tree that will ship. See arc guide repair.
-  What is owed: arc inbox, arc query --debt. Discharge it with arc audit.
+  Owed reviews: arc inbox, arc query --debt, arc debt-list [--packet]. Use arc audit.
   Findings: arc findings <change> (--audit after integration); arc resolve disposes.
   A read-only reviewer's reading: arc receipt template, then --receipt.
   arc review-ladder              import or inspect dated capability tables.
@@ -8922,7 +8951,7 @@ pub fn show(
     println!("  Preflight integration   arc check --help");
     println!("  Claim work              arc claim --help");
     println!("  Project records         arc journal --help");
-    println!("  Review owed             arc debt --help, arc audit --help, arc query --help");
+    println!("  Review owed             arc debt-list --help, arc debt --help, arc audit --help");
     println!("  Read findings           arc findings --help");
     println!("  Contribution rules      arc instructions git");
     println!("\nEverything at once: arc guide --all");

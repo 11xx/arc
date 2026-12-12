@@ -457,7 +457,7 @@ fn change_end_state(state: &ChangeState) -> EndState {
     }
 }
 
-fn is_harness_session_id(harness: &str, value: &str) -> bool {
+pub(super) fn is_harness_session_id(harness: &str, value: &str) -> bool {
     let base = value.split('#').next().unwrap_or(value).trim();
     let cloud =
         |rest: &str| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_alphanumeric());

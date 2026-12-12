@@ -16,6 +16,7 @@ mod cost_commit;
 mod cost_liveness;
 mod cost_read;
 mod cost_table;
+pub(crate) mod debt_list;
 mod diff;
 mod doctor;
 mod external;
@@ -168,6 +169,7 @@ pub(crate) const SHARED_READ_COMMANDS: &[&str] = &[
     "explain",
     "list",
     "query",
+    "debt-list",
     "inbox",
     "catchup",
     "stats",
@@ -206,6 +208,7 @@ pub(crate) const READ_ONLY_COMMANDS: &[&str] = &[
     "log",
     "list",
     "query",
+    "debt-list",
     "blocker-status",
     "is-blocked",
     "messages",

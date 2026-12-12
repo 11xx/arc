@@ -3381,7 +3381,16 @@ enum Cmd {
         #[arg(long = "no-trailers", conflicts_with_all = ["recover", "abandon"])]
         no_trailers: bool,
     },
+    /// List owed reviews in inbox order or export a batch for audit
+    ///
+    /// Filters intersect. Repeat a filter to accept any of its values.
+    /// Unestablished session or model matches appear separately under
+    /// `unresolved`. An unreadable change refuses the listing.
+    /// See `arc guide debt-recovery` for packet contents and receipt use.
+    DebtList(commands::debt_list::Args),
     /// Record a review obligation this change carries, or set its triage importance rank
+    ///
+    /// To list obligations or export an audit packet, use `arc debt-list`.
     ///
     /// Pass `--reason` to declare a debt (optionally alongside `--importance`
     /// and `--note`), or pass `--importance` alone to rank an in-force debt
@@ -8944,6 +8953,10 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     no_trailers,
                 },
             )
+        }
+        Cmd::DebtList(args) => {
+            commands::debt_list::run(&ctx, args)?;
+            Ok(0)
         }
         Cmd::Debt {
             change,
