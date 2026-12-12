@@ -330,9 +330,19 @@ fn discover_relative_configured_journals(
     anchor: &Path,
     relative_dir: &Path,
     remembered: &BTreeSet<PathBuf>,
+    under: Option<&Path>,
+    mut gaps: Option<&mut Vec<String>>,
 ) -> Result<(Vec<(PathBuf, PathBuf)>, bool)> {
     let canonical_anchor = std::fs::canonicalize(anchor)
         .with_context(|| format!("cannot canonicalize configured scope {}", anchor.display()))?;
+    let mut start = canonical_anchor.as_path();
+    if let Some(root) = under {
+        if root.starts_with(start) {
+            start = root;
+        } else if !start.starts_with(root) {
+            return Ok((Vec::new(), false));
+        }
+    }
     let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut found_owners: HashSet<PathBuf> = HashSet::new();
     let mut discovered_journals: HashSet<PathBuf> = HashSet::new();
@@ -343,7 +353,7 @@ fn discover_relative_configured_journals(
             continue;
         }
         let owner = canonical_or_normalized(raw_owner);
-        if !owner.starts_with(&canonical_anchor) {
+        if !owner.starts_with(start) {
             continue;
         }
         let candidate = canonical_or_normalized(&owner.join(relative_dir));
@@ -369,7 +379,7 @@ fn discover_relative_configured_journals(
     }
 
     let mut queue = VecDeque::new();
-    queue.push_back(canonical_anchor.clone());
+    queue.push_back(start.to_owned());
     let mut budget = RELATIVE_DISCOVERY_LIMIT;
     let mut truncated = false;
 
@@ -420,12 +430,25 @@ fn discover_relative_configured_journals(
             break;
         }
         budget -= 1;
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if let Some(gaps) = &mut gaps {
+                    gaps.push(format!("cannot enumerate {}: {error}", dir.display()));
+                }
+                continue;
+            }
         };
         let mut children: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+            .filter_map(|entry| match entry.and_then(|e| Ok((e.file_type()?, e))) {
+                Ok((kind, e)) => kind.is_dir().then_some(e),
+                Err(error) => {
+                    if let Some(gaps) = &mut gaps {
+                        gaps.push(format!("cannot enumerate {}: {error}", dir.display()));
+                    }
+                    None
+                }
+            })
             .filter(|entry| entry.file_name() != ".git")
             .map(|entry| entry.path())
             .filter(|child| !discovered_journals.contains(&canonical_or_normalized(child)))
@@ -435,7 +458,7 @@ fn discover_relative_configured_journals(
     }
 
     let direct_target = canonical_or_normalized(&canonical_anchor.join(relative_dir));
-    if !found_owners.contains(&canonical_anchor) {
+    if start == canonical_anchor && !found_owners.contains(&canonical_anchor) {
         let resolves_directly =
             crate::journal::resolve_project_journal_without_env(cfg, &canonical_anchor)
                 .map(|resolved| {
@@ -486,10 +509,22 @@ fn emit_truncation_warnings(truncated: &[PathBuf]) {
 
 fn known_journal_entries_with_diagnostics(
     cfg: &Config,
+    under: Option<&Path>,
+    mut gaps: Option<&mut Vec<String>>,
 ) -> Result<(Vec<KnownJournal>, Vec<PathBuf>)> {
     let remembered = read_remembered_relative_checkouts(cfg);
     let mut truncated_prefixes: Vec<PathBuf> = Vec::new();
-    let mut entries: Vec<KnownJournal> = journal_directories(cfg)?
+    let directories = match journal_directories(cfg) {
+        Ok(dirs) => dirs,
+        Err(error) => {
+            let Some(gaps) = &mut gaps else {
+                return Err(error);
+            };
+            gaps.push(format!("{error:#}"));
+            Vec::new()
+        }
+    };
+    let mut entries: Vec<KnownJournal> = directories
         .into_iter()
         .map(|(slug, journal_dir)| {
             let configured_anchor = configured_absolute_anchor(cfg, &journal_dir)?;
@@ -552,8 +587,14 @@ fn known_journal_entries_with_diagnostics(
         }
 
         let canonical_prefix = canonical_or_normalized(&anchor);
-        let (discovered, truncated) =
-            discover_relative_configured_journals(cfg, &anchor, &directory, &remembered)?;
+        let (discovered, truncated) = discover_relative_configured_journals(
+            cfg,
+            &anchor,
+            &directory,
+            &remembered,
+            under,
+            gaps.as_deref_mut(),
+        )?;
         if truncated && !truncated_prefixes.contains(&canonical_prefix) {
             truncated_prefixes.push(canonical_prefix.clone());
         }
@@ -589,7 +630,7 @@ fn known_journal_entries_with_diagnostics(
 /// Every hot journal directory arc knows about, with its slug, sorted: those
 /// under the default root and those `[journals] dirs` routes elsewhere.
 pub(crate) fn known_journals(cfg: &Config) -> Result<Vec<(String, PathBuf)>> {
-    let (entries, truncated) = known_journal_entries_with_diagnostics(cfg)?;
+    let (entries, truncated) = known_journal_entries_with_diagnostics(cfg, None, None)?;
     emit_truncation_warnings(&truncated);
     Ok(entries
         .into_iter()
@@ -748,10 +789,46 @@ fn project_from_entry(entry: KnownJournal) -> Result<Project> {
 /// prefixes whose filesystem discovery hit [`RELATIVE_DISCOVERY_LIMIT`] so the
 /// caller can surface incomplete discovery explicitly.
 pub(crate) fn journal_projects_with_diagnostics(cfg: &Config) -> Result<RegistryDiscovery> {
-    let (entries, truncated_relative_prefixes) = known_journal_entries_with_diagnostics(cfg)?;
+    let (entries, truncated_relative_prefixes) =
+        known_journal_entries_with_diagnostics(cfg, None, None)?;
     let mut projects = Vec::with_capacity(entries.len());
     for entry in entries {
         projects.push(project_from_entry(entry)?);
+    }
+    Ok(RegistryDiscovery {
+        projects,
+        truncated_relative_prefixes,
+    })
+}
+
+/// Discover journal registrations for a scoped read. Bound relative checkout
+/// discovery to the intersection with the requested root. A bad binding has
+/// unknown ownership, so retain the other registrations and report the gap.
+pub(crate) fn scoped_journal_projects(
+    cfg: &Config,
+    under: Option<&Path>,
+    gaps: &mut Vec<String>,
+) -> Result<RegistryDiscovery> {
+    let root = journals_root(cfg);
+    match std::fs::metadata(&root) {
+        Ok(meta) if !meta.is_dir() => gaps.push(format!("not a journal root: {}", root.display())),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            gaps.push(format!("cannot inspect {}: {error}", root.display()))
+        }
+        _ => {}
+    }
+    let (entries, truncated_relative_prefixes) =
+        known_journal_entries_with_diagnostics(cfg, under, Some(gaps))?;
+    let mut projects = Vec::new();
+    let operator = crate::config::resolved(&crate::config::global_journal_dir()?);
+    for entry in entries {
+        if crate::config::resolved(&entry.journal_dir) == operator {
+            continue;
+        }
+        match project_from_entry(entry) {
+            Ok(project) => projects.push(project),
+            Err(error) => gaps.push(format!("{error:#}")),
+        }
     }
     Ok(RegistryDiscovery {
         projects,

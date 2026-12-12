@@ -174,6 +174,7 @@ mod verify;
 mod warm_worktrees;
 mod workspace;
 mod workspace_feed;
+mod workspace_reconcile;
 mod workspace_watch;
 
 use common::Repo;

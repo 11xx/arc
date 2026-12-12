@@ -9774,6 +9774,21 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     },
                     json,
                 ),
+                WorkspaceCmd::Reconcile {
+                    under,
+                    here,
+                    global: _,
+                    retired,
+                    limit,
+                    json,
+                } => (
+                    commands::WorkspaceView::Reconcile {
+                        scope: workspace_scope(under, here)?,
+                        show_retired: retired,
+                        limit: usize::from(limit),
+                    },
+                    json,
+                ),
                 WorkspaceCmd::Report {
                     under,
                     here,

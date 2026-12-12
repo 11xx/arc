@@ -219,6 +219,38 @@ pub(crate) enum WorkspaceCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Compare recorded filings across explicitly selected project journals
+    ///
+    /// Choose exactly one scope. Includes hot and cold history, never the operator
+    /// journal. Reads no ledgers and follows no foreign paths. Groups show a shared
+    /// origin plus item key, a declared common target or repeat feedback at one
+    /// owner and route. Equal local keys across owners are hints only. A filename
+    /// topic is never a declared key. See arc guide workspace for counts and limits.
+    ///
+    /// Collection failures and incomplete discovery retain readable facts and exit
+    /// 16. Output limits alone do not change the exit code. Missing or omitted
+    /// observations leave recurrence unknown. Records no events.
+    #[command(visible_alias = "recurrence", group(clap::ArgGroup::new("scope").required(true).args(["here", "under", "global"])))]
+    Reconcile {
+        /// Select projects beneath this canonical directory
+        #[arg(long, value_name = "PATH")]
+        under: Option<PathBuf>,
+        /// Select projects beneath the current directory
+        #[arg(long)]
+        here: bool,
+        /// Select all registered projects
+        #[arg(long)]
+        global: bool,
+        /// List retired registrations as well as counting them
+        #[arg(long)]
+        retired: bool,
+        /// Maximum groups, hints and occurrences per group, each independently (1–100)
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..=100))]
+        limit: u16,
+        /// Emit arc-workspace-reconcile/1 JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// The backlog classified by named rules: each artifact's status, the
     /// section it belongs to, and the facts that deserve attention. Review-owed
     /// rows carry the effective `kind`, declared `reason`, nullable

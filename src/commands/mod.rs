@@ -268,6 +268,7 @@ pub(crate) const READ_ONLY_COMMANDS: &[&str] = &[
     "workspace inventory",
     "workspace backlog",
     "workspace report",
+    "workspace reconcile",
     "workspace watch",
     "workspace pins",
     "workspace progress",

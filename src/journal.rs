@@ -44,6 +44,7 @@ mod pins;
 mod private_text;
 mod reattribute;
 mod reconcile;
+pub(crate) use reconcile::recurrence;
 pub(crate) mod relations;
 pub(crate) mod series;
 pub use series::ProofMode;

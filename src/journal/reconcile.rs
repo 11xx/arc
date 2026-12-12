@@ -2,6 +2,7 @@
 //! are observations, never additional places to look for evidence.
 
 mod history;
+pub(crate) mod recurrence;
 
 use super::*;
 use crate::context::shell_quote;

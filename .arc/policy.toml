@@ -360,6 +360,7 @@ acknowledged_safe = [
   "src/commands/timeline.rs",
   "src/commands/workspace.rs",
   "src/commands/workspace/gates.rs",
+  "src/commands/workspace/reconcile.rs",
   "src/commands/workspace/watch.rs",
   "src/feed.rs",
   # Gate reports, cost diagnosis and recorded check timings describe runs and
@@ -388,6 +389,7 @@ acknowledged_safe = [
   # Local reconciliation only projects recorded facts and comparison hints.
   "src/journal/reconcile.rs",
   "src/journal/reconcile/history.rs",
+  "src/journal/reconcile/recurrence.rs",
   # Progress series: items are advisory journal events, and the report reads
   # the ledger to describe stages. Nothing reads either to decide a merge, and
   # a defect renders a wrong list rather than a wrong integration.

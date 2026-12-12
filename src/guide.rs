@@ -227,6 +227,36 @@ FROM A WORKSPACE ROOT (outside a project)
                        `--under`/`--here`/`--global` scope, reports the same
                        collection manifest, exits 16 on a partial collection,
                        and is versioned `arc-workspace-inventory/2`.
+  arc workspace reconcile --here
+                       Compare explicitly selected journals. See
+                       `arc workspace reconcile --help` for scope and exit codes.
+                       A group names the exact shared origin and item key,
+                       a common decision or evidence target at its observed
+                       digest, a recorded promotion to the same repository,
+                       change and slice, or repeated feedback at one journal,
+                       explicit key and effective route. Target references
+                       require a selected owner. They never extend the scope.
+                       Promotion receipts do not verify ledger state. A
+                       common citation says nothing about agreement.
+                       Feedback and source item keys across journals are
+                       hints. A project label, topic or identical filename
+                       cannot establish shared identity.
+                       Each filing, source attachment and standing evidence
+                       block contributes an occurrence to its matching bases.
+                       Within a group the same keyed source counts once,
+                       across owners too. Unkeyed occurrences count separately
+                       with identity unknown. Times use journal events.
+                       After-disposition counts first observations strictly
+                       after the earliest standing consumption in the group.
+                       Counts overlap across bases. No priority or resolution
+                       follows from a match or an absence.
+                       Each journal admits up to 8 MiB of history, 8192
+                       events, 2048 artifacts and 8 MiB of body comparisons.
+                       Gaps keep coverage partial. Output limits apply after
+                       grouping, separately to groups, hints, occurrences
+                       per group and unavailable targets. Each list counts
+                       omissions. Reads are sequential, without an atomic
+                       snapshot across stores.
   arc workspace pins [--here|--under PATH] [--json]
                        Each project's pinned journal artifacts, grouped by
                        project, and the operator journal's when unscoped
@@ -8440,10 +8470,11 @@ SCHEMAS
     `arc-slots/1`                    arc slots status --json
     `arc-perf/1`                     ARC_TRACE=1, one line on stderr at exit
     `arc-workspace/2`                arc workspace list|inbox --json
-    `arc-workspace-backlog/19`       arc workspace backlog --json
+    `arc-workspace-backlog/19` arc workspace backlog --json
     `arc-workspace-report/3`         arc workspace report|watch; projects[].git_health; optional library, progress, milestones
-    `arc-workspace-inventory/2`      arc workspace inventory --json
-    `arc-workspace-pins/1`           arc workspace pins --json
+    `arc-workspace-inventory/2` arc workspace inventory --json
+    `arc-workspace-reconcile/1` arc workspace reconcile --here --json
+    `arc-workspace-pins/1` arc workspace pins --json
     `arc-coordination/1`             arc coordinate --json
     `arc-overlap/1`  coordinate --overlap --json
     `arc-progress/1`         arc progress --json

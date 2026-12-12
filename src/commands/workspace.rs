@@ -3,6 +3,7 @@
 //! scanning, and `restack` only prints commands — arc never rewrites branches.
 
 mod gates;
+mod reconcile;
 mod watch;
 
 use super::*;
@@ -85,6 +86,11 @@ pub enum WorkspaceView {
         show_unreachable: bool,
         show_retired: bool,
         rank_by: RankBasis,
+    },
+    Reconcile {
+        scope: WorkspaceScope,
+        show_retired: bool,
+        limit: usize,
     },
     Report {
         scope: WorkspaceScope,
@@ -441,6 +447,11 @@ pub fn workspace(ctx: &Ctx, view: WorkspaceView, json: bool) -> Result<i32> {
             rank_by,
             json,
         ),
+        WorkspaceView::Reconcile {
+            scope,
+            show_retired,
+            limit,
+        } => reconcile::report(scope, show_retired, limit, json),
         WorkspaceView::Report {
             scope,
             previous,
@@ -705,7 +716,7 @@ struct Ordering {
 /// count in the report is relative to, and the failures that make this report
 /// partial. A failed project still contributes the components that were read,
 /// so a failure never reads as healthy emptiness.
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct CollectionManifest {
     /// Registry projects in the observed universe.
     discovered: usize,
