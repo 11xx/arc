@@ -1768,19 +1768,18 @@ pub(super) fn report_unretained(gone: &[crate::retention::Cited]) {
 /// recorded it. Recording it a second time would put two events on record
 /// claiming one rewrite.
 pub(super) fn recorded_as(store: &Store, intent: &RewriteIntent) -> Result<Option<String>> {
-    let events = store.load_repository_events()?;
-    let borrowed: Vec<_> = events.iter().collect();
-    let withdrawn = crate::rewrite::withdrawn_event_ids(&borrowed)?;
-    Ok(events
-        .iter()
-        .filter(|event| !withdrawn.contains(event.event_id.as_str()))
-        .find(|event| {
-            matches!(
-                &event.payload,
-                Payload::HistoryRewritten { mapping, .. } if mapping == &intent.mapping
-            )
-        })
-        .map(|event| event.event_id.clone()))
+    let read = store.read()?;
+    Ok(
+        crate::rewrite::active_assertions(read.repository_events()?, read.scope()?)?
+            .into_iter()
+            .find(|event| {
+                matches!(
+                    &event.payload,
+                    Payload::HistoryRewritten { mapping, .. } if mapping == &intent.mapping
+                )
+            })
+            .map(|event| event.event_id.clone()),
+    )
 }
 
 /// A fault the test suite injects to stop a rewrite between two of its

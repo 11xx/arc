@@ -681,8 +681,8 @@ fn a_recorded_rewrite_translates_revisions_instead_of_migrating_events() {
         .assert()
         .failure();
 
-    // The rewrite travels with a bundle: a receiver that has the rewritten
-    // history can still follow the change's recorded revisions.
+    // The rewrite travels with a bundle. Only an admitted assertion can
+    // explain away a missing original.
     let bundle = repo.home.join("bundle.json");
     repo.arc(&repo.root)
         .args(["export", "rewritten", "--output", bundle.to_str().unwrap()])
@@ -694,6 +694,10 @@ fn a_recorded_rewrite_translates_revisions_instead_of_migrating_events() {
         1,
         "{exported}"
     );
+    crate::rewrite::hold_rewrite_without_receipt(&repo, exported["change_id"].as_str().unwrap());
+    let held = stdout(repo.arc(&repo.root).args(["doctor"]));
+    assert!(held.contains("dangling-revision"), "{held}");
+    assert!(!held.contains("revision-rewritten"), "{held}");
 }
 
 /// Fork checkouts are measured beside the changes and totalled apart from

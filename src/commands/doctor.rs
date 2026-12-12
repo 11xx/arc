@@ -39,9 +39,9 @@ struct Report {
 struct ChangeInspection<'a> {
     cwd: &'a Path,
     local_repository_id: &'a str,
-    rewrites: crate::rewrite::RewriteMap,
+    rewrites: &'a crate::rewrite::RewriteMap,
     /// The repository events, whose completed landings close their members.
-    repository_events: Vec<crate::model::Event>,
+    repository_events: &'a [Event],
     /// Every inspected change shares the receiver permissions of this read.
     scope: std::sync::Arc<crate::import_authorization::PrivilegeScope>,
     /// The clearance rule the store projects every change under.
@@ -124,28 +124,29 @@ pub fn run(ctx: &Ctx, json: bool, verbose: bool) -> Result<i32> {
     let mut readable = BTreeMap::new();
     let mut known_patchsets = BTreeMap::<String, Vec<String>>::new();
     let store = ctx.store()?;
-    match store.privilege_scope() {
+    let (repository_events, scope) = match store.read() {
+        Ok(read) => (
+            read.repository_events().unwrap_or_default().to_vec(),
+            read.scope().cloned(),
+        ),
+        Err(error) => (Vec::new(), Err(error)),
+    };
+    // An unreadable map supplies no proof. Keep inspecting the original
+    // revisions and report the failure alongside physical record problems.
+    let mut rewrites = crate::rewrite::RewriteMap::default();
+    let mut admitted_error = None;
+    match scope {
         Ok(scope) => {
-            // Repository diagnostics report unreadable events and maps
-            // independently of changes.
-            let repository_events = store.load_repository_events().unwrap_or_default();
-            let rewrites = crate::rewrite::RewriteMap::from_permitted_events(
-                repository_events.iter(),
-                |event| {
-                    scope.permits(
-                        &event.event_id,
-                        &event.repository_id,
-                        crate::import_authorization::Role::Rewrite,
-                    )
-                },
-            )
-            .unwrap_or_default();
+            match crate::rewrite::RewriteMap::admitted(&repository_events, &scope) {
+                Ok(map) => rewrites = map,
+                Err(error) => admitted_error = Some(error),
+            }
             inspect_changes(
                 ChangeInspection {
                     cwd: &ctx.cwd,
                     local_repository_id: &local_repository_id,
-                    rewrites,
-                    repository_events,
+                    rewrites: &rewrites,
+                    repository_events: &repository_events,
                     scope,
                     review_clearance: store.review_clearance,
                 },
@@ -187,8 +188,15 @@ pub fn run(ctx: &Ctx, json: bool, verbose: bool) -> Result<i32> {
                 Vec::new()
             }
         };
-    inspect_repository_events(&ctx.cwd, &store, &mut problems);
-    inspect_dangling_revisions(&ctx.cwd, &store, &states, &mut problems, &mut advice)?;
+    inspect_repository_events(&ctx.cwd, &store, admitted_error, &mut problems);
+    inspect_dangling_revisions(
+        &ctx.cwd,
+        &repository_events,
+        &rewrites,
+        &states,
+        &mut problems,
+        &mut advice,
+    )?;
     inspect_refs(ctx, &states, &known_patchsets, &mut advice)?;
     inspect_retention(ctx, &store, &mut problems, &mut advice)?;
     inspect_custody(&store, &mut problems, &mut advice);
@@ -335,7 +343,8 @@ pub fn run(ctx: &Ctx, json: bool, verbose: bool) -> Result<i32> {
 /// naming a successor nobody can read.
 fn inspect_dangling_revisions(
     cwd: &Path,
-    store: &Store,
+    repository_events: &[Event],
+    rewrites: &crate::rewrite::RewriteMap,
     states: &BTreeMap<String, ChangeState>,
     problems: &mut Vec<Finding>,
     advice: &mut Vec<Finding>,
@@ -351,7 +360,7 @@ fn inspect_dangling_revisions(
     }
     // An unreadable repository event is reported by
     // `inspect_repository_events`, and names no revision here.
-    for event in store.load_repository_events().unwrap_or_default() {
+    for event in repository_events {
         for (what, revision) in crate::retention::checkpoint_commits(&event.payload) {
             wanted.entry(revision.to_string()).or_default().insert(what);
         }
@@ -359,10 +368,6 @@ fn inspect_dangling_revisions(
     if wanted.is_empty() {
         return Ok(());
     }
-    // A map that cannot be read is reported by `inspect_repository_events`;
-    // here it means only that no revision can be followed forward, which is
-    // the same answer as no rewrite having been recorded.
-    let rewrites = crate::rewrite::RewriteMap::load(store).unwrap_or_default();
     // Every revision that has to resolve, and every successor a rewrite claims
     // for one, in a single batch. A ledger of any age holds thousands, and a
     // doctor that costs a minute stops being run.
@@ -648,11 +653,11 @@ fn inspect_change(
     // admitted rewrites prove only the falsification's failure identity.
     // A landed member reads as the landing closed it; the raw events stay
     // what the remaining checks inspect.
-    let joined = crate::landing::joined(&events, &inspection.repository_events);
+    let joined = crate::landing::joined(&events, inspection.repository_events);
     let mut state = match state::reduce_with_repository(
         &joined,
-        &inspection.rewrites,
-        &inspection.repository_events,
+        inspection.rewrites,
+        inspection.repository_events,
     ) {
         Ok(state) => state,
         Err(error) => {
@@ -1379,7 +1384,12 @@ fn inspect_hold_releases(readable: &BTreeMap<String, Vec<Event>>, advice: &mut V
 /// Repository-scoped events, checked the way a change's events are: a
 /// malformed one must be reported as a problem rather than surfacing as a
 /// failure inside whatever first tried to read it.
-fn inspect_repository_events(cwd: &Path, store: &Store, problems: &mut Vec<Finding>) {
+fn inspect_repository_events(
+    cwd: &Path,
+    store: &Store,
+    admitted_error: Option<anyhow::Error>,
+    problems: &mut Vec<Finding>,
+) {
     let files = match store.repository_event_files() {
         Ok(files) => files,
         Err(error) => {
@@ -1450,12 +1460,12 @@ fn inspect_repository_events(cwd: &Path, store: &Store, problems: &mut Vec<Findi
         }
     }
     // Two events, each a valid mapping on its own, can still claim different
-    // successors for one revision. No per-event check sees that, and every
-    // projection refuses until it is resolved, so this is the report the
-    // refusal sends the reader to.
+    // successors for one revision. An unadmitted withdrawal may hide that
+    // conflict in the physical history while leaving it active for readers.
     if let Err(error) = store
         .load_repository_events()
-        .and_then(|events| crate::rewrite::RewriteMap::from_events(events.iter()))
+        .and_then(|events| crate::rewrite::validate_recorded(events.iter()))
+        .and_then(|()| admitted_error.map_or(Ok(()), Err))
     {
         let enriched =
             crate::rewrite::format_rewrite_error(error, Some(cwd), Some(store), &BTreeSet::new());

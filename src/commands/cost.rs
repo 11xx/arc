@@ -1661,22 +1661,25 @@ fn range_targets(
             bail!("--footprint {harness}:{session} names a native child no binding records");
         }
     }
-    // A map that does not load leaves every change replaying at its recorded
-    // revisions; one that needs the map then reads as a selection gap.
-    let rewrites = crate::rewrite::RewriteMap::from_events(events.iter()).unwrap_or_default();
+    // Only tag selection needs change replay. A failed map leaves tags unknown.
+    let rewrites = (!query.tags.is_empty()).then(|| read.rewrites(events));
     // A landing acts on each member it closes, at the time it completed.
     let landings = crate::landing::Landings::from_events(events);
     for id in &ids {
         let change_events =
             crate::landing::with_derived(&read.events(id), landings.derived_events(id));
-        let tagged = !query.tags.is_empty()
-            && match crate::state::reduce_with_repository(&change_events, &rewrites, events) {
-                Ok(state) => query.tags.iter().all(|tag| state.tags.contains(tag)),
-                Err(_) => {
+        let tagged = rewrites.as_ref().is_some_and(|rewrites| {
+            let projected = rewrites.as_ref().ok().and_then(|map| {
+                crate::state::reduce_with_repository(&change_events, map, events).ok()
+            });
+            match projected {
+                Some(state) => query.tags.iter().all(|tag| state.tags.contains(tag)),
+                None => {
                     gaps.push(json!({"record": id, "reason": "change state unreadable, so its tags are unknown", "work": []}));
                     false
                 }
-            };
+            }
+        });
         let windowed_in = windowed
             && change_events
                 .iter()

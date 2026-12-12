@@ -241,9 +241,24 @@ impl LedgerRead<'_> {
         if let Some(held) = self.rewrites.get() {
             return Ok(held);
         }
-        let loaded = crate::rewrite::RewriteMap::from_events(self.repository_events()?.iter())
+        let loaded = self
+            .load_rewrites()
             .context("cannot read the recorded history rewrites; `arc doctor` reports which")?;
         Ok(self.rewrites.get_or_init(|| loaded))
+    }
+
+    /// Resolve against the same import batches as the repository events.
+    pub(crate) fn load_rewrites(&self) -> Result<crate::rewrite::RewriteMap> {
+        let events = self.repository_events()?;
+        if !events.iter().any(|event| {
+            matches!(
+                event.payload,
+                Payload::HistoryRewritten { .. } | Payload::HistoryRewriteWithdrawn { .. }
+            )
+        }) {
+            return Ok(crate::rewrite::RewriteMap::default());
+        }
+        crate::rewrite::RewriteMap::admitted(events, self.scope()?)
     }
 
     /// The landings the repository events record, gathered once per read.
@@ -255,7 +270,7 @@ impl LedgerRead<'_> {
         Ok(self.landings.get_or_init(|| gathered))
     }
 
-    fn repository_events(&self) -> Result<&[Event]> {
+    pub(crate) fn repository_events(&self) -> Result<&[Event]> {
         if let Some(held) = self.repository_events.get() {
             return Ok(held);
         }
@@ -3131,7 +3146,7 @@ impl Store {
         Ok((states, warnings))
     }
 
-    /// Every history rewrite this repository recorded, flattened into one
+    /// Every active rewrite this repository admits, flattened into one
     /// old-to-fate mapping. For readers that hold events already and still
     /// need the repository's own terms.
     pub fn rewrites(&self) -> Result<crate::rewrite::RewriteMap> {
@@ -5130,6 +5145,58 @@ mod tests {
             "event_type":"change-opened", "slug": change, "title":"Change", "profile":"local", "target_branch":"master", "branch": format!("arc/{change}"), "base":"base"
         })).unwrap();
         store.append_event(&opening).unwrap();
+    }
+
+    /// Direct and cached readers bind permission to the batches they read.
+    /// Even a locally named origin needs a receipt for an imported map.
+    #[test]
+    fn rewrite_resolution_uses_the_readers_import_snapshot() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let event = json!({
+            "schema_version": crate::model::SCHEMA_VERSION, "event_id": "map",
+            "repository_id": store.repository_id, "change_id": Store::REPOSITORY_SCOPE,
+            "actor": "writer", "created_at": "2026-10-04T00:00:00Z",
+            "event_type": "history-rewritten", "reason": "sign",
+            "mapping": {"aaaaaaaaaa": "bbbbbbbbbb"}, "signature_only": ["aaaaaaaaaa"]
+        });
+        let mut batch = json!({
+            "schema": "arc-import-batch/1", "change_id": "one",
+            "events": [], "repository_events": [event],
+        });
+        let imports = dir.path().join("imports");
+        fs::create_dir_all(&imports).unwrap();
+        let path = imports.join("batch.json");
+        fs::write(&path, batch.to_string()).unwrap();
+        let before = store.read().unwrap();
+        assert_eq!(
+            store.rewrites().unwrap().current("aaaaaaaaaa").unwrap(),
+            "aaaaaaaaaa"
+        );
+        batch["authorization"] = json!({
+            "principal": "channel", "authentication": "transport-asserted",
+            "received_sha256": "0".repeat(64), "source_replica_id": "peer",
+            "policy_sha256": "0".repeat(64), "events": [{
+                "event_id": "map", "scope": "repository", "origin_replica_id": store.repository_id,
+                "event_sha256": crate::import_authorization::canonical_event_digest(&event).unwrap(),
+                "authorized_roles": ["rewrite"]
+            }]
+        });
+        fs::write(&path, batch.to_string()).unwrap();
+        let prior = before.rewrites().unwrap();
+        assert_eq!(prior.current("aaaaaaaaaa").unwrap(), "aaaaaaaaaa");
+        assert!(!prior.rewrites_to("aaaaaaaaaa", "bbbbbbbbbb").unwrap());
+        assert_eq!(
+            prior.approved_successor("aaaaaaaaaa").unwrap(),
+            "aaaaaaaaaa"
+        );
+        let after = store.read().unwrap();
+        for map in [after.rewrites().unwrap(), &store.rewrites().unwrap()] {
+            assert_eq!(map.current("aaaaaaaaaa").unwrap(), "bbbbbbbbbb");
+            assert!(map.rewrites_to("aaaaaaaaaa", "bbbbbbbbbb").unwrap());
+            assert_eq!(map.signature_successor("aaaaaaaaaa").unwrap(), "bbbbbbbbbb");
+        }
     }
 
     #[test]

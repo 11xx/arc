@@ -227,6 +227,16 @@ fn boundary_rewrite_recorded_during_dispatch_keeps_recorder() {
     f.assert_recorder(&f.snapshot(), "recorded rewrite touches");
 }
 
+#[test]
+fn a_held_only_boundary_rewrite_cannot_displace_executor_attribution() {
+    let f = rewritten_base(5);
+    crate::rewrite::hold_rewrite_without_receipt(&f.repo, &f.change);
+    f.run(COORDINATE, "codex", "executor-one", 0, 20);
+    f.commit("work", 10, Some(COORDINATE));
+    f.snapshot();
+    assert_executor_patchsets(&f);
+}
+
 /// A rewrite naming the boundary on its old side refuses attribution even before dispatch;
 /// rejects using the event's age to excuse a stale boundary that the map replaced.
 #[test]

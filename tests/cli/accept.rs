@@ -671,6 +671,19 @@ fn accept_delivery_signature_only_signing_carries_local_approval_without_verdict
 }
 
 #[test]
+fn acceptance_requires_permission_to_follow_a_held_signing() {
+    let d = Delivery::new();
+    d.result(3);
+    d.command().arg("--dry-run").assert().success();
+    crate::rewrite::hold_rewrite_without_receipt(&d.receiver, &d.change);
+    d.command()
+        .arg("--dry-run")
+        .assert()
+        .code(1)
+        .stdout(predicates::str::contains("differs from delivered head"));
+}
+
+#[test]
 fn accept_delivery_real_local_verdict_fork_preserves_all_tips() {
     let d = Delivery::new();
     d.local_approval();

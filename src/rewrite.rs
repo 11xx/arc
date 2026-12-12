@@ -12,7 +12,8 @@
 //! readers follow revisions forward through it. Nothing already written
 //! changes.
 
-use crate::model::Payload;
+use crate::import_authorization::{PrivilegeScope, Role};
+use crate::model::{Event, Payload};
 use crate::store::Store;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -203,7 +204,7 @@ impl RewriteConflict {
     }
 }
 
-/// Format an error from `RewriteMap::from_events` or `from_permitted_events`,
+/// Format an error from rewrite validation or resolution,
 /// enriching `RewriteConflict` with local context when present.
 pub fn format_rewrite_error(
     error: anyhow::Error,
@@ -379,48 +380,18 @@ pub fn successors_landed(
     let mut target_branches = BTreeSet::new();
     let mut any_uncertain = false;
 
-    // Collect every successor reachable from `summary.successors` through active
-    // held rewrite mappings so a chained rewrite `A -> B -> C` with `C` landed
-    // is recognized as reaching landed history.
+    // The named successors are physical evidence. Only an unambiguous
+    // admitted chain can identify further commits as their successors.
     let mut candidates: BTreeSet<String> = summary.successors.iter().cloned().collect();
     if let Some(store) = store {
-        match store.load_repository_events() {
-            Ok(repo_events) => {
-                let refs: Vec<&crate::model::Event> = repo_events.iter().collect();
-                match withdrawn_event_ids(&refs) {
-                    Ok(withdrawn) => {
-                        let mut edges: Vec<(String, String)> = Vec::new();
-                        for event in &repo_events {
-                            if withdrawn.contains(event.event_id.as_str()) {
-                                continue;
-                            }
-                            if let Payload::HistoryRewritten { mapping, .. } = &event.payload {
-                                if validate_mapping(mapping).is_err() {
-                                    any_uncertain = true;
-                                    continue;
-                                }
-                                for (old, new) in mapping {
-                                    if let Some(new) = new {
-                                        edges.push((
-                                            canonical_revision(old),
-                                            canonical_revision(new),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        let mut queue: std::collections::VecDeque<String> =
-                            candidates.iter().cloned().collect();
-                        while let Some(current) = queue.pop_front() {
-                            for (old, new) in &edges {
-                                if names_one_commit(old, &current) && candidates.insert(new.clone())
-                                {
-                                    queue.push_back(new.clone());
-                                }
-                            }
-                        }
+        match store.rewrites() {
+            Ok(map) => {
+                for successor in &summary.successors {
+                    let mut path = Vec::new();
+                    match map.trace(successor, |step| path.push(step.to_string())) {
+                        Ok(_) => candidates.extend(path),
+                        Err(_) => any_uncertain = true,
                     }
-                    Err(_) => any_uncertain = true,
                 }
             }
             Err(_) => any_uncertain = true,
@@ -561,6 +532,19 @@ pub struct RewriteIntent {
 /// Validate withdrawals and identify the maps that do not participate in
 /// revision resolution. IDs, rather than event order, bind the withdrawal.
 pub fn withdrawn_event_ids<'a>(events: &[&'a crate::model::Event]) -> Result<BTreeSet<&'a str>> {
+    permitted_withdrawals(events, |_| true)
+}
+
+pub(crate) fn admitted(scope: &PrivilegeScope, event: &Event) -> bool {
+    scope.permits(&event.event_id, &event.repository_id, Role::Rewrite)
+}
+
+/// A withdrawal needs its own permission. Even a withheld withdrawal must
+/// identify a real repository assertion and give a reason.
+pub(crate) fn permitted_withdrawals<'a>(
+    events: &[&'a Event],
+    permits: impl Fn(&Event) -> bool,
+) -> Result<BTreeSet<&'a str>> {
     let mut withdrawn = BTreeSet::new();
     for event in events {
         if let Payload::HistoryRewriteWithdrawn {
@@ -582,13 +566,38 @@ pub fn withdrawn_event_ids<'a>(events: &[&'a crate::model::Event]) -> Result<BTr
                     event.event_id
                 );
             }
-            withdrawn.insert(rewrite_event_id.as_str());
+            if permits(event) {
+                withdrawn.insert(rewrite_event_id.as_str());
+            }
         }
     }
     Ok(withdrawn)
 }
 
-/// Active recorded rewrites, flattened into one old-to-fate mapping.
+/// Only active, admitted maps participate in attribution and intent recovery.
+pub(crate) fn active_assertions<'a>(
+    events: &'a [Event],
+    scope: &PrivilegeScope,
+) -> Result<Vec<&'a Event>> {
+    let withdrawn = permitted_withdrawals(&events.iter().collect::<Vec<_>>(), |event| {
+        admitted(scope, event)
+    })?;
+    Ok(events
+        .iter()
+        .filter(|event| {
+            matches!(event.payload, Payload::HistoryRewritten { .. })
+                && admitted(scope, event)
+                && !withdrawn.contains(event.event_id.as_str())
+        })
+        .collect())
+}
+
+/// Physical consistency checks cannot supply a map for projection.
+pub(crate) fn validate_recorded<'a>(events: impl Iterator<Item = &'a Event>) -> Result<()> {
+    RewriteMap::from_permitted_events(events, |_| true).map(drop)
+}
+
+/// Active admitted rewrites, flattened into one old-to-fate mapping.
 #[derive(Debug, Default, Clone)]
 pub struct RewriteMap {
     steps: BTreeMap<String, Option<String>>,
@@ -610,13 +619,14 @@ pub struct RewriteMap {
 
 impl RewriteMap {
     pub fn load(store: &Store) -> Result<Self> {
-        Self::from_events(store.repository_events()?.iter())
+        store.read()?.load_rewrites()
     }
 
-    /// The same map, built from a given sequence of events. Import uses it to
-    /// judge the combination of what a bundle carries and what is already
-    /// here — two events with different IDs can still disagree about one
-    /// revision, which no per-event check can see.
+    pub(crate) fn admitted(events: &[Event], scope: &PrivilegeScope) -> Result<Self> {
+        Self::from_permitted_events(events.iter(), |event| admitted(scope, event))
+    }
+
+    #[cfg(test)]
     pub fn from_events<'a>(events: impl Iterator<Item = &'a crate::model::Event>) -> Result<Self> {
         Self::from_permitted_events(events, |_| true)
     }
@@ -627,15 +637,15 @@ impl RewriteMap {
         events: impl Iterator<Item = &'a crate::model::Event>,
         permits: impl Fn(&crate::model::Event) -> bool,
     ) -> Result<Self> {
-        let events: Vec<_> = events.collect();
-        let active_withdrawals: Vec<_> = events
-            .iter()
-            .copied()
+        let events: Vec<_> = events
             .filter(|event| {
-                !matches!(event.payload, Payload::HistoryRewriteWithdrawn { .. }) || permits(event)
+                matches!(
+                    event.payload,
+                    Payload::HistoryRewritten { .. } | Payload::HistoryRewriteWithdrawn { .. }
+                )
             })
             .collect();
-        let withdrawn = withdrawn_event_ids(&active_withdrawals)?;
+        let withdrawn = permitted_withdrawals(&events, &permits)?;
         let mut steps: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut step_sources: BTreeMap<String, &crate::model::Event> = BTreeMap::new();
         let mut signature_only: BTreeSet<String> = BTreeSet::new();
@@ -737,7 +747,7 @@ impl RewriteMap {
     }
 
     /// What became of a recorded revision, following successive rewrites.
-    /// `Ok(None)` means no recorded rewrite touched it, so a caller can tell
+    /// `Ok(None)` means no active admitted rewrite touched it, so a caller can tell
     /// "unchanged" from "moved" and from "dropped".
     ///
     /// A query that names a recorded revision exactly resolves to it. Failing
@@ -748,9 +758,18 @@ impl RewriteMap {
     /// error naming them: the map holds the answer and cannot say which, and
     /// reporting the revision as untouched would be a different claim.
     pub fn fate(&self, revision: &str) -> Result<Option<Fate>> {
+        self.trace(revision, |_| {})
+    }
+
+    pub(crate) fn trace(
+        &self,
+        revision: &str,
+        mut visit: impl FnMut(&str),
+    ) -> Result<Option<Fate>> {
         let mut visited: Vec<String> = Vec::new();
         let mut current = revision.to_string();
         loop {
+            visit(&current);
             match self.step(&current)? {
                 // Nothing rewrote this one. Either the caller asked about a
                 // revision no rewrite touched, or we followed the chain to
@@ -1668,6 +1687,32 @@ mod tests {
             event("01B", "aaaaaaaaaa", "cccccccccc"),
         ];
         assert!(RewriteMap::from_events(disagreeing.iter()).is_err());
+    }
+
+    #[test]
+    fn withheld_links_cannot_create_ambiguity_or_prove_a_withdrawn_reference() {
+        let permitted = rewrite_event("map", "aaaaaaaaaa", "bbbbbbbbbb", &["aaaaaaaaaa"]);
+        let held = rewrite_event("held", "aaaaaaafff", "cccccccccc", &["aaaaaaafff"]);
+        let mut withdrawal = held.clone();
+        withdrawal.event_id = "withdrawal".into();
+        withdrawal.payload = Payload::HistoryRewriteWithdrawn {
+            rewrite_event_id: "held".into(),
+            reason: "wrong range".into(),
+        };
+        let events = [permitted, held, withdrawal];
+        let map =
+            RewriteMap::from_permitted_events(events.iter(), |event| event.event_id != "held")
+                .unwrap();
+        assert_eq!(map.current("aaaaaaa").unwrap(), "bbbbbbbbbb");
+        assert!(!map.rewrites_to("aaaaaaafff", "cccccccccc").unwrap());
+        assert!(!map.withdrawn_rewrites_to("aaaaaaafff", "cccccccccc"));
+        assert_eq!(map.approved_successor("aaaaaaafff").unwrap(), "aaaaaaafff");
+        let both = RewriteMap::from_permitted_events(events.iter(), |event| {
+            event.event_id != "withdrawal"
+        })
+        .unwrap();
+        assert!(both.current("aaaaaaa").is_err());
+        assert!(RewriteMap::from_permitted_events(events[2..].iter(), |_| false).is_err());
     }
 
     #[test]

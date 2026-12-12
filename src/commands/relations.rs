@@ -547,16 +547,20 @@ pub fn declare(ctx: &Ctx, args: DeclareArgs) -> Result<()> {
             })
         })
         .transpose()?;
+    let read = store.read()?;
     let held = if disclosure.is_some() || origin.is_some() {
         crate::forge_round_trip::held_events(&store)?
     } else {
         events.clone()
     };
     if let Some(source) = &origin {
-        source.resolve(&held)?;
+        source.resolve_through(&held, read.rewrites()?)?;
     }
     if let Some(disclosure) = &disclosure {
-        disclosure.validate_readback(&held, crate::forge_round_trip::Standing::Current)?;
+        disclosure.validate_readback(
+            &held,
+            crate::forge_round_trip::Standing::Current(read.rewrites()?),
+        )?;
         for selection in &disclosure.selected {
             if let crate::forge_round_trip::DisclosureSource::Git(source) = &selection.source {
                 match gitio::object_type(&ctx.cwd, &source.commit)?.as_deref() {
@@ -603,7 +607,7 @@ pub fn declare(ctx: &Ctx, args: DeclareArgs) -> Result<()> {
         crate::forge_round_trip::validate_history(
             &history,
             &std::collections::BTreeSet::from([&event.event_id]),
-            crate::forge_round_trip::Standing::Current,
+            crate::forge_round_trip::Standing::Current(read.rewrites()?),
         )?;
     }
     ledger.record(&event)?;

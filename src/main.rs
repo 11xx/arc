@@ -1695,10 +1695,11 @@ enum Cmd {
     /// every commit the ledger cites that the bundle's object list delivered, that is here,
     /// and that no ref reaches is held under `refs/arc/retained/<change>/<subject>/<commit>`
     /// once per commit, leaving every name that already stands, and printed as `retained:
-    /// <ref> <commit>`; --dry-run creates none (`arc guide change-bundles`). A projected falsification revision requires an active,
-    /// uncontradicted rewrite admitted with rewrite authority. Legacy transport without an
-    /// authorization receipt supplies no such identity proof. Full and delta histories
-    /// replay with the same admitted proof before publication. Paired stores and receivers
+    /// <ref> <commit>`; --dry-run creates none (`arc guide change-bundles`). A projected
+    /// falsification revision requires an active, uncontradicted rewrite admitted with
+    /// rewrite authority. Legacy transport without an authorization receipt cannot move
+    /// a revision or prove identity. Full and delta histories replay with the same
+    /// admitted proof before publication. Paired stores and receivers
     /// with enrollments require a transport-asserted publisher and exact received-byte
     /// SHA256. Operator enrollment authorizes each introduced origin and capability; actor
     /// strings remain claims. Admission and its private authorization receipt publish
@@ -1720,14 +1721,14 @@ enum Cmd {
     /// listed `observed-commit` held here is pinned under `refs/arc/retained/` for the
     /// imported change. Candidate events stamp store format 7, including evaluations,
     /// selections, and promotions without a registration in the bundle. Events without
-    /// model provenance retain that absence. Repository map withdrawals apply even to maps
+    /// model provenance retain that absence. Admitted map withdrawals apply even to maps
     /// already held; invalid withdrawal targets are refused before anything is written. So
     /// is a change history no command could have written: work after the change closed, an
     /// audit or post-integration disposition before it integrated, or a post-integration
     /// disposition on a finding that was resolved, accepted-risk, or obsolete when the
     /// change shipped, or a landing completion naming a member at a patchset or source
     /// head that member's ledger here does not hold. The bundled member and held
-    /// partners follow the same combined repository history, including rewrites
+    /// partners follow the same combined repository history, including admitted rewrites
     /// arriving with the completion; a signature-only successor needs no newer
     /// partner patchset. Nonportable cost facts or bindings
     /// refuse transport: recording
@@ -1789,7 +1790,7 @@ enum Cmd {
         /// Delivered arc-bundle/6 or /5 file ('-' for stdin)
         input: String,
         /// Existing local branch matching the delivered change branch and latest
-        /// patchset head, or its recorded signature-only successor. A rebased
+        /// patchset head, or its admitted signature-only successor. A rebased
         /// head requires a snapshot on the publishing replica before export;
         /// preserve the implementing actors with --contributors when the
         /// publisher only rebased, export again, and accept the new bundle
@@ -2143,7 +2144,7 @@ enum Cmd {
     /// of receiver trust; eligibility is assessed in the receiver's projection.
     /// An audit finding takes its disposition after integration.
     /// On an open change, a `resolved` disposition citing `--commit` stands
-    /// only when that commit (after recorded rewrites) is an ancestor of the
+    /// only when that commit (after admitted rewrites) is an ancestor of the
     /// change head or matches a non-merge commit in `base..head` by exact Git
     /// patch-id, and its fix survives at the head without being reverted
     /// (failing closed if history cannot be tracked); otherwise the finding
@@ -2677,8 +2678,8 @@ enum Cmd {
         /// then fixed leave the same record. Naming the failure separates
         /// them. The event must be a failing verification of the same gate or
         /// command on this change; the reference stores the failure event's
-        /// original revision even when a recorded rewrite projects it elsewhere.
-        /// Replay accepts a rewritten reference only along an active recorded
+        /// original revision even when an admitted rewrite projects it elsewhere.
+        /// Replay accepts a rewritten reference only along an active admitted
         /// rewrite chain from that original revision. A withdrawn map supplies
         /// no proof: a reference only it carried is set aside and reported by
         /// `show`; restore the actual map with `arc history rewrite` to recover
@@ -5164,7 +5165,8 @@ enum HistoryCmd {
     ///
     /// Ref moves are not undone and retention refs are kept; output names recorded moves
     /// and retention refs, or says when the map has no ref-move information. Withdrawals
-    /// travel with maps in bundles and are honoured by importing replicas. A falsification
+    /// travel with maps in bundles. Each needs its own rewrite permission on the receiver
+    /// to cancel a map, including one already held. A falsification
     /// reference storing a rewritten failure revision, or a receipt after integration naming
     /// the integrated commit's successor, that only a withdrawn map carried is set aside:
     /// the change stays readable, `show` reports it under `Set aside` (`set_aside` in
@@ -5205,10 +5207,12 @@ enum HistoryCmd {
         #[arg(long)]
         tool: Option<String>,
     },
-    /// Show where a recorded revision ended up through active maps.
+    /// Follow a revision through active admitted rewrites.
     ///
-    /// Withdrawn maps are ignored; exits 2 when no recorded rewrite moved it Records no
-    /// events; ledger reads do not require a parseable append policy.
+    /// Each map and withdrawal needs rewrite permission. Excluded events along the
+    /// path are identified on stderr. Exits 2 for no active admitted move and 3 for
+    /// a dropped revision. Raw records remain available in `arc events --repository`.
+    /// Records no events. See `arc guide rewrites-evidence`.
     Resolve {
         /// A revision a rewrite may have moved; the surviving one is printed
         revision: String,
@@ -5511,7 +5515,7 @@ enum CandidateCmd {
     ///
     /// Evidence received from an external execution is `received_evidence` with `origin:
     /// external`: each head as reported beside `resolved_commit`, the commit's resolution
-    /// through recorded rewrites (itself, its successor, or null when dropped);
+    /// through admitted rewrites (itself, its successor, or null when dropped);
     /// `tested_tree_is_registered_tree`; provenance by role; each receipt with its custody
     /// availability (available, unavailable or corrupt); commands, environment,
     /// applicability and omissions; and `diagnostics`, the heads whose commit is held here

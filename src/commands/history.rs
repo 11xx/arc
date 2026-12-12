@@ -123,7 +123,8 @@ pub(super) fn prepare_mapping(
     }
     // Recording is judged against what is already held, for the same reason
     // an import is: two rewrites can disagree about one revision.
-    let mut combined = store.load_repository_events()?;
+    let read = store.read()?;
+    let mut combined = read.repository_events()?.to_vec();
     let mut event = ctx.event(
         store,
         Store::REPOSITORY_SCOPE,
@@ -140,7 +141,9 @@ pub(super) fn prepare_mapping(
     let preview = event.preview_after(&combined)?;
     let incoming_ids = BTreeSet::from([preview.event_id.clone()]);
     combined.push(preview);
-    let rewrites = RewriteMap::from_events(combined.iter())
+    let scope = read.scope()?;
+    let rewrites = crate::rewrite::validate_recorded(combined.iter())
+        .and_then(|()| RewriteMap::admitted(&combined, scope))
         .map_err(|error| {
             crate::rewrite::format_rewrite_error(error, Some(&ctx.cwd), Some(store), &incoming_ids)
         })
@@ -180,7 +183,9 @@ pub fn withdraw_rewrite(ctx: &Ctx, event_id: &str, reason: String) -> Result<()>
     }
     let store = ctx.store()?;
     let _repository_events = store.lock_repository_events()?;
-    let events = store.load_repository_events()?;
+    let read = store.read()?;
+    let events = read.repository_events()?;
+    let scope = read.scope()?;
     let target = events
         .iter()
         .find(|event| event.event_id == event_id)
@@ -194,7 +199,7 @@ pub fn withdraw_rewrite(ctx: &Ctx, event_id: &str, reason: String) -> Result<()>
     if let Some(existing) = events.iter().find(|event| {
         matches!(
             &event.payload, Payload::HistoryRewriteWithdrawn { rewrite_event_id, .. }
-                if rewrite_event_id == event_id
+                if rewrite_event_id == event_id && crate::rewrite::admitted(scope, event)
         )
     }) {
         println!("{event_id} was already withdrawn by {}", existing.event_id);
@@ -231,8 +236,50 @@ pub fn withdraw_rewrite(ctx: &Ctx, event_id: &str, reason: String) -> Result<()>
 /// script can tell "unchanged" from "moved" without parsing prose.
 pub fn resolve_rewritten(ctx: &Ctx, revision: &str) -> Result<i32> {
     let store = ctx.store()?;
-    let map = RewriteMap::load(&store)?;
-    match map.fate(revision)? {
+    let read = store.read()?;
+    let map = read.rewrites()?;
+    let mut path = BTreeSet::new();
+    let fate = map.trace(revision, |step| {
+        path.insert(step.to_string());
+    })?;
+    let events = read.repository_events()?;
+    let relevant: BTreeSet<_> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            Payload::HistoryRewritten { mapping, .. }
+                if mapping.keys().any(|key| {
+                    path.iter()
+                        .any(|step| crate::rewrite::names_one_commit(key, step))
+                }) =>
+            {
+                Some(&event.event_id)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut withheld = false;
+    for event in events {
+        let target = match &event.payload {
+            Payload::HistoryRewriteWithdrawn {
+                rewrite_event_id, ..
+            } => rewrite_event_id,
+            Payload::HistoryRewritten { .. } => &event.event_id,
+            _ => continue,
+        };
+        if !relevant.contains(target) {
+            continue;
+        }
+        if !crate::rewrite::admitted(read.scope()?, event) {
+            withheld = true;
+            eprintln!(
+                "ignored {} from {} for map {target}: no rewrite permission",
+                event.event_id, event.repository_id
+            );
+        } else if target != &event.event_id {
+            eprintln!("map {target} withdrawn by {}", event.event_id);
+        }
+    }
+    match fate {
         Some(crate::rewrite::Fate::Rewritten(successor)) => {
             println!("{revision} → {successor}");
             Ok(0)
@@ -242,7 +289,11 @@ pub fn resolve_rewritten(ctx: &Ctx, revision: &str) -> Result<i32> {
             Ok(3)
         }
         None => {
-            println!("{revision}: no recorded rewrite moved it");
+            if withheld {
+                println!("{revision}: no active admitted rewrite moved it");
+            } else {
+                println!("{revision}: no recorded rewrite moved it");
+            }
             Ok(2)
         }
     }

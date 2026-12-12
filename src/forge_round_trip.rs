@@ -34,9 +34,9 @@ fn established(value: &str) -> Result<()> {
 /// the reads that are usable now. A received fact is judged against the
 /// original event it names, so a read that a replica contradicted later
 /// still supports what was recorded while it stood alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Standing {
-    Current,
+#[derive(Debug, Clone, Copy)]
+pub enum Standing<'a> {
+    Current(&'a crate::rewrite::RewriteMap),
     Recorded,
 }
 
@@ -56,10 +56,10 @@ impl SourceGeneration {
     fn resolve_as<'a>(
         &self,
         events: &'a [Event],
-        standing: Standing,
+        standing: Standing<'_>,
     ) -> Result<&'a RetainedContentRef> {
         match standing {
-            Standing::Current => self.resolve(events),
+            Standing::Current(rewrites) => self.resolve_through(events, rewrites),
             Standing::Recorded => self.resolve_recorded(events),
         }
     }
@@ -98,10 +98,7 @@ impl SourceGeneration {
             .map(|item| &item.content)
             .context("source generation is not present in the exact observation")
     }
-    pub fn resolve<'a>(&self, events: &'a [Event]) -> Result<&'a RetainedContentRef> {
-        self.resolve_through(events, &held_rewrites(events))
-    }
-    fn resolve_through<'a>(
+    pub fn resolve_through<'a>(
         &self,
         events: &'a [Event],
         rewrites: &crate::rewrite::RewriteMap,
@@ -513,7 +510,7 @@ impl DisclosureSource {
             }
         }
     }
-    fn resolve(&self, events: &[Event], standing: Standing) -> Result<()> {
+    fn resolve(&self, events: &[Event], standing: Standing<'_>) -> Result<()> {
         self.validate()?;
         match self {
             Self::Forge(s) => {
@@ -614,7 +611,7 @@ impl Disclosure {
             })
             .chain(std::iter::once(&self.readback))
     }
-    pub fn validate_readback(&self, events: &[Event], standing: Standing) -> Result<()> {
+    pub fn validate_readback(&self, events: &[Event], standing: Standing<'_>) -> Result<()> {
         self.validate()?;
         for selection in &self.selected {
             selection.source.resolve(events, standing)?;
@@ -633,7 +630,7 @@ impl Disclosure {
 pub fn validate_history(
     events: &[Event],
     introduced: &BTreeSet<&String>,
-    standing: Standing,
+    standing: Standing<'_>,
 ) -> Result<()> {
     let deliveries: Vec<_> = events
         .iter()
@@ -802,12 +799,6 @@ pub fn validate_history(
 }
 
 /// Held histories, including repository-scoped candidate context.
-/// The rewrite map the held repository events record. A map that does not
-/// load leaves every change replaying at its recorded revisions.
-fn held_rewrites(events: &[Event]) -> crate::rewrite::RewriteMap {
-    crate::rewrite::RewriteMap::from_events(events.iter()).unwrap_or_default()
-}
-
 pub fn held_events(store: &crate::store::Store) -> Result<Vec<Event>> {
     let mut events = store.load_repository_events()?;
     for change in store.list_change_ids()? {
@@ -1067,6 +1058,7 @@ pub fn related_to(state: &crate::state::ChangeState) -> BTreeSet<String> {
 pub fn source_view(
     source: &SourceGeneration,
     events: &[Event],
+    rewrites: &crate::rewrite::RewriteMap,
     custody: &crate::custody::Custody,
 ) -> serde_json::Value {
     let history: Vec<_> = events
@@ -1074,12 +1066,11 @@ pub fn source_view(
         .filter(|e| e.change_id == source.change_id)
         .cloned()
         .collect();
-    let rewrites = held_rewrites(events);
-    let projected = crate::state::reduce_with_repository(&history, &rewrites, events);
+    let projected = crate::state::reduce_with_repository(&history, rewrites, events);
     let record = projected.as_ref().ok().and_then(|state| {
         crate::forge_observation::find_observation(&state.forge, &source.observation).ok()
     });
-    match (record, source.resolve_through(events, &rewrites)) {
+    match (record, source.resolve_through(events, rewrites)) {
         (Some(record), Ok(content)) => {
             serde_json::json!({"reference":source,"source_status":"valid","canonical_observation_id":record.event_id,"aliases":record.aliases,"content":content,"availability":custody.availability(&content.into()).label()})
         }

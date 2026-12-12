@@ -511,6 +511,7 @@ fn a_debt_waiver_follows_a_role_addition_and_keeps_its_record() {
 /// Rejects judging each new event against a map missing the other new judgments.
 #[test]
 fn importing_role_addition_ancestry_together_matches_sequential_imports() {
+    use crate::import_authorization::{enroll, received};
     let repo = repo_with_gates();
     stdout(repo.arc(&repo.root).args(["begin", "alpha"]));
     let worktree = repo.home.join(".worktrees/repo-alpha");
@@ -599,15 +600,27 @@ fn importing_role_addition_ancestry_together_matches_sequential_imports() {
             .collect()
     };
 
+    // A held-only parent cannot lend its judgment to admitted children.
+    clear();
+    let mut parent = bundle.clone();
+    parent["repository_events"] = serde_json::json!([events.last().unwrap()]);
+    fs::write(&bundle_path, serde_json::to_vec(&parent).unwrap()).unwrap();
+    repo.arc(&repo.root)
+        .args(["import", bundle_path.to_str().unwrap()])
+        .assert()
+        .success();
+    enroll(&repo, &bundle, &["facts", "rewrite"], &[], false);
+    fs::write(&bundle_path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+    received(&repo, &bundle_path, false).assert().success();
+    assert!(!approval_valid(&repo, "alpha"));
+    assert!(judgments()[0].is_null());
+
     clear();
     let mut single = bundle.clone();
     for event in events.iter().rev() {
         single["repository_events"] = serde_json::json!([event]);
         fs::write(&bundle_path, serde_json::to_vec(&single).unwrap()).unwrap();
-        repo.arc(&repo.root)
-            .args(["import", bundle_path.to_str().unwrap()])
-            .assert()
-            .success();
+        received(&repo, &bundle_path, false).assert().success();
     }
     assert!(
         approval_valid(&repo, "alpha"),
@@ -637,10 +650,7 @@ fn importing_role_addition_ancestry_together_matches_sequential_imports() {
                 .reverse();
         }
         fs::write(&bundle_path, serde_json::to_vec(&together).unwrap()).unwrap();
-        repo.arc(&repo.root)
-            .args(["import", bundle_path.to_str().unwrap()])
-            .assert()
-            .success();
+        received(&repo, &bundle_path, false).assert().success();
         assert_eq!(
             judgments(),
             sequential,
@@ -654,10 +664,7 @@ fn importing_role_addition_ancestry_together_matches_sequential_imports() {
             .args(["check", "alpha"])
             .assert()
             .success();
-        repo.arc(&repo.root)
-            .args(["import", bundle_path.to_str().unwrap()])
-            .assert()
-            .success();
+        received(&repo, &bundle_path, false).assert().success();
         assert_eq!(judgments(), sequential, "reimport preserves the judgments");
     }
 }

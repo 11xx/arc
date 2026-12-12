@@ -1270,29 +1270,45 @@ fn admitted_rewrites(
     let events = combined_repository_events(store, incoming)?;
     let scope = store.map(Store::privilege_scope).transpose()?;
     let incoming_ids: BTreeSet<String> = incoming.keys().cloned().collect();
-    crate::rewrite::RewriteMap::from_permitted_events(events.iter(), |event| {
+    let permits = rewrite_permissions(scope.as_deref(), incoming, authorization)?;
+    crate::rewrite::RewriteMap::from_permitted_events(events.iter(), permits)
+        .map_err(|error| crate::rewrite::format_rewrite_error(error, cwd, store, &incoming_ids))
+}
+
+/// A preview grant applies only to the exact event bytes planned for publication.
+/// A newly received event cannot use the local-origin exception.
+pub(super) fn rewrite_permissions<'a>(
+    scope: Option<&'a crate::import_authorization::PrivilegeScope>,
+    incoming: &'a BTreeMap<String, Vec<u8>>,
+    authorization: Option<&crate::import_authorization::ImportAuthorization>,
+) -> Result<impl Fn(&Event) -> bool + 'a> {
+    let mut granted = BTreeMap::new();
+    for receipt in authorization.into_iter().flat_map(|auth| &auth.events) {
+        if receipt.scope == "repository"
+            && receipt
+                .authorized_roles
+                .contains(&crate::import_authorization::Role::Rewrite)
+        {
+            let Some(bytes) = incoming.get(&receipt.event_id) else {
+                continue;
+            };
+            let value = serde_json::from_slice(bytes)?;
+            anyhow::ensure!(
+                crate::import_authorization::canonical_event_digest(&value)?
+                    == receipt.event_sha256,
+                "rewrite event {} changed since authorization",
+                receipt.event_id
+            );
+            granted.insert(receipt.event_id.clone(), receipt.origin_replica_id.clone());
+        }
+    }
+    Ok(move |event: &Event| {
         if incoming.contains_key(&event.event_id) {
-            authorization.is_some_and(|authorization| {
-                authorization.events.iter().any(|receipt| {
-                    receipt.event_id == event.event_id
-                        && receipt.scope == "repository"
-                        && receipt.origin_replica_id == event.repository_id
-                        && receipt
-                            .authorized_roles
-                            .contains(&crate::import_authorization::Role::Rewrite)
-                })
-            })
+            granted.get(&event.event_id) == Some(&event.repository_id)
         } else {
-            scope.as_ref().is_some_and(|scope| {
-                scope.permits(
-                    &event.event_id,
-                    &event.repository_id,
-                    crate::import_authorization::Role::Rewrite,
-                )
-            })
+            scope.is_some_and(|scope| crate::rewrite::admitted(scope, event))
         }
     })
-    .map_err(|error| crate::rewrite::format_rewrite_error(error, cwd, store, &incoming_ids))
 }
 
 /// The repository events an import would write, refusing every contradiction
@@ -1411,7 +1427,7 @@ pub(super) fn plan_repository_events(
             _ => true,
         })
         .collect();
-    if let Err(error) = crate::rewrite::RewriteMap::from_events(self_contained_bundle.into_iter()) {
+    if let Err(error) = crate::rewrite::validate_recorded(self_contained_bundle.into_iter()) {
         return Err(crate::rewrite::format_rewrite_error(
             error,
             Some(cwd),
@@ -1421,42 +1437,32 @@ pub(super) fn plan_repository_events(
         .context("the bundle's rewrites contradict this repository's; nothing was imported");
     }
     combined.sort_by(|a, b| a.event_id.cmp(&b.event_id));
-    let mut rewrites = match crate::rewrite::RewriteMap::from_events(combined.iter()) {
-        Ok(map) => map,
-        Err(error) => {
-            if let Some(skipped) =
-                skip_unrelated_conflicting_rewrites(cwd, store, validated, &held, &combined)?
-            {
-                incoming.retain(|id, _| !skipped.contains(id));
-                novel.retain(|event| !skipped.contains(&event.event_id));
-                combined.retain(|event| !skipped.contains(&event.event_id));
-                let remaining_novel: BTreeSet<String> =
-                    novel.iter().map(|event| event.event_id.clone()).collect();
-                crate::rewrite::RewriteMap::from_events(combined.iter())
-                    .map_err(|err| {
-                        crate::rewrite::format_rewrite_error(
-                            err,
-                            Some(cwd),
-                            store,
-                            &remaining_novel,
-                        )
-                    })
-                    .context(
-                        "the bundle's rewrites contradict this repository's; nothing was imported",
-                    )?
-            } else {
-                return Err(crate::rewrite::format_rewrite_error(
-                    error,
-                    Some(cwd),
-                    store,
-                    &novel_ids,
-                ))
+    if let Err(error) = crate::rewrite::validate_recorded(combined.iter()) {
+        if let Some(skipped) =
+            skip_unrelated_conflicting_rewrites(cwd, store, validated, &held, &combined)?
+        {
+            incoming.retain(|id, _| !skipped.contains(id));
+            novel.retain(|event| !skipped.contains(&event.event_id));
+            combined.retain(|event| !skipped.contains(&event.event_id));
+            let remaining_novel: BTreeSet<String> =
+                novel.iter().map(|event| event.event_id.clone()).collect();
+            crate::rewrite::validate_recorded(combined.iter())
+                .map_err(|err| {
+                    crate::rewrite::format_rewrite_error(err, Some(cwd), store, &remaining_novel)
+                })
                 .context(
                     "the bundle's rewrites contradict this repository's; nothing was imported",
-                );
-            }
+                )?
+        } else {
+            return Err(crate::rewrite::format_rewrite_error(
+                error,
+                Some(cwd),
+                store,
+                &novel_ids,
+            ))
+            .context("the bundle's rewrites contradict this repository's; nothing was imported");
         }
-    };
+    }
     // Candidate events are judged with the ledger they join, by every rule
     // that needs no local object: a parent or an adoption may arrive in the
     // same bundle or already be here, and a tree this object store lacks is
@@ -1485,9 +1491,25 @@ pub(super) fn plan_repository_events(
             "the bundle's candidate relations are refused: {refusal}; nothing was imported"
         )
     })?;
+    // All novel maps are rejudged together before authorization binds their
+    // bytes. They enter projection only through the resulting receipts. Held
+    // events can supply parent carry or cancel a link only with permission.
+    let scope = store.map(Store::privilege_scope).transpose()?;
+    let permits = |event: &Event| {
+        !held.contains(&event.event_id)
+            || scope
+                .as_ref()
+                .is_some_and(|scope| crate::rewrite::admitted(scope, event))
+    };
+    let judge = |events: &[Event]| {
+        crate::rewrite::RewriteMap::from_permitted_events(events.iter(), permits).map_err(|error| {
+            crate::rewrite::format_rewrite_error(error, Some(cwd), store, &novel_ids)
+        })
+    };
+    let mut rewrites = judge(&combined)?;
     let withdrawn: BTreeSet<String> = {
         let borrowed: Vec<_> = combined.iter().collect();
-        crate::rewrite::withdrawn_event_ids(&borrowed)?
+        crate::rewrite::permitted_withdrawals(&borrowed, permits)?
             .into_iter()
             .map(str::to_owned)
             .collect()
@@ -1530,7 +1552,7 @@ pub(super) fn plan_repository_events(
         if !changed {
             return Ok(None);
         }
-        rewrites = crate::rewrite::RewriteMap::from_events(combined.iter())?;
+        rewrites = judge(&combined)?;
         Ok(Some(
             combined
                 .iter()
@@ -2008,8 +2030,7 @@ fn validate_import_candidate(
     }
     let mut projected = state::reduce_with_repository(&candidate, rewrites, &repository_events)
         .context("combined local and bundled known events are not replayable")?;
-    let combined_rewrites = crate::rewrite::RewriteMap::from_events(repository_events.iter())?;
-    projected.follow_rewrites(&combined_rewrites)?;
+    projected.follow_rewrites(rewrites)?;
     // A completion closes a member only at a patchset that member's ledger
     // here holds: the bundle's change against every completion naming it,
     // and each other member held here against a completion this import
@@ -2043,7 +2064,7 @@ fn validate_import_candidate(
                                     member.change_id
                                 )
                             })?;
-                    partner.follow_rewrites(&combined_rewrites)?;
+                    partner.follow_rewrites(rewrites)?;
                     landings.require_held_patchsets(&partner)?;
                 }
             }

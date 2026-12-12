@@ -83,6 +83,12 @@ impl<'a> CostRead<'a> {
         }
     }
 
+    pub fn rewrites(&self, events: &[Event]) -> anyhow::Result<crate::rewrite::RewriteMap> {
+        let scope =
+            crate::import_authorization::PrivilegeScope::for_batches(self.store, &self.batches)?;
+        crate::rewrite::RewriteMap::admitted(events, &scope)
+    }
+
     pub fn change_ids(&mut self) -> Vec<String> {
         let mut ids: BTreeSet<String> = self
             .batches

@@ -1265,7 +1265,7 @@ RUN A CHANGE
                                      On an open change, a `resolved` disposition
                                      citing `--commit` stands across `git rebase`
                                      and `arc rebase` when that commit (after
-                                     recorded rewrites) is an ancestor of head or
+                                     admitted rewrites) is an ancestor of head or
                                      matches a non-merge commit in `base..head` by
                                      exact Git patch-id and its fix survives at
                                      head without revert (failing closed when
@@ -1387,8 +1387,9 @@ RUN A CHANGE
   and restores what it replaced: a previous file keeps its bytes and an empty
   directory that was to hold the sidecar is empty again, so no bundle names a
   missing sidecar. Neither export nor import initializes a replica.
-  Full and delta histories use active, uncontradicted rewrites admitted with
-  rewrite authority to prove a falsification's failure identity. A publisher
+  Full and delta histories use the same admitted map for projection,
+  acceptance and proof of a falsification's failure identity. Structural
+  checks still cover all held withdrawal targets and map conflicts. A publisher
   lacking rewrite authority is refused; legacy transport without an
   authorization receipt supplies no such proof. Absent, withdrawn, unrelated
   maps and revisions that merely converge on one successor prove nothing. A
@@ -2218,7 +2219,7 @@ RUN A CHANGE
   patchset, and writes nothing: the change the bundle carries is checked
   against every completion naming it, and each other member already held
   against a completion the bundle brings. Both follow the same combined
-  repository history, including rewrites arriving with that completion; a
+  repository history, including admitted rewrites arriving with that completion; a
   signature-only successor needs no newer partner patchset. A member
   exported at a later patchset is imported before a partner whose bundle carries the
   completion. Gate evidence
@@ -2362,7 +2363,7 @@ PREPARE A DELIVERED CHANGE
   Fetch the delivery's Git objects and recorded branch through your transport,
   then run `arc accept INPUT --branch LOCAL-BRANCH --publisher PRINCIPAL
   --received-sha256 SHA256`. The branch must exist under the recorded name at
-  the delivered latest patchset head, or its recorded signature-only successor.
+  the delivered latest patchset head, or its admitted signature-only successor.
   Acceptance never fetches, creates a branch alias, or overwrites another branch.
   The receiver must be paired, hold integration authority, and act as lead.
 
@@ -2457,7 +2458,7 @@ PAIR REPLICA STORES
   publisher only rebased, keeping the implementer as the contributor. For
   multiple implementers, supply their comma-separated actors. Export again,
   then accept the new bundle on the receiver. Acceptance requires the branch
-  head to match the delivered latest patchset head or its recorded
+  head to match the delivered latest patchset head or its admitted
   signature-only successor.
 
   Import reads received bytes once and checks a supplied --received-sha256
@@ -2496,6 +2497,11 @@ PAIR REPLICA STORES
   capabilities to introduce relayed events. Identical held events need no grant.
   Enrollment and review trust are operator-only; project policy cannot grant
   them. Unpaired receivers without enrollment retain legacy file imports.
+  Each imported rewrite and each withdrawal requires its own admission
+  for the rewrite role to affect resolution. Legacy file imports preserve
+  the events without granting that role. Enrolling a publisher later or
+  sending an identical held event again grants it nothing. See
+  `arc guide rewrites-evidence` for resolution and diagnostics.
   Admission receipts bind each permission to its scope, recorded origin and
   full canonical event content digest. An event ID cannot transfer permission
   to another record. Conflicting event identities refuse the entire import.
@@ -4832,7 +4838,8 @@ HISTORY REWRITES
     arc history rewrite --map <file> --reason <why>
                        Record a rewrite performed elsewhere, from its commit
                        map.
-    arc history resolve <rev>     Where a recorded revision ended up.
+    arc history resolve <rev>     Follow active admitted maps. See
+                                  `arc guide rewrites-evidence`.
     arc history withdraw <event-id> --reason <why>
                        Withdraw one history-rewritten repository event. Its
                        map does not participate in resolution or readiness;
@@ -4840,9 +4847,9 @@ HISTORY REWRITES
                        Output names recorded ref moves and retention refs,
                        or says when that information is absent.
                        Other event types are refused. A withdrawal travels
-                       with the map in full and delta exports, and importing
-                       replicas honour it even when they already hold the
-                       map. A delta can carry repository events with an empty
+                       with the map in full and delta exports. An admitted
+                       withdrawal applies even to a map already held.
+                       A delta can carry repository events with an empty
                        change suffix. A correct map can be recorded for the
                        same revisions. Stored events remain intact.
                        A falsification reference storing a rewritten failure
@@ -4979,25 +4986,39 @@ HISTORY REWRITES
   publication fails. Diagnostics distinguish those refs from moves restored
   by the current attempt and name the command that finishes the saved intent.
 
-  Recorded revisions keep saying what they said; every derived reading follows
-  them forward. `arc doctor` inspects the recorded revisions, a checkpoint's
+  `arc events --repository` shows each assertion and withdrawal.
+  `arc events --change <change>` shows original revisions. Current views and
+  identity proof follow only active maps admitted for rewrite by this
+  store. Local events qualify at their recording store. Imported events
+  require a bound rewrite receipt, even if they name the local origin.
+  Each withdrawal needs that permission independently and removes only
+  its named assertion. Its target must be a held repository rewrite,
+  even when either event lacks permission. A held link alone cannot move
+  a head, carry evidence or strand a reference as withdrawn.
+  `--at` limits change history while rewrite resolution remains current.
+  `arc history resolve` reports excluded events along the path on stderr
+  with their IDs and reasons. It exits 2 when no active admitted link
+  moves the revision and 3 when the chain drops it. A legacy import can
+  leave the original head current and require a new snapshot.
+
+  `arc doctor` inspects the recorded revisions, a checkpoint's
   revision and recorded change heads among them, and reports
-  `dangling-revision` for missing objects without a recorded rewrite, or
-  `unresolved-revision` when a recorded successor is missing.
+  `dangling-revision` for missing objects without an admitted rewrite, or
+  `unresolved-revision` when an admitted successor is missing.
   Admitted rewrite proof can recover falsification identity without
   advancing those revisions. A recorded revision resolves on an exact match, or on an
-  abbreviation of seven hex digits or more that exactly one recorded revision
-  answers; an ambiguous one is refused naming the candidates. Rewrite records
-  that contradict each other make the map unreadable, which every projection
-  refuses rather than reading as no rewrite at all — `arc doctor` reports it
-  as `invalid-rewrite-mapping`. Conflict diagnostics name both events (event
-  ID, change when known, tool, reason, conflicting revision, and mapped
+  abbreviation of seven hex digits or more that exactly one active admitted source
+  answers. An ambiguous one is refused naming the candidates. Contradictory
+  active admitted maps prevent projection. `arc doctor` reports these and
+  conflicts in the recorded history as `invalid-rewrite-mapping`. Conflict
+  diagnostics name both events (event ID, change when known, tool, reason,
+  conflicting revision, and mapped
   successors) and suggest `arc history withdraw` for any map whose successors
   never landed. A branch with commits of its own on top of the rewritten
   range shares no commit with the branch it was cut from — the rewrite names
   each one and the `git rebase --onto` that replays it, and until then no
   comparison between the two has an answer. An approval, declared debt waiver,
-  commit-bound gate pass, and matching budget raise follow a recorded rewrite
+  commit-bound gate pass, and matching budget raise follow an admitted rewrite
   in two cases, judged per commit over every commit the rewrite recreated:
 
   - signature-only: the successor differs in nothing but its signature —
@@ -5034,8 +5055,9 @@ HISTORY REWRITES
   (the sender's judgement is dropped), never when a change is read. Incoming
   rewrite events are judged together until receiver-derived parent carry is
   stable. Their approval carry matches dependency-ordered single-event imports,
-  regardless of event-ID or bundle order; only held judgments and judgments
-  established against local objects supply that carry. A cycle of changed
+  regardless of event-ID or bundle order. Only admitted judgments can
+  supply parent carry, including those established against local objects
+  for events admitted together. A cycle of changed
   judgment states refuses before any import events or refs are written:
   `rewrite judgments do not stabilize; nothing was imported`.
 
@@ -5584,7 +5606,7 @@ RULES THAT CHANGE WHAT YOU DO
     labelled as one, that decides nothing. Acceptance-probe evidence neither
     records one nor serves as the failure one names.
     The reference stores the failure event's original revision; projections
-    follow active recorded rewrites. A stored rewritten reference is accepted
+    follow active admitted rewrites. A stored rewritten reference is accepted
     only when an active rewrite chain carries that same failure revision to
     the exact stored successor. Unrelated revisions, including ones sharing
     an eventual successor, are refused. Withdrawn maps supply no proof: a
@@ -6380,7 +6402,7 @@ EXIT CODES
       hold, and writes nothing.
     `arc forge link` exits 10 when the observed tuple or the declared policy
       does not match, appending no event.
-    `arc history resolve` exits 2 when nothing moved the revision.
+    `arc history resolve` exits 2 when no active admitted rewrite moved the revision.
     `arc candidate retire` exits 1 and writes nothing while a root reaches
       the candidate, naming the root.
     `arc restack --advise` exits 0 when the change has no dependents.

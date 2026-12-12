@@ -1106,6 +1106,25 @@ pub(crate) fn repository_events(repo: &Repo) -> Vec<PathBuf> {
     paths
 }
 
+/// Keep the exact recorded rewrite in a legacy batch, including its local
+/// repository ID. Only the storage provenance differs.
+pub(crate) fn hold_rewrite_without_receipt(repo: &Repo, change: &str) {
+    let mut maps = repository_events(repo).into_iter().filter_map(|path| {
+        let event: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        (event["event_type"] == "history-rewritten").then_some((path, event))
+    });
+    let (path, event) = maps.next().unwrap();
+    assert!(maps.next().is_none());
+    let imports = repo.root.join(".git/arc/imports");
+    fs::create_dir_all(&imports).unwrap();
+    let batch = serde_json::json!({
+        "schema": "arc-import-batch/1", "change_id": change,
+        "events": [], "repository_events": [event],
+    });
+    fs::write(imports.join("legacy.json"), batch.to_string()).unwrap();
+    fs::remove_file(path).unwrap();
+}
+
 /// Two recorded rewrites that disagree about one revision leave the map
 /// unreadable, and an unreadable map is not an empty one.
 ///
@@ -3437,6 +3456,7 @@ fn copy_objects(from: &Path, to: &Path) {
 /// an understated compatibility requirement during transport.
 #[test]
 fn an_importing_replica_honours_withdrawals_and_pins_candidates() {
+    use crate::import_authorization::{enroll, received};
     let sender = repo_with_gates();
     let key = signing_key(&sender).expect("bundle acceptance requires a sandbox signing key");
     let (_, worktree, old) = change_with_patchset(&sender, "portable");
@@ -3460,15 +3480,12 @@ fn an_importing_replica_honours_withdrawals_and_pins_candidates() {
     let initial: serde_json::Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
     let prefix = initial["events_sha256"].as_str().unwrap();
     let receiver = Repo::new();
+    enroll(&receiver, &initial, &["facts", "rewrite"], &[], false);
     copy_objects(
         &sender.root.join(".git/objects"),
         &receiver.root.join(".git/objects"),
     );
-    receiver
-        .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap()])
-        .assert()
-        .success();
+    received(&receiver, &bundle, false).assert().success();
     receiver
         .arc(&receiver.root)
         .args(["history", "resolve", &old])
@@ -3532,19 +3549,13 @@ fn an_importing_replica_honours_withdrawals_and_pins_candidates() {
         .unwrap();
     withdrawal["rewrite_event_id"] = serde_json::json!("not-held");
     fs::write(&bundle, json_file_bytes(&malformed)).unwrap();
-    receiver
-        .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap()])
+    received(&receiver, &bundle, false)
         .assert()
         .failure()
         .stderr(predicates::str::contains("not-held"));
     assert_eq!(repository_events(&receiver).len(), held_count);
     fs::write(&bundle, json_file_bytes(&delta)).unwrap();
-    receiver
-        .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap(), "--dry-run"])
-        .assert()
-        .success();
+    received(&receiver, &bundle, true).assert().success();
     receiver
         .arc(&receiver.root)
         .args(["history", "resolve", &old])
@@ -3562,11 +3573,7 @@ fn an_importing_replica_honours_withdrawals_and_pins_candidates() {
         .is_empty(),
         "dry-run must not pin the candidate"
     );
-    receiver
-        .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap()])
-        .assert()
-        .success();
+    received(&receiver, &bundle, false).assert().success();
     receiver
         .arc(&receiver.root)
         .args(["history", "resolve", &old])
@@ -3617,11 +3624,7 @@ fn an_importing_replica_honours_withdrawals_and_pins_candidates() {
         ])
         .assert()
         .success();
-    receiver
-        .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap()])
-        .assert()
-        .success();
+    received(&receiver, &bundle, false).assert().success();
     receiver
         .arc(&receiver.root)
         .args(["history", "resolve", &old])
@@ -3634,15 +3637,12 @@ fn an_importing_replica_honours_withdrawals_and_pins_candidates() {
         .assert()
         .success();
     let fresh = Repo::new();
+    enroll(&fresh, &initial, &["facts", "rewrite"], &[], false);
     copy_objects(
         &sender.root.join(".git/objects"),
         &fresh.root.join(".git/objects"),
     );
-    fresh
-        .arc(&fresh.root)
-        .args(["import", bundle.to_str().unwrap()])
-        .assert()
-        .success();
+    received(&fresh, &bundle, false).assert().success();
     fresh
         .arc(&fresh.root)
         .args(["history", "resolve", &old])

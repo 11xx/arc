@@ -624,7 +624,7 @@ pub fn message(
         crate::forge_round_trip::validate_history(
             &history,
             &BTreeSet::from([&event.event_id]),
-            crate::forge_round_trip::Standing::Current,
+            crate::forge_round_trip::Standing::Current(&store.rewrites()?),
         )?;
     }
     store.append_local_event(&mut event)?;

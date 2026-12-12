@@ -27,8 +27,9 @@ pub(super) fn from_runs(
     base: &str,
     head: &str,
 ) -> Result<Option<Attribution>> {
-    let repository_events = store.load_repository_events()?;
-    let rounds: Vec<_> = run::rounds(&repository_events)
+    let read = store.read()?;
+    let repository_events = read.repository_events()?;
+    let rounds: Vec<_> = run::rounds(repository_events)
         .into_iter()
         .filter(|round| match &round.subject {
             Some(run::RunSubject::Change { id }) => {
@@ -52,10 +53,8 @@ pub(super) fn from_runs(
         bail!("the previous patchset or base was rewritten; use arc rebase to preserve attribution during replay");
     }
     let revisions = gitio::range_commits(&ctx.cwd, start, head)?;
-    let rewrites: Vec<_> = repository_events
-        .iter()
-        .filter(|event| matches!(event.payload, Payload::HistoryRewritten { .. }))
-        .collect();
+    let scope = read.scope()?;
+    let rewrites = crate::rewrite::active_assertions(repository_events, scope)?;
     let mut relevant: BTreeSet<_> = revisions.iter().cloned().collect();
     relevant.insert(start.to_string());
     relevant.insert(recorded_start.to_string());
@@ -76,7 +75,9 @@ pub(super) fn from_runs(
             }) && preserves_run_evidence(ctx, event, &rounds)
         })
         .collect();
-    let carried = RewriteMap::from_events(preserving.iter().copied())?;
+    let carried = RewriteMap::from_permitted_events(preserving.iter().copied(), |event| {
+        crate::rewrite::admitted(scope, event)
+    })?;
     if carried.current(recorded_start)? != start {
         bail!("the previous patchset or base was rewritten; use arc rebase to preserve attribution during replay");
     }

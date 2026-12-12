@@ -226,7 +226,7 @@ fn plan_acceptance(
     if let Some(dir) = &args.custody_dir {
         preview_argv.extend(["--custody-dir".into(), dir.clone()]);
     }
-    let (bytes, bundle, sidecar, custody) =
+    let (bytes, bundle, sidecar, preview) =
         step(result, ctx, "import-preview", preview_argv, || {
             let bytes = if args.input == "-" {
                 let mut bytes = Vec::new();
@@ -270,9 +270,9 @@ fn plan_acceptance(
                     "import preview refused; nothing was imported",
                 );
             }
-            Ok((bytes, validated, sidecar, preview.output.custody))
+            Ok((bytes, validated, sidecar, preview.output))
         })?;
-    result.custody = custody;
+    result.custody = preview.custody;
     if let (Some(binding), None) = (&bundle.bundle.custody, &sidecar) {
         result.next_steps.push(format!(
             "custody unavailable: the delivery binds custody manifest {}; accept again with \
@@ -336,14 +336,22 @@ fn plan_acceptance(
                 }
             }
             repository.sort_by(|a, b| a.event_id.cmp(&b.event_id));
-            let rewrites = RewriteMap::from_events(repository.iter()).map_err(|error| {
-                crate::rewrite::format_rewrite_error(
-                    error,
-                    Some(&ctx.cwd),
-                    Some(&store),
-                    &incoming_repo_ids,
-                )
-            })?;
+            let scope = store.privilege_scope()?;
+            let permits = bundle_io::rewrite_permissions(
+                Some(&scope),
+                &planned_repo,
+                preview.authorization.as_ref(),
+            )?;
+            let rewrites = RewriteMap::from_permitted_events(repository.iter(), &permits).map_err(
+                |error| {
+                    crate::rewrite::format_rewrite_error(
+                        error,
+                        Some(&ctx.cwd),
+                        Some(&store),
+                        &incoming_repo_ids,
+                    )
+                },
+            )?;
             let events = crate::landing::joined(&events, &repository);
             let mut state =
                 state::reduce_following_with_repository(&events, &rewrites, &repository)?;
@@ -377,7 +385,16 @@ fn plan_acceptance(
         };
             let pending = store.rewrite_intent()?;
             let recovery = if let Some(intent) = &pending {
-                validate_recovery(ctx, &store, intent, &repository, &state, &expected, &head)?;
+                validate_recovery(
+                    ctx,
+                    &store,
+                    intent,
+                    &repository,
+                    &permits,
+                    &state,
+                    &expected,
+                    &head,
+                )?;
                 true
             } else {
                 false
@@ -393,7 +410,7 @@ fn plan_acceptance(
                         ),
                     );
                 }
-                return refuse(1, format!("branch {:?} head {head} differs from delivered head {delivered_head} and its recorded signature-only successor {expected}; {}", args.branch, publishing_remedy(&state)));
+                return refuse(1, format!("branch {:?} head {head} differs from delivered head {delivered_head} and its admitted signature-only successor {expected}; {}", args.branch, publishing_remedy(&state)));
             }
             let target =
                 match gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &state.target_branch)) {
@@ -572,6 +589,7 @@ fn validate_recovery(
     store: &Store,
     intent: &crate::rewrite::RewriteIntent,
     repository: &[Event],
+    permits: impl Fn(&Event) -> bool,
     state: &ChangeState,
     expected: &str,
     head: &str,
@@ -612,7 +630,8 @@ fn validate_recovery(
         },
     )?;
     combined.push(draft.preview_after(&combined)?);
-    let mapped = RewriteMap::from_events(combined.iter())?;
+    crate::rewrite::validate_recorded(combined.iter())?;
+    let mapped = RewriteMap::from_permitted_events(combined.iter(), permits)?;
     if crate::rewrite::signature_only_successors(&ctx.cwd, &intent.mapping, &mapped).len()
         != intent.mapping.len()
     {

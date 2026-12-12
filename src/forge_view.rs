@@ -362,8 +362,12 @@ pub fn build(
         .iter()
         .flat_map(|event| {
             record_sources(&event.payload).into_iter().map(|source| {
-                let mut view =
-                    crate::forge_round_trip::source_view(source, &source_history, &custody);
+                let mut view = crate::forge_round_trip::source_view(
+                    source,
+                    &source_history,
+                    &rewrites,
+                    &custody,
+                );
                 view["record_event_id"] = json!(event.event_id);
                 view
             })

@@ -3360,7 +3360,7 @@ fn an_imported_completion_names_only_patchsets_the_receiver_holds() {
     }
 }
 
-/// Claim: a held partner's existing patchset follows signature-only rewrites
+/// Claim: a held partner's existing patchset follows admitted signature-only rewrites
 /// arriving with another member's completion. Rejects requiring a newer
 /// partner patchset merely because its recorded head has a signed successor.
 #[test]
@@ -3411,8 +3411,24 @@ fn a_held_partner_follows_rewrites_imported_with_the_completion() {
     assert_eq!(partner["source_patchset_id"], "ps-01");
     assert_eq!(partner["source_head"], signed_lower);
     deliver_git_objects(&repo, &recipient);
+    let refused = import(&recipient, &bundle);
+    assert!(!refused.status.success());
+    assert!(
+        stderr_of(&refused).contains("source head"),
+        "{}",
+        stderr_of(&refused)
+    );
+    assert_eq!(
+        status(&recipient, &lower)["latest_patchset"]["head"],
+        old_lower
+    );
+    enroll_publisher(
+        &recipient,
+        &bundle,
+        &["facts", "review-input", "integration", "rewrite"],
+    );
     for _ in 0..2 {
-        let imported = import(&recipient, &bundle);
+        let imported = import_from_publisher(&recipient, &bundle);
         assert!(imported.status.success(), "{}", stderr_of(&imported));
         for change in [&lower, &upper] {
             assert_eq!(

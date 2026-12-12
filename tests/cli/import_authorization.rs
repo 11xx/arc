@@ -94,7 +94,13 @@ fn exported_review() -> (Repo, PathBuf, serde_json::Value) {
     (repo, path, value)
 }
 
-fn enroll(repo: &Repo, bundle: &serde_json::Value, roles: &[&str], actors: &[&str], trust: bool) {
+pub(crate) fn enroll(
+    repo: &Repo,
+    bundle: &serde_json::Value,
+    roles: &[&str],
+    actors: &[&str],
+    trust: bool,
+) {
     let source = bundle["source_replica_id"]
         .as_str()
         .unwrap_or_else(|| bundle["repository_id"].as_str().unwrap());
@@ -102,7 +108,7 @@ fn enroll(repo: &Repo, bundle: &serde_json::Value, roles: &[&str], actors: &[&st
     repo.declare_gates_locally(&format!("[replica]\ntrusted_review_replicas={}\n[[replica.publishers]]\nprincipal='channel'\nsource_replica_id='{source}'\n[[replica.publishers.origins]]\nreplica_id='{origin}'\nroles={}\nactors={}\n", serde_json::to_string(&if trust { vec![origin] } else { vec![] }).unwrap(), serde_json::to_string(roles).unwrap(), serde_json::to_string(actors).unwrap()));
 }
 
-fn received(repo: &Repo, path: &Path, dry_run: bool) -> AssertCommand {
+pub(crate) fn received(repo: &Repo, path: &Path, dry_run: bool) -> AssertCommand {
     let digest = hex::encode(Sha256::digest(fs::read(path).unwrap()));
     let mut cmd = repo.arc(&repo.root);
     cmd.args([
@@ -2747,4 +2753,162 @@ fn imported_guard_decisions_are_history_even_with_review_and_waiver_authority() 
         .all(|h| h["standing"] == "imported-history"));
     assert_eq!(guards["scope_growth"]["conflicting_history"], true);
     assert_eq!(view["has_valid_approval"], false);
+}
+
+/// A trusted verdict follows a genuine role addition only with rewrite permission.
+/// A separately imported withdrawal needs its own permission, even on the same channel.
+#[test]
+fn revision_and_approval_follow_only_independently_admitted_events() {
+    let (source, path, mut bundle) = exported_review();
+    let receiver = Repo::new();
+    deliver_git_objects(&source, &receiver);
+    bind_branch(&receiver, &source, &bundle);
+    let authorize = |bundle: &serde_json::Value| {
+        enroll(
+            &receiver,
+            bundle,
+            &["facts", "review-authority", "rewrite"],
+            &["operator"],
+            true,
+        );
+    };
+    let legacy = |bundle: &serde_json::Value| {
+        receiver.declare_gates_locally(&format!(
+            "[replica]\ntrusted_review_replicas=[{}]\n",
+            bundle["repository_id"]
+        ));
+        receiver
+            .arc(&receiver.root)
+            .args(["import", path.to_str().unwrap()])
+            .assert()
+            .success();
+    };
+    authorize(&bundle);
+    received(&receiver, &path, false).assert().success();
+    assert_eq!(status(&receiver, &bundle)["has_valid_approval"], true);
+    let change = bundle["change_id"].as_str().unwrap().to_owned();
+    let patch = bundle["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["event_type"] == "patchset-added")
+        .unwrap();
+    let cutoff = patch["event_id"].as_str().unwrap().to_owned();
+    let old = patch["head"].as_str().unwrap().to_owned();
+    let raw = || {
+        stdout(
+            receiver
+                .arc(&receiver.root)
+                .args(["events", "--change", &change]),
+        )
+    };
+    let original = raw();
+    let new = crate::role_carry::write_commit(
+        &receiver.root,
+        &[
+            &crate::role_carry::raw_commit(&receiver.root, &old)[..],
+            b"\nReviewed-by: Operator <operator@example.invalid>\n",
+        ]
+        .concat(),
+    );
+    git(
+        &receiver.root,
+        &[
+            "update-ref",
+            &format!(
+                "refs/heads/{}",
+                bundle["events"][0]["branch"].as_str().unwrap()
+            ),
+            &new,
+        ],
+    );
+    let check = |bundle: &serde_json::Value, active: bool| {
+        let expected = if active { &new } else { &old };
+        let current = status(&receiver, bundle);
+        assert_eq!(current["latest_patchset"]["head"], *expected);
+        assert_eq!(current["head_matches_latest_patchset"], active);
+        assert_eq!(current["has_valid_approval"], active);
+        assert_eq!(
+            current["verdict_assessments"][0]["covers_current_head"],
+            active
+        );
+        assert_eq!(current["verdict_assessments"][0]["gating_eligible"], true);
+        for options in [vec![], vec!["--at", cutoff.as_str()]] {
+            let shown = json_stdout(
+                receiver
+                    .arc(&receiver.root)
+                    .args(["show", &change, "--json"])
+                    .args(options),
+            );
+            assert_eq!(shown["patchsets"][0]["head"], *expected);
+        }
+        receiver
+            .arc(&receiver.root)
+            .args(["history", "resolve", &old])
+            .assert()
+            .code(if active { 0 } else { 2 });
+        assert_eq!(raw(), original);
+    };
+    let held = ulid::Ulid::new().to_string();
+    let admitted = ulid::Ulid::new().to_string();
+    let ignored = ulid::Ulid::new().to_string();
+    let mut rewrite = bundle["events"][0].clone();
+    rewrite["event_id"] = held.clone().into();
+    rewrite["change_id"] = "repository".into();
+    rewrite["event_type"] = "history-rewritten".into();
+    rewrite["reason"] = "append reviewer".into();
+    rewrite["mapping"] = serde_json::json!({old.clone():new});
+    bundle["repository_events"] = serde_json::json!([rewrite]);
+    write_bundle(&path, &mut bundle);
+    legacy(&bundle);
+    check(&bundle, false);
+    receiver
+        .arc(&receiver.root)
+        .args(["history", "resolve", &old])
+        .assert()
+        .code(2)
+        .stderr(
+            predicates::str::contains(held).and(predicates::str::contains("rewrite permission")),
+        );
+
+    // A duplicate introduces no new event and grants no permission retroactively.
+    authorize(&bundle);
+    received(&receiver, &path, false).assert().success();
+    check(&bundle, false);
+    rewrite["event_id"] = admitted.clone().into();
+    bundle["repository_events"] = serde_json::json!([rewrite]);
+    write_bundle(&path, &mut bundle);
+    received(&receiver, &path, true).assert().success();
+    check(&bundle, false);
+    received(&receiver, &path, false).assert().success();
+    check(&bundle, true);
+
+    let mut withdrawal = rewrite;
+    withdrawal.as_object_mut().unwrap().remove("mapping");
+    withdrawal["event_id"] = ignored.clone().into();
+    withdrawal["event_type"] = "history-rewrite-withdrawn".into();
+    withdrawal["rewrite_event_id"] = admitted.clone().into();
+    bundle["repository_events"] = serde_json::json!([withdrawal]);
+    write_bundle(&path, &mut bundle);
+    legacy(&bundle);
+    check(&bundle, true);
+    receiver
+        .arc(&receiver.root)
+        .args(["history", "resolve", &old])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains(ignored));
+    receiver
+        .arc(&receiver.root)
+        .args(["history", "withdraw", &admitted, "--reason", "wrong map"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(format!("withdrawn: {admitted}")));
+    check(&bundle, false);
+    let records = stdout(
+        receiver
+            .arc(&receiver.root)
+            .args(["events", "--repository"]),
+    );
+    assert_eq!(records.lines().count(), 4);
 }
