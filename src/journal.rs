@@ -2274,6 +2274,9 @@ pub enum JournalCmd {
     /// this journal relocated is held back with what references it.
     /// Checksums retain event field order and opaque payload tokens, excluding
     /// formatting whitespace.
+    /// Import refuses the entire bundle if two records decode to the same
+    /// understood event. Ignored fields do not distinguish events, and a
+    /// missing optional field is equivalent to an explicit null.
     /// Artifacts carrying unsupported events are held back as a unit, reported
     /// with the event kind and schema; their dependent artifacts are held back
     /// too. Admitted artifacts retain their provenance. Receipts cover only

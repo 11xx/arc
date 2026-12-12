@@ -338,6 +338,69 @@ fn rewrite_bundle_checksum(bundle: &mut serde_json::Value) {
 }
 
 #[test]
+fn import_refuses_duplicate_decoded_events_before_touching_the_journal() {
+    let source = Repo::new();
+    let recipient = Repo::new();
+    pair(&source, &recipient, "origin", "peer");
+    let file = write_artifact(&source, "duplicates", "todo", "# Work\n");
+    let path = bundle_file(&source, "duplicates");
+    export(&source, &[&file], &path);
+    let mut bundle: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut note = bundle["artifacts"][0]["events"][0].clone();
+    note.as_object_mut().unwrap().remove("model");
+    let mut explicit_null = note.clone();
+    explicit_null["model"] = serde_json::Value::Null;
+    let mut extra = note.clone();
+    extra["ignored"] = true.into();
+    let mut future = note.clone();
+    future["schema"] = "journal-events/99".into();
+
+    let mut write_events = |events| {
+        bundle["artifacts"][0]["events"] = events;
+        rewrite_bundle_checksum(&mut bundle);
+        fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+    };
+    let dir = journal_dir(&recipient);
+    assert!(!dir.exists());
+    for events in [
+        serde_json::json!([note, explicit_null]),
+        serde_json::json!([note, extra]),
+        serde_json::json!([note, note]),
+        serde_json::json!([future, future]),
+        serde_json::json!([note, future, extra]),
+    ] {
+        write_events(events);
+        for dry_run in [true, false] {
+            let result = import(&recipient, &path, dry_run);
+            assert!(!result.status.success(), "{result:?}");
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                error.contains(&file) && error.contains("duplicate event"),
+                "{error}"
+            );
+            assert!(!dir.exists());
+        }
+    }
+
+    let mut other_future = future.clone();
+    other_future["payload"] = true.into();
+    write_events(serde_json::json!([future, other_future]));
+    let held = import(&recipient, &path, false);
+    assert!(held.status.success(), "{held:?}");
+    assert!(String::from_utf8_lossy(&held.stdout).contains("held back"));
+    assert!(!dir.join(&file).exists());
+    assert_eq!(receipts(&dir), 0);
+
+    let mut distinct = note.clone();
+    distinct["actor"] = "another-author".into();
+    write_events(serde_json::json!([note, distinct]));
+    let result = import(&recipient, &path, false);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(events_for(&dir, &file), [note, distinct]);
+    assert_eq!(receipts(&dir), 1);
+}
+
+#[test]
 fn a_mixed_bundle_admits_known_artifacts_and_retries_held_back_artifacts() {
     let source = Repo::new();
     let recipient = Repo::new();

@@ -2648,6 +2648,8 @@ PAIR REPLICA STORES
   all-or-nothing within each artifact: bundle integrity is validated before
   anything is written. Journal bundle checksums retain event field order and
   opaque payload tokens, excluding formatting whitespace.
+  Import refuses duplicate events within a bundle before writing anything.
+  See `arc journal import --help` for how events are compared.
   An artifact with an unsupported event is held back in full, naming the event
   kind and its journal-events schema. Artifacts that
   reference a held-back artifact are held back too, retaining the reference

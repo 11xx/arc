@@ -152,6 +152,12 @@ impl BundledArtifact {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Direction {
+    Export,
+    Import,
+}
+
 impl JournalBundle {
     /// Assemble a bundle from the artifacts an export selected, sorted so the
     /// same selection produces the same bytes.
@@ -172,7 +178,7 @@ impl JournalBundle {
             artifacts,
             attachments,
         };
-        bundle.validate()?;
+        bundle.validate(Direction::Export)?;
         Ok(bundle)
     }
 
@@ -197,7 +203,7 @@ impl JournalBundle {
                 bundle.schema
             );
         }
-        bundle.validate()?;
+        bundle.validate(Direction::Import)?;
         Ok(bundle)
     }
 
@@ -254,7 +260,7 @@ impl JournalBundle {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, direction: Direction) -> Result<()> {
         ids::validate_id_component(&self.project_id)?;
         validate_identity(&self.source_replica)?;
         if self.artifacts.is_empty() {
@@ -282,7 +288,7 @@ impl JournalBundle {
         }
         let mut known = Vec::new();
         for artifact in &self.artifacts {
-            validate_references(artifact, &files, &mut known)?;
+            validate_events(artifact, &files, &mut known, direction)?;
             validate_attachment_references(artifact, &carried_attachments)?;
         }
         crate::journal::relations::validate_bundle(&self.artifacts, &known)
@@ -324,17 +330,30 @@ fn validate_attachment_references(
 /// Every artifact reference one bundled event makes must resolve inside the
 /// bundle, so an import cannot install a record that points at a journal it
 /// does not hold.
-fn validate_references(
+fn validate_events(
     artifact: &BundledArtifact,
     files: &BTreeSet<&str>,
     known: &mut Vec<JournalEvent>,
+    direction: Direction,
 ) -> Result<()> {
+    let mut seen = BTreeSet::new();
     for event in &artifact.events {
         let Ok(event) = serde_json::from_str::<JournalEvent>(event.get()) else {
             continue;
         };
         if !event.known() {
             continue;
+        }
+        // Import compares the same bytes as the receiving physical log.
+        // Export preserves distinct encodings of historical records.
+        if matches!(direction, Direction::Import)
+            && artifact.events.len() > 1
+            && !seen.insert(serde_json::to_vec(&event)?)
+        {
+            bail!(
+                "journal bundle artifact {} carries a duplicate event",
+                artifact.file
+            );
         }
         for reference in artifact_references(&event)? {
             match reference {
