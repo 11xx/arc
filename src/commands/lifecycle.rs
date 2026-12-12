@@ -376,7 +376,7 @@ pub fn begin(
                 // A different slot can become available while begin
                 // waits for a warm. Recheck its previous holder.
                 let open_change = match open_change {
-                    Some(id) if store.state(id)?.is_closed() => None,
+                    Some(id) if !super::slots::holds_its_slot(&store.state(id)?) => None,
                     other => other,
                 };
                 Ok((cache, open_change))

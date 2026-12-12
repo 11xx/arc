@@ -19,7 +19,7 @@ fn pool(ctx: &Ctx, declaration: &slots::Declaration) -> Result<Pool> {
 /// An open change owns its slot until integration or closure releases it.
 /// This is lease authority, not an append guard: what a closed change may
 /// record is the store's append policy.
-fn holds_its_slot(change: &ChangeState) -> bool {
+pub(super) fn holds_its_slot(change: &ChangeState) -> bool {
     change.closure.is_none()
 }
 
