@@ -393,7 +393,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     journal filename, or one progress series name or filename and exact
     item ID. These selectors exclude each other, CHANGE, --change and
     --subject-only. They never select a linked change for you. For safe_read
-    artifact, use `arc journal show FILE`. For item use `arc progress SERIES`.
+    artifact, use `arc journal show FILE`. For an item use `arc progress <series>`.
     A project without a selection offers exits for local inspection.
 
     Full startup joins only recorded links. Opening, brief and snapshot
