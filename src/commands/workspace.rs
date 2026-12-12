@@ -1806,9 +1806,19 @@ fn project_row(
     let mut dependencies = BTreeSet::new();
     let shared = shared_registry.map(|registry| (registry, project.slug.as_str()));
 
-    // The journal and the fork inventory read nothing of the ledger, so they
-    // are read beside it.
-    let ((queues, changes), (open_queue, forks, library, progress, milestones)) =
+    // Inventory, fork history and inbox all consult change states. Publish
+    // the whole ledger read before their per-change reads can race it.
+    let queues = match &project.ledger {
+        Some(root) => ledger_queues(root, anchor, journal.ranges).unwrap_or_else(|error| {
+            failures.push(ComponentFailure {
+                component: "ledger",
+                reason: format!("{error:#}"),
+            });
+            LedgerQueues::default()
+        }),
+        None => LedgerQueues::default(),
+    };
+    let (changes, (open_queue, forks, library, progress, milestones)) =
         std::thread::scope(|scope| {
             let beside = scope.spawn(|| {
                 (
@@ -1836,46 +1846,33 @@ fn project_row(
                     }),
                 )
             });
-            let ledger = match &project.ledger {
-                Some(root) => {
-                    let queues = match ledger_queues(root, anchor, journal.ranges) {
-                        Ok(queues) => queues,
+            let changes = match &project.ledger {
+                Some(root) => match Store::open_at_for(root, anchor) {
+                    Ok(Some(store)) => match observe_changes(ctx, &store, anchor) {
+                        Ok(inbox) => inbox,
                         Err(error) => {
                             failures.push(ComponentFailure {
-                                component: "ledger",
-                                reason: format!("{error:#}"),
-                            });
-                            LedgerQueues::default()
-                        }
-                    };
-                    let changes = match Store::open_at_for(root, anchor) {
-                        Ok(Some(store)) => match observe_changes(ctx, &store, anchor) {
-                            Ok(inbox) => inbox,
-                            Err(error) => {
-                                failures.push(ComponentFailure {
-                                    component: "changes",
-                                    reason: format!("{error:#}"),
-                                });
-                                crate::inbox::Inbox::new(None)
-                            }
-                        },
-                        Ok(None) => crate::inbox::Inbox::new(None),
-                        Err(error) => {
-                            failures.push(ComponentFailure {
-                                component: "ledger",
+                                component: "changes",
                                 reason: format!("{error:#}"),
                             });
                             crate::inbox::Inbox::new(None)
                         }
-                    };
-                    (queues, changes)
-                }
-                None => (LedgerQueues::default(), crate::inbox::Inbox::new(None)),
+                    },
+                    Ok(None) => crate::inbox::Inbox::new(None),
+                    Err(error) => {
+                        failures.push(ComponentFailure {
+                            component: "ledger",
+                            reason: format!("{error:#}"),
+                        });
+                        crate::inbox::Inbox::new(None)
+                    }
+                },
+                None => crate::inbox::Inbox::new(None),
             };
             let beside = beside
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            (ledger, beside)
+            (changes, beside)
         });
 
     let mut open_queue = match open_queue {

@@ -1261,6 +1261,22 @@ fn restack_advise_prints_rebase_for_dependent_and_writes_nothing() {
     let _ = base;
 }
 
+/// Journal inventory and the inbox consult the same ledger as the queues.
+/// Concurrent first reads must not reduce every change twice.
+#[test]
+fn workspace_inventory_and_queues_share_one_reduction_per_change() {
+    let repo = Repo::new();
+    for index in 0..4 {
+        begin_without_checkout(&repo, &format!("shared-{index}"), &[]);
+    }
+    for view in ["backlog", "report"] {
+        let (record, _, code) =
+            super::landing_reads::traced(&repo, &repo.root, &["workspace", view, "--json"]);
+        assert_eq!(code, Some(0));
+        assert_eq!(record["counts"]["changes_reduced"], 4, "{record}");
+    }
+}
+
 /// Two target names for the same revision need one count, and all reachable
 /// heads share a single path batch. Report consumes neither movement field.
 #[test]
