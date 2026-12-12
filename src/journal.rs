@@ -1043,6 +1043,8 @@ pub enum JournalCmd {
     /// items are stale after the threshold of recorded inactivity; active
     /// claims and evidence suppress staleness, and a pinned item is never stale. Plain reads record no activity.
     /// Records no events; ledger reads do not require a parseable append policy.
+    /// Ledger discovery or access errors prevent reporting fates and counts.
+    /// The operator journal and projects outside Git can report journal evidence alone.
     /// Recorded models that are missing, placeholders or session ids print as
     /// model not recorded, qualified by the harness when it is established.
     /// JSON sessions retain raw models with model_recorded: false when no model
@@ -8070,6 +8072,45 @@ pub(crate) fn filed_report(
     filed_report_in(&dir, &project, session, stale_days)
 }
 
+fn filed_store(dir: &Path, project: &Path) -> Result<Option<Store>> {
+    if is_global_dir(dir)? {
+        return Ok(None);
+    }
+    match Store::resolve_root(project) {
+        Ok(root) => Store::open_at(&root),
+        Err(error) if error.is::<gitio::OutsideRepository>() => {
+            // Git can give the same answer when HEAD or the administrative
+            // directory is inaccessible. Only markers within Git's discovery
+            // scope contradict an explicit non-repository answer.
+            let limits = std::env::var_os("GIT_CEILING_DIRECTORIES").unwrap_or_default();
+            let ceilings: Vec<_> = std::env::split_paths(&limits)
+                .filter(|path| path.is_absolute())
+                .map(|path| config::resolved(&path))
+                .collect();
+            for ancestor in project.ancestors() {
+                if ancestor != project && ceilings.iter().any(|limit| limit == ancestor) {
+                    break;
+                }
+                let marker = ancestor.join(".git");
+                match marker.symlink_metadata() {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("cannot inspect {}", marker.display()))
+                    }
+                    Ok(_) => {
+                        return Err(error).with_context(|| {
+                            format!("cannot resolve Git metadata at {}", marker.display())
+                        })
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn filed_report_in(
     dir: &Path,
     project: &Path,
@@ -8079,13 +8120,11 @@ pub(crate) fn filed_report_in(
     let events = read_events(dir)?;
     let index = FileIndex::new(&events);
     let pinned = pins::pinned_files(&events);
-    let changes = match Store::resolve_root(project) {
-        Ok(root) => Store::open_at(&root)?
-            .map(|store| store.readable_states_shared())
-            .transpose()?
-            .unwrap_or_default(),
-        Err(_) => Default::default(),
-    };
+    let changes = filed_store(dir, project)
+        .with_context(|| format!("cannot discover filing ledger for {}", project.display()))?
+        .map(|store| store.readable_states_shared())
+        .transpose()?
+        .unwrap_or_default();
     let now = Utc::now();
     let mut groups: std::collections::BTreeMap<(Option<String>, Option<String>), FiledSession> =
         std::collections::BTreeMap::new();

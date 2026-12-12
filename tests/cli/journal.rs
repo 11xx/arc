@@ -15225,6 +15225,131 @@ fn global_sandbox_flag_selects_contained_journal() {
 }
 
 #[test]
+fn filed_requires_ledger_discovery_for_legacy_pickups_and_rollups() {
+    let repo = Repo::new();
+    let file = filed_artifact(&repo, "todo", "pickup", "work\n");
+    let tree = repo.home.join("linked");
+    repo.arc(&repo.root)
+        .args(["begin", "pickup", "--from-journal", &file, "--worktree"])
+        .arg(&tree)
+        .assert()
+        .success();
+    let dir = journal_dir(&repo);
+    let args = ["journal", "filed", "--json"];
+    let healthy = json_stdout(repo.arc(&tree).args(args));
+    let item = &healthy["sessions"][0]["items"][0];
+    assert_eq!(item["file"], file);
+    assert_eq!(item["fate"], "taken");
+    assert_eq!(item["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(healthy["counts"]["taken"], 1);
+    assert_eq!(healthy["counts"]["superseded"], 0);
+    assert_eq!(healthy["stale_count"], 0);
+
+    // A legacy consumption names the change only in its note.
+    let mut events = journal_events(&dir);
+    for event in &mut events {
+        event.as_object_mut().unwrap().remove("promotion");
+    }
+    let log = dir.join("events.jsonl");
+    let legacy = events.iter().map(|e| format!("{e}\n")).collect::<String>();
+    fs::write(&log, &legacy).unwrap();
+    assert_eq!(json_stdout(repo.arc(&dir).args(args)), healthy);
+
+    let config = repo.root.join(".git/config");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{original}\n[broken\n")).unwrap();
+    for flags in [&args[..], &args[..2]] {
+        repo.arc(&tree)
+            .env("ARC_JOURNAL_DIR", &dir)
+            .args(flags)
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicates::str::contains("bad config"));
+    }
+
+    let observer = Repo::new();
+    let explicit = json_stdout(
+        repo.arc(&observer.root)
+            .env("ARC_JOURNAL_DIR", &dir)
+            .env("ARC_DATA_DIR", repo.root.join(".git/arc"))
+            .args(args),
+    );
+    assert_eq!(explicit, healthy);
+
+    // Catchup can still read its own scope when the journal's anchor fails.
+    let catchup = json_stdout(
+        repo.arc(&observer.root)
+            .env("ARC_JOURNAL_DIR", &dir)
+            .args(["catchup", "--json"]),
+    );
+    let workspace = json_stdout(
+        repo.arc(&observer.root)
+            .args(["workspace", "inbox", "--json"]),
+    );
+    for row in [&catchup, &workspace["repos"][0]] {
+        assert_eq!(
+            row.get("stale_filed_count"),
+            Some(&serde_json::Value::Null),
+            "{row}"
+        );
+        assert!(
+            row["filed_error"].as_str().unwrap().contains("bad config"),
+            "{row}"
+        );
+    }
+    fs::write(config, original).unwrap();
+    assert_eq!(json_stdout(repo.arc(&tree).args(args)), healthy);
+    assert_eq!(fs::read_to_string(log).unwrap(), legacy);
+}
+
+#[test]
+fn filed_distinguishes_missing_git_metadata_from_a_plain_or_global_journal() {
+    let repo = Repo::new();
+    // A bound directory can sit below an unrelated repository excluded by Git.
+    let ceiling = repo.root.join("ceiling");
+    let plain = ceiling.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    repo.arc(&plain)
+        .env("GIT_CEILING_DIRECTORIES", &ceiling)
+        .args(["journal", "bind"])
+        .assert()
+        .success();
+    let scopes = [(&plain, &[][..]), (&repo.root, &["--global"][..])];
+    for (cwd, scope) in scopes {
+        repo.arc(cwd)
+            .env("GIT_CEILING_DIRECTORIES", &ceiling)
+            .arg("journal")
+            .args(scope)
+            .args(["todo", "waiting", "--title", "Waiting"])
+            .assert()
+            .success();
+    }
+    filed_artifact(&repo, "todo", "project", "work\n");
+    let dir = journal_dir(&repo);
+    // Git reports "not a git repository" even with a damaged checkout.
+    fs::remove_file(repo.root.join(".git/HEAD")).unwrap();
+    repo.arc(&repo.root)
+        .env("ARC_JOURNAL_DIR", &dir)
+        .args(["journal", "filed", "--json"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicates::str::contains(".git"));
+    for (cwd, scope) in scopes {
+        let report = json_stdout(
+            repo.arc(cwd)
+                .env("GIT_CEILING_DIRECTORIES", &ceiling)
+                .arg("journal")
+                .args(scope)
+                .args(["filed", "--json"]),
+        );
+        assert_eq!(report["counts"]["open"], 1, "{report}");
+        assert_eq!(report["stale_count"], 0);
+    }
+}
+
+#[test]
 fn filed_groups_origins_and_tracks_fates_and_recorded_inactivity() {
     let repo = Repo::new();
     let open = filed_artifact(&repo, "todo", "waiting", "work\n");

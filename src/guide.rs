@@ -404,7 +404,9 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          record no activity.
                          JSON includes fate counts for mining and renderers,
                          and each item's count of evidence blocks.
-                         Catchup and workspace inbox surface the same stale count.
+                         Ledger discovery or access failure stops the report.
+                         Catchup and workspace inbox surface the same stale count
+                         or report its unavailability with the cause.
   arc catchup            Text warns when the build commit differs from HEAD
                          in an arc-ledger checkout: older for an ancestor,
                          differs otherwise, and dirty if built with tracked

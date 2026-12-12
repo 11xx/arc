@@ -42,12 +42,10 @@ fn ask_git_repository(anchor: &Path) -> Result<bool> {
     if output.status.success() {
         return Ok(true);
     }
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    if output.status.code() == Some(128)
-        && diagnostic.starts_with("fatal: not a git repository (or any")
-    {
+    if crate::gitio::reports_no_repository(&output) {
         return Ok(false);
     }
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
     anyhow::bail!(
         "cannot inspect Git repository at {}: {}",
         anchor.display(),

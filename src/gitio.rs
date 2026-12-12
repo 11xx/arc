@@ -275,7 +275,24 @@ fn join_before_deadline<T>(
 /// project commands. Canonical checkout and administrative paths scope the answer.
 pub fn common_dir(cwd: &Path) -> Result<PathBuf> {
     let absolute = answers::text(cwd, &["common_dir"], true, || {
-        let raw = PathBuf::from(git(cwd, &["rev-parse", "--git-common-dir"])?);
+        let output = command_output(
+            git_command()
+                .args(["rev-parse", "--git-common-dir"])
+                .env("LC_ALL", "C")
+                .current_dir(cwd),
+        )
+        .with_context(|| format!("failed to run git in {}", cwd.display()))?;
+        if !output.status.success() {
+            let message = format!(
+                "git rev-parse --git-common-dir failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            if reports_no_repository(&output) {
+                return Err(anyhow::Error::msg(OutsideRepository(message)));
+            }
+            bail!(message);
+        }
+        let raw = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end());
         let path = if raw.is_absolute() {
             raw
         } else {
@@ -288,6 +305,24 @@ pub fn common_dir(cwd: &Path) -> Result<PathBuf> {
             .into_owned())
     })?;
     Ok(PathBuf::from(absolute))
+}
+
+/// Only Git's explicit discovery miss in the C locale establishes absence.
+/// A broken gitfile can also produce "not a git repository: <path>".
+pub(crate) fn reports_no_repository(output: &Output) -> bool {
+    output.status.code() == Some(128)
+        && output
+            .stderr
+            .starts_with(b"fatal: not a git repository (or any")
+}
+
+#[derive(Debug)]
+pub(crate) struct OutsideRepository(String);
+
+impl std::fmt::Display for OutsideRepository {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
