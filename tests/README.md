@@ -153,3 +153,95 @@ and safe temporary directories are implicit writable roots. `arc guide gate-conf
 the enforcement and its limits. Confinement tests put decoys beneath build
 output, outside automatic temporary roots, and print a skip reason when the
 host lacks Landlock ABI 3.
+
+## Offline startup measurements
+
+Run `python3 -B tests/startup_bench_test.py` for the driver controls.
+The measurement driver needs Linux, Python 3.11+, Bubblewrap, Git with
+Trace2 and `for-each-repo`, Bash and awk. It expects a merged `/usr`
+layout with Python and Bubblewrap in `/usr/bin`. Use trusted release
+executables. It pins private copies by SHA-256, constructs one synthetic
+fixture with the base executable and restores it at identical paths before
+each side. Bubblewrap isolates processes and networking and exposes the
+system tools read-only, the driver, the two binaries and disposable storage.
+Each run has its own HOME, XDG roots, Git identity and unavailable acting
+recording. The default exercises ordinary discovery. Add `--sandbox` to
+exercise Arc's serialized sandbox discovery separately.
+
+Use fresh output names outside Git. Set `BASE` and `CANDIDATE` to the
+executables under comparison. Omitting `--candidate` compares independent
+copies of the same executable. No command installs software or starts a
+resident service.
+
+```bash
+set -eu
+root="${XDG_CACHE_HOME:-$HOME/.cache}/arc/startup"
+mkdir -p "$root"
+run=$(mktemp -d "$root/run.XXXXXXXX")
+bench=(python3 -B tests/startup_bench.py --base "$BASE" --scratch "$run")
+"${bench[@]}" --controls --output "$run/controls.jsonl"
+"${bench[@]}" --warmups 1 --pairs 2 --output "$run/matched.jsonl"
+compare=("${bench[@]}" --candidate "$CANDIDATE" --warmups 5 --pairs 30)
+"${compare[@]}" --controls --output "$run/both-controls.jsonl"
+"${compare[@]}" --output "$run/small.jsonl" --cells env text text0 json json0 \
+  explicit inferred chain chain0 startup backlog report
+"${compare[@]}" --output "$run/ledger.jsonl" --changes 800
+"${compare[@]}" --output "$run/open.jsonl" --worktrees 32
+"${compare[@]}" --output "$run/discovery.jsonl" --recordings 5030 --relevant 375
+"${compare[@]}" --output "$run/workspace.jsonl" --projects 65 --cells backlog report
+"${compare[@]}" --output "$run/journal.jsonl" --todos 4
+"${compare[@]}" --output "$run/intake.jsonl" --intake-ms 250
+```
+
+One worktree holds uncommitted edits over its snapshot. Each open change
+has a brief. `--changes` counts all changes including the open worktrees,
+with the balance abandoned. Extra projects each have one journal item.
+The intake is a deterministic local count. `--controls` uses one and four
+open changes without briefs to isolate the Git batch from brief drift.
+Text and JSON must add only three Git status children and zero direct
+launches. The negative control repeats one checkout inside the batch and
+suppresses its extra output. It must add exactly one status child while
+leaving direct counts and the answer unchanged.
+
+`chain` measures env, text catchup and inferred JSON resume together.
+`chain0` uses JSON catchup with zero sessions and explicit JSON resume.
+The suffix `0` disables session discovery. Only validated fixture identity
+exports pass to the next step. `startup` reads inferred
+`resume --startup --json`. An unsupported option has no timing. A candidate
+alone supporting startup gets a separate unpaired summary. Other command
+errors, partial responses, missing traces and different answers invalidate
+the affected observation. Loss of support fails the comparison.
+
+Read the JSON lines through the final `end` record. Missing termination
+means an incomplete run. Trace records come from separate fresh reads,
+with Arc phase and child counters and Git process counts including
+descendants. Phase times can overlap. Unique ranges count full object ID
+pairs visible in Git arguments. Output comparison preserves diagnostics,
+normalizing build identity, report observation times, displayed free space
+and elapsed journal item age. Trace2 arguments and response bodies stay
+out of the result file.
+
+The first untraced pair is separate from warmups and measured pairs.
+Every sample starts a new process after fixture restoration. Filesystem
+caches are uncontrolled. Pair order alternates. Primary runs use at least
+five warmups and 30 measured pairs. Summaries use complete observations,
+median, nearest-rank p95 and maximum. Inspect failures and valid pair
+counts before comparing. Use `--load idle` or `--load contended` only for
+known conditions. The default is uncertain. Host load is recorded for
+each sample. There is no wall-time gate.
+
+- `restore_ms` and fixture preparation are outside the measurement.
+  `first_byte_ms` records stdout arrival. `action_ms` requires a decoded
+  response with the expected selection, checkout, head, ownership,
+  blocker and next action. A later error invalidates it. Inventory alone
+  has no action time. `wall_ms` covers process completion and pipe drain,
+  and `usable_ms` includes final validation. Chains include intervening
+  validation and process launches.
+- `cpu_ms` and `peak_kib` use Linux wait4 accounting, including waited
+  children for CPU and the largest individual peak for RSS. `rchar`
+  and `read_bytes` come from procfs before reaping and distinguish bytes
+  returned by reads from storage I/O. Output byte counts cover both streams.
+- The run header lists unsupported dimensions. Settled watch memory,
+  concurrent starts, journal-only and independent event scaling, selected
+  groups, cold disk, installation, restart and host delivery need separate
+  evidence. CLI timings cover only the pinned executables in the fixture.
