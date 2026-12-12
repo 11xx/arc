@@ -249,14 +249,14 @@ pub(crate) fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 Some(debt.declared_at),
                 &state.change_id,
             );
-            owed.push((key, state, debt));
+            owed.push((key, state, debt, rank, kind));
         }
     }
     owed.sort_by_key(|(key, ..)| *key);
     let mut selected = Vec::new();
     let mut items = Vec::new();
     let mut unresolved = Vec::new();
-    for ((rank, kind, ..), state, debt) in owed {
+    for (_, state, debt, rank, kind) in owed {
         let origins = Origins::of(state, debt);
         match origins.matches(&args) {
             Some(false) => continue,
