@@ -1688,3 +1688,450 @@ fn resolve_batch_checks_each_role_and_deferral_and_preserves_local_evidence() {
         "isolated fixture"
     );
 }
+
+pub(super) fn guarded_change() -> (Repo, std::path::PathBuf, String) {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    repo.commit(
+        &repo.root,
+        ".arc/policy.toml",
+        "[policy]\nscope_growth_advisory_factor = 2.0\nscope_growth_advisory_lines = 10\n",
+        "test: declare growth policy",
+    );
+    let id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "guarded",
+        "--review-rounds",
+        "1",
+    ])));
+    let work = repo.home.join(".worktrees/repo-guarded");
+    stdout(
+        repo.arc(&work)
+            .args(["brief", &id, "--body-file", "-"])
+            .write_stdin("CANARY"),
+    );
+    repo.commit(&work, "work", "one\n", "test: first");
+    stdout(repo.arc(&work).arg("snapshot"));
+    stdout(
+        repo.arc(&work)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &id,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"CANARY","severity":"major","blocking":true}]"#),
+    );
+    repo.commit(&work, "work", &"two\n".repeat(40), "test: grow");
+    stdout(repo.arc(&work).arg("snapshot"));
+    (repo, work, id)
+}
+
+#[test]
+fn guard_decisions_bind_independently_and_preserve_authority() {
+    let (repo, work, id) = guarded_change();
+    let before = json_stdout(repo.arc(&work).args(["status", &id]));
+    assert_eq!(before["next_action"], "triage_round_limit");
+    let guards = &before["review_guards"];
+    assert_eq!(guards["round_limit"]["state"], "pending");
+    assert_eq!(guards["scope_growth"]["state"], "pending");
+    let rationale = keep_rationale(&repo, &work, &id);
+    let token = guards["scope_growth"]["token"].as_str().unwrap();
+    let decide = |basis: &str| {
+        let mut cmd = repo.arc(&work);
+        cmd.args([
+            "guard-decision",
+            &id,
+            "scope-growth",
+            "narrow-repair",
+            "--basis",
+            basis,
+            "--rationale-event",
+            &rationale,
+        ]);
+        cmd
+    };
+    for role in ["implementer", "reviewer"] {
+        decide(token)
+            .env("ARC_ROLE", role)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("requires lead"));
+    }
+    decide(guards["round_limit"]["token"].as_str().unwrap())
+        .assert()
+        .failure();
+    decide(&token[..8]).assert().failure();
+    let mut command = decide(token);
+    let output = stdout(command.env("ARC_ACTOR", "first-lead"));
+    let event = output.trim().strip_prefix("event: ").unwrap();
+    decide(token).assert().failure();
+
+    let next = |args: &[&str]| {
+        json_stdout(
+            repo.arc(&work)
+                .env("ARC_HARNESS", "second")
+                .env("ARC_SESSION", "session-b")
+                .env("ARC_ACTOR", "new-lead")
+                .args(args),
+        )
+    };
+    let after = next(&["status", &id]);
+    let choices = &after["review_guards"];
+    assert_eq!(choices["round_limit"], guards["round_limit"]);
+    assert_eq!(choices["scope_growth"]["actor"], "first-lead");
+    assert_eq!(choices["scope_growth"]["state"], "decided");
+    assert_eq!(
+        choices["scope_growth"]["prerequisite"],
+        "verify-narrower-repair"
+    );
+    assert_eq!(choices["history"][0]["rationale_event"], rationale);
+    assert_eq!(choices["history"][0]["basis"], guards["basis"]);
+    assert_eq!(choices["history"][0]["standing"], "current");
+    assert_eq!(
+        choices["history"][0]["performed_by_events"],
+        serde_json::json!([])
+    );
+    for key in [
+        "next_action",
+        "review_options",
+        "has_valid_approval",
+        "ready_to_integrate",
+        "integrate_ready",
+        "blockers",
+        "approval_waived_by_debt",
+        "verdict",
+        "findings",
+        "open_blocking_findings",
+        "reviewed_with_findings",
+        "debt",
+        "debt_outstanding",
+        "review_rounds",
+        "review_rounds_completed",
+    ] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
+    assert_eq!(
+        next(&["resume", &id, "--json"])["status"]["review_guards"],
+        *choices
+    );
+    assert_eq!(next(&["show", &id, "--json"])["review_guards"], *choices);
+    assert_eq!(
+        next(&["inbox", "--json"])["needs-review"][0]["review_guards"],
+        *choices
+    );
+    for args in [
+        vec!["resume", "--startup", "--json"],
+        vec!["resume", "--startup", "--subject-only", &id, "--json"],
+    ] {
+        let view = next(&args);
+        assert_eq!(view["guards"]["round_decision"]["state"], "pending");
+        assert_eq!(view["guards"]["growth_decision"]["event"], event);
+        assert_eq!(view["guards"]["growth_decision"]["action"], "narrow-repair");
+        assert!(!view.to_string().contains("CANARY"));
+        assert!(!view.to_string().contains("first-lead"));
+        let text = stdout(repo.arc(&work).args(&args[..args.len() - 1]));
+        assert!(text.len() <= 8192 && !text.contains("CANARY") && text.contains("narrow-repair"));
+    }
+    stdout(
+        repo.arc(&work)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &id,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"new refusal","severity":"major","blocking":true}]"#),
+    );
+    let fresh = next(&["status", &id]);
+    assert_eq!(
+        fresh["review_guards"]["history"][0]["standing"],
+        "invalidated"
+    );
+    assert_eq!(fresh["review_guards"]["scope_growth"]["state"], "pending");
+    assert_eq!(fresh["review_guards"]["round_limit"]["state"], "pending");
+    assert_eq!(fresh["next_action"], "triage_round_limit");
+    decide(token).assert().failure();
+    for verb in ["show", "status"] {
+        assert_eq!(
+            next(&[verb, &id, "--json", "--at", event])["review_guards"],
+            *choices
+        );
+    }
+}
+
+pub(super) fn keep_rationale(repo: &Repo, work: &Path, id: &str) -> String {
+    stdout(repo.arc(work).args([
+        "keep",
+        id,
+        "--kind",
+        "constraint",
+        "--body",
+        "RATIONALE_CANARY",
+    ]))
+    .split_whitespace()
+    .last()
+    .unwrap()
+    .to_string()
+}
+
+#[test]
+fn guard_decisions_reject_replaced_scope_limit_snapshot_and_policy() {
+    let (repo, work, id) = guarded_change();
+    let rationale = keep_rationale(&repo, &work, &id);
+    let status = || json_stdout(repo.arc(&work).args(["status", &id]));
+    let mut previous = status();
+    for kind in ["limit", "policy", "snapshot", "brief"] {
+        let token = previous["review_guards"]["scope_growth"]["token"]
+            .as_str()
+            .unwrap();
+        let decide = || {
+            let mut cmd = repo.arc(&work);
+            cmd.args([
+                "guard-decision",
+                &id,
+                "scope-growth",
+                "revise-scope",
+                "--basis",
+                token,
+                "--rationale-event",
+                &rationale,
+            ]);
+            cmd
+        };
+        decide().assert().success();
+        match kind {
+            "limit" => {
+                stdout(repo.arc(&work).args(["review-rounds", &id, "1"]));
+            }
+            "policy" => repo.declare_gates_locally("[policy]\nscope_growth_advisory_lines=9\n"),
+            "snapshot" => {
+                repo.commit(&work, "work", &"three\n".repeat(40), "fix: equal footprint");
+                stdout(repo.arc(&work).arg("snapshot"));
+            }
+            _ => {
+                let verdict = previous["review_guards"]["basis"]["verdict_event"]
+                    .as_str()
+                    .unwrap();
+                stdout(
+                    repo.arc(&work)
+                        .args([
+                            "brief",
+                            &id,
+                            "--caused-by",
+                            &format!("verdict:{verdict}"),
+                            "--body-file",
+                            "-",
+                        ])
+                        .write_stdin("Scope revision"),
+                );
+            }
+        }
+        decide().assert().failure();
+        let current = status();
+        let guards = &current["review_guards"];
+        assert_eq!(
+            guards["scope_growth"]["state"], "pending",
+            "{kind}: {guards}"
+        );
+        assert_ne!(guards["scope_growth"]["token"], token);
+        let last = guards["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["standing"], "invalidated");
+        if kind == "brief" {
+            assert!(guards["history"].as_array().unwrap()[..3]
+                .iter()
+                .all(|h| h["performed_by_events"] == serde_json::json!([])));
+            assert_eq!(
+                last["performed_by_events"][0],
+                guards["basis"]["brief_event"]
+            );
+            assert!(last["prerequisite"].is_null());
+        }
+        previous = current;
+    }
+}
+
+#[test]
+fn guard_decisions_track_only_exact_effects_and_leave_the_other_guard_pending() {
+    let (repo, work, id) = guarded_change();
+    let home = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "follow-up"])));
+    let rationale = keep_rationale(&repo, &work, &id);
+    let status = || json_stdout(repo.arc(&work).args(["status", &id]));
+    let before = status();
+    let basis = before["review_guards"]["scope_growth"]["token"]
+        .as_str()
+        .unwrap();
+    let finding = before["findings"][0]["id"].as_str().unwrap();
+    let decide = |target: &str, reason: &str| {
+        let mut cmd = repo.arc(&work);
+        cmd.args([
+            "guard-decision",
+            &id,
+            "scope-growth",
+            "split-follow-up",
+            "--basis",
+            basis,
+            "--finding",
+            target,
+            "--home",
+            &home,
+            "--rationale-event",
+            reason,
+        ]);
+        cmd
+    };
+    decide("not-a-finding", &rationale).assert().failure();
+    decide(finding, &rationale[..8]).assert().failure();
+    decide(finding, &rationale).assert().success();
+    let intended = status();
+    assert_eq!(intended["findings"], before["findings"]);
+    assert_eq!(
+        intended["review_guards"]["scope_growth"]["prerequisite"],
+        "record-named-deferrals"
+    );
+    stdout(repo.arc(&work).args([
+        "resolve", &id, finding, "--status", "deferred", "--to", &home,
+    ]));
+    let after = status();
+    let history = &after["review_guards"]["history"][0];
+    assert_eq!(history["home"]["reference"], home);
+    assert_eq!(history["performed_by_events"].as_array().unwrap().len(), 1);
+    assert!(history["prerequisite"].is_null());
+    assert_eq!(after["review_guards"]["round_limit"]["state"], "pending");
+    assert_eq!(after["next_action"], "triage_round_limit");
+}
+
+#[test]
+fn guard_decisions_leave_debt_and_review_equal_to_an_undecided_twin() {
+    fn run(decided: bool) -> Vec<serde_json::Value> {
+        let (repo, work, id) = guarded_change();
+        let rationale = keep_rationale(&repo, &work, &id);
+        stdout(
+            repo.arc(&work)
+                .args(["debt", &id, "--reason", "independent review outstanding"]),
+        );
+        let status = || json_stdout(repo.arc(&work).args(["status", &id]));
+        let initial = status();
+        assert_eq!(initial["debt"]["reason"], "independent review outstanding");
+        if decided {
+            for (guard, key) in [
+                ("scope-growth", "scope_growth"),
+                ("round-limit", "round_limit"),
+            ] {
+                let basis = initial["review_guards"][key]["token"].as_str().unwrap();
+                stdout(repo.arc(&work).args([
+                    "guard-decision",
+                    &id,
+                    guard,
+                    "further-review",
+                    "--basis",
+                    basis,
+                    "--rationale-event",
+                    &rationale,
+                ]));
+            }
+            let view = json_stdout(repo.arc(&work).args(["resume", "--startup", "--json"]));
+            assert_eq!(view["guards"]["decision"], "lead-decided");
+        }
+        let capture = || {
+            let report = status();
+            let mut row = serde_json::json!({});
+            for field in [
+                "ready_to_integrate",
+                "blockers",
+                "review_rounds_completed",
+                "has_valid_approval",
+                "approval_waived_by_debt",
+                "debt_outstanding",
+                "debt_standing",
+                "next_action",
+                "review_options",
+            ] {
+                row[field] = report[field].clone();
+            }
+            row["reason"] = report["debt"]["reason"].clone();
+            row["verdict"] = report["verdict"]["verdict"].clone();
+            row["findings"] = serde_json::json!(report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| &f["status"])
+                .collect::<Vec<_>>());
+            row
+        };
+        let before = capture();
+        stdout(
+            repo.arc(&work)
+                .env("ARC_ACTOR", "reviewer")
+                .args([
+                    "review",
+                    &id,
+                    "--verdict",
+                    "changes-requested",
+                    "--cause",
+                    "executor",
+                    "--findings-json",
+                    "-",
+                ])
+                .write_stdin(r#"[{"summary":"new refusal","severity":"major","blocking":true}]"#),
+        );
+        let after = capture();
+        if decided {
+            let current = status();
+            for history in current["review_guards"]["history"].as_array().unwrap() {
+                assert_eq!(history["standing"], "invalidated");
+                assert_eq!(
+                    history["performed_by_events"][0],
+                    current["review_guards"]["basis"]["verdict_event"]
+                );
+            }
+        }
+        vec![before, after]
+    }
+    assert_eq!(run(true), run(false));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn guard_decisions_recheck_the_threshold_after_waiting_for_the_transition_lock() {
+    let (repo, work, id) = guarded_change();
+    let rationale = keep_rationale(&repo, &work, &id);
+    let status = json_stdout(repo.arc(&work).args(["status", &id]));
+    let token = status["review_guards"]["scope_growth"]["token"]
+        .as_str()
+        .unwrap();
+    let before = event_count(&repo, &id);
+    let lock = hold_transition_lock(&repo, &id);
+    let mut child = spawn_arc_paused_on_lock(
+        &repo,
+        &work,
+        &[
+            "guard-decision",
+            &id,
+            "scope-growth",
+            "narrow-repair",
+            "--basis",
+            token,
+            "--rationale-event",
+            &rationale,
+        ],
+        &id,
+        &[],
+    );
+    repo.declare_gates_locally("[policy]\nscope_growth_advisory_lines=9\n");
+    drop(lock);
+    release_lock_wait(&mut child);
+    assert!(!wait_for_exit(&mut child).success());
+    assert!(child_stderr(&mut child).contains("stale"));
+    assert_eq!(event_count(&repo, &id), before);
+}

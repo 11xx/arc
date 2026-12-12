@@ -2079,6 +2079,9 @@ pub enum Payload {
         note: Option<String>,
         debt_event_id: String,
     },
+    GuardDecisionRecorded {
+        decision: Box<crate::review_guards::Decision>,
+    },
     /// One-off mid-change override of the effective review-round limit for this
     /// change, recorded without modifying repository configuration.
     #[serde(rename = "review-rounds-set")]
@@ -3696,6 +3699,7 @@ pub fn append_permission(payload: &Payload) -> AppendPermission {
     match payload {
         Payload::ChangeCheckoutBound { .. }
         | Payload::MetadataUpdated { .. }
+        | Payload::GuardDecisionRecorded { .. }
         | Payload::ReviewRoundsSet { .. }
         | Payload::BriefRecorded { .. }
         | Payload::ChangeRolesAsserted { .. }

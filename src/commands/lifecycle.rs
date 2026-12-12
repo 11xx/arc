@@ -875,6 +875,46 @@ pub fn iterating(ctx: &Ctx, reference: &str, off: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn guard_decision(ctx: &Ctx, args: crate::review_guards::Args) -> Result<()> {
+    let store = ctx.store()?;
+    let (id, _transition, state) = locked_state(&store, &args.change)?;
+    let home = args
+        .home
+        .as_deref()
+        .map(|target| review::finding_home(ctx, &store, &id, target))
+        .transpose()?;
+    let report = ctx.report(&store, &state)?;
+    let guards = report
+        .review_guards
+        .context("no review guards on this change")?;
+    let entry = guards
+        .entry(args.guard)
+        .context("review guard is inactive")?;
+    anyhow::ensure!(
+        entry.token.as_deref() == Some(args.basis.as_str()),
+        "stale, ambiguous or already decided guard basis; inspect status --get review_guards"
+    );
+    let decision = crate::review_guards::Decision {
+        guard: args.guard,
+        basis: guards.basis,
+        rationale_event: args.rationale_event,
+        action: args.action,
+        findings: args.finding,
+        home,
+    };
+    let payload = Payload::GuardDecisionRecorded {
+        decision: Box::new(decision),
+    };
+    ensure_append_allowed(&state, &payload)?;
+    let mut event = ctx.event(&store, &id, payload)?;
+    if let Payload::GuardDecisionRecorded { decision } = &event.payload {
+        crate::review_guards::Record::replay(&state, &event, decision)?;
+    }
+    store.append_local_event(&mut event)?;
+    println!("event: {}", event.event_id);
+    Ok(())
+}
+
 /// Record a one-off mid-change review-round limit (`N` or `unlimited`) on an
 /// open change without modifying repository policy files.
 pub fn set_review_rounds(
@@ -2275,6 +2315,9 @@ fn show(
         } {
             Ok(report) => {
                 value["gate_status"] = serde_json::to_value(&report.gates)?;
+                if let Some(guards) = &report.review_guards {
+                    value["review_guards"] = serde_json::to_value(guards)?;
+                }
                 value["probe_status"] = serde_json::to_value(&report.probes)?;
                 if let Some(siblings) = &report.siblings {
                     value["siblings"] = serde_json::to_value(siblings)?;
@@ -2409,6 +2452,9 @@ fn show_tagged(ctx: &Ctx, tags: Vec<String>, json: bool) -> Result<()> {
                 match ctx.report(&store, state) {
                     Ok(report) => {
                         value["gate_status"] = serde_json::to_value(&report.gates)?;
+                        if let Some(guards) = &report.review_guards {
+                            value["review_guards"] = serde_json::to_value(guards)?;
+                        }
                         value["probe_status"] = serde_json::to_value(&report.probes)?;
                         if let Some(siblings) = &report.siblings {
                             value["siblings"] = serde_json::to_value(siblings)?;

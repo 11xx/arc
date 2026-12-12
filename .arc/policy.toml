@@ -32,6 +32,7 @@ paths = [
   # Replay and store format: a defect corrupts an append-only history silently.
   "src/store.rs",
   "src/replica.rs",
+  "src/review_guards.rs",
   "src/state.rs",
   "src/model.rs",
   "src/forge_observation.rs",

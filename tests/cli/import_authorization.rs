@@ -2684,3 +2684,67 @@ fn final_round_max_lines_bounds_repair_and_requires_waiver_to_raise() {
         assert_eq!(report["final_round_max_lines"], 50, "{id}: {report}");
     }
 }
+
+#[test]
+fn imported_guard_decisions_are_history_even_with_review_and_waiver_authority() {
+    let (source, work, id) = super::review::guarded_change();
+    let rationale = super::review::keep_rationale(&source, &work, &id);
+    let before = json_stdout(source.arc(&work).args(["status", &id]));
+    let token = before["review_guards"]["scope_growth"]["token"]
+        .as_str()
+        .unwrap();
+    stdout(source.arc(&work).args([
+        "guard-decision",
+        &id,
+        "scope-growth",
+        "narrow-repair",
+        "--basis",
+        token,
+        "--rationale-event",
+        &rationale,
+    ]));
+    let path = source.home.join("decisions.json");
+    stdout(
+        source
+            .arc(&work)
+            .args(["export", &id, "--output", path.to_str().unwrap()]),
+    );
+    let mut bundle: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let receiver = Repo::new();
+    deliver_git_objects(&source, &receiver);
+    bind_branch(&receiver, &source, &bundle);
+    enroll(
+        &receiver,
+        &bundle,
+        &["facts", "review-authority", "waiver"],
+        &["tester", "reviewer"],
+        true,
+    );
+    let mut conflicting = bundle["events"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(conflicting["event_type"], "guard-decision-recorded");
+    conflicting["event_id"] = serde_json::json!("7ZZZZZZZZZZZZZZZZZZZZZZZZZ");
+    conflicting["decision"]["action"] = serde_json::json!("revise-scope");
+    let mut malformed = conflicting.clone();
+    malformed["decision"]["rationale_event"] = serde_json::json!("not-kept");
+    bundle["events"].as_array_mut().unwrap().push(malformed);
+    write_bundle(&path, &mut bundle);
+    received(&receiver, &path, true)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("guard decision"));
+    *bundle["events"].as_array_mut().unwrap().last_mut().unwrap() = conflicting;
+    write_bundle(&path, &mut bundle);
+    received(&receiver, &path, false).assert().success();
+    let view = status(&receiver, &bundle);
+    let guards = &view["review_guards"];
+    assert_eq!(guards["scope_growth"]["state"], "pending", "{guards}");
+    assert_eq!(guards["round_limit"]["state"], "pending");
+    assert_eq!(guards["history"].as_array().unwrap().len(), 2);
+    assert!(guards["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|h| h["standing"] == "imported-history"));
+    assert_eq!(guards["scope_growth"]["conflicting_history"], true);
+    assert_eq!(view["has_valid_approval"], false);
+}

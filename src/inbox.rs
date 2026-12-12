@@ -119,6 +119,8 @@ pub struct JournalBacklogRow {
 /// One change's line within an inbox bucket.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct InboxRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_guards: Option<crate::review_guards::Report>,
     pub change_id: String,
     pub title: String,
     pub priority: i32,
@@ -338,6 +340,7 @@ impl Inbox {
             debt_declared_at: None,
             reason: None,
             review_options: report.review_options.clone(),
+            review_guards: report.review_guards.clone(),
             scope_expanded,
         };
         let claim_row = |claim: &ClaimStatus| {
@@ -366,6 +369,7 @@ impl Inbox {
                 debt_declared_at: None,
                 reason: None,
                 review_options: Vec::new(),
+                review_guards: report.review_guards.clone(),
                 scope_expanded,
             }
         };
@@ -512,6 +516,7 @@ impl Inbox {
             debt_declared_at: debt.map(|debt| debt.declared_at),
             reason: None,
             review_options: Vec::new(),
+            review_guards: None,
             scope_expanded: false,
         });
         // Recomputed from the rows themselves rather than tallied alongside

@@ -119,8 +119,8 @@ pub use hooks::{
     uninstall as hooks_uninstall,
 };
 pub use lifecycle::{
-    begin, blocker_status_cmd, brief, is_blocked, iterating, list, metadata, query, read_metadata,
-    set_review_rounds, show_selection, status_cmd,
+    begin, blocker_status_cmd, brief, guard_decision, is_blocked, iterating, list, metadata, query,
+    read_metadata, set_review_rounds, show_selection, status_cmd,
 };
 pub(crate) use lifecycle::{print_projected, status_output};
 pub use messaging::{catchup, inbox, message, messages};
@@ -1789,6 +1789,7 @@ mod tests {
             review_rounds: None,
             review_rounds_unlimited: false,
             review_rounds_override: None,
+            guard_decisions: Vec::new(),
             final_round_max_lines: None,
             milestone_final_round_max_lines: None,
             budget_raises: Vec::new(),

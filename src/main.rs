@@ -71,6 +71,7 @@ mod retention;
 mod review_authors;
 mod review_clearance;
 mod review_context;
+mod review_guards;
 mod review_independence;
 mod review_ladder;
 mod rewrite;
@@ -1391,6 +1392,13 @@ enum Cmd {
         #[arg(long)]
         off: bool,
     },
+    /// Record a lead's intent for one active review guard
+    ///
+    /// Read review_guards from status for the exact pending token. This
+    /// lead-only decision needs a declared actor and an existing kept
+    /// rationale on the same change. It performs no action and grants no
+    /// permission. A changed basis needs a fresh decision.
+    GuardDecision(review_guards::Args),
     /// Override the review-round limit for one open change without editing config files
     ///
     /// Lead-only. A positive count sets the routing limit. It also sets the
@@ -1410,6 +1418,8 @@ enum Cmd {
     },
     /// Machine-readable status report (the versioned arc-status/27 schema).
     ///
+    /// `review_guards` gives pending tokens, decision history and evidence
+    /// after a request for changes. See `arc guide repair`.
     /// `debt_standing` is `declared` before the change integrates, `owed` after, and
     /// `discharged` once a review answers the debt; `debt_outstanding` is true only for
     /// `owed`. Forge observed and resolved head matches are separate; hosted checks apply
@@ -6507,6 +6517,9 @@ fn role_refusal(
     // Brief reads are open to every role, while writes are lead-only; the
     // handler must inspect --body-file, so Brief cannot live in this deny-list.
     if role != ExecutionRole::Lead {
+        if matches!(command, Cmd::GuardDecision(_)) {
+            return Some(("guard-decision", "lead"));
+        }
         if matches!(command, Cmd::ReviewRounds { .. }) {
             return Some(("review-rounds", "lead"));
         }
@@ -7782,6 +7795,10 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         }
         Cmd::Iterating { change, off } => {
             commands::iterating(&ctx, &change, off)?;
+            Ok(0)
+        }
+        Cmd::GuardDecision(args) => {
+            commands::guard_decision(&ctx, args)?;
             Ok(0)
         }
         Cmd::ReviewRounds {

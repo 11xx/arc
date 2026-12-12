@@ -382,7 +382,9 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     workspace discovery. Outside Git only direct journal bindings and
     configured scopes are recognized. When status would need an environment
     probe, a divergent merge preview or foreign partner discovery, live
-    evidence stays unknown. Recorded guards can still need a lead decision.
+    evidence stays unknown. Each active guard reports its decision state,
+    action, remaining prerequisite and event reference when known. Inspect
+    review_guards in status for actor, rationale reference and history.
     Use ordinary resume for the full brief and journal context.
 
   arc resume --startup --journal FILE [--json]
@@ -4334,6 +4336,25 @@ FINAL REVIEW ROUND
   missing snapshot keep their priority. `arc show` and `arc resume` give
   the lead the next step. Triage leaves the verdict and blockers intact.
 
+  `arc status CHANGE --get review_guards` reports both episodes, unresolved
+  findings, effective limits and observed growth. The lead is unassigned
+  until a decision names the actor. For each pending guard, take its full
+  token and cite a rationale recorded with `arc keep`. For example, run
+    arc guard-decision CHANGE scope-growth narrow-repair --basis TOKEN --rationale-event ID
+  Use `round-limit` separately. See command help for actions and targets.
+  The write checks the guard again under the change lock. The opening,
+  brief, reviewed and current snapshots, eligible refusals, verdict,
+  findings, override and policy bind the choice. Changed inputs invalidate
+  it. History keeps the actor and exact basis. A contested verdict or
+  unavailable basis withholds a token. Imports carry facts only. They can
+  show conflicting history but cannot appoint the receiving lead.
+
+  Status, inbox, show and resume distinguish intent from effects. A causal
+  brief, effective named deferral (including a linked change), round override
+  or subsequent eligible review establishes only its own act. A smaller diff
+  cannot prove a narrower repair. Read the cited kept event for reasoning.
+  No choice changes routing, findings, review credit, debt or permission.
+
   Optional `[review] final_round_max_lines = N` (positive integer, no default,
   no new-file cap; layered minimum-wins across project and operator policy)
   caps changed lines in an unreviewed final-round fix range. It accepts the
@@ -6136,7 +6157,8 @@ RULES THAT CHANGE WHAT YOU DO
     implementer may not record a verdict, an external verdict, `resolve`,
     `hold`, `release-hold`, `audit`, `debt`, `close`, or `integrate`. A
     reviewer may not run `debt`, `close`, or `integrate`. Recording a brief
-    or a budget suspension (`arc gates suspend`) is a lead's; `arc gates resume`
+    or a guard decision, changing review rounds and suspending budgets
+    (`arc gates suspend`) require the lead role. `arc gates resume`
     is open to any role. An unset role is `lead`, with full access.
 
 EXIT CODES
@@ -8125,7 +8147,7 @@ SCHEMAS
     `arc-forge-view/1`               arc forge show --json; forge reconstruction
     `arc-state/3`                    arc show --json
     `arc-trailers/1`                 arc trailers --json
-    `arc-status/27`                  arc status
+    `arc-status/27`                  arc status (review_guards, see repair)
     `arc-assurance/1`                arc query --assurance --json
     `arc-debt-list/1`                arc debt-list --json
     `arc-audit-packet/1`             arc debt-list --packet

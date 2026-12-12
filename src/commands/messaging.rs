@@ -898,6 +898,12 @@ pub fn inbox(ctx: &Ctx, assigned_to: Option<String>, json: bool) -> Result<()> {
                         .map(|a| format!(" [assigned: {a}]"))
                         .unwrap_or_default()
                 );
+                if let Some(guards) = &row.review_guards {
+                    let summary = guards.summary();
+                    if !summary.is_empty() {
+                        println!("    {summary}");
+                    }
+                }
                 // A held row that cannot name its holds cannot be acted on:
                 // releasing one takes the event that set it.
                 for hold in &row.holds {

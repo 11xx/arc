@@ -898,11 +898,26 @@ fn guards(report: &status::StatusReport, basis: &str, view: &mut View) {
     if !measured && report.closure.is_none() {
         view.gap("scope-drift-unavailable");
     }
+    let decisions = report.review_guards.as_ref();
+    let project = |entry: &crate::review_guards::Entry| {
+        json!({
+            "state": entry.state, "event": entry.event_id.as_deref().and_then(event_id),
+            "action": entry.action, "prerequisite": entry.prerequisite,
+            "conflicting_history": entry.conflicting_history,
+        })
+    };
+    let round = decisions.and_then(|d| d.round_limit.as_ref());
+    let scope = decisions.and_then(|d| d.scope_growth.as_ref());
+    let pending = (rounds && round.is_none_or(|e| e.state != "decided"))
+        || (growth && scope.is_none_or(|e| e.state != "decided"));
     view.facts.insert("guards", json!({
         "basis": basis, "round_limit": rounds, "scope_growth": measured.then_some(growth),
         "completed": report.review_rounds_completed, "routing_limit": report.routing_review_rounds,
         "declared_limit": report.review_rounds,
-        "decision": (rounds || growth).then_some("lead-pending")
+        "decision": (rounds || growth).then_some(if pending { "lead-pending" } else { "lead-decided" }),
+        "round_decision": round.map(project), "growth_decision": scope.map(project),
+        "history_count": decisions.map_or(0, |d| d.history.len()),
+        "unavailable": decisions.and_then(|d| d.unavailable)
     }));
 }
 

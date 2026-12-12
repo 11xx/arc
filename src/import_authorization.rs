@@ -240,6 +240,7 @@ pub fn required_roles(payload: &Payload) -> Option<Vec<Vec<Role>>> {
         | ClaimSet { .. }
         | ClaimReleased { .. }
         | StageSet { .. }
+        | GuardDecisionRecorded { .. }
         | ContextKept { .. }
         | CommentAdded { .. }
         | ReviewStarted { .. }

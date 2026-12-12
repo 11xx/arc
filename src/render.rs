@@ -1214,6 +1214,13 @@ pub fn markdown(
         }
     }
 
+    if let Some(guards) = &report.review_guards {
+        let summary = guards.summary();
+        if !summary.is_empty() {
+            let _ = writeln!(w, "\n## Review guards\n\n{summary}");
+        }
+    }
+
     if let Some(drift) = &report.scope_drift {
         let _ = writeln!(w, "\n## Scope drift\n");
         let brief_note = drift
@@ -3431,6 +3438,10 @@ pub(crate) fn event_kind_summary(payload: &Payload) -> (&'static str, String) {
                 ),
                 None => format!("{} (against {})", rank.as_str(), debt_event_id),
             },
+        ),
+        Payload::GuardDecisionRecorded { decision } => (
+            "guard-decision-recorded",
+            format!("{:?} {:?} (rationale {})", decision.guard, decision.action, decision.rationale_event),
         ),
         Payload::ReviewRoundsSet {
             rounds,

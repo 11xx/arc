@@ -1257,6 +1257,7 @@ pub fn parse_typed_event(value: &Value) -> Result<Option<Event>> {
         return Ok(None);
     }
     match &event.payload {
+        Payload::GuardDecisionRecorded { decision } => decision.validate(&event)?,
         Payload::RunBound {
             executor_harness,
             executor_session,

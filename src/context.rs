@@ -848,6 +848,13 @@ pub fn resume(
              this change's own patchset, gates, and verdict are what integration reads."
         );
     }
+    if let Some(guards) = &status.report.review_guards {
+        let summary = guards.summary();
+        if !summary.is_empty() {
+            println!("\n## Review guards\n\n{summary}");
+        }
+    }
+
     // Before findings: a rejected approach is worth more to a cold session
     // than an open defect, because nothing else will stop it being re-tried.
     println!("\n## Kept Context\n");

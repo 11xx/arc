@@ -806,6 +806,15 @@ pub struct FindingSummary {
     pub resolution_commit_status: Option<ResolutionCommitStatus>,
 }
 
+impl FindingSummary {
+    pub fn unresolved(&self) -> bool {
+        !matches!(
+            self.status.as_str(),
+            "resolved" | "acceptedrisk" | "obsolete" | "deferred"
+        )
+    }
+}
+
 /// Verify each open finding's cited resolution commit against `current_head`
 /// and the change's own commit range (`base..head`).
 ///
@@ -2279,6 +2288,8 @@ pub const DEFAULT_ROUTING_REVIEW_ROUNDS: u32 = 2;
 #[derive(Debug, Serialize)]
 pub struct StatusReport {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_guards: Option<crate::review_guards::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub review_rounds: Option<u32>,
     /// Effective read-side routing loop brake for this open change: matches
     /// explicit `review_rounds` when declared, `None` when explicitly set to
@@ -3219,7 +3230,7 @@ pub fn build_as_of(
     )
 }
 
-fn waiver_fact(state: &ChangeState, event: &str, origin: &str) -> bool {
+pub(crate) fn waiver_fact(state: &ChangeState, event: &str, origin: &str) -> bool {
     state
         .privilege_scope
         .as_ref()
@@ -4603,12 +4614,7 @@ fn build_report(
         .collect();
     let open_findings = findings
         .iter()
-        .filter(|finding| {
-            !matches!(
-                finding.status.as_str(),
-                "resolved" | "acceptedrisk" | "obsolete" | "deferred"
-            )
-        })
+        .filter(|finding| finding.unresolved())
         .count();
     let blocker_summary = BlockerSummary {
         open_findings,
@@ -4847,7 +4853,8 @@ fn build_report(
         .zip(verdict.as_ref())
         .filter(|(_, verdict)| verdict.valid_for_current_head)
         .map(|(_, verdict)| verdict.event_id.clone());
-    Ok(StatusReport {
+    let mut report = StatusReport {
+        review_guards: None,
         review_rounds,
         routing_review_rounds,
         review_rounds_completed,
@@ -4981,7 +4988,9 @@ fn build_report(
         forge,
         forge_view: None,
         provenance_check_enabled,
-    })
+    };
+    report.review_guards = crate::review_guards::derive(state, &report, policy, target_unreadable);
+    Ok(report)
 }
 
 pub fn claim_status_at(

@@ -1910,6 +1910,8 @@ impl SlotRecord {
 /// One mid-change per-change override of the effective review-round limit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReviewRoundsOverride {
+    #[serde(skip)]
+    pub actor: String,
     pub event_id: String,
     #[serde(skip)]
     pub origin_replica_id: String,
@@ -2004,6 +2006,8 @@ pub struct ChangeState {
     /// Latest mid-change one-off review-rounds override (`arc review-rounds`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_rounds_override: Option<ReviewRoundsOverride>,
+    #[serde(skip)]
+    pub guard_decisions: Vec<crate::review_guards::Record>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone_review_rounds: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2805,6 +2809,7 @@ pub fn reduce_with_repository(
                     review_rounds: *review_rounds,
                     review_rounds_unlimited: *review_rounds_unlimited,
                     review_rounds_override: None,
+                    guard_decisions: Vec::new(),
                     milestone_review_rounds: *milestone_review_rounds,
                     final_round_max_lines: *final_round_max_lines,
                     milestone_final_round_max_lines: *milestone_final_round_max_lines,
@@ -2899,6 +2904,19 @@ pub fn reduce_with_repository(
     let mut legacy_checks_binding = false;
     for ev in iter {
         crate::gate_work::validate_event(ev)?;
+        if matches!(
+            ev.payload,
+            Payload::BriefRecorded { .. } | Payload::PatchsetAdded { .. }
+        ) {
+            for record in state
+                .guard_decisions
+                .iter_mut()
+                .rev()
+                .take_while(|r| r.next_scope_event.is_none())
+            {
+                record.next_scope_event = Some(ev.event_id.clone());
+            }
+        }
         let projection_error =
             crate::forge_observation::projection_error(&ev.payload, &state.forge);
         if let Some(message) = &projection_error {
@@ -3726,12 +3744,17 @@ pub fn reduce_with_repository(
                     declared_at: ev.created_at,
                 });
             }
+            Payload::GuardDecisionRecorded { decision } => {
+                let record = crate::review_guards::Record::replay(&state, ev, decision)?;
+                state.guard_decisions.push(record);
+            }
             Payload::ReviewRoundsSet {
                 rounds,
                 unlimited,
                 reason,
             } => {
                 state.review_rounds_override = Some(ReviewRoundsOverride {
+                    actor: ev.actor.clone(),
                     event_id: ev.event_id.clone(),
                     origin_replica_id: ev.repository_id.clone(),
                     rounds: *rounds,
