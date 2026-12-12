@@ -828,6 +828,28 @@ fn debt_lands_an_unapproved_member_and_keeps_its_obligation() {
     assert!(status(&repo, &lower)["debt"].is_null());
 }
 
+#[test]
+fn contested_request_blocks_landing_debt_on_a_stack_and_on_replay() {
+    for replay in [false, true] {
+        let repo = gated_repo();
+        let (first, _, head) = reviewed_change(&repo, "first", None);
+        let (second, _, _) = reviewed_change(&repo, "second", (!replay).then_some(&head));
+        contest_verdict(&repo, &second);
+        let target = repo.head(&repo.root);
+        let args = ["land", &first, &second, "--debt", "review owed"];
+        for extra in [&["--dry-run"][..], &[]] {
+            repo.arc(&repo.root)
+                .args(args)
+                .args(extra)
+                .assert()
+                .code(3)
+                .stderr(predicates::str::contains("superseding all"));
+        }
+        assert_eq!(repo.head(&repo.root), target);
+        assert!(status(&repo, &second)["debt"].is_null());
+    }
+}
+
 /// Wait until the landing's single gate run at the top head is recorded.
 fn wait_for_gate_run(repo: &Repo, top: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);

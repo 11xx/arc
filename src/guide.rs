@@ -3377,8 +3377,9 @@ REVIEW COVERAGE AND DEBT
   `request_review` for ordinary scope, with `declare_debt` as the next action.
   Required-review or undetermined-danger scope offers `request_review` alone.
   The list is advisory. A lead can use `arc integrate --debt` to ship with
-  missing review owed. A refusal remains the next action unless final-round
-  triage qualifies under `arc guide repair`.
+  missing review owed. For contested verdicts see `arc guide debt-obligations`.
+  A refusal remains the next action unless final-round triage qualifies
+  under `arc guide repair`.
 
   Repairing a patchset's attribution happens only before any verdict:
   `snapshot --amend <ps> --contributors ...` replaces the whole set, and the
@@ -3594,14 +3595,11 @@ REVIEW COVERAGE AND DEBT
   loose event file or an import batch, without copying an imported event.
   Equivalence compares extents at their signature-only or role-addition
   successors; durability confirmation syncs the unchanged backing publication.
-  A debt already in force routes to
-  integration: status says integrate beside the flagged waiver, check drops
-  the review-queue advisory, and the inbox keeps one lead row — until the
-  head moves past the covered patchset, which requires a fresh snapshot. The
-  debt can stand in for an absent verdict or rescue a self-approval rejected
-  by repository policy. It binds to the exact patchset head declared, so new
-  work needs a new
-  declaration — it does not excuse the rest of the change's life. A waiver
+  When debt satisfies the review requirement, status flags the waiver,
+  check drops the review-queue advisory and the inbox keeps one lead row.
+  Debt can supply missing review or rescue a self-approval rejected by
+  repository policy. It binds to the exact patchset head declared. New work
+  needs a fresh snapshot and declaration. A waiver
   follows the rewrites an approval follows: signature-only and role-addition
   ones (`arc guide rewrites-evidence`). Any other message or content rewrite
   leaves the waiver stale even when the patchset's mapped head matches the
@@ -3795,7 +3793,10 @@ REVIEW COVERAGE AND DEBT
   verdicts replacing the same earlier verdict fork the chain and leave the
   change contested — no verdict is authoritative until one supersedes them
   all, and `arc check` says so rather than reporting that nobody reviewed it.
-  The same shape a contested finding has, for the same reason.
+  If any eligible standing verdict requests changes on the current patchset,
+  ordinary review debt cannot authorize it, even when already declared.
+  Record a verdict superseding all competing tips. A fork of approvals alone
+  leaves ordinary debt available.
 
   EXTENTS. A debt and an audit may name an extent: what the owed review
   must cover, and what the auditor read. `--extent whole` names the whole

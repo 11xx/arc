@@ -362,6 +362,52 @@ fn a_dry_run_never_projects_debt_past_a_changes_requested_veto() {
 }
 
 #[test]
+fn contested_request_blocks_planned_and_declared_debt_until_superseded() {
+    let repo = repo_forbidding_self_approval();
+    let (id, _, _) = change_with_patchset(&repo, "contested");
+    read_by(&repo, &id, "seed", "fixture-seed");
+    contest_verdict(&repo, &id);
+    let target = repo.head(&repo.root);
+    let before = ledger_events(&repo);
+    let plan = integrate(&repo, &id, true, &["--json"]);
+    assert_eq!(plan.status.code(), Some(3), "{}", text(&plan.stderr));
+    assert!(plan.stdout.is_empty());
+    assert!(text(&plan.stderr).contains("standing request for changes"));
+    assert!(text(&plan.stderr).contains("superseding all"));
+    assert_eq!(ledger_events(&repo), before);
+
+    let execution = integrate(&repo, &id, false, &[]);
+    assert_eq!(
+        execution.status.code(),
+        Some(3),
+        "{}",
+        text(&execution.stderr)
+    );
+    assert_eq!(repo.head(&repo.root), target);
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &id, "--json"]));
+    assert_eq!(status["debt_standing"], "declared");
+    assert_eq!(status["eligible_verdict_tips"].as_array().unwrap().len(), 2);
+    assert_eq!(status["verdict_contested"], true);
+    assert!(status["verdict"].is_null());
+    assert!(status.get("approval_waived_by_debt").is_none());
+    assert_eq!(status["integrate_ready"], false);
+    repo.arc(&repo.root).args(["check", &id]).assert().code(3);
+    repo.arc(&repo.root)
+        .args(["integrate", &id])
+        .assert()
+        .code(3);
+    assert_eq!(repo.head(&repo.root), target);
+
+    let resolution = read_by(&repo, &id, "resolve", "fixture-resolver");
+    let plan = json_stdout(
+        repo.arc(&repo.root)
+            .args(["integrate", &id, "--dry-run", "--json"]),
+    );
+    assert_eq!(plan["authorization"]["verdict_event_id"], resolution);
+    assert!(plan["authorization"]["audit_debt_event_id"].is_null());
+}
+
+#[test]
 fn a_dry_run_reports_a_debt_an_earlier_refusal_kept() {
     let repo = repo_forbidding_self_approval();
     snapshotted(&repo, "kept");

@@ -3253,8 +3253,8 @@ enum Cmd {
         /// `Implemented-by` values of the commits in the range verbatim as a
         /// projection for comparison; a range naming none records an empty
         /// list. Trailers never decide a role.
-        /// It never overrules a reviewer who read this patchset and asked for
-        /// changes: that is a verdict, not a missing one. The obligation
+        /// Debt cannot override a standing request for changes on this patchset,
+        /// even when contested (see `arc guide debt-obligations`). The obligation
         /// survives closure and `arc query --debt` finds it; discharge it
         /// with `arc audit`. A refused integration keeps the debt it
         /// declared, and a retry with the same reason reuses it, including a debt
@@ -3490,7 +3490,7 @@ enum Cmd {
     /// A waiver binds to the patchset's review head, following only
     /// signature-only and role-addition rewrites. Any other message or content
     /// rewrite requires a fresh snapshot and declaration before debt can waive
-    /// review of that head.
+    /// review of that head. For contested verdicts see `arc guide debt-obligations`.
     /// The production record names the ledger's planner, implementer,
     /// orchestrator and integrator. It also keeps the `Implemented-by` values
     /// of the commits in the range verbatim as a projection for comparison; a

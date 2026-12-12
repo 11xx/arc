@@ -44,12 +44,9 @@ pub struct ApprovalFacts<'a> {
     /// on: its recorded head followed only through signature-only and
     /// role-addition rewrites.
     pub approved_head_matches: bool,
-    /// The sole authoritative local verdict, when the verdict graph has one
-    /// tip.
-    pub latest_verdict: Option<&'a VerdictEntry>,
+    /// Standing verdicts after eligibility, local precedence and supersession.
+    pub verdict_tips: &'a [&'a VerdictEntry],
     pub replayed_identical_from: Option<&'a Patchset>,
-    /// How many tips the local verdict graph has.
-    pub verdict_tips: usize,
     /// Every external verdict, oldest first.
     pub external_verdicts: &'a [ExternalVerdictEntry],
     /// The declared debt names the newest patchset.
@@ -88,8 +85,8 @@ pub struct ApprovalOutcome {
     pub external_refuses_this_head: bool,
     /// Some verdict approves the current head under policy.
     pub approval_valid: bool,
-    /// The declared debt stands in for a verdict nobody recorded, or one only
-    /// the self-approval rule rejects.
+    /// The declared debt can supply missing review on this head, subject to
+    /// standing local requests and external refusals.
     pub waiver_satisfies_approval: bool,
     /// The waiver is load-bearing: it satisfies the gate, and it rescued a
     /// self-approval or stood in for a verdict that was never recorded.
@@ -181,6 +178,10 @@ fn short_revision(revision: &str) -> &str {
 }
 
 pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
+    let latest_verdict = match facts.verdict_tips {
+        [tip] => Some(*tip),
+        _ => None,
+    };
     let requires_independent_review = facts.forbid_self_approval && facts.danger.dangerous;
     // An external approval is a record of someone else's decision that arc
     // cannot verify, so on a dangerous path it only stands beside a local
@@ -209,7 +210,7 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
     // patchset, so a lead may review work recorded for an executor unless the
     // lead is also in the declared contributor set. Computed once, so the
     // validity below and the reason a reader is given cannot disagree.
-    let self_rejection = facts.latest_verdict.and_then(|verdict| {
+    let self_rejection = latest_verdict.and_then(|verdict| {
         names_latest_patchset(&verdict.patchset_id).and_then(|patchset| {
             self_approval_rejection(
                 patchset,
@@ -229,8 +230,7 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
     // Under the clearance policy an approval that only finds is a review that
     // happened, not one that clears: it gates nothing, and a waiver lets it
     // land with the review it did not supply recorded as owed.
-    let clearance_gap = facts
-        .latest_verdict
+    let clearance_gap = latest_verdict
         .filter(|verdict| {
             facts.review_clearance.is_assessed()
                 && verdict.verdict == Verdict::Approved
@@ -247,7 +247,7 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
     let would_reject_findings = clearance_gap.is_some();
     let rejected_findings = would_reject_findings && !debt_waives_current_head;
 
-    let verdict = facts.latest_verdict.map(|v| {
+    let verdict = latest_verdict.map(|v| {
         let on_latest_patchset = names_latest_patchset(&v.patchset_id).is_some();
         let matches_current_head = on_latest_patchset
             && if v.verdict == Verdict::Approved {
@@ -282,12 +282,10 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
     // waiver declared beside a changes-requested or comment-only verdict
     // authorized nothing, and saying otherwise would report an approval that
     // does not exist.
-    let waiver_authorized_approval = facts
-        .latest_verdict
-        .is_some_and(|v| v.verdict == Verdict::Approved)
+    let waiver_authorized_approval = latest_verdict.is_some_and(|v| v.verdict == Verdict::Approved)
         && (would_reject_self_approval || would_reject_findings)
         && debt_waives_current_head;
-    let local_verdict_refuses_this_head = facts.latest_verdict.is_some_and(|verdict| {
+    let local_verdict_refuses_this_head = latest_verdict.is_some_and(|verdict| {
         verdict.verdict != Verdict::Approved
             && names_latest_patchset(&verdict.patchset_id).is_some()
     });
@@ -347,18 +345,22 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
         && !local_verdict_refuses_this_head
         && (external_approval_valid || local_approval_valid);
 
-    // A waiver stands in for a verdict nobody recorded. It does not stand over
-    // one that refused: a reviewer who read this patchset and asked for changes
-    // has said something a waiver has no business overriding, and letting the
-    // author waive past it would make the mechanism a way to ignore review
-    // rather than a way to defer it.
-    //
-    // So the waiver satisfies this gate exactly when the gate is unmet for want
-    // of a verdict — none recorded, or one that only policy's self-approval rule
-    // rejects. The obligation itself is untouched and stays where
-    // `arc query --debt` finds it.
-    let waiver_satisfies_approval =
-        debt_waives_current_head && !local_verdict_refuses_this_head && !external_refuses_this_head;
+    // A fork selects no local verdict. A standing request on this patchset
+    // still blocks ordinary debt even when another tip competes with it.
+    let verdict_contested = facts.verdict_tips.len() > 1;
+    let contested_request = verdict_contested
+        && facts.head_matches
+        && facts.approved_head_matches
+        && facts.latest_patchset.is_some_and(|latest| {
+            facts
+                .verdict_tips
+                .iter()
+                .any(|tip| tip.verdict == Verdict::ChangesRequested && tip.patchset_id == latest.id)
+        });
+    let waiver_satisfies_approval = debt_waives_current_head
+        && !local_verdict_refuses_this_head
+        && !contested_request
+        && !external_refuses_this_head;
     // True whenever the waiver is load-bearing: it rescued a self-approval, or
     // it stood in for a verdict that was never recorded. Reporting it only in
     // the first case would let the second merge look independently approved.
@@ -436,12 +438,20 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
     // is reported and the change reads as unreviewed. Without this the
     // blocker would say nobody reviewed it, which is the opposite of what
     // happened: two reviewers did, and each replaced the same verdict.
-    let verdict_contested = facts.verdict_tips > 1;
     let approval_rejection_reason = external_approval_rejection_reason
         .or(local_approval_rejection_reason)
         .or_else(|| {
-            (verdict_contested && !approval_valid)
-                .then(|| format!("{} {CONTESTED_VERDICT_REASON}", facts.verdict_tips))
+            (verdict_contested && !approval_valid).then(|| {
+                let count = facts.verdict_tips.len();
+                if contested_request {
+                    format!(
+                        "Debt cannot override a standing request for changes on this patchset. \
+                         {count} {CONTESTED_VERDICT_REASON}"
+                    )
+                } else {
+                    format!("{count} {CONTESTED_VERDICT_REASON}")
+                }
+            })
         });
 
     ApprovalOutcome {
@@ -716,8 +726,7 @@ mod tests {
             current_head: Some(HEAD),
             head_matches: true,
             approved_head_matches: true,
-            latest_verdict: None,
-            verdict_tips: 0,
+            verdict_tips: &[],
             external_verdicts: &[],
             debt_waives_latest_patchset: false,
             forbid_self_approval: true,
@@ -738,8 +747,7 @@ mod tests {
         let mut same = verdict(Verdict::Approved, "reviewer");
         same.model = Some("gpt-6.1-sol#xhigh".into());
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&same),
-            verdict_tips: 1,
+            verdict_tips: &[&same],
             implementers: &implementers,
             ..facts(&patchset, &danger)
         });
@@ -753,8 +761,7 @@ mod tests {
         let mut other = verdict(Verdict::Approved, "reviewer");
         other.model = Some("fixture-opus#medium".into());
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&other),
-            verdict_tips: 1,
+            verdict_tips: &[&other],
             implementers: &implementers,
             ..facts(&patchset, &danger)
         });
@@ -766,8 +773,7 @@ mod tests {
         let (patchset, danger) = (patchset(), dangerous());
         let approval = verdict(Verdict::Approved, "reviewer");
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&approval),
-            verdict_tips: 1,
+            verdict_tips: &[&approval],
             ..facts(&patchset, &danger)
         });
         assert!(outcome.approval_valid);
@@ -782,8 +788,7 @@ mod tests {
         let (patchset, danger) = (patchset(), dangerous());
         let approval = verdict(Verdict::Approved, "author");
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&approval),
-            verdict_tips: 1,
+            verdict_tips: &[&approval],
             ..facts(&patchset, &danger)
         });
         assert!(!outcome.approval_valid);
@@ -795,8 +800,7 @@ mod tests {
         // Where independence is not required, the same verdict stands.
         let untouched = untouched();
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&approval),
-            verdict_tips: 1,
+            verdict_tips: &[&approval],
             ..facts(&patchset, &untouched)
         });
         assert!(outcome.approval_valid);
@@ -811,8 +815,7 @@ mod tests {
             ..verdict(Verdict::Approved, "somebody")
         };
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&approval),
-            verdict_tips: 1,
+            verdict_tips: &[&approval],
             ..facts(&patchset, &danger)
         });
         assert!(!outcome.approval_valid);
@@ -831,8 +834,7 @@ mod tests {
         let approval = verdict(Verdict::Approved, "reviewer");
         // A rewrite that changed content moved the head off the approved one.
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&approval),
-            verdict_tips: 1,
+            verdict_tips: &[&approval],
             approved_head_matches: false,
             ..facts(&patchset, &danger)
         });
@@ -846,8 +848,7 @@ mod tests {
             ..verdict(Verdict::Approved, "reviewer")
         };
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&earlier),
-            verdict_tips: 1,
+            verdict_tips: &[&earlier],
             ..facts(&patchset, &danger)
         });
         assert!(!outcome.approval_valid);
@@ -859,8 +860,7 @@ mod tests {
         let (patchset, danger) = (patchset(), dangerous());
         let approval = verdict(Verdict::Approved, "author");
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&approval),
-            verdict_tips: 1,
+            verdict_tips: &[&approval],
             debt_waives_latest_patchset: true,
             ..facts(&patchset, &danger)
         });
@@ -879,8 +879,7 @@ mod tests {
 
         // A waiver names a patchset, so a head that moved past it is unwaived.
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&approval),
-            verdict_tips: 1,
+            verdict_tips: &[&approval],
             debt_waives_latest_patchset: true,
             head_matches: false,
             ..facts(&patchset, &danger)
@@ -897,8 +896,7 @@ mod tests {
         let (patchset, danger) = (patchset(), dangerous());
         let refusal = verdict(Verdict::ChangesRequested, "reviewer");
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&refusal),
-            verdict_tips: 1,
+            verdict_tips: &[&refusal],
             debt_waives_latest_patchset: true,
             ..facts(&patchset, &danger)
         });
@@ -914,8 +912,7 @@ mod tests {
         let approval = verdict(Verdict::Approved, "author");
         let refusals = [external("ext-1", HEAD, ExternalVerdict::ChangesRequested)];
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&approval),
-            verdict_tips: 1,
+            verdict_tips: &[&approval],
             external_verdicts: &refusals,
             debt_waives_latest_patchset: true,
             ..facts(&patchset, &danger)
@@ -940,8 +937,7 @@ mod tests {
             external("ext-3", OLD_HEAD, ExternalVerdict::Approved),
         ];
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&approval),
-            verdict_tips: 1,
+            verdict_tips: &[&approval],
             external_verdicts: &externals,
             debt_waives_latest_patchset: true,
             ..facts(&patchset, &danger)
@@ -1023,8 +1019,7 @@ mod tests {
         // Beside a local approval it stands, and the local verdict gates.
         let approval = verdict(Verdict::Approved, "author");
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&approval),
-            verdict_tips: 1,
+            verdict_tips: &[&approval],
             ..permissive()
         });
         assert!(outcome.approval_valid);
@@ -1035,8 +1030,7 @@ mod tests {
         // A non-approving external verdict still refuses beside it.
         let refusals = [external("ext-2", HEAD, ExternalVerdict::ChangesRequested)];
         let outcome = decide(&ApprovalFacts {
-            latest_verdict: Some(&approval),
-            verdict_tips: 1,
+            verdict_tips: &[&approval],
             external_verdicts: &refusals,
             ..permissive()
         });
@@ -1089,7 +1083,10 @@ mod tests {
     fn contested_verdicts_say_so_rather_than_reading_unreviewed() {
         let (patchset, danger) = (patchset(), dangerous());
         let outcome = decide(&ApprovalFacts {
-            verdict_tips: 2,
+            verdict_tips: &[
+                &verdict(Verdict::Approved, "one"),
+                &verdict(Verdict::Approved, "two"),
+            ],
             ..facts(&patchset, &danger)
         });
         assert!(outcome.verdict_contested);
@@ -1099,6 +1096,45 @@ mod tests {
             outcome.approval_rejection_reason,
             Some(format!("2 {CONTESTED_VERDICT_REASON}"))
         );
+    }
+
+    #[test]
+    fn only_a_standing_request_on_this_patchset_blocks_contested_debt() {
+        let (patchset, danger) = (patchset(), untouched());
+        let approval = verdict(Verdict::Approved, "one");
+        let request = verdict(Verdict::ChangesRequested, "two");
+        let stale = VerdictEntry {
+            patchset_id: "ps-1".into(),
+            ..verdict(Verdict::ChangesRequested, "three")
+        };
+        let other = verdict(Verdict::Approved, "four");
+        let comment = verdict(Verdict::CommentOnly, "five");
+        for (tips, waived) in [
+            ([&approval, &request], false),
+            ([&request, &approval], false),
+            ([&approval, &stale], true),
+            ([&approval, &other], true),
+            ([&approval, &comment], true),
+        ] {
+            let outcome = decide(&ApprovalFacts {
+                verdict_tips: &tips,
+                debt_waives_latest_patchset: true,
+                ..facts(&patchset, &danger)
+            });
+            assert!(outcome.verdict_contested);
+            assert!(outcome.verdict.is_none());
+            assert!(!outcome.approval_valid);
+            assert_eq!(outcome.waiver_satisfies_approval, waived);
+            assert_eq!(outcome.approval_waived_by_debt, waived);
+        }
+        let external_approval = decide(&ApprovalFacts {
+            verdict_tips: &[&request, &approval],
+            external_verdicts: &[external("ext", HEAD, ExternalVerdict::Approved)],
+            debt_waives_latest_patchset: true,
+            ..facts(&patchset, &danger)
+        });
+        assert!(external_approval.approval_valid);
+        assert!(!external_approval.approval_waived_by_debt);
     }
 
     #[test]

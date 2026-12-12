@@ -3794,6 +3794,7 @@ fn build_report(
         reviewed_patchset.or(latest_patchset.as_ref()),
         policy,
     );
+    let eligible_verdict_tips = state.eligible_verdict_tips();
     let mut approval = approval::decide(&ApprovalFacts {
         tiebreak: state
             .latest_verdict()
@@ -3808,9 +3809,8 @@ fn build_report(
         current_head: current_head.as_deref(),
         head_matches,
         approved_head_matches,
-        latest_verdict: state.latest_verdict(),
         replayed_identical_from: reviewed_patchset.filter(|_| replayed_approval.is_some()),
-        verdict_tips: state.eligible_verdict_tips().len(),
+        verdict_tips: &eligible_verdict_tips,
         external_verdicts: &eligible_external,
         debt_waives_latest_patchset: state.debt_waives_latest_patchset(),
         forbid_self_approval: policy.policy.forbid_self_approval,
@@ -4882,8 +4882,7 @@ fn build_report(
             .iter()
             .map(|verdict| verdict.event_id.clone())
             .collect(),
-        eligible_verdict_tips: state
-            .eligible_verdict_tips()
+        eligible_verdict_tips: eligible_verdict_tips
             .iter()
             .map(|verdict| verdict.event_id.clone())
             .collect(),

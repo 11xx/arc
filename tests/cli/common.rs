@@ -848,6 +848,32 @@ pub(crate) fn event_dir(repo: &Repo, change_id: &str) -> PathBuf {
         .join("events")
 }
 
+/// Both reviewers supersede the same seed verdict, each unaware of the other.
+pub(crate) fn contest_verdict(repo: &Repo, change: &str) {
+    let request = stdout(repo.arc(&repo.root).env("ARC_ACTOR", "dissent").args([
+        "review",
+        change,
+        "--verdict",
+        "changes-requested",
+        "--cause",
+        "executor",
+    ]));
+    let id = request
+        .lines()
+        .find_map(|line| line.strip_prefix("event: "))
+        .unwrap();
+    let path = event_dir(repo, change).join(format!("{id}.json"));
+    let held = repo.home.join("unseen-verdict.json");
+    fs::rename(&path, &held).unwrap();
+    stdout(repo.arc(&repo.root).env("ARC_ACTOR", "assent").args([
+        "review",
+        change,
+        "--verdict",
+        "approved",
+    ]));
+    fs::rename(held, path).unwrap();
+}
+
 pub(crate) fn event_count(repo: &Repo, change_id: &str) -> usize {
     fs::read_dir(event_dir(repo, change_id)).unwrap().count()
 }

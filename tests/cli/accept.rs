@@ -713,6 +713,23 @@ fn accept_delivery_real_local_verdict_fork_preserves_all_tips() {
 }
 
 #[test]
+fn accept_delivery_contested_request_blocks_declared_debt() {
+    let d = Delivery::new();
+    d.local_approval();
+    contest_verdict(&d.receiver, &d.change);
+    stdout(
+        d.receiver
+            .arc(&d.receiver.root)
+            .args(["debt", &d.change, "--reason", "review owed"]),
+    );
+    let result = d.result(3);
+    assert_eq!(result["stopped_at"], "readiness");
+    assert_eq!(result["readiness"]["verdict_contested"], true);
+    assert_eq!(result["readiness"]["debt_standing"], "declared");
+    assert!(result["readiness"].get("approval_waived_by_debt").is_none());
+}
+
+#[test]
 fn accept_delivery_untrusted_foreign_verdict_forks_do_not_displace_authority() {
     let d = Delivery::new();
     d.local_approval();
