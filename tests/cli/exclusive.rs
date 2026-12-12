@@ -709,7 +709,7 @@ fn measurement_admission_expiry_is_unmeasured() {
     let name = lock_name();
     declare(
         &repo,
-        "touch measured",
+        "echo ran >> attempts; exit 75",
         &format!("exclusive={name:?}\nadmission='150ms'\n"),
     );
     begin(&repo, "unmeasured");
@@ -725,12 +725,6 @@ fn measurement_admission_expiry_is_unmeasured() {
     for held in [true, false] {
         if !held {
             lock.unlock().unwrap();
-            repo.commit(
-                &repo.root,
-                ".arc/gates.toml",
-                &format!("[gates.unit]\ncommand='exit 75'\nexclusive={name:?}\n"),
-                "test: decline measurement from command",
-            );
         }
         let output = repo
             .arc(&repo.root)
@@ -754,7 +748,15 @@ fn measurement_admission_expiry_is_unmeasured() {
             ),
             "unadmitted rounds entered timing statistics: {text}"
         );
-        assert!(!repo.root.join("measured").exists());
+        // The target declares the same gate for both runs. Expired
+        // admission skips it entirely, while the unlocked command declines
+        // each round itself.
+        let attempts = repo.root.join("attempts");
+        if held {
+            assert!(!attempts.exists());
+        } else {
+            assert_eq!(fs::read_to_string(attempts).unwrap(), "ran\nran\n");
+        }
         assert_eq!(
             before,
             crate::gate_reports::tree_bytes(&repo.root.join(".git/arc")),
