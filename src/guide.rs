@@ -6073,7 +6073,10 @@ RULES THAT CHANGE WHAT YOU DO
     refresh. `--all` refreshes every commit that already holds an arc-cost
     note, wherever a newer read changes its text beyond the opening time,
     and leaves the others as they are; a noted commit no change records
-    keeps its note. A commit target or a noted commit is located as `cost
+    keeps its note. Within a refresh, changes with identical session spans
+    and events can share one measurement of an unchanged recording. Each
+    change still checks its own retained evidence, liveness and prices.
+    A commit target or a noted commit is located as `cost
     show --commit` locates it: a target no readable change records is
     refused naming the unreadable changes, a noted one is left as it is with
     them named, and a note written from a match found beside an unreadable

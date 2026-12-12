@@ -889,7 +889,7 @@ pub fn note_cost(ctx: &Ctx, target: Option<&str>, all: bool) -> Result<()> {
     let mut outcomes = BTreeMap::new();
     let noting = note_changes(
         ctx,
-        &Backends::default(),
+        &Backends::for_notes(by_change.len()),
         &by_change,
         &jobs,
         &states,

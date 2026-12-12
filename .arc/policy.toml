@@ -417,6 +417,7 @@ acknowledged_safe = [
   # and `cost note` a local Git note, a cache of one read. Nothing reads either
   # to authorize work, so a defect renders a wrong figure.
   "src/commands/cost.rs",
+  "src/commands/cost/batch.rs",
   "src/commands/cost/evidence.rs",
   "src/commands/cost/span.rs",
   "src/commands/cost_commit.rs",

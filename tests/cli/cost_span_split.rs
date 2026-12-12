@@ -667,3 +667,160 @@ fn retained_segments_the_ledger_no_longer_gives_leave_the_session_whole() {
     let item = work(&view, "moved-one");
     assert_eq!(item["shared"], json!([format!("pi:{EXECUTOR}")]), "{view}");
 }
+
+fn note_passes(repo: &Repo, target: &str) -> (u64, String) {
+    let path = repo.home.join("passes.json");
+    let output = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_TEST_LEDGER_READS", &path)
+            .args(["cost", "note", target]),
+    );
+    let counts: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    (
+        counts["tapes"]["recording_passes"].as_u64().unwrap(),
+        output,
+    )
+}
+
+/// A refresh of seventeen notes shares one executor measurement. The
+/// reader's branch, lineage and span passes together must cost exactly
+/// what one individual note costs. Each note must still have its own
+/// share, with overlapping requests outside every change's total.
+#[test]
+fn shared_note_refresh_costs_one_measurement_and_preserves_every_cut() {
+    let repo = Repo::new();
+    pi_session(
+        &repo,
+        EXECUTOR,
+        &[
+            ("10:00:10", 10),
+            ("10:01:10", 100),
+            ("10:02:10", 1000),
+            ("10:16:10", 9),
+        ],
+    );
+    let mut changes = Vec::new();
+    for i in 0..17 {
+        let (change, _, _) = change_with_patchset(&repo, &format!("shared-{i:02}"));
+        let end = if i < 2 { i + 2 } else { i + 1 };
+        run(
+            &repo,
+            &change,
+            &format!("10:{i:02}:00"),
+            &format!("10:{end:02}:00"),
+        );
+        changes.push(change);
+    }
+    let view = report(&repo, &[&changes[0]]);
+    let row = session(&view, &format!("pi:{EXECUTOR}"));
+    assert_conserves(row);
+    assert_eq!(uncached(share(row, &changes[0])), Some(10));
+    assert_eq!(uncached(share(row, &changes[16])), Some(9));
+    assert_eq!(
+        uncached(&row["split"]["unattributed"]["totals"]),
+        Some(1100)
+    );
+
+    let (one, _) = note_passes(&repo, &changes[0]);
+    assert!(one > 0);
+    for change in &changes[1..] {
+        stdout(repo.arc(&repo.root).args(["cost", "note", change]));
+    }
+    for _ in 0..2 {
+        let (passes, output) = note_passes(&repo, "--all");
+        assert_eq!(
+            output
+                .lines()
+                .filter(|line| line.starts_with("unchanged: "))
+                .count(),
+            17,
+            "{output}"
+        );
+        assert_eq!(
+            passes, one,
+            "seventeen changes sharing one stable recording"
+        );
+    }
+}
+
+/// The first change's status check runs after its measurement and before
+/// the next change's read. Move one input there and compare the second
+/// note to an independent measurement at the new frontier.
+#[test]
+fn note_refresh_rechecks_recordings_plans_and_prices_between_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    let (first, _, _) = change_with_patchset(&repo, "a-first");
+    let (second, _, head) = change_with_patchset(&repo, "b-second");
+    assert!(first < second);
+    run(&repo, &first, "10:00:00", "10:10:00");
+    run(&repo, &second, "10:20:00", "10:30:00");
+    let recording = repo
+        .home
+        .join(".pi/agent/sessions/--fixture-project--")
+        .join(format!("2026-01-01T09-00-00-000Z_{EXECUTOR}.jsonl"));
+    let status = repo.home.join("status");
+    let prices = repo.home.join("prices.toml");
+    let answer = r#"echo '{"threads":[],"owner":{}}'"#;
+    let note = |target: &str| {
+        stdout(
+            repo.arc(&repo.root)
+                .env("ARC_AGENT_STATUS", &status)
+                .env("TAPES_PRICES", &prices)
+                .args(["cost", "note", target]),
+        )
+    };
+    let body = || {
+        git_out(&repo.root, &["notes", "--ref=arc-cost", "show", &head])
+            .split_once('\n')
+            .unwrap()
+            .1
+            .to_owned()
+    };
+    let script = |action: &str| {
+        fs::write(
+            &status,
+            format!(
+                "#!/bin/sh\nset -eu\ncd '{}'\nf='{}'\n{action}\n{answer}\n",
+                repo.home.display(),
+                recording.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&status, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let extra = run(&repo, &first, "10:21:00", "10:29:00");
+    let event = repo
+        .root
+        .join(".git/arc/repository/events")
+        .join(format!("{extra}.json"));
+    fs::rename(&event, repo.home.join("extra")).unwrap();
+    let publish = format!("mv extra '{}'", event.display());
+    for action in [
+        r#"echo '{broken' >> "$f""#,
+        r#"head -n 3 "$f" > shorter && cat shorter > "$f""#,
+        r#"sed 's/3000/9000/g' "$f" > replacement && touch -r "$f" replacement && mv replacement "$f""#,
+        r#"cp -p "$f" before && sed 's/3000/9000/g' before > "$f" && touch -r before "$f""#,
+        r#"mv "$f" missing"#,
+        "sed -i 's/= 2.0,/= 200.0,/' prices.toml",
+        &publish,
+    ] {
+        pi_session(&repo, EXECUTOR, &[("10:05:00", 1000), ("10:25:00", 3000)]);
+        fs::write(&prices, TABLE).unwrap();
+        script("");
+        note(&first);
+        note(&second);
+        let original = body();
+        script(&format!(
+            "if [ ! -f changed ]; then {action}; touch changed; fi"
+        ));
+        let output = note("--all");
+        fs::remove_file(repo.home.join("changed")).unwrap();
+        let refreshed = body();
+        script("");
+        note(&second);
+        let individual = body();
+        assert_ne!(original, individual, "ineffective control: {action}");
+        assert_eq!(refreshed, individual, "{action}: {output}");
+    }
+}

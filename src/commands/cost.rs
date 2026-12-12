@@ -13,6 +13,7 @@
 //! join and is never counted as zero. A total names its quantity kind and is
 //! withheld, refused, or absent rather than understated.
 
+mod batch;
 mod evidence;
 mod span;
 
@@ -79,7 +80,7 @@ const NO_TABLE: &str = "no price table is loaded";
 const NO_SERVED_MODEL: &str = "no single model is known to have served the figure";
 
 /// Work a dispatched run is assigned to, through the subject it names.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 enum WorkKey {
     Change(String),
     /// Canonical journal directory and newest filename in the transition chain.
@@ -2321,13 +2322,21 @@ pub(crate) fn backend_sets() -> usize {
 /// lineage index serve every session the command reads; the sessions a held
 /// backend lists are those its walk found.
 #[derive(Default)]
-pub(super) struct Backends(
-    std::sync::OnceLock<BTreeMap<String, Vec<Box<dyn agent_tapes_core::backend::Backend>>>>,
-);
+pub(super) struct Backends {
+    stores: std::sync::OnceLock<BTreeMap<String, Vec<Box<dyn agent_tapes_core::backend::Backend>>>>,
+    notes: Option<batch::Batch>,
+}
 
 impl Backends {
+    pub(super) fn for_notes(changes: usize) -> Self {
+        Self {
+            notes: (changes > 1).then(batch::Batch::default),
+            ..Self::default()
+        }
+    }
+
     fn of(&self, harness: &str) -> &[Box<dyn agent_tapes_core::backend::Backend>] {
-        self.0
+        self.stores
             .get_or_init(|| {
                 BACKEND_SETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut by_harness: BTreeMap<String, Vec<_>> = BTreeMap::new();
@@ -2373,6 +2382,7 @@ fn read_fresh(
     plan: &Plan,
     idle_ms: u64,
 ) -> std::result::Result<CostFacts, String> {
+    let notes = backends.notes.as_ref();
     let backends = backends.of(harness);
     if backends.is_empty() {
         return Err("session store unsupported".to_string());
@@ -2385,6 +2395,21 @@ fn read_fresh(
     if resolved.session.id != session {
         return Err("usage identity mismatch".to_string());
     }
+    let selection_warnings = resolved
+        .diagnostics
+        .latest_warnings(&resolved.session)
+        .len();
+    let candidate = notes
+        .and_then(|batch| batch.candidate(&resolved, harness, plan, idle_ms, selection_warnings));
+    if let Some(mut facts) = candidate.as_ref().and_then(batch::Candidate::lookup) {
+        // Codex child headers come from a store walk that a later named
+        // lookup can refresh. Pi without a parent has no external join.
+        if harness == "codex" {
+            facts.lineage = Some(read_lineage(backends, harness, session));
+        }
+        return Ok(facts);
+    }
+    let pending = candidate.and_then(batch::Candidate::arm);
     let backend = &backends[resolved.backend_index];
     let mut tally = agent_tapes_core::usage::TurnTally::default();
     let mut earliest = None;
@@ -2416,10 +2441,6 @@ fn read_fresh(
                 .collect(),
         }
     });
-    let selection_warnings = resolved
-        .diagnostics
-        .latest_warnings(&resolved.session)
-        .len();
     let whole = backend
         .stream_session(&resolved.session, &read)
         .map_err(|error| read_failed(agent_tapes_core::transient::is_transient(&error)))?;
@@ -2485,6 +2506,9 @@ fn read_fresh(
         lineage.unknown.dedup();
     }
     facts.lineage = Some(lineage);
+    if let Some(pending) = pending {
+        pending.remember(&facts, read.source_revision.as_deref());
+    }
     Ok(facts)
 }
 

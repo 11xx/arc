@@ -3357,3 +3357,42 @@ fn a_note_carries_no_path_link_or_raw_error_text_even_from_a_tampered_retained_f
         assert!(!note.contains("claude.ai"), "{note}");
     }
 }
+
+/// Codex child headers can change independently of the parent's recording.
+/// A second change rechecks lineage even when usage and span cuts match.
+/// An identically named Pi session contributes its own measurement.
+#[test]
+fn note_refresh_keeps_distinct_stores_and_rechecks_codex_lineage() {
+    let repo = Repo::new();
+    let id = "019a0000-0000-7000-8000-00000000000e";
+    codex_recording(&repo, id, 2000);
+    pi_recording(&repo, id, &[0.75], false);
+    let mut changes = Vec::new();
+    for slug in ["one", "two"] {
+        let (change, _, _) = change_with_patchset(&repo, slug);
+        for harness in ["codex", "pi"] {
+            let run = dispatch(&repo, "--change", &change);
+            bind(&repo, &run, harness, id);
+        }
+        changes.push(change);
+    }
+    let counted = |target: &str| {
+        let path = repo.home.join("passes.json");
+        let output = stdout(
+            repo.arc(&repo.root)
+                .env("ARC_TEST_LEDGER_READS", &path)
+                .args(["cost", "note", target]),
+        );
+        let counts: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        (
+            counts["tapes"]["recording_passes"].as_u64().unwrap(),
+            output,
+        )
+    };
+    let (one, _) = counted(&changes[0]);
+    counted(&changes[1]);
+    let (both, output) = counted("--all");
+    assert_eq!(output.matches("unchanged: ").count(), 2, "{output}");
+    assert!(one > 1);
+    assert_eq!(both, one + 1, "one additional Codex lineage pass");
+}
