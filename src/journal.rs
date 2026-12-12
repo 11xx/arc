@@ -1108,7 +1108,9 @@ pub enum JournalCmd {
     /// for a recoverable append. The receipt names the original artifact,
     /// disposition and evidence ID even on a different target or after archive.
     /// Retries compare the trimmed title, published body (final newlines
-    /// normalized) and ordered attachments. A mismatch refuses. Earlier filings
+    /// normalized) and ordered attachments. Generated image labels use their
+    /// order so identical bytes can be supplied under a different filename.
+    /// A mismatch refuses. Earlier filings
     /// and legacy records answer with their existing disposition without
     /// comparing payloads. Keyed evidence refuses unrecorded evidence blocks
     /// and embedded structural entry headings. Without a key each submission
@@ -8905,7 +8907,14 @@ fn evidence(
         open_artifact(ctx, filename)?;
     }
     let scanner = privacy_scanner_for_journal(ctx, &dir);
-    let loaded_attachments = attachments::load_sources(attach, &scanner)?;
+    let mut loaded_attachments = attachments::load_sources(attach, &scanner)?;
+    if key.is_some() {
+        // A retry may read the same image from a different host or filename.
+        // Only generated labels are positional. Authored Markdown stays verbatim.
+        for (index, image) in loaded_attachments.iter_mut().enumerate() {
+            image.alt = format!("Attached image {}", index + 1);
+        }
+    }
     let attachments: Vec<_> = loaded_attachments
         .iter()
         .map(attachments::ValidatedAttachment::reference)
