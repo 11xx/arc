@@ -101,14 +101,12 @@ impl Coverage {
     }
 
     fn names(&mut self, dir: &Path) -> BTreeSet<String> {
-        let result = (|| -> Result<_> {
-            match dir.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(e) => return Err(e.into()),
-                Ok(m) if !m.is_dir() => bail!("not a regular directory"),
-                Ok(_) => sorted_artifact_names(dir),
-            }
-        })();
+        let result = match dir.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+            Ok(m) if !m.is_dir() => Err(anyhow::anyhow!("not a regular directory")),
+            Ok(_) => sorted_artifact_names(dir),
+        };
         result
             .unwrap_or_else(|e| {
                 self.gaps
