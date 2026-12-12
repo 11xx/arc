@@ -42,6 +42,7 @@ mod pins;
 mod private_text;
 mod reattribute;
 mod reconcile;
+pub(crate) mod relations;
 pub(crate) mod series;
 pub use series::ProofMode;
 mod workbench;
@@ -993,7 +994,8 @@ pub enum JournalCmd {
     },
     /// What one recorded session, or one intake item, already produced here:
     /// every item key filed against it, its disposition, the artifact when
-    /// one exists, and the events behind it (journal-source/2). Evidence events
+    /// one exists, and the events behind it (journal-source/2). Typed links
+    /// include their recorded writer and withdrawals. Evidence events
     /// identify the block and its writer separately from the source. This is what
     /// makes a repeated scan cheap — an item already filed, discharged, or
     /// judged to need no action answers for itself instead of being
@@ -1043,6 +1045,17 @@ pub enum JournalCmd {
     /// activity, independently of handoff age, verification and lease expiry.
     /// Gaps mean partial observations. No foreign ledger or registry is consulted.
     /// For a non-Git binding outside the project slug, set ARC_JOURNAL_DIR.
+    ///
+    /// --history expands one file, typed entry or exact change/event pair,
+    /// including archived records and withdrawn links. It skips cohort overlap.
+    /// Each expansion lists up to 20 direct links, artifacts, changes and topic
+    /// hints, 20 recent records per file and 20 kept facts and cited events per
+    /// change. Excerpts quote the first 1024 characters. Follow inspect commands
+    /// for complete reasoning and check whether stated conditions still hold.
+    /// A declared hypothesis or citation is unverified. A changed target
+    /// preserves the original judgment without establishing its current scope.
+    /// A standing distinct link to a whole file excludes only that pair from
+    /// comparisons while both bodies match. Larger groups name excluded pairs.
     Reconcile(reconcile::Options),
     /// Filed artifacts grouped by their writing session, with source references,
     /// changes that took them up, and consumption outcomes (arc-journal-filed/1).
@@ -1051,7 +1064,8 @@ pub enum JournalCmd {
     /// artifact they supersede. A successor must carry its supersedes link and
     /// match the complete staged body or have its source's recorded retirement.
     /// Unverified intents are omitted; journal doctor reports pending transitions.
-    /// Each item counts the evidence blocks appended to it. Open actionable
+    /// Each item counts appended evidence and lists typed relations in JSON,
+    /// including withdrawals. Open actionable
     /// items are stale after the threshold of recorded inactivity; active
     /// claims and evidence suppress staleness, and a pinned item is never stale. Plain reads record no activity.
     /// Records no events; ledger reads do not require a parseable append policy.
@@ -1134,9 +1148,21 @@ pub enum JournalCmd {
     /// and legacy records answer with their existing disposition without
     /// comparing payloads. Keyed evidence refuses unrecorded evidence blocks
     /// and embedded structural entry headings. Without a key each submission
-    /// appends a new block
+    /// appends a new block.
+    ///
+    /// --relation binds a reason to --ref FILE[#ENTRY] with the whole target
+    /// --basis from journal reconcile, or to an exact local --cite-change and --cite-event,
+    /// or both. Partial fulfillment requires --portion and --residual FILE.
+    /// Targets and residuals can be archived or consumed. Only the receiving
+    /// artifact must be live and hot. Declare an actor or harness and session.
+    /// The complete link participates in retry identity. Withdraw by evidence
+    /// ID with journal retract, even after archival. No link settles a question,
+    /// closes work or grants permission. Inspect either end with journal
+    /// reconcile FILE --history. Local references accompany journal exports.
     #[command(visible_alias = "append")]
     Evidence {
+        #[command(flatten)]
+        link: Box<relations::Options>,
         #[command(flatten)]
         source: SourceArgs,
         /// Artifact filename inside the journal dir (a name, not a path)
@@ -1558,7 +1584,9 @@ pub enum JournalCmd {
     /// turn. Retracted evidence is
     /// marked withdrawn in `show --json`. The block stays in the
     /// artifact, because an argument withdrawn is a different record from an
-    /// argument never made. A consumed artifact accepts retractions
+    /// argument never made. Consumed and archived artifacts accept retractions.
+    /// Withdrawing a typed link requires a declared actor or harness and session.
+    /// The link, its basis and any residual owner remain readable in history.
     Retract {
         /// Artifact filename inside the journal dir (a name, not a path)
         filename: String,
@@ -1757,7 +1785,8 @@ pub enum JournalCmd {
     /// Records no events; ledger reads do not require a parseable append policy.
     /// JSON artifact and entry recorded_by objects retain the raw model with
     /// model_recorded: false when missing, a placeholder or a session id;
-    /// valid models omit the flag.
+    /// valid models omit the flag. JSON includes typed evidence links and
+    /// cited_by backlinks with their withdrawals, independent of prose.
     Show {
         /// An artifact or entry address, or a topic
         filename: String,
@@ -1808,6 +1837,7 @@ pub enum JournalCmd {
     },
     /// Derived summary of a discussion: stance tally, participants, replies,
     /// age, and resolution with a resolver-participation flag (read-only).
+    /// JSON lists typed evidence backlinks separately from the stance tally.
     /// The tally counts `Position: for | against | amend` lines inside
     /// `### Position` blocks, and flags blocks that state no stance. Indented
     /// code and unrecorded fenced entry examples are prose; recorded position,
@@ -2158,7 +2188,9 @@ pub enum JournalCmd {
     /// replica, and every artifact the selection references by filename.
     /// A relocated artifact cannot travel, so naming or referencing one
     /// refuses the export. Keyed evidence must match its receipt or a recorded
-    /// redaction. Exports arc-journal-bundle/2.
+    /// redaction. Typed links carry local targets and residual artifacts even
+    /// after withdrawal. A cited ledger event travels only as an identifier.
+    /// Exports arc-journal-bundle/2.
     /// Checksums retain event field order and opaque payload tokens, excluding
     /// formatting whitespace.
     /// Records no events; ledger reads do not require a parseable append policy.
@@ -2454,6 +2486,7 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             &attach,
         ),
         JournalCmd::Evidence {
+            link,
             source,
             filename,
             body_file,
@@ -2461,6 +2494,7 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             attach,
         } => evidence(
             ctx,
+            link.link()?,
             &source,
             &filename,
             body_file.as_deref(),
@@ -3065,6 +3099,10 @@ fn locate_exchange_artifact(hot: &Path, file: &str) -> Result<&'static str> {
 /// that settled the work; both are followed so the bundle can stand alone.
 pub(crate) fn artifact_references(event: &JournalEvent) -> Result<Vec<ArtifactReference>> {
     let mut references = Vec::new();
+    if let Some(link) = &event.relation {
+        link.validate()?;
+        references.extend(link.local().cloned().map(ArtifactReference::Local));
+    }
     if let Some(source) = event.supersedes.as_deref() {
         if parse_artifact_name(source).is_some() {
             references.push(ArtifactReference::Local(source.to_string()));
@@ -3113,6 +3151,33 @@ impl JournalEvent {
             .flatten()
     }
 
+    pub(crate) fn check_relation_binding(&self) -> Result<()> {
+        if let Some(link) = &self.relation {
+            if self.evidence_payload_digest.as_ref() != Some(&link.payload_digest()?) {
+                bail!("evidence payload differs from its typed relation");
+            }
+        }
+        Ok(())
+    }
+
+    /// A withdrawal must identify the same entry and reason in both records.
+    pub(crate) fn check_withdrawal(&self, block: &str) -> Result<()> {
+        if self.event == "retraction" && self.digest.is_some() {
+            let (_, body) = block
+                .split_once("\n\n")
+                .context("missing retraction body")?;
+            let (target, note) = body
+                .split_once("\n\n")
+                .context("missing withdrawal reason")?;
+            if target.strip_prefix("Target: ") != self.target.as_deref()
+                || Some(note.trim()) != self.note.as_deref()
+            {
+                bail!("withdrawal differs from its recorded target or reason");
+            }
+        }
+        Ok(())
+    }
+
     /// Check the caller-visible payload against the unredacted published block.
     pub(crate) fn check_evidence_payload(&self, block: &str) -> Result<()> {
         let Some(expected) = &self.evidence_payload_digest else {
@@ -3125,8 +3190,12 @@ impl JournalEvent {
         let suffix = title
             .map(|value| format!("): {value}"))
             .unwrap_or_else(|| ")".to_string());
+        let content = self
+            .relation
+            .as_ref()
+            .map_or(expected, |link| &link.content_digest);
         if !heading.ends_with(&suffix)
-            || evidence_payload_digest(title, body, &self.attachments)? != *expected
+            || evidence_payload_digest(title, body, &self.attachments)? != *content
         {
             bail!("evidence payload differs from its receipt");
         }
@@ -3360,6 +3429,11 @@ fn import_artifacts(ctx: &Ctx, input: &str, dry_run: bool) -> Result<i32> {
         });
     }
     check_evidence_keys(
+        local_events
+            .iter()
+            .chain(plan.iter().flat_map(|entry| &entry.new_events)),
+    )?;
+    relations::check_identities(
         local_events
             .iter()
             .chain(plan.iter().flat_map(|entry| &entry.new_events)),
@@ -6959,7 +7033,7 @@ const MAX_FEEDBACK_KEY_BYTES: usize = 200;
 /// durable transaction intent.
 const MAX_ARTIFACT_FILENAME_BYTES: usize = 255;
 
-/// Atomically publish one hot artifact body (new or updated) and its journal
+/// Atomically publish one artifact body (new or updated) and its journal
 /// event through the recoverable journal transaction under the caller's
 /// transition lock and the journal events lock (`transition` -> `events`).
 ///
@@ -6990,7 +7064,16 @@ fn commit_body_and_event(
     let _events = lock_journal_events(dir)?;
     std::fs::create_dir_all(dir)
         .with_context(|| format!("cannot create archive dir {}", dir.display()))?;
-    let path = dir.join(filename);
+    let cold = event.storage_at_write.as_deref() == Some("archived");
+    let path = if cold {
+        archive_dir(dir).join(filename)
+    } else {
+        dir.join(filename)
+    };
+    if let Some(link) = &event.relation {
+        let events = read_events_strict_in(dir)?.unwrap_or_default();
+        link.check_write(ctx, dir, &events)?;
+    }
     if existing_body_digest.is_none() && path.exists() {
         bail!(
             "cannot create {} (an artifact with this second's timestamp already exists)",
@@ -7006,7 +7089,12 @@ fn commit_body_and_event(
 
     let artifact = crate::journal_exchange::BundledArtifact {
         file: filename.to_string(),
-        storage: crate::journal_exchange::HOT_STORAGE.to_string(),
+        storage: if cold {
+            crate::journal_exchange::COLD_STORAGE
+        } else {
+            crate::journal_exchange::HOT_STORAGE
+        }
+        .to_string(),
         digest: crate::journal_exchange::body_digest(&new_body),
         body: new_body,
         events: Vec::new(),
@@ -8002,6 +8090,8 @@ struct SourceItemEvent {
     evidence_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recorded_by: Option<RecordedIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -8087,6 +8177,10 @@ fn source_report(
             file: event.file.clone(),
             source: source.clone(),
             evidence_id: event.evidence_id.clone(),
+            link: event
+                .relation
+                .as_ref()
+                .map(|_| relations::describe(event, &events)),
             recorded_by: event
                 .evidence_id
                 .as_ref()
@@ -8178,6 +8272,8 @@ pub(crate) struct FiledItem {
     changes: Vec<String>,
     /// Evidence blocks appended to the item.
     evidence: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    relations: Vec<serde_json::Value>,
     sources: Vec<ArtifactSource>,
 }
 
@@ -8429,6 +8525,11 @@ pub(crate) fn filed_report_in(
             untouched_days,
             changes: promotions,
             evidence,
+            relations: related
+                .iter()
+                .filter(|e| e.file.as_deref() == Some(file) && e.relation.is_some())
+                .map(|e| relations::describe(e, related))
+                .collect(),
             sources,
         });
     }
@@ -8950,6 +9051,7 @@ fn check_evidence_blocks(body: &str, events: &[JournalEvent], file: &str) -> Res
 /// activity time, and the writer.
 fn evidence(
     ctx: &Ctx,
+    mut relation: Option<relations::Link>,
     declared: &SourceArgs,
     filename: &str,
     body_file: Option<&str>,
@@ -9001,18 +9103,29 @@ fn evidence(
     }
 
     let _transition = lock_journal_transition(&dir)?;
-    let recorded = if key.is_some() {
+    let recorded = if key.is_some() || relation.is_some() {
         read_events_strict_in(&dir)?.unwrap_or_default()
     } else {
         read_events(&dir)?
     };
-    let payload = if let Some((origin, key)) = key {
-        let digest = evidence_payload_digest(title.as_deref(), &body, &attachments)?;
+    let payload = if let Some(link) = &mut relation {
+        link.content_digest = evidence_payload_digest(title.as_deref(), &body, &attachments)?;
+        Some(link.payload_digest()?)
+    } else if key.is_some() {
+        Some(evidence_payload_digest(
+            title.as_deref(),
+            &body,
+            &attachments,
+        )?)
+    } else {
+        None
+    };
+    if let Some((origin, key)) = key {
         if let Some(existing) = recorded_item(&recorded, origin, key) {
             check_evidence_keys(&recorded)?;
             let summary = existing_item(&recorded, existing);
             if let Some(previous) = &existing.evidence_payload_digest {
-                if previous != &digest {
+                if Some(previous) != payload.as_ref() {
                     bail!("conflicting evidence payload for item {key:?}; {summary}");
                 }
                 let file = existing
@@ -9027,10 +9140,10 @@ fn evidence(
             println!("{summary}");
             return Ok(0);
         }
-        Some(digest)
-    } else {
-        None
-    };
+    }
+    if relation.is_some() {
+        check_evidence_keys(&recorded)?;
+    }
     let (_, path, topic, _kind) = open_artifact(ctx, filename)?;
     let mut scan = EntryScan::after_recorded(&recorded, filename);
     for line in body.lines() {
@@ -9038,7 +9151,7 @@ fn evidence(
             if is_position_heading(line) {
                 bail!("evidence cannot contain a structural position heading; quote the example or use journal position");
             }
-            if key.is_some() && entry_heading_token(line).is_some() {
+            if payload.is_some() && entry_heading_token(line).is_some() {
                 bail!(
                     "keyed evidence cannot contain a structural entry heading; quote the example"
                 );
@@ -9066,7 +9179,8 @@ fn evidence(
     event.source = source;
     event.item_key = item_key;
     event.evidence_payload_digest = payload;
-    if event.source.is_some() {
+    event.relation = relation;
+    if event.source.is_some() || event.relation.is_some() {
         let mut contents =
             std::io::read_to_string(workbench::open_journal_file(&dir, false, filename)?)?;
         let basis = crate::journal_exchange::body_digest(&contents);
@@ -9074,6 +9188,12 @@ fn evidence(
         contents.push_str(&block);
         if event.evidence_payload_digest.is_some() {
             event.digest = Some(crate::journal_exchange::body_digest(&block));
+            if event.relation.is_some() {
+                event.relation_scope = Some(crate::journal_exchange::body_digest(&contents));
+                if !event.known() {
+                    bail!("typed evidence requires a declared actor or harness and session");
+                }
+            }
             let mut events = recorded;
             events.push(event.clone());
             check_evidence_blocks(&contents, &events, filename)?;
@@ -9102,7 +9222,7 @@ fn evidence(
             att.bytes.len()
         );
     }
-    if event.item_key.is_some() {
+    if event.item_key.is_some() || event.relation.is_some() {
         println!("recorded: {filename} [open] {evidence_id}");
     } else {
         println!("{}", path.display());
@@ -10643,7 +10763,7 @@ fn retract(ctx: &Ctx, filename: &str, target: &str, body_file: &str) -> Result<i
         "### Retraction {amendment_id} ({})",
         heading_stamp(attribution(ctx, harness.as_deref()), &ts)
     );
-    append_block(&path, &heading, &format!("Target: {target}\n\n{body}"))?;
+    let text = format!("Target: {target}\n\n{body}");
 
     let mut event = JournalEvent::base(ctx, now, &topic, "retraction");
     event.file = Some(filename.to_string());
@@ -10651,7 +10771,34 @@ fn retract(ctx: &Ctx, filename: &str, target: &str, body_file: &str) -> Result<i
     event.target = Some(target.to_string());
     event.settlement = settlement;
     event.note = Some(body.trim().to_string());
-    append_event(ctx, &dir, &event)?;
+    if events
+        .iter()
+        .any(|e| e.file == event.file && e.evidence_id == event.target && e.relation.is_some())
+    {
+        if !relations::attributable(&event) {
+            bail!("withdrawing typed evidence requires a declared actor or harness and session");
+        }
+        let mut history = read_events_strict_in(&dir)?.context("missing evidence history")?;
+        check_evidence_keys(&history)?;
+        let basis = crate::journal_exchange::body_digest(&artifact);
+        let block = block_bytes(&heading, &text);
+        event.digest = Some(crate::journal_exchange::body_digest(&block));
+        event.storage_at_write = Some(
+            if path.parent() == Some(dir.as_path()) {
+                "hot"
+            } else {
+                "archived"
+            }
+            .into(),
+        );
+        let contents = artifact + &block;
+        history.push(event.clone());
+        check_evidence_blocks(&contents, &history, filename)?;
+        commit_body_and_event(ctx, &dir, filename, Some(basis), contents, &event, &[])?;
+    } else {
+        append_block(&path, &heading, &text)?;
+        append_event(ctx, &dir, &event)?;
+    }
     println!("{}", path.display());
     Ok(0)
 }
@@ -12235,6 +12382,11 @@ pub(crate) struct JournalEvent {
     /// The separate block digest binds the exact published heading and text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) evidence_payload_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relation: Option<relations::Link>,
+    /// Digest of the source including this block, for scope comparisons only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relation_scope: Option<String>,
     /// Stance explicitly written by `journal position --stance`. Optional so
     /// position events written before the flag remain valid journal event
     /// input.
@@ -12767,6 +12919,8 @@ impl JournalEvent {
             position_id: None,
             evidence_id: None,
             evidence_payload_digest: None,
+            relation: None,
+            relation_scope: None,
             stance: None,
             reference: None,
             question_id: None,
@@ -12922,8 +13076,20 @@ impl JournalEvent {
                     self.event != "evidence"
                         || !valid_digest(payload)
                         || !self.digest.as_deref().is_some_and(valid_digest)
-                        || !self.item_key.as_deref().is_some_and(valid_item_key)
+                        || (self.relation.is_none() && self.item_key.is_none())
+                        || self.item_key.as_deref().is_some_and(|s| !valid_item_key(s))
                 })
+        {
+            return false;
+        }
+        if self.relation.is_some() != self.relation_scope.is_some()
+            || self.relation.as_ref().is_some_and(|link| {
+                self.evidence_payload_digest.is_none()
+                    || !valid_digest(&link.content_digest)
+                    || !relations::attributable(self)
+                    || !self.relation_scope.as_deref().is_some_and(valid_digest)
+                    || link.validate().is_err()
+            })
         {
             return false;
         }
@@ -18818,6 +18984,7 @@ fn inspect_entry_blocks(
     events: &[JournalEvent],
     problems: &mut Vec<DoctorFinding>,
 ) -> Result<()> {
+    relations::inspect(hot, events, problems);
     if let Err(error) = check_evidence_keys(events) {
         problems.push(DoctorFinding {
             code: "ambiguous-evidence-receipt",
@@ -18937,6 +19104,9 @@ fn structured_entries(
             "retracted": id.is_some_and(|id| amendments.is_retracted(id)),
         });
         if kind == "evidence" {
+            if let Some(event) = event.filter(|e| e.relation.is_some()) {
+                value["link"] = relations::describe(event, events);
+            }
             if let Some(event) = event.filter(|event| event.source.is_some()) {
                 value["source"] = serde_json::json!(event.source);
                 if let Some(key) = &event.item_key {
@@ -19076,6 +19246,7 @@ fn show_artifact(location: &ArtifactLocation, json: bool) -> Result<i32> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "schema": "arc-journal-artifact/3",
+                "cited_by": relations::backlinks(&events,filename,None),
                 "file": filename,
                 "body": body,
                 "attachments": attachment_rows,
@@ -19170,6 +19341,7 @@ fn show_entry(ctx: &Ctx, address: &JournalAddress, id: &str, json: bool) -> Resu
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "schema": "arc-journal-entry/1",
+                "cited_by": relations::backlinks(&events,&file,Some(id)),
                 "address": format!("{}{id}", address.prefix()),
                 "journal": hot.display().to_string(),
                 "file": file,
@@ -20351,6 +20523,8 @@ struct DiscussionPosition {
 
 #[derive(Serialize)]
 struct DiscussionSummary {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cited_by: Vec<serde_json::Value>,
     storage: &'static str,
     resolution_status: Option<String>,
     resolution_basis: Option<String>,
@@ -21042,6 +21216,7 @@ fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
     let (resolution_status, resolution_basis) = artifact_resolution(&events, filename);
     let (last_position_at, has_archived_positions) = position_metadata(&events, filename);
     let summary = DiscussionSummary {
+        cited_by: relations::backlinks(&events, filename, None),
         storage: if dir.join(filename).try_exists()? {
             "hot"
         } else {

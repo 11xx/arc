@@ -486,6 +486,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          Pending transitions carry diagnostics and supply neither
                          filings nor naming handoffs/conclusions.
   arc journal reconcile --help   Local filing cohorts, overlap and gaps. Pickup and landing leave acceptance open.
+  arc journal reconcile FILE --history   Prior reasoning, typed evidence and withdrawals.
   arc journal filed [--session ID] [--stale 14] [--json]
                          Filed artifacts grouped by writing session, retaining
                          distillation sources and superseded origins. Direct writes
@@ -695,6 +696,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          another target or after archive. Changed payloads
                          refuse. A prior filing answers for itself. See
                          `arc journal evidence --help` for payload rules.
+                         Inspect `--relation` with `arc journal reconcile FILE --history`.
                          Structural position headings in evidence refuse;
                          fenced and indented examples are prose. Evidence and
                          position check target availability before reading the
@@ -8480,7 +8482,7 @@ SCHEMAS
   - `pinned` can name a `guide` topic, `consumed` a `promoted_to_global`
     memory filename and `reopened` a `reopens` consumption digest.
   - `note` and `evidence` can carry `feedback_key` and `feedback_route`.
-    Keyed evidence can bind `evidence_payload_digest` and a block `digest`.
+    Evidence can bind `relation`, `relation_scope`, `evidence_payload_digest` and block `digest`.
   - Writes and appends can list `attachments` with `path`, `sha256`,
     `media_type` and `bytes`. Optional `attachments` arrays in
     `arc-journal-bundle/2` and `arc-journal-spool/2` carry the raster images.

@@ -583,3 +583,392 @@ fn historical_source_matches_require_both_origin_and_key() {
     assert_eq!(matches[0]["files"], serde_json::json!([a, b]));
     assert_eq!(view["counts"]["total"], 4);
 }
+
+#[test]
+fn history_joins_archived_rejection_and_kept_claims_without_reviving_work() {
+    let repo = Repo::new();
+    let (dir, source) = journal_artifact(&repo, "finding", "incident", "# Counterexample\n");
+    let (_, decision) = journal_artifact(
+        &repo,
+        "choice",
+        "decision",
+        "# Rejected\nCannot preserve order.\n",
+    );
+    let (_, residual) = journal_artifact(&repo, "remaining", "todo", "# Retest ordering\n");
+    let (_, context) = journal_artifact(&repo, "choice", "conclusion", "# Another scope\n");
+    let (_, plan) = journal_artifact(&repo, "attempt", "todo", "# Try ordering\n");
+    let change = begin_without_checkout(&repo, "attempt", &["--from-journal", &plan]);
+    for (kind, text) in [
+        ("rejected", "lost descending order"),
+        ("hypothesis", "maybe stable"),
+        ("constraint", "preserve duplicates"),
+    ] {
+        stdout(
+            repo.arc(&repo.root)
+                .args(["keep", &change, "--kind", kind, "--body", text]),
+        );
+    }
+    stdout(repo.arc(&repo.root).args(["close", &change, "--abandoned"]));
+    stdout(repo.arc(&repo.root).args(["journal", "archive", &plan]));
+    let before = report(&repo, &[&plan, "--history"]);
+    let prior = &before["history"]["changes"][0];
+    assert_eq!(prior["closure"], "abandoned");
+    assert_eq!(prior["kept"][1]["kind"], "hypothesis");
+    assert_eq!(prior["kept"][1]["basis"], "claim");
+    let event = prior["kept"][2]["event_id"].as_str().unwrap();
+    stdout(repo.arc(&repo.root).args(["journal", "archive", &decision]));
+    let target = report(&repo, &[&decision]);
+    let basis = row(&target, &decision)["body_digest"].as_str().unwrap();
+    let append = |change: &str, event: &str| {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.args([
+            "journal",
+            "append",
+            &source,
+            "--relation",
+            "partial",
+            "--ref",
+            &decision,
+            "--basis",
+            basis,
+            "--cite-change",
+            change,
+            "--cite-event",
+            event,
+            "--reason",
+            "Only covers ascending order",
+            "--portion",
+            "ascending",
+            "--residual",
+            &residual,
+            "--condition",
+            "if stability holds",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Synthetic finding.");
+        cmd
+    };
+    append(&change, "missing").assert().failure();
+    append("../other", event).assert().failure();
+    let written = stdout(&mut append(&change, event));
+    let id = written.split_whitespace().last().unwrap();
+    for selector in [
+        &[&decision[..], "--context-topic", "choice"][..],
+        &[id],
+        &["--cite-change", &change, "--cite-event", event],
+    ] {
+        let mut args = vec!["--history"];
+        args.extend(selector);
+        let view = report(&repo, &args);
+        let history = &view["history"];
+        assert_eq!(history["relations"].as_array().unwrap().len(), 1);
+        assert_eq!(history["relations"][0]["standing"], "recorded", "{view}");
+        assert_eq!(history["relations"][0]["ledger_event_found"], true);
+        assert_eq!(history["relations"][0]["relation"]["residual"], residual);
+        assert_eq!(history["artifacts"][&decision]["storage"], "archived");
+        assert!(history["artifacts"][&decision]["excerpt"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot preserve order"));
+        assert_eq!(
+            history["changes"][0]["kept"][0]["body"]["text"],
+            "lost descending order"
+        );
+        assert_eq!(history["acceptance"], "unknown");
+        if selector.len() == 3 {
+            assert!(history["possible_context"].to_string().contains(&context));
+        }
+    }
+    let rendered =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "reconcile", &decision, "--history"]),
+        );
+    assert!(
+        rendered.contains("lost descending order")
+            && rendered.contains("Only covers ascending order")
+    );
+    assert_eq!(row(&report(&repo, &[&residual]), &residual)["fate"], "open");
+    fs::write(repo.root.join(".git/config"), "[bad\n").unwrap();
+    let broken = json_stdout(repo.arc(&repo.root).env("ARC_JOURNAL_DIR", &dir).args([
+        "journal",
+        "reconcile",
+        id,
+        "--history",
+        "--json",
+    ]));
+    assert_eq!(broken["coverage"]["ledger"], "unreadable");
+    assert_eq!(broken["history"]["relations"][0]["standing"], "unknown");
+    assert_eq!(
+        broken["history"]["relations"][0]["relation"]["condition"],
+        "if stability holds"
+    );
+}
+
+#[test]
+fn typed_history_refuses_foreign_or_ambiguous_entries_and_preserves_conflicts() {
+    let repo = Repo::new();
+    let (dir, source) = journal_artifact(&repo, "finding", "incident", "# Finding\n");
+    let (_, target) = journal_artifact(&repo, "target", "discussion", "# Discuss\n");
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "evidence", &target, "--body-file", "-"])
+            .write_stdin("Hypothesis"),
+    );
+    let shown = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &target, "--json"]),
+    );
+    let id = shown["evidence"][0]["id"].as_str().unwrap();
+    let addr = format!("{target}#{id}");
+    let view = report(&repo, &[&target]);
+    let basis = row(&view, &target)["body_digest"].as_str().unwrap();
+    let submit = |reference: &str, kind: &str| {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.args([
+            "journal",
+            "evidence",
+            &source,
+            "--relation",
+            kind,
+            "--ref",
+            reference,
+            "--basis",
+            basis,
+            "--reason",
+            "Claim",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Evidence");
+        cmd
+    };
+    for invalid in [
+        format!("other::{addr}"),
+        format!("../{addr}"),
+        format!("{target}#evd-{}", "0".repeat(26)),
+    ] {
+        submit(&invalid, "supports").assert().failure();
+    }
+    submit(&addr, "partial").assert().failure();
+    for kind in ["supports", "contradicts"] {
+        stdout(&mut submit(&addr, kind));
+    }
+    for subject in [id, &addr, &target] {
+        let shown = json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "show", subject, "--json"]),
+        );
+        assert_eq!(shown["cited_by"].as_array().unwrap().len(), 2);
+        let history = report(&repo, &[subject, "--history"]);
+        assert_eq!(
+            history["history"]["relations"][0]["relation"]["kind"],
+            "contradicts"
+        );
+        assert_eq!(
+            history["history"]["relations"][1]["relation"]["kind"],
+            "supports"
+        );
+    }
+    let summary =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &target, "--json"]),
+        );
+    assert_eq!(summary["cited_by"].as_array().unwrap().len(), 2);
+    assert_eq!(summary["positions"], 0);
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "retract",
+                &target,
+                "--target",
+                id,
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Wrong premise"),
+    );
+    submit(&addr, "revisit")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("stale evidence basis"));
+    let history = report(&repo, &[id, "--history"]);
+    assert_eq!(history["history"]["relations"][0]["comparison"], "amended");
+    assert_eq!(history["history"]["relations"][0]["target_retracted"], true);
+    fs::remove_file(dir.join(&target)).unwrap();
+    repo.arc(&repo.root)
+        .args(["journal", "doctor"])
+        .assert()
+        .failure();
+    let missing = report(&repo, &[&source, "--history"]);
+    assert_eq!(missing["history"]["relations"][0]["standing"], "unknown");
+    assert_eq!(missing["partial"], true);
+}
+
+#[test]
+fn distinct_judgment_excludes_only_the_unchanged_pair() {
+    let repo = Repo::new();
+    let (_, source) = journal_artifact(&repo, "one", "todo", "# Same\n");
+    let (_, target) = journal_artifact(&repo, "two", "todo", "# Same\n");
+    let (_, other) = journal_artifact(&repo, "three", "todo", "# Same\n");
+    let observed = report(&repo, &[&target]);
+    let basis = row(&observed, &target)["body_digest"].as_str().unwrap();
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "append",
+                &source,
+                "--relation",
+                "distinct",
+                "--ref",
+                &target,
+                "--basis",
+                basis,
+                "--reason",
+                "Different users",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Compare scopes"),
+    );
+    let view = report(&repo, &[&source]);
+    assert_eq!(view["distinct_pairs"][0]["target"], target);
+    assert!(view["hints"][0]["files"].to_string().contains(&other));
+    assert!(!view["hints"][0]["files"].to_string().contains(&target));
+    assert_eq!(
+        report(&repo, &[])["hints"][0]["excluded_pairs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "append", &source, "--body-file", "-"])
+            .write_stdin("Scope changed"),
+    );
+    let after = report(&repo, &[&source]);
+    assert!(after["distinct_pairs"].as_array().unwrap().is_empty());
+    assert!(after["hints"][0]["files"].to_string().contains(&target));
+}
+
+#[test]
+fn history_preserves_each_answer_and_the_standing_settlement() {
+    let repo = Repo::new();
+    let (dir, file) = journal_artifact(&repo, "choice", "discussion", "# Choose\n");
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "question",
+                &file,
+                "--placement",
+                "opening",
+                "--option",
+                "a",
+                "--option",
+                "b",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Which?"),
+    );
+    let events = journal_event_log(&dir);
+    let question = events.last().unwrap()["question_id"].as_str().unwrap();
+    for choice in ["a", "b"] {
+        stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    "answer",
+                    &file,
+                    "--question",
+                    question,
+                    "--option",
+                    choice,
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("Reason"),
+        );
+        if choice == "a" {
+            stdout(
+                repo.arc(&repo.root)
+                    .args([
+                        "journal",
+                        "retract",
+                        &file,
+                        "--target",
+                        &format!("answer:{question}"),
+                        "--body-file",
+                        "-",
+                    ])
+                    .write_stdin("New evidence"),
+            );
+        }
+    }
+    let before = fs::read(dir.join("events.jsonl")).unwrap();
+    let view = report(&repo, &[question, "--history"]);
+    let rows = &view["history"]["artifacts"][&file]["records"];
+    assert_eq!(rows[0]["standing_answer"][0], "b");
+    assert_eq!(rows[1]["standing"], false);
+    assert_eq!(rows[2]["settlement"], rows[1]["settlement"]);
+    assert_eq!(rows[3]["standing"], true);
+    assert_ne!(rows[3]["settlement"], rows[1]["settlement"]);
+    assert_eq!(view["coverage"]["bodies_read"], 1);
+    assert_eq!(before, fs::read(dir.join("events.jsonl")).unwrap());
+}
+
+#[test]
+fn bounded_history_names_omissions_and_never_follows_a_second_link() {
+    let repo = Repo::new();
+    let (_, a) = journal_artifact(
+        &repo,
+        "one",
+        "todo",
+        &format!("# One\n{}", "λ".repeat(1100)),
+    );
+    let (_, b) = journal_artifact(&repo, "two", "todo", "# Two\n");
+    let (_, c) = journal_artifact(&repo, "three", "todo", "# Three\n");
+    for (source, target, count) in [(&b, &c, 1), (&a, &b, 21)] {
+        let view = report(&repo, &[target]);
+        let basis = row(&view, target)["body_digest"].as_str().unwrap();
+        for _ in 0..count {
+            stdout(
+                repo.arc(&repo.root)
+                    .args([
+                        "journal",
+                        "evidence",
+                        source,
+                        "--relation",
+                        "revisit",
+                        "--ref",
+                        target,
+                        "--basis",
+                        basis,
+                        "--reason",
+                        "Check later",
+                        "--body-file",
+                        "-",
+                    ])
+                    .write_stdin("Evidence"),
+            );
+        }
+    }
+    let view = report(&repo, &[&a, "--history"]);
+    assert_eq!(view["coverage"]["bodies_read"], 2);
+    assert_eq!(
+        view["history"]["artifacts"][&a]["excerpt"]["truncated"],
+        true
+    );
+    assert!(view["history"]["artifacts"].get(&c).is_none());
+    assert_eq!(view["history"]["relations"].as_array().unwrap().len(), 20);
+    assert!(view["coverage"]["gaps"]
+        .to_string()
+        .contains("1 links omitted"));
+    assert_eq!(view["partial"], true);
+}

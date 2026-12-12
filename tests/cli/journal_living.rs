@@ -645,3 +645,198 @@ fn keyed_evidence_preserves_legacy_associations_and_keyless_append_semantics() {
         .assert()
         .success();
 }
+
+#[test]
+fn typed_evidence_serializes_competing_retries_and_keeps_the_exact_payload() {
+    use std::io::Write;
+    let repo = Repo::new();
+    let (dir, one) = journal_artifact(&repo, "one", "todo", "# One\n");
+    let (_, two) = journal_artifact(&repo, "two", "todo", "# Two\n");
+    let (_, target) = journal_artifact(&repo, "basis", "decision", "# Why\n");
+    let observed =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "reconcile", &target, "--json"]),
+        );
+    let digest = observed["items"][0]["body_digest"].as_str().unwrap();
+    let args = [
+        "--relation",
+        "supports",
+        "--ref",
+        &target,
+        "--basis",
+        digest,
+        "--reason",
+        "repeatable",
+        "--condition",
+        "test stable",
+    ];
+    let children: Vec<_> = [&one, &two, &one, &two]
+        .iter()
+        .map(|file| {
+            let mut request = vec![
+                "journal",
+                "evidence",
+                file.as_str(),
+                "--source",
+                ORIGIN,
+                "--item-key",
+                "typed",
+                "--body-file",
+                "-",
+            ];
+            request.extend(args);
+            repo.spawn_arc_piped(&repo.root, &request)
+        })
+        .collect();
+    let mut children = children;
+    for child in &mut children {
+        child.stdin.take().unwrap().write_all(b"observed").unwrap();
+    }
+    let responses: Vec<_> = children
+        .into_iter()
+        .map(|child| {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|line| line.starts_with("recorded:"))
+            .count(),
+        1
+    );
+    let events = journal_event_log(&dir);
+    let receipt = events.last().unwrap();
+    assert_eq!(events.len(), 4);
+    let id = receipt["evidence_id"].as_str().unwrap();
+    assert!(responses.iter().all(|line| line.contains(id)));
+    let source = receipt["file"].as_str().unwrap();
+    let baseline = inventory(&dir, &[&one, &two, &target]);
+    let new_digest = format!("sha256:{}", "0".repeat(64));
+    for (index, replacement) in [
+        (1, "contradicts"),
+        (3, &one[..]),
+        (5, &new_digest),
+        (7, "another"),
+        (9, "new"),
+    ] {
+        let mut changed = args;
+        changed[index] = replacement;
+        evidence_request(&repo, &one, "typed", "observed")
+            .args(changed)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("conflicting evidence payload"));
+    }
+    evidence_request(&repo, &one, "typed", "observed")
+        .assert()
+        .failure();
+    assert_eq!(baseline, inventory(&dir, &[&one, &two, &target]));
+    stdout(repo.arc(&repo.root).args([
+        "journal", "correct", source, "--target", id, "--field", "title", "--value", "Amended",
+    ]));
+    stdout(repo.arc(&repo.root).args([
+        "journal",
+        "correct",
+        &target,
+        "--target",
+        "artifact",
+        "--field",
+        "title",
+        "--value",
+        "New basis",
+    ]));
+    let retry = stdout(
+        evidence_request(&repo, &two, "typed", "observed")
+            .env("ARC_SESSION", "next")
+            .args(args),
+    );
+    assert_eq!(retry, format!("existing: {source} [open] {id}\n"));
+    evidence_request(&repo, &one, "different", "observed")
+        .args(args)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("stale evidence basis"));
+    let source_report = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "source",
+        "--harness",
+        "miner",
+        "--session",
+        "recording",
+        "--json",
+    ]));
+    let link = &source_report["items"][0]["events"][0]["link"];
+    assert_eq!(link["corrected"][0][1], "Amended");
+    assert_eq!(link["source"]["session"], "recording");
+    assert_ne!(link["writer"]["session"], "next");
+    let filed = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    assert!(filed.to_string().contains(id));
+    let shown = json_stdout(repo.arc(&repo.root).args(["journal", "show", id, "--json"]));
+    assert_eq!(shown["entry"]["link"]["relation"]["basis"], digest);
+    assert_eq!(shown["entry"]["title"], "Amended");
+}
+
+#[test]
+fn redacted_typed_evidence_still_verifies_the_submitted_relation() {
+    let repo = Repo::new();
+    let (dir, file) = journal_artifact(&repo, "finding", "todo", "# Findings\n");
+    let (_, target) = journal_artifact(&repo, "claim", "decision", "# Reason\n");
+    let observed =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "reconcile", &target, "--json"]),
+        );
+    let digest = observed["items"][0]["body_digest"].as_str().unwrap();
+    let submit = || {
+        let mut cmd = evidence_request(&repo, &file, "binding", "private observation");
+        cmd.args([
+            "--relation",
+            "contradicts",
+            "--ref",
+            &target,
+            "--basis",
+            digest,
+            "--reason",
+            "Counterexample",
+        ]);
+        cmd
+    };
+    let first = stdout(&mut submit());
+    stdout(repo.arc(&repo.root).args([
+        "journal",
+        "redact",
+        &file,
+        "--replace",
+        "private observation",
+        "--with",
+        "removed",
+        "--reason",
+        "Privacy",
+    ]));
+    assert_eq!(
+        stdout(&mut submit()),
+        first.replace("recorded:", "existing:")
+    );
+    let mut events = journal_event_log(&dir);
+    let relation = events
+        .iter_mut()
+        .find(|e| e["relation"].is_object())
+        .unwrap();
+    relation["relation"]["reason"] = "substitution".into();
+    fs::write(
+        dir.join("events.jsonl"),
+        events.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let before = inventory(&dir, &[&file, &target]);
+    submit().assert().failure();
+    repo.arc(&repo.root)
+        .args(["journal", "doctor"])
+        .assert()
+        .failure();
+    assert_eq!(before, inventory(&dir, &[&file, &target]));
+}

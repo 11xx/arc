@@ -280,11 +280,12 @@ impl JournalBundle {
         if artifacts_digest(&self.artifacts, &self.attachments)? != self.artifacts_sha256 {
             bail!("journal bundle artifact checksum does not match");
         }
+        let mut known = Vec::new();
         for artifact in &self.artifacts {
-            validate_references(artifact, &files)?;
+            validate_references(artifact, &files, &mut known)?;
             validate_attachment_references(artifact, &carried_attachments)?;
         }
-        Ok(())
+        crate::journal::relations::validate_bundle(&self.artifacts, &known)
     }
 }
 
@@ -323,7 +324,11 @@ fn validate_attachment_references(
 /// Every artifact reference one bundled event makes must resolve inside the
 /// bundle, so an import cannot install a record that points at a journal it
 /// does not hold.
-fn validate_references(artifact: &BundledArtifact, files: &BTreeSet<&str>) -> Result<()> {
+fn validate_references(
+    artifact: &BundledArtifact,
+    files: &BTreeSet<&str>,
+    known: &mut Vec<JournalEvent>,
+) -> Result<()> {
     for event in &artifact.events {
         let Ok(event) = serde_json::from_str::<JournalEvent>(event.get()) else {
             continue;
@@ -349,6 +354,7 @@ fn validate_references(artifact: &BundledArtifact, files: &BTreeSet<&str>) -> Re
                 ),
             }
         }
+        known.push(event);
     }
     Ok(())
 }
@@ -671,7 +677,11 @@ fn revision<'a>(
         {
             bail!("{heading} (no unique append event)");
         }
+        if *recorded == Some(digest.as_str()) {
+            event.check_withdrawal(block)?;
+        }
         if event.evidence_payload_digest.is_some() {
+            event.check_relation_binding()?;
             let original = recorded.context("missing evidence block digest")?;
             if digest == original {
                 event

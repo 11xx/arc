@@ -1,6 +1,8 @@
 //! Read-only comparison within a single journal. Cross-project references
 //! are observations, never additional places to look for evidence.
 
+mod history;
+
 use super::*;
 use crate::context::shell_quote;
 use crate::model::Closure;
@@ -26,6 +28,18 @@ pub struct Options {
     /// One bare local artifact filename, including archived or consumed history
     #[arg(value_name="FILE", conflicts_with_all=["scope","kind","since","until"])]
     file: Option<String>,
+    /// Expand exact local history by FILE, ENTRY-ID, FILE#ENTRY-ID or change and event
+    #[arg(long, conflicts_with_all=["scope","kind","since","until"])]
+    history: bool,
+    /// Exact change ID for reverse lookup of a ledger citation
+    #[arg(long="cite-change", requires_all=["history","event"], conflicts_with="file")]
+    change: Option<String>,
+    /// Exact event ID on the named change
+    #[arg(long = "cite-event", requires = "change")]
+    event: Option<String>,
+    /// Include possible context with this exact topic, without inferring a link
+    #[arg(long, requires = "history")]
+    context_topic: Option<String>,
     /// Population to count before narrowing by kind and filing time
     #[arg(long, value_enum, default_value = "current")]
     scope: Scope,
@@ -49,6 +63,8 @@ pub struct Options {
 
 #[derive(Default, Serialize)]
 struct Coverage {
+    #[serde(skip)]
+    store: Option<Store>,
     ledger: &'static str,
     repository_id: Option<String>,
     journal_events: usize,
@@ -72,7 +88,9 @@ impl Coverage {
         match filed_store(hot, project).and_then(|s| {
             s.map(|s| {
                 self.repository_id = Some(s.repository_id.clone());
-                s.read_states()
+                let result = s.read_states();
+                self.store = Some(s);
+                result
             })
             .transpose()
         }) {
@@ -155,6 +173,8 @@ enum Basis {
 #[derive(Default)]
 struct Groups {
     keys_valid: bool,
+    verified: BTreeMap<String, String>,
+    distinct: Vec<(String, String, String, String)>,
     by_basis: BTreeMap<Basis, BTreeSet<String>>,
 }
 
@@ -166,11 +186,36 @@ impl Groups {
             .insert(subject.into());
     }
 
-    fn finish(self, focus: Option<&str>, global: bool) -> (Vec<Value>, Vec<Value>) {
+    fn finish(self, focus: Option<&str>, global: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+        let distinct: Vec<_> = self
+            .distinct
+            .into_iter()
+            .filter(|(source, target, basis, _)| {
+                source != target
+                    && self.verified.get(target) == Some(basis)
+                    && focus.is_none_or(|f| f == source || f == target)
+            })
+            .collect();
+        let suppressed = distinct.iter().map(|(source,target,basis,id)| {
+            json!({"source":source,"target":target,"basis":basis,"evidence_id":id})
+        }).collect();
         let mut inferred = Vec::new();
         let mut hints = Vec::new();
-        for (basis, files) in self.by_basis {
+        for (basis, mut files) in self.by_basis {
             if files.len() < 2 || focus.is_some_and(|f| !files.contains(f)) {
+                continue;
+            }
+            let mut excluded = Vec::new();
+            for (source, target, _, _) in &distinct {
+                if files.contains(source) && files.contains(target) {
+                    if let Some(file) = focus {
+                        files.remove(if file == source { target } else { source });
+                    } else {
+                        excluded.push([source, target]);
+                    }
+                }
+            }
+            if files.len() < 2 || (files.len() == 2 && !excluded.is_empty()) {
                 continue;
             }
             let list = if matches!(basis, Basis::Topic { .. } | Basis::Title { .. }) {
@@ -179,9 +224,9 @@ impl Groups {
                 &mut inferred
             };
             let inspect: Vec<_> = files.iter().map(|f| read_command(global, f)).collect();
-            list.push(json!({"basis": basis, "files": files, "inspect":inspect}));
+            list.push(json!({"basis": basis, "files": files, "inspect":inspect,"excluded_pairs":excluded}));
         }
-        (inferred, hints)
+        (inferred, hints, suppressed)
     }
 }
 
@@ -551,15 +596,35 @@ fn content(
             .map_err(|e| coverage.gaps.push(format!("{file}: {e:#}")))
             .is_ok()
     });
+    if blocks_valid && groups.keys_valid {
+        groups
+            .verified
+            .insert(file.to_owned(), current_digest.clone().unwrap());
+    }
     let mut sources = Vec::new();
     for event in own().filter(|e| e.source.is_some() || e.event == "evidence") {
         let retracted = event
             .evidence_id
             .as_deref()
             .is_some_and(|id| amendments.is_retracted(id));
+        if !retracted && blocks_valid && groups.keys_valid && event.relation_scope == current_digest
+        {
+            if let Some((target, basis)) = event
+                .relation
+                .as_ref()
+                .and_then(relations::Link::distinct_pair)
+            {
+                groups.distinct.push((
+                    file.to_owned(),
+                    target.to_owned(),
+                    basis.to_owned(),
+                    event.evidence_id.clone().unwrap(),
+                ));
+            }
+        }
         sources.push(json!({"event":event.event,"at":event.ts,"source":event.source,"item_key":event.item_key,
                 "evidence_id":event.evidence_id,"payload_digest":event.evidence_payload_digest,
-                "block_digest":event.digest,"retracted":retracted,
+                "block_digest":event.digest,"retracted":retracted,"relation":event.relation,
                 "receipt_verified":event.evidence_payload_digest.as_ref().map(|_|groups.keys_valid && blocks_valid),
                 "writer":{"harness":event.harness(),"session":event.session(),"actor":event.actor,"model":event.model}}));
         if let (Some(source), Some(key)) = (&event.source, &event.item_key) {
@@ -635,8 +700,12 @@ fn read_command(global: bool, file: &str) -> String {
 }
 
 pub(super) fn run(ctx: &Ctx, global: bool, options: Options) -> Result<i32> {
-    let focus = options.file.as_deref();
-    if focus.is_some_and(|f| series::bare_artifact_kind(f).is_none()) {
+    if !options.history
+        && options
+            .file
+            .as_deref()
+            .is_some_and(|f| series::bare_artifact_kind(f).is_none())
+    {
         bail!("expected a bare local journal artifact filename");
     }
     if options
@@ -662,6 +731,20 @@ pub(super) fn run(ctx: &Ctx, global: bool, options: Options) -> Result<i32> {
             .push(format!("journal history unavailable: {e:#}"));
         Vec::new()
     });
+    let (subject, entry) = if options.history {
+        history::subject(&options, &events)?
+    } else {
+        (options.file.clone(), None)
+    };
+    let focus = subject.as_deref();
+    if focus.is_some_and(|s| series::bare_artifact_kind(s).is_none())
+        || options
+            .context_topic
+            .as_deref()
+            .is_some_and(|t| !valid_topic(t))
+    {
+        bail!("invalid local history file or topic");
+    }
     coverage.journal_events = events.len();
     let keys_valid = check_evidence_keys(&events)
         .map_err(|e| coverage.gaps.push(e.to_string()))
@@ -697,12 +780,38 @@ pub(super) fn run(ctx: &Ctx, global: bool, options: Options) -> Result<i32> {
         ..Default::default()
     };
     let transitions = Transitions::read(&dir, &files, &events);
+    let mut focus_body = None;
+    let expanded = if options.history {
+        let valid = relations::check_identities(events.iter())
+            .map_err(|e| coverage.gaps.push(e.to_string()))
+            .is_ok();
+        Some(
+            history::Observation {
+                dir: &dir,
+                global,
+                events: &events,
+                files: &files,
+                states: &states,
+                index: &index,
+                transitions: &transitions,
+                coverage: &mut coverage,
+                keys_valid: keys_valid && valid,
+                focus_body: &mut focus_body,
+            }
+            .expand(&options, focus, entry.as_deref()),
+        )
+    } else {
+        None
+    };
     let mut items = Vec::new();
     let mut pending = Vec::new();
     let mut follow_ups = Vec::new();
     let mut omitted = 0;
     let mut counts = Counts::default();
     for file in names {
+        if options.history && focus != Some(&file) {
+            continue;
+        }
         if series::bare_artifact_kind(&file).is_none() {
             continue;
         }
@@ -779,7 +888,9 @@ pub(super) fn run(ctx: &Ctx, global: bool, options: Options) -> Result<i32> {
             (true, true) => "conflict",
             _ => "missing",
         };
-        let body = if relocated {
+        let body = if options.history {
+            focus_body.take()
+        } else if relocated {
             None
         } else {
             match coverage.body(&dir, &file, related) {
@@ -900,7 +1011,7 @@ pub(super) fn run(ctx: &Ctx, global: bool, options: Options) -> Result<i32> {
             "scope_coverage":"unknown","acceptance":"unknown","deployment":"unknown"
         }));
     }
-    let (inferred, hints) = groups.finish(focus, global);
+    let (inferred, hints, suppressed) = groups.finish(focus, global);
     if omitted > 0 {
         coverage.gaps.push(format!(
             "{omitted} additional possible lost follow-ups omitted"
@@ -910,7 +1021,7 @@ pub(super) fn run(ctx: &Ctx, global: bool, options: Options) -> Result<i32> {
         println!(
             "{}",
             json!({"schema":SCHEMA,"observed_at":now,"global":global,"selection":options,
-            "coverage":coverage,"partial":!coverage.gaps.is_empty(),"counts":counts,"items":items,
+            "history":expanded,"distinct_pairs":suppressed,"coverage":coverage,"partial":!coverage.gaps.is_empty(),"counts":counts,"items":items,
             "inferred":inferred,"hints":hints,"pending_transitions":pending,"possible_lost_follow_ups":follow_ups})
         );
     } else {
@@ -929,8 +1040,19 @@ pub(super) fn run(ctx: &Ctx, global: bool, options: Options) -> Result<i32> {
         for gap in coverage.gaps {
             println!("  partial: {gap}");
         }
+        if let Some(history) = expanded {
+            history::render(&history);
+        }
         for item in items {
             render(&item);
+        }
+        for pair in suppressed {
+            println!(
+                "distinct {} · {} per {}",
+                text(&pair["source"]),
+                text(&pair["target"]),
+                text(&pair["evidence_id"])
+            );
         }
         for (label, rows) in [
             ("inferred", inferred),
@@ -940,6 +1062,12 @@ pub(super) fn run(ctx: &Ctx, global: bool, options: Options) -> Result<i32> {
         ] {
             for row in rows {
                 if let Some(files) = row["files"].as_array() {
+                    if row["excluded_pairs"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        println!("  excluding distinct pairs {}", row["excluded_pairs"]);
+                    }
                     println!(
                         "{label} {} · {}",
                         row["basis"],

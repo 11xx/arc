@@ -267,6 +267,8 @@ paths = [
   ".arc/review-ladder*.toml",
   # Artifact storage operations move the only copy of journal history.
   "src/journal.rs",
+  # Validates typed references before a journal transaction is published.
+  "src/journal/relations.rs",
   "src/journal/reattribute.rs",
   # Bundle import writes foreign artifact bodies and events into the journal.
   "src/journal_exchange.rs",
@@ -383,6 +385,7 @@ acknowledged_safe = [
   "src/journal/guide_topics.rs",
   # Local reconciliation only projects recorded facts and comparison hints.
   "src/journal/reconcile.rs",
+  "src/journal/reconcile/history.rs",
   # Progress series: items are advisory journal events, and the report reads
   # the ledger to describe stages. Nothing reads either to decide a merge, and
   # a defect renders a wrong list rather than a wrong integration.

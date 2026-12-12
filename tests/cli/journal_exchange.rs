@@ -2299,3 +2299,156 @@ fn keyed_evidence_exchange_validates_payload_and_preserves_one_receipt() {
     assert_eq!(journal_events_dir(&dir), before);
     assert!(!dir.join(collision).exists());
 }
+
+#[test]
+fn typed_evidence_exchange_carries_the_withdrawn_basis_and_residual() {
+    let a = Repo::new();
+    let b = Repo::new();
+    pair(&a, &b, "alpha", "beta");
+    let source = write_artifact(&a, "delivery", "todo", "# Source\n");
+    let target = write_artifact(
+        &a,
+        "old",
+        "decision",
+        "# Rejected for incomplete coverage\n",
+    );
+    let residual = write_artifact(&a, "remaining", "todo", "# Verify the second half\n");
+    let change = begin_without_checkout(&a, "external", &[]);
+    stdout(a.arc(&a.root).args([
+        "keep",
+        &change,
+        "--kind",
+        "rejected",
+        "--body",
+        "incomplete coverage",
+    ]));
+    let state = json_stdout(a.arc(&a.root).args(["show", &change, "--json"]));
+    let event = state["kept"][0]["event_id"].as_str().unwrap();
+    stdout(a.arc(&a.root).args(["journal", "archive", &target]));
+    let observed = json_stdout(
+        a.arc(&a.root)
+            .args(["journal", "reconcile", &target, "--json"]),
+    );
+    let digest = observed["items"][0]["body_digest"].as_str().unwrap();
+    let args = [
+        "journal",
+        "evidence",
+        &source,
+        "--relation",
+        "partial",
+        "--ref",
+        &target,
+        "--basis",
+        digest,
+        "--cite-change",
+        &change,
+        "--cite-event",
+        event,
+        "--portion",
+        "first half",
+        "--residual",
+        &residual,
+        "--reason",
+        "second half remains",
+        "--source",
+        "intake=case item=first",
+        "--item-key",
+        "one",
+        "--body-file",
+        "-",
+    ];
+    let written = stdout(a.arc(&a.root).args(args).write_stdin("finding"));
+    let id = written.split_whitespace().last().unwrap();
+    stdout(a.arc(&a.root).args(["journal", "consume", &source]));
+    stdout(a.arc(&a.root).args(["journal", "archive", &source]));
+    let before = bundle_file(&a, "before");
+    export(&a, &[&source], &before);
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(&before).unwrap()).unwrap();
+    assert_eq!(raw["artifacts"].as_array().unwrap().len(), 3);
+    for tamper in ["target", "residual", "reason"] {
+        let mut bad = raw.clone();
+        let artifacts = bad["artifacts"].as_array_mut().unwrap();
+        match tamper {
+            "target" => artifacts.retain(|a| a["file"] != target),
+            "residual" => artifacts.retain(|a| a["file"] != residual),
+            _ => {
+                let entry = artifacts.iter_mut().find(|a| a["file"] == source).unwrap();
+                entry["events"][1]["relation"]["reason"] = "changed".into();
+            }
+        }
+        rewrite_bundle_checksum(&mut bad);
+        let path = bundle_file(&a, tamper);
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        let failure = import(&b, &path, false);
+        assert!(!failure.status.success(), "{failure:?}");
+        assert!(journal_events_dir(&journal_dir(&b)).is_empty());
+    }
+    let first = import(&b, &before, false);
+    assert!(first.status.success(), "{first:?}");
+    let history = |repo: &Repo| {
+        json_stdout(repo.arc(&repo.root).args([
+            "journal",
+            "reconcile",
+            &target,
+            "--history",
+            "--json",
+        ]))
+    };
+    assert_eq!(
+        history(&a)["history"]["relations"][0]["standing"],
+        "recorded"
+    );
+    assert_eq!(
+        history(&b)["history"]["relations"][0]["standing"],
+        "unknown"
+    );
+    stdout(
+        a.arc(&a.root)
+            .env("ARC_ACTOR", "Withdrawer")
+            .args([
+                "journal",
+                "retract",
+                &source,
+                "--target",
+                id,
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("counterexample"),
+    );
+    let path = bundle_file(&a, "after");
+    export(&a, &[&source], &path);
+    for _ in 0..2 {
+        let result = import(&b, &path, false);
+        assert!(result.status.success(), "{result:?}");
+    }
+    for repo in [&a, &b] {
+        let view = history(repo);
+        let edges = view["history"]["relations"].as_array().unwrap();
+        assert_eq!(edges.len(), 1);
+        let edge = &edges[0];
+        assert_eq!(edge["standing"], "withdrawn");
+        assert_eq!(edge["withdrawals"][0]["reason"], "counterexample");
+        assert_eq!(edge["withdrawals"][0]["writer"]["actor"], "Withdrawer");
+        assert_eq!(edge["relation"]["reason"], "second half remains");
+        assert_eq!(edge["relation"]["residual"], residual);
+        assert!(journal_dir(repo).join(&residual).is_file());
+        let retried = stdout(repo.arc(&repo.root).args(args).write_stdin("finding"));
+        assert_eq!(
+            retried,
+            format!("existing: {source} [consumed:done] {id}\n")
+        );
+        let shown = json_stdout(repo.arc(&repo.root).args(["journal", "show", id, "--json"]));
+        assert_eq!(shown["storage"], "cold");
+        assert_eq!(shown["entry"]["link"]["retracted"], true);
+        let back = json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "show", &target, "--json"]),
+        );
+        assert_eq!(back["cited_by"][0]["retracted"], true);
+        repo.arc(&repo.root)
+            .args(["journal", "doctor"])
+            .assert()
+            .success();
+    }
+}
