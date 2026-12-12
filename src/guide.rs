@@ -8367,31 +8367,26 @@ SCHEMAS
   `arc-journal-bundle/1`.
   Their absent model provenance stays absent.
 
-  A `pinned` event may carry an optional `guide` topic name, a `consumed`
-  event may carry an optional `promoted_to_global` memory filename, a
-  `reopened` event may carry an optional `reopens` consumption digest,
-  `note` and `evidence` events may carry optional `feedback_key` and
-  `feedback_route` fields. Keyed evidence may bind `evidence_payload_digest`
-  and a block `digest`. Write/append events may carry optional
-  `attachments` metadata (`path`, `sha256`, `media_type`, `bytes`). These
-  additive input fields keep `journal-events/2`; events without them remain
-  valid. `arc-journal-bundle/2` and `arc-journal-spool/2` carry optional
-  `attachments` arrays for referenced raster images.
+  Optional fields in `journal-events/2` preserve older inputs.
+  - `pinned` can name a `guide` topic, `consumed` a `promoted_to_global`
+    memory filename and `reopened` a `reopens` consumption digest.
+  - `note` and `evidence` can carry `feedback_key` and `feedback_route`.
+    Keyed evidence can bind `evidence_payload_digest` and a block `digest`.
+  - Writes and appends can list `attachments` with `path`, `sha256`,
+    `media_type` and `bytes`. Optional `attachments` arrays in
+    `arc-journal-bundle/2` and `arc-journal-spool/2` carry the raster images.
 
-  A journal event omits the harness or session key nobody established.
-  Owned claim and lane lifecycle events require their complete identities;
-  an event lacking one is unsupported and cannot change ownership state.
-  `journal-events/2` covers that and the `evidence`, `reopened`, `relocated`,
-  `redacted`, `pinned`, `unpinned`, `published`, and `workbench-opened`,
-  `-adopted`, `-linked`, `-closed`, `-archived` and `-unarchived` kinds,
-  which name a workbench and no artifact `file`; `journal-events/1`
-  events, which carry both keys, are read alongside it, and a value of
-  `unknown` in either reads as absent. A journal bundle and a journal spool
-  (`arc-journal-spool/1` or current) carry events of either version. A reader
-  of an older version skips an event it does not know, `journal doctor`
-  reports that event as `unknown-jsonl-event`, and journal import holds back
-  each artifact carrying an unsupported event and its dependents while
-  admitting unrelated understood artifacts.
+  `journal-events/2` omits unestablished harness or session keys.
+  Owned claim and lane events need complete identities. An incomplete
+  event is unsupported and cannot change ownership. Other kinds include
+  `evidence`, `reopened`, `relocated`, `redacted`, `pinned`, `unpinned` and
+  `published`. The `workbench-opened`, `-adopted`, `-linked`, `-closed`,
+  `-archived` and `-unarchived` events name a workbench without a `file`.
+  Readers also accept `journal-events/1` with both keys. Either key set
+  to `unknown` reads as absent. Journal bundles and spools (including
+  `arc-journal-spool/1`) carry either event version. Readers skip unknown
+  events. `journal doctor` reports `unknown-jsonl-event`. Import withholds
+  affected artifacts and their dependents but admits unrelated known ones.
 
   Private successor preparation uses complete Markdown at
   `.transitions/<successor>`, retained until source retirement. These files
