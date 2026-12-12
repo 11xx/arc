@@ -461,7 +461,7 @@ pub(crate) fn prepare_auto_stamp_for_integrate(
     evaluated_tree: Option<&str>,
     policy: &crate::policy::PolicyFile,
     danger: &crate::status::DangerScope,
-    targets: &BTreeSet<String>,
+    load_targets: impl FnOnce() -> Result<BTreeSet<String>>,
 ) -> Result<Option<PreparedAutoStamp>> {
     let cwd = ctx.cwd.clone();
     let branch = state.branch.clone();
@@ -469,6 +469,8 @@ pub(crate) fn prepare_auto_stamp_for_integrate(
     if preview.commits.is_empty() {
         return Ok(None);
     }
+    // Only a rewrite needs the ledger-wide set of protected destinations.
+    let targets = load_targets()?;
     if store.rewrite_intent()?.is_some() {
         bail!(
             "an unfinished history rewrite is on record; finish it with `arc rewrite trailers` \
@@ -493,7 +495,7 @@ pub(crate) fn prepare_auto_stamp_for_integrate(
             issue.detail
         );
     }
-    check_integrate_shared_safety(&cwd, store, state, targets, &preview.commits)?;
+    check_integrate_shared_safety(&cwd, store, state, &targets, &preview.commits)?;
 
     let own: Vec<String> = gitio::git(
         &cwd,
@@ -547,7 +549,7 @@ pub(crate) fn prepare_auto_stamp_for_integrate(
         return Ok(None);
     }
     let rewritten_keys: Vec<String> = walked.mapping.keys().cloned().collect();
-    check_integrate_shared_safety(&cwd, store, state, targets, &rewritten_keys)?;
+    check_integrate_shared_safety(&cwd, store, state, &targets, &rewritten_keys)?;
 
     let new_head = walked
         .mapping

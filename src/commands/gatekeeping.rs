@@ -7808,7 +7808,6 @@ fn integrate_one(
     let mut prepared_stamp =
         if actual_shape == crate::model::IntegrationShape::FastForward && auto_trailers {
             let st_with_ctx = state_with_review_context(ctx, &st)?;
-            let targets = targets_for_branch(&store, &st.branch, &recorded_target, &target)?;
             super::rewrite::prepare_auto_stamp_for_integrate(
                 ctx,
                 &store,
@@ -7819,7 +7818,7 @@ fn integrate_one(
                 evaluated_tree.as_deref(),
                 &policy,
                 &report.danger,
-                &targets,
+                || targets_for_branch(&store, &st.branch, &recorded_target, &target),
             )?
         } else {
             None
