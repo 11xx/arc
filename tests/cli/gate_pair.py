@@ -70,13 +70,12 @@ def project(command, extra="", prep=None, lock=False, toolchain=False):
     home.mkdir()
     (case / "tmp").mkdir()
     env = dict(HOME=str(home), PATH="/usr/bin", ARC_SANDBOX=str(home), ARC_ACTOR="tester",
-               ARC_TEST_FIXTURE_IDENTITY="1", ARC_HARNESS="test", ARC_SESSION="fixture", GIT_CONFIG_NOSYSTEM="1",
+               ARC_HARNESS="test", ARC_SESSION="fixture", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL="/dev/null", XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(home),
                XDG_DATA_HOME=str(home), TMPDIR=str(case / "tmp"), CANARY="outside")
     call("git", "init", "-q", "-b", "master", "--template=")
     call("git", "config", "user.name", "Tester")
-    call("git", "config", "user.email", "tester@example.invalid")
-    (root / ".git/arc-test-fixture").touch()
+    call("git", "config", "user.email", "tester@fixture.local")
     (root / ".arc").mkdir()
     if lock:
         extra += "\nexclusive='paired'\nadmission='100ms'\n"
