@@ -118,6 +118,7 @@ paths = [
   "src/chain.rs",
   "src/commands/gatekeeping.rs",
   "src/commands/gatekeeping/cleanup.rs",
+  "src/commands/worktree_removal.rs",
   # Budgets, raises, base passes and concurrent batches decide whether a
   # passing run is green, and timing receipts are what a budget judges: a
   # defect accepts a run that should have been refused, or answers a gate
