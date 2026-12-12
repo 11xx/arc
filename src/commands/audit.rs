@@ -900,6 +900,33 @@ pub struct AuditArgs {
     pub extent: Option<crate::extent::ExtentInput>,
 }
 
+impl Ctx {
+    fn assumed_auditor(&self) -> Option<&'static str> {
+        self.actor_source
+            .assumed_from()
+            .filter(|_| self.on_behalf_of.is_none())
+    }
+
+    /// Check a direct audit before consuming its input. Receipt items carry
+    /// their own reviewer. The opt-in relies on the ledger's assumed-author
+    /// discharge bar, so it must refuse a declared or represented auditor.
+    pub(crate) fn ensure_audit_identity(&self, record_undischarged: bool) -> Result<()> {
+        match (self.assumed_auditor(), record_undischarged) {
+            (Some(source), false) => bail!(
+                "arc assumed the auditing identity from {source}. This cannot discharge debt. \
+                 No audit recorded. Declare the auditor with --actor or ARC_ACTOR, use \
+                 --on-behalf-of for a represented reviewer, or pass --record-undischarged \
+                 to record only the read where policy allows."
+            ),
+            (None, true) => bail!(
+                "--record-undischarged requires an assumed auditing identity. \
+                 A declared or represented auditor may discharge debt. No audit recorded."
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Record a review performed after integration, discharging any debt.
 pub fn audit(ctx: &Ctx, reference: &str, args: AuditArgs) -> Result<()> {
     record_audit(ctx, reference, args, None).map(drop)
@@ -1071,11 +1098,7 @@ pub(super) fn record_audit(
     if let Some(note) = binding.and_then(|binding| binding.failure_note(&uncovered_authors)) {
         println!("assessment {note}");
     }
-    // Said once the audit exists, and only then: an assumed identity is not
-    // refused where policy permits self-approval, because it cannot be
-    // corrected after integration and refusing would leave the debt
-    // undischargeable. But it is said out loud, or debt would look like a way
-    // around the independence rule rather than a way of carrying it.
+    // Report independence separately from permission to record the read.
     let named_auditor = st
         .latest_patchset()
         .is_some_and(|patchset| ctx.warn_verdict_not_independent(patchset, args.verdict));
@@ -1204,11 +1227,6 @@ fn refuse_self_audit(
     // happen to differ do not show that two people acted. The same rule the
     // pre-integration guard applies, applied to the review that discharges the
     // obligation left behind.
-    let auditor_assumed = ctx
-        .on_behalf_of
-        .is_none()
-        .then(|| ctx.actor_source.assumed_from())
-        .flatten();
     // Only the auditor's identity is refused, because only it can be
     // corrected: declaring yourself is a flag away. The author's identity is
     // already on the ledger and the ledger is append-only, and an audit exists
@@ -1216,7 +1234,7 @@ fn refuse_self_audit(
     // change snapshotted under an assumed identity would leave its debt
     // permanently undischargeable. What the audit is worth in that case is a
     // question the recorded provenance answers for a reader.
-    if let Some(source) = auditor_assumed {
+    if let Some(source) = ctx.assumed_auditor() {
         bail!(
             "arc assumed the auditing identity from {source}; {policy_source}, so this audit cannot show that \
 anyone independent looked at {}.\n\
@@ -1231,8 +1249,7 @@ anyone independent looked at {}.\n\
              would discharge its own obligation.\n\
   If another reviewer did the pass, record it as theirs:\n\
     arc audit {} --verdict approved --actor '<reviewer>' --harness '<harness>' --model '<model>'\n\
-  If you are reporting problems rather than clearing the change, \
---verdict changes-requested is open to anyone.",
+  Authors may report problems with --verdict changes-requested.",
             state.change_id
         );
     }
@@ -1245,8 +1262,7 @@ anyone independent looked at {}.\n\
              would discharge its own obligation.\n\
   If another reviewer did the pass, record it as theirs:\n\
     arc audit {} --verdict approved --actor '<reviewer>' --harness '<harness>' --model '<model>'\n\
-  If you are reporting problems rather than clearing the change, \
---verdict changes-requested is open to anyone.",
+  Authors may report problems with --verdict changes-requested.",
             state.change_id
         );
     }
@@ -1266,8 +1282,7 @@ anyone independent looked at {}.\n\
              would discharge its own obligation.{remedy}\n\
   If another reviewer did the pass, record it as theirs:\n\
     arc audit {} --verdict approved --actor '<reviewer>' --harness '<harness>' --model '<model>'\n\
-  If you are reporting problems rather than clearing the change, \
---verdict changes-requested is open to anyone.",
+  Authors may report problems with --verdict changes-requested.",
             reader.described(),
             state.change_id,
         );

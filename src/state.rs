@@ -897,7 +897,7 @@ impl DebtImportanceView {
 }
 
 /// A declared review obligation and where it stands.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Debt {
     pub origin_replica_id: String,
     pub event_id: String,

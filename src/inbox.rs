@@ -145,6 +145,9 @@ pub struct InboxRow {
     /// hold cannot be acted on: releasing one names the event that set it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<crate::status::HoldEntry>,
+    /// The same obligation as status reports, only on debt-owed rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debt: Option<Box<crate::state::Debt>>,
     /// What kind of deficit a debt row records. Absent on every other bucket,
     /// and on an obligation declared before kinds were kept.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,6 +328,7 @@ impl Inbox {
             stage: None,
             age_seconds: None,
             holds: Vec::new(),
+            debt: None,
             debt_missing: None,
             debt_coverage: None,
             debt_production: None,
@@ -352,6 +356,7 @@ impl Inbox {
                 stage: Some(claim.stage.clone()),
                 age_seconds: Some(claim.age_seconds),
                 holds: Vec::new(),
+                debt: None,
                 debt_missing: None,
                 debt_coverage: None,
                 debt_production: None,
@@ -497,6 +502,7 @@ impl Inbox {
             stage: None,
             age_seconds: None,
             holds: Vec::new(),
+            debt: debt.cloned().map(Box::new),
             debt_missing: debt.and_then(|debt| debt.missing),
             debt_coverage: debt.and_then(|debt| debt.coverage.clone()),
             debt_production: debt.and_then(|debt| debt.production.clone()),

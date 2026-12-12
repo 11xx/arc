@@ -629,16 +629,26 @@ fn tiebreak_elections_cannot_transfer_to_another_destination() {
     let report = json_stdout(repo.arc(&worktree).args(["status", "mixed", "--json"]));
     assert_eq!(report["has_valid_approval"], true, "{report}");
     git(&repo.root, &["switch", "master"]);
-    repo.arc(&worktree)
-        .args(["integrate", "mixed", "--into", "master", "--dry-run"])
-        .assert()
-        .failure();
+    // The elected branch retains a commit in this range. Keep that shared
+    // history intact in both calls so the refusal tests review authority.
     repo.arc(&worktree)
         .args([
             "integrate",
             "mixed",
             "--into",
             "master",
+            "--no-trailers",
+            "--dry-run",
+        ])
+        .assert()
+        .code(3);
+    repo.arc(&worktree)
+        .args([
+            "integrate",
+            "mixed",
+            "--into",
+            "master",
+            "--no-trailers",
             "--debt",
             "fixture destination read owed",
         ])

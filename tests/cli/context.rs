@@ -788,7 +788,7 @@ fn ambiguous_codex_prefix_keeps_session_resolution_unknown() {
         .success();
     let exported: serde_json::Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
     assert_eq!(exported["schema"], "arc-bundle/6", "{exported}");
-    assert_eq!(exported["store_format"], 13, "{exported}");
+    assert_eq!(exported["store_format"], 16, "{exported}");
 
     let recipient = Repo::new();
     deliver_git_objects(&repo, &recipient);
@@ -2153,7 +2153,7 @@ fn with_build_stamp(expected: &str) -> String {
     } else {
         format!("{commit} ({dirty})")
     };
-    format!("# arc build: {stamp}\n{expected}")
+    format!("# arc build: {stamp}\n# arc audit: declare the auditor with --actor or ARC_ACTOR, or use --record-undischarged for an assumed identity. See arc audit --help.\n{expected}")
 }
 
 fn without_observation(actual: &str) -> String {

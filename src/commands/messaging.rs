@@ -93,7 +93,7 @@ impl DebtSummary {
     pub(crate) fn render_summary(&self) {
         if !self.is_empty() {
             println!(
-                "debt-owed ({}): {}; discharge with: arc audit <change> --verdict <v>",
+                "debt-owed ({}): {}; discharge with: arc audit <change> --verdict <v> --actor <reviewer>",
                 self.entries.len(),
                 self.detail()
             );

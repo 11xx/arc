@@ -791,6 +791,28 @@ fn outstanding_debt_appears_in_the_inbox_and_catchup_after_closure() {
     assert_eq!(owed.len(), 1, "{owed:?}");
     assert_eq!(owed[0]["next_actor"], "reviewer");
 
+    let status = json_stdout(repo.arc(&repo.root).args(["status", "queued", "--json"]));
+    assert_eq!(status["schema"], "arc-status/27");
+    assert!(status["debt"]["production"].is_object());
+    assert_eq!(owed[0]["debt"], status["debt"]);
+    for field in ["production", "missing", "coverage", "ineligible"] {
+        assert_eq!(
+            owed[0].get(format!("debt_{field}")),
+            status["debt"].get(field)
+        );
+    }
+    assert_eq!(
+        owed[0]["debt_importance"],
+        status["debt"]["importance"]["rank"]
+    );
+    assert_eq!(
+        owed[0]["debt_importance_source"],
+        status["debt"]["importance"]["source"]
+    );
+    let catchup = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    assert_eq!(catchup["schema"], "arc-catchup/12");
+    assert_eq!(catchup["ledger"]["debt-owed"][0]["debt"], status["debt"]);
+
     let text = stdout(repo.arc(&repo.root).args(["inbox"]));
     assert!(text.contains("## debt-owed"), "{text}");
 
@@ -2511,9 +2533,81 @@ fn the_authors_own_verdict_does_not_discharge_the_debt() {
     );
 }
 
-/// A name arc took from `git config` is not a claim anybody made, so it cannot
-/// answer the independence question either way. It has to fail it rather than
-/// pass by happening not to match a contributor.
+/// A corroborated session establishes provenance without claiming an auditor.
+/// An assumed identity must leave the entire event stream intact by default.
+#[test]
+fn assumed_audits_require_an_explicit_record_only_choice() {
+    let repo = Repo::new();
+    let id = integrated_debt(&repo, "identity", "work.txt", "work", "unread");
+    let events = || stdout(repo.arc(&repo.root).args(["events", "--change", &id]));
+    let before = events();
+    let session = "019f0000-0000-7000-8000-000000000002";
+    codex_recording(&repo, session, "gpt-fixture");
+    let bootstrap = |verdict: &str| {
+        let mut cmd = repo.arc_shell(
+            &repo.root,
+            &format!(r#"eval "$(arc env)" && arc audit identity --verdict {verdict}"#),
+        );
+        cmd.env_remove("ARC_ACTOR")
+            .env("CODEX_HOME", repo.home.join("codex-state"))
+            .env("CODEX_THREAD_ID", session);
+        cmd
+    };
+    for verdict in ["approved", "changes-requested", "comment-only"] {
+        bootstrap(verdict)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("harness session"))
+            .stderr(predicates::str::contains("--actor"))
+            .stderr(predicates::str::contains("--record-undischarged"));
+    }
+    repo.arc(&repo.root)
+        .env_remove("ARC_ACTOR")
+        .env_remove("ARC_HARNESS")
+        .env_remove("ARC_SESSION")
+        .args(["audit", &id, "--verdict", "approved"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("git config user.name"));
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "Reviewer")
+        .args([
+            "audit",
+            &id,
+            "--verdict",
+            "approved",
+            "--record-undischarged",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--record-undischarged"));
+    bootstrap("approved --record-undischarged --on-behalf-of Reviewer")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--record-undischarged"));
+    bootstrap("changes-requested --record-undischarged --role implementer")
+        .assert()
+        .code(9)
+        .stderr(predicates::str::contains("role refusal"));
+    assert_eq!(events(), before);
+    bootstrap("approved --record-undischarged")
+        .assert()
+        .success();
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &id, "--json"]));
+    assert_eq!(
+        status["audit_verdicts"][0]["actor"],
+        format!("codex:{session}")
+    );
+    assert_eq!(status["debt_outstanding"], true);
+    bootstrap("approved --on-behalf-of Reviewer")
+        .assert()
+        .success();
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &id, "--json"]));
+    assert_eq!(status["debt_outstanding"], false);
+}
+
+/// Opting in cannot override a self-approval ban or discharge a debt through
+/// an assumed reviewer who requests changes.
 #[test]
 fn an_assumed_identity_does_not_discharge_the_debt() {
     let repo = repo_forbidding_self_approval();
@@ -2529,7 +2623,20 @@ fn an_assumed_identity_does_not_discharge_the_debt() {
             "audit",
             "assumed-auditor",
             "--verdict",
+            "approved",
+            "--record-undischarged",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("assumed the auditing identity"));
+    repo.arc(&repo.root)
+        .env_remove("ARC_ACTOR")
+        .args([
+            "audit",
+            "assumed-auditor",
+            "--verdict",
             "changes-requested",
+            "--record-undischarged",
             "--body",
             "found a problem",
         ])
@@ -3519,6 +3626,11 @@ fn a_legacy_debt_event_still_discharge_and_render_without_typed_fields() {
     assert_eq!(before["debt_outstanding"], true, "{before}");
     assert!(before["debt"].get("missing").is_none(), "{before}");
     assert!(before["debt"].get("coverage").is_none(), "{before}");
+    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let row = &inbox["debt-owed"][0];
+    assert_eq!(row["debt"], before["debt"]);
+    assert!(row.get("debt_missing").is_none());
+    assert!(row.get("debt_coverage").is_none());
     let human_before = stdout(repo.arc(&repo.root).args(["show", "legacy-debt"]));
     assert!(human_before.contains("Record: legacy"), "{human_before}");
     assert!(!human_before.contains("Missing:"), "{human_before}");
@@ -4013,7 +4125,13 @@ fn an_audit_by_the_assumed_author_names_the_match_and_leaves_the_debt_owed() {
         .env_remove("ARC_ACTOR")
         .env_remove("ARC_HARNESS")
         .env_remove("ARC_SESSION")
-        .args(["audit", &change_id, "--verdict", "approved"])
+        .args([
+            "audit",
+            &change_id,
+            "--verdict",
+            "approved",
+            "--record-undischarged",
+        ])
         .assert()
         .success();
     let out = audited.get_output();
@@ -4046,7 +4164,13 @@ fn require_declared_actor_refuses_an_audit_from_an_assumed_identity() {
     .unwrap();
     repo.arc(&repo.root)
         .env_remove("ARC_ACTOR")
-        .args(["audit", &change_id, "--verdict", "approved"])
+        .args([
+            "audit",
+            &change_id,
+            "--verdict",
+            "approved",
+            "--record-undischarged",
+        ])
         .assert()
         .failure()
         .stderr(predicates::str::contains("requires a declared actor"));

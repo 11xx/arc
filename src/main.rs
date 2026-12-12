@@ -319,7 +319,8 @@ enum Cmd {
     /// and command help, showing each matching route once with compact context.
     /// Run-time journal topics are labelled operator or project text; see
     /// `arc guide guide-topics`. Project topics take precedence over operator
-    /// topics with the same name. Unknown topics refuse naming `arc guide`.
+    /// topics with the same name. Unknown topics fail with the index route
+    /// and up to three suggestions by keyword or spelling.
     /// Reads work outside a repository,
     /// under every role and with broken configuration, recording nothing.
     Guide {
@@ -1301,7 +1302,9 @@ enum Cmd {
     /// (arc-inbox/11 schema)
     ///
     /// Aggregate reads name unreadable changes with their errors on stderr and retain
-    /// readable changes; a selected unreadable change fails Recorded producer models that
+    /// readable changes. A selected unreadable change fails. Each JSON
+    /// debt-owed row carries the same `debt` object as `arc status --json`
+    /// alongside the flat debt fields. Recorded producer models that
     /// are missing, placeholders or session ids print as model not recorded. JSON
     /// production identities and review coverage retain raw values with model_recorded:
     /// false; valid models omit the flag.
@@ -2862,6 +2865,9 @@ enum Cmd {
     /// rerun env after a bounded lookup to continue. Changed recordings restart
     /// the search, and skipped records or source changes remain unresolved.
     /// Records no events; ledger reads do not require a parseable append policy.
+    /// Leaves ARC_ACTOR untouched. Even a corroborated session needs a
+    /// declared auditor or an explicit choice to record an undischarged
+    /// read. See `arc audit --help`.
     /// Prints the build commit and tracked-tree clean/dirty state as a comment;
     /// builds outside Git report unknown.
     Env,
@@ -3523,6 +3529,13 @@ enum Cmd {
     },
     /// Record a review performed after integration (never a late verdict)
     ///
+    /// Declare the auditor with --actor or ARC_ACTOR, or use --on-behalf-of
+    /// to name the reviewer represented. A receipt names its own reviewer.
+    /// An identity inferred from Git or the harness session, even after
+    /// `eval "$(arc env)"` corroborates the session, cannot discharge debt.
+    /// A direct audit under that identity refuses before writing unless
+    /// --record-undischarged is given.
+    ///
     /// An audit discharges a debt when it approves or requests changes and its
     /// auditor is independent of the work's ledger authorship: the patchset's declared
     /// contributors, else its effective author, and its production record's
@@ -3589,7 +3602,8 @@ enum Cmd {
     /// whether the read can record, and a recorded audit reports the lookup failure.
     /// The audit retains its election and destination, or absence, despite later date edits;
     /// capability and coverage requirements still apply. `--verdict changes-requested` is
-    /// open to anyone. The warning, the refusal, debt discharge, and the
+    /// available to authors under the same identity rules. The warning,
+    /// the refusal, debt discharge, and the
     /// planner and orchestrator roles the audit records its auditor holding
     /// compare the model the audit records and, where the auditor's session
     /// store observed another, the observed one: either matching counts, and
@@ -3612,6 +3626,11 @@ enum Cmd {
         /// Change whose integrated revision was reviewed
         #[arg(required_unless_present = "receipt")]
         change: Option<String>,
+        /// Record a read under an assumed identity without discharging debt.
+        /// Refused for a declared or represented auditor. All policy and role
+        /// restrictions still apply, including any ban on self-approval
+        #[arg(long, conflicts_with = "receipt")]
+        record_undischarged: bool,
         /// The auditor's verdict on the integrated revision
         #[arg(long, value_enum, required_unless_present = "receipt")]
         verdict: Option<Verdict>,
@@ -8581,6 +8600,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         }
         Cmd::Audit {
             change,
+            record_undischarged,
             verdict,
             body,
             body_file,
@@ -8605,6 +8625,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             let (Some(change), Some(verdict)) = (change, verdict) else {
                 anyhow::bail!("an audit names a change and --verdict");
             };
+            ctx.ensure_audit_identity(record_undischarged)?;
             // An audit body is optional; read_body refuses an absent one.
             let body = match (&body, &body_file) {
                 (None, None) => None,

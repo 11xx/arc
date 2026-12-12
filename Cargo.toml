@@ -28,6 +28,7 @@ hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
+strsim = "0.11"
 toml = "0.8"
 toml_edit = "0.22"
 ulid = "1"

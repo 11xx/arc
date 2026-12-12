@@ -439,3 +439,36 @@ fn project_topics_resolve_without_git() {
     assert!(shown.starts_with("Project's text (not arc's contract)"));
     assert_eq!(body(&shown), "# Rootless practice\n");
 }
+
+/// Suggestions are bounded, deterministic routes. No miss executes a topic.
+#[test]
+fn unknown_topics_suggest_audit_and_nearby_routes() {
+    let repo = Repo::new();
+    let miss = |topic: &str| {
+        let result = repo
+            .arc(&repo.root)
+            .args(["guide", topic])
+            .assert()
+            .failure()
+            .stdout("");
+        String::from_utf8(result.get_output().stderr.clone()).unwrap()
+    };
+    let audit = miss("audit");
+    assert!(audit.contains("arc guide debt-recovery"), "{audit}");
+    assert!(audit.contains("arc guide debt-review"), "{audit}");
+    assert_eq!(audit, miss("audit"));
+    assert!(miss("auidt").contains("arc guide debt-recovery"));
+    assert!(miss("debt-reveiw").contains("arc guide debt-review"));
+    assert!(miss("identty").contains("arc guide identity"));
+    assert!(miss("unlikely-to-be-any-topic").contains("use `arc guide` for the index"));
+    let (_, file) = journal_artifact(&repo, "method", "todo", "# Method\n\nChoose a bound.\n");
+    for name in ["local-d", "local-b", "local-c", "local-a"] {
+        let (_, pinned) = journal_artifact(&repo, name, "todo", "A body.\n");
+        mark(&repo, &pinned, name, false);
+    }
+    mark(&repo, &file, "team-method", false);
+    assert!(miss("team-metod").contains("arc guide team-method"));
+    let ties = miss("local-x");
+    assert_eq!(ties.matches("arc guide local-").count(), 3, "{ties}");
+    assert!(!ties.contains("local-d"));
+}

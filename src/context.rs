@@ -612,6 +612,7 @@ fn claude_session_link() -> Option<String> {
 
 pub fn print_env() -> i32 {
     println!("# arc build: {}", build_revision().label());
+    println!("# arc audit: declare the auditor with --actor or ARC_ACTOR, or use --record-undischarged for an assumed identity. See arc audit --help.");
     let identity = match detect_identity() {
         Detection::Resolved(identity) => *identity,
         Detection::Ambiguous(ambiguity) => {

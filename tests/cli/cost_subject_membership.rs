@@ -162,6 +162,7 @@ fn disposition_for(repo: &Repo, change: &str, subject: &str) {
             change,
             "--verdict",
             "comment-only",
+            "--record-undischarged",
             "--findings-json",
         ])
         .arg(&findings)
@@ -276,7 +277,13 @@ fn a_session_s_own_event_of_any_kind_is_part_of_its_footprint() {
     let (audited, _) = integrated(&repo, "audited", "feat: audited");
     let (commented, _) = integrated(&repo, "commented", "feat: commented");
     acting(&repo, &repo.root, "codex", REVIEWER)
-        .args(["audit", &audited, "--verdict", "approved"])
+        .args([
+            "audit",
+            &audited,
+            "--verdict",
+            "approved",
+            "--record-undischarged",
+        ])
         .assert()
         .success();
     acting(&repo, &repo.root, "codex", REVIEWER)

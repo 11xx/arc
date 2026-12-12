@@ -33,11 +33,12 @@ SAY WHO YOU ARE (before the first write)
   first line and `build: <commit> (clean|dirty)`, or `build: unknown`, on its
   second; `-V` prints the release line alone.
 
-  `arc env` leaves ARC_MODEL and ARC_ACTOR unset. Each write resolves the acting
-  session's model. ARC_ACTOR stays undeclared by default so an inferred session
+  `arc env` unsets ARC_MODEL and leaves ARC_ACTOR untouched. Each write
+  resolves the acting session's model. By default an inferred session
   cannot silently satisfy declared-actor or independent-review policies; set
   `export ARC_ACTOR=<name>` or pass `--actor <name>` when acting as a declared
-  author or reviewer. Declare a model with `--model` or export ARC_MODEL; the
+  author or reviewer. For direct audits under an assumed identity see
+  `arc audit --help`. Declare a model with `--model` or export ARC_MODEL; the
   declaration is recorded with any observed disagreement. `arc show --json` and
   `arc log` show the model evidence.
 
@@ -3281,7 +3282,8 @@ REVIEW COVERAGE AND DEBT
   the rejection names the observed model. Where
   self-approval is forbidden the gate rejects the approval as it rejects a
   contributor match, and `arc audit` refuses to record it;
-  `--verdict changes-requested` is open to anyone. Model-match refusals compare
+  `--verdict changes-requested` permits authors under the identity rules of
+  `arc audit --help`. Model-match refusals compare
   strings after dropping effort; tie-break mixed-authorship checks also resolve
   aliases from the read's dated ladder when one is available. `Planned-by` and
   `Orchestrated-by` never refuse a read; an audit records which of those roles
@@ -3706,6 +3708,9 @@ REVIEW COVERAGE AND DEBT
   workspace debt queues. A waiver used to authorize integration remains an
   obligation of the shipped patchset, with its declared extent.
 
+  Declare the auditor even after `eval "$(arc env)"`. See `arc audit --help`
+  for represented reviewers, receipts and `--record-undischarged`.
+
   An independent read of the revision that shipped, recorded after the debt
   was declared, that approves it or requests changes discharges it — whether
   it came from `arc review` before the merge or `arc audit` after. The debt
@@ -3783,12 +3788,10 @@ REVIEW COVERAGE AND DEBT
   resolved, accepted-risk, or obsolete tip; that history is the later
   dispositions when there are any, otherwise the finding's own.
 
-  Where `forbid_self_approval` is off, an approving verdict from the identity
-  that wrote the work is recorded rather than refused, and `arc review` and
-  `arc audit` both name the match: who it was recorded as, which patchset that
-  identity wrote, and whether arc assumed the identity rather than anyone
-  declaring it. Such a
-  verdict is a review that happened, not an independent one, and it leaves an
+  Where `forbid_self_approval` is off and identity rules allow recording,
+  an author can record an approval of their work. Both `arc review` and
+  `arc audit` name the recorded reviewer, which patchset they wrote and
+  whether arc assumed their identity. Such a verdict leaves an
   independent-review debt owed. A read under a model the ledger credits as
   implementer, recorded or observed, leaves the debt owed at any effort,
   regardless of `forbid_self_approval`, unless the tie-break election in
@@ -8168,6 +8171,12 @@ SCHEMAS
   splits appear on `arc-inbox/11`, `arc-catchup/12`, `arc-workspace-backlog/19`,
   `arc-workspace-report/3`, and `arc-integration-plan/1` (`debt.importance`).
 
+  Each `debt-owed` row of `arc-inbox/11` carries the `arc-status/27` debt
+  object under `debt`, including `debt.importance` and optional
+  `debt.production`. The same rows appear in the ledger of `arc-catchup/12`
+  and project inboxes of `arc-workspace/2` and `arc-workspace-backlog/19`.
+  Flat `debt_*` fields retain their values and omission rules.
+
   Internal:
     store format 9                   .git/arc/config.json and the change ledger
     store format 10                  base-pass baselines and reuse evidence
@@ -8681,6 +8690,40 @@ fn context(text: &str, needle: &str) -> Option<String> {
     Some(snippet)
 }
 
+/// Rank actual routes only. Bound the spelling comparison and the number
+/// of hints, and break ties by name independent of journal load order.
+fn topic_suggestions<'a>(name: &str, names: impl Iterator<Item = &'a str>) -> String {
+    if !(2..=64).contains(&name.len()) {
+        return String::new();
+    }
+    let name = name.to_ascii_lowercase();
+    let audit = strsim::osa_distance(&name, "audit") <= 1;
+    let mut matches = std::collections::BTreeSet::new();
+    for candidate in names.filter(|candidate| candidate.len() <= 64) {
+        let rank = match candidate {
+            "debt-recovery" if audit => 0,
+            "debt-review" if audit => 1,
+            _ if candidate.split('-').any(|word| word == name) => 2,
+            _ if candidate.len().abs_diff(name.len()) <= 2 => {
+                let distance = strsim::osa_distance(&name, candidate);
+                if distance > 2 || (distance == 2 && name.len() < 5) {
+                    continue;
+                }
+                distance
+            }
+            _ => continue,
+        };
+        matches.insert((rank, candidate));
+        if matches.len() > 3 {
+            matches.pop_last();
+        }
+    }
+    matches
+        .into_iter()
+        .map(|(_, topic)| format!("\n  arc guide {topic}"))
+        .collect()
+}
+
 pub fn show(
     topic: Option<&str>,
     all: bool,
@@ -8746,14 +8789,17 @@ pub fn show(
             print!("{body}");
             return Ok(());
         }
-        if let Some(topic) = crate::journal::guide_topics::load(&std::env::current_dir()?)
-            .iter()
-            .find(|topic| topic.name == name)
-        {
+        let runtime = crate::journal::guide_topics::load(&std::env::current_dir()?);
+        if let Some(topic) = runtime.iter().find(|topic| topic.name == name) {
             print_runtime(topic);
             return Ok(());
         }
-        anyhow::bail!("unknown guide topic {name:?}; use `arc guide` for the index");
+        let names = routes
+            .iter()
+            .filter_map(|(route, _)| route.strip_prefix("arc guide "))
+            .chain(runtime.iter().map(|topic| topic.name.as_str()));
+        let suggestions = topic_suggestions(name, names);
+        anyhow::bail!("unknown guide topic {name:?}; use `arc guide` for the index{suggestions}");
     }
     println!("Workflow topics:");
     let width = topics

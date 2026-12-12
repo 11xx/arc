@@ -1451,3 +1451,29 @@ fn misfilled_receipt_causes_are_salvaged_with_warnings_while_contradictions_refu
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--cause"), "{stderr}");
 }
+
+/// The receipt declares the auditor even when the recording actor is inferred.
+#[test]
+fn an_assumed_recorder_keeps_the_receipt_auditor() {
+    let repo = Repo::new();
+    owed(&repo, "audited", None);
+    let receipt = filled(template(&repo, "audit", &["audited"]), "approved");
+    let path = write_receipt(&repo, "read.json", &receipt);
+    repo.arc(&repo.root)
+        .env_remove("ARC_ACTOR")
+        .args(["audit", "--record-undischarged", "--receipt"])
+        .arg(&path)
+        .assert()
+        .failure();
+    assert!(receipt_reads(&repo, "audited").is_empty());
+    repo.arc(&repo.root)
+        .env_remove("ARC_ACTOR")
+        .args(["audit", "--receipt"])
+        .arg(&path)
+        .assert()
+        .success();
+    let reads = receipt_reads(&repo, "audited");
+    assert_eq!(reads[0]["on_behalf_of"], reviewer_subject());
+    let status = json_stdout(repo.arc(&repo.root).args(["status", "audited", "--json"]));
+    assert_eq!(status["debt_outstanding"], false);
+}
