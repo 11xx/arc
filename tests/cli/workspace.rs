@@ -1283,19 +1283,6 @@ fn workspace_inventory_and_queues_share_one_reduction_per_change() {
 fn workspace_movement_shares_resolved_targets_and_batches_heads() {
     let repo = Repo::new();
     git(&repo.root, &["branch", "peer"]);
-    for index in 0..4 {
-        let slug = format!("move-{index}");
-        let target = if index % 2 == 0 { "master" } else { "peer" };
-        stdout(
-            repo.arc(&repo.root)
-                .args(["begin", &slug, "--no-worktree", "--target", target]),
-        );
-        repo.commit(&repo.root, &slug, "topic", "feat: topic");
-        stdout(repo.arc(&repo.root).arg("snapshot"));
-        git(&repo.root, &["switch", "master"]);
-    }
-    repo.commit(&repo.root, "move-1", "target", "feat: advance");
-    git(&repo.root, &["branch", "-f", "peer", "master"]);
     let read = |view: &str| {
         let trace = repo.home.join(view);
         fs::write(&trace, "").unwrap();
@@ -1319,6 +1306,24 @@ fn workspace_movement_shares_resolved_targets_and_batches_heads() {
         }
         (value, counts)
     };
+    for index in 0..4 {
+        let slug = format!("move-{index}");
+        let target = if index % 2 == 0 { "master" } else { "peer" };
+        stdout(
+            repo.arc(&repo.root)
+                .args(["begin", &slug, "--no-worktree", "--target", target]),
+        );
+        repo.commit(&repo.root, &slug, "topic", "feat: topic");
+        stdout(repo.arc(&repo.root).arg("snapshot"));
+        git(&repo.root, &["switch", "master"]);
+        if index == 0 {
+            let (one, counts) = read("backlog");
+            assert_eq!(one["projects"][0]["needs_review"][0]["behind_target"], 0);
+            assert_eq!(counts, [1, 0, 2], "two ranges should avoid batch setup");
+        }
+    }
+    repo.commit(&repo.root, "move-1", "target", "feat: advance");
+    git(&repo.root, &["branch", "-f", "peer", "master"]);
     let (backlog, counts) = read("backlog");
     let rows = backlog["projects"][0]["needs_review"].as_array().unwrap();
     assert_eq!(rows.len(), 4);

@@ -3590,7 +3590,19 @@ fn target_movements<'a>(
         ranges.insert(patch.clone());
         changes.push((state.change_id.as_str(), target, patch));
     }
-    let paths = crate::gitio::changed_paths_of(root, &ranges.into_iter().collect::<Vec<_>>());
+    // Batch setup needs object types, ancestry and rename configuration
+    // before diff-tree. Below four distinct ranges, direct diffs cost less.
+    let paths = if ranges.len() < 4 {
+        ranges
+            .into_iter()
+            .filter_map(|range| {
+                let paths = crate::gitio::changed_paths(root, &range.0, &range.1).ok()?;
+                Some((range, paths))
+            })
+            .collect()
+    } else {
+        crate::gitio::changed_paths_of(root, &ranges.into_iter().collect::<Vec<_>>())
+    };
     changes
         .into_iter()
         .map(|(change, target, patch)| {
