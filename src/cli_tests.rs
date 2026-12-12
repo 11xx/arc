@@ -18,6 +18,7 @@ fn every_leaf_command_has_an_io_classification() {
         "take",
         "metadata",
         "iterating",
+        "guard-decision",
         "review-rounds",
         "import",
         "claim",
