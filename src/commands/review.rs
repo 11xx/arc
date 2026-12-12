@@ -970,6 +970,11 @@ pub(super) fn snapshot_holding(
     } else {
         None
     };
+    if let Some(represented) = &represented_ctx {
+        represented
+            .ensure_fresh_identity()
+            .context("invalid subject from --contributors")?;
+    }
     let mut ev = represented_ctx
         .as_ref()
         .unwrap_or(ctx)

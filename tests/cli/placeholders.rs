@@ -1343,3 +1343,38 @@ fn a_hook_records_no_identity_and_runs_under_a_placeholder_declaration() {
     let written = fs::read_to_string(&message).unwrap();
     assert!(written.contains("Arc-Change: "), "{written}");
 }
+
+#[test]
+fn invalid_sessionless_subject_models_refuse_even_with_a_flag() {
+    let repo = Repo::new();
+    let (change, worktree) = open(&repo, "worker-model");
+    let before = event_count(&repo, &change);
+    for model in [
+        "worker.7#",
+        "#high",
+        "worker.7#unknown",
+        "session-a#high",
+        &format!("{UUID}#high"),
+    ] {
+        let stderr = refused(repo.arc(&repo.root).args([
+            "comment",
+            &change,
+            "--body",
+            "invalid",
+            "--on-behalf-of",
+            &format!("agent:{model}"),
+            "--model",
+            "other#high",
+        ]));
+        assert!(stderr.contains("--on-behalf-of"), "{stderr}");
+    }
+    repo.commit(&worktree, "work.txt", "work\n", "feat: work");
+    let stderr = refused(repo.arc(&worktree).args([
+        "snapshot",
+        &change,
+        "--contributors",
+        "agent:worker.7#",
+    ]));
+    assert!(stderr.contains("--contributors"), "{stderr}");
+    assert_eq!(event_count(&repo, &change), before);
+}

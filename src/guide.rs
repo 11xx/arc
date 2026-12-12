@@ -41,7 +41,8 @@ SAY WHO YOU ARE (before the first write)
   author or reviewer. For direct audits under an assumed identity see
   `arc audit --help`. Declare a model with `--model` or export ARC_MODEL; the
   declaration is recorded with any observed disagreement. `arc show --json` and
-  `arc log` show the model evidence.
+  `arc log` show the model evidence. See `arc guide identity-options` for
+  delegated writes.
 
   A Codex model selection outside the transcript tail is sought through at
   most sixteen 1 MiB metadata pages per invocation, in addition to the normal
@@ -8866,12 +8867,20 @@ const IDENTITY_OPTIONS: &str = r#"GLOBAL OPTIONS
     ARC_MODEL: drop the declaration and arc records the observed model
 
   --on-behalf-of
-    Subject a lead runs delegated ceremony for; recorded beside the
-    invoker. A write refuses a placeholder or a harness:model form carrying
-    one. A session subject may declare harness:id:model[#effort]; an empty
-    declared model or effort refuses even with --model. Recording another
-    session's review, add --model with that session's model: the event's
-    model is what arc judges independence from
+    Subject represented by the recorder. A write refuses a placeholder
+    or a harness:model form carrying one. A plain harness:id identifies
+    a session when both parts use only ASCII letters, digits, hyphens
+    and underscores. Use harness:id:model[#effort] to declare its model.
+    With a plain harness and a portable model outside the plain id syntax,
+    harness:model[#effort] declares a model without a session, e.g.
+    agent:worker.7 or agent:worker#high. An empty declared model or
+    effort refuses even with --model.
+
+    --model outranks either subject declaration. Each declaration records
+    model_source as flag. ARC_MODEL describes the recorder. Only the
+    subject's own session can supply an observation or disagreement for
+    its model. The event keeps the recorder's session evidence. Review
+    independence uses the represented model and any conflicting observation.
 
   --role
     Execution boundary: implementer | reviewer | lead

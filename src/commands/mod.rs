@@ -326,6 +326,9 @@ pub struct Ctx {
     /// leaves the invocation to resolve its model from the acting session store.
     pub model: Option<String>,
     pub model_source: Option<ModelSource>,
+    /// Detection can supply the recorder's store answer before the represented
+    /// subject is resolved. Only the recorder's session verdict travels with it.
+    pub invoker_attribution: std::sync::Arc<std::sync::OnceLock<ModelAttribution>>,
     /// Attribution shared by every event and checkout view of this invocation.
     pub model_attribution: std::sync::Arc<std::sync::OnceLock<ModelAttribution>>,
     /// Subject a lead runs delegated ceremony for (`--on-behalf-of`). The
@@ -480,6 +483,38 @@ fn ensure_append_allowed(state: &ChangeState, payload: &Payload) -> Result<()> {
 
 pub(crate) use crate::model::ReaderModel;
 
+struct ModelSubject<'a> {
+    harness: &'a str,
+    session: Option<&'a str>,
+    model: Option<&'a str>,
+}
+
+impl<'a> ModelSubject<'a> {
+    fn parse(subject: &'a str) -> Option<Self> {
+        // Session syntax takes precedence over every ambiguous model slug.
+        if let Some((harness, id, model)) = crate::coordinate::session_subject(subject) {
+            return Some(Self {
+                harness,
+                session: Some(id),
+                model,
+            });
+        }
+        let (harness, model) = subject.trim().split_once(':')?;
+        if !plain_session_id(harness) || model.contains(':') {
+            return None;
+        }
+        // Keep empty segments for the write-time refusal even with --model.
+        let empty_segment = model
+            .split_once('#')
+            .is_some_and(|(name, effort)| name.trim().is_empty() || effort.trim().is_empty());
+        (portable_coordinate(model) || empty_segment).then_some(Self {
+            harness,
+            session: None,
+            model: Some(model),
+        })
+    }
+}
+
 impl Ctx {
     /// The ledger handle every path of this invocation reads and appends
     /// through. A read-only command's handle never parses the invoking
@@ -495,44 +530,37 @@ impl Ctx {
     }
 
     pub(crate) fn resolve_model(&self) -> ModelAttribution {
+        let invoker = self.invoker_attribution.get_or_init(|| {
+            crate::context::resolve_model(
+                self.model.as_deref(),
+                self.model_source,
+                self.harness.as_deref(),
+                self.session.as_deref(),
+            )
+        });
+        let Some(subject) = self.on_behalf_of.as_deref().and_then(ModelSubject::parse) else {
+            return invoker.clone();
+        };
         self.model_attribution
             .get_or_init(|| {
-                let (declared, source) = self.declared_model();
-                let invoker = crate::context::resolve_model(
-                    declared,
-                    source,
-                    self.harness.as_deref(),
-                    self.session.as_deref(),
-                );
-                let Some((harness, id, _)) = self.subject_session() else {
-                    return invoker;
+                // Only --model can override a subject declaration. ARC_MODEL
+                // and observations of the recorder belong to the recorder.
+                let declared = if self.model_source == Some(ModelSource::Flag) {
+                    self.model.as_deref()
+                } else {
+                    subject.model
                 };
-                // The event's model is the subject's; its session fields, and
-                // so the store's verdict on them, stay the invoker's.
-                crate::model::ModelAttribution {
-                    session_verdict: invoker.session_verdict,
-                    ..crate::context::resolve_model(declared, source, Some(harness), Some(id))
+                ModelAttribution {
+                    session_verdict: invoker.session_verdict.clone(),
+                    ..crate::context::resolve_model(
+                        declared,
+                        declared.map(|_| ModelSource::Flag),
+                        Some(subject.harness),
+                        subject.session,
+                    )
                 }
             })
             .clone()
-    }
-
-    /// The model this event declares: `--model`, else what a session subject
-    /// names. `ARC_MODEL` describes the invoker, so it applies only to an event
-    /// with no session subject.
-    fn declared_model(&self) -> (Option<&str>, Option<ModelSource>) {
-        match (self.model_source, self.subject_session()) {
-            (Some(ModelSource::Flag), _) | (_, None) => (self.model.as_deref(), self.model_source),
-            (_, Some((_, _, model))) => (model, model.map(|_| ModelSource::Flag)),
-        }
-    }
-
-    fn subject_model(&self) -> Option<&str> {
-        self.subject_session()?.2
-    }
-
-    fn subject_session(&self) -> Option<(&str, &str, Option<&str>)> {
-        crate::coordinate::session_subject(self.on_behalf_of.as_deref()?)
     }
 
     /// Refuse an identity no write may record: a placeholder harness,
@@ -546,7 +574,12 @@ impl Ctx {
     /// which records no identity; a read is never refused.
     pub(crate) fn ensure_fresh_identity(&self) -> Result<()> {
         use crate::coordinate::{actor_defect, is_placeholder, model_defect};
-        if let Some(model) = self.subject_model() {
+        if let Some(model) = self
+            .on_behalf_of
+            .as_deref()
+            .and_then(ModelSubject::parse)
+            .and_then(|subject| subject.model)
+        {
             if let Some(defect) = model_defect(model, self.session.as_deref()) {
                 bail!(
                     "--on-behalf-of/ARC_ON_BEHALF_OF declares model {model:?}: {}",
@@ -622,7 +655,8 @@ impl Ctx {
             session_link: self.session_link.clone(),
             model: self.model.clone(),
             model_source: self.model_source,
-            model_attribution: std::sync::Arc::new(std::sync::OnceLock::new()),
+            invoker_attribution: self.invoker_attribution.clone(),
+            model_attribution: Default::default(),
             on_behalf_of: Some(subject),
             for_partner_repo: self.for_partner_repo,
             ignored_cross_repo_lands_with: self.ignored_cross_repo_lands_with.clone(),
@@ -652,6 +686,7 @@ impl Ctx {
             session_link: self.session_link.clone(),
             model: self.model.clone(),
             model_source: self.model_source,
+            invoker_attribution: self.invoker_attribution.clone(),
             model_attribution: self.model_attribution.clone(),
             on_behalf_of: self.on_behalf_of.clone(),
             for_partner_repo: self.for_partner_repo,

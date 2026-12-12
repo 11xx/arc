@@ -4576,7 +4576,13 @@ fn read_ledger(
         // session are the invoker's, so it opens no span of the subject. Its
         // model is the subject's, so it credits the invoker with none, and the
         // subject with only what its subject names.
-        let for_other_session = named.iter().any(|named| !named.own);
+        let for_subject = named.iter().any(|named| !named.own)
+            || (event.model_provenance.model_source == Some(ModelSource::Flag)
+                && event
+                    .on_behalf_of
+                    .as_deref()
+                    .and_then(ModelSubject::parse)
+                    .is_some_and(|subject| subject.session.is_none()));
         for Named { key, own, declared } in named {
             let role = acting_role(&event.payload, assigned.bound.contains(&key));
             let harness = key.0.clone();
@@ -4597,7 +4603,7 @@ fn read_ledger(
                 continue;
             }
             person.selected_events += 1;
-            let model = if own && !for_other_session {
+            let model = if own && !for_subject {
                 event.model.clone()
             } else {
                 declared

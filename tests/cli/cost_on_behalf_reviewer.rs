@@ -432,3 +432,23 @@ fn a_declared_model_naming_its_harness_names_it_once_in_the_agent_cell() {
     let row = table_row(&view, &format!("claude:{EXECUTOR}"));
     assert_eq!(row["agent"], "claude:claude-opus-5-5#high", "{row:#}");
 }
+
+#[test]
+fn a_sessionless_worker_model_cannot_credit_the_recorders_cost_row() {
+    let repo = Repo::new();
+    let change = opened_change_id(&stdout(lead(&repo, &repo.root).args(["begin", "worker"])));
+    let worktree = repo.home.join(".worktrees/repo-worker");
+    repo.commit(&worktree, "work.txt", "work\n", "feat: work");
+    stdout(lead(&repo, &worktree).args([
+        "snapshot",
+        &change,
+        "--on-behalf-of",
+        "agent:worker.7#high",
+        "--model",
+        "worker.7#high",
+    ]));
+    let view = report(&repo, &[&change]);
+    assert_eq!(view["sessions"].as_array().unwrap().len(), 1);
+    let row = table_row(&view, &format!("pi:{LEAD}"));
+    assert_eq!(row["agent"], "pi", "{row}");
+}

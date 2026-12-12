@@ -235,7 +235,8 @@ struct AttributionOpts {
     /// represents the first declared contributor as `on_behalf_of` so the
     /// recording session does not claim authorship. Each is an actor: a
     /// harness:session form requires a nonempty session; a placeholder or a
-    /// harness:model form carrying one refuses
+    /// harness:model form carrying one refuses. A represented contributor
+    /// follows the subject rules in `arc guide identity-options`
     #[arg(
         long = "contributors",
         value_name = "ACTOR[,ACTOR...]",
@@ -7390,7 +7391,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         (None, Some(model)) => (Some(model), Some(model::ModelSource::Env)),
         _ => (None, None),
     };
-    let model_attribution = std::sync::Arc::new(std::sync::OnceLock::new());
+    let invoker_attribution = std::sync::Arc::new(std::sync::OnceLock::new());
     // `arc env` detects for itself. Startup uses only supplied identity so
     // an automatic read never opens recordings or prints detection errors.
     // Other commands report configuration failures and leave detection off.
@@ -7424,11 +7425,11 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                         session = Some(detected_session.id.clone());
                     }
                     // Detection's store answer, verdict included, is this
-                    // invocation's attribution when it is about the session
+                    // recorder's attribution when it is about the session
                     // the invocation records. A declared session that differs
                     // gets its own store answer at the first write.
                     if session.as_deref() == Some(detected_session.id.as_str()) {
-                        let _ = model_attribution.set(context::model_attribution(
+                        let _ = invoker_attribution.set(context::model_attribution(
                             model.as_deref(),
                             model_source,
                             Some(*detected),
@@ -7461,7 +7462,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         session_link: cli.session_link.filter(|value| !value.trim().is_empty()),
         model,
         model_source,
-        model_attribution,
+        invoker_attribution,
+        model_attribution: Default::default(),
         // An empty --on-behalf-of is the same as absent: today's behavior.
         on_behalf_of: cli.on_behalf_of.filter(|value| !value.trim().is_empty()),
         for_partner_repo: false,

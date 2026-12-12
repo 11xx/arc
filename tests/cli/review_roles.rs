@@ -2511,3 +2511,47 @@ fn begin_final_round_max_lines_is_lead_only() {
         "10",
     ]));
 }
+
+#[test]
+fn sessionless_review_warns_for_the_represented_model_only() {
+    for (slug, reader, recorder, warns) in [
+        ("worker-match", "agent:gpt-6.1-sol#high", MODEL_B, true),
+        ("lead-match", "agent:other.1#high", MODEL_A, false),
+    ] {
+        let repo = policy(true);
+        implemented_for_a(&repo, slug, None, false);
+        let output = repo
+            .arc(&repo.root)
+            .env("ARC_MODEL", recorder)
+            .args([
+                "review",
+                slug,
+                "--verdict",
+                "approved",
+                "--on-behalf-of",
+                reader,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("an implementer of the audited range"),
+            warns,
+            "{stderr}"
+        );
+        let state = status(&repo, slug);
+        assert_eq!(state["verdict_assessments"].as_array().unwrap().len(), 1);
+        let reason = &state["verdict_assessments"][0]["rejection_reason"];
+        if warns {
+            assert!(
+                reason
+                    .as_str()
+                    .is_some_and(|text| text.contains("reviewer's model gpt-6.1-sol#high matches")),
+                "{state}"
+            );
+        } else {
+            assert!(reason.is_null(), "{state}");
+        }
+    }
+}

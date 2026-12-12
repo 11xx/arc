@@ -654,3 +654,90 @@ fn writes_give_up_when_the_acting_claude_recording_has_no_model() {
     assert!(events[0].get("model").is_none());
     assert!(events[0].get("model_source").is_none());
 }
+
+#[test]
+fn sessionless_subject_declares_only_the_workers_model() {
+    let repo = Repo::new();
+    enable_identity_detection(&repo);
+    recording(
+        &repo,
+        &[
+            prompt("u1", "2026-01-01T10:00:00Z"),
+            assistant("a1", "2026-01-01T10:00:01Z", "high"),
+        ],
+    );
+    let change = begin(&repo);
+    let subject = "agent:worker.7#high";
+    for (detected, flag) in [(false, None), (true, None), (true, Some("other#low"))] {
+        let mut cmd = acting(&repo);
+        if detected {
+            cmd.env_remove("ARC_HARNESS").env_remove("ARC_SESSION");
+        } else {
+            cmd.env("ARC_MODEL", "recorder#low");
+        }
+        if let Some(model) = flag {
+            cmd.args(["--model", model]);
+        }
+        stdout(cmd.args([
+            "comment",
+            &change,
+            "--body",
+            "work",
+            "--on-behalf-of",
+            subject,
+        ]));
+        let events = stdout(acting(&repo).args(["events", "--change", &change]));
+        let event: Value = serde_json::from_str(events.lines().last().unwrap()).unwrap();
+        assert_eq!(event["model"], flag.unwrap_or("worker.7#high"), "{event}");
+        assert_eq!(event["model_source"], "flag");
+        assert_eq!(event["on_behalf_of"], subject);
+        assert_eq!(event["actor"], "tester");
+        assert_eq!(event["harness"], "claude");
+        assert_eq!(event["session"], SESSION);
+        assert_eq!(event["session_resolution"], "corroborated");
+        assert!(event.get("model_observation").is_none());
+        assert!(event.get("model_disagreement").is_none());
+    }
+}
+
+#[test]
+fn journal_subject_declarations_respect_flag_session_and_label_boundaries() {
+    let repo = Repo::new();
+    for (subject, flag, expected, source) in [
+        ("agent:worker.7", None, "worker.7", "flag"),
+        ("agent:worker#high", None, "worker#high", "flag"),
+        (
+            "agent:worker.7#high",
+            Some("other#low"),
+            "other#low",
+            "flag",
+        ),
+        ("agent:id_1-a", None, "", ""),
+        ("agent:id_1-a (label)", None, "", ""),
+        ("agent:worker.7:label", None, "recorder#low", "env"),
+        (
+            "agent:id_1-a:worker.7#high (reader)",
+            None,
+            "worker.7#high",
+            "flag",
+        ),
+        ("agent:team lead", None, "recorder#low", "env"),
+        ("", None, "recorder#low", "env"),
+    ] {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.env("ARC_MODEL", "recorder#low")
+            .env("ARC_ON_BEHALF_OF", subject);
+        if let Some(model) = flag {
+            cmd.args(["--model", model]);
+        }
+        stdout(cmd.args(["journal", "log", "subject", "entry"]));
+        let events = stdout(repo.arc(&repo.root).args(["journal", "events"]));
+        let event: Value = serde_json::from_str(events.lines().last().unwrap()).unwrap();
+        let present = |s: &str| (!s.is_empty()).then(|| json!(s));
+        assert_eq!(event.get("model"), present(expected).as_ref(), "{event}");
+        assert_eq!(event.get("model_source"), present(source).as_ref());
+        assert_eq!(event.get("on_behalf_of"), present(subject).as_ref());
+        assert_eq!(event["harness"], "test");
+        assert_eq!(event["session"], "session-a");
+    }
+}
