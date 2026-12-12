@@ -329,7 +329,7 @@ fn fixtures_run_no_git_beyond_one_seed_per_object_format() {
                 .collect::<Vec<_>>()
         });
         assert_eq!(spawns, 0, "{format} fixtures ran Git");
-        assert_eq!(seed(format).initializer_spawns, 6, "{format} seed");
+        assert_eq!(seed(format).initializer_spawns, 3, "{format} seed");
         assert_eq!(
             git_out(&fixtures[0].root, &["rev-parse", "--show-object-format"]),
             format

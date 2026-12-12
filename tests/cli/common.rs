@@ -120,8 +120,18 @@ impl Repo {
     /// for `format`. Each fixture owns every file it holds, so nothing one
     /// fixture writes reaches the seed or another fixture.
     pub(crate) fn with_object_format(format: &str) -> Repo {
+        Self::with_root(format, None)
+    }
+
+    /// Keep the fixture home private while placing the Git tree on a
+    /// filesystem outside the system temporary directory.
+    pub(crate) fn at_root(root: PathBuf) -> Repo {
+        Self::with_root("sha1", Some(root))
+    }
+
+    fn with_root(format: &str, root: Option<PathBuf>) -> Repo {
         let tmp = TempDir::new().unwrap();
-        let root = tmp.path().join("repo");
+        let root = root.unwrap_or_else(|| tmp.path().join("repo"));
         let home = tmp.path().join("home");
         seed(format).copy_to(&root);
         fs::create_dir_all(&home).unwrap();
@@ -372,16 +382,20 @@ impl Seed {
             fs::create_dir_all(root.join(".git/hooks")).unwrap();
             fs::create_dir_all(root.join(".git/info")).unwrap();
             fs::write(root.join(".git/info/exclude"), b"").unwrap();
-            git(&root, &["config", "user.name", "Tester"]);
-            git(&root, &["config", "user.email", "tester@example.invalid"]);
-            git(&root, &["config", "commit.gpgsign", "false"]);
+            // The seed is private until publication. Install the complete
+            // fixture configuration with one append per harness process.
+            fs::write(root.join(".git/arc-test-fixture"), "").unwrap();
             {
                 use std::io::Write;
                 fs::OpenOptions::new()
                     .append(true)
                     .open(root.join(".git/config"))
                     .unwrap()
-                    .write_all(b"[maintenance]\n\tauto = false\n")
+                    .write_all(
+                        b"[user]\n\tname = Tester\n\temail = tester@example.invalid\n\
+                          [commit]\n\tgpgsign = false\n\
+                          [maintenance]\n\tauto = false\n",
+                    )
                     .unwrap();
             }
             fs::write(root.join("README.md"), "hello\n").unwrap();

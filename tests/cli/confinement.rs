@@ -28,20 +28,7 @@ fn fixture() -> (Repo, TempDir) {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/confinement-fixtures");
     fs::create_dir_all(&base).unwrap();
     let scratch = tempfile::tempdir_in(base).unwrap();
-    let mut repo = Repo::new();
-    let root = scratch.path().join("repo");
-    let output = Command::new("cp")
-        .args(["-a", "--"])
-        .arg(&repo.root)
-        .arg(&root)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    repo.root = root;
+    let repo = Repo::at_root(scratch.path().join("repo"));
     (repo, scratch)
 }
 
