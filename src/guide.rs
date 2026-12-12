@@ -8880,9 +8880,11 @@ const IDENTITY_OPTIONS: &str = r#"GLOBAL OPTIONS
     subject's own session can supply an observation or disagreement for
     its model. The event keeps the recorder's session evidence. For a
     sessionless model declaration, the ledger keeps an established
-    recorder model separately. The patchset's recorder and cost rows
-    use that evidence. Review independence uses the represented model
-    and any conflicting observation.
+    recorder model separately. Cost rows and the patchset's recorder
+    use that evidence. In `arc stats --by-model`, a contributing recorder
+    can use that separate model. The worker's declaration alone cannot
+    identify the recorder's model. Review independence uses the
+    represented model and any conflicting observation.
 
   --role
     Execution boundary: implementer | reviewer | lead

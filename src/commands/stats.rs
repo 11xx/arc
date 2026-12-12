@@ -823,16 +823,15 @@ fn resolve_contributor_direct_coordinate(
         }
     }
 
-    // 4. Exact recorder match when the event's model is recorder-bound.
-    if contributor == patchset.actor && recorder_model_bound(event) {
-        if let Some(coord) = event
-            .harness
-            .as_deref()
-            .zip(event.model.as_deref())
-            .and_then(|(h, m)| canonical_coordinate(h, m, event.session.as_deref()))
-        {
-            return Some(coord);
-        }
+    // 4. Exact recorder match. A delegated event can carry independent
+    // recorder evidence alongside the represented worker's model.
+    if contributor == patchset.actor {
+        let model = if recorder_model_bound(event) {
+            event.model.as_deref()
+        } else {
+            event.model_provenance.recorder_model.as_deref()
+        };
+        return canonical_coordinate(event.harness.as_deref()?, model?, event.session.as_deref());
     }
 
     None

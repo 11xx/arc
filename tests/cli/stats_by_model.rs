@@ -363,6 +363,49 @@ fn commit_file(repo: &Repo, dir: &Path, name: &str, content: &str, msg: &str) {
     git_out(dir, &["commit", "-m", msg]);
 }
 
+/// A recorder listed as a contributor can use separate model evidence.
+/// A sessionless worker declaration alone cannot establish the recorder.
+#[test]
+fn contributing_recorder_uses_only_its_own_model_evidence() {
+    for (slug, recorded, expected) in [
+        ("separate", Some("lead.2#low"), "fixture:lead.2#low"),
+        ("missing", None, "lead"),
+    ] {
+        let repo = Repo::new();
+        let (_, wt) = begin_with_worktree(&repo, slug, |cmd| {
+            cmd.args(["--actor", "lead"]);
+        });
+        commit_file(&repo, &wt, "work", "content", "feat: work");
+        let mut snapshot = repo.arc(&wt);
+        snapshot.env_remove("ARC_MODEL");
+        if let Some(model) = recorded {
+            snapshot.env("ARC_MODEL", model);
+        }
+        snapshot
+            .args([
+                "snapshot",
+                "--solo",
+                "--actor",
+                "lead",
+                "--harness",
+                "fixture",
+                "--on-behalf-of",
+                "agent:worker.7#high",
+            ])
+            .assert()
+            .success();
+        let stats = json_stdout(repo.arc(&repo.root).args(["stats", "--by-model", "--json"]));
+        let authors: Vec<_> = stats["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["patchsets"] == 1)
+            .map(|row| row["identity"].as_str().unwrap())
+            .collect();
+        assert_eq!(authors, [expected]);
+    }
+}
+
 /// Regression tests covering contributor attribution, session-subject
 /// normalization, verbatim label whitespace preservation, and first-patchset
 /// approval after rework.
