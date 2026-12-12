@@ -2301,6 +2301,18 @@ RUN A CHANGE
   branch; each retained path and branch carries its reason. Cleanup failures
   warn after closure and do not fail integration or stop a queue.
 
+  If Git fails to remove a worktree, integration skips branch deletion.
+  `fork retire` fails with the marker unchanged. Both report the prior branch
+  tip and checkout HEAD. Git may have removed files even when the worktree
+  is still registered. An unregistered residue is the original directory
+  without its registration, possibly with a stale .git file. Preserve its
+  remaining files. Only a confirmed residue with unchanged history gets a
+  recovery command. It checks directory identity, absence of the original
+  administrative path and the branch tip, then creates a detached checkout
+  at the prior HEAD in a new sibling directory ending in .arc-recovered.
+  It leaves the residue in place. Missing or conflicting evidence means the
+  state is unknown. Inspect the path and Git inventory before acting.
+
   Integration prints the integrated revision and closure event before
   releasing retention refs. A retention cleanup failure, including a ref lock
   or a hook rejecting deletion, warns with the ref prefixes that may still

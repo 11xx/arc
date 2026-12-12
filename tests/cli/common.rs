@@ -1323,3 +1323,25 @@ pub fn instruction_topics(repo: &Repo, topics: &[&str]) -> String {
         .map(|topic| stdout(repo.arc(&repo.root).args(["guide", topic])))
         .collect()
 }
+
+pub(crate) const SEALED_BYTES: &[u8] = b"ignored\0evidence\xff\n";
+
+/// Git can remove the registration before reporting a permission error.
+pub(crate) fn remove_with_sealed_cache(
+    wt: &Path,
+    command: &mut AssertCommand,
+) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = wt.join("target/debug");
+    fs::create_dir_all(&dir).unwrap();
+    let evidence = dir.join("evidence");
+    fs::write(&evidence, SEALED_BYTES).unwrap();
+    let permissions = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = command.output();
+    if dir.exists() {
+        fs::set_permissions(&dir, permissions).unwrap();
+    }
+    assert_eq!(fs::read(evidence).unwrap(), SEALED_BYTES);
+    result.unwrap()
+}

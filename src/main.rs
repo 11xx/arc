@@ -3166,7 +3166,9 @@ enum Cmd {
         /// trailing newline is disposable only when its Git administrative ownership
         /// record identifies the file and records successful promotion. Foreign
         /// metadata, unrecorded ownership and other outbox content keep the checkout.
-        /// Kept checkouts retain checked-out branches. Cleanup failures warn after
+        /// Kept checkouts retain checked-out branches. Failed worktree removal
+        /// skips branch deletion even if Git dropped the registration. See
+        /// `arc guide cleanup` for recovery. Cleanup failures warn after
         /// closure and do not fail integration or stop a queue. Overrides integration.cleanup;
         /// absent either flag, the resolved style default applies (built-in false).
         #[arg(long, conflicts_with = "no_cleanup")]
@@ -4420,6 +4422,9 @@ enum ForkCmd {
         intent: Option<String>,
     },
     /// Record the fork's disposition and remove its worktree
+    ///
+    /// Failed removal leaves the branch and marker unchanged. Git may have
+    /// dropped the registration. See `arc guide cleanup` for recovery.
     Retire {
         /// The fork slug
         slug: String,

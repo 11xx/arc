@@ -48,26 +48,19 @@ pub(super) fn cleanup_integrated_change(
                 if let Some(content) = content {
                     Some(format!("holds local content not in the branch: {content}"))
                 } else {
-                    match gitio::git(target, &["worktree", "remove", wt_path]) {
-                        Ok(_) => {
-                            for artifact in artifacts {
-                                println!(
-                                    "discarded {} ({})",
-                                    artifact.path, artifact.identified_by
-                                );
-                            }
-                            println!("removed worktree {wt_path}");
-                            None
-                        }
-                        Err(error) => {
-                            let message = format!("{error:#}")
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            eprintln!("warning: integration recorded; cleanup worktree {wt_path} failed: {message}");
-                            Some(format!("Git refused: {message}"))
-                        }
+                    if let Err(error) = worktree_removal::remove(target, &path, &st.branch, false) {
+                        eprintln!("warning: integration recorded; cleanup worktree {wt_path} failed: {error:#}");
+                        println!(
+                            "skipped branch deletion for {}: worktree removal failed",
+                            st.branch
+                        );
+                        return Ok(());
                     }
+                    for artifact in artifacts {
+                        println!("discarded {} ({})", artifact.path, artifact.identified_by);
+                    }
+                    println!("removed worktree {wt_path}");
+                    None
                 }
             };
             if let Some(reason) = reason {

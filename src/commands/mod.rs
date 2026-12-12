@@ -68,6 +68,7 @@ pub(crate) use scaffold::{
 mod stats;
 mod timeline;
 mod workspace;
+mod worktree_removal;
 
 use crate::config;
 use crate::gates;

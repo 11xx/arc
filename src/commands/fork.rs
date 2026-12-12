@@ -294,14 +294,8 @@ pub fn adopt(ctx: &Ctx, slug: &str, branch: Option<&str>, intent: Option<&str>) 
 /// a merge or a discard happened somewhere else, and the commits are the
 /// operator's to keep or delete with Git.
 ///
-/// The worktree is removed before the marker is consumed. Retirement is a
-/// claim about the fork; the disk has to have acted before the record says
-/// so, or a failed removal leaves a record that says retired above a
-/// worktree still on disk — invisible in every surface that filters retired
-/// forks, which is exactly where worktree cost goes to hide. A removal that
-/// fails (untracked files are Git's own refusal) leaves nothing recorded,
-/// so the retry is ordinary rather than a workaround; `--force` is the
-/// operator's deliberate discard of work arc cannot see, never arc's.
+/// Removal precedes consumption. A failure leaves the marker unchanged even
+/// if Git has already dropped the registration and some checkout files.
 ///
 /// A retire that ran with `--keep-worktree` can be finished later: the
 /// record already stands, and removing the leftover worktree is not a
@@ -333,7 +327,7 @@ pub fn retire(
         if crate::journal::is_consumed(&events, marker.filename()) {
             if !keep_worktree {
                 if let Some(worktree) = worktree.as_ref() {
-                    crate::gitio::remove_worktree(&ctx.cwd, worktree, force)?;
+                    worktree_removal::remove(&ctx.cwd, worktree, &branch, force)?;
                     println!("worktree removed: {}", worktree.display());
                 }
             }
@@ -351,13 +345,7 @@ pub fn retire(
                     println!("discarding: {lost}");
                 }
             }
-            crate::gitio::remove_worktree(&ctx.cwd, worktree, force).with_context(|| {
-                format!(
-                    "cannot remove {}; it holds work arc cannot see — move or delete it, \
-                     or pass --force to discard it",
-                    worktree.display()
-                )
-            })?;
+            worktree_removal::remove(&ctx.cwd, worktree, &branch, force)?;
             println!("worktree removed: {}", worktree.display());
         }
     }

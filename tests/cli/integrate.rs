@@ -4307,6 +4307,148 @@ fn fixture_cache_tag(wt: &Path, tag: &str) {
 const FIXTURE_CACHE_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# cache\n";
 
 #[test]
+fn cleanup_failed_removal_recovers_history_beside_unregistered_residue() {
+    use std::os::unix::fs::MetadataExt;
+    let (repo, id, wt) = disposable_cleanup_fixture(false);
+    fixture_cache_tag(&wt, FIXTURE_CACHE_SIGNATURE);
+    let head = repo.head(&wt);
+    let root = fs::metadata(&wt).unwrap();
+    let admin = git_out(&wt, &["rev-parse", "--absolute-git-dir"]);
+    let result = remove_with_sealed_cache(
+        &wt,
+        repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]),
+    );
+    let out = String::from_utf8_lossy(&result.stdout);
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{err}");
+    assert_eq!(repo.head(&repo.root), head);
+    let history = events(&repo, &id);
+    let landed = history
+        .iter()
+        .filter(|e| e["event_type"] == "change-integrated")
+        .collect::<Vec<_>>();
+    assert_eq!(landed.len(), 1);
+    assert_eq!(landed[0]["integrated_commit"], head);
+    assert!(
+        !git_out(&repo.root, &["worktree", "list", "--porcelain"]).contains(wt.to_str().unwrap())
+    );
+    assert!(
+        !out.contains("kept worktree")
+            && !out.contains("deleted branch")
+            && !out.contains("discarded "),
+        "{out}"
+    );
+    let branch = "refs/heads/arc/artifact-cleanup";
+    assert_eq!(git_out(&repo.root, &["rev-parse", branch]), head);
+    assert!(
+        err.contains("integration recorded") && err.contains("unregistered residue"),
+        "{err}"
+    );
+    assert!(!err.contains("--force"), "{err}");
+    let path = wt.display();
+    let common = repo.root.join(".git");
+    let command = err
+        .lines()
+        .find_map(|line| line.strip_prefix("recover: "))
+        .expect("recovery command");
+    let recovered = format!("{path}.arc-recovered");
+    let common = common.display();
+    assert_eq!(
+        command,
+        format!(
+            "test \"$(stat -c %d:%i -- '{path}')\" = '{}:{}' && \
+             test ! -e '{admin}' && test ! -L '{admin}' && \
+             test \"$(git --git-dir='{common}' show-ref --verify --hash '{branch}')\" = '{head}' && \
+             mkdir -m 700 -- '{recovered}' && git --git-dir='{common}' -c core.hooksPath=/dev/null \
+             worktree add --detach -- '{recovered}' '{head}'",
+            root.dev(), root.ino()
+        )
+    );
+    let recover = || repo.arc_shell(&repo.home, command).output().unwrap();
+    let parked = wt.with_extension("parked");
+    fs::rename(&wt, &parked).unwrap();
+    fs::create_dir(&wt).unwrap();
+    assert!(!recover().status.success());
+    fs::remove_dir(&wt).unwrap();
+    fs::rename(&parked, &wt).unwrap();
+    git(&repo.root, &["update-ref", branch, "HEAD~1"]);
+    assert!(!recover().status.success());
+    assert!(!Path::new(&recovered).exists());
+    git(&repo.root, &["update-ref", branch, &head]);
+    let run = recover();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(repo.head(Path::new(&recovered)), head);
+    assert_eq!(
+        fs::read(Path::new(&recovered).join("change.txt")).unwrap(),
+        b"change\n"
+    );
+    assert!(
+        !recover().status.success(),
+        "an occupied destination must refuse"
+    );
+    assert_eq!(
+        fs::read(wt.join("target/debug/evidence")).unwrap(),
+        SEALED_BYTES
+    );
+    assert_eq!(git_out(&repo.root, &["rev-parse", branch]), head);
+    assert_eq!(events(&repo, &id), history);
+}
+
+#[test]
+fn cleanup_failed_removal_with_a_reused_path_withholds_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let (repo, id, wt) = disposable_cleanup_fixture(false);
+    let head = repo.head(&wt);
+    let bin = repo.home.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let wrapper = bin.join("git");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+export PATH="$SAVED_PATH"
+if [ "$1 $2" = "worktree remove" ]; then
+    git "$@" || exit 2
+    mkdir "$3" && echo replacement > "$3/other"
+    exit 1
+fi
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let result = repo
+        .arc(&repo.root)
+        .args(["integrate", &id, "--cleanup"])
+        .env("SAVED_PATH", &path)
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{err}");
+    assert_eq!(fs::read(wt.join("other")).unwrap(), b"replacement\n");
+    assert!(
+        err.contains("state unknown") && err.contains(&head),
+        "{err}"
+    );
+    assert!(
+        !err.contains("recover: ") && !err.contains("unregistered residue"),
+        "{err}"
+    );
+    assert_eq!(
+        git_out(
+            &repo.root,
+            &["rev-parse", "refs/heads/arc/artifact-cleanup"]
+        ),
+        head
+    );
+}
+
+#[test]
 fn disposable_cleanup_cache_tag_removes_worktree_and_branch() {
     let (repo, id, wt) = disposable_cleanup_fixture(false);
     fixture_cache_tag(&wt, FIXTURE_CACHE_SIGNATURE);

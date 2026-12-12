@@ -271,7 +271,9 @@ fn fork_retire_with_untracked_files_records_nothing_until_the_worktree_moves() {
         .assert()
         .failure()
         .stderr(predicates::str::contains("cannot remove"))
-        .stderr(predicates::str::contains("--force"));
+        .stderr(predicates::str::contains("worktree still registered"))
+        .stderr(predicates::str::contains("--force").not())
+        .stderr(predicates::str::contains("recover: ").not());
     let open = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
     assert!(
         open["open"]
@@ -298,6 +300,72 @@ fn fork_retire_with_untracked_files_records_nothing_until_the_worktree_moves() {
     assert_eq!(forks["forks"][0]["retired"], "retired");
     let untracked = fs::read_to_string(worktree.join("untracked.txt"));
     assert!(untracked.is_err(), "forced discard removes the files");
+}
+
+#[test]
+fn fork_failed_removal_reports_residue_and_preserves_marker_state() {
+    for retired in [false, true] {
+        let repo = Repo::new();
+        stdout(repo.arc(&repo.root).args(["fork", "begin", "sealed"]));
+        let mut wt = fork_worktree(&repo, "sealed");
+        repo.commit(&wt, ".gitignore", "target/\n", "test: ignore cache");
+        let head = repo.head(&wt);
+        if retired {
+            repo.commit(&wt, "later", "tip", "test: advance fork");
+            git(&wt, &["checkout", "--detach", &head]);
+            stdout(repo.arc(&repo.root).args([
+                "fork",
+                "retire",
+                "sealed",
+                "kept",
+                "--keep-worktree",
+            ]));
+        } else {
+            let moved = repo.home.join("fork's files");
+            git(
+                &repo.root,
+                &[
+                    "worktree",
+                    "move",
+                    wt.to_str().unwrap(),
+                    moved.to_str().unwrap(),
+                ],
+            );
+            wt = moved;
+        }
+        let tip = git_out(&repo.root, &["rev-parse", "refs/heads/fork/sealed"]);
+        let result = remove_with_sealed_cache(
+            &wt,
+            repo.arc(&repo.root)
+                .args(["fork", "retire", "sealed", "dropped"]),
+        );
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(
+            err.contains("unregistered residue") && err.contains(&tip) && err.contains("recover: "),
+            "{err}"
+        );
+        assert!(!err.contains("--force"), "{err}");
+        assert_eq!(
+            git_out(&repo.root, &["rev-parse", "refs/heads/fork/sealed"]),
+            tip
+        );
+        assert!(!git_out(&repo.root, &["worktree", "list", "--porcelain"])
+            .contains(wt.to_str().unwrap()));
+        let forks = json_stdout(repo.arc(&repo.root).args(["fork", "list", "--json"]));
+        assert!(forks["forks"][0]["worktree"].is_null(), "{forks}");
+        assert_eq!(forks["forks"][0]["retired"] == "retired", retired);
+        let recovery = err
+            .lines()
+            .find_map(|line| line.strip_prefix("recover: "))
+            .unwrap();
+        repo.arc_shell(&repo.home, recovery).assert().success();
+        assert_eq!(repo.head(&wt.with_extension("arc-recovered")), head);
+        assert_eq!(
+            fs::read(wt.join("target/debug/evidence")).unwrap(),
+            SEALED_BYTES
+        );
+    }
 }
 
 /// A retire that ran with --keep-worktree can be finished later: the record
