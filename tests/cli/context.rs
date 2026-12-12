@@ -2246,6 +2246,30 @@ fn startup_selects_occupied_dirty_checkout_without_handoff_and_preserves_evidenc
             && !text.contains("CANARY"),
         "{text}"
     );
+    let inspected = startup(
+        &repo,
+        &work,
+        &[
+            "--subject-only",
+            &change,
+            "--actor",
+            "tester",
+            "--harness",
+            "test",
+            "--session",
+            "other-CANARY",
+        ],
+    );
+    for key in [
+        "claim", "role", "checkout", "head", "snapshot", "guards", "journal", "probes", "findings",
+    ] {
+        assert_eq!(inspected[key], v[key], "{key}");
+    }
+    assert!(inspected["status"].is_null());
+    assert!(inspected["recovery"]["unproved_items"].is_null());
+    assert!(inspected["gaps"]
+        .to_string()
+        .contains("journal-proof-unavailable"));
     assert!(
         held == before(),
         "startup changed Git, ledger or journal files"
@@ -2272,6 +2296,10 @@ fn startup_requires_checkout_agreement_and_never_falls_back_from_explicit_input(
     assert_eq!(selected["change_id"], first);
     assert!(selected["snapshot"].is_null());
     assert!(selected["gaps"].to_string().contains("no-snapshot"));
+    assert_eq!(
+        startup(&repo, &work, &["--subject-only", &first])["checkout"]["confirmed"],
+        true
+    );
     let lease = work.with_file_name("slot-01.json");
     let original = fs::read(&lease).unwrap();
     let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
@@ -2280,6 +2308,10 @@ fn startup_requires_checkout_agreement_and_never_falls_back_from_explicit_input(
     let conflict = startup(&repo, &work, &[]);
     assert_eq!(conflict["selection"], "checkout-conflict");
     assert_eq!(conflict["choices"].as_array().unwrap().len(), 2);
+    let inspected = startup(&repo, &work, &["--subject-only", &first]);
+    assert_eq!(inspected["selection"], "explicit");
+    assert_eq!(inspected["checkout"]["confirmed"], false);
+    assert!(inspected["checkout"]["dirty"].is_null());
     fs::write(lease, original).unwrap();
     for args in [
         vec!["CANARY"],
@@ -2368,6 +2400,20 @@ fn startup_redacts_large_private_data_and_preserves_probe_and_reference_counts()
     assert!(view["kept"][0]["event"].is_string());
     assert_eq!(view["status"]["action"], "release_hold");
     assert_eq!(view["status"]["holds"], 1);
+    let partial = startup(&repo, &work, &["--subject-only", &id]);
+    assert_eq!(partial["recovery"]["holds"], 1);
+    assert_eq!(partial["probes"], view["probes"]);
+    assert_eq!(partial["omitted"], view["omitted"]);
+    let text = stdout(
+        repo.arc(&work)
+            .args(["resume", "--startup", "--subject-only", &id]),
+    );
+    assert!(
+        text.len() <= 8192
+            && !text.contains("CANARY")
+            && text.contains("peer-changes-unchecked")
+            && text.contains("Omitted probes")
+    );
     let body = stdout(repo.arc(&work).args(["resume", "--startup"]));
     assert!(
         body.len() <= 8192 && !body.contains("CANARY") && body.contains("Omitted probes"),
@@ -2439,6 +2485,11 @@ fn startup_exposes_both_guards_even_when_a_dependency_takes_priority() {
     assert_eq!(v["status"]["action"], status["next_action"]);
     assert_eq!(v["status"]["blockers"], status["blockers"]);
     assert_eq!(v["guards"], view["guards"]);
+    let partial = startup(&repo, &work, &["--subject-only", &id]);
+    assert_eq!(partial["guards"], v["guards"]);
+    assert_eq!(partial["findings"], v["findings"]);
+    assert_eq!(partial["recovery"]["blocked_by_changes"], true);
+    assert!(partial["status"].is_null());
 }
 
 #[test]
@@ -2476,6 +2527,12 @@ environment = "touch \"$HOME/CANARY\"; echo stable"
     assert_eq!(v["claim"]["stale"], true);
     assert!(v["status"].is_null());
     assert!(v["gaps"].to_string().contains("environment-probe-required"));
+    let partial = startup(&repo, &work, &["--subject-only", &id]);
+    assert_eq!(partial["guards"]["basis"], "recorded");
+    assert_eq!(partial["journal"], "unchecked");
+    assert!(partial["gaps"]
+        .to_string()
+        .contains("live-evidence-unknown"));
     assert!(!marker.exists());
 }
 
@@ -2488,7 +2545,7 @@ fn startup_refuses_branch_only_inference_and_divergent_merge_writes() {
     assert!(v["change_id"].is_null());
     assert_eq!(v["choices"][0]["change_id"], id);
     git(&repo.root, &["switch", "master"]);
-    let (_, work, _) = change_with_patchset(&repo, "diverged");
+    let (id, work, _) = change_with_patchset(&repo, "diverged");
     repo.commit(&repo.root, "upstream", "upstream", "test: move target");
     let before = git_out(&repo.root, &["count-objects", "-v"]);
     let v = startup(&repo, &work, &[]);
@@ -2496,6 +2553,10 @@ fn startup_refuses_branch_only_inference_and_divergent_merge_writes() {
         v["gaps"].to_string().contains("merge-preview-required"),
         "{v}"
     );
+    let partial = startup(&repo, &work, &["--subject-only", &id]);
+    assert!(partial["gaps"]
+        .to_string()
+        .contains("merge-preview-required"));
     assert_eq!(git_out(&repo.root, &["count-objects", "-v"]), before);
 }
 
@@ -2524,4 +2585,331 @@ fn startup_counts_omitted_choices_and_cannot_hide_an_unreadable_competitor() {
     let v = startup(&repo, &work, &[]);
     assert!(v["change_id"].is_null());
     assert_eq!(v["selection"], "ledger-inaccessible");
+    let full = startup(&repo, &work, &[&id]);
+    assert_eq!(full["selection"], "ledger-inaccessible");
+    assert!(full["change_id"].is_null());
+    let scoped = startup(&repo, &work, &["--subject-only", &id]);
+    assert_eq!(scoped["selection"], "explicit");
+    assert_eq!(scoped["change_id"], id);
+    assert_eq!(scoped["checkout"]["confirmed"], true);
+    assert!(scoped["status"].is_null());
+    assert!(scoped["gaps"]
+        .to_string()
+        .contains("peer-changes-unchecked"));
+    assert!(scoped["gaps"]
+        .to_string()
+        .contains("provisional-ancestry-unchecked"));
+    let damaged = startup(&repo, &work, &["--subject-only", &broken]);
+    assert_eq!(damaged["selection"], "ledger-inaccessible");
+    assert!(damaged["change_id"].is_null());
+}
+
+#[track_caller]
+fn inspected(repo: &Repo, id: &str, reductions: u64) -> serde_json::Value {
+    let out = repo
+        .arc(&repo.root)
+        .args(["resume", "--startup", "--subject-only", id, "--json"])
+        .env("ARC_TRACE", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stdout.len() <= 8192, "{out:?}");
+    for stream in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("CANARY"));
+    }
+    let trace: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(
+        trace["counts"]["changes_reduced"].as_u64().unwrap_or(0),
+        reductions,
+        "{trace}"
+    );
+    // Without admissions, at most one extra listing distinguishes missing
+    // IDs from damaged directories, regardless of how many edges are absent.
+    assert!(
+        trace["ledger"]["change"]["enumerations"]
+            .as_u64()
+            .unwrap_or(0)
+            <= reductions + 1,
+        "{trace}"
+    );
+    let view: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(view["incomplete"], true);
+    assert!(view["gaps"].to_string().contains("peer-changes-unchecked"));
+    assert_eq!(view["choices"], serde_json::json!([]));
+    view
+}
+
+#[test]
+fn startup_subject_only_needs_one_literal_and_distinguishes_damage_from_absence() {
+    let repo = Repo::new();
+    let id = begin_change(&repo, "literal", None);
+    let peer = begin_change(&repo, "peer", Some(&id));
+    repo.arc(&repo.root)
+        .args(["resume", "--subject-only", &id])
+        .assert()
+        .code(2);
+    for args in [
+        vec!["--subject-only"],
+        vec!["--subject-only", "literal"],
+        vec!["--subject-only", "--change", ""],
+        vec!["--subject-only", &id, "--change", "literal"],
+        vec!["--subject-only", &id, "--change", &peer],
+        vec!["--subject-only", "../CANARY"],
+    ] {
+        let v = startup(&repo, &repo.root, &args);
+        assert_eq!(v["selection"], "invalid-subject", "{v}");
+        assert!(v["change_id"].is_null() && v["choices"] == serde_json::json!([]));
+        assert!(v["gaps"].to_string().contains("peer-changes-unchecked"));
+    }
+    assert_eq!(
+        inspected(&repo, "absent", 0)["selection"],
+        "invalid-subject"
+    );
+    let full = startup(&repo, &repo.root, &[&id]);
+    let v = inspected(&repo, &id, 1);
+    assert_eq!(v["status"], full["status"]);
+    assert_eq!(v["selection"], "explicit");
+    assert_eq!(
+        startup(&repo, &repo.root, &["--subject-only", "--change", &id])["change_id"],
+        id
+    );
+    stdout(repo.arc(&repo.root).args(["close", &id, "--abandoned"]));
+    let closed = startup(&repo, &repo.root, &["--subject-only", &id, "--change", &id]);
+    assert_eq!(closed["selection"], "closed");
+    assert_eq!(
+        closed["status"],
+        startup(&repo, &repo.root, &[&id])["status"]
+    );
+    let events = event_dir(&repo, &id);
+    let held = repo.home.join("CANARY");
+    fs::rename(&events, &held).unwrap();
+    assert_eq!(inspected(&repo, &id, 0)["selection"], "ledger-inaccessible");
+    std::os::unix::fs::symlink(&held, events).unwrap();
+    assert_eq!(inspected(&repo, &id, 0)["selection"], "ledger-inaccessible");
+    let failed = inspected(&repo, &peer, 1);
+    assert!(failed["gaps"]
+        .to_string()
+        .contains("forward-change-inaccessible"));
+    assert!(failed["change_id"].is_null() && failed["status"].is_null());
+}
+
+#[test]
+fn startup_subject_only_compares_fresh_flags_and_never_inherits_a_parent_claim() {
+    let repo = Repo::new();
+    let (id, work, _) = change_with_patchset(&repo, "nested");
+    stdout(repo.arc(&work).arg("claim"));
+    enable_identity_detection(&repo);
+    let observe = |flags: &[&str]| {
+        json_stdout(
+            repo.arc(&work)
+                .env("CLAUDE_CODE_SESSION_ID", "nested-CANARY")
+                .env("CODEX_THREAD_ID", "parent-CANARY")
+                .args(["resume", "--startup", "--subject-only", &id, "--json"])
+                .args(flags),
+        )
+    };
+    for flags in [
+        vec![],
+        vec!["--actor", "tester"],
+        vec!["--harness", "test", "--session", "session-a"],
+        vec!["--actor", "tester", "--harness", "test"],
+    ] {
+        let v = observe(&flags);
+        assert_eq!(v["claim"]["owner"], "unknown", "{v}");
+        assert!(v["gaps"].to_string().contains("caller-unknown"));
+    }
+    // A stale tuple repeated as explicit flags is indistinguishable from
+    // the original caller. A host must refresh it or omit it on every switch.
+    let old = [
+        "--actor",
+        "tester",
+        "--harness",
+        "test",
+        "--session",
+        "session-a",
+    ];
+    assert_eq!(observe(&old)["claim"]["owner"], "caller");
+    let next = observe(&[
+        "--actor",
+        "tester",
+        "--harness",
+        "claude",
+        "--session",
+        "nested-CANARY",
+    ]);
+    assert_eq!(next["claim"]["owner"], "other");
+    assert_eq!(next["claim"]["active"], true);
+    assert!(!next.to_string().contains("CANARY"));
+    age_event(&repo, &id, "claim-set", 8000);
+    let expired = observe(&[]);
+    assert_eq!(expired["claim"]["expired"], true);
+    assert_eq!(expired["claim"]["active"], false);
+    assert_eq!(expired["claim"]["owner"], "unknown");
+}
+
+#[test]
+fn startup_subject_only_reads_supersession_chains_once_and_stops_at_cycles() {
+    let repo = Repo::new();
+    let first = begin_change(&repo, "first", None);
+    let second = begin_change(&repo, "second", None);
+    let third = begin_change(&repo, "third", None);
+    let id = begin_change(&repo, "dependent", Some(&first));
+    begin_change(&repo, "incoming", Some(&id));
+    for (old, new) in [(&first, &second), (&second, &third)] {
+        stdout(
+            repo.arc(&repo.root)
+                .args(["close", old, "--superseded", new]),
+        );
+    }
+    let check = || {
+        let full = startup(&repo, &repo.root, &[&id]);
+        let scoped = inspected(&repo, &id, 4);
+        assert_eq!(scoped["status"], full["status"]);
+        scoped["status"]["action"].clone()
+    };
+    let blocked = check();
+    stdout(repo.arc(&repo.root).args(["snapshot", &third]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["close", &third, "--assert-integrated", "HEAD"]),
+    );
+    assert_ne!(check(), blocked);
+    rewrite_event(&repo, &second, "change-closed", |event| {
+        event["superseded_by"] = serde_json::json!(first);
+    });
+    assert_eq!(
+        inspected(&repo, &id, 3)["status"],
+        startup(&repo, &repo.root, &[&id])["status"]
+    );
+}
+
+#[test]
+fn startup_subject_only_covers_local_landing_components_and_counts_missing_ids() {
+    let repo = Repo::new();
+    let id = begin_change(&repo, "one", None);
+    // The present partner sorts before the missing partner at the limit.
+    let second = begin_change(&repo, "partner-a", None);
+    let third = begin_change(&repo, "partner-b", None);
+    for (a, b) in [(&id, &second), (&second, &third)] {
+        stdout(
+            repo.arc(&repo.root)
+                .args(["metadata", a, "--lands-with", b]),
+        );
+    }
+    let full = startup(&repo, &repo.root, &[&id]);
+    assert_eq!(inspected(&repo, &id, 3)["status"], full["status"]);
+    fs::rename(
+        event_dir(&repo, &third).parent().unwrap(),
+        repo.home.join("third"),
+    )
+    .unwrap();
+    assert_eq!(
+        inspected(&repo, &id, 2)["status"],
+        startup(&repo, &repo.root, &[&id])["status"]
+    );
+    let blockers = |n: usize| {
+        rewrite_event(&repo, &id, "change-opened", |event| {
+            event["blocked_by"] =
+                serde_json::json!((0..n).map(|i| format!("missing-{i}")).collect::<Vec<_>>());
+        });
+    };
+    blockers(29);
+    assert_eq!(inspected(&repo, &id, 2)["selection"], "explicit");
+    blockers(30);
+    let limited = inspected(&repo, &id, 2);
+    assert_eq!(limited["selection"], "subject-limit", "{limited}");
+    assert!(limited["change_id"].is_null() && limited["status"].is_null());
+}
+
+#[test]
+fn startup_subject_only_preserves_import_localization_and_rejects_damaged_batches() {
+    let source = Repo::new();
+    let (id, _, _) = change_with_patchset(&source, "imported");
+    let bundle = source.home.join("bundle.json");
+    stdout(
+        source
+            .arc(&source.root)
+            .args(["export", &id, "--output"])
+            .arg(&bundle),
+    );
+    let repo = Repo::new();
+    deliver_git_objects(&source, &repo);
+    stdout(repo.arc(&repo.root).arg("import").arg(&bundle));
+    assert!(!event_dir(&repo, &id).exists());
+    let scoped = inspected(&repo, &id, 1);
+    let full = startup(&repo, &repo.root, &[&id]);
+    assert_eq!(scoped["change_id"], id);
+    assert_eq!(scoped["checkout"], full["checkout"]);
+    assert!(scoped["checkout"]["dirty"].is_null());
+    assert_eq!(scoped["snapshot"], full["snapshot"]);
+    assert!(scoped["status"].is_null());
+    fs::write(repo.root.join(".git/arc/imports/CANARY.json"), "CANARY").unwrap();
+    assert_eq!(inspected(&repo, &id, 0)["selection"], "ledger-inaccessible");
+}
+
+#[test]
+fn startup_subject_only_observes_proof_amendment_without_routing_a_snapshot() {
+    let repo = Repo::new();
+    stdout(repo.arc(&repo.root).args([
+        "progress", "start", "proofs", "--title", "Proofs", "--proof", "required", "--item",
+        "CANARY",
+    ]));
+    let id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "proof",
+        "--item",
+        "proofs:i1",
+    ])));
+    let work = repo.home.join(".worktrees/repo-proof");
+    repo.commit(&work, "local", "one", "test: work");
+    stdout(repo.arc(&work).arg("snapshot"));
+    for count in [1, 0] {
+        let full = startup(&repo, &work, &[&id]);
+        let scoped = startup(&repo, &work, &["--subject-only", &id]);
+        assert_eq!(scoped["journal"], "proof-checked");
+        assert_eq!(scoped["recovery"]["unproved_items"], count);
+        assert_eq!(full["status"]["unproved_items"], count);
+        assert!(scoped["status"].is_null());
+        if count == 1 {
+            stdout(
+                repo.arc(&work)
+                    .args(["progress", "proof", "proofs", "none", "--item", "i1"]),
+            );
+        }
+    }
+}
+
+#[test]
+fn startup_subject_only_withholds_rewritten_routing_and_marks_an_unreadable_intent() {
+    let repo = Repo::new();
+    let (id, work, original) = change_with_patchset(&repo, "mapped");
+    let other = begin_change(&repo, "unrelated", None);
+    repo.commit(&work, "different", "different", "test: replace work");
+    let head = repo.head(&work);
+    stdout(
+        repo.arc(&repo.root)
+            .args(["history", "rewrite", "--map", "-", "--reason", "amended"])
+            .write_stdin(format!("{original} {head}\n")),
+    );
+    // A global substitution check would also read this unrelated peer.
+    let event = fs::read_dir(event_dir(&repo, &other))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(event, "CANARY").unwrap();
+    let dir = repo.root.join(".git/arc/provisional");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{id}.json")), "CANARY").unwrap();
+    let view = inspected(&repo, &id, 1);
+    assert_eq!(view["snapshot"]["head"], head);
+    assert!(view["status"].is_null());
+    assert!(view["recovery"]["provisional_pending"].is_null());
+    for gap in [
+        "provisional-ancestry-unchecked",
+        "replay-substitution-unchecked",
+        "provisional-intent-inaccessible",
+    ] {
+        assert!(view["gaps"].to_string().contains(gap), "{view}");
+    }
 }

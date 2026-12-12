@@ -384,6 +384,26 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     probe, a divergent merge preview or foreign partner discovery, live
     evidence stays unknown. Recorded guards can still need a lead decision.
     Use ordinary resume for the full brief and journal context.
+
+  arc resume --startup --subject-only CHANGE [--json]
+    Inspect a known exact ID, positional or --change. Supply the same literal
+    if using both. No prefixes, inference or chooser. Refresh the subject
+    binding each time the task, repository, checkout or context changes.
+    To compare a claim, supply fresh --actor, --harness and --session flags
+    together. Inherited values cannot establish the caller here. Omit a flag
+    for unknown ownership. Arc cannot detect stale explicit declarations.
+
+    Always incomplete with peer-changes-unchecked. checkout.confirmed means
+    local agreement only. The read follows direct blockers, their supersession
+    chains and local landing partners. It attempts at most 32 distinct IDs
+    including the subject and missing IDs. An unreadable edge or subject-limit
+    withholds selection. Import validation, repository history and proof can
+    still require broad reads.
+
+    An open snapshot needs global provisional ancestry. A rewritten approval
+    also needs replay substitution. When either is unchecked, status is null.
+    Live guards, references and recovery facts including the unproved item
+    count can still be available. Repeat without --subject-only for routing.
   arc catchup --sessions 5
                          Recent project sessions across harnesses, ordered by
                          last recorded activity, with model, filed item count,
@@ -8039,7 +8059,7 @@ SCHEMAS
     `arc-catchup/12`                 arc catchup --json; git_health config problems
     `arc-journal-catchup/9`          arc journal catchup --json
     `arc-resume/8`                   arc resume --json
-    `arc-startup/1`                  arc resume --startup --json
+    `arc-startup/1`                  arc resume --startup [--subject-only] --json
     `arc-explain/2`                  arc explain --json
     `arc-watch/1`                    arc watch --json, stdin of arc watch --exec
     `arc-config/1`                   arc config

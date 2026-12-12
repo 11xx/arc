@@ -7,17 +7,20 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
 const SCHEMA: &str = "arc-startup/1";
 const LIMIT: usize = 8192;
+const SUBJECT_LIMIT: usize = 32;
 type States = BTreeMap<String, ChangeState>;
 
 #[derive(Serialize)]
 struct View {
+    #[serde(skip)]
+    subject_only: bool,
     schema: &'static str,
     selection: &'static str,
     role: &'static str,
@@ -33,8 +36,9 @@ struct View {
 }
 
 impl View {
-    fn new(role: ExecutionRole) -> Self {
+    fn new(role: ExecutionRole, subject_only: bool) -> Self {
         Self {
+            subject_only,
             schema: SCHEMA,
             selection: "ledger-inaccessible",
             role: role.as_str(),
@@ -147,6 +151,13 @@ impl View {
             } else if self.choices.pop().is_some() {
                 *self.omitted.entry("choices").or_default() += 1;
             } else {
+                if self.subject_only {
+                    return if json {
+                        r#"{"schema":"arc-startup/1","selection":"oversize","change_id":null,"incomplete":true,"safe_read":"orient","gaps":["peer-changes-unchecked"]}"#.into()
+                    } else {
+                        "arc-startup/1  Context incomplete (oversize, peer-changes-unchecked). Inspect only: arc guide orient".into()
+                    };
+                }
                 return if json {
                     r#"{"schema":"arc-startup/1","selection":"oversize","change_id":null,"incomplete":true,"safe_read":"orient"}"#.into()
                 } else {
@@ -178,13 +189,17 @@ pub(crate) fn print(
     role: ExecutionRole,
     arg: Option<&str>,
     flag: Option<&str>,
+    subject_only: bool,
     json: bool,
 ) {
     // A status read must not refresh a checkout's index.
     std::env::set_var("GIT_OPTIONAL_LOCKS", "0");
-    let mut view = View::new(role);
+    let mut view = View::new(role, subject_only);
     if observe(ctx, arg, flag, &mut view).is_err() {
         view.gap("ledger-inaccessible");
+    }
+    if subject_only {
+        view.gap("peer-changes-unchecked");
     }
     println!("{}", view.bounded(json));
 }
@@ -206,6 +221,68 @@ fn rootless(cwd: &Path) -> Result<bool> {
     }
     let dir = crate::registry::journals_root(&cfg).join(config::path_slug(cwd));
     Ok(dir.is_dir() && journal::recorded_anchor(&dir)?.is_none_or(|a| Path::new(&a) == cwd))
+}
+
+/// Only direct blockers need supersession resolution. Repository replay
+/// already supplies the entire local landing component. A failed or truncated
+/// traversal must never supply a partial map to dependency_status.
+fn subject_states(store: &Store, id: &str, view: &mut View) -> Result<Option<States>> {
+    let read = store.read()?;
+    // A directory with a missing events subtree is damaged. Only a
+    // negative membership check needs a listing, shared by all misses.
+    let mut listing = None;
+    let mut exact_state = |id: &str| -> Result<Option<ChangeState>> {
+        if !store.holds_change(id)? {
+            let all = match &listing {
+                Some(all) => all,
+                None => listing.insert(read.change_ids()?),
+            };
+            anyhow::ensure!(!all.iter().any(|listed| listed == id), "missing events");
+            return Ok(None);
+        }
+        let state = read.state(id)?;
+        anyhow::ensure!(state.change_id == id, "mismatched change");
+        Ok(Some(state))
+    };
+    let Some(subject) = exact_state(id)? else {
+        view.selection = "invalid-subject";
+        return Ok(None);
+    };
+    let mut seen = BTreeSet::from([id.to_owned()]);
+    let mut states = States::new();
+    for (edges, follow) in [(&subject.blocked_by, true), (&subject.lands_with, false)] {
+        for edge in edges {
+            let mut next = Some(edge.clone());
+            while let Some(key) = next.take() {
+                if !seen.insert(key.clone()) {
+                    break;
+                }
+                if seen.len() > SUBJECT_LIMIT {
+                    view.selection = "subject-limit";
+                    view.gap("forward-limit");
+                    return Ok(None);
+                }
+                let state = match exact_state(&key) {
+                    Ok(Some(state)) => state,
+                    Ok(None) => break,
+                    Err(_) => {
+                        view.gap("forward-change-inaccessible");
+                        return Ok(None);
+                    }
+                };
+                if follow {
+                    next = state
+                        .closure
+                        .as_ref()
+                        .filter(|c| c.outcome == crate::model::Closure::Superseded)
+                        .and_then(|c| c.superseded_by.clone());
+                }
+                states.insert(key, state);
+            }
+        }
+    }
+    states.insert(id.to_owned(), subject);
+    Ok(Some(states))
 }
 
 fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) -> Result<()> {
@@ -235,14 +312,29 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
             .map(|p| p.policy.review_clearance)
             .unwrap_or(crate::policy::ReviewClearance::Assessed);
     }
-    // Aggregate readers normally print per-change warnings with private
-    // paths. An unreadable peer can also hide a second checkout match.
-    let (states, warnings) = store.read_states()?;
-    if !warnings.is_empty() {
-        view.gap("unreadable-changes");
-        view.omitted.insert("changes", warnings.len());
-        return Ok(());
-    }
+    let states = if view.subject_only {
+        let Some(id) = arg
+            .or(flag)
+            .filter(|id| ids::validate_id_component(id).is_ok() && flag.is_none_or(|f| f == *id))
+        else {
+            view.selection = "invalid-subject";
+            return Ok(());
+        };
+        let Some(states) = subject_states(&store, id, view)? else {
+            return Ok(());
+        };
+        states
+    } else {
+        // Aggregate readers normally print per-change warnings with private
+        // paths. An unreadable peer can also hide a second checkout match.
+        let (states, warnings) = store.read_states()?;
+        if !warnings.is_empty() {
+            view.gap("unreadable-changes");
+            view.omitted.insert("changes", warnings.len());
+            return Ok(());
+        }
+        states
+    };
     let branch = gitio::current_branch(cwd).ok().flatten();
     let slot = root.as_deref().and_then(local_slot);
     let lease = slot.as_ref().and_then(|s| s.lease.as_ref());
@@ -263,7 +355,10 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         matches(s) == (Some(true), Some(true)) && owned(root.as_deref(), s, slot.as_ref())
     };
     let mut candidates = Vec::new();
-    let selected = if let Some(subject) = arg.or(flag) {
+    let selected = if view.subject_only {
+        view.selection = "explicit";
+        arg.or(flag).and_then(|id| states.get(id))
+    } else if let Some(subject) = arg.or(flag) {
         let resolve = |s: &str| {
             store
                 .resolve_change(s)
@@ -471,7 +566,7 @@ fn describe(
     };
     let dirty = if agreed {
         match &report {
-            Some(report) => report.worktree_dirty,
+            Some((report, _)) => report.worktree_dirty,
             None => gitio::is_clean(cwd).ok().map(|clean| !clean),
         }
     } else {
@@ -481,7 +576,7 @@ fn describe(
         view.gap("edits-unknown");
     }
     view.facts.get_mut("checkout").expect("selected checkout")["dirty"] = json!(dirty);
-    if let Some(report) = report {
+    if let Some((report, projection)) = &report {
         view.journal = if state.is_closed() {
             "unchecked"
         } else if report.proof_check_error.is_some() {
@@ -493,16 +588,31 @@ fn describe(
             view.gap("no-journal-log");
             "missing"
         };
-        project_status(state, &report, view);
+        project_references(state, report, view);
+        if matches!(projection, Projection::Routed) {
+            project_status(report, view);
+            return;
+        }
     } else {
-        view.facts.insert("status", Value::Null);
-        view.facts.insert("recovery", json!({
-            "holds": state.holds.len(), "landing_pending": state.pending_landing.is_some(),
-            "provisional_pending": store.provisional_intent(&state.change_id).ok().map(|i| i.is_some()),
-            "blocked_by_changes": commands::dependency_status(state, states).blocked,
-        }));
         view.gap("live-evidence-unknown");
     }
+    view.facts.insert("status", Value::Null);
+    let pending = store
+        .provisional_intent(&state.change_id)
+        .ok()
+        .map(|i| i.is_some());
+    if view.subject_only && pending.is_none() {
+        view.gap("provisional-intent-inaccessible");
+    }
+    let mut recovery = json!({
+        "holds": state.holds.len(), "landing_pending": state.pending_landing.is_some(),
+        "provisional_pending": pending,
+        "blocked_by_changes": commands::dependency_status(state, states).blocked,
+    });
+    if let Some((report, _)) = report {
+        recovery["unproved_items"] = json!(unproved_count(&report));
+    }
+    view.facts.insert("recovery", recovery);
 }
 
 fn references(state: &ChangeState, view: &mut View) {
@@ -568,6 +678,11 @@ fn event_id(id: &str) -> Option<&str> {
     id.parse::<ulid::Ulid>().is_ok().then_some(id)
 }
 
+enum Projection {
+    Routed,
+    EvidenceOnly,
+}
+
 /// Use the status derivation on held inputs. A live report can execute a
 /// declared environment probe, synthesize a merge tree, or discover foreign
 /// partners. When those reads are unsafe, retain only replayable guard facts.
@@ -578,7 +693,20 @@ fn local_status(
     state: &ChangeState,
     agreed: bool,
     view: &mut View,
-) -> Result<Option<status::StatusReport>> {
+) -> Result<Option<(status::StatusReport, Projection)>> {
+    // Even a closed, unrelated change can carry a provisional merge.
+    // Signature substitution independently needs global history.
+    let evidence_only = view.subject_only
+        && state.latest_patchset().is_some_and(|snapshot| {
+            let rewritten = snapshot.head != snapshot.approved_head;
+            if !state.is_closed() {
+                view.gap("provisional-ancestry-unchecked");
+            }
+            if rewritten {
+                view.gap("replay-substitution-unchecked");
+            }
+            !state.is_closed() || rewritten
+        });
     let declarations = crate::declarations::for_change(cwd, state)?;
     let mut selected = Cow::Borrowed(state);
     if !agreed && state.worktree.is_some() {
@@ -610,7 +738,13 @@ fn local_status(
         }
     }
     let dependencies = commands::dependency_status(state, states);
-    let blocks = commands::changes_blocked_by(&state.change_id, states);
+    // Incoming edges populate only StatusReport.blocks, which startup
+    // never publishes. Never export this private report to a wider caller.
+    let blocks = if view.subject_only {
+        Vec::new()
+    } else {
+        commands::changes_blocked_by(&state.change_id, states)
+    };
     let fork = commands::fork::fork_slug_of_branch(&state.branch);
     if defer {
         selected
@@ -632,19 +766,27 @@ fn local_status(
     }
     let mut report = status::build(state, cwd, &declarations, dependencies, blocks, fork)?;
     guards(&report, "live", view);
-    report.require_provisional_replay(crate::provisional::obsolete_ancestry(cwd, state, states)?);
+    if evidence_only {
+        return Ok(Some((report, Projection::EvidenceOnly)));
+    }
+    if !view.subject_only {
+        report
+            .require_provisional_replay(crate::provisional::obsolete_ancestry(cwd, state, states)?);
+    }
     if state.cross_repo_lands_with.is_empty() {
         report.require_lands_with(commands::land::lands_with_report(state, states));
     }
-    report.require_replay_snapshot(crate::provisional::needs_replay_snapshot(
-        cwd, store, state,
-    )?);
+    if !view.subject_only {
+        report.require_replay_snapshot(crate::provisional::needs_replay_snapshot(
+            cwd, store, state,
+        )?);
+    }
     report.select_mode(
         crate::integration::Mode::Authoritative,
         crate::replica::integration_refusal(store)?,
     );
     commands::provisional::attach_pending_transition(&mut report, cwd, store, &state.change_id)?;
-    Ok(Some(report))
+    Ok(Some((report, Projection::Routed)))
 }
 
 fn guards(report: &status::StatusReport, basis: &str, view: &mut View) {
@@ -662,7 +804,14 @@ fn guards(report: &status::StatusReport, basis: &str, view: &mut View) {
     }));
 }
 
-fn project_status(state: &ChangeState, report: &status::StatusReport, view: &mut View) {
+fn unproved_count(report: &status::StatusReport) -> Option<usize> {
+    report
+        .proof_check_error
+        .is_none()
+        .then_some(report.unproved_items.len())
+}
+
+fn project_status(report: &status::StatusReport, view: &mut View) {
     // Action operands can be gate names, paths, branch names or arbitrary
     // rejection prose. Only the fixed action class is fit for this channel.
     let code = report.next_action.as_str();
@@ -677,21 +826,27 @@ fn project_status(state: &ChangeState, report: &status::StatusReport, view: &mut
             _ => code.split(':').next().unwrap_or_default(),
         }
     };
-    view.facts.insert("status", json!({
-        "action": action, "blockers": report.blockers(), "holds": report.holds.len(),
-        "landing_pending": report.pending_landing.is_some(),
-        "provisional_pending": !report.unfinished_provisional_integrations.is_empty(),
-        "target_head": report.observed_target_head, "needs_rebase": report.needs_rebase,
-        "adopted_fork_markers": "unchecked",
-        "brief_drift": report.brief.as_ref().and_then(|b| b.base_drift.as_ref()),
-        "gates_required": report.gates.len(),
-        "gates_green": report.gates.iter().filter(|g| g.green_at_head).count(),
-        "unproved_items": report.proof_check_error.is_none().then_some(report.unproved_items.len()),
-        "verdict": report.verdict.as_ref().map(|v| v.verdict),
-        "contested": report.verdict_contested, "approval_at_head": report.has_valid_approval,
-        "open_findings": report.blocker_summary.open_findings,
-        "blocking_findings": report.open_blocking_findings.len(),
-    }));
+    view.facts.insert(
+        "status",
+        json!({
+            "action": action, "blockers": report.blockers(), "holds": report.holds.len(),
+            "landing_pending": report.pending_landing.is_some(),
+            "provisional_pending": !report.unfinished_provisional_integrations.is_empty(),
+            "target_head": report.observed_target_head, "needs_rebase": report.needs_rebase,
+            "adopted_fork_markers": "unchecked",
+            "brief_drift": report.brief.as_ref().and_then(|b| b.base_drift.as_ref()),
+            "gates_required": report.gates.len(),
+            "gates_green": report.gates.iter().filter(|g| g.green_at_head).count(),
+            "unproved_items": unproved_count(report),
+            "verdict": report.verdict.as_ref().map(|v| v.verdict),
+            "contested": report.verdict_contested, "approval_at_head": report.has_valid_approval,
+            "open_findings": report.blocker_summary.open_findings,
+            "blocking_findings": report.open_blocking_findings.len(),
+        }),
+    );
+}
+
+fn project_references(state: &ChangeState, report: &status::StatusReport, view: &mut View) {
     view.rows("probes", report.probes.iter().enumerate().map(|(i,p)| {
         json!({
             "index": i, "brief_version": p.brief_version,

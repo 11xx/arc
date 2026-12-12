@@ -2898,6 +2898,11 @@ enum Cmd {
         /// incomplete result is a successful read. See arc guide orient.
         #[arg(long, conflicts_with_all = ["get", "fields"])]
         startup: bool,
+        /// Inspect an exact CHANGE or --change without checking peers. Always
+        /// incomplete. Supply fresh --actor, --harness and --session together
+        /// to compare the claim. See arc guide orient for routing limits.
+        #[arg(long, requires = "startup")]
+        subject_only: bool,
         /// Change to inspect. Ordinary resume infers from the current branch,
         /// then from the recorded worktree. See --startup for stricter selection
         change: Option<String>,
@@ -6714,6 +6719,28 @@ fn parse_cli() -> Result<(Cli, bool), clap::Error> {
         store::share_reads();
     }
     let mut cli = Cli::from_arg_matches(&matches)?;
+    // A host entering a new context can inherit all three declarations
+    // from the previous caller. Only a complete set of flags is a fresh
+    // comparison input for exact subject inspection.
+    if matches!(
+        cli.cmd,
+        Some(Cmd::Resume {
+            subject_only: true,
+            ..
+        })
+    ) {
+        let resume = matches.subcommand_matches("resume");
+        if !typed_on_command_line(resume, "harness")
+            || !typed_on_command_line(resume, "session")
+            || cli
+                .actor
+                .as_deref()
+                .is_none_or(|actor| actor.trim().is_empty())
+        {
+            cli.harness = None;
+            cli.session = None;
+        }
+    }
     if let Some(Cmd::Query { actor, harness, .. }) = cli.cmd.as_mut() {
         let query = matches.subcommand_matches("query");
         for (id, filter) in [("actor", actor), ("harness", harness)] {
@@ -8404,15 +8431,24 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         }
         Cmd::Resume {
             startup: true,
+            subject_only,
             change,
             json,
             ..
         } => {
-            context::startup::print(&ctx, role, change.as_deref(), flag_change.as_deref(), json);
+            context::startup::print(
+                &ctx,
+                role,
+                change.as_deref(),
+                flag_change.as_deref(),
+                subject_only,
+                json,
+            );
             Ok(0)
         }
         Cmd::Resume {
             startup: false,
+            subject_only: _,
             change,
             json,
             get,
