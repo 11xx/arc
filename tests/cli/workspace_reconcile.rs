@@ -138,7 +138,7 @@ fn explicit_scope_alias_limits_and_read_only_identity() {
     assert_eq!(common["groups"].as_array().unwrap().len(), 3);
     let drill = &group["rows"][0];
     let feedback = json_stdout(
-        repo.arc_shell(
+        &mut repo.arc_shell(
             &base,
             &drill["feedback"]
                 .as_str()
@@ -148,7 +148,7 @@ fn explicit_scope_alias_limits_and_read_only_identity() {
     );
     assert_eq!(feedback["journal_dir"], drill["journal_dir"]);
     let local = json_stdout(
-        repo.arc_shell(
+        &mut repo.arc_shell(
             &base,
             &drill["inspect"]
                 .as_str()
