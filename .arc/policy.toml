@@ -328,6 +328,7 @@ acknowledged_safe = [
   "tests/cli/git_questions.rs",
   # Read-only projections and rendering. They report state; they never decide
   # it, and a defect shows up as a wrong screen rather than a wrong merge.
+  "src/commands/debt_list.rs",
   "src/commands/diff.rs",
   "src/commands/findings.rs",
   "src/commands/observe.rs",
