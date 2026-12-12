@@ -1385,13 +1385,16 @@ fn declare_with(repo: &Repo, slug: &str, model: &str, file: &Path) -> assert_cmd
 /// decided by the assessment's own answers where the ladder owns capability.
 #[test]
 fn a_declaration_under_a_ladder_is_refused_only_where_the_ladder_clears() {
-    let repo = repo(true, true, None);
-    let file = assessment(&repo, "sol.json", SOL, false);
-    declare_with(&repo, "cross-lab", SOL, &file)
+    // Identical subject commits made in one second can share an object ID.
+    // Keep the refused branch out of the successful rewrite's repository.
+    let cross_lab = repo(true, true, None);
+    let file = assessment(&cross_lab, "sol.json", SOL, false);
+    declare_with(&cross_lab, "cross-lab", SOL, &file)
         .failure()
         .stderr(predicates::str::contains("no ineligible read to record"));
-    assert!(show(&repo, "cross-lab")["debt"].is_null());
+    assert!(show(&cross_lab, "cross-lab")["debt"].is_null());
 
+    let repo = repo(true, true, None);
     let file = assessment(&repo, "fable.json", FABLE, true);
     declare_with(&repo, "same-lab", FABLE, &file).success();
     assert_eq!(
