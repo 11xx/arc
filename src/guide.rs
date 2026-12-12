@@ -378,12 +378,44 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     Status reports the action class in status order, separately from both
     review guards. A rejection reason becomes approval-rejected. Inspect
     status directly for operands and full blockers. Startup checks the local
-    proof log but skips adopted fork markers, artifact searches, intake and
+    proof log but skips adopted fork markers, artifact inventories, intake and
     workspace discovery. Outside Git only direct journal bindings and
     configured scopes are recognized. When status would need an environment
     probe, a divergent merge preview or foreign partner discovery, live
     evidence stays unknown. Recorded guards can still need a lead decision.
     Use ordinary resume for the full brief and journal context.
+
+  arc resume --startup --journal FILE [--json]
+  arc resume --startup --item SERIES:ITEM [--json]
+    Inspect planning work without opening a change. Choose one bare local
+    journal filename, or one progress series name or filename and exact
+    item ID. These selectors exclude each other, CHANGE, --change and
+    --subject-only. They never select a linked change for you. For safe_read
+    artifact, use `arc journal show FILE`. For item use `arc progress SERIES`.
+    A project without a selection offers exits for local inspection.
+
+    Full startup joins only recorded links. Opening, brief and snapshot
+    pointers retain the original source even after consumption or archive.
+    Digest compares that file with its recorded bytes. A published kind
+    transition adds lineage. Pending publication, missing bytes and a changed
+    digest are separate gaps. Series note and question event indices count
+    from zero in local journal replay. Item, resolution and series source
+    indices refer to the items array. Stage describes recorded progress.
+    An explicit item can inspect a retired series. Reverse links use active
+    series. Topic similarity, age and a shared plan never assign a change.
+
+    Lane and artifact claim counts describe advisory ownership. Prerequisite
+    and earlier wave counts describe direct edges, without deciding readiness.
+    A retracted settlement opens the wait again. Delivery records a prompt,
+    never receipt. Inspect progress and milestone for full barriers, transfers
+    and other projects. Startup reads no foreign bodies.
+
+    Inspect `arc run list` by dispatch event for bindings, outcomes and
+    uncollected deferrals. A recorded dispatch without an ending leaves
+    liveness unknown. An unknown outcome with an ending is terminal.
+    Activity totals include omitted runs. An ending gives no evidence of
+    delivery, approval or integration. Use `arc messages --change CHANGE`
+    and `arc status CHANGE` for local correspondence and proof.
 
   arc resume --startup --subject-only CHANGE [--json]
     Inspect a known exact ID, positional or --change. Supply the same literal
@@ -393,7 +425,8 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     together. Inherited values cannot establish the caller here. Omit a flag
     for unknown ownership. Arc cannot detect stale explicit declarations.
 
-    Always incomplete with peer-changes-unchecked. checkout.confirmed means
+    Skips the activity and lineage joins. Always incomplete with
+    peer-changes-unchecked. checkout.confirmed means
     local agreement only. The read follows direct blockers, their supersession
     chains and local landing partners. It attempts at most 32 distinct IDs
     including the subject and missing IDs. An unreadable edge or subject-limit
@@ -8074,7 +8107,7 @@ SCHEMAS
     `arc-catchup/12`                 arc catchup --json; git_health config problems
     `arc-journal-catchup/9`          arc journal catchup --json
     `arc-resume/8`                   arc resume --json
-    `arc-startup/1`                  arc resume --startup [--subject-only] --json
+    `arc-startup/1`                  arc resume --startup [selectors] --json
     `arc-explain/2`                  arc explain --json
     `arc-watch/1`                    arc watch --json, stdin of arc watch --exec
     `arc-config/1`                   arc config
@@ -8520,7 +8553,7 @@ FIND YOUR BEARINGS
   arc journal bind [<dir>]        create a journal project outside Git
   arc workspace backlog --here   above several projects
   arc journal open               work waiting for a session
-  arc resume [--startup] [CHANGE]   bounded first read with --startup, full context otherwise
+  arc resume [--startup] [CHANGE]   bounded first read, also --startup --item or --journal
   arc rescue <change>            where another session stopped; --take to take it over
   arc journal show <file.md>     known artifact, live then archived; --global for operator
   arc journal dir                only when a path itself is needed

@@ -2913,3 +2913,564 @@ fn startup_subject_only_withholds_rewritten_routing_and_marks_an_unreadable_inte
         assert!(view["gaps"].to_string().contains(gap), "{view}");
     }
 }
+
+fn startup_dispatch(repo: &Repo, kind: &str, subject: &str) -> String {
+    stdout(repo.arc(&repo.root).args([
+        "run",
+        "dispatch",
+        kind,
+        subject,
+        "--route",
+        "CANARY",
+        "--worktree",
+        "/CANARY",
+    ]))
+    .lines()
+    .find_map(|l| l.strip_prefix("event: "))
+    .unwrap()
+    .to_owned()
+}
+
+#[test]
+fn startup_activity_recovers_planning_through_archive_and_retraction() {
+    let repo = Repo::new();
+    let (_, todo) = journal_artifact(&repo, "different", "todo", "# CANARY\n");
+    let (_, decoy) = journal_artifact(&repo, "current", "todo", "# CANARY\n");
+    let (_, discussion) = journal_artifact(&repo, "decision", "discussion", "# CANARY\n");
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "road",
+        "--title",
+        "CANARY",
+        "--item",
+        "CANARY",
+        "--from",
+        &format!("i1={todo}"),
+        "--item",
+        "another",
+        "--gated-waves",
+        "--wave",
+        "early",
+        "--wave",
+        "late",
+        "--item-wave",
+        "i1=late",
+        "--item-wave",
+        "i2=early",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "depend", "road", "i1", "--on", "i2"]),
+    );
+    stdout(repo.arc(&repo.root).args([
+        "journal",
+        "lane",
+        "open",
+        "lane",
+        "--item",
+        "road:i1",
+        "--session",
+        "CANARY",
+        "--harness",
+        "codex",
+        "--status",
+        "CANARY",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "question",
+                &discussion,
+                "--placement",
+                "opening",
+                "--option",
+                "yes",
+                "--option",
+                "no",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("CANARY\n"),
+    );
+    let question = recorded_journal_event(&repo)["question_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "wait",
+        "road",
+        "i1",
+        &discussion,
+        "--question",
+        &question,
+    ]));
+    stdout(repo.arc(&repo.root).args([
+        "journal",
+        "delivered",
+        &discussion,
+        "--question",
+        &question,
+        "--to",
+        "person",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["milestone", "start", "goal", "--title", "CANARY"]),
+    );
+    stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "wave",
+        "add",
+        "goal",
+        "early",
+        "--title",
+        "Early",
+        "--after-question",
+        &format!("{discussion}:{question}"),
+    ]));
+    stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "wave",
+        "add",
+        "goal",
+        "late",
+        "--title",
+        "Late",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["milestone", "track", "add", "goal", "road"]),
+    );
+    let item = || startup(&repo, &repo.root, &["--item", "road:i1"]);
+    let before = item();
+    assert_eq!(before["selection"], "item", "{before}");
+    assert!(before["change_id"].is_null());
+    assert_eq!(before["items"][0]["live_lanes"], 1);
+    assert_eq!(before["items"][0]["earlier_wave"]["pending"], 1);
+    assert_eq!(
+        before["items"][0]["milestones"]["question_gates"]["pending"],
+        1
+    );
+    assert_eq!(before["items"][0]["prerequisites"]["pending"], 1);
+    assert_eq!(before["items"][0]["wait"]["delivery"], "delivered");
+    assert_eq!(
+        startup(&repo, &repo.root, &["--journal", &todo])["items"][0]["id"],
+        "i1"
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "answer",
+                &discussion,
+                "--question",
+                &question,
+                "--option",
+                "yes",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("CANARY\n"),
+    );
+    let answered = item();
+    assert_eq!(answered["items"][0]["wait"]["state"], "answered");
+    assert_eq!(
+        answered["items"][0]["milestones"]["question_gates"]["satisfied"],
+        1
+    );
+    let id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "current",
+        "--no-worktree",
+        "--item",
+        "road:i1",
+    ])));
+    stdout(repo.arc(&repo.root).args(["journal", "archive", &todo]));
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "retract",
+                &discussion,
+                "--target",
+                &format!("answer:{question}"),
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("CANARY\n"),
+    );
+    let open = startup_dispatch(&repo, "--change", &id);
+    let unrelated = startup_dispatch(&repo, "--journal", &decoy);
+    let ended = startup_dispatch(&repo, "--journal", &todo);
+    let deferred = repo.home.join("deferred.json");
+    fs::write(
+        &deferred,
+        r#"[{"id":"def-known","summary":"CANARY","why":"CANARY"}]"#,
+    )
+    .unwrap();
+    stdout(repo.arc(&repo.root).args([
+        "run",
+        "end",
+        &ended,
+        "--outcome",
+        "completed",
+        "--deferred-json",
+        deferred.to_str().unwrap(),
+    ]));
+    let files = || {
+        let mut snapshot = std::collections::BTreeMap::new();
+        let mut dirs = vec![repo.home.clone(), repo.root.join(".git")];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(entry.path());
+                } else if entry.file_type().unwrap().is_file() {
+                    snapshot.insert(entry.path(), fs::read(entry.path()).unwrap());
+                }
+            }
+        }
+        snapshot
+    };
+    let held = files();
+    let decision = startup(&repo, &repo.root, &["--journal", &discussion]);
+    assert_eq!(decision["questions"][0]["state"], "retracted");
+    assert_eq!(decision["items"][0]["id"], "i1");
+    for v in [
+        item(),
+        startup(&repo, &repo.root, &[&id]),
+        startup(&repo, &repo.root, &["--journal", &todo]),
+    ] {
+        assert_eq!(v["items"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["items"][0]["wait"]["state"], "retracted", "{v}");
+        assert_eq!(v["items"][0]["wait"]["delivery"], "delivered");
+        assert_eq!(v["items"][0]["change_id"], id);
+        assert!(
+            v["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["storage"] == "archived" && s["consumed"] == true),
+            "{v}"
+        );
+        assert!(!v.to_string().contains(&unrelated));
+        assert_eq!(v["runs"].as_array().unwrap().len(), 2);
+        let run = |event: &str| {
+            v["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["event"] == event)
+                .unwrap()
+        };
+        assert_eq!(run(&open)["binding"], "unbound");
+        assert_eq!(run(&open)["liveness"], "unknown");
+        assert_eq!(run(&ended)["outcome"], "completed");
+        assert_eq!(run(&ended)["open_deferrals"], 1);
+    }
+    let text = stdout(
+        repo.arc(&repo.root)
+            .args(["resume", "--startup", "--item", "road:i1"]),
+    );
+    assert!(
+        text.len() <= 8192
+            && text.contains("retracted")
+            && text.contains("archived")
+            && !text.contains("CANARY")
+            && !text.contains(&todo),
+        "{text}"
+    );
+    assert!(
+        held == files(),
+        "startup changed Git, ledger, journal or archive files"
+    );
+    let scoped = startup(&repo, &repo.root, &["--subject-only", &id]);
+    assert!(scoped.get("items").is_none() && scoped.get("runs").is_none());
+    let collected = startup_dispatch(&repo, "--journal", &todo);
+    stdout(repo.arc(&repo.root).args([
+        "run",
+        "end",
+        &collected,
+        "--outcome",
+        "unknown",
+        "--collects",
+        "def-known",
+    ]));
+    let after = item();
+    assert_eq!(after["activity"]["open_deferrals"], 0);
+    assert_eq!(after["activity"]["ended"], 2);
+    assert_eq!(after["activity"]["open"], 1);
+}
+
+#[test]
+fn startup_activity_limits_subjects_and_follows_only_published_transitions() {
+    let repo = Repo::new();
+    let (dir, todo) = journal_artifact(&repo, "preflight", "todo", "# CANARY\n");
+    let args = ["--journal", &todo];
+    let v = startup(&repo, &repo.root, &args);
+    assert_eq!(v["selection"], "artifact", "{v}");
+    assert_eq!(v["sources"][0]["storage"], "hot");
+    for flags in [
+        &["--item", "road:i1"][..],
+        &["--change", "x"],
+        &["x"],
+        &["--subject-only"],
+    ] {
+        repo.arc(&repo.root)
+            .args(["resume", "--startup"])
+            .args(args)
+            .args(flags)
+            .assert()
+            .failure();
+    }
+    let run = startup_dispatch(&repo, "--journal", &todo);
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "transition", &todo, "--to", "discussion"]),
+    );
+    let next = journal_event_log(&dir)
+        .into_iter()
+        .find(|e| e["event"] == "transition")
+        .unwrap()["file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let v = startup(&repo, &repo.root, &["--journal", &next]);
+    assert_eq!(v["sources"][0]["predecessors"], 1, "{v}");
+    assert_eq!(v["runs"][0]["event"], run);
+    assert_eq!(
+        startup(&repo, &repo.root, &args)["sources"][0]["successors"],
+        1
+    );
+    fs::remove_file(dir.join(&next)).unwrap();
+    let pending = startup(&repo, &repo.root, &args);
+    assert_eq!(pending["sources"][0]["successors"], 0);
+    assert_eq!(
+        pending["sources"][0]["pending_transition"], true,
+        "{pending}"
+    );
+    assert_eq!(
+        startup(&repo, &repo.root, &["--journal", &next])["runs"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        startup(&repo, &repo.root, &["--journal", &format!("../{todo}")])["selection"],
+        "invalid-subject"
+    );
+}
+
+#[test]
+fn startup_activity_separates_prior_briefs_conflicts_and_missing_evidence() {
+    let repo = Repo::new();
+    let (dir, plan) = journal_artifact(&repo, "source", "plan", "# CANARY\n");
+    let id = begin_change(&repo, "intent", None);
+    let brief = |revision: bool| {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.args([
+            "brief",
+            &id,
+            "--body-file",
+            "-",
+            "--plan-ref",
+            &plan,
+            "--plan-slice",
+            "slice",
+        ]);
+        if revision {
+            cmd.args(["--cause-note", "CANARY"]);
+        }
+        stdout(cmd.write_stdin("CANARY\n"));
+    };
+    brief(false);
+    let known = || startup(&repo, &repo.root, &[&id]);
+    let first = known();
+    assert_eq!(first["sources"][0]["at"], "brief", "{first}");
+    assert_eq!(first["sources"][0]["digest"], "matched", "{first}");
+    let event = first["brief"]["event"].as_str().unwrap();
+    let dispatch = stdout(repo.arc(&repo.root).args([
+        "run",
+        "dispatch",
+        "--route",
+        "CANARY",
+        "--worktree",
+        "/CANARY",
+        "--change",
+        &id,
+        "--brief-event",
+        event,
+    ]))
+    .lines()
+    .find_map(|l| l.strip_prefix("event: "))
+    .unwrap()
+    .to_owned();
+    stdout(repo.arc(&repo.root).args([
+        "run",
+        "bind",
+        &dispatch,
+        "--executor-harness",
+        "codex",
+        "--executor-session",
+        "CANARY-one",
+    ]));
+    let path = repo.home.join("bundle.json");
+    stdout(
+        repo.arc(&repo.root)
+            .args(["export", &id, "--output", path.to_str().unwrap()]),
+    );
+    let mut bundle: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let events = bundle["repository_events"].as_array_mut().unwrap();
+    let mut duplicate = events
+        .iter()
+        .find(|e| e["event_type"] == "run-bound")
+        .unwrap()
+        .clone();
+    duplicate["event_id"] = "01Z0000000000000000000000Z".into();
+    duplicate["executor_session"] = "CANARY-two".into();
+    events.push(duplicate);
+    fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["import", path.to_str().unwrap()]),
+    );
+    fs::write(dir.join(&plan), "# CANARY 🌿\n".repeat(4000)).unwrap();
+    let drift = known();
+    assert_eq!(drift["sources"][0]["digest"], "changed", "{drift}");
+    assert_eq!(drift["runs"][0]["binding"], "conflict");
+    assert_eq!(drift["runs"][0]["brief"], "current");
+    brief(true);
+    let next = known();
+    assert_eq!(next["sources"][0]["digest"], "matched");
+    assert_eq!(next["sources"][1]["history"], true);
+    assert_eq!(next["sources"][1]["digest"], "changed");
+    assert_eq!(next["runs"][0]["brief"], "prior");
+    fs::remove_file(dir.join(&plan)).unwrap();
+    assert_eq!(known()["sources"][0]["storage"], "missing");
+    std::os::unix::fs::symlink(&path, dir.join(&plan)).unwrap();
+    assert_eq!(known()["sources"][0]["storage"], "inaccessible");
+    fs::write(dir.join("events.jsonl"), "{\"CANARY\":").unwrap();
+    let broken = known();
+    assert!(broken["gaps"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("journal-inaccessible")));
+    assert_eq!(broken["runs"][0]["binding"], "conflict");
+    assert_eq!(
+        startup(&repo, &repo.root, &["--journal", &plan])["selection"],
+        "journal-inaccessible"
+    );
+}
+
+#[test]
+fn startup_activity_bounds_repeated_items_runs_and_untrusted_inputs() {
+    let repo = Repo::new();
+    let id = begin_change(&repo, "many", None);
+    let mut start = repo.arc(&repo.root);
+    start.args(["progress", "start", "many", "--title", "CANARY"]);
+    let mut link = repo.arc(&repo.root);
+    link.args(["progress", "link", "many", "i1", &id]);
+    for i in 1..=16 {
+        start.args(["--item", &"🌿CANARY".repeat(40)]);
+        if i > 1 {
+            link.args(["--item", &format!("i{i}")]);
+        }
+        startup_dispatch(&repo, "--change", &id);
+    }
+    stdout(&mut start);
+    stdout(&mut link);
+    let view = startup(&repo, &repo.root, &[&id]);
+    assert_eq!(view["activity"]["open"], 16, "{view}");
+    for field in ["runs", "items"] {
+        assert_eq!(
+            view[field].as_array().unwrap().len() as u64 + view["omitted"][field].as_u64().unwrap(),
+            16
+        );
+    }
+    let text = stdout(repo.arc(&repo.root).args(["resume", "--startup", &id]));
+    assert!(
+        text.len() <= 8192
+            && text.contains("Omitted runs")
+            && text.contains("Omitted items")
+            && !text.contains("CANARY")
+    );
+    for bad in [
+        format!("many:i{}", "9".repeat(15000)),
+        "🌿CANARY".repeat(2000),
+    ] {
+        assert_eq!(
+            startup(&repo, &repo.root, &["--item", &bad])["selection"],
+            "invalid-subject"
+        );
+        assert_eq!(
+            startup(&repo, &repo.root, &["--journal", &bad])["selection"],
+            "invalid-subject"
+        );
+    }
+}
+
+#[test]
+fn startup_activity_rootless_and_explicit_lookup_do_not_select_peers() {
+    let repo = Repo::new();
+    let plain = repo.home.join("plain");
+    fs::create_dir(&plain).unwrap();
+    stdout(repo.arc(&plain).args(["journal", "bind"]));
+    stdout(repo.arc(&plain).args([
+        "progress", "start", "bound", "--title", "CANARY", "--item", "private",
+    ]));
+    let bound = startup(&repo, &plain, &["--item", "bound:i1"]);
+    assert_eq!(bound["selection"], "item", "{bound}");
+    assert_eq!(bound["items"][0]["id"], "i1");
+    assert!(bound["gaps"].to_string().contains("no-run-ledger"));
+    assert!(!repo.root.join(".git/arc").exists());
+    let (_, todo) = journal_artifact(&repo, "prechange", "todo", "# CANARY\n");
+    stdout(repo.arc(&repo.root).args([
+        "claim",
+        &todo,
+        "--session",
+        "CANARY",
+        "--harness",
+        "codex",
+    ]));
+    stdout(repo.arc(&repo.root).args([
+        "progress", "start", "bound", "--title", "CANARY", "--item", "private", "--from", &todo,
+    ]));
+    let holder = startup(&repo, &repo.root, &["--item", "bound:i1"]);
+    assert_eq!(holder["sources"][0]["active_claims"], 1, "{holder}");
+    assert!(!repo.root.join(".git/arc").exists());
+    let unrelated = begin_change(&repo, "damaged", None);
+    fs::write(
+        fs::read_dir(event_dir(&repo, &unrelated))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+        "{",
+    )
+    .unwrap();
+    let exact = startup(&repo, &repo.root, &["--item", "bound:i1"]);
+    assert_eq!(exact["selection"], "item");
+    assert!(!exact["gaps"].to_string().contains("unreadable-changes"));
+    for args in [
+        vec![
+            "--change",
+            &unrelated,
+            "resume",
+            "--startup",
+            "--item",
+            "bound:i1",
+        ],
+        vec!["resume", "--item", "bound:i1"],
+        vec![
+            "resume",
+            "--startup",
+            "--item",
+            "bound:i1",
+            "--subject-only",
+        ],
+    ] {
+        repo.arc(&repo.root).args(args).assert().failure();
+    }
+}

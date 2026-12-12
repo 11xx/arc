@@ -12,6 +12,14 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
+mod activity;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Anchor<'a> {
+    Artifact(&'a str),
+    Item(&'a str),
+}
+
 const SCHEMA: &str = "arc-startup/1";
 const LIMIT: usize = 8192;
 const SUBJECT_LIMIT: usize = 32;
@@ -55,7 +63,9 @@ impl View {
 
     fn gap(&mut self, reason: &'static str) {
         self.incomplete = true;
-        self.gaps.push(reason);
+        if !self.gaps.contains(&reason) {
+            self.gaps.push(reason);
+        }
     }
 
     fn rows(&mut self, key: &'static str, rows: impl Iterator<Item = Value>) {
@@ -79,13 +89,21 @@ impl View {
             "{}  {}  {}  (role {})\n",
             self.schema,
             self.selection,
-            self.change_id.as_deref().unwrap_or("no selection"),
+            self.change_id
+                .as_deref()
+                .unwrap_or(if matches!(self.selection, "artifact" | "item") {
+                    "local journal"
+                } else {
+                    "no selection"
+                }),
             self.role
         );
         let read = match self.safe_read {
             "log" => "arc log",
             "choose" => "choose an ID and read arc resume --startup",
             "journal" => "arc journal dir --explain",
+            "artifact" => "arc journal show with the supplied filename",
+            "item" => "arc progress with the supplied series",
             _ => "arc guide orient",
         };
         let _ = writeln!(
@@ -114,8 +132,24 @@ impl View {
             );
         }
         for key in [
-            "claim", "checkout", "head", "snapshot", "status", "recovery", "guards", "brief",
-            "probes", "findings", "kept", "sources",
+            "claim",
+            "checkout",
+            "head",
+            "snapshot",
+            "status",
+            "recovery",
+            "guards",
+            "brief",
+            "probes",
+            "findings",
+            "kept",
+            "sources",
+            "items",
+            "questions",
+            "linked_changes",
+            "activity",
+            "runs",
+            "exits",
         ] {
             if let Some(value) = self.facts.get(key) {
                 let _ = writeln!(out, "{key}: {}", text(value));
@@ -137,14 +171,29 @@ impl View {
                 return body;
             }
             self.incomplete = true;
-            if let Some(key) = ["sources", "kept", "findings", "probes"]
+            let sections = [
+                "sources",
+                "kept",
+                "findings",
+                "probes",
+                "linked_changes",
+                "questions",
+                "items",
+                "runs",
+            ];
+            // Retain a pointer in each section until every longer list
+            // has been shortened. A long run history can crowd out intent.
+            if let Some(key) = [usize::from(!self.subject_only), 0]
                 .into_iter()
-                .find(|key| {
-                    self.facts
-                        .get_mut(key)
-                        .and_then(Value::as_array_mut)
-                        .and_then(Vec::pop)
-                        .is_some()
+                .find_map(|floor| {
+                    sections.into_iter().find(|key| {
+                        self.facts
+                            .get_mut(key)
+                            .and_then(Value::as_array_mut)
+                            .filter(|rows| rows.len() > floor)
+                            .and_then(Vec::pop)
+                            .is_some()
+                    })
                 })
             {
                 *self.omitted.entry(key).or_default() += 1;
@@ -189,13 +238,16 @@ pub(crate) fn print(
     role: ExecutionRole,
     arg: Option<&str>,
     flag: Option<&str>,
+    anchor: Option<Anchor<'_>>,
     subject_only: bool,
     json: bool,
 ) {
     // A status read must not refresh a checkout's index.
     std::env::set_var("GIT_OPTIONAL_LOCKS", "0");
     let mut view = View::new(role, subject_only);
-    if observe(ctx, arg, flag, &mut view).is_err() {
+    if let Some(anchor) = anchor {
+        activity::inspect(ctx, anchor, &mut view);
+    } else if observe(ctx, arg, flag, &mut view).is_err() {
         view.gap("ledger-inaccessible");
     }
     if subject_only {
@@ -206,7 +258,7 @@ pub(crate) fn print(
 
 // Without Git, resolve only the local binding and explicit scopes. Looking
 // for a relocated binding belongs to journal dir, which can walk the registry.
-fn rootless(cwd: &Path) -> Result<bool> {
+fn direct_journal(cwd: &Path) -> Result<Option<std::path::PathBuf>> {
     let cfg = config::load()?;
     if std::env::var_os("ARC_JOURNAL_DIR").is_some_and(|v| !v.is_empty())
         || cfg
@@ -217,10 +269,13 @@ fn rootless(cwd: &Path) -> Result<bool> {
             .filter_map(|p| fs::canonicalize(p).ok())
             .any(|p| cwd.starts_with(p))
     {
-        return Ok(true);
+        return journal::resolve_dir(cwd).map(Some);
     }
     let dir = crate::registry::journals_root(&cfg).join(config::path_slug(cwd));
-    Ok(dir.is_dir() && journal::recorded_anchor(&dir)?.is_none_or(|a| Path::new(&a) == cwd))
+    Ok(
+        (dir.is_dir() && journal::recorded_anchor(&dir)?.is_none_or(|a| Path::new(&a) == cwd))
+            .then_some(dir),
+    )
 }
 
 /// Only direct blockers need supersession resolution. Repository replay
@@ -291,15 +346,21 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         Ok(Some(store)) => store,
         Ok(None) => {
             view.selection = "no-ledger";
+            if !view.subject_only && arg.or(flag).is_none() {
+                activity::exits(view, &States::new());
+            }
             return Ok(());
         }
         Err(e) if super::not_inside_git_repository(&e) => {
-            view.selection = match rootless(cwd) {
-                Ok(true) => "journal-only",
-                Ok(false) => "unbound",
+            view.selection = match direct_journal(cwd) {
+                Ok(Some(_)) => "journal-only",
+                Ok(None) => "unbound",
                 Err(_) => "journal-inaccessible",
             };
             view.safe_read = "journal";
+            if view.selection == "journal-only" && !view.subject_only && arg.or(flag).is_none() {
+                activity::exits(view, &States::new());
+            }
             return Ok(());
         }
         Err(e) => return Err(e),
@@ -399,6 +460,9 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         }
     };
     let Some(state) = selected else {
+        if arg.or(flag).is_none() {
+            activity::exits(view, &states);
+        }
         if !candidates.is_empty() {
             view.safe_read = "choose";
         }
@@ -434,6 +498,9 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         }),
     );
     describe(ctx, &store, &states, state, agreed, view);
+    if !view.subject_only {
+        activity::change(ctx, &store, &states, state, view);
+    }
     Ok(())
 }
 
@@ -646,16 +713,13 @@ fn references(state: &ChangeState, view: &mut View) {
                     })
             }),
     );
+    if !view.subject_only {
+        return;
+    }
     // The source slot identifies the exact file on local drill-down without
     // putting an artifact filename, path or body into automatic context.
     let source = |file: &str, at: &str, index: usize| {
-        let kind = journal::parse_artifact_name(file).map(|(_, _, kind)| kind);
-        let kind = match kind.as_deref() {
-            Some("memory") => "memory",
-            Some("handoff") => "handoff",
-            Some("plan") => "plan",
-            _ => "artifact",
-        };
+        let kind = source_kind(file);
         json!({"kind":kind,"at":at,"index":index})
     };
     view.rows(
@@ -672,6 +736,18 @@ fn references(state: &ChangeState, view: &mut View) {
                     .map(|(i, r)| source(&r.file, "snapshot", i)),
             ),
     );
+}
+
+fn source_kind(file: &str) -> &'static str {
+    match journal::parse_artifact_name(file)
+        .map(|(_, _, kind)| kind)
+        .as_deref()
+    {
+        Some("memory") => "memory",
+        Some("handoff") => "handoff",
+        Some("plan") => "plan",
+        _ => "artifact",
+    }
 }
 
 fn event_id(id: &str) -> Option<&str> {

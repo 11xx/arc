@@ -361,6 +361,7 @@ acknowledged_safe = [
   "src/context.rs",
   # Startup offers inspection only and grants no authority.
   "src/context/startup.rs",
+  "src/context/startup/activity.rs",
   # `arc explain` projects one change's ledger and journal references; it
   # appends nothing and nothing reads its output to decide a merge.
   "src/explain.rs",

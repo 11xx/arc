@@ -11430,6 +11430,66 @@ pub(crate) fn answered_questions_in(events: &[JournalEvent]) -> HashSet<(&str, &
         .collect()
 }
 
+/// Settlement and delivery facts without looking up the question's prose.
+#[derive(Serialize)]
+pub(crate) struct QuestionFacts {
+    question_event: usize,
+    state: &'static str,
+    pub(crate) delivery: DeliveryState,
+    deliveries: usize,
+    settle_by: &'static str,
+}
+
+pub(crate) fn question_facts(
+    events: &[JournalEvent],
+    file: &str,
+    id: &str,
+) -> Option<QuestionFacts> {
+    let (position, posed) = events.iter().enumerate().find(|(_, e)| {
+        e.event == "question"
+            && e.file.as_deref() == Some(file)
+            && e.question_id.as_deref() == Some(id)
+            && e.known()
+    })?;
+    let amendments = Amendments::collect(events, file);
+    let answered = amendments.answer_stands(id);
+    let deliveries = question_deliveries(events, file, id).len();
+    Some(QuestionFacts {
+        question_event: position,
+        state: if answered {
+            "answered"
+        } else if amendments.settlement(id).is_some() {
+            "retracted"
+        } else {
+            "open"
+        },
+        delivery: delivery_state(
+            capability(events, QUESTION_DELIVERY_CAPABILITY).as_ref(),
+            position,
+            deliveries,
+            answered,
+        ),
+        deliveries,
+        settle_by: match posed.settle_by.as_deref() {
+            None | Some("person") => "person",
+            Some("anyone") => "anyone",
+            Some(by) if by.starts_with("delegate:") => "delegate",
+            _ => "unknown",
+        },
+    })
+}
+
+/// Question records for exactly one file, including withdrawn settlements.
+pub(crate) fn question_facts_in<'a>(
+    events: &'a [JournalEvent],
+    file: &'a str,
+) -> impl Iterator<Item = QuestionFacts> + 'a {
+    events
+        .iter()
+        .filter(move |e| e.event == "question" && e.file.as_deref() == Some(file))
+        .filter_map(move |e| question_facts(events, file, e.question_id.as_deref()?))
+}
+
 fn questions_from(
     dir: &Path,
     events: &[JournalEvent],
@@ -13765,9 +13825,14 @@ pub(crate) fn read_events_for_proof_check(cwd: &Path) -> Result<Option<Vec<Journ
         bail!("cannot resolve local project journal: ARC_JOURNAL_DIR is set but empty");
     }
     let dir = resolve_dir(cwd).context("cannot resolve local project journal")?;
-    match std::fs::symlink_metadata(&dir) {
+    read_events_strict_in(&dir)
+}
+
+/// Strict replay for a local journal whose directory has already been established.
+pub(crate) fn read_events_strict_in(dir: &Path) -> Result<Option<Vec<JournalEvent>>> {
+    match std::fs::symlink_metadata(dir) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            ensure_no_dangling_ancestor_symlink(&dir)?;
+            ensure_no_dangling_ancestor_symlink(dir)?;
             return Ok(None);
         }
         Err(err) => bail!(
@@ -13775,7 +13840,7 @@ pub(crate) fn read_events_for_proof_check(cwd: &Path) -> Result<Option<Vec<Journ
             dir.display()
         ),
         Ok(_) => {
-            let meta = std::fs::metadata(&dir).with_context(|| {
+            let meta = std::fs::metadata(dir).with_context(|| {
                 format!("cannot access local journal directory {}", dir.display())
             })?;
             if !meta.is_dir() {
@@ -13807,7 +13872,7 @@ pub(crate) fn read_events_for_proof_check(cwd: &Path) -> Result<Option<Vec<Journ
     }
     let bytes =
         std::fs::read(&jsonl).with_context(|| format!("cannot read {}", jsonl.display()))?;
-    check_event_tail(&dir, &bytes)?;
+    check_event_tail(dir, &bytes)?;
     let text =
         String::from_utf8(bytes).with_context(|| format!("cannot read {}", jsonl.display()))?;
     let mut events = Vec::new();
@@ -19490,6 +19555,48 @@ pub(crate) fn transition_lineage(ctx: &Ctx, reference: &str) -> Result<Vec<Strin
     Ok(transition_lineage_in(&location.hot, &events, reference))
 }
 
+// Publication tests may read both the successor and its prepared body.
+// A redirected path or special file cannot establish local publication.
+fn transition_paths_local(dir: &Path, file: &str) -> bool {
+    let local = |path: &Path, directory: bool| match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if directory {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            }
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    local(&archive_dir(dir), true)
+        && local(&dir.join(".transitions"), true)
+        && local(&transition_body_path(dir, file), false)
+}
+
+/// Only edges incident on this file require checking publication. An
+/// incomplete edge is evidence of a transition, never a link to follow.
+pub(crate) fn transition_neighbors<'a>(
+    dir: &'a Path,
+    events: &'a [JournalEvent],
+    file: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str, bool)> + 'a {
+    events.iter().filter_map(move |event| {
+        if event.event != "transition" {
+            return None;
+        }
+        let (from, to) = (event.supersedes.as_deref()?, event.file.as_deref()?);
+        if from != file && to != file {
+            return None;
+        }
+        let published = series::bare_artifact_kind(from).is_some()
+            && series::bare_artifact_kind(to).is_some()
+            && ensure_storage_settled(dir, events, to).is_ok()
+            && transition_paths_local(dir, to)
+            && event.creates_artifact(dir, events);
+        Some((from, to, published))
+    })
+}
+
 /// Follow published transitions in an already selected journal observation.
 pub(crate) fn transition_lineage_in(
     dir: &Path,
@@ -22105,7 +22212,11 @@ pub(crate) fn relocation<'a>(events: &'a [JournalEvent], file: &str) -> Option<&
         .find(|event| event.event == "relocated" && event.file.as_deref() == Some(file))
 }
 
-fn ensure_storage_settled(hot: &Path, events: &[JournalEvent], file: &str) -> Result<()> {
+pub(crate) fn ensure_storage_settled(
+    hot: &Path,
+    events: &[JournalEvent],
+    file: &str,
+) -> Result<()> {
     if pending_storage(events, file).is_some() {
         bail!("pending storage operation for {file}; retry its archive/unarchive command first");
     }

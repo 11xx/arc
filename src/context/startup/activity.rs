@@ -1,0 +1,894 @@
+//! Exact local links for the full startup read. Every index is relative to
+//! its recorded parent. Journal and repository payloads stay off the wire.
+
+use super::{event_id, Anchor, ChangeState, Ctx, States, Store, View};
+use crate::commands::progress::reader::{recorded_stage, ItemRow};
+use crate::commands::run::{self, RunSubject};
+use crate::journal::{self, milestone, series, JournalEvent};
+use crate::model::{Closure, Payload};
+use crate::{config, ids};
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub(super) fn exits(view: &mut View, states: &States) {
+    let open = states.values().filter(|state| !state.is_closed());
+    let now = Utc::now();
+    view.facts.insert("exits", json!({
+        "open_changes": open.clone().count(),
+        "active_claims": open.filter_map(|s| s.claim.as_ref()).filter(|c| crate::state::claim_timing_at(c,now).active).count(),
+        "lanes": "journal lane list", "questions": "journal questions", "artifacts": "journal open",
+    }));
+}
+
+struct Local {
+    dir: PathBuf,
+    events: Vec<JournalEvent>,
+    now: DateTime<Utc>,
+}
+
+impl Local {
+    fn read(dir: PathBuf) -> Result<Option<Self>> {
+        anyhow::ensure!(
+            config::resolved(&dir) != config::resolved(&config::global_journal_dir()?),
+            "global journal"
+        );
+        anyhow::ensure!(
+            !std::env::var_os("ARC_JOURNAL_DIR").is_some_and(|s| s.is_empty()),
+            "empty journal override"
+        );
+        for path in [&dir, &dir.join("events.jsonl")] {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                anyhow::ensure!(!meta.is_symlink(), "redirected journal");
+            }
+        }
+        Ok(journal::read_events_strict_in(&dir)?.map(|events| Self {
+            dir,
+            events,
+            now: Utc::now(),
+        }))
+    }
+
+    fn file<'a>(&self, reference: &'a str) -> Option<&'a str> {
+        let file = match journal::split_qualified(reference) {
+            Some((dir, file)) if Path::new(dir) == self.dir => file,
+            Some(_) => return None,
+            None => reference,
+        };
+        series::bare_artifact_kind(file).map(|_| file)
+    }
+
+    fn body(&self, file: &str) -> Result<Option<(&'static str, String)>> {
+        journal::ensure_storage_settled(&self.dir, &self.events, file)?;
+        let Some(handle) = journal::open_artifact_body_nofollow(&self.dir, file)? else {
+            return Ok(None);
+        };
+        let storage = if self.dir.join(file).try_exists()? {
+            "hot"
+        } else {
+            "archived"
+        };
+        Ok(Some((storage, journal::body_digest_file(handle)?)))
+    }
+}
+
+pub(super) fn inspect(ctx: &Ctx, anchor: Anchor<'_>, view: &mut View) {
+    view.selection = "invalid-subject";
+    view.safe_read = "journal";
+    let item = match anchor {
+        Anchor::Artifact(file) if series::bare_artifact_kind(file).is_none() => return,
+        Anchor::Artifact(_) => None,
+        Anchor::Item(spec) => {
+            let Some((name, id)) = spec
+                .split_once(':')
+                .filter(|(name, id)| !name.is_empty() && series::valid_item_id(id))
+            else {
+                return;
+            };
+            Some((name, id))
+        }
+    };
+    // No registry search for relocated projects, even for an explicit read.
+    let store = Store::discover_existing_for_reading(&ctx.cwd);
+    let outside = store
+        .as_ref()
+        .is_err_and(super::super::not_inside_git_repository);
+    let dir = if outside {
+        super::direct_journal(&ctx.cwd)
+    } else {
+        journal::resolve_dir(&ctx.cwd).map(Some)
+    };
+    let local = match dir.and_then(|dir| dir.map_or(Ok(None), Local::read)) {
+        Ok(Some(local)) => local,
+        Ok(None) => {
+            view.selection = "journal-missing";
+            view.journal = "missing";
+            view.gap("no-journal-log");
+            return;
+        }
+        Err(_) => {
+            view.selection = "journal-inaccessible";
+            view.journal = "inaccessible";
+            view.gap("journal-inaccessible");
+            return;
+        }
+    };
+    view.journal = "local";
+    let selected = if let Some((name, id)) = item {
+        let Ok(plan) = series::named_in(&local.events, &local.dir, name) else {
+            return;
+        };
+        if plan.item(id).is_none() {
+            return;
+        }
+        Some((plan, id))
+    } else {
+        None
+    };
+    view.selection = if selected.is_some() {
+        "item"
+    } else {
+        "artifact"
+    };
+    view.safe_read = view.selection;
+    view.incomplete = false;
+    let store = match store {
+        Ok(store) => store,
+        Err(_) if outside => None,
+        Err(_) => {
+            view.gap("ledger-inaccessible");
+            None
+        }
+    };
+    let mut states = States::new();
+    if let (Some(store), Some((plan, id))) = (&store, &selected) {
+        // Explicit item lookup has no reverse change search. A damaged
+        // unrelated change cannot remove the selected item's local facts.
+        let item = plan.item(id).expect("validated item");
+        let mut ids = BTreeSet::new();
+        let mut collect = |item: Option<&series::Item>| {
+            if let Some(id) = item.and_then(local_change) {
+                ids.insert(id.to_owned());
+            }
+        };
+        collect(Some(item));
+        visit_requirements(&local, plan, item, |_, edge| collect(edge));
+        if !ids.is_empty() {
+            match store.read() {
+                Ok(read) => {
+                    for id in ids {
+                        match read.state(&id) {
+                            Ok(state) if state.change_id == id => {
+                                states.insert(id, state);
+                            }
+                            _ => view.gap("linked-change-unavailable"),
+                        }
+                    }
+                }
+                Err(_) => view.gap("ledger-inaccessible"),
+            }
+        }
+    } else if let Some(store) = &store {
+        match store.read_states() {
+            Ok((read, warnings)) => {
+                states = read;
+                if !warnings.is_empty() {
+                    view.gap("unreadable-changes");
+                    view.omitted.insert("changes", warnings.len());
+                }
+            }
+            Err(_) => view.gap("ledger-inaccessible"),
+        }
+    }
+    let mut links = Links::default();
+    if let Anchor::Artifact(file) = anchor {
+        links.source(&local, file, None, json!({"at":"artifact","index":0}), view);
+        view.rows(
+            "questions",
+            journal::question_facts_in(&local.events, file).map(|facts| json!(facts)),
+        );
+        for state in states
+            .values()
+            .filter(|state| ids::validate_id_component(&state.change_id).is_ok())
+        {
+            if origins(state).iter().any(|source| {
+                source
+                    .local(&local)
+                    .is_some_and(|f| links.files.contains_key(f))
+            }) {
+                links.changes.insert(state.change_id.clone());
+            }
+        }
+    }
+    links.items(
+        &local,
+        &states,
+        selected.as_ref().map(|(s, id)| (s, *id)),
+        None,
+        view,
+    );
+    for id in links.changes.clone() {
+        if let Some(state) = states.get(&id) {
+            links.provenance(&local, state, view);
+        } else {
+            view.gap("linked-change-unavailable");
+        }
+    }
+    view.rows("linked_changes", links.changes.iter().filter_map(|id| {
+        let state = states.get(id)?;
+        let claim = state.claim.as_ref().map(|claim| crate::state::claim_timing_at(claim, local.now));
+        Some(json!({
+            "change_id": id, "closed": state.is_closed(), "assigned": state.assigned_to.is_some(),
+            "active_claim": claim.as_ref().is_some_and(|c| c.active), "stale": claim.map(|c| c.stale)
+        }))
+    }));
+    links.finish(Some(&local), store.as_ref(), &states, view);
+}
+
+pub(super) fn change(
+    ctx: &Ctx,
+    store: &Store,
+    states: &States,
+    state: &ChangeState,
+    view: &mut View,
+) {
+    let mut links = Links::default();
+    links.changes.insert(state.change_id.clone());
+    let local = match journal::resolve_dir(&ctx.cwd).and_then(Local::read) {
+        Ok(Some(local)) => {
+            links.provenance(&local, state, view);
+            links.items(&local, states, None, Some(&state.change_id), view);
+            Some(local)
+        }
+        Ok(None) => {
+            view.gap("no-journal-log");
+            None
+        }
+        Err(_) => {
+            view.gap("journal-inaccessible");
+            None
+        }
+    };
+    if local.is_none() {
+        // A damaged journal cannot erase pointers held by the ledger.
+        view.rows(
+            "sources",
+            origins(state).into_iter().map(|origin| {
+                let mut row = origin.pointer;
+                row["kind"] = json!(super::source_kind(origin.file));
+                row["storage"] = json!("unchecked");
+                row["digest"] = json!(digest_status(origin.digest, None));
+                row
+            }),
+        );
+    }
+    links.finish(local.as_ref(), Some(store), states, view);
+}
+
+struct Origin<'a> {
+    file: &'a str,
+    dir: Option<&'a str>,
+    digest: Option<&'a str>,
+    pointer: Value,
+}
+
+impl<'a> Origin<'a> {
+    fn local(&self, local: &Local) -> Option<&'a str> {
+        if self.dir.is_some_and(|dir| Path::new(dir) != local.dir) {
+            return None;
+        }
+        local.file(self.file)
+    }
+}
+
+fn origins(state: &ChangeState) -> Vec<Origin<'_>> {
+    let mut refs = Vec::new();
+    if let Some(file) = &state.journal_ref {
+        refs.push(Origin {
+            file,
+            dir: None,
+            digest: state.journal_ref_digest.as_deref(),
+            pointer: json!({"at":"opening","index":0}),
+        });
+    }
+    for (index, brief) in state.briefs.iter().enumerate().rev() {
+        let (file, dir, digest) = if let Some(plan) = &brief.plan_source {
+            (
+                &plan.filename,
+                Some(plan.journal_dir.as_str()),
+                Some(plan.sha256.as_str()),
+            )
+        } else if let Some(file) = &brief.plan_ref {
+            (file, None, None)
+        } else {
+            continue;
+        };
+        refs.push(Origin {
+            file,
+            dir,
+            digest,
+            pointer: json!({"at":"brief","index":index,"history":index+1 != state.briefs.len()}),
+        });
+    }
+    for (version, p) in state.patchsets.iter().enumerate().rev() {
+        for (index, r) in p.journal_refs.iter().enumerate() {
+            refs.push(Origin {
+                file: &r.file,
+                dir: None,
+                digest: Some(&r.digest),
+                pointer: json!({
+                    "at": "snapshot", "index": index, "version": version + 1,
+                    "via": r.via, "history": version + 1 != state.patchsets.len()
+                }),
+            });
+        }
+    }
+    refs
+}
+
+/// Follow both directions only while publication defines a unique chain.
+/// Disagreement anywhere in the component leaves the original pointer intact.
+fn lineage(
+    local: &Local,
+    file: &str,
+    view: &mut View,
+) -> (std::collections::VecDeque<String>, bool) {
+    let mut chain = std::collections::VecDeque::from([file.to_owned()]);
+    let mut pending = false;
+    for backwards in [true, false] {
+        loop {
+            let at = if backwards {
+                chain.front()
+            } else {
+                chain.back()
+            }
+            .expect("source");
+            let mut predecessors = BTreeSet::new();
+            let mut successors = BTreeSet::new();
+            for (from, to, published) in
+                journal::transition_neighbors(&local.dir, &local.events, at)
+            {
+                if !published {
+                    view.gap("pending-transition");
+                    pending = true;
+                } else if to == at {
+                    predecessors.insert(from.to_owned());
+                } else {
+                    successors.insert(to.to_owned());
+                }
+            }
+            if predecessors.len() > 1 || successors.len() > 1 {
+                view.gap("lineage-conflict");
+                return ([file.to_owned()].into(), pending);
+            }
+            let Some(next) = (if backwards { predecessors } else { successors }).pop_first() else {
+                break;
+            };
+            if chain.contains(&next) {
+                view.gap("lineage-conflict");
+                return ([file.to_owned()].into(), pending);
+            }
+            if backwards {
+                chain.push_front(next);
+            } else {
+                chain.push_back(next);
+            }
+        }
+    }
+    (chain, pending)
+}
+
+struct Body {
+    storage: &'static str,
+    digest: Option<String>,
+    consumed: bool,
+    active: bool,
+}
+
+impl Body {
+    fn read(local: &Local, name: &str, view: &mut View) -> Self {
+        let (storage, digest) = match local.body(name) {
+            Ok(Some((at, digest))) => (at, Some(digest)),
+            Ok(None) => {
+                view.gap("source-missing");
+                ("missing", None)
+            }
+            Err(_) => {
+                view.gap("source-inaccessible");
+                ("inaccessible", None)
+            }
+        };
+        Self {
+            storage,
+            digest,
+            consumed: journal::is_consumed(&local.events, name),
+            active: journal::active_artifact_claim(&local.events, name, local.now).is_some(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Links {
+    changes: BTreeSet<String>,
+    files: BTreeMap<String, Body>,
+    sources: Vec<Value>,
+}
+
+impl Links {
+    fn provenance(&mut self, local: &Local, state: &ChangeState, view: &mut View) {
+        for source in origins(state) {
+            let file = source.local(local);
+            let mut pointer = source.pointer;
+            if view.change_id.is_none() {
+                pointer["change_id"] = json!(state.change_id);
+            }
+            if let Some(file) = file {
+                self.source(local, file, source.digest, pointer, view);
+            } else {
+                view.gap("nonlocal-source-unchecked");
+                pointer["storage"] = json!("unchecked");
+                self.sources.push(pointer);
+            }
+        }
+    }
+
+    fn source(
+        &mut self,
+        local: &Local,
+        file: &str,
+        expected: Option<&str>,
+        mut row: Value,
+        view: &mut View,
+    ) {
+        let (chain, pending) = lineage(local, file, view);
+        let before = chain
+            .iter()
+            .position(|f| f == file)
+            .expect("source in lineage");
+        row["predecessors"] = json!(before);
+        row["successors"] = json!(chain.len() - before - 1);
+        row["pending_transition"] = json!(pending);
+        row["kind"] = json!(super::source_kind(file));
+        let mut archived = 0;
+        let mut consumed = 0;
+        let mut claims = 0;
+        for name in chain {
+            let body = self
+                .files
+                .entry(name.clone())
+                .or_insert_with(|| Body::read(local, &name, view));
+            consumed += usize::from(body.consumed);
+            claims += usize::from(body.active);
+            archived += usize::from(body.storage == "archived");
+            if name == file {
+                row["storage"] = json!(body.storage);
+                row["consumed"] = json!(body.consumed);
+                row["digest"] = json!(digest_status(expected, body.digest.as_deref()));
+                if row["digest"] == "changed" {
+                    view.gap("source-changed");
+                }
+            }
+        }
+        row["archived_in_lineage"] = json!(archived);
+        row["consumed_in_lineage"] = json!(consumed);
+        row["active_claims"] = json!(claims);
+        self.sources.push(row);
+    }
+
+    fn items(
+        &mut self,
+        local: &Local,
+        states: &States,
+        selected: Option<(&series::Series, &str)>,
+        change: Option<&str>,
+        view: &mut View,
+    ) {
+        // Freeze the lookup keys before following any item source. Two
+        // independent items can share a plan without sharing a change.
+        let subjects: BTreeSet<_> = self.files.keys().cloned().collect();
+        let active;
+        let plans = match selected {
+            Some((plan, _)) => std::slice::from_ref(plan),
+            None => {
+                active = series::active_in(&local.events);
+                &active
+            }
+        };
+        let lanes = journal::live_lanes_in(&local.events, local.now);
+        let milestones = milestone::active_in(&local.events);
+        let mut rows = Vec::new();
+        for plan in plans {
+            let position = local
+                .events
+                .iter()
+                .position(|e| e.event == "note" && e.file.as_ref() == Some(&plan.file));
+            for item in &plan.items {
+                let source = item.source.as_ref().filter(|s| s.project.is_none());
+                let id = local_change(item);
+                let matches = if let Some((_, wanted)) = selected {
+                    item.id == wanted
+                } else if let Some(change) = change {
+                    id == Some(change)
+                } else {
+                    subjects.contains(&plan.file)
+                        || source.is_some_and(|s| subjects.contains(&s.file))
+                        || item
+                            .waits_on
+                            .as_ref()
+                            .is_some_and(|w| subjects.contains(&w.file))
+                        || item
+                            .resolved_by
+                            .as_ref()
+                            .is_some_and(|r| r.kind != "checkpoint" && subjects.contains(&r.target))
+                        || plan.follows.as_ref().is_some_and(|s| subjects.contains(s))
+                };
+                if !matches {
+                    continue;
+                }
+                if item.project.is_some()
+                    || item.source.as_ref().is_some_and(|s| s.project.is_some())
+                {
+                    view.gap("foreign-item-unchecked");
+                }
+                if let Some(id) = id {
+                    self.changes.insert(id.to_owned());
+                }
+                if item.id.len() > 32 {
+                    view.gap("item-id-omitted");
+                }
+                if item.change.is_some() && item.project.is_none() && id.is_none() {
+                    view.gap("linked-change-unavailable");
+                }
+                let at = rows.len();
+                if let Some(source) = source {
+                    self.source(
+                        local,
+                        &source.file,
+                        None,
+                        json!({"at":"item","index":at}),
+                        view,
+                    );
+                }
+                if let Some(file) = &plan.follows {
+                    if let Some(file) = local.file(file) {
+                        self.source(local, file, None, json!({"at":"series","index":at}), view);
+                    } else {
+                        view.gap("nonlocal-source-unchecked");
+                    }
+                }
+                if let Some(home) = item.resolved_by.as_ref().filter(|r| r.kind != "checkpoint") {
+                    self.source(
+                        local,
+                        &home.target,
+                        None,
+                        json!({"at":"resolution","index":at}),
+                        view,
+                    );
+                }
+                let live = lanes
+                    .iter()
+                    .filter(|l| {
+                        l.item.as_ref().is_some_and(|target| {
+                            target.file == plan.file && target.item == item.id
+                        })
+                    })
+                    .count();
+                let wait = item.waits_on.as_ref().map(|w| {
+                    let facts = journal::question_facts(&local.events, &w.file, &w.question);
+                    if facts.is_none() {
+                        view.gap("question-unavailable");
+                    }
+                    facts
+                });
+                let (prereqs, waves) = requirements(local, states, plan, item, view);
+                let gates = milestone_gates(local, &milestones, plan, item, view);
+                let mut recorded = ItemRow::of(item);
+                let stage = if item.stands() && item.change.is_some() {
+                    id.and_then(|id| states.get(id))
+                        .map_or("unknown", |s| recorded_stage(s, &mut recorded))
+                } else {
+                    recorded.stage
+                };
+                rows.push(json!({
+                    "stage":stage, "series_note":position,"id":(item.id.len()<=32).then_some(&item.id),
+                    "state":item.state,"retired":plan.retired.is_some(),"change_id":id,
+                    "standing":plan.retired.is_none() && item.stands(),
+                    "live_lanes":live,"wait":wait,"wave":item.wave.is_some(),
+                    "prerequisites":prereqs, "earlier_wave":waves, "milestones":gates,
+                    "proof_required":item.stands() && plan.item_requires_proof(item),
+                    "resolution":item.resolved_by.as_ref().map(|r| match r.kind.as_str() {
+                        "decision" => "decision","conclusion"=>"conclusion","checkpoint"=>"checkpoint",_=>"unknown"
+                    })
+                }));
+            }
+        }
+        view.rows("items", rows.into_iter());
+    }
+
+    fn finish(
+        self,
+        local: Option<&Local>,
+        store: Option<&Store>,
+        states: &States,
+        view: &mut View,
+    ) {
+        if local.is_some() {
+            view.rows("sources", self.sources.into_iter());
+        }
+        let Some(store) = store else {
+            view.gap("no-run-ledger");
+            return;
+        };
+        let Ok(events) = store.load_repository_events() else {
+            view.gap("runs-inaccessible");
+            return;
+        };
+        let deferrals = run::open_deferrals(&events);
+        let mut rows = Vec::new();
+        let (mut open, mut unbound, mut conflicts, mut deferred) = (0, 0, 0, 0);
+        for round in run::rounds(&events) {
+            let dispatch = round.dispatch;
+            let Payload::RunDispatched {
+                journal,
+                brief_event_id,
+                ..
+            } = &dispatch.payload
+            else {
+                continue;
+            };
+            let mut digest = None;
+            let mut brief = None;
+            let mut change_id = None;
+            let subject = match &round.subject {
+                Some(RunSubject::Change { id }) if self.changes.contains(id) => {
+                    change_id = Some(id);
+                    if let Some(event) = brief_event_id {
+                        brief = Some(match states.get(id) {
+                            Some(s) if s.latest_brief().is_some_and(|b| b.event_id == *event) => {
+                                "current"
+                            }
+                            Some(s) if s.briefs.iter().any(|b| b.event_id == *event) => "prior",
+                            _ => "unknown",
+                        });
+                    }
+                    "change"
+                }
+                Some(RunSubject::Journal { file }) => {
+                    let Some(actual) = local
+                        .and_then(|l| l.file(file))
+                        .and_then(|f| self.files.get(f))
+                    else {
+                        continue;
+                    };
+                    digest = Some(digest_status(
+                        journal.as_ref().map(|j| j.digest.as_str()),
+                        actual.digest.as_deref(),
+                    ));
+                    if digest == Some("changed") {
+                        view.gap("dispatch-source-changed");
+                    }
+                    "journal"
+                }
+                Some(RunSubject::Fork { slug })
+                    if self
+                        .changes
+                        .iter()
+                        .filter_map(|id| states.get(id))
+                        .any(|s| s.from_fork.as_ref().is_some_and(|f| f.slug == *slug)) =>
+                {
+                    "fork"
+                }
+                _ => continue,
+            };
+            let binding = match round.binding {
+                None => {
+                    unbound += 1;
+                    "unbound"
+                }
+                Some(b) if !b.conflicts.is_empty() => {
+                    conflicts += 1;
+                    "conflict"
+                }
+                Some(_) => "bound",
+            };
+            let end = round.ending.as_ref();
+            let count = deferrals
+                .iter()
+                .filter(|d| d.dispatch_event_id == dispatch.event_id)
+                .count();
+            deferred += count;
+            open += usize::from(end.is_none());
+            let priority = end.is_none() || count > 0 || binding == "conflict";
+            let row = json!({
+                "event": event_id(&dispatch.event_id), "subject": subject, "round": round.round,
+                "change_id": change_id, "binding": binding, "brief": brief, "digest": digest,
+                "liveness": "unknown", "outcome": end.map(|e| e.outcome),
+                "ending": end.and_then(|e| event_id(&e.event.event_id)), "open_deferrals": count
+            });
+            rows.push((!priority, row));
+        }
+        if conflicts > 0 {
+            view.gap("binding-conflict");
+        }
+        if open > 0 {
+            view.gap("liveness-unknown");
+        }
+        let forks = self
+            .changes
+            .iter()
+            .filter_map(|id| states.get(id))
+            .filter(|state| state.from_fork.is_some())
+            .count();
+        view.facts.insert(
+            "activity",
+            json!({
+                "dispatches": rows.len(), "open": open, "ended": rows.len() - open,
+                "unbound": unbound, "conflicts": conflicts, "open_deferrals": deferred,
+                "fork_provenance": forks,
+            }),
+        );
+        rows.sort_by_key(|(history, _)| *history);
+        view.rows("runs", rows.into_iter().map(|(_, row)| row));
+    }
+}
+
+fn digest_status(expected: Option<&str>, actual: Option<&str>) -> &'static str {
+    match (expected, actual) {
+        (None, _) => "unrecorded",
+        (_, None) => "unavailable",
+        (Some(e), Some(a)) if e == a || a.strip_prefix("sha256:") == Some(e) => "matched",
+        _ => "changed",
+    }
+}
+
+#[derive(Default, serde::Serialize)]
+struct Counts {
+    satisfied: usize,
+    pending: usize,
+    unknown: usize,
+}
+
+impl Counts {
+    fn observe(&mut self, item: Option<&series::Item>, states: &States) {
+        let fulfilled = item.and_then(|item| {
+            if !item.stands() || item.project.is_some() {
+                return None;
+            }
+            if let Some(id) = &item.change {
+                let state = states.get(id)?;
+                return Some(
+                    state
+                        .closure
+                        .as_ref()
+                        .is_some_and(|c| c.outcome == Closure::Integrated),
+                );
+            }
+            Some(item.state == series::ItemState::Done)
+        });
+        match fulfilled {
+            Some(true) => self.satisfied += 1,
+            Some(false) => self.pending += 1,
+            None => self.unknown += 1,
+        }
+    }
+}
+
+fn local_change(item: &series::Item) -> Option<&str> {
+    item.change
+        .as_deref()
+        .filter(|id| item.project.is_none() && ids::validate_id_component(id).is_ok())
+}
+
+/// The same direct links drive both selected ledger reads and the counts.
+/// A missing target occupies its own unknown slot.
+fn visit_requirements(
+    local: &Local,
+    plan: &series::Series,
+    item: &series::Item,
+    mut observe: impl FnMut(bool, Option<&series::Item>),
+) -> bool {
+    for edge in &item.depends_on {
+        let other;
+        let target = if edge.project.is_some() {
+            None
+        } else if let Some(file) = &edge.series {
+            other = series::replay(&local.events, file);
+            other.as_ref().and_then(|s| s.item(&edge.item))
+        } else {
+            plan.item(&edge.item)
+        };
+        observe(false, target);
+    }
+    let gated = item
+        .wave
+        .as_ref()
+        .and_then(|name| plan.waves.iter().position(|w| w.id == *name))
+        .filter(|&i| plan.waves[i].gated);
+    if let Some(i) = gated {
+        for earlier in &plan.items {
+            if earlier.stands()
+                && plan.waves[..i]
+                    .iter()
+                    .any(|w| Some(&w.id) == earlier.wave.as_ref())
+            {
+                observe(true, Some(earlier));
+            }
+        }
+    }
+    gated.is_some()
+}
+
+fn requirements(
+    local: &Local,
+    states: &States,
+    plan: &series::Series,
+    item: &series::Item,
+    view: &mut View,
+) -> (Counts, Option<Counts>) {
+    let mut direct = Counts::default();
+    let mut wave = Counts::default();
+    let gated = visit_requirements(local, plan, item, |earlier, target| {
+        let counts = if earlier { &mut wave } else { &mut direct };
+        counts.observe(target, states);
+    });
+    let wave = gated.then_some(wave);
+    if direct.unknown > 0 || wave.as_ref().is_some_and(|w| w.unknown > 0) {
+        view.gap("prerequisites-unchecked");
+    }
+    (direct, wave)
+}
+
+fn milestone_gates(
+    local: &Local,
+    milestones: &[milestone::Milestone],
+    plan: &series::Series,
+    item: &series::Item,
+    view: &mut View,
+) -> Value {
+    let mut tracks = 0;
+    let mut questions = Counts::default();
+    for ms in milestones {
+        let Some(track) = ms
+            .tracks
+            .iter()
+            .find(|track| track.reference.project.is_none() && track.reference.file == plan.file)
+        else {
+            continue;
+        };
+        tracks += 1;
+        let Some(index) = ms
+            .waves
+            .iter()
+            .position(|wave| Some(&wave.id) == item.wave.as_ref())
+        else {
+            continue;
+        };
+        let gated = |wave: &milestone::Wave| wave.gated.unwrap_or(!ms.advisory_waves);
+        if track.role != milestone::TrackRole::Critical || !gated(&ms.waves[index]) {
+            continue;
+        }
+        if index > 0 {
+            view.gap("milestone-tracks-unchecked");
+        }
+        for question in ms.waves[..=index]
+            .iter()
+            .filter(|w| gated(w))
+            .filter_map(|w| w.after_question.as_ref())
+        {
+            match journal::question_facts(&local.events, &question.file, &question.question) {
+                Some(q) if matches!(q.delivery, journal::DeliveryState::Answered) => {
+                    questions.satisfied += 1
+                }
+                Some(_) => questions.pending += 1,
+                None => {
+                    view.gap("question-unavailable");
+                    questions.unknown += 1;
+                }
+            }
+        }
+    }
+    json!({"tracks":tracks,"question_gates":questions})
+}

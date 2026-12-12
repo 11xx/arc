@@ -2893,7 +2893,7 @@ enum Cmd {
     /// recorded. JSON production identities and review coverage retain raw values with
     /// model_recorded: false; valid models omit the flag.
     Resume {
-        /// Read bounded startup context without a handoff. With no CHANGE,
+        /// Read bounded startup context without a handoff. With no selector,
         /// require agreement between branch and checkout. A chooser or an
         /// incomplete result is a successful read. See arc guide orient.
         #[arg(long, conflicts_with_all = ["get", "fields"])]
@@ -2903,6 +2903,13 @@ enum Cmd {
         /// to compare the claim. See arc guide orient for routing limits.
         #[arg(long, requires = "startup")]
         subject_only: bool,
+        /// Inspect one bare local journal filename, including archived evidence.
+        /// This read selects no change and transfers no authority.
+        #[arg(long, value_name = "FILE", requires = "startup", conflicts_with_all = ["change", "change_flag", "subject_only", "item"])]
+        journal: Option<String>,
+        /// Inspect one local progress item by series name or filename and item ID.
+        #[arg(long, value_name = "SERIES:ITEM", requires = "startup", conflicts_with_all = ["change", "change_flag", "subject_only"])]
+        item: Option<String>,
         /// Change to inspect. Ordinary resume infers from the current branch,
         /// then from the recorded worktree. See --startup for stricter selection
         change: Option<String>,
@@ -8464,15 +8471,26 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         Cmd::Resume {
             startup: true,
             subject_only,
+            journal,
+            item,
             change,
             json,
             ..
         } => {
+            // A global flag before the subcommand can bypass clap's local
+            // conflict checks. Reject it before inspecting either subject.
+            if flag_change.is_some() && (journal.is_some() || item.is_some()) {
+                anyhow::bail!("--change conflicts with --journal and --item");
+            }
             context::startup::print(
                 &ctx,
                 role,
                 change.as_deref(),
                 flag_change.as_deref(),
+                journal
+                    .as_deref()
+                    .map(context::startup::Anchor::Artifact)
+                    .or_else(|| item.as_deref().map(context::startup::Anchor::Item)),
                 subject_only,
                 json,
             );
@@ -8480,11 +8498,11 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         }
         Cmd::Resume {
             startup: false,
-            subject_only: _,
             change,
             json,
             get,
             fields,
+            ..
         } => {
             context::resume(
                 &ctx,
