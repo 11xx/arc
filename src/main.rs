@@ -3325,15 +3325,17 @@ enum Cmd {
     /// landing is composed: its head is pinned by `refs/arc/landing/<attempt>`
     /// and each member's original and landed commits are recorded in the
     /// attempt's intent alone, never as a rewrite. A replay that conflicts
-    /// stops the attempt and names `arc rebase <member>`. A replayed member
-    /// whose own approval read its exact patchset lands only with `--debt`,
-    /// carrying `replayed-unread`. A member no approval covers carries the debt
-    /// `integrate --debt` would declare, including an ineligible read's event,
-    /// findings reason, qualifiers and assessment basis. Every open member of
-    /// each must-land-together component is named. Each member keeps its own
-    /// approval and is judged against the destination's policy at the revision the landing starts
-    /// from. Planning and execution refuse an empty required-gate union
-    /// (exit 5) before preparing an attempt, for either shape.
+    /// stops the attempt and names `arc rebase <member>`.
+    ///
+    /// A stack needs no replay debt. On replay, an eligible local approval
+    /// can carry as `replayed-identical` without debt for an identical edit.
+    /// A dry run names the approval. Only execution checks the edit and
+    /// refuses a changed edit without `--debt` (exit 3), even on a clean replay.
+    ///
+    /// Name every open member of each must-land-together component. Arc judges
+    /// each member separately under the destination's policy at the revision
+    /// where the landing starts. Planning and execution refuse an empty
+    /// required-gate union (exit 5) before preparing either kind of attempt.
     /// The gates every member requires run once: a stack's planned gate
     /// union at its top head, using the selected destination even when the
     /// recorded target differs; a composed landing's at its composed head in a
@@ -3349,7 +3351,7 @@ enum Cmd {
     /// and refuse every other terminal transition. See `arc guide
     /// change-landing`
     #[command(
-        after_help = "Exit status: 0 when the landing completed, recovered, or was abandoned as asked; a refusal before anything moved exits with its blocker's `arc check` code (3 an approval a replay would outrun without --debt, 7 prerequisite, 11 a replay that conflicts, 19 lands-with, 20 a pending landing, 5 no required gates or a gate failed); 1 for any other refusal, including a field that moved during the gate or an attempt recovery cannot finish; 17 when a paired replica does not hold integration authority."
+        after_help = "Exit status: 0 for a successful plan, landing, recovery or abandonment. A refusal before anything moved exits with its blocker's `arc check` code (3 no valid approval, including a changed replay without --debt, 7 prerequisite, 11 a replay that conflicts, 19 lands-with, 20 a pending landing, 5 no required gates or a gate failed). Other refusals exit 1, including a field that moved during the gate or an attempt recovery cannot finish. Exit 17 applies when a paired replica lacks integration authority."
     )]
     Land {
         /// The changes to land (`<change>` for this repository, or
@@ -3363,10 +3365,11 @@ enum Cmd {
         /// names one; without it the members must share a recorded target
         #[arg(long)]
         target: Option<String>,
-        /// Land members no approval covers, declaring for each the debt `arc
-        /// integrate --debt` would, and replayed members whose approval read
-        /// another base, declaring `replayed-unread` naming that approval;
-        /// each debt is carried inside the completion
+        /// For an approved member replayed onto a different parent, select
+        /// `replayed-unread` even for an identical edit. Completion records
+        /// the approval, recorded base and landed parent. For a member without
+        /// approval, the ordinary `arc integrate --debt` rules apply. Debt
+        /// cannot override an external refusal on the member's recorded head
         #[arg(long, value_name = "REASON")]
         debt: Option<String>,
         /// Print the plan without writing anything

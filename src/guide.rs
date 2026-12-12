@@ -1970,28 +1970,39 @@ RUN A CHANGE
   commit. A replay that conflicts stops the attempt and closes nothing,
   naming the member and `arc rebase <member>` (exit 11).
 
-  Every open member of each component is named. Each member keeps its own
-  approval, judged against the destination's policy at the revision the
-  landing starts from. For a replayed member an eligible local approval
-  carries if the composed edit is identical, with that decision recorded
-  as `replayed-identical` and the gates still run on the composed tree.
-  The dry run names the approval that would carry if identity holds.
-  A changed edit refuses (exit 3). With explicit `--debt`, the member instead
-  carries `replayed-unread`, naming that approval, its base and the parent
-  it landed on (`arc guide debt-obligations`). With `--debt`, a
-  member no approval covers carries the debt `integrate --debt` would
-  declare. Each debt is carried inside the completion, including an
-  ineligible read's event, findings reason, qualifiers and assessment basis.
+  Name every open member of each component. Arc judges each member under
+  the destination's policy at the starting revision. An active external
+  refusal on an open member's recorded head blocks the plan even with
+  `--debt` (exit 3). A member on its recorded parent keeps its own
+  approval and incurs no replay debt.
+
+  Without `--debt`, a dry run names the eligible local approval that would
+  carry if the replay preserves the edit. Execution compares the original
+  and landed edits using the identity test in `arc guide repair`. An
+  identical edit carries the approval as `replayed-identical`. If the edit
+  changes, Arc refuses (exit 3) even if Git found no conflict. A provisional
+  or external approval alone cannot carry. If a member relies on final-round
+  triage, rebase it and triage the new range before landing on a new parent.
+
+  Explicit `--debt` selects `replayed-unread` for an approved replay onto
+  a different parent even if the edit is identical. Completion records the
+  approval, recorded base and landed parent (`arc guide debt-obligations`).
+  For a member without approval, `--debt` follows `arc integrate --debt`,
+  including an ineligible read's event, findings reason, qualifiers and
+  assessment basis. With or without debt, landing requires integration
+  authority. Each required gate must cover the combined head under its
+  binding.
+
   A target that integrates with no-ff or receives contributions refuses, and
   `integration.history = squash` refuses more than one commit. `--dry-run`
   prints the plan, as `arc-landing-plan/1` with `--json`: the shape, the
   members and their pins (patchset, base, head, whether it is replayed and
-  the approval a replay outruns, brief digest, approval or debt basis,
+  the approval selected for replay, brief digest, approval or debt basis,
   holds, findings, component, prerequisites, gates and budget constraints,
   policy, danger scope), the combined total, the components, and the gate
   union, each gate with its binding and the
-  members requiring it. A composed plan names no head: the replay that
-  makes it runs only once the attempt is under way.
+  members requiring it. A dry run produces no composed head. Replay starts
+  only after the attempt is prepared.
 
   Both planning and execution refuse an empty required-gate union (exit 5),
   for a stack or a composed landing, before any attempt is prepared.
@@ -3537,8 +3548,8 @@ REVIEW COVERAGE AND DEBT
     nothing-read             no verdict on any patchset of the change
     merge-resolution-unread  approved, then a resolution nobody read
     repair-unread            approved, then authored work nobody read
-    replayed-unread          approved, then replayed by `arc land` onto a
-                             base the approval did not read
+    replayed-unread          approved, replayed onto a different parent
+                             with explicit `arc land --debt`
     contributor-only         verdicts on the shipped patchset, all its own
     ineligible-review        a read happened without supplying clearance
     independent-review       a read by somebody independent, unsupplied
@@ -3553,16 +3564,15 @@ REVIEW COVERAGE AND DEBT
   declared. An eligible audit of what shipped can discharge the review
   obligation. The finding and its named home remain tracked separately.
 
-  `replayed-unread` is derived, never declared, and an import refuses a
-  change ledger declaring it. `arc land --debt` records it for a member
-  when all three hold: an eligible approval read its exact original
-  patchset, arc replayed that patchset without conflict, and the base it
-  was recorded on differs from the composed parent it landed on.
-  The record names the approval, the recorded base and the parent
-  (`replayed` beside the debt). The edit was read and the context it landed
-  in was not, so only an audit of the integrated revision discharges it; a
-  verdict on the original patchset never does. A member no approval covers
-  carries the kind the ledger gives instead. Queues order by effective
+  `replayed-unread` is derived. Import refuses a ledger declaring it.
+  `arc land --debt` records it when an eligible approval covers the
+  original patchset and replay succeeds on a different parent, even for
+  an identical edit. Without `--debt`, an eligible approval can carry as
+  `replayed-identical` (`arc guide change-landing`). The debt names the
+  approval, recorded base and landed parent (`replayed` beside the debt).
+  Only an audit of the integrated revision covers that context and
+  discharges the debt. A verdict on the original patchset leaves it owed.
+  An uncovered member carries the ordinary debt kind. Queues order by effective
   importance first (`arc guide debt-recovery`), then work through the list
   above in order, then by age; summary rows split counts by kind and
   importance rather than reporting one total.
@@ -4332,10 +4342,13 @@ FINAL REVIEW ROUND
   policy) with the same lead-only CLI and `Role::Waiver` import rules.
   Undeclared projects are unaffected.
 
-  At or beyond the final round, the current authoritative change request
-  must name at least one blocking finding at its patchset. Each blocking
-  finding must be resolved or deferred. A newer snapshot can contain the
-  recorded repair commits with the same base and brief. Arc recomputes the
+  At or beyond the declared final round, the current authoritative local
+  change request must meet the review policy and name at least one blocking
+  finding on its patchset.
+  Every blocker must be resolved or validly deferred. A newer snapshot
+  must keep the same base and brief and add only single-parent commits
+  recorded as fixes for blocking findings. The merge must preserve every
+  path edited by the latest patchset. Arc recomputes the
   unreviewed fix range (`reviewed.head..latest.head`) directly from Git
   (`--no-renames`, never from recorded footprints) and disqualifies
   `reviewed_with_findings` if the fix range cannot be diffed, touches any
@@ -4353,11 +4366,12 @@ FINAL REVIEW ROUND
   `next_action = triage_round_limit` when disqualified without another blocker)
   and `arc inbox` suppresses `needs-review` once `reviewed_with_findings` is
   integrate-ready or routes remaining `needs-review` and `changes-requested`
-  rows to `lead` rather than `reviewer` or `implementer`. An unrelated
-  commit, a contested judgment, an external refusal and other integration
-  blockers still require action. The request retains its verdict. The
-  integration basis records the review and triage, and integration derives
-  `findings-deferred` debt. A missing-review waiver is a separate route.
+  rows to `lead` rather than `reviewer` or `implementer`. A contested judgment
+  or any other integration blocker still requires action. The request
+  retains its verdict. Integration on the `reviewed_with_findings` basis
+  records the review and triage and derives `findings-deferred` debt even
+  when every blocker was resolved. The external refusal rules below apply
+  to both the reviewed and repaired revisions.
 
   The lead records a deferral with `arc resolve --status deferred --to HOME`.
   HOME names an available `[project::]series:item`, a hot open todo or
@@ -4421,15 +4435,27 @@ SCOPE-DRIFT TELEMETRY
   without spawning per-change Git diffs.
 
 IDENTICAL REPLAY
-  `arc rebase` can carry a local approval through an identical replay, including
-  a successful `git rebase` fallback. Arc checks the old and new object and
-  mode on every changed path, uses the same brief and preserves authorship.
-  Git's fallback must also reproduce each linear commit's edit in order.
-  A changed edit, an attribution override or a continuation performed
-  outside the invocation needs its own review. The basis records
-  `replayed-identical`, the approving verdict and both bases. Gates must
-  answer for the tree that will ship. Composed `arc land` batches establish
-  replay identity in their guarded attempt. See `arc guide change-landing`.
+  `arc rebase` can carry an eligible, non-provisional local approval when
+  the brief and authorship stay the same and the edit is identical. Both
+  edits must change the same nonempty set of paths with identical old and
+  new object IDs and modes on each path. A successful `git rebase` fallback
+  in the same invocation must also reproduce each linear commit's edit in
+  order. A changed edit, an attribution override or a continuation outside
+  the invocation requires a fresh review or an applicable waiver.
+  The basis records `replayed-identical`, the approving verdict and
+  both bases. Required gates must cover the result under their destination
+  bindings. For composed replay see `arc guide change-landing`.
+
+EXTERNAL REFUSALS ON REPLAY AND REPAIR
+  For a single open change, Arc checks the latest eligible external verdict
+  on each revision. A refusal on the original revision alone prevents both
+  carrying its local approval and relying on its local change request for
+  final-round repair.
+  Each replay step must pass this check. On a distinct final head, a
+  separately eligible missing-review waiver (`arc integrate --debt`) can
+  still apply under destination policy. A refusal on the final head alone
+  or on both revisions blocks that head even with debt. Required gates
+  and other integration checks still apply.
 
 RECEIPTS
   A delegated reader that cannot write to the ledger returns its reading as
