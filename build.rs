@@ -54,6 +54,19 @@ fn tapes_reader() -> String {
 fn main() {
     watch(PathBuf::from("build.rs"));
     watch(PathBuf::from("Cargo.toml"));
+    println!("cargo:rustc-env=ARC_TAPES_READER={}", tapes_reader());
+    println!("cargo:rerun-if-env-changed=ARC_GATE_BUILD");
+
+    // Gate artifacts can span commits. Cargo tracks Rust sources and files
+    // read by include! without a blanket watch on Git metadata or src.
+    if std::env::var("PROFILE").as_deref() == Ok("debug")
+        && std::env::var("ARC_GATE_BUILD").as_deref() == Ok("1")
+    {
+        println!("cargo:rustc-env=ARC_BUILD_COMMIT=unknown");
+        println!("cargo:rustc-env=ARC_BUILD_DIRTY=unknown");
+        return;
+    }
+
     watch(PathBuf::from("src"));
     let commit = git(&["rev-parse", "HEAD"]);
     let dirty = commit.as_ref().and_then(|_| {
@@ -87,5 +100,4 @@ fn main() {
         "cargo:rustc-env=ARC_BUILD_DIRTY={}",
         dirty.unwrap_or("unknown")
     );
-    println!("cargo:rustc-env=ARC_TAPES_READER={}", tapes_reader());
 }

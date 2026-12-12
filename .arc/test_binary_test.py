@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -154,6 +155,98 @@ mod release {{ #[test] fn {name}() {{ super::check("release"); }} }}
                 self.assertNotIn("--crate-name cli ", log.read_text())
                 self.assertNotIn("--crate-name arc ", log.read_text())
                 self.assertIn(f"test release::{name} ... ok", run(sys.executable, "-B", script, "release"))
+
+    def test_gate_reuses_only_unchanged_build_inputs(self):
+        """The same checkout can alternate between a prepared gate and ordinary Git builds."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            repo = root / "checkout"
+            for folder in ["src", "tests", ".arc"]:
+                (repo / folder).mkdir(parents=True)
+            for path in ["build.rs", "src/child_command.rs", ".arc/test-binary.py",
+                         ".arc/worktrees.toml", "rust-toolchain.toml"]:
+                (repo / path).write_bytes((runner.ROOT / path).read_bytes())
+            env = os.environ.copy()
+            runner.clear_git_environment(env)
+            env.pop("ARC_GATE_BUILD", None)
+            env.update(CARGO_TARGET_DIR=str(repo / "target"), CARGO_BUILD_BUILD_DIR=str(repo / "target"),
+                       CARGO_HOME=str(root / "cargo"), CARGO_NET_OFFLINE="true",
+                       GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                       GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="test@example.org",
+                       GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="test@example.org",
+                       ARC_WORKTREE_PATH=str(repo))
+
+            def run(*args, cwd=repo, **extra):
+                result = subprocess.run(args, cwd=cwd, env=env | extra, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return result.stdout.strip()
+
+            (repo / "Cargo.toml").write_text(
+                '[package]\nname="arc-ledger"\nversion="1.0.0"\nedition="2021"\n'
+                '[[bin]]\nname="arc"\npath="src/main.rs"\n[package.metadata.fixture]\n'
+                'agent-tapes-core = { version = "1", rev = "pin" }\n')
+            (repo / "src/main.rs").write_text(
+                'fn main() { println!("first {} {} {}", env!("ARC_BUILD_COMMIT"), '
+                'env!("ARC_BUILD_DIRTY"), env!("ARC_TAPES_READER")); }\n')
+            tests = repo / "tests/cli.rs"
+            tests.write_text('mod sample { #[test] fn one() {} }\n')
+            inventory = repo / ".arc/invariants.tsv"
+            inventory.write_text("invariant\ttarget\ttest\tclaim\nI1\tcli\tsample::one\tclaim\n")
+            run("git", "init")
+            run("cargo", "generate-lockfile")
+            run("git", "add", ".")
+            run("git", "commit", "-m", "test: initial source")
+
+            hooks = tomllib.loads((repo / ".arc/worktrees.toml").read_text())
+            prepare = ["sh", "-c", hooks["prepare"]["command"]]
+            command = [sys.executable, "-B", ".arc/test-binary.py"]
+            debug = repo / "target/debug"
+            binary = debug / "arc"
+
+            def identities():
+                files = [p for p in (debug / "deps").iterdir() if p.is_file() and os.access(p, os.X_OK)]
+                self.assertEqual(len(files), 3)
+                return {path: runner.identity(path) for path in [binary, *files]}
+
+            run(*prepare, cwd=root)
+            initial = identities()
+            (repo / "doc").write_text("unrelated")
+            run("git", "add", "doc")
+            run("git", "commit", "-m", "docs: change only metadata")
+            run(*prepare, cwd=root)
+            self.assertEqual(identities(), initial)
+            self.assertEqual(run(binary), "first unknown unknown agent-tapes-core 1 pin")
+            run("sh", "-c", hooks["slots"]["warm"])
+            self.assertIn("sample::one: pass", run(*command, "invariants"))
+            report = root / "private.json"
+            run(*command, "invariants", "--checks", report)
+            self.assertEqual(json.loads(report.read_bytes())["checks"][0]["outcome"], "pass")
+            self.assertEqual(identities(), initial)
+
+            source = repo / "src/main.rs"
+            source.write_text(source.read_text().replace("first", "second"))
+            tests.write_text(tests.read_text().replace("one", "two"))
+            inventory.write_text(inventory.read_text().replace("one", "two"))
+            run("git", "commit", "-am", "test: change binary and witness")
+            run(*prepare, cwd=root)
+            self.assertIn("sample::two: pass", run(*command, "invariants"))
+            self.assertEqual(run(binary), "second unknown unknown agent-tapes-core 1 pin")
+            head = run("git", "rev-parse", "HEAD")
+            ordinary = f"second {head} clean agent-tapes-core 1 pin"
+            run("cargo", "build", "--locked")
+            self.assertEqual(run(binary), ordinary)
+            run(*prepare, cwd=root)
+            self.assertEqual(run(binary), "second unknown unknown agent-tapes-core 1 pin")
+            run(*command, "area", "cli", "sample", ARC_GATE_BUILD="1")
+            self.assertEqual(run(binary), ordinary)
+            run("cargo", "build", "--locked", "--release", ARC_GATE_BUILD="1")
+            self.assertEqual(run(repo / "target/release/arc"), ordinary)
+
+            run(*prepare, cwd=root)
+            manifest = repo / "Cargo.toml"
+            manifest.write_text(manifest.read_text().replace('"pin"', '"next"'))
+            run(*prepare, cwd=root)
+            self.assertEqual(run(binary), "second unknown unknown agent-tapes-core 1 next")
 
     def test_selection_names_the_build_the_executable_and_its_profile(self):
         """Claim: a selection's receipt names the build by Cargo's own executable, the selected

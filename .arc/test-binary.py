@@ -3,7 +3,9 @@
 
 Cargo builds both final and intermediate artifacts in this checkout's target
 directory, overriding shared directory settings. The harnesses receive a
-receipt naming the selected executable and its build.
+receipt naming the selected executable and its build. Preparation and
+invariants share a development build with unknown Git revision and state.
+Area and release runs use ordinary build metadata.
 The checked-in list is the complete integration selection.
 """
 
@@ -53,9 +55,17 @@ def checkout_command(command):
     return [*command, "--target-dir", "target", "--config", 'build.build-dir="target"']
 
 
-def cargo_artifacts(command, quiet=False):
+def cargo_environment(*, gate):
+    """Scope the metadata switch to the Cargo process building gate artifacts."""
+    env = os.environ.copy()
+    if gate:
+        env["ARC_GATE_BUILD"] = "1"
+    return env
+
+
+def cargo_artifacts(command, quiet=False, *, gate=False):
     command = checkout_command(command)
-    build = subprocess.run(command, stdout=subprocess.PIPE, text=True,
+    build = subprocess.run(command, env=cargo_environment(gate=gate), stdout=subprocess.PIPE, text=True,
                            stderr=subprocess.DEVNULL if quiet else None)
     found = {}
     for line in build.stdout.splitlines():
@@ -85,8 +95,8 @@ def test_command(profile=PROFILE):
     return ["cargo", "test", "--locked", "--profile", profile, "--no-run"]
 
 
-def artifacts(profile=PROFILE, quiet=False):
-    found = cargo_artifacts([*test_command(profile), "--message-format=json"], quiet=quiet)
+def artifacts(profile=PROFILE, quiet=False, *, gate=False):
+    found = cargo_artifacts([*test_command(profile), "--message-format=json"], quiet=quiet, gate=gate)
     if not {"arc", "unit", "cli"} <= found.keys():
         raise ValueError("Cargo did not identify the CLI and both test harnesses")
     return found
@@ -257,7 +267,7 @@ def write_checks(path, rows):
     interruption = None
     phase = "build"
     try:
-        binaries = artifacts(quiet=True)
+        binaries = artifacts(quiet=True, gate=True)
         phase = "setup"
         env = harness_environment(os.environ, selection(binaries["arc"], binaries["arc"]))
         inventories = {target: inventory(binaries[target].path, env, quiet=True) for target in {"unit", "cli"}}
@@ -298,18 +308,19 @@ def main():
     area.add_argument("target", choices=["unit", "cli"])
     area.add_argument("module", help="exact module path, for example gate_raises or store::tests")
     sub.add_parser("release")
-    sub.add_parser("prepare", help="build the development artifacts without running tests")
+    sub.add_parser("prepare", help="build the invariant artifacts without running tests")
     args = parser.parse_args()
     refuse_inside_git_operation(os.environ)
     clear_git_environment(os.environ)
+    os.environ.pop("ARC_GATE_BUILD", None)
     os.chdir(ROOT)
     if args.mode == "prepare":
         # Keep the preparation lease descriptors open in Cargo.
-        os.execvp("cargo", checkout_command(test_command()))
+        os.execvpe("cargo", checkout_command(test_command()), cargo_environment(gate=True))
     if args.mode == "invariants" and args.checks is not None:
         with (ROOT / ".arc/invariants.tsv").open() as file:
             return write_checks(args.checks, witnesses(file))
-    binaries = artifacts()
+    binaries = artifacts(gate=args.mode == "invariants")
     env = harness_environment(os.environ, selection(binaries["arc"], binaries["arc"]))
     if args.mode == "invariants":
         with (ROOT / ".arc/invariants.tsv").open() as file:

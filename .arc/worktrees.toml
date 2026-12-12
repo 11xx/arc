@@ -4,10 +4,9 @@
 size = 4
 identity = "rustc -vV && cargo -V"
 retain = ["target"]
-# The warm build is the invariant gate's own build step, so a leased slot
-# starts with the artifacts the gate runs and the gate's budget pays only for
-# what the change edits. A slot is warmed again at the target after each
-# integration.
+# Warm, prepare and invariants share one development build without a Git
+# stamp. Cargo can reuse it across commits with unchanged build inputs.
+# A slot is warmed again at the target after each integration.
 warm = "python3 .arc/test-binary.py prepare"
 warm_after_integrate = true
 

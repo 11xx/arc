@@ -2890,7 +2890,7 @@ enum Cmd {
     /// declared auditor or an explicit choice to record an undischarged
     /// read. See `arc audit --help`.
     /// Prints the build commit and tracked-tree clean/dirty state as a comment;
-    /// builds outside Git report unknown.
+    /// builds outside Git and reusable invariant builds report unknown.
     Env,
     /// Print a shell completion script to stdout
     ///
@@ -3975,8 +3975,9 @@ enum Cmd {
     /// Check the append-only ledger for malformed or stale state (read-only)
     ///
     /// Reports the build commit and tracked-tree clean/dirty state in text and arc-doctor/6
-    /// JSON; builds outside Git report unknown. An unreadable or malformed project or
-    /// operator policy is the problem `policy-unreadable`, naming the file and error.
+    /// JSON. Builds outside Git and reusable invariant builds report unknown.
+    /// An unreadable or malformed project or operator policy is the problem
+    /// `policy-unreadable`, naming the file and error.
     /// Unfinished provisional transitions report their merge, refs, event state, retained
     /// intent and exact recovery command as problems. A `refs/arc/retained` ref whose
     /// object is gone is the problem `retained-object-missing`; a commit the ledger cites

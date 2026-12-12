@@ -29,9 +29,10 @@ SAY WHO YOU ARE (before the first write)
 
   `arc env` prints a build comment naming the compiled commit and whether
   tracked files differed at build time (clean or dirty). Builds outside Git
-  report unknown. `arc --version` prints the release version alone on its
-  first line and `build: <commit> (clean|dirty)`, or `build: unknown`, on its
-  second; `-V` prints the release line alone.
+  and Arc's reusable invariant builds report unknown. `arc --version`
+  prints the release version alone on its first line and either
+  `build: <commit> (clean|dirty)` or `build: unknown` on its second.
+  `-V` prints the release line alone.
 
   `arc env` unsets ARC_MODEL and leaves ARC_ACTOR untouched. Each write
   resolves the acting session's model. By default an inferred session

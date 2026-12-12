@@ -30,7 +30,16 @@ an incremental rebuild after a source edit stays short, and dependencies are
 optimized. Debug symbols are disabled; debug assertions and integer overflow
 checks stay enabled. Preparation declared in `.arc/worktrees.toml` builds the
 artifacts before a gate runs. The invariant gate's own build step then finds
-them current. Build metadata reads preserve the watched Git index.
+them current.
+
+Slot warming, preparation and both invariant commands omit the Git stamp.
+Their development executable reports `build: unknown` because the same
+artifacts can serve several revisions. Cargo tracks source, included files
+and build inputs. Changing the witness list still changes test selection.
+Use these artifacts only for tests. Area runs, release checks and direct
+Cargo builds use ordinary Git metadata and preserve the watched index.
+Running an ordinary build in the same target restores the revision stamp.
+Switching back to preparation rebuilds the gate artifacts.
 
 Run the invariant gate:
 
