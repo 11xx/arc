@@ -256,6 +256,9 @@ enum ProbeSubject {
 
 impl ProbeSubject {
     fn resolve(site: &ProbeSite<'_>, tree: Option<&str>, state: &ChangeState) -> Result<Self> {
+        if gitio::preview::active() {
+            return Ok(Self::Unobservable);
+        }
         let (ProbeSite::Live { invoking, create }, Some(tree)) = (site, tree) else {
             return Ok(Self::Unobservable);
         };

@@ -148,6 +148,9 @@ paths = [
   # derives every member's closure from one completion; lands-with decides
   # which changes may integrate alone.
   "src/commands/land.rs",
+  # Diagnostic isolation protects source objects and landing state.
+  "src/commands/land/preview.rs",
+  "src/gitio/preview.rs",
   "src/landing.rs",
   "src/provisional.rs",
   "src/commands/provisional.rs",

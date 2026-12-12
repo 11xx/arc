@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use super::Ctx;
 
+mod preview;
+
 /// Split a `<project>::<change>` cross-repository reference. Returns `Ok(None)`
 /// for a bare same-repository reference, and `Err` for a malformed `::` form.
 fn parse_cross_repo_ref(raw: &str) -> Result<Option<(&str, &str)>> {
@@ -951,6 +953,7 @@ pub struct LandArgs {
     pub target: Option<String>,
     pub debt: Option<String>,
     pub dry_run: bool,
+    pub preview: bool,
     pub json: bool,
     pub recover: Option<String>,
     pub abandon: Option<String>,
@@ -2175,6 +2178,9 @@ fn reported_evidence(report: &crate::status::StatusReport) -> BTreeMap<String, S
 
 /// Run `arc land`.
 pub fn land(ctx: &Ctx, args: LandArgs) -> Result<i32> {
+    if args.preview {
+        return preview::run(ctx, &args);
+    }
     if let Some(attempt) = args.recover.as_deref() {
         if !args.changes.is_empty() || args.abandon.is_some() || args.debt.is_some() {
             bail!("--recover takes only the attempt it finishes");
@@ -2274,6 +2280,7 @@ struct MultiRepoMemberPlan {
     planned_debt: Option<PlannedDebt>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct RepoGroup {
     repository_id: String,
     project: String,
@@ -2301,90 +2308,7 @@ struct LandedRepoStep {
 /// repository path there; if they span 2+ repositories, runs two-phase
 /// coordinated multi-repository landing.
 fn land_cross_repo_or_dispatch(ctx: &Ctx, args: LandArgs) -> Result<i32> {
-    if args.changes.is_empty() {
-        bail!("name the changes to land, in landing order");
-    }
-    let local_store = ctx.store()?;
-    let local_repo_id = local_store.repository_id.clone();
-    let local_anchor = gitio::primary_worktree(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
-    let cfg = crate::config::load()?;
-    let projects = crate::registry::journal_projects(&cfg)?;
-    let local_project_label = local_project_name(&projects, &ctx.cwd);
-
-    // Cache opened stores per repository_id for reference resolution.
-    let mut stores_by_id: BTreeMap<String, (PathBuf, String, bool, Store)> = BTreeMap::new();
-    stores_by_id.insert(
-        local_repo_id.clone(),
-        (
-            local_anchor.clone(),
-            local_project_label.clone(),
-            true,
-            local_store,
-        ),
-    );
-
-    let mut groups: Vec<RepoGroup> = Vec::new();
-    let mut seen_members: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut seen_repos: BTreeSet<String> = BTreeSet::new();
-
-    for raw in &args.changes {
-        let (repo_id, project, anchor, is_local, change_id) = match parse_cross_repo_ref(raw)? {
-            None => {
-                let change_id = stores_by_id[&local_repo_id].3.resolve_change(raw)?;
-                (
-                    local_repo_id.clone(),
-                    local_project_label.clone(),
-                    local_anchor.clone(),
-                    true,
-                    change_id,
-                )
-            }
-            Some((prefix, partner_ref)) => {
-                let (_proj, anchor, project_name) = resolve_partner_project(&projects, prefix)?;
-                let store = Store::discover_for_partner(&anchor, false)?;
-                let repo_id = store.repository_id.clone();
-                let is_local = repo_id == local_repo_id;
-                let entry = stores_by_id
-                    .entry(repo_id.clone())
-                    .or_insert_with(|| (anchor.clone(), project_name.clone(), is_local, store));
-                let change_id = entry.3.resolve_change(partner_ref).with_context(|| {
-                    format!(
-                        "cannot resolve {partner_ref:?} in registered project {}",
-                        entry.1
-                    )
-                })?;
-                (
-                    repo_id,
-                    entry.1.clone(),
-                    entry.0.clone(),
-                    entry.2,
-                    change_id,
-                )
-            }
-        };
-
-        if !seen_members.insert((repo_id.clone(), change_id.clone())) {
-            bail!("{project}::{change_id} is named twice; each member lands once");
-        }
-        if let Some(last) = groups.last_mut().filter(|g| g.repository_id == repo_id) {
-            last.member_ids.push(change_id);
-        } else {
-            if !seen_repos.insert(repo_id.clone()) {
-                bail!(
-                    "changes for repository {project} must be grouped contiguously so landing \
-                     order across repositories is unambiguous"
-                );
-            }
-            groups.push(RepoGroup {
-                repository_id: repo_id,
-                project,
-                anchor,
-                is_local,
-                member_ids: vec![change_id],
-            });
-        }
-    }
-
+    let (groups, seen_members) = resolve_groups(ctx, &args)?;
     // If all references resolved to a single repository, delegate to the
     // single-repository landing path in that repository.
     if groups.len() == 1 {
@@ -2436,6 +2360,104 @@ fn land_cross_repo_or_dispatch(ctx: &Ctx, args: LandArgs) -> Result<i32> {
     }
 
     land_multi_repo(ctx, &args, groups, &seen_members)
+}
+
+type Selection = BTreeSet<(String, String)>;
+
+fn resolve_groups(ctx: &Ctx, args: &LandArgs) -> Result<(Vec<RepoGroup>, Selection)> {
+    if args.changes.is_empty() {
+        bail!("name the changes to land, in landing order");
+    }
+    let local_store = if args.preview {
+        preview::store(ctx)?
+    } else {
+        ctx.store()?
+    };
+    let local_repo_id = local_store.repository_id.clone();
+    let local_anchor = gitio::primary_worktree(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
+    let cfg = crate::config::load()?;
+    let projects = crate::registry::journal_projects(&cfg)?;
+    let local_project_label = local_project_name(&projects, &ctx.cwd);
+
+    // Cache opened stores per repository_id for reference resolution.
+    let mut stores_by_id: BTreeMap<String, (PathBuf, String, bool, Store)> = BTreeMap::new();
+    stores_by_id.insert(
+        local_repo_id.clone(),
+        (
+            local_anchor.clone(),
+            local_project_label.clone(),
+            true,
+            local_store,
+        ),
+    );
+
+    let mut groups: Vec<RepoGroup> = Vec::new();
+    let mut seen_members: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_repos: BTreeSet<String> = BTreeSet::new();
+
+    for raw in &args.changes {
+        let (repo_id, project, anchor, is_local, change_id) = match parse_cross_repo_ref(raw)? {
+            None => {
+                let change_id = stores_by_id[&local_repo_id].3.resolve_change(raw)?;
+                (
+                    local_repo_id.clone(),
+                    local_project_label.clone(),
+                    local_anchor.clone(),
+                    true,
+                    change_id,
+                )
+            }
+            Some((prefix, partner_ref)) => {
+                let (_proj, anchor, project_name) = resolve_partner_project(&projects, prefix)?;
+                let store = if args.preview {
+                    preview::store(&ctx.with_partner_cwd(anchor.clone(), true))?
+                } else {
+                    Store::discover_for_partner(&anchor, false)?
+                };
+                let repo_id = store.repository_id.clone();
+                let is_local = repo_id == local_repo_id;
+                let entry = stores_by_id
+                    .entry(repo_id.clone())
+                    .or_insert_with(|| (anchor.clone(), project_name.clone(), is_local, store));
+                let change_id = entry.3.resolve_change(partner_ref).with_context(|| {
+                    format!(
+                        "cannot resolve {partner_ref:?} in registered project {}",
+                        entry.1
+                    )
+                })?;
+                (
+                    repo_id,
+                    entry.1.clone(),
+                    entry.0.clone(),
+                    entry.2,
+                    change_id,
+                )
+            }
+        };
+
+        if !seen_members.insert((repo_id.clone(), change_id.clone())) {
+            bail!("{project}::{change_id} is named twice; each member lands once");
+        }
+        if let Some(last) = groups.last_mut().filter(|g| g.repository_id == repo_id) {
+            last.member_ids.push(change_id);
+        } else {
+            if !seen_repos.insert(repo_id.clone()) {
+                bail!(
+                    "changes for repository {project} must be grouped contiguously so landing \
+                     order across repositories is unambiguous"
+                );
+            }
+            groups.push(RepoGroup {
+                repository_id: repo_id,
+                project,
+                anchor,
+                is_local,
+                member_ids: vec![change_id],
+            });
+        }
+    }
+
+    Ok((groups, seen_members))
 }
 
 fn format_member_arg(group: &RepoGroup, change_id: &str) -> String {
@@ -2781,23 +2803,23 @@ fn print_partial_landing_recovery(
     }
 }
 
-/// Two-phase coordinated multi-repository `arc land`:
-/// Phase 1 verifies closure and readiness across EVERY repository before
-/// mutating ANY repository. Phase 2 integrates each repository in declared
-/// command order, reporting exact partial-landing recovery instructions if a
-/// later repository fails at install time.
-fn land_multi_repo(
+/// Every selected repository must include all open partners.
+fn check_closure(
     ctx: &Ctx,
-    args: &LandArgs,
-    groups: Vec<RepoGroup>,
-    selected_set: &BTreeSet<(String, String)>,
-) -> Result<i32> {
+    groups: &[RepoGroup],
+    selected_set: &Selection,
+    preview: bool,
+) -> Result<Option<i32>> {
     use crate::blockers::Blocker;
 
     // 1. Closure check across ALL open same-repo and cross-repo lands-with edges.
-    for group in &groups {
+    for group in groups {
         let group_ctx = ctx.with_partner_cwd(group.anchor.clone(), !group.is_local);
-        let store = group_ctx.store()?;
+        let store = if preview {
+            preview::store(&group_ctx)?
+        } else {
+            group_ctx.store()?
+        };
         let states = store.readable_states()?;
         for member_id in &group.member_ids {
             let state = states
@@ -2812,7 +2834,7 @@ fn land_multi_repo(
                     group.project,
                     describe_block(member_id, &report)
                 );
-                return Ok(Blocker::LandsWith.exit_code());
+                return Ok(Some(Blocker::LandsWith.exit_code()));
             }
             let mut missing: Vec<String> = Vec::new();
             for other in &report.open_members {
@@ -2834,18 +2856,35 @@ fn land_multi_repo(
                 }
             }
             if !missing.is_empty() {
-                let cmd = format_cross_repo_command(&groups, &missing);
+                let cmd = format_cross_repo_command(groups, &missing);
                 eprintln!(
                     "Cannot land: {}::{member_id} must land with {}, which this landing leaves \
                      out: {cmd}",
                     group.project,
                     missing.join(", ")
                 );
-                return Ok(Blocker::LandsWith.exit_code());
+                return Ok(Some(Blocker::LandsWith.exit_code()));
             }
         }
     }
 
+    Ok(None)
+}
+
+/// Two-phase coordinated multi-repository `arc land`:
+/// Phase 1 verifies closure and readiness across EVERY repository before
+/// mutating ANY repository. Phase 2 integrates each repository in declared
+/// command order, reporting exact partial-landing recovery instructions if a
+/// later repository fails at install time.
+fn land_multi_repo(
+    ctx: &Ctx,
+    args: &LandArgs,
+    groups: Vec<RepoGroup>,
+    selected_set: &BTreeSet<(String, String)>,
+) -> Result<i32> {
+    if let Some(code) = check_closure(ctx, &groups, selected_set, false)? {
+        return Ok(code);
+    }
     // 2. Phase 1: Read-only preflight across ALL repositories before mutating ANY.
     let mut prepared: Vec<PreparedRepoStep> = Vec::with_capacity(groups.len());
     for (index, group) in groups.iter().enumerate() {
@@ -3590,37 +3629,66 @@ fn compose(
     projected_trailers: &[Vec<String>],
 ) -> Result<std::result::Result<(), Refusal>> {
     let sign = gitio::commit_gpgsign(&ctx.cwd)?.then_some(None);
-    let mut tip = plan.target_before.clone();
     let mut composed = Vec::new();
+    let tip = match calculate(
+        &ctx.cwd,
+        plan,
+        projected_trailers,
+        sign,
+        &mut composed,
+        None,
+    )? {
+        Ok(tip) => tip,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    gitio::update_ref(&ctx.cwd, &landing::pin_ref(&intent.attempt), &tip)?;
+    plan.tree = Some(gitio::commit_tree(&ctx.cwd, &tip)?);
+    plan.target_after = Some(tip.clone());
+    intent.target_after = Some(tip.clone());
+    intent.composed = composed;
+    store.write_landing_intent(intent)?;
+    println!("composed: {tip}");
+    Ok(Ok(()))
+}
+
+/// Compute the ordered parent chain. Only the installing caller pins it.
+fn calculate(
+    cwd: &Path,
+    plan: &Plan,
+    projected_trailers: &[Vec<String>],
+    sign: Option<Option<&str>>,
+    composed: &mut Vec<landing::ComposedMember>,
+    mut inspect: Option<&mut Vec<preview::Layer>>,
+) -> Result<std::result::Result<String, Refusal>> {
+    let mut tip = plan.target_before.clone();
     for (index, member) in plan.members.iter().enumerate() {
         let member_trailers = projected_trailers
             .get(index)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let (landed, commits) = if member.replayed {
-            let replayed_tip =
-                match gitio::replay_range(&ctx.cwd, &member.base, &member.head, &tip)? {
-                    gitio::RangeReplay::Replayed { tip } => tip,
-                    gitio::RangeReplay::Conflict { detail } => {
-                        return refuse(
-                            crate::blockers::Blocker::NeedsRebase.exit_code(),
-                            format!(
-                                "{} conflicts when replayed onto {}{}; give it a patchset on \
+            let replayed_tip = match gitio::replay_range(cwd, &member.base, &member.head, &tip)? {
+                gitio::RangeReplay::Replayed { tip } => tip,
+                gitio::RangeReplay::Conflict { detail } => {
+                    return refuse(
+                        crate::blockers::Blocker::NeedsRebase.exit_code(),
+                        format!(
+                            "{} conflicts when replayed onto {}{}; give it a patchset on \
                              the target with `arc rebase {}`, have it reviewed, and land again",
-                                member.change_id,
-                                crate::render::short_sha(&tip),
-                                if detail.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" ({})", detail.lines().next().unwrap_or_default())
-                                },
-                                member.change_id
-                            ),
-                        );
-                    }
-                };
+                            member.change_id,
+                            crate::render::short_sha(&tip),
+                            if detail.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", detail.lines().next().unwrap_or_default())
+                            },
+                            member.change_id
+                        ),
+                    );
+                }
+            };
             let original = gitio::git(
-                &ctx.cwd,
+                cwd,
                 &[
                     "rev-list",
                     "--reverse",
@@ -3628,7 +3696,7 @@ fn compose(
                 ],
             )?;
             let replayed = gitio::git(
-                &ctx.cwd,
+                cwd,
                 &["rev-list", "--reverse", &format!("{tip}..{replayed_tip}")],
             )?;
             let original: Vec<&str> = original.lines().collect();
@@ -3656,7 +3724,7 @@ fn compose(
                 (replayed_tip, pairs)
             } else {
                 let (stamped_tip, stamped_pairs) = super::rewrite::stamp_commit_range(
-                    &ctx.cwd,
+                    cwd,
                     &tip,
                     &replayed_tip,
                     &tip,
@@ -3679,7 +3747,7 @@ fn compose(
             }
         } else {
             super::rewrite::stamp_commit_range(
-                &ctx.cwd,
+                cwd,
                 &member.base,
                 &member.head,
                 &tip,
@@ -3687,10 +3755,16 @@ fn compose(
                 sign,
             )?
         };
-        if member.replayed_approval.is_some()
-            && member.planned_debt.is_none()
-            && !gitio::identical_change_diff(&ctx.cwd, &member.base, &member.head, &tip, &landed)?
-        {
+        let requires_identity = member.replayed_approval.is_some() && member.planned_debt.is_none();
+        let identical = if requires_identity || inspect.is_some() {
+            gitio::identical_change_diff(cwd, &member.base, &member.head, &tip, &landed)?
+        } else {
+            false
+        };
+        if let Some(layers) = inspect.as_deref_mut() {
+            layers.push(preview::Layer::read(cwd, member, &tip, &landed, identical)?);
+        }
+        if requires_identity && !identical {
             return refuse(
                 crate::blockers::Blocker::NoValidApproval.exit_code(),
                 format!("{}'s composed replay changed its reviewed edit (replayed-unread); land with --debt <why> or record and review a rebased patchset", member.change_id),
@@ -3704,14 +3778,7 @@ fn compose(
         });
         tip = landed;
     }
-    gitio::update_ref(&ctx.cwd, &landing::pin_ref(&intent.attempt), &tip)?;
-    plan.tree = Some(gitio::commit_tree(&ctx.cwd, &tip)?);
-    plan.target_after = Some(tip.clone());
-    intent.target_after = Some(tip.clone());
-    intent.composed = composed;
-    store.write_landing_intent(intent)?;
-    println!("composed: {tip}");
-    Ok(Ok(()))
+    Ok(Ok(tip))
 }
 
 /// The checkout a composed attempt gates in: a leased slot when the

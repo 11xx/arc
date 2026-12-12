@@ -2002,9 +2002,28 @@ RUN A CHANGE
   the approval selected for replay, brief digest, approval or debt basis,
   holds, findings, component, prerequisites, gates and budget constraints,
   policy, danger scope), the combined total, the components, and the gate
-  union, each gate with its binding and the
-  members requiring it. A dry run produces no composed head. Replay starts
-  only after the attempt is prepared.
+  union, each gate with its binding and the members requiring it. A dry run
+  produces no composed head. Execution prepares an attempt before replay.
+
+  `arc land --preview <change>... [--json]` computes the ordered trees in
+  disposable Git storage. The same target, debt and trailer options apply.
+  It checks replay identity and projects unsigned ancestry. It reports each
+  plan, the before and after trees, gates still owed and the first failing
+  member after the successful prefix. A conflict exits 11. A changed edit
+  requiring debt exits 3. Neither prefix can land through preview. A changed
+  pin invalidates the report. No gate, probe, checkout, signature, approval
+  or attempt is produced. Preview cannot accompany dry run, recovery,
+  abandonment or splitting. Execution always plans and checks afresh.
+  Scratch lives under the sandbox cache or the user cache. Incomplete
+  cleanup reports its location. Shallow or substituted history, custom
+  Git drivers and checkout checks involving submodules can prevent an
+  isolated comparison. Gate environments stay unobserved.
+
+  Across repositories, preview retains single-change integration preflight.
+  It supports fast-forwards from the recorded base and refuses unsupported
+  equivalence. The ordered tree vector cannot establish compatibility during
+  or after sequential installs. A later install can fail after earlier ones
+  succeeded. JSON uses `arc-composition-preview/1` for both forms.
 
   Both planning and execution refuse an empty required-gate union (exit 5),
   for a stack or a composed landing, before any attempt is prepared.
@@ -8163,6 +8182,7 @@ SCHEMAS
     `arc-import/1`                   arc import --json
     `arc-integration-plan/1`         arc integrate --dry-run --json
     `arc-landing-plan/1`             arc land --dry-run --json
+    `arc-composition-preview/1`      arc land --preview --json
     `arc-multi-repo-landing-plan/1`  arc land <local> <proj>::<chg> --dry-run --json
     `arc-verify-preview/1`           arc verify --dry-run --json
     `arc-check-timings/1`            optional gate timings file; guide gate-costs
@@ -8613,7 +8633,7 @@ RUN A CHANGE
   arc verify --all               run the gates and record the evidence
   arc check                      preflight integration
   arc integrate                  land it once review is settled
-  arc land <change>...           land changes in one transaction
+  arc land <change>...           land changes together or --preview their trees
   arc close <change> --abandoned   stop without landing
   Readiness is computed, not declared: nothing marks a change ready.
 

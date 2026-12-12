@@ -4,6 +4,8 @@
 use crate::common::*;
 use serde_json::{json, Value};
 
+mod preview;
+
 /// A repository declaring one gate every change passes.
 fn gated_repo() -> Repo {
     let repo = Repo::new();

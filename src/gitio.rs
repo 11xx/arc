@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod answers;
 pub mod listing;
+pub(crate) mod preview;
 
 thread_local! {
     static COMMAND_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -90,6 +91,7 @@ pub fn git_command() -> Command {
     command.env("GIT_EDITOR", "true");
     command.env("GIT_SEQUENCE_EDITOR", "true");
     command.env_remove("GIT_REFLOG_ACTION");
+    preview::configure(&mut command);
     command
 }
 
@@ -820,6 +822,8 @@ pub fn merge_outcome(cwd: &Path, target_rev: &str, head_rev: &str) -> Result<Mer
     if let Some(outcome) = listing::merge_outcome(cwd, target_rev, head_rev) {
         return Ok(outcome);
     }
+    let scratch = preview::directory();
+    let cwd = scratch.as_deref().unwrap_or(cwd);
     let out = git_command()
         .args([
             "merge-tree",
@@ -2314,6 +2318,7 @@ pub fn worktree_tree(cwd: &Path) -> Result<String> {
 }
 
 pub fn is_clean(cwd: &Path) -> Result<bool> {
+    preview::guard_checkout(cwd)?;
     if let Some(clean) = listing::is_clean(cwd) {
         return Ok(clean);
     }
@@ -2337,6 +2342,7 @@ pub struct Dirt {
 /// content nobody added — most often the forgotten `git add` the build may
 /// already be reading.
 pub fn dirt(cwd: &Path) -> Result<Dirt> {
+    preview::guard_checkout(cwd)?;
     let status = git(cwd, &["status", "--porcelain"])?;
     let mut dirt = Dirt::default();
     for line in status.lines().filter(|line| !line.trim().is_empty()) {
@@ -3449,7 +3455,11 @@ struct ReplayRepository {
 
 impl ReplayRepository {
     fn create(cwd: &Path) -> Result<Self> {
-        let mut repository = Self::create_in(cwd, &crate::config::temp_dir()?)?;
+        let parent = match preview::directory() {
+            Some(dir) => dir,
+            None => crate::config::temp_dir()?,
+        };
+        let mut repository = Self::create_in(cwd, &parent)?;
         repository.committer_name =
             git_config_value(cwd, "user.name").unwrap_or_else(|| "arc replay".into());
         repository.committer_email =
@@ -3555,7 +3565,8 @@ pub(crate) fn budget_binary_paths(
     if !cache.is_absolute() {
         bail!("budget counting needs an absolute cache directory");
     }
-    let repository = ReplayRepository::create_in(cwd, &cache.join("arc/budget-attributes"))?;
+    let parent = preview::directory().unwrap_or_else(|| cache.join("arc/budget-attributes"));
+    let repository = ReplayRepository::create_in(cwd, &parent)?;
     let input = paths
         .iter()
         .flat_map(|path| path.as_bytes().iter().copied().chain([0]))

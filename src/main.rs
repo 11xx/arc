@@ -3339,8 +3339,8 @@ enum Cmd {
     ///
     /// A stack needs no replay debt. On replay, an eligible local approval
     /// can carry as `replayed-identical` without debt for an identical edit.
-    /// A dry run names the approval. Only execution checks the edit and
-    /// refuses a changed edit without `--debt` (exit 3), even on a clean replay.
+    /// A dry run names the approval. Preview and execution check the edit and
+    /// refuse a changed edit without `--debt` (exit 3), even on a clean replay.
     ///
     /// Name every open member of each must-land-together component. Arc judges
     /// each member separately under the destination's policy at the revision
@@ -3361,6 +3361,7 @@ enum Cmd {
     /// and refuse every other terminal transition. See `arc guide
     /// change-landing`
     #[command(
+        group(clap::ArgGroup::new("land_diagnostic").args(["dry_run", "preview"])),
         after_help = "Exit status: 0 for a successful plan, landing, recovery or abandonment. A refusal before anything moved exits with its blocker's `arc check` code (3 no valid approval, including a changed replay without --debt, 7 prerequisite, 11 a replay that conflicts, 19 lands-with, 20 a pending landing, 5 no required gates or a gate failed). Other refusals exit 1, including a field that moved during the gate or an attempt recovery cannot finish. Exit 17 applies when a paired replica lacks integration authority."
     )]
     Land {
@@ -3385,9 +3386,13 @@ enum Cmd {
         /// Print the plan without writing anything
         #[arg(long = "dry-run")]
         dry_run: bool,
-        /// With --dry-run, print the plan as `arc-landing-plan/1` JSON (or
-        /// `arc-multi-repo-landing-plan/1` across 2+ repositories)
-        #[arg(long, requires = "dry_run")]
+        /// Compute layer trees and replay obligations in disposable storage.
+        /// Runs no gates or environment probes and grants no permission to land.
+        #[arg(long, conflicts_with_all = ["recover", "abandon", "reason", "max_attempts"])]
+        preview: bool,
+        /// With --preview, print `arc-composition-preview/1`. With --dry-run,
+        /// print `arc-landing-plan/1` or `arc-multi-repo-landing-plan/1`.
+        #[arg(long, requires = "land_diagnostic")]
         json: bool,
         /// Finish an interrupted attempt: publish its saved completion when its
         /// applied ref exists, abandon it when the target never moved, and
@@ -8607,6 +8612,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             target,
             debt,
             dry_run,
+            preview,
             json,
             recover,
             abandon,
@@ -8620,6 +8626,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 target,
                 debt,
                 dry_run,
+                preview,
                 json,
                 recover,
                 abandon,
