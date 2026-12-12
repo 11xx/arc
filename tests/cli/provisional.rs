@@ -2984,35 +2984,10 @@ fn execution_json_reports_a_debt_that_was_never_published() {
         .join(".git/arc/changes")
         .join(&change)
         .join("events");
-    let real_git =
-        String::from_utf8(Command::new("which").arg("git").output().unwrap().stdout).unwrap();
-    // The change is read after transition locks clear held Git answers, and the
-    // target policy read then resolves the common Git directory right before
-    // the debt event is appended.
-    let bin = worker.home.join("publication-bin");
-    let count = worker.home.join("target-resolutions");
-    fs::create_dir_all(&bin).unwrap();
-    let wrapper = bin.join("git");
-    fs::write(
-        &wrapper,
-        format!(
-            r#"#!/bin/sh
-if [ "$*" = "rev-parse --git-common-dir" ]; then
-    echo x >> '{count}'
-    if [ "$(wc -l < '{count}')" = 3 ]; then
-        chmod 500 '{dir}' || exit 1
-    fi
-fi
-exec '{git}' "$@"
-"#,
-            count = count.display(),
-            dir = dir.display(),
-            git = real_git.trim(),
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    // Keep the change readable through planning, but deny publication
+    // of the debt event until the caller retries the same request.
+    let permissions = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
     let reason = "review obligation retained";
     let args = [
         "integrate",
@@ -3022,12 +2997,9 @@ exec '{git}' "$@"
         "--debt",
         reason,
     ];
-    let failed = worker
-        .arc(&worker.root)
-        .args(args)
-        .env("PATH", &path)
-        .assert()
-        .code(1);
+    let failed = worker.arc(&worker.root).args(args).assert();
+    fs::set_permissions(&dir, permissions).unwrap();
+    let failed = failed.code(1);
     let output: serde_json::Value = serde_json::from_slice(&failed.get_output().stdout)
         .unwrap_or_else(|error| {
             panic!(
@@ -3048,7 +3020,6 @@ exec '{git}' "$@"
     assert_eq!(debt["reason"], reason);
     assert!(debt["publication_error"].is_string(), "{output}");
     let event_id = debt["event_id"].as_str().unwrap();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!dir.join(format!("{event_id}.json")).exists());
     assert!(git_out(
         &worker.root,
