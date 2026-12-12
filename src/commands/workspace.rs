@@ -3437,12 +3437,10 @@ fn ledger_queues(root: &Path, anchor: &Path, ranges: bool) -> Result<LedgerQueue
     let mut movements = if ranges {
         target_movements(
             root,
-            states.values().filter_map(|state| {
-                if state.is_closed() || !crate::inbox::needs_review(state) {
-                    return None;
-                }
-                Some((state, state.latest_patchset()?))
-            }),
+            states
+                .values()
+                .filter(|state| !state.is_closed() && crate::inbox::needs_review(state))
+                .filter_map(|state| state.latest_patchset().map(|patchset| (state, patchset))),
         )
     } else {
         BTreeMap::new()
