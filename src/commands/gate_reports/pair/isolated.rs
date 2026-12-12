@@ -26,6 +26,7 @@ case "$mode" in
     manifest)
         status=0
         /usr/bin/sh -c "$1" 2>&1 || status=$?
+        if [ "$status" -eq 75 ]; then exit "$status"; fi
         test -f /tmp/checks.json && test ! -L /tmp/checks.json || exit 125
         case "$(stat -c %a /tmp/checks.json)" in 600|400) ;; *) exit 125 ;; esac
         cat /tmp/checks.json >&2

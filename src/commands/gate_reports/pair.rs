@@ -573,6 +573,12 @@ fn run(
                     report.reasons.push("environment-mismatch");
                 }
             } else {
+                // The supervisor checks the deadline first. A wrapper that
+                // declined admission has no check outcome or manifest.
+                if attempt.exit_code == Some(crate::model::NOT_ADMITTED_EXIT) {
+                    attempt.status = "not-admitted";
+                    bail!("not-admitted");
+                }
                 if manifest {
                     let now = chrono::Utc::now().timestamp_millis();
                     let source = checks::validate(

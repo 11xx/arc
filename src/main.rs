@@ -4629,6 +4629,8 @@ enum GatesCmd {
     /// or less than 32 MiB free in the cache stops dispatch. A missing probe
     /// leaves environment equivalence unknown. An isolated runner can still
     /// misreport its own checks. Timings are observations under these limits.
+    /// A gate exit of 75 stops the sequence as not-admitted, even with
+    /// --checks. Prior observations remain and the comparison is unresolved.
     /// Exit zero means a preview or all planned commands were observed,
     /// including test failures. Stops and incomplete evidence exit nonzero.
     Pair {

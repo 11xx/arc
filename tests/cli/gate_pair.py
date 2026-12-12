@@ -190,6 +190,20 @@ with tempfile.TemporaryDirectory() as scratch:
     assert report["checks"]["base"]["event_id"] is None
     assert report["checks"]["pairs"][0]["outcome"] == "matching-failure-symptom"
     assert "sensitive" not in str(report["checks"])
+    # Admission can also expire inside a gate wrapper. No manifest or
+    # second launch can establish an outcome for the skipped check.
+    project("exit 75", "environment='printf fixed'")
+    for options in [(), ("--checks",)]:
+        denied = run(*options, stop="not-admitted")
+        assert [a["status"] for a in denied["attempts"]] == [
+            "observed", "not-admitted", "skipped", "skipped"]
+        assert denied["attempts"][1]["exit_code"] == 75
+        assert denied["comparison"] == "unresolved"
+    project("test ! -f only-head || exit 75", "environment='printf fixed'")
+    denied = run(stop="not-admitted")
+    assert [a["status"] for a in denied["attempts"]] == [
+        "observed", "pass", "observed", "not-admitted"]
+    assert denied["comparison"] == "unresolved"
     project("echo extra; python3 writer.py")
     run("--checks", stop="digest-mismatch")
     project("test -f /tmp/build/prepared", prep="touch prepared")
