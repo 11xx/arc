@@ -8707,6 +8707,9 @@ SCHEMAS
   `arc-journal-bundle/1`.
   Their absent model provenance stays absent.
 
+  Ledger events and `arc-state/3` model attributions may carry
+  `recorder_model` for a sessionless subject (see `arc guide identity-options`).
+
   Optional fields in `journal-events/2` preserve older inputs.
   - `pinned` can name a `guide` topic, `consumed` a `promoted_to_global`
     memory filename and `reopened` a `reopens` consumption digest.
@@ -8879,8 +8882,11 @@ const IDENTITY_OPTIONS: &str = r#"GLOBAL OPTIONS
     --model outranks either subject declaration. Each declaration records
     model_source as flag. ARC_MODEL describes the recorder. Only the
     subject's own session can supply an observation or disagreement for
-    its model. The event keeps the recorder's session evidence. Review
-    independence uses the represented model and any conflicting observation.
+    its model. The event keeps the recorder's session evidence. For a
+    sessionless model declaration, the ledger keeps an established
+    recorder model separately. The patchset's recorder and cost rows
+    use that evidence. Review independence uses the represented model
+    and any conflicting observation.
 
   --role
     Execution boundary: implementer | reviewer | lead

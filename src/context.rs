@@ -528,6 +528,7 @@ pub fn model_attribution(
     ModelAttribution {
         model: declared.map(str::to_string).or(observed),
         provenance: ModelProvenance {
+            recorder_model: None,
             model_source: if declared.is_some() {
                 source
             } else {

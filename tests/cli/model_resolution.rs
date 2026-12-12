@@ -695,6 +695,10 @@ fn sessionless_subject_declares_only_the_workers_model() {
         assert_eq!(event["harness"], "claude");
         assert_eq!(event["session"], SESSION);
         assert_eq!(event["session_resolution"], "corroborated");
+        assert_eq!(
+            event["recorder_model"],
+            if detected { "m#high" } else { "recorder#low" }
+        );
         assert!(event.get("model_observation").is_none());
         assert!(event.get("model_disagreement").is_none());
     }
@@ -740,4 +744,27 @@ fn journal_subject_declarations_respect_flag_session_and_label_boundaries() {
         assert_eq!(event["harness"], "test");
         assert_eq!(event["session"], "session-a");
     }
+}
+
+#[test]
+fn sessionless_snapshot_keeps_worker_and_recorder_coordinates_distinct() {
+    let repo = Repo::new();
+    let change = begin(&repo);
+    let tree = repo.home.join(".worktrees/repo-model-evidence");
+    repo.commit(&tree, "work.txt", "work\n", "feat: work");
+    stdout(repo.arc(&tree).env("ARC_MODEL", "recorder.2#low").args([
+        "snapshot",
+        &change,
+        "--on-behalf-of",
+        "agent:worker.7#high",
+    ]));
+    let events = stdout(repo.arc(&repo.root).args(["events", "--change", &change]));
+    let event: Value = serde_json::from_str(events.lines().last().unwrap()).unwrap();
+    assert_eq!(event["model"], "worker.7#high");
+    assert_eq!(event["recorder_model"], "recorder.2#low");
+    let shown = json_stdout(repo.arc(&repo.root).args(["show", &change, "--json"]));
+    let attribution = &shown["model_attributions"][event["event_id"].as_str().unwrap()];
+    assert_eq!(attribution["model"], "worker.7#high");
+    assert_eq!(attribution["recorder_model"], "recorder.2#low");
+    assert_eq!(shown["patchsets"][0]["model"], "recorder.2#low");
 }

@@ -71,6 +71,7 @@ mod workspace;
 mod worktree_removal;
 
 use crate::config;
+use crate::coordinate::ModelSubject;
 use crate::gates;
 use crate::gitio;
 use crate::ids;
@@ -482,38 +483,6 @@ fn ensure_append_allowed(state: &ChangeState, payload: &Payload) -> Result<()> {
 }
 
 pub(crate) use crate::model::ReaderModel;
-
-struct ModelSubject<'a> {
-    harness: &'a str,
-    session: Option<&'a str>,
-    model: Option<&'a str>,
-}
-
-impl<'a> ModelSubject<'a> {
-    fn parse(subject: &'a str) -> Option<Self> {
-        // Session syntax takes precedence over every ambiguous model slug.
-        if let Some((harness, id, model)) = crate::coordinate::session_subject(subject) {
-            return Some(Self {
-                harness,
-                session: Some(id),
-                model,
-            });
-        }
-        let (harness, model) = subject.trim().split_once(':')?;
-        if !plain_session_id(harness) || model.contains(':') {
-            return None;
-        }
-        // Keep empty segments for the write-time refusal even with --model.
-        let empty_segment = model
-            .split_once('#')
-            .is_some_and(|(name, effort)| name.trim().is_empty() || effort.trim().is_empty());
-        (portable_coordinate(model) || empty_segment).then_some(Self {
-            harness,
-            session: None,
-            model: Some(model),
-        })
-    }
-}
 
 impl Ctx {
     /// The ledger handle every path of this invocation reads and appends
@@ -970,7 +939,28 @@ impl Ctx {
             store.adopt_budgets()?;
         }
         self.announce_assumed_identity();
-        let attribution = self.resolve_model();
+        let mut attribution = self.resolve_model();
+        if self
+            .on_behalf_of
+            .as_deref()
+            .and_then(ModelSubject::parse)
+            .is_some_and(|subject| subject.session.is_none())
+        {
+            // A flag declares the worker's model. Only the recorder's own
+            // store can establish a recorder model beside that flag.
+            if let Some(recorder) = self.invoker_attribution.get() {
+                attribution.provenance.recorder_model =
+                    if self.model_source == Some(ModelSource::Flag) {
+                        recorder
+                            .provenance
+                            .model_observation
+                            .as_ref()
+                            .map(|obs| obs.observed.clone())
+                    } else {
+                        recorder.model.clone()
+                    };
+            }
+        }
         // The store's verdict on the session this event names, whether
         // detection supplied it or the caller declared it.
         let session_resolution = attribution

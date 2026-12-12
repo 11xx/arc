@@ -45,6 +45,39 @@ pub(crate) fn session_subject(subject: &str) -> Option<(&str, &str, Option<&str>
         .then_some((harness, id, model))
 }
 
+/// A represented session or a sessionless model declaration.
+pub(crate) struct ModelSubject<'a> {
+    pub harness: &'a str,
+    pub session: Option<&'a str>,
+    pub model: Option<&'a str>,
+}
+
+impl<'a> ModelSubject<'a> {
+    pub fn parse(subject: &'a str) -> Option<Self> {
+        // Session syntax takes precedence over every ambiguous model slug.
+        if let Some((harness, id, model)) = session_subject(subject) {
+            return Some(Self {
+                harness,
+                session: Some(id),
+                model,
+            });
+        }
+        let (harness, model) = subject.trim().split_once(':')?;
+        if !crate::model::plain_session_id(harness) || model.contains(':') {
+            return None;
+        }
+        // Keep empty segments for the write-time refusal even with --model.
+        let empty_segment = model
+            .split_once('#')
+            .is_some_and(|(name, effort)| name.trim().is_empty() || effort.trim().is_empty());
+        (crate::model::portable_coordinate(model) || empty_segment).then_some(Self {
+            harness,
+            session: None,
+            model: Some(model),
+        })
+    }
+}
+
 /// Why a value is not something a write may record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Defect {

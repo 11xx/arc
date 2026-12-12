@@ -3186,7 +3186,7 @@ pub fn reduce_with_repository(
                     budget_raise_ids: budget_raise_ids.clone(),
                     id: patchset_id.clone(),
                     actor: ev.actor.clone(),
-                    model: ev.model.clone(),
+                    model: ev.recorder_model().map(str::to_owned),
                     harness: ev.harness.clone(),
                     session: ev.session.clone(),
                     session_link: ev.session_link.clone(),

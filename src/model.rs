@@ -734,6 +734,22 @@ impl Event {
         self.invocation_gated_ms = gated_ms;
     }
 
+    /// A sessionless worker declaration belongs to the subject. Only
+    /// separately recorded evidence can name the recorder's model.
+    pub(crate) fn recorder_model(&self) -> Option<&str> {
+        if self.model_provenance.model_source == Some(ModelSource::Flag)
+            && self
+                .on_behalf_of
+                .as_deref()
+                .and_then(crate::coordinate::ModelSubject::parse)
+                .is_some_and(|subject| subject.session.is_none())
+        {
+            self.model_provenance.recorder_model.as_deref()
+        } else {
+            self.model.as_deref()
+        }
+    }
+
     /// The model the session store observed where it contradicted the model
     /// this event records.
     pub fn observed_model(&self) -> Option<String> {
@@ -810,6 +826,9 @@ pub struct ModelAttribution {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelProvenance {
+    /// The recorder's own model when the ledger event declares a sessionless worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorder_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_source: Option<ModelSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
