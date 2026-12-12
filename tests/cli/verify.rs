@@ -10064,3 +10064,198 @@ fn baseline_probe_overlaid_compile_error_recorded_inconclusive_not_discriminatio
         "{show_text}"
     );
 }
+
+/// Git waits for the hook to return. Its first preparation therefore fences
+/// the nested writer between the gate completing and its evidence append.
+fn verification_hook(repo: &Repo, change: &str, action: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = repo.root.join(".git/hooks/reference-transaction");
+    fs::write(
+        &hook,
+        format!(
+            r#"#!/bin/bash
+set -eu
+[[ "$1" = prepared ]] || exit 0
+while read -r old new ref; do
+    [[ "$ref" = refs/arc/tree/{change}/* ]] || continue
+    for lock in repository-events {change}; do
+        if ! flock -n '.git/arc/locks/'"$lock".lock true; then
+            echo "$ref $lock" >> "$HOME/held"
+            exit 1
+        fi
+    done
+    echo "$ref" >> "$HOME/observed"
+    if mkdir "$HOME/entered" 2>/dev/null; then
+        arc='{binary}'
+        change='{change}'
+        {action}
+        touch "$HOME/finished"
+    fi
+done
+"#,
+            binary = arc_binary()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn pin_fixture() -> (Repo, String) {
+    let repo = Repo::new();
+    commit_two_gates(&repo, "true", "true");
+    let change = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "pinning",
+        "--no-worktree",
+    ])));
+    repo.commit(&repo.root, "feature", "one", "feat: original");
+    stdout(repo.arc(&repo.root).args(["snapshot", &change]));
+    (repo, change)
+}
+
+/// Claim: every verification ref hook runs outside both ledger locks and a
+/// new snapshot during preparation cannot acquire the older gate result.
+#[test]
+fn verification_pins_let_a_writer_supersede_the_snapshot() {
+    let (repo, change) = pin_fixture();
+    let tested = repo.head(&repo.root);
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "other", "--target", "master"]),
+    );
+    verification_hook(
+        &repo,
+        &change,
+        r#"
+        "$arc" hold other --reason concurrent
+        echo two > feature
+        git commit -am 'feat: successor'
+        "$arc" snapshot "$change" --solo
+    "#,
+    );
+    repo.arc(&repo.root)
+        .args(["verify", &change, "--gate", "alpha"])
+        .assert()
+        .success();
+    assert!(!repo.home.join("held").exists());
+    assert!(repo.home.join("finished").exists());
+    assert!(
+        fs::read_to_string(repo.home.join("observed"))
+            .unwrap()
+            .lines()
+            .count()
+            >= 4
+    );
+    let other = json_stdout(repo.arc(&repo.root).args(["show", "other", "--json"]));
+    assert_eq!(other["holds"].as_object().unwrap().len(), 1);
+    let events = raw_events(&repo, &change);
+    let result = events.last().unwrap();
+    assert_eq!(result["event_type"], "verification-recorded");
+    assert_eq!(result["revision"], tested);
+    assert_eq!(
+        result["tested_tree"],
+        git_out(&repo.root, &["rev-parse", &format!("{tested}^{{tree}}")])
+    );
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &change, "--json"]));
+    assert_eq!(status["latest_patchset"]["head"], repo.head(&repo.root));
+    assert_eq!(status["gates"][0]["green_at_head"], false);
+}
+
+/// Claim: closure cancels a verification preparing the same objects as a
+/// successful sibling. Only the sibling's pins and terminal event survive.
+#[test]
+fn verification_pin_rollback_preserves_a_competing_record() {
+    let (repo, change) = pin_fixture();
+    verification_hook(
+        &repo,
+        &change,
+        r#"
+        "$arc" verify "$change" --gate beta
+        "$arc" close "$change" --abandoned
+    "#,
+    );
+    repo.arc(&repo.root)
+        .args(["verify", &change, "--gate", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("not recorded: gate alpha: Pass"))
+        .stderr(predicates::str::contains("abandoned"));
+    assert!(!repo.home.join("held").exists());
+    assert!(repo.home.join("finished").exists());
+    let events = raw_events(&repo, &change);
+    let results = events
+        .iter()
+        .filter(|e| e["event_type"] == "verification-recorded")
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1);
+    let event = results[0];
+    assert_eq!(event["gate"], "beta");
+    let pins = stdout_lines(&repo.root, "refs/arc/tree/");
+    assert_eq!(pins.len(), 2, "{pins:?}");
+    for (name, field) in [
+        (
+            event["event_id"].as_str().unwrap().to_string(),
+            "tested_tree",
+        ),
+        (
+            format!("target-{}", event["target_revision"].as_str().unwrap()),
+            "target_revision",
+        ),
+    ] {
+        assert_eq!(
+            git_out(
+                &repo.root,
+                &["rev-parse", &format!("refs/arc/tree/{change}/{name}")]
+            ),
+            event[field]
+        );
+    }
+}
+
+/// Claim: a hook refusing both final names cannot strand published
+/// evidence. Its dirty tree and rewound destination survive collection.
+#[test]
+fn verification_pin_transfer_failure_retains_published_objects() {
+    use std::os::unix::fs::PermissionsExt;
+    let (repo, change) = pin_fixture();
+    let target = git_out(
+        &repo.root,
+        &[
+            "commit-tree",
+            "master^{tree}",
+            "-p",
+            "master",
+            "-m",
+            "test: destination",
+        ],
+    );
+    git(&repo.root, &["update-ref", "refs/heads/master", &target]);
+    fs::write(repo.root.join("dirty"), "untracked").unwrap();
+    let hook = repo.root.join(".git/hooks/reference-transaction");
+    fs::write(
+        &hook,
+        r#"#!/bin/bash
+[[ "$1" = prepared ]] || exit 0
+while read -r old new ref; do
+    [[ $ref != refs/arc/tree/* || $ref = */prepare-* ]] || exit 1
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    repo.arc(&repo.root)
+        .args(["verify", &change, "--gate", "alpha"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("could not transfer preparation pin").count(2));
+    let events = raw_events(&repo, &change);
+    let evidence = events.last().unwrap();
+    assert_eq!(evidence["target_revision"], target);
+    let tested = evidence["tested_tree"].as_str().unwrap();
+    git(&repo.root, &["update-ref", "refs/heads/master", "HEAD^"]);
+    git(&repo.root, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&repo.root, &["gc", "--prune=now", "--quiet"]);
+    assert_eq!(git_out(&repo.root, &["cat-file", "-t", tested]), "tree");
+    assert_eq!(git_out(&repo.root, &["cat-file", "-t", &target]), "commit");
+    assert_eq!(stdout_lines(&repo.root, "refs/arc/tree/").len(), 2);
+}

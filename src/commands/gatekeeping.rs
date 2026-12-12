@@ -5920,14 +5920,16 @@ fn append_verifications(
     completed: Vec<CompletedVerification>,
 ) -> Result<()> {
     let observed = completed.iter().map(observed_result).collect::<Vec<_>>();
-    let mut recorded = 0;
-    let appended = record_verifications(ctx, store, change_id, completed, &mut recorded);
-    if appended.is_err() {
-        for line in &observed[recorded..] {
+    let mut accounted = 0;
+    let appended = record_verifications(ctx, store, change_id, completed, &mut accounted);
+    if appended.is_err() && accounted < observed.len() {
+        for line in &observed[accounted..] {
             eprintln!("not recorded: {line}");
         }
+        appended.context("verification evidence was not recorded for the listed results; rerun those gates to record it")
+    } else {
+        appended
     }
-    appended.context("verification evidence was not recorded; rerun the gate to record it")
 }
 
 fn observed_result(item: &CompletedVerification) -> String {
@@ -5943,30 +5945,109 @@ fn observed_result(item: &CompletedVerification) -> String {
     format!("{subject}: {:?}{exit} at {}", item.result, item.revision)
 }
 
-fn record_verifications(
-    ctx: &Ctx,
-    store: &Store,
-    change_id: &str,
-    completed: Vec<CompletedVerification>,
-    recorded: &mut usize,
-) -> Result<()> {
-    // Gates are arbitrary external commands and may legitimately invoke arc.
-    // Acquire the append lock only after they return, then re-check closure.
-    let _transition = store.lock_transition(change_id)?;
-    let _repository_events = store.lock_repository_events()?;
-    let mut events = store.load_events(change_id)?;
-    let rewrites = store.rewrites()?;
-    let mut st = store.project_state(&events, &rewrites)?;
-    crate::replica::localize_change(&store.repository_id, &events, &mut st);
-    for item in completed {
-        let gate_label = item.gate.clone();
+/// An event ID is issued only at publication. Until then, each attempt
+/// owns a distinct ref, even when several gates tested the same object.
+struct VerificationPin {
+    name: String,
+    oid: String,
+    target: bool,
+}
+
+impl VerificationPin {
+    fn prepare(cwd: &Path, change: &str, oid: &str, target: bool) -> Result<Self> {
+        let kind = if target { "target" } else { "tree" };
+        let name = gitio::tree_retention_ref(
+            change,
+            &format!("prepare-{kind}-{}", crate::ids::new_identifier()),
+        );
+        gitio::git(cwd, &["update-ref", "--no-deref", &name, oid, ""])?;
+        Ok(Self {
+            name,
+            oid: oid.into(),
+            target,
+        })
+    }
+
+    fn discard(&self, cwd: &Path) {
+        if let Err(error) = gitio::git(
+            cwd,
+            &["update-ref", "--no-deref", "-d", &self.name, &self.oid],
+        ) {
+            eprintln!(
+                "warning: could not remove preparation pin {}: {error:#}",
+                self.name
+            );
+        }
+    }
+
+    /// Creation and withdrawal form one Git transaction. A rejected handoff
+    /// leaves the preparation ref holding the published evidence. A sibling
+    /// may already have installed the same destination pin.
+    fn publish(&self, cwd: &Path, event: &Event) -> Option<String> {
+        let name = if self.target {
+            gitio::target_retention_ref(&event.change_id, &self.oid)
+        } else {
+            gitio::tree_retention_ref(&event.change_id, &event.event_id)
+        };
+        let already_held = || {
+            self.target
+                && gitio::list_refs(cwd, &name).is_ok_and(|refs| {
+                    refs.iter()
+                        .any(|(reference, oid)| reference == &name && oid == &self.oid)
+                })
+        };
+        if already_held() {
+            self.discard(cwd);
+            return None;
+        }
+        let absent = gitio::absent_oid(&self.oid);
+        let moves = [
+            gitio::RefUpdate {
+                name: name.clone(),
+                old: absent.clone(),
+                new: self.oid.clone(),
+            },
+            gitio::RefUpdate {
+                name: self.name.clone(),
+                old: self.oid.clone(),
+                new: absent,
+            },
+        ];
+        match gitio::update_refs(cwd, &moves) {
+            Ok(()) => Some(name),
+            Err(error) => {
+                if already_held() {
+                    self.discard(cwd);
+                } else {
+                    eprintln!("warning: could not transfer preparation pin {} to {name} for {}: {error:#}", self.name, self.oid);
+                }
+                None
+            }
+        }
+    }
+}
+
+enum VerificationPublication {
+    Pending,
+    Published,
+    Unconfirmed,
+}
+
+struct VerificationRecord {
+    publication: VerificationPublication,
+    event: crate::store::LocalEvent,
+    pins: Vec<VerificationPin>,
+    budget_marker: String,
+}
+
+impl VerificationRecord {
+    fn draft(
+        ctx: &Ctx,
+        store: &Store,
+        change_id: &str,
+        item: CompletedVerification,
+    ) -> Result<Self> {
         let result = item.result;
-        let revision = item.revision.clone();
-        let attested = item.attested;
-        let inconclusive_reason = item
-            .probe
-            .as_ref()
-            .and_then(|probe| probe.inconclusive_reason.clone());
         let budget_applies_to_outcome = !item.timed_out
             && match &item.probe {
                 Some(probe) if probe.phase == ProbePhase::Baseline => result == VerifyResult::Fail,
@@ -5994,52 +6075,7 @@ fn record_verifications(
             }
             _ => String::new(),
         };
-        let captured_tree = item.tested_tree.clone();
-        let captured_target = item.target_revision.clone();
-        if let Some(budget) = item.timing.budget_at_run.as_ref().and_then(|b| b.budget_ms) {
-            let mut recent = std::iter::once(item.timing.run_ms)
-                .chain(
-                    st.verifications
-                        .iter()
-                        .rev()
-                        .filter(|e| {
-                            e.gate == item.gate
-                                && e.probe.as_ref().map(|p| (&p.name, p.phase))
-                                    == item.probe.as_ref().map(|p| (&p.name, p.phase))
-                                && e.delta.is_none()
-                                && !e.attested
-                                && e.result != VerifyResult::NotAdmitted
-                                && e.command == item.command
-                                && e.timeout_seconds == item.timeout_seconds
-                                && e.environment.as_ref().map(|e| &e.identity)
-                                    == item.environment_identity.as_ref()
-                        })
-                        .map(|e| e.timing.run_ms),
-                )
-                .flatten()
-                .take(20)
-                .collect::<Vec<_>>();
-            recent.sort_unstable();
-            if let Some(median) = recent.get(recent.len().saturating_sub(1) / 2) {
-                if u128::from(*median) * 100 > u128::from(budget) * 80 {
-                    let subject = match (&item.gate, &item.probe) {
-                        (Some(gate), _) => format!("gate {gate}"),
-                        (None, Some(probe)) => format!("probe {}", probe.name),
-                        (None, None) => "gate command".to_string(),
-                    };
-                    eprintln!(
-                        "{subject}: recent command median {} exceeds 80% of budget {}",
-                        crate::gate_budget::duration(*median),
-                        crate::gate_budget::duration(budget)
-                    );
-                }
-            }
-        }
-        let falsification_inferred = (item.result == VerifyResult::Pass && item.probe.is_none())
-            .then(|| {
-                state::infer_falsification(&st.verifications, item.gate.as_deref(), &item.command)
-            })
-            .flatten();
+        let tree = gitio::commit_tree(&ctx.cwd, &item.revision).ok();
         let payload = Payload::VerificationRecorded {
             declaration: item.declaration,
             run_id: item.run_id,
@@ -6066,148 +6102,164 @@ fn record_verifications(
                 }),
             note: item.note,
             falsification: item.falsification,
-            falsification_inferred,
+            falsification_inferred: None,
             // The content the gate holds for, written beside the revision
             // carrying it so the record still says what was evaluated once
             // that commit is unreachable. Unknown rather than guessed where
             // the revision does not resolve here, which is any attested run
             // naming a revision this repository does not have.
-            tree: gitio::commit_tree(&ctx.cwd, &revision).ok(),
+            tree,
             against_target: item.against_target,
-            // Set below, once the target commit is pinned.
-            target_revision: None,
+            target_revision: item.target_revision,
             landing: item.landing,
-            // Set below, once the tree is pinned.
-            tested_tree: None,
+            tested_tree: item.tested_tree,
             worktree_dirty: item.worktree_dirty,
             worktree_dirty_tracked: item.worktree_dirty_tracked,
             worktree_dirty_untracked: item.worktree_dirty_untracked,
             tree_moved: item.tree_moved,
         };
-        // Whether this event may be appended at all is settled before any ref
-        // is written, so a refusal — the gate closed the change while it ran —
-        // leaves no pin behind for an event that never existed.
-        ensure_append_allowed(&st, &payload)?;
-        let mut ev = ctx.event(store, change_id, payload)?;
-        let mut candidate = events.clone();
-        candidate.push(ev.preview_after(&candidate)?);
-        store
-            .project_state(&candidate, &rewrites)
-            .context("verification would make the change unreadable; nothing was written")?;
-        // A recorded `tested_tree` promises the tree is still there, so the
-        // claim is made only once the pin holding it exists. A run whose tree
-        // cannot be pinned is recorded without one rather than pointing at
-        // something collectable.
-        if let Some(tree) = &captured_tree {
-            let name = gitio::tree_retention_ref(change_id, tree);
-            match gitio::update_ref(&ctx.cwd, &name, tree) {
-                Ok(()) => {
-                    if let Payload::VerificationRecorded { tested_tree, .. } = &mut ev.payload {
-                        *tested_tree = Some(tree.clone());
-                    }
-                }
+        Ok(Self {
+            publication: VerificationPublication::Pending,
+            event: ctx.event(store, change_id, payload)?,
+            pins: Vec::new(),
+            budget_marker,
+        })
+    }
+
+    fn prepare(&mut self, cwd: &Path) {
+        let event = &mut *self.event;
+        let Payload::VerificationRecorded {
+            tested_tree,
+            target_revision,
+            worktree_dirty,
+            timing,
+            ..
+        } = &mut event.payload
+        else {
+            unreachable!()
+        };
+        if let Some(tree) = tested_tree {
+            match VerificationPin::prepare(cwd, &event.change_id, tree, false) {
+                Ok(pin) => self.pins.push(pin),
                 Err(error) => {
-                    if let Payload::VerificationRecorded {
-                        tested_tree,
-                        worktree_dirty,
-                        timing,
-                        ..
-                    } = &mut ev.payload
-                    {
-                        // Without the pin, the local tree is unknown even if
-                        // the boundary comparison found it clean.
-                        *tested_tree = None;
-                        *worktree_dirty = None;
-                        if let Some(tree) = &mut timing.work_tree {
-                            tree.clean = false;
-                        }
+                    eprintln!("warning: could not keep tree {tree} reachable ({error:#}); recording this run without local provenance");
+                    *tested_tree = None;
+                    *worktree_dirty = None;
+                    if let Some(tree) = &mut timing.work_tree {
+                        tree.clean = false;
                     }
-                    eprintln!(
-                        "warning: could not keep tree {tree} reachable ({error:#}); recording this \
-                         run without local provenance"
-                    )
                 }
             }
         }
-        // A recorded `target_revision` becomes a cited target-commit object in
-        // exported bundles, so record it only once a verification pin keeps
-        // the commit reachable across target rewinds and Git garbage
-        // collection.
-        let mut created_target_pin: Option<(String, String)> = None;
-        if let Some(target) = &captured_target {
-            let name = gitio::target_retention_ref(change_id, target);
-            let existed = gitio::ref_value(&ctx.cwd, &name).ok().flatten().is_some();
-            match gitio::update_ref(&ctx.cwd, &name, target) {
-                Ok(()) => {
-                    if !existed {
-                        created_target_pin = Some((name, target.clone()));
-                    }
-                    if let Payload::VerificationRecorded {
-                        target_revision, ..
-                    } = &mut ev.payload
-                    {
-                        *target_revision = Some(target.clone());
-                    }
-                }
+        if let Some(target) = target_revision {
+            match VerificationPin::prepare(cwd, &event.change_id, target, true) {
+                Ok(pin) => self.pins.push(pin),
                 Err(error) => {
+                    eprintln!("warning: could not keep verification destination {target} reachable ({error:#}); recording this run without destination provenance");
+                    *target_revision = None;
+                }
+            }
+        }
+    }
+
+    fn append(&mut self, store: &Store) -> Result<()> {
+        if let Err(error) = store.append_local_event(&mut self.event) {
+            let publication = store.publication_after_failed_append(&self.event);
+            if publication == "absent" {
+                return Err(error);
+            }
+            self.publication = VerificationPublication::Unconfirmed;
+            let id = &self.event.event_id;
+            return Err(error).context(format!(
+                "verification event {id} publication {publication}. Inspect arc show before retrying"
+            ));
+        }
+        self.publication = VerificationPublication::Published;
+        Ok(())
+    }
+
+    fn report(&self, ctx: &Ctx, st: &ChangeState) {
+        let Payload::VerificationRecorded {
+            gate,
+            probe,
+            attested,
+            result,
+            revision,
+            exit_code,
+            timing,
+            command,
+            timeout_seconds,
+            environment,
+            ..
+        } = &self.event.payload
+        else {
+            unreachable!()
+        };
+        if let Some(budget) = timing.budget_at_run.as_ref().and_then(|b| b.budget_ms) {
+            let mut recent = std::iter::once(timing.run_ms)
+                .chain(
+                    st.verifications
+                        .iter()
+                        .rev()
+                        .filter(|e| {
+                            e.gate == *gate
+                                && e.probe.as_ref().map(|p| (&p.name, p.phase))
+                                    == probe.as_ref().map(|p| (&p.name, p.phase))
+                                && e.delta.is_none()
+                                && !e.attested
+                                && e.result != VerifyResult::NotAdmitted
+                                && e.command == *command
+                                && e.timeout_seconds == *timeout_seconds
+                                && e.environment.as_ref().map(|e| &e.identity)
+                                    == environment.as_ref().map(|e| &e.identity)
+                        })
+                        .map(|e| e.timing.run_ms),
+                )
+                .flatten()
+                .take(20)
+                .collect::<Vec<_>>();
+            recent.sort_unstable();
+            if let Some(median) = recent.get(recent.len().saturating_sub(1) / 2) {
+                if u128::from(*median) * 100 > u128::from(budget) * 80 {
+                    let subject = match (gate, probe) {
+                        (Some(gate), _) => format!("gate {gate}"),
+                        (None, Some(probe)) => format!("probe {}", probe.name),
+                        (None, None) => "gate command".to_string(),
+                    };
                     eprintln!(
-                        "warning: could not keep verification destination {target} reachable \
-                         ({error:#}); recording this run without destination provenance"
+                        "{subject}: recent command median {} exceeds 80% of budget {}",
+                        crate::gate_budget::duration(*median),
+                        crate::gate_budget::duration(budget)
                     );
                 }
             }
         }
-        if let Err(error) = store.append_local_event(&mut ev) {
-            if let Some((name, target)) = created_target_pin {
-                let _ = gitio::git(&ctx.cwd, &["update-ref", "-d", &name, &target]);
-            }
-            return Err(error);
-        }
-        *recorded += 1;
-        if let Payload::VerificationRecorded {
-            tested_tree: Some(tree),
-            ..
-        } = &ev.payload
-        {
-            let name = gitio::tree_retention_ref(change_id, &ev.event_id);
-            match gitio::update_ref(&ctx.cwd, &name, tree) {
-                Ok(()) => {
-                    let prepared = gitio::tree_retention_ref(change_id, tree);
-                    if let Err(error) = gitio::git(&ctx.cwd, &["update-ref", "-d", &prepared, tree])
-                    {
-                        eprintln!(
-                            "warning: could not remove preparation pin {prepared}: {error:#}"
-                        );
-                    }
-                }
-                Err(error) => {
-                    eprintln!("warning: tree {tree} remains held by its preparation pin: {error:#}")
-                }
-            }
-        }
-        events.push(ev.clone());
-        if let Some(gate) = gate_label {
+        let budget_marker = &self.budget_marker;
+        let inconclusive_reason = probe
+            .as_ref()
+            .and_then(|probe| probe.inconclusive_reason.as_deref());
+        if let Some(gate) = gate {
             let declared_by = ctx
-                .declarations(&st)
+                .declarations(st)
                 .ok()
                 .and_then(|declarations| {
                     declarations
                         .gates
                         .gates
-                        .get(&gate)
+                        .get(gate)
                         .map(|item| item.declared_by.join(", "))
                 })
                 .filter(|sources| !sources.is_empty())
                 .unwrap_or_else(|| "declaration source unavailable".to_string());
             println!("gate: {gate} (declared by {declared_by})");
         }
-        let marker = if attested { " (attested)" } else { "" };
-        if let Some(reason) = inconclusive_reason.as_deref() {
+        let marker = if *attested { " (attested)" } else { "" };
+        if let Some(reason) = inconclusive_reason {
             println!("verification: Inconclusive ({reason}){marker}{budget_marker} at {revision}");
         } else {
             println!("verification: {result:?}{marker}{budget_marker} at {revision}");
-            if result == VerifyResult::NotAdmitted {
-                if item.exit_code.is_none() && !attested {
+            if *result == VerifyResult::NotAdmitted {
+                if exit_code.is_none() && !*attested {
                     println!("not admitted: exclusive admission expired before any check ran; rerun the gate");
                 } else {
                     println!(
@@ -6218,7 +6270,131 @@ fn record_verifications(
                 }
             }
         }
-        println!("event: {}", ev.event_id);
+        println!("event: {}", self.event.event_id);
+    }
+}
+
+/// Replay before touching refs, then repeat from a fresh read under the
+/// publication locks. A hook can close the change, add evidence, or change
+/// the admitted rewrite history. Only the second replay authorizes append.
+fn replay_verifications(
+    store: &Store,
+    change_id: &str,
+    records: &mut [VerificationRecord],
+) -> Result<ChangeState> {
+    let read = store.read()?;
+    let mut events = read.events(change_id)?;
+    let mut st = read.project(&events)?;
+    crate::replica::localize_change(&store.repository_id, &events, &mut st);
+    for record in records {
+        let event = &mut record.event;
+        ensure_append_allowed(&st, &event.payload)?;
+        if let Payload::VerificationRecorded {
+            result: VerifyResult::Pass,
+            probe: None,
+            gate,
+            command,
+            falsification_inferred,
+            ..
+        } = &mut event.payload
+        {
+            *falsification_inferred =
+                state::infer_falsification(&st.verifications, gate.as_deref(), command);
+        }
+        events.push(event.preview_after(&events)?);
+    }
+    read.project(&events)
+        .context("verification would make the change unreadable; nothing was written")?;
+    Ok(st)
+}
+
+fn record_verifications(
+    ctx: &Ctx,
+    store: &Store,
+    change_id: &str,
+    completed: Vec<CompletedVerification>,
+    accounted: &mut usize,
+) -> Result<()> {
+    let mut records = completed
+        .into_iter()
+        .map(|item| VerificationRecord::draft(ctx, store, change_id, item))
+        .collect::<Result<Vec<_>>>()?;
+    let mut state = replay_verifications(store, change_id, &mut records)?;
+    for record in &mut records {
+        record.prepare(&ctx.cwd);
+    }
+
+    let append = (|| -> Result<()> {
+        let _transition = store.lock_transition(change_id)?;
+        let _repository_events = store.lock_repository_events()?;
+        state = replay_verifications(store, change_id, &mut records)?;
+        for record in &mut records {
+            record.append(store)?;
+        }
+        Ok(())
+    })();
+
+    finish_verification_pins(&ctx.cwd, store, change_id, &records);
+    for record in &records {
+        match record.publication {
+            VerificationPublication::Pending => break,
+            VerificationPublication::Published => record.report(ctx, &state),
+            VerificationPublication::Unconfirmed => {}
+        }
+        *accounted += 1;
+    }
+    append
+}
+
+fn finish_verification_pins(
+    cwd: &Path,
+    store: &Store,
+    change_id: &str,
+    records: &[VerificationRecord],
+) {
+    let mut installed = Vec::new();
+    for record in records {
+        for pin in &record.pins {
+            match record.publication {
+                VerificationPublication::Pending => pin.discard(cwd),
+                VerificationPublication::Published => {
+                    if let Some(name) = pin.publish(cwd, &record.event) {
+                        installed.push((name, pin.oid.as_str()));
+                    }
+                }
+                // An unreadable publication can still cite these objects.
+                VerificationPublication::Unconfirmed => {}
+            }
+        }
+    }
+    if !installed.is_empty() {
+        if let Err(error) = release_integrated_pins(cwd, store, change_id, installed) {
+            eprintln!("warning: could not check verification pins after publication: {error:#}");
+        }
+    }
+}
+
+/// Integration may have enumerated the preparation refs before the handoff.
+/// A closure after this read sees the final names in its own cleanup.
+fn release_integrated_pins(
+    cwd: &Path,
+    store: &Store,
+    change_id: &str,
+    installed: Vec<(String, &str)>,
+) -> Result<()> {
+    let Some(commit) = store
+        .state(change_id)?
+        .closure
+        .filter(|closure| closure.outcome == Closure::Integrated)
+        .and_then(|closure| closure.integrated_commit)
+    else {
+        return Ok(());
+    };
+    let reachable = gitio::reachable_objects(cwd, &commit)?;
+    for (name, oid) in installed {
+        if reachable.contains(oid) {
+            gitio::git(cwd, &["update-ref", "--no-deref", "-d", &name, oid])?;
+        }
     }
     Ok(())
 }
@@ -10140,6 +10316,68 @@ fn shipped_commit(st: &state::ChangeState) -> Result<String> {
             st.change_id
         )
     })
+}
+
+#[cfg(test)]
+mod verification_pin_tests {
+    use super::*;
+    use crate::store::{fail_directory_sync, LocalEvent};
+
+    /// A visible event survives a directory sync error with both objects
+    /// pinned. Unwritten siblings in the batch relinquish only their own refs.
+    #[test]
+    fn uncertain_publication_keeps_its_pins_without_leaking_the_rest_of_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        gitio::git(cwd, &["init", "-q", "-b", "master"]).unwrap();
+        gitio::git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "--allow-empty",
+                "-m",
+                "test: fixture",
+            ],
+        )
+        .unwrap();
+        let head = gitio::head(cwd).unwrap();
+        let tree = gitio::commit_tree(cwd, &head).unwrap();
+        let store = Store::for_tests(&cwd.join("store"));
+        let mut batch = ["first", "second"].map(|command| {
+            let value = serde_json::json!({
+                "schema_version": 1, "event_id": "", "repository_id": "repo",
+                "change_id": "change", "actor": "tester", "created_at": chrono::Utc::now(),
+                "event_type": "verification-recorded", "revision": head, "command": command,
+                "result": "pass", "hostname": "fixture", "tested_tree": tree, "target_revision": head
+            });
+            let mut record = VerificationRecord {
+                event: LocalEvent::draft(serde_json::from_value(value).unwrap()),
+                pins: Vec::new(),
+                budget_marker: String::new(),
+                publication: VerificationPublication::Pending,
+            };
+            record.prepare(cwd);
+            assert_eq!(record.pins.len(), 2);
+            record
+        });
+        fail_directory_sync(true);
+        let appended = batch[0].append(&store);
+        fail_directory_sync(false);
+        let error = format!("{:#}", appended.unwrap_err());
+        assert!(error.contains("visible-unconfirmed"), "{error}");
+        assert!(store.event_is_published(&batch[0].event).unwrap());
+        finish_verification_pins(cwd, &store, "change", &batch);
+        let refs = gitio::list_refs(cwd, &gitio::tree_retention_prefix("change")).unwrap();
+        assert_eq!(refs.len(), 2);
+        for pin in &batch[0].pins {
+            assert!(refs.contains(&(pin.name.clone(), pin.oid.clone())));
+        }
+    }
 }
 
 #[cfg(test)]

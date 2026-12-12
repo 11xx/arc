@@ -5614,8 +5614,17 @@ RULES THAT CHANGE WHAT YOU DO
     an eventual successor, are refused. Withdrawn maps supply no proof: a
     reference only a withdrawn map carried is set aside and reported, and
     re-recording the actual map with `arc history rewrite` recovers it.
-    Verification replays its candidate event before appending or pinning
-    its tree, refusing evidence that would make the change unreadable.
+    Verification replays its candidate evidence before preparing pins and
+    again under the change and repository events locks before appending.
+    Git resolves the tested revision and pins the tree and destination
+    outside those locks. A change closed during preparation refuses the
+    append. Each result names the tested revision even if another snapshot
+    arrived during preparation.
+    Each attempt prepares its own refs. A failed tree pin leaves local
+    provenance unknown. A failed destination pin omits the destination.
+    After publication, a failed ref transfer leaves the preparation pin
+    holding the evidence. An uncertain publication keeps its pins and
+    reports the event ID for inspection with `arc show` before retrying.
     A passing gate row is `discriminating` when any passing evidence for that
     gate at the counted tree (or revision when the tree is unresolved) names
     a falsification. A later pass without one does not retract it.

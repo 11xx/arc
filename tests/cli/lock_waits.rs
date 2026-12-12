@@ -224,6 +224,7 @@ fn unrecorded_verification_evidence_is_reported_and_not_green() {
         "the observed result was lost: {stderr}"
     );
     assert!(!check_green_at_head(&repo, &wt));
+    assert!(git_out(&repo.root, &["for-each-ref", "refs/arc/tree/"]).is_empty());
 }
 
 /// Claim: a journal write waits for a sibling's journal events lock.
