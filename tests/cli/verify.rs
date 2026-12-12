@@ -9886,6 +9886,24 @@ fn baseline_probe_zero_tests_recorded_inconclusive_and_blocks_check() {
     );
     assert!(base_stdout.contains("--probe-overlay"), "{base_stdout}");
 
+    stdout(repo.arc(&repo.root).args([
+        "progress", "start", "empty", "--title", "Empty", "--item", "Run",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "empty", "i1", &change_id]),
+    );
+    let doc =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["progress", "empty", "--settlement", "--json"]),
+        );
+    let observation = &doc["changes"][0]["observations"][0];
+    assert_eq!(observation["cases"]["started"], 0);
+    assert_eq!(observation["command_started"], true);
+    assert_eq!(observation["result"], "not-admitted");
+    assert_eq!(observation["probe"]["inconclusive_reason"], "zero-tests");
+
     // Pass at head and approve review so only the inconclusive baseline blocks check.
     stdout(
         repo.arc(&repo.root)

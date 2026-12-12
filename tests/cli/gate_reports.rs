@@ -2253,3 +2253,77 @@ fn compare_checks_keeps_parent_gaps_and_explicit_interruptions() {
     assert_eq!(report["checks"]["reasons"], report["pairs"][0]["reasons"]);
     assert_eq!(report["checks"]["pairs"][0]["outcome"], "unresolved");
 }
+
+/// A completed worker, a timed out command, a queue refusal and an
+/// incomplete selection are four different facts. No outcome fills a gap.
+#[test]
+fn settlement_keeps_worker_outcomes_apart_from_admission_and_cases() {
+    let repo = declared("true");
+    let (id, wt, _) = change_with_patchset(&repo, "worker");
+    let arc = |args: &[&str]| stdout(repo.arc(&repo.root).args(args));
+    arc(&[
+        "progress", "start", "scope", "--title", "Scope", "--item", "Gate",
+    ]);
+    arc(&["progress", "link", "scope", "i1", &id]);
+    let dispatch = arc(&[
+        "run",
+        "dispatch",
+        "--route",
+        "worker",
+        "--worktree",
+        wt.to_str().unwrap(),
+        "--change",
+        &id,
+    ]);
+    let handle = dispatch
+        .lines()
+        .find_map(|s| s.strip_prefix("event: "))
+        .unwrap();
+    arc(&["run", "end", handle, "--outcome", "completed"]);
+    stdout(repo.arc(&wt).args(["verify", "--all"]));
+    rewrite_event(&repo, &id, "verification-recorded", |v| {
+        v["check_timings"] =
+            json!({"checks":[{"name":"one","ms":1,"failed":false}],"dropped":205,"error":null});
+        v["admission_ms"] = json!(3060000);
+        v["wait_ms"] = json!(3000000);
+    });
+    copy_event(&repo, &id, "verification-recorded", |v| {
+        v["run_id"] = Value::Null;
+        v["result"] = json!("fail");
+        v["timed_out"] = json!(true);
+        v["exit_code"] = Value::Null;
+    });
+    copy_event(&repo, &id, "verification-recorded", |v| {
+        v["result"] = json!("not-admitted");
+        v["timed_out"] = json!(false);
+        v["run_ms"] = Value::Null;
+        v["check_timings"] = Value::Null;
+    });
+    copy_event(&repo, &id, "verification-run-started", |_| {});
+    let before = tree_bytes(&repo.root.join(".git"));
+    let doc =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["progress", "scope", "--settlement", "--json"]),
+        );
+    let change = &doc["changes"][0];
+    assert_eq!(
+        change["worker_reports"][0]["ending"]["outcome"], "completed",
+        "{doc}"
+    );
+    let obs = &change["observations"];
+    assert_eq!(obs[0]["timing"]["admission_ms"], 3060000);
+    assert_eq!(obs[0]["timing"]["wait_ms"], 3000000);
+    assert_eq!(obs[0]["cases"]["timings"]["dropped"], 205);
+    assert!(obs[0]["cases"]["required"].is_null());
+    assert_eq!(obs[1]["timed_out"], true);
+    assert_eq!(obs[1]["command_started"], true);
+    assert_eq!(obs[2]["admitted"], false);
+    assert_eq!(obs[2]["command_started"], false);
+    assert!(obs[2]["timing"]["run_ms"].is_null());
+    assert_eq!(change["runs"][1]["missing_gates"], json!(["unit"]));
+    assert_eq!(change["runs"][1]["selection_complete"], false);
+    assert_eq!(change["gate_basis"]["status"], "not-integrated");
+    assert_eq!(doc["items"][0]["proof"]["status"], "missing");
+    assert_eq!(before, tree_bytes(&repo.root.join(".git")));
+}

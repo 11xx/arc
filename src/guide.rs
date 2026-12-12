@@ -8053,8 +8053,51 @@ SETTLEMENT
   the progress count even when its destination is unavailable. A done item
   can still have an open filing. Retirement and milestone closure describe
   history. Coverage judgment stays missing even for an empty scope or a
-  complete progress bar. The read makes no claim of proof, deployment or
-  authority to conclude and changes no state.
+  complete progress bar. The report changes no state and establishes neither
+  deployment nor authority to conclude.
+
+  Read each item's current `standing` and `proof_required` separately from
+  its `proof`. A resolution citation may document a non-code outcome.
+  `proved` concerns a named probe on the shipped source patchset only.
+  Follow the item's probe names into its linked change, then the baseline and
+  final event IDs into `observations`. A sibling needs its own binding to
+  the same or another probe. A different journal or imported brief cannot
+  establish that binding by matching names. Missing proof includes absent
+  bindings, missing phases and negative results. Indeterminate proof leaves
+  a required input uncertain. Neither changes the progress denominator.
+
+  The latest exact phases on the bound brief before closure must distinguish
+  a failing base from a passing head. `recorded_pair` describes those results.
+  Inspect inconclusive reasons, overlays, attestations and tested trees.
+  `live_bounds_satisfied` checks the effective probe budget and timeout at
+  read time. Historical item enforcement is unknown. The result describes
+  neither semantic coverage nor a separate execution on a replayed tree.
+
+  Compare the candidate or shipped patchset with `integration`. An inferred
+  legacy source cannot establish proof. A guarded merge, assertion and
+  unclassified legacy closure carry different evidence. The member owns
+  `range_base` through `integrated_commit` (base excluded). A landing also
+  identifies the completion and its whole target tree. Recorded coordinates
+  stay separate from the rewrite projection. `reachable` tests ancestry of
+  the projected member on the current target. A missing object or target can
+  leave this unknown. Provisional deliveries retain their own dispositions.
+
+  `gate_basis` cites only the receipts the authorization counted. An empty
+  basis required no gates. An unrecorded basis says nothing about checks.
+  A lower member may cite an exact receipt on the landing's top change.
+  `runs` describe selected gates. A missing terminal leaves execution
+  unknown. A complete selection need not include every required check.
+  Reuse points back to earlier evidence. Bypass records a judgment.
+  Attestation reports another runner's result. After-integration observations
+  and references set aside by withdrawn mappings cannot revise the basis.
+
+  Read admission separately from local command start, exit, timeout and
+  result. A command can decline admission after starting. `admission_ms`
+  is the admission limit. `wait_ms`, `prepare_ms` and `run_ms` measure
+  waiting, preparation and command execution separately. Missing timing
+  or case counts stay unknown. Advisory check timings may cover a subset.
+  A zero-test probe records zero even if its command ran. Worker outcomes
+  and claims establish no verification. The reader runs no checks.
 
 MILESTONES
   `arc milestone` composes local and cross-project `arc progress` series into a

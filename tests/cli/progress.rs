@@ -1516,6 +1516,13 @@ fn a_link_into_another_project_follows_that_ledger() {
         &["link", "cross", "i1", &format!("other::{change}")],
     );
     assert_eq!(linked.trim(), format!("linked i1 to other::{change}"));
+    let settlement = || {
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["progress", &file, "--settlement", "--json"]),
+        )
+    };
+    assert_eq!(settlement()["items"][0]["proof"]["reason"], "foreign item");
     let dir = journal_dir(&repo, &repo.root);
     let writes = item_events(&dir);
     let row = stage(&repo, &file, "i1");
@@ -1564,7 +1571,9 @@ fn a_link_into_another_project_follows_that_ledger() {
         "a progress write moved the stage"
     );
 
+    assert_eq!(settlement()["items"][0]["proof"]["status"], "indeterminate");
     fs::remove_dir_all(journal_dir(&repo, &other)).unwrap();
+    assert_eq!(settlement()["partial"], true);
     let row = stage(&repo, &file, "i1");
     assert_eq!(row["stage"], "unknown", "{row}");
     assert_eq!(row["project_slug"], slug.as_str());
@@ -4242,6 +4251,15 @@ fn progress_invalidates_integrated_probe_proof_when_live_policy_tightens_timeout
     assert_eq!(before_item["stage"], "integrated");
     assert_eq!(before_item["proved"], true);
     assert_eq!(before_item["proved_by"], serde_json::json!(["marker"]));
+    let settlement = || {
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["progress", &req, "--settlement", "--json"]),
+        )
+    };
+    let initial = settlement();
+    assert_eq!(initial["items"][0]["proof"]["status"], "proved");
+    assert_eq!(initial["changes"][0]["gate_basis"]["status"], "empty");
 
     // Tighten live operator probe timeout below the recorded baseline duration.
     let operator_policy = repo.root.join(".git/arc/operator-policy.toml");
@@ -4257,6 +4275,15 @@ fn progress_invalidates_integrated_probe_proof_when_live_policy_tightens_timeout
     assert_eq!(timeout_item["stage"], "integrated");
     assert!(timeout_item.get("proved").is_none(), "{timeout_item}");
     assert!(timeout_item.get("proved_by").is_none(), "{timeout_item}");
+    let tightened = settlement();
+    let probe = &tightened["changes"][0]["probes"][0];
+    assert_eq!(probe["recorded_pair"], true);
+    assert_eq!(probe["live_bounds_satisfied"], false);
+    assert_eq!(tightened["items"][0]["proof"]["status"], "missing");
+    assert_eq!(
+        tightened["changes"][0]["gate_basis"],
+        initial["changes"][0]["gate_basis"]
+    );
     let timeout_text = progress(&repo, &repo.root, &[&req]);
     assert!(!timeout_text.contains("proved by marker"), "{timeout_text}");
 
@@ -5001,6 +5028,11 @@ fn settlement_keeps_intent_separate_from_disposition() {
     assert_eq!(doc["items"][0]["source"]["consumed"], false);
     assert_eq!(doc["items"][0]["resolved_by"]["target"], by);
     assert_eq!(
+        doc["items"][0]["proof"]["reason"],
+        "resolution citation only"
+    );
+    assert!(doc["changes"][0].get("integration").is_none());
+    assert_eq!(
         doc["items"][1]["split_into"],
         serde_json::json!(["i4", "i5"])
     );
@@ -5087,4 +5119,175 @@ fn settlement_requires_one_root_and_bounds_cycles() {
     assert_eq!(doc["items"].as_array().unwrap().len(), 2);
     assert_eq!(doc["series"].as_array().unwrap().len(), 1);
     assert_eq!(doc["unknowns"][0]["reason"], "dependency cycle");
+}
+
+/// A replay can change a member's parent and tree. The source probe belongs
+/// to one item, the composed gate to the landing and a later failure to neither.
+#[test]
+fn settlement_separates_shipped_source_from_landing_and_later_receipts() {
+    let repo = Repo::new();
+    let root = &repo.root;
+    repo.redeclare_gates("[gates.unit]\ncommand='test -f marker || test -f first'\n");
+    let file = start(
+        &repo,
+        root,
+        "ship",
+        &["Covered", "Uncovered", "Earlier member"],
+    );
+    let arc = |args: &[&str]| stdout(repo.arc(root).args(args));
+    let ms = arc(&["milestone", "start", "release", "--title", "Release"]);
+    arc(&["milestone", "track", "add", ms.trim(), &file]);
+    let first = opened_change_id(&arc(&[
+        "begin",
+        "earlier",
+        "--item",
+        "ship:i3",
+        "--no-worktree",
+    ]));
+    repo.commit(root, "first", "1", "feat: earlier");
+    arc(&["snapshot", &first]);
+    git(root, &["switch", "master"]);
+    let id = opened_change_id(&arc(&[
+        "begin",
+        "shared",
+        "--item",
+        "ship:i1",
+        "--item",
+        "ship:i2",
+        "--no-worktree",
+    ]));
+    arc(&[
+        "brief",
+        &id,
+        "--body",
+        "Exercise marker",
+        "--probe",
+        "marker=test -f marker",
+        "--for",
+        "marker=ship:i1",
+    ]);
+    arc(&[
+        "verify",
+        &id,
+        "--probe",
+        "marker",
+        "--probe-phase",
+        "baseline",
+    ]);
+    repo.commit(root, "marker", "2", "feat: shared");
+    arc(&["snapshot", &id]);
+    arc(&["verify", &id, "--probe", "marker"]);
+    for _ in 0..2 {
+        arc(&["verify", &id, "--all"]);
+    }
+    arc(&["land", &first, &id, "--debt", "unreviewed members"]);
+    let tip = git_out(root, &["rev-parse", "master"]);
+    repo.arc(root)
+        .args([
+            "verify",
+            &id,
+            "--gate",
+            "unit",
+            "--attest",
+            "--after-integration",
+            "--result",
+            "fail",
+            "--tested-revision",
+            &tip,
+            "--execution-host",
+            "ci",
+            "--runner",
+            "late",
+        ])
+        .assert()
+        .code(1);
+    arc(&["progress", "proof", &file, "required"]);
+    let history = json_stdout(repo.arc(root).args(["show", &id, "--json"]));
+    let before = report(&repo, root, &[&file]);
+    let count = event_count(&repo, &id);
+    let args = ["progress", &file, "--settlement", "--json"];
+    let read = || json_stdout(repo.arc(root).args(args));
+    let doc = read();
+    let other =
+        json_stdout(
+            repo.arc(root)
+                .args(["milestone", ms.trim(), "--settlement", "--json"]),
+        );
+    for field in ["changes", "items", "unknowns"] {
+        assert_eq!(doc[field], other[field]);
+    }
+    assert_eq!(doc["partial"], false, "{doc}");
+    assert_eq!(doc["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["items"][0]["proof"]["status"], "proved");
+    assert_eq!(doc["items"][0]["proof_required"], true);
+    assert_eq!(doc["items"][1]["proof"]["status"], "missing");
+    let shared = &doc["changes"][0];
+    let closure = &history["closure"];
+    let integration = &shared["integration"];
+    for key in [
+        "range_base",
+        "target_before",
+        "integrated_commit",
+        "source_head",
+    ] {
+        assert_eq!(integration[key], closure[key]);
+    }
+    assert_eq!(integration["kind"], "guarded");
+    assert_ne!(integration["source_head"], integration["integrated_commit"]);
+    assert_ne!(integration["range_base"], integration["target_before"]);
+    assert_ne!(shared["patchset"]["tree"], integration["member_tree"]);
+    assert_eq!(
+        shared["probes"][0]["final"],
+        history["verifications"][1]["event_id"]
+    );
+    assert_eq!(integration["reachable"], true);
+    assert_eq!(integration["target_after"], tip);
+    let earlier = &doc["changes"][1];
+    assert_eq!(
+        earlier["integration"]["integrated_commit"],
+        integration["range_base"]
+    );
+    assert_eq!(earlier["integration"]["target_after"], tip);
+    let counted = &closure["authorization"]["gate_evidence"];
+    assert_eq!(shared["gate_basis"]["evidence"], *counted);
+    assert_eq!(earlier["observations"].as_array().unwrap().len(), 1);
+    assert_eq!(earlier["observations"][0]["event_id"], counted["unit"]);
+    assert_eq!(earlier["observations"][0]["change"], id);
+    let obs = shared["observations"].as_array().unwrap();
+    assert_eq!(obs[3]["kind"], "reused");
+    assert_eq!(obs[3]["source_event"], obs[2]["event_id"]);
+    assert_eq!(obs[3]["command_started"], false);
+    assert_eq!(obs[4]["kind"], "direct");
+    assert_eq!(obs[4]["event_id"], counted["unit"]);
+    assert_eq!(obs[4]["tested_tree"], integration["landing"]["tree"]);
+    assert_eq!(shared["after_integration"][0]["result"], "fail");
+    assert_eq!(
+        shared["after_integration"][0]["event_id"],
+        history["post_integration_verifications"][0]["event_id"]
+    );
+    let plain = arc(&["series", &file, "--settlement", "--plain"]);
+    assert!(
+        plain.contains(&tip) && plain.contains("after_integration") && plain.contains("reused")
+    );
+    let (trace, _, code) = super::landing_reads::traced(&repo, root, &args);
+    assert_eq!(code, Some(0));
+    assert_eq!(trace["counts"]["changes_reduced"], 2);
+    assert_eq!(trace["counts"]["journal_projections"], 1);
+    assert_eq!(before, report(&repo, root, &[&file]));
+    assert_eq!(count, event_count(&repo, &id));
+    git(
+        root,
+        &[
+            "update-ref",
+            "refs/heads/master",
+            integration["target_before"].as_str().unwrap(),
+        ],
+    );
+    let moved = read();
+    assert_eq!(moved["changes"][0]["integration"]["reachable"], false);
+    git(root, &["update-ref", "-d", "refs/heads/master"]);
+    let gone = read();
+    assert_eq!(gone["partial"], true);
+    assert!(gone["changes"][0]["integration"]["reachable"].is_null());
+    assert_eq!(gone["changes"][0]["gate_basis"], shared["gate_basis"]);
 }

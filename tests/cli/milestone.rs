@@ -2054,6 +2054,8 @@ fn settlement_follows_required_items_beyond_the_critical_count() {
     assert_eq!(partial["items"].as_array().unwrap().len(), 3);
     assert_eq!(partial["changes"].as_array().unwrap().len(), 1);
     assert_eq!(partial["changes"][0]["stage"], "integrated");
+    assert_eq!(partial["changes"][0]["integration"]["kind"], "asserted");
+    assert_eq!(partial["changes"][0]["gate_basis"]["status"], "unrecorded");
     for i in 0..2 {
         assert_eq!(partial["items"][i]["link"]["change"], change);
     }

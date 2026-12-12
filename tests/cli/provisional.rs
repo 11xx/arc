@@ -667,6 +667,33 @@ fn authority_refusal_and_nonintegrating_closures_keep_delivery_visible() {
             }
             _ => unreachable!(),
         }
+        stdout(worker.arc(&worker.root).args([
+            "progress", "start", "delivery", "--title", "Delivery", "--item", "Prepare",
+        ]));
+        stdout(
+            worker
+                .arc(&worker.root)
+                .args(["progress", "link", "delivery", "i1", &change]),
+        );
+        let doc = json_stdout(worker.arc(&worker.root).args([
+            "progress",
+            "delivery",
+            "--settlement",
+            "--json",
+        ]));
+        let change_row = &doc["changes"][0];
+        assert!(change_row.get("integration").is_none());
+        assert_eq!(change_row["gate_basis"]["status"], "not-integrated");
+        let fact = &change_row["provisional"][0];
+        assert_eq!(
+            fact["disposition"],
+            obligation(&worker, &change)["disposition"]
+        );
+        if outcome == "refused" {
+            assert!(fact["refusal"].is_string());
+        } else {
+            assert_eq!(change_row["closure"], outcome);
+        }
         let catchup = json_stdout(worker.arc(&worker.root).args(["catchup", "--json"]));
         assert_eq!(
             catchup["provisional_integrations"]
