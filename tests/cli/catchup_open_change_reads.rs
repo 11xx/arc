@@ -86,6 +86,15 @@ fn git_processes_by_name(repo: &Repo, args: &[&str]) -> BTreeMap<String, usize> 
     names
 }
 
+/// Opting into closed source roots must not add a diff per change to catchup.
+#[test]
+fn catchup_skips_the_single_change_classification_scan() {
+    let repo = open_changes(3);
+    let before = git_processes_by_name(&repo, &["--json"]);
+    repo.declare_gates_locally("[danger]\nsource_roots = ['src/']\n");
+    assert_eq!(git_processes_by_name(&repo, &["--json"]), before);
+}
+
 /// Claim: of every Git process `catchup` starts, in text and JSON, children
 /// of its batched commands included, three more open worktrees add exactly
 /// three `git status`, one per worktree's cleanliness. Rejects per-change Git

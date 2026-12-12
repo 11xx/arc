@@ -9,6 +9,7 @@ use crate::config;
 use crate::gitio;
 use crate::ids;
 use crate::model::{Closure, Event, Payload};
+use crate::policy::ClassificationProblem;
 use crate::state::{self, claim_timing_at, ChangeState};
 use crate::store::Store;
 use anyhow::{Context, Result};
@@ -1074,25 +1075,23 @@ fn inspect_danger_classification(
     // from and names paths relative to it. Run from a subdirectory it returns
     // a subset under names no declared root matches, so the whole closed world
     // silently stops being checked and `doctor` reports nothing wrong.
-    let Ok(tracked) = crate::gitio::git(toplevel, &["ls-files"]) else {
+    let Ok(tracked) = gitio::git_bytes(toplevel, &["ls-files", "-z"]) else {
         return;
     };
-    for path in tracked
-        .lines()
-        .map(str::trim)
+    for raw in tracked
+        .split(|&byte| byte == 0)
         .filter(|path| !path.is_empty())
     {
-        if !policy.danger.within_source_root(path) {
+        let Some(problem) = policy.danger.classification_problem(raw) else {
             continue;
-        }
-        let dangerous = policy.danger.is_dangerous(path);
-        let safe = policy.danger.acknowledged_safe(path);
-        if dangerous && safe {
+        };
+        let path = diagnostic_path(raw);
+        if problem == ClassificationProblem::Conflict {
             let dangerous_sources = policy
                 .danger
                 .paths
                 .iter()
-                .filter(|pattern| crate::policy::glob_match(pattern, path))
+                .filter(|pattern| crate::policy::glob_match_bytes(pattern, raw))
                 .flat_map(|pattern| {
                     policy
                         .sources
@@ -1105,7 +1104,7 @@ fn inspect_danger_classification(
                 .danger
                 .acknowledged_safe
                 .iter()
-                .filter(|pattern| crate::policy::glob_match(pattern, path))
+                .filter(|pattern| crate::policy::glob_match_bytes(pattern, raw))
                 .flat_map(|pattern| {
                     policy
                         .sources
@@ -1123,12 +1122,12 @@ fn inspect_danger_classification(
                     safe_sources.join(", ")
                 ),
             });
-        } else if !dangerous && !safe {
+        } else {
             let root_sources = policy
                 .danger
                 .source_roots
                 .iter()
-                .filter(|root| path.starts_with(root.as_str()))
+                .filter(|root| raw.starts_with(root.as_bytes()))
                 .flat_map(|root| {
                     policy
                         .sources
@@ -1143,6 +1142,66 @@ fn inspect_danger_classification(
                     "{path} is inside source root declared by {} and classified neither \
                      dangerous nor acknowledged-safe, so it is gated by a self-verdict nobody chose",
                     root_sources.join(", ")
+                ),
+            });
+        }
+    }
+}
+
+fn diagnostic_path(raw: &[u8]) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    match std::str::from_utf8(raw) {
+        Ok(path) if !path.chars().any(char::is_control) => path.to_owned(),
+        _ => format!("{:?}", std::ffi::OsStr::from_bytes(raw)),
+    }
+}
+
+/// Diagnose the branch's proposed classifications only on live status and
+/// preflight reads. Destination policy alone governs the authorization report.
+pub(super) fn advise_unclassified_additions(
+    ctx: &Ctx,
+    state: &ChangeState,
+    report: &mut crate::status::StatusReport,
+) {
+    if state.is_closed() {
+        return;
+    }
+    let Some(head) = report.current_head.as_deref() else {
+        return;
+    };
+    let Ok(policy) = crate::policy::load_at(&ctx.cwd, head) else {
+        return;
+    };
+    if policy.danger.source_roots.is_empty() {
+        return;
+    }
+
+    // Honor an explicit snapshot base only for its recorded head. A live
+    // branch ahead of its snapshot uses the same floor as a fresh snapshot.
+    let base = match state.latest_patchset().filter(|ps| ps.head == head) {
+        Some(ps) => gitio::merge_base(&ctx.cwd, &ps.base, head),
+        None => super::review::patchset_base(ctx, state, head).and_then(|(base, merge_base)| {
+            // Without a readable target the opening base may have diverged.
+            if merge_base.is_none() {
+                gitio::merge_base(&ctx.cwd, &base, head)
+            } else {
+                Ok(base)
+            }
+        }),
+    };
+    let Ok(diff) = base.and_then(|base| gitio::raw_tree_diff_between(&ctx.cwd, &base, head)) else {
+        return;
+    };
+    for entry in diff {
+        if entry.old_mode == "000000"
+            && policy.danger.classification_problem(&entry.path)
+                == Some(ClassificationProblem::Unclassified)
+        {
+            report.advisories.push(crate::status::Advisory {
+                code: "danger-unclassified",
+                detail: format!(
+                    "{} is new under a declared source root. Classify it in [danger] paths or acknowledged_safe.",
+                    diagnostic_path(&entry.path)
                 ),
             });
         }

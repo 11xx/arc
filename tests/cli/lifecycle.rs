@@ -2548,6 +2548,8 @@ fn append_policy_has_a_single_authority() {
     let allowed = [
         "chain.rs::chain::state:ifstate.is_closed(){",
         "doctor.rs::run::forstateinstates.values().filter(|s|!s.is_closed()){",
+        // Classification advice reads only the branch of an open change.
+        "doctor.rs::advise_unclassified_additions::ifstate.is_closed(){",
         "gate_reports.rs::over_budgets::lethead=ifstate.is_closed(){",
         // Measurement selects the open change supplying authoritative gate declarations.
         "gate_reports.rs::measurement_declarations::.filter(|state|!state.is_closed()&&state.branch==branch)",

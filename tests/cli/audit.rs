@@ -2462,6 +2462,199 @@ fn an_undeclared_source_root_leaves_classification_open() {
     );
 }
 
+fn unclassified_advice(report: &serde_json::Value) -> Vec<&str> {
+    report["advisories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["code"] == "danger-unclassified")
+        .map(|row| row["detail"].as_str().unwrap())
+        .collect()
+}
+
+/// A new path without a classification warrants advice even before snapshot.
+/// A self-verdict off the declared surfaces still satisfies readiness.
+#[test]
+fn unclassified_additions_advise_without_blocking_status_or_check() {
+    let repo = repo_with_danger("\"src/core/**\"");
+    fs::create_dir_all(repo.root.join("src")).unwrap();
+    let policy = "[policy]\nforbid_self_approval = true\n[danger]\npaths = ['src/core/**']\n\
+                  source_roots = ['src/']\nacknowledged_safe = ['src/view*.rs']\n";
+    for name in ["edited.rs", "gone.rs", "old.rs"] {
+        fs::write(repo.root.join("src").join(name), name).unwrap();
+    }
+    repo.commit(
+        &repo.root,
+        ".arc/policy.toml",
+        policy,
+        "test: close source root",
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "new-path", "--tag", "paths"]),
+    );
+    let worktree = repo.home.join(".worktrees/repo-new-path");
+    fs::remove_file(worktree.join("src/gone.rs")).unwrap();
+    fs::rename(
+        worktree.join("src/old.rs"),
+        worktree.join("src/new name.rs"),
+    )
+    .unwrap();
+    fs::write(worktree.join("src/edited.rs"), "edited").unwrap();
+    fs::write(worktree.join("src/view1.rs"), "view").unwrap();
+    repo.commit(&worktree, "other.rs", "outside", "feat: rename a source");
+    let status = || json_stdout(repo.arc(&repo.root).args(["status", "new-path"]));
+    let assert_advice = |report: &serde_json::Value| {
+        let advice = unclassified_advice(report);
+        assert_eq!(advice.len(), 1, "{advice:?}");
+        assert!(advice[0].contains("src/new name.rs"), "{advice:?}");
+    };
+    assert_advice(&status());
+    stdout(repo.arc(&worktree).args(["snapshot", "new-path"]));
+    stdout(
+        repo.arc(&worktree)
+            .args(["review", "new-path", "--verdict", "approved"]),
+    );
+    let report = status();
+    assert_advice(&report);
+    assert_eq!(report["danger"]["rule"], "untouched");
+    assert_eq!(report["verdict"]["valid_for_current_head"], true);
+    let check = json_stdout(repo.arc(&repo.root).args(["check", "new-path", "--json"]));
+    assert_advice(&check);
+    assert_eq!(check["ready"], true);
+    assert_eq!(check["exit_code"], 0);
+    assert_eq!(check["blockers"], serde_json::json!([]));
+    let text = stdout(repo.arc(&repo.root).args(["check", "new-path"]));
+    assert!(
+        text.contains("danger-unclassified") && text.contains("src/new name.rs"),
+        "{text}"
+    );
+
+    let tagged = stdout(repo.arc(&repo.root).args(["check", "--tag", "paths"]));
+    assert!(tagged.contains("danger-unclassified"), "{tagged}");
+
+    // A classification on the branch resolves the advice from any checkout.
+    repo.commit(
+        &worktree,
+        ".arc/policy.toml",
+        &policy.replace("'src/view*.rs'", "'src/view*.rs', 'src/new name.rs'"),
+        "fix: classify the renamed source",
+    );
+    assert!(unclassified_advice(&status()).is_empty());
+}
+
+/// The opening base may predate a target update incorporated by the branch.
+/// Only additions in the patchset's own diff are candidates for advice.
+#[test]
+fn unclassified_advice_excludes_imported_and_dangerous_paths() {
+    let repo = repo_with_danger("\"src/core/**\"");
+    repo.declare_gates_locally("[danger]\nsource_roots = ['src/']\n");
+    stdout(repo.arc(&repo.root).args(["begin", "own-path"]));
+    let worktree = repo.home.join(".worktrees/repo-own-path");
+    fs::create_dir_all(repo.root.join("src")).unwrap();
+    repo.commit(
+        &repo.root,
+        "src/upstream.rs",
+        "upstream",
+        "feat: upstream source",
+    );
+    git(&worktree, &["merge", "--ff-only", "master"]);
+    fs::create_dir_all(worktree.join("src/core")).unwrap();
+    repo.commit(
+        &worktree,
+        "src/core/danger.rs",
+        "danger",
+        "feat: declared source",
+    );
+    stdout(repo.arc(&worktree).args(["snapshot", "own-path"]));
+    stdout(
+        repo.arc(&worktree)
+            .args(["review", "own-path", "--verdict", "approved"]),
+    );
+    let status = json_stdout(repo.arc(&repo.root).args(["status", "own-path"]));
+    assert!(unclassified_advice(&status).is_empty());
+    assert_eq!(status["danger"]["rule"], "declared-path");
+    assert_eq!(status["verdict"]["valid_for_current_head"], false);
+    let check = json_stdout_any_status(repo.arc(&repo.root).args(["check", "own-path", "--json"]));
+    assert!(unclassified_advice(&check).is_empty());
+    assert_eq!(check["ready"], false);
+    assert_eq!(check["exit_code"], 3);
+
+    // A new branch commit must be evaluated even while the snapshot is stale.
+    repo.commit(&worktree, "src/local.rs", "local", "feat: local source");
+    let status = json_stdout(repo.arc(&repo.root).args(["status", "own-path"]));
+    let advice = unclassified_advice(&status);
+    assert_eq!(advice.len(), 1, "{advice:?}");
+    assert!(advice[0].contains("src/local.rs"), "{advice:?}");
+}
+
+#[test]
+fn unclassified_advice_requires_a_declared_source_root() {
+    let repo = repo_with_danger("\"src/core/**\"");
+    stdout(repo.arc(&repo.root).args(["begin", "open-root"]));
+    let worktree = repo.home.join(".worktrees/repo-open-root");
+    fs::create_dir_all(worktree.join("src")).unwrap();
+    repo.commit(
+        &worktree,
+        "src/open.rs",
+        "open",
+        "feat: unclassified source",
+    );
+    for command in ["status", "check"] {
+        let report =
+            json_stdout_any_status(repo.arc(&repo.root).args([command, "open-root", "--json"]));
+        assert!(unclassified_advice(&report).is_empty());
+    }
+}
+
+/// Git quotes unusual pathnames in line-oriented listings. Both diagnostics
+/// must match raw bytes and keep each path on one display line.
+#[test]
+fn unclassified_advice_and_doctor_agree_on_raw_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let repo = repo_with_danger("\"src/core/**\"");
+    repo.declare_gates_locally(
+        "[danger]\nsource_roots = ['src/']\nacknowledged_safe = ['src/�.rs']\n",
+    );
+    stdout(repo.arc(&repo.root).args(["begin", "raw-path"]));
+    let worktree = repo.home.join(".worktrees/repo-raw-path");
+    fs::create_dir_all(worktree.join("src")).unwrap();
+    fs::write(
+        worktree.join(std::ffi::OsStr::from_bytes(b"src/\xff.rs")),
+        "raw",
+    )
+    .unwrap();
+    repo.commit(
+        &worktree,
+        "src/line\nbreak.rs",
+        "text",
+        "feat: unusual names",
+    );
+    let status = json_stdout(repo.arc(&repo.root).args(["status", "raw-path"]));
+    let doctor = json_stdout_any_status(repo.arc(&worktree).args(["doctor", "--json"]));
+    let advice = unclassified_advice(&status);
+    let problems = doctor["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["code"] == "danger-unclassified")
+        .map(|row| row["detail"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    for details in [advice, problems] {
+        assert_eq!(details.len(), 2, "{details:?}");
+        assert!(
+            details
+                .iter()
+                .any(|text| text.contains(r"src/line\nbreak.rs")),
+            "{details:?}"
+        );
+        assert!(
+            details.iter().any(|text| text.contains(r"src/\xFF.rs")),
+            "{details:?}"
+        );
+    }
+}
+
 /// The debt records that no verdict existed, not that `arc audit`
 /// specifically must supply one. An operator who reviewed before merging
 /// otherwise had no honest move: leave a debt standing for a review that

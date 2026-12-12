@@ -2062,7 +2062,9 @@ pub fn status_cmd(
         }
         None => {
             let st = store.state(&change_id)?;
-            status_output(ctx, &store, &st)?
+            let mut output = status_output(ctx, &store, &st)?;
+            super::doctor::advise_unclassified_additions(ctx, &st, &mut output.report);
+            output
         }
     };
     let value = serde_json::to_value(output)?;

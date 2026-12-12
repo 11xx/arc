@@ -1880,7 +1880,7 @@ pub fn blob_bytes(cwd: &Path, blob: &str) -> Result<Vec<u8>> {
 
 /// Git's raw output, for the callers that read objects rather than text.
 #[track_caller]
-fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let mut command = git_command();
     command.args(args).current_dir(cwd);
     let out = command_output(&mut command)

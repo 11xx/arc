@@ -9671,6 +9671,7 @@ fn check(
         };
     let mut report = ctx.report_for_integration(&store, &st, &st.target_branch, shape)?;
     let code = status::check_exit_code(&report);
+    super::doctor::advise_unclassified_additions(ctx, &st, &mut report);
     let states = store.readable_states()?;
     let debts = super::messaging::collect_debts(ctx, &states)?;
     report.advisories.extend(debts.advisories_for(ctx, &st));
@@ -9822,8 +9823,9 @@ fn check_tagged(ctx: &Ctx, tags: Vec<String>, shape: Option<integration::Shape>)
             )?
             .shape()
         };
-        let report = ctx.report_for_integration(&store, state, &state.target_branch, shape)?;
+        let mut report = ctx.report_for_integration(&store, state, &state.target_branch, shape)?;
         let code = status::check_exit_code(&report);
+        super::doctor::advise_unclassified_additions(ctx, state, &mut report);
         println!(
             "{}: {}",
             state.change_id,

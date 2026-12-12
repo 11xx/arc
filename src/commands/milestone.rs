@@ -38,6 +38,7 @@ struct MilestoneFailure {
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct MilestoneArgs {
+    /// Milestone filename or topic to display
     milestone: Option<String>,
     /// Print line-oriented text
     #[arg(long, conflicts_with = "json")]
@@ -59,7 +60,9 @@ pub struct MilestoneArgs {
 enum MilestoneCmd {
     /// Start a milestone with an optional plan and initial waves
     Start {
+        /// Topic used in the milestone filename
         topic: String,
+        /// Display title for this milestone
         #[arg(long)]
         title: String,
         /// Bare filename of a plan in this journal
@@ -110,10 +113,16 @@ enum MilestoneCmd {
         reason: String,
     },
     /// Bind an existing repository checkpoint to an open milestone
-    Checkpoint { milestone: String, name: String },
+    Checkpoint {
+        /// Milestone filename or topic
+        milestone: String,
+        /// Name of a recorded repository checkpoint
+        name: String,
+    },
     /// Close a milestone. It remains readable by name.
     #[command(group(ArgGroup::new("closure").args(["checkpoint", "by", "note"]).multiple(true).required(true)))]
     Close {
+        /// Milestone filename or topic
         milestone: String,
         /// Bind this recorded repository checkpoint at closure
         #[arg(long)]
@@ -131,13 +140,17 @@ enum MilestoneCmd {
 enum WaveCmd {
     /// Add a wave at the end or next to an existing wave
     Add {
+        /// Milestone filename or topic
         milestone: String,
         /// Lowercase ASCII letters and digits, with single hyphens or underscores
         id: String,
+        /// Display title for the wave
         #[arg(long)]
         title: Option<String>,
+        /// Place immediately before this existing wave ID
         #[arg(long, conflicts_with = "after")]
         before: Option<String>,
+        /// Place immediately after this existing wave ID
         #[arg(long)]
         after: Option<String>,
         /// Make this wave advisory
@@ -156,21 +169,33 @@ enum WaveCmd {
     },
     /// Change a wave's title
     Rename {
+        /// Milestone filename or topic
         milestone: String,
+        /// Existing wave ID
         id: String,
+        /// New display title for the wave
         title: String,
     },
     /// Move a wave next to another wave
     Move {
+        /// Milestone filename or topic
         milestone: String,
+        /// Existing wave ID
         id: String,
+        /// Place immediately before this existing wave ID
         #[arg(long, conflicts_with = "after", required_unless_present = "after")]
         before: Option<String>,
+        /// Place immediately after this existing wave ID
         #[arg(long)]
         after: Option<String>,
     },
     /// Remove a wave
-    Remove { milestone: String, id: String },
+    Remove {
+        /// Milestone filename or topic
+        milestone: String,
+        /// Existing wave ID
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -180,9 +205,12 @@ enum TrackCmd {
     /// Here `--role` selects the track role. Set the execution role with
     /// `ARC_ROLE` or with `arc --role ROLE milestone track add ...`.
     Add {
+        /// Milestone filename or topic
         milestone: String,
+        /// Series filename or topic, qualified as PROJECT::SERIES for another project
         #[arg(allow_hyphen_values = true)]
         series: String,
+        /// Select whether the track participates in wave barriers
         #[arg(
             long = "role",
             id = "track_role",
@@ -190,26 +218,35 @@ enum TrackCmd {
             default_value = "critical"
         )]
         role: TrackRole,
+        /// Short name for displaying and selecting the track
         #[arg(long)]
         label: Option<String>,
+        /// Place immediately before this existing track
         #[arg(long, conflicts_with = "after", allow_hyphen_values = true)]
         before: Option<String>,
+        /// Place immediately after this existing track
         #[arg(long, allow_hyphen_values = true)]
         after: Option<String>,
     },
     /// Set a track's role
     Role {
+        /// Milestone filename or topic
         milestone: String,
+        /// Attached track by label, series filename or topic
         #[arg(allow_hyphen_values = true)]
         track: String,
+        /// Select whether the track participates in wave barriers
         #[arg(id = "track_role", value_name = "ROLE", value_enum)]
         role: TrackRole,
     },
     /// Move a track next to another track
     Move {
+        /// Milestone filename or topic
         milestone: String,
+        /// Attached track by label, series filename or topic
         #[arg(allow_hyphen_values = true)]
         track: String,
+        /// Place immediately before this existing track
         #[arg(
             long,
             conflicts_with = "after",
@@ -217,12 +254,15 @@ enum TrackCmd {
             allow_hyphen_values = true
         )]
         before: Option<String>,
+        /// Place immediately after this existing track
         #[arg(long, allow_hyphen_values = true)]
         after: Option<String>,
     },
     /// Detach a track
     Remove {
+        /// Milestone filename or topic
         milestone: String,
+        /// Attached track by label, series filename or topic
         #[arg(allow_hyphen_values = true)]
         track: String,
     },

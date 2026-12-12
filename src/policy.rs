@@ -220,19 +220,31 @@ pub struct Danger {
     pub source_roots: Vec<String>,
 }
 
-impl Danger {
-    /// Whether a path is inside a declared closed-world root.
-    pub fn within_source_root(&self, path: &str) -> bool {
-        self.source_roots
-            .iter()
-            .any(|root| path.starts_with(root.as_str()))
-    }
+/// A tracked path inside a declared source root needs exactly one classification.
+#[derive(PartialEq, Eq)]
+pub(crate) enum ClassificationProblem {
+    Unclassified,
+    Conflict,
+}
 
-    /// Whether a path carries an explicit not-dangerous classification.
-    pub fn acknowledged_safe(&self, path: &str) -> bool {
-        self.acknowledged_safe
+impl Danger {
+    pub(crate) fn classification_problem(&self, path: &[u8]) -> Option<ClassificationProblem> {
+        if !self
+            .source_roots
             .iter()
-            .any(|pattern| glob_match(pattern, path))
+            .any(|root| path.starts_with(root.as_bytes()))
+        {
+            return None;
+        }
+        let safe = self
+            .acknowledged_safe
+            .iter()
+            .any(|pattern| glob_match_bytes(pattern, path));
+        match (self.is_dangerous_bytes(path), safe) {
+            (false, false) => Some(ClassificationProblem::Unclassified),
+            (true, true) => Some(ClassificationProblem::Conflict),
+            _ => None,
+        }
     }
 
     /// Whether a path is declared dangerous.
@@ -272,7 +284,7 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
     glob_match_bytes(pattern, path.as_bytes())
 }
 
-fn glob_match_bytes(pattern: &str, path: &[u8]) -> bool {
+pub(crate) fn glob_match_bytes(pattern: &str, path: &[u8]) -> bool {
     // A trailing `/` names a subtree, which is `/**` — spelled out rather than
     // matched by prefix so wildcards keep working ahead of it.
     if let Some(prefix) = pattern.strip_suffix('/') {

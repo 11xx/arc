@@ -6195,6 +6195,13 @@ FILES
     [trailers] auto = true | false               default true; auto-stamp on
                                                  integrate/land (`false` wins)
 
+  Under `source_roots`, `arc doctor` requires each tracked path to match
+  exactly one of `paths` and `acknowledged_safe`. Live `arc status` and
+  `arc check` advise `danger-unclassified` for each addition matching
+  neither in an open change's own diff, including rename destinations.
+  This best-effort check reads the branch head and operator policy so a
+  classification in the same change resolves it. It never affects readiness.
+
   Style precedence is flag, operator defaults, target project defaults, user,
   built-in. Project and operator shape constraints intersect; values outside
   the intersection refuse. Style and constraint tables must be tables, and
