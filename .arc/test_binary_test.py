@@ -49,13 +49,111 @@ class RunnerClaims(unittest.TestCase):
 
     def test_artifact_path_comes_from_cargo_receipt(self):
         """Claim: the release check uses Cargo's executable; rejects a guessed stale path."""
+        selected = str(runner.ROOT / "target/selected/release/arc")
         receipt = {"reason": "compiler-artifact", "target": {"name": "arc"},
                    "profile": {"test": False, "debug_assertions": False},
-                   "executable": "/selected/release/arc"}
+                   "executable": selected}
         build = subprocess.CompletedProcess([], 0, json.dumps(receipt))
         with patch.object(runner.subprocess, "run", return_value=build):
             self.assertEqual(runner.cargo_artifacts(["cargo"])["arc"],
-                             runner.Artifact("/selected/release/arc", False))
+                             runner.Artifact(selected, False))
+
+    def test_foreign_artifact_refuses_before_inventory(self):
+        """A successful Cargo exit cannot authorize an executable outside this target."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            other = root / "other"
+            other.touch()
+            (root / "target").mkdir()
+            alias = root / "target/cli"
+            alias.symlink_to(other)
+            for path in [other, alias]:
+                receipt = {"reason": "compiler-artifact", "target": {"name": "cli"},
+                           "profile": {"test": True, "debug_assertions": True},
+                           "executable": str(path)}
+                build = subprocess.CompletedProcess([], 0, json.dumps(receipt))
+                with patch.object(runner, "ROOT", root), patch.object(runner.subprocess, "run", return_value=build):
+                    with self.assertRaisesRegex(ValueError, "outside"):
+                        runner.cargo_artifacts(["cargo"])
+
+    def test_linked_target_refuses_before_cargo(self):
+        """A local target name must not alias another checkout's build."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            (root / "other").mkdir()
+            for name in ["target", "target/debug", "target/debug/deps", "target/release"]:
+                link = root / name
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(root / "other")
+                with patch.object(runner, "ROOT", root), patch.object(runner.subprocess, "run") as run:
+                    with self.assertRaisesRegex(ValueError, "symbolic link"):
+                        if name == "target/release":
+                            runner.cargo_artifacts(["cargo", "build", "--release"])
+                        else:
+                            runner.artifacts()
+                    run.assert_not_called()
+                link.unlink()
+
+    def test_checkout_owns_harness_inventory_and_selected_executable(self):
+        """Cargo can return fresh receipts for older sources in a different checkout."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            (root / "rust-toolchain.toml").write_bytes((runner.ROOT / "rust-toolchain.toml").read_bytes())
+            shared = root / "left/target"
+            wrapper = root / "wrapper"
+            wrapper.write_text('#!/bin/sh\necho "$@" >> "$WRAPPER_LOG"\nexec "$@"\n')
+            wrapper.chmod(0o700)
+            log = root / "calls"
+            directories = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")
+            base = {key: value for key, value in os.environ.items() if key not in directories}
+            base.update(CARGO_HOME=str(root / "cargo"), CARGO_NET_OFFLINE="true",
+                        RUSTC_WRAPPER=str(wrapper), WRAPPER_LOG=str(log))
+
+            def run(*args, cwd=None):
+                result = subprocess.run(args, cwd=cwd or checkout, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return result.stdout
+
+            for name in ["left", "environment", "config"]:
+                checkout = root / name
+                for folder in ["src", "tests", ".arc", ".cargo"]:
+                    (checkout / folder).mkdir(parents=True)
+                script = checkout / ".arc/test-binary.py"
+                script.write_bytes(Path(runner.__file__).read_bytes())
+                (checkout / "Cargo.toml").write_text(
+                    '[package]\nname="arc-ledger"\nversion="1.0.0"\nedition="2021"\n'
+                    '[[bin]]\nname="arc"\npath="src/main.rs"\n')
+                (checkout / "src/main.rs").write_text(f'fn main() {{ println!("{name}"); }}\n')
+                (checkout / "tests/cli.rs").write_text(f"""
+fn check(profile: &str) {{
+    let exe = std::env::var("ARC_TEST_BIN").unwrap();
+    assert_eq!(exe, format!("{{}}/target/{{profile}}/arc", env!("CARGO_MANIFEST_DIR")));
+    let output = std::process::Command::new(exe).output().unwrap();
+    assert_eq!(output.stdout, b"{name}\\n");
+}}
+mod sample {{ #[test] fn {name}() {{ super::check("debug"); }} }}
+mod release {{ #[test] fn {name}() {{ super::check("release"); }} }}
+""")
+                for source in ["src/main.rs", "tests/cli.rs"]:
+                    os.utime(checkout / source, (1, 1))
+                env = base.copy()
+                if name == "environment":
+                    env.update(dict.fromkeys(directories, str(shared)))
+                if name == "config":
+                    (checkout / ".cargo/config.toml").write_text(
+                        '[build]\ntarget-dir="../left/target"\nbuild-dir="../left/target"\n')
+                run("cargo", "generate-lockfile")
+                area = [sys.executable, "-B", script, "area", "cli", "sample"]
+                if name == "config":
+                    run(sys.executable, "-B", script, "prepare", cwd=root)
+                else:
+                    self.assertIn(f"test sample::{name} ... ok", run(*area))
+                self.assertIn("--crate-name cli", log.read_text())
+                log.write_text("")
+                self.assertIn(f"test sample::{name} ... ok", run(*area))
+                self.assertNotIn("--crate-name cli ", log.read_text())
+                self.assertNotIn("--crate-name arc ", log.read_text())
+                self.assertIn(f"test release::{name} ... ok", run(sys.executable, "-B", script, "release"))
 
     def test_selection_names_the_build_the_executable_and_its_profile(self):
         """Claim: a selection's receipt names the build by Cargo's own executable, the selected

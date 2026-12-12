@@ -8,14 +8,29 @@ receipts and hands it to the harness as `ARC_TEST_BIN` with `ARC_TEST_BIN_RECEIP
 which names the build the selection was made for, the selected executable by
 resolved path and identity, and whether it carries debug assertions. Only the
 runner selects: a harness given `ARC_TEST_BIN` without a receipt for that file of
-its own build refuses to start, so a plain `cargo test` never runs an exported,
-stale or substituted executable. Development artifacts share one profile: the crate is unoptimized, so
+its own build refuses to start.
+
+Cargo can report a fresh artifact for different sources when two checkouts of
+the same package share build output. The runner, slot warm command and
+path-stable preparation use the invoking checkout's `target/` for both final
+and intermediate artifacts. This overrides `CARGO_TARGET_DIR`,
+`CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR` and the corresponding Cargo
+configuration. A symbolic link at the target or standard profile directories
+is refused before building. The runner checks that every executable in the
+receipts resolves beneath that target before listing or running any tests.
+
+Keep each checkout's target private, including when invoking Cargo directly.
+The runner cannot establish the origin of files copied into that directory or
+written there by another build. Compiler caches such as a shared
+`RUSTC_WRAPPER` remain available. To build without running tests, use
+`python3 .arc/test-binary.py prepare`.
+
+Development artifacts share one profile. The crate is unoptimized, so
 an incremental rebuild after a source edit stays short, and dependencies are
 optimized. Debug symbols are disabled; debug assertions and integer overflow
 checks stay enabled. Preparation declared in `.arc/worktrees.toml` builds the
-artifacts before a gate runs; the invariant gate's own build step then finds
-them current. Build
-metadata reads preserve the watched Git index.
+artifacts before a gate runs. The invariant gate's own build step then finds
+them current. Build metadata reads preserve the watched Git index.
 
 Run the invariant gate:
 

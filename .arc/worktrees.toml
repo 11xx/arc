@@ -8,7 +8,7 @@ retain = ["target"]
 # starts with the artifacts the gate runs and the gate's budget pays only for
 # what the change edits. A slot is warmed again at the target after each
 # integration.
-warm = "cargo test --locked --profile dev --no-run"
+warm = "python3 .arc/test-binary.py prepare"
 warm_after_integrate = true
 
 # The crate is built before a gate runs, as preparation: timed on its own and
@@ -18,5 +18,5 @@ warm_after_integrate = true
 mode = "path-stable"
 # Preparation runs in storage arc manages, outside the checkout, so the
 # command names the checkout it builds.
-command = "cargo test --locked --profile dev --no-run --manifest-path \"$ARC_WORKTREE_PATH/Cargo.toml\""
+command = "python3 \"$ARC_WORKTREE_PATH/.arc/test-binary.py\" prepare"
 timeout = "10m"

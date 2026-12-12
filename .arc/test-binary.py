@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run exact invariant witnesses or an explicitly requested area suite.
 
-Cargo artifact receipts bind harnesses and the spawned CLI to this checkout,
-and the selection handed to the harnesses carries a receipt naming that build.
+Cargo builds both final and intermediate artifacts in this checkout's target
+directory, overriding shared directory settings. The harnesses receive a
+receipt naming the selected executable and its build.
 The checked-in list is the complete integration selection.
 """
 
@@ -39,7 +40,21 @@ def clear_git_environment(environ):
         del environ[name]
 
 
+def checkout_command(command):
+    """Cargo can report a fresh build for another checkout of the same package.
+    The final executable and the harnesses use independently configurable roots.
+    Both paths are relative to ROOT, including during slot preparation."""
+    target = ROOT / "target"
+    output = target / ("release" if "--release" in command else "debug")
+    for path in (target, output, output / "deps", output / ".fingerprint",
+                 output / "build", output / "incremental", output / "arc"):
+        if path.is_symlink():
+            raise ValueError(f"refusing symbolic link in checkout build: {path}")
+    return [*command, "--target-dir", "target", "--config", 'build.build-dir="target"']
+
+
 def cargo_artifacts(command, quiet=False):
+    command = checkout_command(command)
     build = subprocess.run(command, stdout=subprocess.PIPE, text=True,
                            stderr=subprocess.DEVNULL if quiet else None)
     found = {}
@@ -55,8 +70,10 @@ def cargo_artifacts(command, quiet=False):
             key = "unit"
         if key in found:
             raise ValueError(f"ambiguous Cargo artifact: {key}")
-        found[key] = Artifact(str(Path(receipt["executable"]).resolve()),
-                              receipt["profile"]["debug_assertions"])
+        executable = Path(receipt["executable"]).resolve()
+        if not executable.is_relative_to(ROOT / "target"):
+            raise ValueError(f"Cargo artifact outside this checkout's target: {executable}")
+        found[key] = Artifact(str(executable), receipt["profile"]["debug_assertions"])
     if build.returncode != 0:
         if quiet:
             raise subprocess.CalledProcessError(build.returncode, command)
@@ -64,9 +81,12 @@ def cargo_artifacts(command, quiet=False):
     return found
 
 
+def test_command(profile=PROFILE):
+    return ["cargo", "test", "--locked", "--profile", profile, "--no-run"]
+
+
 def artifacts(profile=PROFILE, quiet=False):
-    found = cargo_artifacts(["cargo", "test", "--locked", "--profile", profile, "--no-run",
-                             "--message-format=json"], quiet=quiet)
+    found = cargo_artifacts([*test_command(profile), "--message-format=json"], quiet=quiet)
     if not {"arc", "unit", "cli"} <= found.keys():
         raise ValueError("Cargo did not identify the CLI and both test harnesses")
     return found
@@ -278,10 +298,14 @@ def main():
     area.add_argument("target", choices=["unit", "cli"])
     area.add_argument("module", help="exact module path, for example gate_raises or store::tests")
     sub.add_parser("release")
+    sub.add_parser("prepare", help="build the development artifacts without running tests")
     args = parser.parse_args()
     refuse_inside_git_operation(os.environ)
     clear_git_environment(os.environ)
     os.chdir(ROOT)
+    if args.mode == "prepare":
+        # Keep the preparation lease descriptors open in Cargo.
+        os.execvp("cargo", checkout_command(test_command()))
     if args.mode == "invariants" and args.checks is not None:
         with (ROOT / ".arc/invariants.tsv").open() as file:
             return write_checks(args.checks, witnesses(file))
