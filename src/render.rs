@@ -2224,6 +2224,13 @@ pub fn next_step(report: &StatusReport) -> String {
         ),
         ("rebase", _) => format!("arc rebase {change}"),
         ("snapshot", _) => format!("arc snapshot {change}"),
+        ("triage_round_limit", _) => {
+            let growth = if report.scope_growth_tripped() { " and scope growth threshold" } else { "" };
+            format!("review round limit{growth} reached. The lead should run arc findings {change} and decide whether to narrow the repair, defer findings or extend the limit with arc review-rounds {change} <N|unlimited>")
+        }
+        ("triage_scope_growth", _) => format!(
+            "scope growth threshold reached. The lead should run arc findings {change}, inspect the diff and decide whether to narrow the repair or revise the brief and run arc snapshot {change}"
+        ),
         ("resolve_findings", _) => {
             let finding = report
                 .open_blocking_findings

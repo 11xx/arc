@@ -4168,10 +4168,18 @@ FINAL REVIEW ROUND
   auto-dispatching another reviewer or implementer round. Override any cap
   for one change without editing config files via `arc begin --review-rounds
   <N|unlimited>` or mid-change via `arc review-rounds <change> <N|unlimited>
-  [--reason TEXT]` (lead-only; requires `Role::Waiver` on import; on undeclared
-  repositories setting a count mid-change extends only the routing brake and
-  never enables `reviewed_with_findings`). Arc counts distinct patchsets with
+  [--reason TEXT]` (lead-only, requires `Role::Waiver` on import). A mid-change
+  count adjusts both limits if an explicit count applies from opening, plan,
+  milestone or repository policy. Otherwise it changes only routing.
+  `unlimited` disables both limits. Arc counts distinct patchsets with
   eligible change requests. A later verdict can still supersede a request.
+
+  At either the declared or built-in routing limit, a current change request
+  goes to the lead for triage (`next_action = triage_round_limit`) with or
+  without open blocking findings. This takes precedence over
+  `triage_scope_growth` when both apply. Earlier prerequisites such as a
+  missing snapshot keep their priority. `arc show` and `arc resume` give
+  the lead the next step. Triage leaves the verdict and blockers intact.
 
   Optional `[review] final_round_max_lines = N` (positive integer, no default,
   no new-file cap; layered minimum-wins across project and operator policy)
@@ -4260,7 +4268,8 @@ SCOPE-DRIFT TELEMETRY
   files`). When an advisory threshold trips relative to the earliest eligible
   `changes-requested` patchset under the latest patchset's current brief
   (`brief_advisory_triggers`), `arc status` routes non-approved open work to
-  `next_action = triage_scope_growth` (with empty `review_options`) and `arc
+  `next_action = triage_scope_growth` (with empty `review_options`) unless
+  a higher-priority action or the round limit applies. `arc
   inbox` routes `needs-review` and `changes-requested` rows to `lead` rather
   than `reviewer` or `implementer`; recording a new brief version and snapshot
   re-bases routing while `change_anchor` and `scope-expanded` remain cumulative.
@@ -8118,7 +8127,8 @@ SCHEMAS
     store format 13                  budget suspensions and runs recorded under them
     store format 14                  recorded finding deferrals and final-round or replay authority
     store format 15                  cross-repository lands-with declarations and withdrawals
-    store format 16                  persisted final-round repair line limits (`final_round_max_lines`)
+    store format 16                  `final_round_max_lines`, `review_rounds_unlimited` at opening
+                                     and `review-rounds-set` events, including imports
     `arc-accept-checkout/1`           local administrative allocation recovery
     `arc-landing-intent/1`            landing-intents/<attempt>.json recovery
     `arc-import-batch/1`             local atomic change import and authorization

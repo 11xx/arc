@@ -1386,11 +1386,11 @@ enum Cmd {
     },
     /// Override the review-round limit for one open change without editing config files
     ///
-    /// Lead-only. Sets a positive round count (`1`, `2`, ...) or `unlimited`
-    /// to extend or lift the built-in 2-round routing loop brake (and any
-    /// declared `[review] rounds` cap) on this change alone. On repositories
-    /// without a declared `[review] rounds` policy, setting a count extends
-    /// only the routing brake and never enables unreviewed-repair merging.
+    /// Lead-only. A positive count sets the routing limit. It also sets the
+    /// final-round integration threshold if an applicable count was declared
+    /// by `begin --review-rounds N`, a plan, a milestone or repository policy.
+    /// Without such a declaration it affects only routing. `unlimited` removes
+    /// the routing limit and disables final-round integration for this change.
     ReviewRounds {
         /// Open change whose review-round limit is updated
         change: String,

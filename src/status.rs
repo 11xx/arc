@@ -4628,16 +4628,22 @@ fn build_report(
     // the waiver, and no Approved verdict is fabricated to align displays:
     // a missing verdict remains missing.
     let approval_satisfied = approval_valid || waiver_satisfies_approval || round_satisfies_review;
-    let refusing_verdict_action = verdict.as_ref().and_then(|verdict| {
-        if !local_verdict_refuses_this_head || round_satisfies_review {
-            return None;
-        }
-        Some(match verdict.verdict {
-            Verdict::ChangesRequested => "changes-requested",
-            Verdict::CommentOnly => "comment-only",
-            Verdict::Approved => unreachable!("approved verdict cannot refuse this head"),
-        })
-    });
+    // Routing never settles a refusal. The round limit takes precedence
+    // when both guards apply, including while a finding is still open.
+    let review_triage = if at_review_round_limit {
+        Some("triage_round_limit")
+    } else if scope_growth_tripped {
+        Some("triage_scope_growth")
+    } else {
+        None
+    };
+    let refusing_verdict = verdict
+        .as_ref()
+        .filter(|_| local_verdict_refuses_this_head && !round_satisfies_review)
+        .map(|entry| entry.verdict);
+
+    let triage_findings = !state.iterating
+        && (scope_growth_tripped || refusing_verdict == Some(Verdict::ChangesRequested));
 
     let next_action =
         if state.is_closed() {
@@ -4663,11 +4669,10 @@ fn build_report(
         } else if !head_matches || !approved_head_matches {
             "snapshot".into()
         } else if !open_blocking.is_empty() {
-            if scope_growth_tripped && !state.iterating {
-                "triage_scope_growth".into()
-            } else {
-                "resolve_findings".into()
-            }
+            review_triage
+                .filter(|_| triage_findings)
+                .unwrap_or("resolve_findings")
+                .into()
         } else if let Some(hold) = state.holds.values().next() {
             format!("release_hold:{}", hold.hold_event_id)
         } else if !budget_errors.is_empty() {
@@ -4733,15 +4738,12 @@ fn build_report(
                 Some(crate::model::ExternalVerdict::Rejected) => "external_rejected".into(),
                 _ => unreachable!("only non-approving external verdicts refuse this head"),
             }
-        } else if let Some(action) = refusing_verdict_action {
-            // A current refusal is an action in its own right. Debt defers a
-            // missing review; it cannot route around a reviewer who read this
-            // patchset and declined it. When a declared scope-growth threshold
-            // has tripped under the current brief, route to lead triage first.
-            if scope_growth_tripped && action == "changes_requested" {
-                "triage_scope_growth".into()
-            } else {
-                action.into()
+        } else if let Some(refusal) = refusing_verdict {
+            // Debt cannot route around a reviewer who declined this patchset.
+            match refusal {
+                Verdict::ChangesRequested => review_triage.unwrap_or("changes-requested").into(),
+                Verdict::CommentOnly => "comment-only".into(),
+                Verdict::Approved => unreachable!("approved verdict cannot refuse this head"),
             }
         } else if let Some(reason) = approval_rejection_reason
             .as_ref()
@@ -4762,17 +4764,8 @@ fn build_report(
             // readiness this same report computes. The debt record and the
             // approval_waived_by_debt flag still say what authorized this.
             "integrate".into()
-        } else if at_review_round_limit {
-            // At or past the declared `[review] rounds` limit without a
-            // qualifying final-round integration: the lead decides between the
-            // disqualification exits or an explicit extra review pass rather
-            // than an automated coordinator dispatching round N+1.
-            "triage_round_limit".into()
-        } else if scope_growth_tripped {
-            // A declared `[policy]` scope-growth threshold tripped under the
-            // current brief: route to lead triage (cleared by recording a new
-            // brief version) without blocking integration authorization.
-            "triage_scope_growth".into()
+        } else if let Some(action) = review_triage {
+            action.into()
         } else if danger.requires_independent_review(policy) {
             // Policy requires an independent verdict; debt is not an option the
             // lead may take from guidance alone, and unknown danger stays
@@ -4811,8 +4804,7 @@ fn build_report(
     let review_options: Vec<&'static str> = if higher_priority_work
         || state.iterating
         || approval_satisfied
-        || at_review_round_limit
-        || scope_growth_tripped
+        || review_triage.is_some()
         || local_verdict_refuses_this_head
         || external_refuses_this_head
         || approval_rejection_reason.is_some()

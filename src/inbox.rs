@@ -399,17 +399,16 @@ impl Inbox {
             // dispatching another automated review or repair loop.
             let ready_without_review = report.integrate_ready()
                 && (report.approval_waived_by_debt || report.reviewed_with_findings.is_some());
-            let round_limit_to_lead =
-                report.at_review_round_limit() || report.reviewed_with_findings.is_some();
-            let growth_to_lead = report.next_action == "triage_scope_growth"
+            // A prerequisite can take priority in next_action without changing
+            // who owns the subsequent review or repair decision.
+            let triage_to_lead = report.at_review_round_limit()
                 || (report.scope_growth_tripped() && !report.integrate_ready());
             if needs_review(state) && !ready_without_review {
                 let actor = if state.latest_patchset().is_none() {
                     "implementer"
-                } else if round_limit_to_lead
-                    || growth_to_lead
+                } else if triage_to_lead
+                    || report.reviewed_with_findings.is_some()
                     || report.next_action == "declare_debt"
-                    || report.next_action == "triage_round_limit"
                 {
                     // Debt declarations, round-limit decisions, and scope-growth
                     // trips belong to the lead, not an automated reviewer dispatch.
@@ -421,7 +420,7 @@ impl Inbox {
                 classified = true;
             }
             if changes_requested(state) {
-                let actor = if report.at_review_round_limit() || growth_to_lead {
+                let actor = if triage_to_lead {
                     "lead"
                 } else {
                     "implementer"

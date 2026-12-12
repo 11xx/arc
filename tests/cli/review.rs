@@ -1212,6 +1212,118 @@ fn legacy_patchset_without_footprint_falls_back_on_single_views_and_never_forks_
     );
 }
 
+fn assert_lead_handoff(repo: &Repo, cid: &str, finding: Option<&str>, action: &str) {
+    let status = json_stdout(repo.arc(&repo.root).args(["status", cid]));
+    assert_eq!(status["next_action"], action);
+    assert!(status["review_options"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    assert_eq!(status["verdict"]["verdict"], "changes-requested");
+    assert_eq!(status["integrate_ready"], false);
+    assert_eq!(
+        status["open_blocking_findings"],
+        serde_json::json!(finding.as_slice())
+    );
+    let blockers = if finding.is_some() {
+        serde_json::json!(["blocking-findings", "no-valid-approval"])
+    } else {
+        serde_json::json!(["no-valid-approval"])
+    };
+    assert_eq!(status["blockers"], blockers);
+    repo.arc(&repo.root)
+        .args(["check", cid])
+        .assert()
+        .code(if finding.is_some() { 2 } else { 3 });
+
+    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert_eq!(inbox["changes-requested"][0]["next_actor"], "lead");
+    let resume = json_stdout(repo.arc(&repo.root).args(["resume", cid, "--json"]));
+    assert_eq!(resume["status"]["next_action"], action);
+    assert_eq!(resume["status"]["blockers"], blockers);
+    for command in ["show", "resume"] {
+        let text = stdout(repo.arc(&repo.root).args([command, cid]));
+        let step = text
+            .lines()
+            .find(|line| line.contains("Next step:"))
+            .unwrap();
+        assert!(
+            step.contains(action)
+                && step.contains("lead")
+                && step.contains(&format!("arc findings {cid}")),
+            "{step}"
+        );
+        if action == "triage_round_limit" {
+            assert!(step.contains(&format!("arc review-rounds {cid}")), "{step}");
+        }
+        if status["scope_drift"]["brief_advisory_triggers"].is_array() {
+            assert!(step.contains("scope growth"), "{step}");
+        }
+        assert!(!step.contains("ask for a fresh verdict"), "{step}");
+    }
+}
+
+#[test]
+fn round_limit_handoff_survives_disposition_and_respects_overrides() {
+    let repo = Repo::new();
+    let cid = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "round-handoff",
+        "--review-rounds",
+        "3",
+        "--no-worktree",
+    ])));
+    repo.commit(&repo.root, "work.txt", "v1\n", "feat: work");
+    stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
+    let review = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &cid,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"Fix","severity":"major","blocking":true}]"#),
+    );
+    let finding = review
+        .lines()
+        .find_map(|line| line.strip_prefix("finding: "))
+        .unwrap();
+    let status = || json_stdout(repo.arc(&repo.root).args(["status", &cid]));
+    assert_eq!(status()["next_action"], "resolve_findings");
+
+    // The opening declared a cap even though the repository did not.
+    stdout(repo.arc(&repo.root).args(["review-rounds", &cid, "1"]));
+    assert_eq!(status()["review_rounds"], 1);
+    assert_lead_handoff(&repo, &cid, Some(finding), "triage_round_limit");
+    stdout(
+        repo.arc(&repo.root)
+            .args(["resolve", &cid, finding, "--status", "obsolete"]),
+    );
+    assert_lead_handoff(&repo, &cid, None, "triage_round_limit");
+
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review-rounds", &cid, "unlimited"]),
+    );
+    assert_eq!(status()["next_action"], "changes-requested");
+    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert_eq!(inbox["changes-requested"][0]["next_actor"], "implementer");
+    stdout(repo.arc(&repo.root).args(["review-rounds", &cid, "1"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["hold", &cid, "--reason", "waiting on upstream"]),
+    );
+    assert!(status()["next_action"]
+        .as_str()
+        .unwrap()
+        .starts_with("release_hold:"));
+}
+
 /// Claim: when a declared `[policy]` scope-growth advisory threshold trips
 /// under the current brief, `arc status` reports `next_action =
 /// triage_scope_growth` with empty `review_options` and `arc inbox` routes
@@ -1235,7 +1347,7 @@ fn scope_growth_advisory_routes_status_and_inbox_to_lead_and_resets_on_brief_upd
         "begin",
         "growth-route",
         "--review-rounds",
-        "unlimited",
+        "3",
         "--no-worktree",
     ])));
     stdout(
@@ -1322,23 +1434,28 @@ fn scope_growth_advisory_routes_status_and_inbox_to_lead_and_resets_on_brief_upd
         .lines()
         .find_map(|line| line.strip_prefix("finding: "))
         .unwrap();
-    let status_cr2 = json_stdout(repo.arc(&repo.root).args(["status", &cid, "--json"]));
-    assert_eq!(
-        status_cr2["next_action"], "triage_scope_growth",
-        "{status_cr2}"
-    );
-    let inbox_cr2 = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
-    assert_eq!(
-        inbox_cr2["changes-requested"][0]["next_actor"], "lead",
-        "{inbox_cr2}"
-    );
-
-    // (3) Lead resolves f2, records brief v2, and snapshots ps-03 -> routing clears
-    // back to `request_review` / `reviewer`, while cumulative `scope_expanded` stays true!
+    assert_lead_handoff(&repo, &cid, Some(f2), "triage_scope_growth");
+    // Both guards apply at round two. Disposing the finding changes neither.
+    stdout(repo.arc(&repo.root).args(["review-rounds", &cid, "2"]));
+    assert_lead_handoff(&repo, &cid, Some(f2), "triage_round_limit");
     stdout(
         repo.arc(&repo.root)
             .args(["resolve", &cid, f2, "--status", "obsolete"]),
     );
+    assert_lead_handoff(&repo, &cid, None, "triage_round_limit");
+    stdout(repo.arc(&repo.root).args(["review-rounds", &cid, "3"]));
+    assert_lead_handoff(&repo, &cid, None, "triage_scope_growth");
+
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review-rounds", &cid, "unlimited"]),
+    );
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["status", &cid]))["next_action"],
+        "triage_scope_growth"
+    );
+
+    // (3) A fresh brief and snapshot clear routing but retain cumulative expansion.
     stdout(
         repo.arc(&repo.root)
             .args([

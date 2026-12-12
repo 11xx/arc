@@ -4261,6 +4261,7 @@ fn inbox_and_status_route_round_limited_changes_to_lead() {
 
     // (a) CR at round limit routes `changes-requested` to `lead`, not `implementer`.
     let status_cr = json_stdout(repo.arc(&repo.root).args(["status", &cid, "--json"]));
+    assert_eq!(status_cr["next_action"], "triage_round_limit");
     assert_eq!(status_cr["review_rounds"], 1, "{status_cr}");
     assert_eq!(status_cr["review_rounds_completed"], 1, "{status_cr}");
     let inbox_cr = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
@@ -4485,6 +4486,8 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
         .lines()
         .find_map(|l| l.strip_prefix("finding: "))
         .unwrap();
+    let st_r2_cr = json_stdout(repo.arc(&repo.root).args(["status", &cid]));
+    assert_eq!(st_r2_cr["next_action"], "triage_round_limit");
     let in_r2_cr = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
     assert_eq!(
         in_r2_cr["changes-requested"][0]["next_actor"], "lead",
