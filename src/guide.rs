@@ -8702,13 +8702,9 @@ SCHEMAS
   owns and versions; this rule counts the shapes arc defines, so that file
   takes no arc schema string.
 
-  Imports accept `arc-bundle/5` and `arc-replica-bundle/2` alongside
-  current export formats. Journal imports accept
-  `arc-journal-bundle/1`.
-  Their absent model provenance stays absent.
-
-  Ledger events and `arc-state/3` model attributions may carry
-  `recorder_model` for a sessionless subject (see `arc guide identity-options`).
+  Imports also accept `arc-bundle/5`, `arc-replica-bundle/2` and
+  `arc-journal-bundle/1`. Absent model provenance stays absent.
+  Ledger events and `arc-state/3` may carry `recorder_model`.
 
   Optional fields in `journal-events/2` preserve older inputs.
   - `pinned` can name a `guide` topic, `consumed` a `promoted_to_global`
