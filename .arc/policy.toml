@@ -106,6 +106,7 @@ paths = [
   "src/gitio/listing/tests.rs",
   "src/chain.rs",
   "src/commands/gatekeeping.rs",
+  "src/commands/gatekeeping/cleanup.rs",
   # Budgets, raises, base passes and concurrent batches decide whether a
   # passing run is green, and timing receipts are what a budget judges: a
   # defect accepts a run that should have been refused, or answers a gate
@@ -248,6 +249,7 @@ paths = [
   ".arc/review-ladder*.toml",
   # Artifact storage operations move the only copy of journal history.
   "src/journal.rs",
+  "src/journal/reattribute.rs",
   # Bundle import writes foreign artifact bodies and events into the journal.
   "src/journal_exchange.rs",
   # A rendered journal page is published and opened in a browser: the renderer
@@ -351,6 +353,7 @@ acknowledged_safe = [
   # appends nothing and nothing reads its output to decide a merge.
   "src/explain.rs",
   "src/guide.rs",
+  "src/guide/index.rs",
   # Projects journal pins into labelled guide text; writes no state and grants
   # no workflow authority.
   "src/journal/guide_topics.rs",
@@ -412,6 +415,8 @@ acknowledged_safe = [
   "src/worktree_usage.rs",
   # Discovery and CLI wiring: which repository, which command, which flags.
   "src/main.rs",
+  "src/workspace_cli.rs",
+  "src/cli_tests.rs",
   "src/project.rs",
   "src/registry.rs",
   # Sandbox writability probes, despite the name: it reads no policy.
