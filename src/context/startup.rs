@@ -1,0 +1,719 @@
+//! Private startup context. Only typed facts and local references cross the
+//! output boundary. Neither an assignment nor permission follows from a match.
+
+use super::{commands, gitio, journal, ChangeState, Ctx, Store};
+use crate::{config, ids, slots, status, ExecutionRole};
+use anyhow::Result;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::fs;
+use std::path::Path;
+
+const SCHEMA: &str = "arc-startup/1";
+const LIMIT: usize = 8192;
+type States = BTreeMap<String, ChangeState>;
+
+#[derive(Serialize)]
+struct View {
+    schema: &'static str,
+    selection: &'static str,
+    role: &'static str,
+    change_id: Option<String>,
+    safe_read: &'static str,
+    incomplete: bool,
+    journal: &'static str,
+    gaps: Vec<&'static str>,
+    omitted: BTreeMap<&'static str, usize>,
+    choices: Vec<Value>,
+    #[serde(flatten)]
+    facts: BTreeMap<&'static str, Value>,
+}
+
+impl View {
+    fn new(role: ExecutionRole) -> Self {
+        Self {
+            schema: SCHEMA,
+            selection: "ledger-inaccessible",
+            role: role.as_str(),
+            change_id: None,
+            safe_read: "orient",
+            incomplete: true,
+            journal: "unchecked",
+            gaps: Vec::new(),
+            omitted: BTreeMap::new(),
+            choices: Vec::new(),
+            facts: BTreeMap::new(),
+        }
+    }
+
+    fn gap(&mut self, reason: &'static str) {
+        self.incomplete = true;
+        self.gaps.push(reason);
+    }
+
+    fn rows(&mut self, key: &'static str, rows: impl Iterator<Item = Value>) {
+        let mut shown = Vec::new();
+        for row in rows {
+            if row.is_null() || shown.len() == 12 {
+                *self.omitted.entry(key).or_default() += 1;
+                self.incomplete = true;
+            } else {
+                shown.push(row);
+            }
+        }
+        self.facts.insert(key, Value::Array(shown));
+    }
+
+    fn render(&self, json: bool) -> String {
+        if json {
+            return serde_json::to_string(self).expect("startup contains JSON values");
+        }
+        let mut out = format!(
+            "{}  {}  {}  (role {})\n",
+            self.schema,
+            self.selection,
+            self.change_id.as_deref().unwrap_or("no selection"),
+            self.role
+        );
+        let read = match self.safe_read {
+            "log" => "arc log",
+            "choose" => "choose an ID and read arc resume --startup",
+            "journal" => "arc journal dir --explain",
+            _ => "arc guide orient",
+        };
+        let _ = writeln!(
+            out,
+            "Inspect only: {read} {}",
+            self.change_id.as_deref().unwrap_or("")
+        );
+        if self.incomplete {
+            let reason = if !self.gaps.is_empty() {
+                self.gaps.join(", ")
+            } else if !self.omitted.is_empty() {
+                "references omitted".to_string()
+            } else {
+                self.selection.to_string()
+            };
+            let _ = writeln!(out, "Context incomplete: {reason}");
+        }
+        for row in &self.choices {
+            let _ = writeln!(
+                out,
+                "  {}  branch={} worktree={} lease={}",
+                row["change_id"].as_str().unwrap_or_default(),
+                row["branch_matches"],
+                row["worktree_matches"],
+                row["lease_names_change"]
+            );
+        }
+        for key in [
+            "claim", "checkout", "head", "snapshot", "status", "recovery", "guards", "brief",
+            "probes", "findings", "kept", "sources",
+        ] {
+            if let Some(value) = self.facts.get(key) {
+                let _ = writeln!(out, "{key}: {}", text(value));
+            }
+        }
+        let _ = write!(out, "Journal: {}", self.journal);
+        for (key, n) in &self.omitted {
+            let _ = write!(out, "\nOmitted {key}: {n}");
+        }
+        out
+    }
+
+    fn bounded(mut self, json: bool) -> String {
+        // Budget the actual wire form including the final newline. Drop whole
+        // references, retaining their counts and the higher priority facts.
+        loop {
+            let body = self.render(json);
+            if body.len() < LIMIT {
+                return body;
+            }
+            self.incomplete = true;
+            if let Some(key) = ["sources", "kept", "findings", "probes"]
+                .into_iter()
+                .find(|key| {
+                    self.facts
+                        .get_mut(key)
+                        .and_then(Value::as_array_mut)
+                        .and_then(Vec::pop)
+                        .is_some()
+                })
+            {
+                *self.omitted.entry(key).or_default() += 1;
+            } else if self.choices.pop().is_some() {
+                *self.omitted.entry("choices").or_default() += 1;
+            } else {
+                return if json {
+                    r#"{"schema":"arc-startup/1","selection":"oversize","change_id":null,"incomplete":true,"safe_read":"orient"}"#.into()
+                } else {
+                    "arc-startup/1  Context incomplete (oversize). Inspect only: arc guide orient"
+                        .into()
+                };
+            }
+        }
+    }
+}
+
+fn text(value: &Value) -> String {
+    match value {
+        Value::Null => "—".to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) if a.is_empty() => "none".to_string(),
+        Value::Array(a) => a.iter().map(text).collect::<Vec<_>>().join(", "),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| format!("{}={}", k.replace('_', " "), text(v)))
+            .collect::<Vec<_>>()
+            .join("  "),
+        _ => value.to_string(),
+    }
+}
+
+pub(crate) fn print(
+    ctx: &Ctx,
+    role: ExecutionRole,
+    arg: Option<&str>,
+    flag: Option<&str>,
+    json: bool,
+) {
+    // A status read must not refresh a checkout's index.
+    std::env::set_var("GIT_OPTIONAL_LOCKS", "0");
+    let mut view = View::new(role);
+    if observe(ctx, arg, flag, &mut view).is_err() {
+        view.gap("ledger-inaccessible");
+    }
+    println!("{}", view.bounded(json));
+}
+
+// Without Git, resolve only the local binding and explicit scopes. Looking
+// for a relocated binding belongs to journal dir, which can walk the registry.
+fn rootless(cwd: &Path) -> Result<bool> {
+    let cfg = config::load()?;
+    if std::env::var_os("ARC_JOURNAL_DIR").is_some_and(|v| !v.is_empty())
+        || cfg
+            .journal_dirs
+            .keys()
+            .filter_map(|s| config::expand_tilde(s).ok())
+            .filter(|p| p.is_absolute())
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .any(|p| cwd.starts_with(p))
+    {
+        return Ok(true);
+    }
+    let dir = crate::registry::journals_root(&cfg).join(config::path_slug(cwd));
+    Ok(dir.is_dir() && journal::recorded_anchor(&dir)?.is_none_or(|a| Path::new(&a) == cwd))
+}
+
+fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) -> Result<()> {
+    let cwd = &ctx.cwd;
+    let mut store = match Store::discover_existing_for_reading(cwd) {
+        Ok(Some(store)) => store,
+        Ok(None) => {
+            view.selection = "no-ledger";
+            return Ok(());
+        }
+        Err(e) if super::not_inside_git_repository(&e) => {
+            view.selection = match rootless(cwd) {
+                Ok(true) => "journal-only",
+                Ok(false) => "unbound",
+                Err(_) => "journal-inaccessible",
+            };
+            view.safe_read = "journal";
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let root = gitio::toplevel(cwd)
+        .ok()
+        .and_then(|path| fs::canonicalize(path).ok());
+    if let Some(top) = &root {
+        store.review_clearance = crate::policy::load(top)
+            .map(|p| p.policy.review_clearance)
+            .unwrap_or(crate::policy::ReviewClearance::Assessed);
+    }
+    // Aggregate readers normally print per-change warnings with private
+    // paths. An unreadable peer can also hide a second checkout match.
+    let (states, warnings) = store.read_states()?;
+    if !warnings.is_empty() {
+        view.gap("unreadable-changes");
+        view.omitted.insert("changes", warnings.len());
+        return Ok(());
+    }
+    let branch = gitio::current_branch(cwd).ok().flatten();
+    let slot = root.as_deref().and_then(local_slot);
+    let lease = slot.as_ref().and_then(|s| s.lease.as_ref());
+    let holder = lease.and_then(|l| l.change_id.as_deref());
+    let matches = |state: &ChangeState| {
+        let branch_match = branch.as_ref().map(|b| b == &state.branch);
+        let path_match = state
+            .worktree
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_absolute())
+            .and_then(|path| fs::canonicalize(path).ok())
+            .zip(root.as_ref())
+            .map(|(p, root)| &p == root);
+        (branch_match, path_match)
+    };
+    let confirmed = |s: &ChangeState| {
+        matches(s) == (Some(true), Some(true)) && owned(root.as_deref(), s, slot.as_ref())
+    };
+    let mut candidates = Vec::new();
+    let selected = if let Some(subject) = arg.or(flag) {
+        let resolve = |s: &str| {
+            store
+                .resolve_change(s)
+                .ok()
+                .filter(|id| states.contains_key(id))
+        };
+        let id = resolve(subject);
+        if id.is_none() || arg.is_some() && flag.is_some_and(|s| resolve(s) != id) {
+            view.selection = "invalid-subject";
+            if ids::validate_id_component(subject).is_ok() {
+                candidates.extend(states.values().filter(|s| s.change_id.starts_with(subject)));
+            }
+            None
+        } else {
+            view.selection = "explicit";
+            id.and_then(|id| states.get(&id))
+        }
+    } else {
+        let open = || states.values().filter(|s| !s.is_closed());
+        candidates.extend(open().filter(|s| {
+            let (branch, path) = matches(s);
+            branch == Some(true) || path == Some(true) || holder == Some(s.change_id.as_str())
+        }));
+        match candidates.as_slice() {
+            [s] if confirmed(s) => {
+                view.selection = "checkout";
+                Some(*s)
+            }
+            [] => {
+                view.selection = "no-match";
+                candidates.extend(open());
+                None
+            }
+            _ => {
+                view.selection = "checkout-conflict";
+                None
+            }
+        }
+    };
+    let Some(state) = selected else {
+        if !candidates.is_empty() {
+            view.safe_read = "choose";
+        }
+        for s in candidates {
+            if view.choices.len() == 24 || ids::validate_id_component(&s.change_id).is_err() {
+                *view.omitted.entry("choices").or_default() += 1;
+                continue;
+            }
+            let (branch, path) = matches(s);
+            view.choices.push(json!({
+                "change_id": s.change_id, "branch_matches": branch, "worktree_matches": path,
+                "lease_names_change": holder.map(|id| id == s.change_id),
+            }));
+        }
+        return Ok(());
+    };
+    ids::validate_id_component(&state.change_id)?;
+    let (branch, path) = matches(state);
+    let agreed = !state.is_closed() && confirmed(state);
+    view.change_id = Some(state.change_id.clone());
+    view.safe_read = "log";
+    view.incomplete = false;
+    if state.is_closed() {
+        view.selection = "closed";
+    } else if !agreed {
+        view.gap("checkout-unconfirmed");
+    }
+    view.facts.insert(
+        "checkout",
+        json!({
+            "branch_matches": branch, "worktree_matches": path, "confirmed": agreed,
+            "lease_names_change": holder.map(|id| id == state.change_id),
+        }),
+    );
+    describe(ctx, &store, &states, state, agreed, view);
+    Ok(())
+}
+
+/// Pool::existing takes a creating lock. Read just this checkout's pool
+/// metadata and reuse the slot reader and Git owner checks without a lock.
+fn local_slot(root: &Path) -> Option<slots::SlotState> {
+    let name = root.file_name()?.to_str()?;
+    let parent = root.parent()?;
+    if !name.starts_with("slot-") || !slots::owned_here(root, parent) {
+        return None;
+    }
+    let record: Value = serde_json::from_slice(&fs::read(parent.join("pool.json")).ok()?).ok()?;
+    let pool = slots::Pool {
+        root: parent.to_owned(),
+        id: record["id"].as_str()?.to_owned(),
+        size: u32::try_from(record["size"].as_u64()?).ok()?,
+    };
+    let current = pool.read(name).ok()?;
+    pool.require_owned(root, &current).ok()?;
+    Some(current)
+}
+
+fn owned(root: Option<&Path>, state: &ChangeState, current: Option<&slots::SlotState>) -> bool {
+    let Some(root) = root else {
+        return false;
+    };
+    match (&state.slot, current) {
+        (Some(slot), Some(current)) => {
+            slot.held()
+                && slot.slot == current.name
+                && fs::canonicalize(&slot.root).ok().as_deref() == root.parent()
+                && fs::canonicalize(&slot.path).ok().as_deref() == Some(root)
+                && current.phase == slots::Phase::Recorded
+                && current.lease.as_ref().is_some_and(|lease| {
+                    lease.token == slot.token
+                        && lease.change_id.as_ref() == Some(&state.change_id)
+                        && lease.branch.as_ref() == Some(&state.branch)
+                })
+        }
+        (None, None) => {
+            state.worktree_owner_token.is_none()
+                || gitio::worktree_owner_matches(
+                    root,
+                    &state.change_id,
+                    state.worktree_owner_token.as_deref(),
+                )
+        }
+        _ => false,
+    }
+}
+
+fn describe(
+    ctx: &Ctx,
+    store: &Store,
+    states: &States,
+    state: &ChangeState,
+    agreed: bool,
+    view: &mut View,
+) {
+    let cwd = &ctx.cwd;
+    let claim = state.claim.as_ref().map(|held| {
+        let timing = crate::state::claim_timing_at(held, chrono::Utc::now());
+        let caller = (
+            ctx.actor.trim(),
+            ctx.harness.as_deref().unwrap_or("").trim(),
+            ctx.session.as_deref().unwrap_or("").trim(),
+        );
+        let recorded = (
+            held.owner.actor.as_str(),
+            held.owner.harness.as_str(),
+            held.owner.session.as_str(),
+        );
+        let known = |s: &str| !s.is_empty() && !crate::coordinate::is_placeholder(s);
+        let owner = if ![caller.0, caller.1, caller.2].into_iter().all(known) {
+            view.gap("caller-unknown");
+            "unknown"
+        } else if ![recorded.0, recorded.1, recorded.2].into_iter().all(known) {
+            view.gap("owner-unknown");
+            "unknown"
+        } else if caller == recorded {
+            "caller"
+        } else {
+            "other"
+        };
+        json!({
+            "owner": owner, "active": timing.active, "stale": timing.stale,
+            "expired": timing.expired, "stage": timing.stage
+        })
+    });
+    view.facts.insert("claim", json!(claim));
+    let head = if state.is_closed() {
+        state.closed_head().map(str::to_owned)
+    } else {
+        gitio::branch_head(cwd, &state.branch).ok()
+    }
+    .filter(|h| gitio::is_full_object_id(h));
+    if head.is_none() {
+        view.gap("head-unavailable");
+    }
+    view.facts.insert("head", json!(head));
+    let snapshot = state.latest_patchset().map(|p| {
+        let id =
+            p.id.strip_prefix("ps-")
+                .filter(|n| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()))
+                .map(|_| &p.id);
+        let revision = gitio::is_full_object_id(&p.head).then_some(&p.head);
+        if revision.is_none() || id.is_none() {
+            view.gap("snapshot-reference-unavailable");
+        }
+        let claim = state.claim.as_ref().map(|c| &c.claim_id);
+        json!({
+            "id": id, "head": revision,
+            "matches_head": head.as_ref().zip(revision).map(|(h,p)| h == p),
+            "brief_version": p.brief_version,
+            "claim_changed": p.claim_id.as_ref() != claim,
+        })
+    });
+    if snapshot.is_none() {
+        view.gap("no-snapshot");
+    }
+    view.facts.insert("snapshot", json!(snapshot));
+    references(state, view);
+
+    let report = match local_status(cwd, store, states, state, agreed, view) {
+        Ok(report) => report,
+        Err(_) => {
+            view.gap("status-inaccessible");
+            None
+        }
+    };
+    let dirty = if agreed {
+        match &report {
+            Some(report) => report.worktree_dirty,
+            None => gitio::is_clean(cwd).ok().map(|clean| !clean),
+        }
+    } else {
+        None
+    };
+    if agreed && dirty.is_none() {
+        view.gap("edits-unknown");
+    }
+    view.facts.get_mut("checkout").expect("selected checkout")["dirty"] = json!(dirty);
+    if let Some(report) = report {
+        view.journal = if state.is_closed() {
+            "unchecked"
+        } else if report.proof_check_error.is_some() {
+            view.gap("journal-proof-unavailable");
+            "inaccessible"
+        } else if journal::resolve_dir(cwd).is_ok_and(|dir| dir.join("events.jsonl").is_file()) {
+            "proof-checked"
+        } else {
+            view.gap("no-journal-log");
+            "missing"
+        };
+        project_status(state, &report, view);
+    } else {
+        view.facts.insert("status", Value::Null);
+        view.facts.insert("recovery", json!({
+            "holds": state.holds.len(), "landing_pending": state.pending_landing.is_some(),
+            "provisional_pending": store.provisional_intent(&state.change_id).ok().map(|i| i.is_some()),
+            "blocked_by_changes": commands::dependency_status(state, states).blocked,
+        }));
+        view.gap("live-evidence-unknown");
+    }
+}
+
+fn references(state: &ChangeState, view: &mut View) {
+    let brief = state.latest_brief().map(|b| {
+        json!({
+            "version": state.briefs.len(), "event": event_id(&b.event_id),
+            "plan": b.plan_ref.is_some() || b.plan_source.is_some(),
+            "slice": b.plan_slice.as_ref().map(|_| "brief.plan_slice")
+                .or_else(|| b.plan_source.as_ref().map(|_| "brief.plan_source.slice")),
+            "required_probes": b.acceptance_probes.len(), "required_reads": b.must_read.len(),
+        })
+    });
+    if brief.is_none() {
+        view.gap("no-brief");
+    }
+    view.facts.insert("brief", json!(brief));
+    use crate::model::KeptKind::*;
+    view.rows(
+        "kept",
+        [Rejected, Constraint, Verified, Hypothesis]
+            .into_iter()
+            .flat_map(|kind| {
+                state
+                    .kept
+                    .iter()
+                    .rev()
+                    .filter(move |k| k.kind == kind)
+                    .map(|k| {
+                        event_id(&k.event_id)
+                            .map_or(Value::Null, |id| json!({"kind":k.kind,"event":id}))
+                    })
+            }),
+    );
+    // The source slot identifies the exact file on local drill-down without
+    // putting an artifact filename, path or body into automatic context.
+    let source = |file: &str, at: &str, index: usize| {
+        let kind = journal::parse_artifact_name(file).map(|(_, _, kind)| kind);
+        let kind = match kind.as_deref() {
+            Some("memory") => "memory",
+            Some("handoff") => "handoff",
+            Some("plan") => "plan",
+            _ => "artifact",
+        };
+        json!({"kind":kind,"at":at,"index":index})
+    };
+    view.rows(
+        "sources",
+        state
+            .journal_ref
+            .iter()
+            .map(|file| source(file, "opening", 0))
+            .chain(
+                state
+                    .latest_patchset()
+                    .into_iter()
+                    .flat_map(|p| p.journal_refs.iter().enumerate())
+                    .map(|(i, r)| source(&r.file, "snapshot", i)),
+            ),
+    );
+}
+
+fn event_id(id: &str) -> Option<&str> {
+    id.parse::<ulid::Ulid>().is_ok().then_some(id)
+}
+
+/// Use the status derivation on held inputs. A live report can execute a
+/// declared environment probe, synthesize a merge tree, or discover foreign
+/// partners. When those reads are unsafe, retain only replayable guard facts.
+fn local_status(
+    cwd: &Path,
+    store: &Store,
+    states: &States,
+    state: &ChangeState,
+    agreed: bool,
+    view: &mut View,
+) -> Result<Option<status::StatusReport>> {
+    let declarations = crate::declarations::for_change(cwd, state)?;
+    let mut selected = Cow::Borrowed(state);
+    if !agreed && state.worktree.is_some() {
+        selected.to_mut().worktree = None;
+    }
+    let state = selected.as_ref();
+    let head = gitio::branch_head(cwd, &state.branch).ok();
+    let target = gitio::branch_head(cwd, &state.target_branch).ok();
+    let mut defer = false;
+    if declarations
+        .gates
+        .required_for(&state.profile)
+        .iter()
+        .any(|(_, gate)| gate.environment.is_some())
+    {
+        view.gap("environment-probe-required");
+        defer = true;
+    }
+    if !state.is_closed() {
+        if let (Some(head), Some(target)) = (&head, &target) {
+            if !gitio::is_ancestor(cwd, target, head)? && !gitio::is_ancestor(cwd, head, target)? {
+                view.gap("merge-preview-required");
+                defer = true;
+            }
+        }
+        if !state.cross_repo_lands_with.is_empty() {
+            view.gap("foreign-partners-unchecked");
+            defer = true;
+        }
+    }
+    let dependencies = commands::dependency_status(state, states);
+    let blocks = commands::changes_blocked_by(&state.change_id, states);
+    let fork = commands::fork::fork_slug_of_branch(&state.branch);
+    if defer {
+        selected
+            .to_mut()
+            .set_review_context(declarations.review_context);
+        let replay = status::build_as_of(
+            &selected,
+            &declarations.gates,
+            &declarations.policy,
+            declarations.target_unreadable,
+            dependencies,
+            blocks,
+            chrono::Utc::now(),
+            None,
+            fork,
+        )?;
+        guards(&replay, "recorded", view);
+        return Ok(None);
+    }
+    let mut report = status::build(state, cwd, &declarations, dependencies, blocks, fork)?;
+    guards(&report, "live", view);
+    report.require_provisional_replay(crate::provisional::obsolete_ancestry(cwd, state, states)?);
+    if state.cross_repo_lands_with.is_empty() {
+        report.require_lands_with(commands::land::lands_with_report(state, states));
+    }
+    report.require_replay_snapshot(crate::provisional::needs_replay_snapshot(
+        cwd, store, state,
+    )?);
+    report.select_mode(
+        crate::integration::Mode::Authoritative,
+        crate::replica::integration_refusal(store)?,
+    );
+    commands::provisional::attach_pending_transition(&mut report, cwd, store, &state.change_id)?;
+    Ok(Some(report))
+}
+
+fn guards(report: &status::StatusReport, basis: &str, view: &mut View) {
+    let rounds = report.at_review_round_limit();
+    let growth = report.closure.is_none() && report.scope_growth_tripped();
+    let measured = report.latest_patchset.is_none() || report.scope_drift.is_some();
+    if !measured && report.closure.is_none() {
+        view.gap("scope-drift-unavailable");
+    }
+    view.facts.insert("guards", json!({
+        "basis": basis, "round_limit": rounds, "scope_growth": measured.then_some(growth),
+        "completed": report.review_rounds_completed, "routing_limit": report.routing_review_rounds,
+        "declared_limit": report.review_rounds,
+        "decision": (rounds || growth).then_some("lead-pending")
+    }));
+}
+
+fn project_status(state: &ChangeState, report: &status::StatusReport, view: &mut View) {
+    // Action operands can be gate names, paths, branch names or arbitrary
+    // rejection prose. Only the fixed action class is fit for this channel.
+    let code = report.next_action.as_str();
+    let action = if report.approval_rejection_reason.as_deref() == Some(code) {
+        "approval-rejected"
+    } else {
+        match code {
+            "none:closed"
+            | "wait_for:blockers"
+            | "repair_blockers:metadata"
+            | "iterating:clear" => code,
+            _ => code.split(':').next().unwrap_or_default(),
+        }
+    };
+    view.facts.insert("status", json!({
+        "action": action, "blockers": report.blockers(), "holds": report.holds.len(),
+        "landing_pending": report.pending_landing.is_some(),
+        "provisional_pending": !report.unfinished_provisional_integrations.is_empty(),
+        "target_head": report.observed_target_head, "needs_rebase": report.needs_rebase,
+        "adopted_fork_markers": "unchecked",
+        "brief_drift": report.brief.as_ref().and_then(|b| b.base_drift.as_ref()),
+        "gates_required": report.gates.len(),
+        "gates_green": report.gates.iter().filter(|g| g.green_at_head).count(),
+        "unproved_items": report.proof_check_error.is_none().then_some(report.unproved_items.len()),
+        "verdict": report.verdict.as_ref().map(|v| v.verdict),
+        "contested": report.verdict_contested, "approval_at_head": report.has_valid_approval,
+        "open_findings": report.blocker_summary.open_findings,
+        "blocking_findings": report.open_blocking_findings.len(),
+    }));
+    view.rows("probes", report.probes.iter().enumerate().map(|(i,p)| {
+        json!({
+            "index": i, "brief_version": p.brief_version,
+            "discriminating_at_snapshot": p.discriminating_at_head,
+            "discriminating_at_head": report.current_head.as_ref().map(|h| h == &p.final_revision && p.discriminating_at_head),
+            "undischargeable": p.undischargeable
+        })
+    }));
+    let unresolved = report.findings.iter().filter(|f| {
+        state.findings.get(&f.id).is_some_and(|finding| {
+            status::finding_currently_open(finding, f.resolution_commit_status.as_ref())
+        })
+    });
+    view.rows(
+        "findings",
+        unresolved.map(|f| {
+            if f.id.strip_prefix('f').and_then(event_id).is_none() {
+                return Value::Null;
+            }
+            json!({
+                "id": f.id, "blocking": f.blocking, "severity": f.severity, "contested": f.contested
+            })
+        }),
+    );
+}

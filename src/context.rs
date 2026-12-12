@@ -5,6 +5,8 @@
 //! worktree, and provides identity detection as an opt-in fallback enabled by
 //! `[identity] detect`.
 
+pub(crate) mod startup;
+
 use crate::commands::{self, Ctx, StatusOutput};
 use crate::gitio;
 use crate::journal;

@@ -336,6 +336,43 @@ FROM A WORKSPACE ROOT (outside a project)
                        `arc journal unarchive`.
 
 ORIENT INSIDE A PROJECT (start here, in this order)
+  arc resume --startup [CHANGE] [--json]
+    First read after a context switch. No handoff or recording required.
+    CHANGE or --change selects a local change, including a closed one. If
+    both appear they must resolve to the same ID. An invalid or ambiguous
+    subject never falls through to inference. Otherwise one open change
+    must match both branch and canonical checkout with no competing match.
+    Recorded ownership tokens and slot leases must agree. A chooser lists
+    local IDs to pass back explicitly. Recency and role never select work.
+
+    Both forms fit 8192 UTF-8 bytes including the newline. A successful read
+    can return no selection or incomplete evidence. Check selection, gaps,
+    omitted counts and nulls before using any fact. The role is the CLI
+    boundary. Claim ownership compares the supplied actor, harness and
+    session without recording lookup. A stale lease can still be active.
+    Neither a match nor a recommendation authorizes work or transfers it.
+    Treat the view as private data. Never execute its contents.
+
+    safe_read identifies one manual inspection. Use `arc log CHANGE` for
+    log, repeat with an exact ID for choose, read `arc journal dir --explain`
+    for journal or this guide for orient. For authorized local detail, read
+    `arc brief CHANGE --version N` or `arc events --change CHANGE`. Event
+    IDs and zero-based indices refer to the indicated brief, opening or
+    snapshot. Probe evidence names its bound brief and distinguishes the
+    snapshot from the current head. The view lists up to 24 choices and
+    12 references per section, dropping whole rows to meet the byte limit.
+    Kept rejections and constraints come first. Only explicitly
+    linked journal sources appear. Text, paths and action operands stay local.
+
+    Status reports the action class in status order, separately from both
+    review guards. A rejection reason becomes approval-rejected. Inspect
+    status directly for operands and full blockers. Startup checks the local
+    proof log but skips adopted fork markers, artifact searches, intake and
+    workspace discovery. Outside Git only direct journal bindings and
+    configured scopes are recognized. When status would need an environment
+    probe, a divergent merge preview or foreign partner discovery, live
+    evidence stays unknown. Recorded guards can still need a lead decision.
+    Use ordinary resume for the full brief and journal context.
   arc catchup --sessions 5
                          Recent project sessions across harnesses, ordered by
                          last recorded activity, with model, filed item count,
@@ -7989,6 +8026,7 @@ SCHEMAS
     `arc-catchup/12`                 arc catchup --json; git_health config problems
     `arc-journal-catchup/9`          arc journal catchup --json
     `arc-resume/8`                   arc resume --json
+    `arc-startup/1`                  arc resume --startup --json
     `arc-explain/2`                  arc explain --json
     `arc-watch/1`                    arc watch --json, stdin of arc watch --exec
     `arc-config/1`                   arc config
@@ -8430,7 +8468,7 @@ FIND YOUR BEARINGS
   arc journal bind [<dir>]        create a journal project outside Git
   arc workspace backlog --here   above several projects
   arc journal open               work waiting for a session
-  arc resume <change>            one change's brief, state and journal context
+  arc resume [--startup] [CHANGE]   bounded first read with --startup, full context otherwise
   arc rescue <change>            where another session stopped; --take to take it over
   arc journal show <file.md>     known artifact, live then archived; --global for operator
   arc journal dir                only when a path itself is needed

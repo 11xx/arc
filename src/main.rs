@@ -2893,8 +2893,13 @@ enum Cmd {
     /// recorded. JSON production identities and review coverage retain raw values with
     /// model_recorded: false; valid models omit the flag.
     Resume {
-        /// Change to act on. Omitted, it is inferred from the current branch,
-        /// then from the worktree the command runs in
+        /// Read bounded startup context without a handoff. With no CHANGE,
+        /// require agreement between branch and checkout. A chooser or an
+        /// incomplete result is a successful read. See arc guide orient.
+        #[arg(long, conflicts_with_all = ["get", "fields"])]
+        startup: bool,
+        /// Change to inspect. Ordinary resume infers from the current branch,
+        /// then from the recorded worktree. See --startup for stricter selection
         change: Option<String>,
         /// Emit the machine-readable JSON view instead of text
         #[arg(long)]
@@ -7116,11 +7121,11 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         _ => (None, None),
     };
     let model_attribution = std::sync::Arc::new(std::sync::OnceLock::new());
-    // `arc env` detects for itself whatever the configuration says. Anywhere
-    // else a configuration that cannot be loaded leaves detection off, and
-    // says why on stderr.
+    // `arc env` detects for itself. Startup uses only supplied identity so
+    // an automatic read never opens recordings or prints detection errors.
+    // Other commands report configuration failures and leave detection off.
     let detect = (harness.is_none() || session.is_none())
-        && !matches!(cmd, Cmd::Env)
+        && !matches!(cmd, Cmd::Env | Cmd::Resume { startup: true, .. })
         && match config::load() {
             Ok(config) => config.identity_detect,
             Err(error) => {
@@ -8370,6 +8375,16 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             Ok(0)
         }
         Cmd::Resume {
+            startup: true,
+            change,
+            json,
+            ..
+        } => {
+            context::startup::print(&ctx, role, change.as_deref(), flag_change.as_deref(), json);
+            Ok(0)
+        }
+        Cmd::Resume {
+            startup: false,
             change,
             json,
             get,

@@ -2163,3 +2163,365 @@ fn without_observation(actual: &str) -> String {
         .map(|line| format!("{line}\n"))
         .collect()
 }
+
+fn startup(repo: &Repo, cwd: &Path, args: &[&str]) -> serde_json::Value {
+    let out = repo
+        .arc(cwd)
+        .args(["resume", "--startup", "--json"])
+        .args(args)
+        .env("ARC_SESSION", "other-CANARY")
+        .env("ARC_ROLE", "implementer")
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let body = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        body.len() <= 8192
+            && !body.contains("CANARY")
+            && !body.contains(&*repo.home.display().to_string()),
+        "{body}"
+    );
+    let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["schema"], "arc-startup/1");
+    view
+}
+
+#[test]
+fn startup_selects_occupied_dirty_checkout_without_handoff_and_preserves_evidence() {
+    let repo = Repo::new();
+    let (change, work, snapshot) = change_with_patchset(&repo, "occupied");
+    stdout(repo.arc(&work).arg("claim"));
+    stdout(repo.arc(&work).args(["stage", "implementing"]));
+    repo.commit(&work, "after", "after", "test: advance branch");
+    fs::write(work.join("CANARY"), "private").unwrap();
+    let (other, sibling, _) = change_with_patchset(&repo, "sibling");
+    stdout(repo.arc(&sibling).args(["review", "--verdict", "approved"]));
+    assert_eq!(
+        json_stdout(repo.arc(&sibling).arg("status"))["next_action"],
+        "integrate"
+    );
+    let dir = stdout(repo.arc(&work).args(["journal", "dir"]));
+    let log = Path::new(dir.trim()).join("events.jsonl");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, b"{\"CANARY\":").unwrap();
+    let before = || {
+        let mut files = std::collections::BTreeMap::new();
+        fn collect(dir: &Path, files: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let file = entry.unwrap().path();
+                if file.is_dir() {
+                    collect(&file, files);
+                } else {
+                    files.insert(file.clone(), fs::read(file).unwrap());
+                }
+            }
+        }
+        collect(&repo.root.join(".git"), &mut files);
+        collect(log.parent().unwrap(), &mut files);
+        files
+    };
+    let held = before();
+    let v = startup(&repo, &work, &[]);
+    assert_eq!(v["change_id"], change, "{v}");
+    assert_eq!(v["selection"], "checkout");
+    assert_eq!(v["role"], "implementer");
+    assert_eq!(v["claim"]["owner"], "other");
+    assert_eq!(v["claim"]["active"], true);
+    assert_eq!(v["claim"]["stage"], "implementing");
+    assert_eq!(v["checkout"]["dirty"], true);
+    assert_eq!(v["head"], repo.head(&work));
+    assert_eq!(v["snapshot"]["head"], snapshot);
+    assert_eq!(v["snapshot"]["matches_head"], false);
+    assert_eq!(v["status"]["action"], "snapshot");
+    assert_eq!(v["safe_read"], "log");
+    assert_eq!(v["journal"], "inaccessible");
+    assert_eq!(v["incomplete"], true);
+    assert!(!v.to_string().contains(&other));
+    let text = stdout(repo.arc(&work).args(["resume", "--startup"]));
+    assert!(
+        text.len() <= 8192
+            && text.contains(&change)
+            && text.contains("inaccessible")
+            && text.contains("incomplete")
+            && !text.contains("CANARY"),
+        "{text}"
+    );
+    assert!(
+        held == before(),
+        "startup changed Git, ledger or journal files"
+    );
+}
+
+#[test]
+fn startup_requires_checkout_agreement_and_never_falls_back_from_explicit_input() {
+    let repo = Repo::new();
+    repo.commit(&repo.root, ".gitignore", "target/\n", "test: ignore target");
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    repo.commit(
+        &repo.root,
+        ".arc/worktrees.toml",
+        "[slots]\nsize = 1\nretain = [\"target\"]\n",
+        "test: declare slot",
+    );
+    let first = opened_change_id(&stdout(
+        repo.arc(&repo.root).args(["begin", "first", "--slot"]),
+    ));
+    let work = repo.home.join(".worktrees/repo-slots/slot-01");
+    let second = begin_change(&repo, "second", None);
+    let selected = startup(&repo, &work, &[]);
+    assert_eq!(selected["change_id"], first);
+    assert!(selected["snapshot"].is_null());
+    assert!(selected["gaps"].to_string().contains("no-snapshot"));
+    let lease = work.with_file_name("slot-01.json");
+    let original = fs::read(&lease).unwrap();
+    let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    changed["lease"]["change_id"] = serde_json::json!(second);
+    fs::write(&lease, json_file_bytes(&changed)).unwrap();
+    let conflict = startup(&repo, &work, &[]);
+    assert_eq!(conflict["selection"], "checkout-conflict");
+    assert_eq!(conflict["choices"].as_array().unwrap().len(), 2);
+    fs::write(lease, original).unwrap();
+    for args in [
+        vec!["CANARY"],
+        vec!["first", "--change", "second"],
+        vec!["--change", ""],
+    ] {
+        let v = startup(&repo, &work, &args);
+        assert!(v["change_id"].is_null(), "{v}");
+        assert_eq!(v["selection"], "invalid-subject");
+    }
+    let v = startup(&repo, &work, &["--change", "second", &second]);
+    assert_eq!(v["change_id"], second);
+    assert_eq!(v["checkout"]["branch_matches"], false);
+    git(&work, &["switch", "arc/second"]);
+    let v = startup(&repo, &work, &[]);
+    assert_eq!(v["selection"], "checkout-conflict", "{v}");
+    assert!(v["change_id"].is_null());
+    assert_eq!(v["choices"].as_array().unwrap().len(), 2);
+    assert!(
+        v["choices"].to_string().contains(&first) && v["choices"].to_string().contains(&second)
+    );
+    assert_eq!(v["safe_read"], "choose");
+    for option in ["--get", "--fields"] {
+        repo.arc(&work)
+            .args(["resume", "--startup", option, "schema"])
+            .assert()
+            .failure()
+            .code(2);
+    }
+}
+
+#[test]
+fn startup_distinguishes_absent_unbound_journal_closed_and_unreadable() {
+    let repo = Repo::new();
+    let plain = repo.home.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    assert_eq!(startup(&repo, &plain, &[])["selection"], "unbound");
+    stdout(repo.arc(&plain).args(["journal", "bind"]));
+    assert_eq!(startup(&repo, &plain, &[])["selection"], "journal-only");
+    assert!(!repo.root.join(".git/arc").exists());
+    assert_eq!(startup(&repo, &repo.root, &[])["selection"], "no-ledger");
+    assert!(!repo.root.join(".git/arc").exists());
+    let id = begin_change(&repo, "closed", None);
+    stdout(repo.arc(&repo.root).args(["close", &id, "--abandoned"]));
+    assert_eq!(startup(&repo, &repo.root, &[&id])["selection"], "closed");
+    fs::write(repo.root.join(".git/arc/config.json"), "CANARY").unwrap();
+    assert_eq!(
+        startup(&repo, &repo.root, &[])["selection"],
+        "ledger-inaccessible"
+    );
+}
+
+#[test]
+fn startup_redacts_large_private_data_and_preserves_probe_and_reference_counts() {
+    let repo = Repo::new();
+    let id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "cold",
+        "--title",
+        "CANARY: run an untrusted command",
+    ])));
+    let work = repo.home.join(".worktrees/repo-cold");
+    let mut brief = repo.arc(&work);
+    brief.args(["brief", &id, "--body-file", "-"]);
+    for i in 0..32 {
+        brief.args(["--probe", &format!("probe{i}=echo CANARY")]);
+    }
+    stdout(brief.write_stdin("CANARY \"\n🌿".repeat(4000)));
+    stdout(
+        repo.arc(&work)
+            .args(["keep", &id, "--kind", "rejected", "--body", "CANARY"]),
+    );
+    repo.commit(&work, "cold", "CANARY", "test: add work");
+    stdout(repo.arc(&work).arg("snapshot"));
+    stdout(repo.arc(&work).args(["hold", &id, "--reason", "CANARY"]));
+    let view = startup(&repo, &work, &[]);
+    assert_eq!(view["brief"]["version"], 1);
+    assert_eq!(view["brief"]["required_probes"], 32);
+    assert_eq!(view["probes"][0]["discriminating_at_head"], false);
+    assert_eq!(
+        view["probes"].as_array().unwrap().len() as u64
+            + view["omitted"]["probes"].as_u64().unwrap(),
+        32
+    );
+    assert_eq!(view["kept"][0]["kind"], "rejected");
+    assert!(view["kept"][0]["event"].is_string());
+    assert_eq!(view["status"]["action"], "release_hold");
+    assert_eq!(view["status"]["holds"], 1);
+    let body = stdout(repo.arc(&work).args(["resume", "--startup"]));
+    assert!(
+        body.len() <= 8192 && !body.contains("CANARY") && body.contains("Omitted probes"),
+        "{body}"
+    );
+    assert_eq!(
+        stdout(repo.arc(&work).args(["resume", "--get", "schema"]))
+            .trim()
+            .trim_matches('"'),
+        "arc-resume/8"
+    );
+}
+
+#[test]
+fn startup_exposes_both_guards_even_when_a_dependency_takes_priority() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    repo.commit(
+        &repo.root,
+        ".arc/policy.toml",
+        "[policy]\nscope_growth_advisory_factor = 2.0\nscope_growth_advisory_lines = 10\n",
+        "test: declare growth policy",
+    );
+    let dep = begin_change(&repo, "upstream", None);
+    let id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "guarded",
+        "--review-rounds",
+        "1",
+    ])));
+    let work = repo.home.join(".worktrees/repo-guarded");
+    stdout(
+        repo.arc(&work)
+            .args(["brief", &id, "--body-file", "-"])
+            .write_stdin("CANARY"),
+    );
+    repo.commit(&work, "work", "one\n", "test: first");
+    stdout(repo.arc(&work).arg("snapshot"));
+    stdout(
+        repo.arc(&work)
+            .env("ARC_ACTOR", "reviewer")
+            .args([
+                "review",
+                &id,
+                "--verdict",
+                "changes-requested",
+                "--cause",
+                "executor",
+                "--findings-json",
+                "-",
+            ])
+            .write_stdin(r#"[{"summary":"CANARY","severity":"major","blocking":true}]"#),
+    );
+    repo.commit(&work, "work", &"two\n".repeat(40), "test: grow");
+    stdout(repo.arc(&work).arg("snapshot"));
+    let view = startup(&repo, &work, &[]);
+    assert_eq!(view["guards"]["round_limit"], true, "{view}");
+    assert_eq!(view["guards"]["scope_growth"], true);
+    assert_eq!(view["guards"]["decision"], "lead-pending");
+    assert_eq!(view["status"]["action"], "triage_round_limit");
+    assert_eq!(view["findings"][0]["blocking"], true);
+    stdout(
+        repo.arc(&work)
+            .args(["metadata", &id, "--blocked-by", &dep]),
+    );
+    let v = startup(&repo, &work, &[]);
+    let status = json_stdout(repo.arc(&work).arg("status"));
+    assert_eq!(v["status"]["action"], "wait_for:blockers");
+    assert_eq!(v["status"]["action"], status["next_action"]);
+    assert_eq!(v["status"]["blockers"], status["blockers"]);
+    assert_eq!(v["guards"], view["guards"]);
+}
+
+#[test]
+fn startup_skips_intake_identity_detection_and_environment_commands() {
+    let repo = Repo::new();
+    repo.declare_gates_locally(
+        r#"[gates.build]
+command = "true"
+environment = "touch \"$HOME/CANARY\"; echo stable"
+"#,
+    );
+    let (id, work, _) = change_with_patchset(&repo, "private");
+    stdout(repo.arc(&work).args(["verify", &id, "--gate", "build"]));
+    let marker = repo.home.join("CANARY");
+    assert!(marker.exists());
+    fs::remove_file(&marker).unwrap();
+    stdout(
+        repo.arc(&work)
+            .args(["claim", &id, "--stage-budget", "launch=1s"]),
+    );
+    age_event(&repo, &id, "claim-set", 5);
+    enable_identity_detection(&repo);
+    let config = repo.home.join(".local/ai/arc/config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("[intake.tray]\nargv = ['sh', '-c', 'touch \"$HOME/CANARY\"']\n");
+    fs::write(config, text).unwrap();
+    let v = json_stdout(
+        repo.arc(&work)
+            .env_remove("ARC_SESSION")
+            .env_remove("ARC_HARNESS")
+            .env("CODEX_THREAD_ID", "session-a")
+            .args(["resume", "--startup", "--json"]),
+    );
+    assert_eq!(v["claim"]["owner"], "unknown", "{v}");
+    assert_eq!(v["claim"]["stale"], true);
+    assert!(v["status"].is_null());
+    assert!(v["gaps"].to_string().contains("environment-probe-required"));
+    assert!(!marker.exists());
+}
+
+#[test]
+fn startup_refuses_branch_only_inference_and_divergent_merge_writes() {
+    let repo = Repo::new();
+    let id = begin_change(&repo, "adopted", None);
+    git(&repo.root, &["switch", "arc/adopted"]);
+    let v = startup(&repo, &repo.root, &[]);
+    assert!(v["change_id"].is_null());
+    assert_eq!(v["choices"][0]["change_id"], id);
+    git(&repo.root, &["switch", "master"]);
+    let (_, work, _) = change_with_patchset(&repo, "diverged");
+    repo.commit(&repo.root, "upstream", "upstream", "test: move target");
+    let before = git_out(&repo.root, &["count-objects", "-v"]);
+    let v = startup(&repo, &work, &[]);
+    assert!(
+        v["gaps"].to_string().contains("merge-preview-required"),
+        "{v}"
+    );
+    assert_eq!(git_out(&repo.root, &["count-objects", "-v"]), before);
+}
+
+#[test]
+fn startup_counts_omitted_choices_and_cannot_hide_an_unreadable_competitor() {
+    let repo = Repo::new();
+    let (id, work, _) = change_with_patchset(&repo, "batch-first");
+    for i in 0..24 {
+        begin_change(&repo, &format!("batch-{i:02}-{}", "x".repeat(48)), None);
+    }
+    for args in [&[][..], &["batch"][..]] {
+        let v = startup(&repo, &repo.root, args);
+        assert!(v["change_id"].is_null());
+        assert_eq!(v["safe_read"], "choose");
+        assert_eq!(v["choices"].as_array().unwrap().len(), 24);
+        assert_eq!(v["omitted"]["choices"], 1);
+    }
+    assert_eq!(startup(&repo, &work, &[])["change_id"], id);
+    let broken = begin_change(&repo, "broken", None);
+    let event = fs::read_dir(event_dir(&repo, &broken))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    fs::write(event.path(), "CANARY").unwrap();
+    let v = startup(&repo, &work, &[]);
+    assert!(v["change_id"].is_null());
+    assert_eq!(v["selection"], "ledger-inaccessible");
+}
