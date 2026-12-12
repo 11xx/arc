@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 /// A canonical checkout and the administrative directory Git selects for it.
 /// Resolving both prevents aliases and nested repositories from sharing answers.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub(super) struct Repository {
+pub(crate) struct Repository {
     pub directory: PathBuf,
     pub admin: PathBuf,
 }
 
-pub(super) fn repository(cwd: &Path) -> Option<Repository> {
+pub(crate) fn repository(cwd: &Path) -> Option<Repository> {
     let cwd = cwd.canonicalize().ok()?;
     for directory in cwd.ancestors() {
         let dot = directory.join(".git");

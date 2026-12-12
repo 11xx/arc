@@ -5852,6 +5852,9 @@ enum RunCmd {
         /// Brief event given to the run, when one exists
         #[arg(long = "brief-event")]
         brief_event_id: Option<String>,
+        /// Advisory arc-work-intent/1 JSON for this round only. See arc coordinate --help
+        #[arg(long, value_name = "JSON")]
+        intent: Option<String>,
         /// Free-text dispatch note
         #[arg(long)]
         note: Option<String>,
@@ -9228,6 +9231,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         },
         Cmd::Run { cmd } => match cmd {
             RunCmd::Dispatch {
+                intent,
                 route,
                 worktree,
                 change,
@@ -9240,6 +9244,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 commands::dispatch_run(
                     &ctx,
                     commands::DispatchInput {
+                        intent,
                         route,
                         worktree,
                         change,

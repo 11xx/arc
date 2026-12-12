@@ -137,6 +137,136 @@ impl JournalRefVia {
     }
 }
 
+const WORK_INTENT_SCHEMA: &str = "arc-work-intent/1";
+
+/// Advisory access declarations. Both CLI and persisted values pass through
+/// the same decoder before they can participate in a comparison.
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkIntent {
+    schema: String,
+    pub(crate) entries: Vec<Access>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessKind {
+    Path,
+    Directory,
+    Contract,
+    Resource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessMode {
+    Read,
+    Write,
+    Shared,
+    Exclusive,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Access {
+    pub kind: AccessKind,
+    pub name: String,
+    pub mode: AccessMode,
+}
+
+impl Access {
+    pub(crate) fn valid(&self) -> bool {
+        use AccessKind::*;
+        use AccessMode::*;
+        fn label(s: &str) -> bool {
+            !s.is_empty()
+                && s != "."
+                && s != ".."
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        }
+        if self.name.len() > 256 {
+            return false;
+        }
+        match self.kind {
+            Path | Directory => {
+                matches!(self.mode, Read | Write)
+                    && validate_overlay_path(&self.name).is_ok()
+                    && !self.name.contains(['~', ':', '\u{fffd}', '$'])
+                    && !self.name.chars().any(char::is_control)
+                    && self
+                        .name
+                        .split('/')
+                        .all(|p| p.trim() == p && !p.eq_ignore_ascii_case(".git"))
+            }
+            Contract => {
+                matches!(self.mode, Read | Write)
+                    && self
+                        .name
+                        .split_once(':')
+                        .is_some_and(|(ns, key)| label(ns) && label(key))
+            }
+            Resource => {
+                matches!(self.mode, Shared | Exclusive)
+                    && self
+                        .name
+                        .split_once(':')
+                        .is_some_and(|(ns, key)| matches!(ns, "host" | "account") && label(key))
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkIntent {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            schema: String,
+            entries: Vec<Access>,
+        }
+        let invalid = || serde::de::Error::custom("invalid arc-work-intent/1 declaration");
+        let Input { schema, entries } = Input::deserialize(d).map_err(|_| invalid())?;
+        let mut seen = std::collections::BTreeSet::new();
+        if schema != WORK_INTENT_SCHEMA
+            || !(1..=64).contains(&entries.len())
+            || !entries
+                .iter()
+                .all(|entry| entry.valid() && seen.insert((entry.kind, &entry.name)))
+        {
+            return Err(invalid());
+        }
+        Ok(Self { schema, entries })
+    }
+}
+
+impl WorkIntent {
+    /// A missing field preserves an undeclared assignment. An explicit null
+    /// or a declaration copied onto another event cannot bind a subject.
+    pub(crate) fn check_dispatch(value: &serde_json::Value) -> anyhow::Result<()> {
+        if let Some(intent) = value.get("work_intent") {
+            anyhow::ensure!(
+                value["event_type"] == "run-dispatched"
+                    && value["change_id"] == crate::store::Store::REPOSITORY_SCOPE
+                    && intent.is_object()
+                    && ["change", "fork", "range", "journal"]
+                        .iter()
+                        .filter(|field| !value[**field].is_null())
+                        .count()
+                        == 1,
+                "work intent requires one repository dispatch subject"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse(raw: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(raw.len() <= 32768, "intent exceeds 32768 bytes");
+        serde_json::from_str(raw).map_err(|_| {
+            anyhow::anyhow!("invalid arc-work-intent/1 declaration, see arc coordinate --help")
+        })
+    }
+}
+
 /// Where work was discussed, as identifiers arc stores and never resolves.
 ///
 /// A thread belongs to some external system — a remote UI, a chat service, a
@@ -2663,6 +2793,8 @@ pub enum Payload {
     /// only to a change would be unavailable to exactly the work that most
     /// needs it.
     RunDispatched {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_intent: Option<WorkIntent>,
         route: String,
         worktree: String,
         #[serde(skip_serializing_if = "Option::is_none")]

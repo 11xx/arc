@@ -446,7 +446,7 @@ type Opener = Box<dyn Fn() -> Result<Option<Store>> + Send + Sync>;
 /// bounds so `proved` agrees with `arc status`.
 pub(crate) struct Ledger {
     label: String,
-    repo: Option<PathBuf>,
+    pub(crate) repo: Option<PathBuf>,
     opener: Opener,
     /// Coordination projects all spans separately and consumes only item readiness.
     coordination: bool,

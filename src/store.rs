@@ -964,16 +964,21 @@ fn typed_repository_events(raw: Vec<(String, serde_json::Value)>) -> Result<Vec<
     let _phase = crate::perf::phase("decode");
     crate::perf::ledger("repository", "typed", raw.len() as u64);
     raw.into_iter()
-        .filter_map(|(_, value)| match serde_json::from_value::<Event>(value) {
-            Ok(event) if matches!(event.payload, Payload::Unknown) => None,
-            other => Some(
-                other
-                    .context("malformed repository event")
-                    .and_then(|event| {
-                        crate::gate_work::validate_event(&event)?;
-                        Ok(event)
-                    }),
-            ),
+        .filter_map(|(_, value)| {
+            if let Err(error) = crate::model::WorkIntent::check_dispatch(&value) {
+                return Some(Err(error));
+            }
+            match serde_json::from_value::<Event>(value) {
+                Ok(event) if matches!(event.payload, Payload::Unknown) => None,
+                other => Some(
+                    other
+                        .context("malformed repository event")
+                        .and_then(|event| {
+                            crate::gate_work::validate_event(&event)?;
+                            Ok(event)
+                        }),
+                ),
+            }
         })
         .collect()
 }

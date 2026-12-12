@@ -224,3 +224,108 @@ pub(super) fn print_report(report: &Coordination) {
         println!("unknown {}  {}", gap.subject, gap.reason);
     }
 }
+
+pub(super) fn print_comparison(comparison: &super::Comparison, report: &Coordination) {
+    use super::Source;
+    println!("overlap  {} candidate pairs  {} reasons  {} undeclared  (live use and compatibility unknown)", comparison.candidate_pairs, comparison.pairs.len(),comparison.undeclared);
+    for (i, row) in comparison.rows.iter().enumerate() {
+        let label = match &row.source {
+            Source::Lane {
+                project,
+                lane,
+                opening,
+            } => {
+                let entry = &report.projects[*project].lanes[*lane];
+                format!(
+                    "lane {} {} {} opening {opening}",
+                    entry.topic, entry.item, entry.owner
+                )
+            }
+            Source::Dispatch { span, drift } => {
+                format!(
+                    "dispatch {} drift={drift}",
+                    report.dispatches[*span].dispatch_event_id
+                )
+            }
+            Source::Proposal { number } => format!("proposal {number}"),
+            Source::Footprint {
+                change,
+                patchset,
+                head,
+                base,
+                brief,
+                current_brief,
+                ..
+            } => format!(
+                "footprint {change} {} {}..{} brief={} current={}",
+                patchset.as_deref().unwrap_or("?"),
+                base.as_deref().unwrap_or("?"),
+                head.as_deref().unwrap_or("?"),
+                brief.as_deref().unwrap_or("?"),
+                current_brief.as_deref().unwrap_or("?")
+            ),
+            Source::Gate { name } => format!("gate {name}"),
+        };
+        println!(
+            "  [{i}] {}  {label}  {}",
+            row.repository_id.as_deref().unwrap_or("?"),
+            row.status
+        );
+        for (entry, access) in row.entries.iter().enumerate() {
+            println!(
+                "    [{i}.{entry}] {:?} {} {:?}",
+                access.kind, access.name, access.mode
+            );
+        }
+    }
+    for pair in &comparison.pairs {
+        let reference = |e: super::Evidence| {
+            e.entry
+                .map_or_else(|| e.row.to_string(), |i| format!("{}.{i}", e.row))
+        };
+        println!(
+            "  {} [{}, {}]",
+            pair.reason,
+            reference(pair.left),
+            reference(pair.right)
+        );
+    }
+    for reading in &comparison.pressure {
+        println!(
+            "  {}  gate locks {}  pool {} capacity={}",
+            reading.repository_id,
+            reading.gate_locks,
+            reading.pool.status,
+            reading
+                .pool
+                .capacity
+                .map_or_else(|| "?".to_owned(), |n| n.to_string())
+        );
+        for slot in &reading.pool.slots {
+            println!(
+                "    {} {} ({}) holder={} age={}s",
+                slot.name,
+                slot.phase,
+                slot.reason,
+                slot.holder_change.as_deref().unwrap_or("?"),
+                slot.age_seconds
+                    .map_or_else(|| "?".to_owned(), |n| n.to_string())
+            );
+        }
+    }
+    for timing in &comparison.history {
+        let ms = |x: Option<u64>| x.map_or_else(|| "?".to_owned(), |n| n.to_string());
+        println!(
+            "  historical {}::{} {} {} {} admission={}ms wait={}ms prepare={}ms run={}ms",
+            timing.repository_id,
+            timing.change,
+            timing.revision,
+            timing.event,
+            timing.gate,
+            ms(timing.admission_ms),
+            ms(timing.wait_ms),
+            ms(timing.prepare_ms),
+            ms(timing.run_ms)
+        );
+    }
+}

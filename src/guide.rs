@@ -5194,6 +5194,9 @@ RULES THAT CHANGE WHAT YOU DO
   - Integration warns about an active foreign claim unless the caller
     supplies the complete matching actor, harness, and session. An absent or
     empty coordinate cannot match a recorded owner. Integration remains lead-owned.
+  - `arc journal lane open --item ... --intent` describes one item's work
+    while the lane is live. Replacement and closure retire its declaration.
+    Scope topics and status imply no edit intent. See `arc coordinate --help`.
   - A lane's owner is a harness and a session together. Harnesses mint session
     strings independently, so neither half names an owner on its own.
   - Owned journal lifecycle events require complete identity. Claim renewal,
@@ -5469,6 +5472,10 @@ RULES THAT CHANGE WHAT YOU DO
     and is recorded as given, with the digest of the body read then; after a
     kind transition its `supersedes` chain leads from either name to the
     other, and `run list` names the newest.
+  - `arc run dispatch --intent` declares advisory work for one round until
+    its recorded end. Repeat the declaration on a new round to revise it.
+    `arc coordinate --overlap` compares declarations, proposals, recorded
+    edits and resource demand. See `arc coordinate --help` for the format.
   - `arc run list --json` emits an `arc-run-list/1` object with `schema` and
     `runs`, an array in most-recent-dispatch order. Each row carries its
     subject, round, binding and terminal outcome; journal subjects carry
@@ -8124,6 +8131,7 @@ SCHEMAS
     `arc-workspace-inventory/2`      arc workspace inventory --json
     `arc-workspace-pins/1`           arc workspace pins --json
     `arc-coordination/1`             arc coordinate --json
+    `arc-overlap/1`  coordinate --overlap --json
     `arc-progress/1`                 arc progress --json
     `arc-milestone/1`                arc milestone --json
     `arc-workspace-progress/1`       arc workspace progress --json
@@ -8205,6 +8213,7 @@ SCHEMAS
     `journal-events/2`               events.jsonl, streamed by arc journal events
     `arc-workspace-feed/1`           <ai-home>/arc/feed/events.jsonl (arc guide workspace)
     `arc-journal-spool/2`            .arc/outbox/<ts>-<kind>-<topic>.json
+    `arc-work-intent/1`  coordinate --help
     `arc-trailer-edits/1`            arc rewrite trailers --edits
     `arc-workspace-watch-request/1`  arc workspace watch, one per stdin line
     `arc-correspondence/1`           arc close --correspondence

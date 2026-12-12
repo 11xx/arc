@@ -441,6 +441,9 @@ pub enum LaneCmd {
         /// Read the lane status from a file ('-' for stdin)
         #[arg(long, conflicts_with = "status")]
         status_file: Option<String>,
+        /// Advisory arc-work-intent/1 JSON scoped to --item. See arc coordinate --help
+        #[arg(long, requires = "item", value_name = "JSON")]
+        intent: Option<String>,
         /// Progress series item this lane is working on (`<series>:<item>`),
         /// surfaced as an advisory pre-change claim on `arc progress`
         #[arg(long)]
@@ -11949,6 +11952,8 @@ pub(crate) struct JournalEvent {
     /// pre-change lanes appear on the item before `arc begin` runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lane_item: Option<LaneItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) work_intent: Option<crate::model::WorkIntent>,
     /// Content-addressed image attachments stored beside the artifact when this
     /// event was written. Never carries host source paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -12285,6 +12290,7 @@ impl JournalEvent {
             feedback_key: None,
             feedback_route: None,
             lane_item: None,
+            work_intent: None,
             attachments: Vec::new(),
             series: series::SeriesFields::default(),
             milestone: milestone::MilestoneFields::default(),
@@ -12361,6 +12367,11 @@ impl JournalEvent {
     }
 
     pub(crate) fn known(&self) -> bool {
+        if self.work_intent.is_some()
+            && (self.event != "lane-opened" || self.lane_item.is_none() || self.file.is_some())
+        {
+            return false;
+        }
         if !accepted_event_schema(&self.schema)
             || self.timestamp().is_none()
             || !valid_topic(&self.topic)
@@ -15226,6 +15237,8 @@ pub(crate) struct LaneEntry {
     pub(crate) item: Option<LaneItem>,
     pub(crate) status: Option<String>,
     #[serde(skip)]
+    pub(crate) opening: usize,
+    #[serde(skip)]
     opened_time: DateTime<Utc>,
     #[serde(skip)]
     last_activity_time: DateTime<Utc>,
@@ -15248,6 +15261,7 @@ pub(crate) fn live_lanes_in(events: &[JournalEvent], now: DateTime<Utc>) -> Vec<
 
 pub(crate) fn lanes_from_journal(events: &[JournalEvent], now: DateTime<Utc>) -> Vec<LaneEntry> {
     struct ActiveLane {
+        opening: usize,
         topic: String,
         owner: LaneOwner,
         opened_time: DateTime<Utc>,
@@ -15259,7 +15273,7 @@ pub(crate) fn lanes_from_journal(events: &[JournalEvent], now: DateTime<Utc>) ->
 
     let mut last_activity: HashMap<LaneOwner, DateTime<Utc>> = HashMap::new();
     let mut active: HashMap<String, ActiveLane> = HashMap::new();
-    for event in events {
+    for (opening, event) in events.iter().enumerate() {
         if let (Some(owner), Some(timestamp)) = (event_owner(event), event.timestamp()) {
             last_activity
                 .entry(owner)
@@ -15300,6 +15314,7 @@ pub(crate) fn lanes_from_journal(events: &[JournalEvent], now: DateTime<Utc>) ->
                 active.insert(
                     event.topic.clone(),
                     ActiveLane {
+                        opening,
                         topic: event.topic.clone(),
                         owner,
                         opened_time: timestamp,
@@ -15353,6 +15368,7 @@ pub(crate) fn lanes_from_journal(events: &[JournalEvent], now: DateTime<Utc>) ->
                 .unwrap_or(lane.opened_time);
             let elapsed = now.signed_duration_since(activity).num_seconds().max(0) as u64;
             LaneEntry {
+                opening: lane.opening,
                 topic: lane.topic,
                 owner: lane.owner,
                 state: if elapsed < lane.ttl_seconds {
@@ -15588,6 +15604,7 @@ fn lane(ctx: &Ctx, command: LaneCmd) -> Result<i32> {
     let lanes = lanes_from_journal(&journal_events, now);
     match command {
         LaneCmd::Open {
+            intent,
             topic,
             scope,
             ttl,
@@ -15595,6 +15612,10 @@ fn lane(ctx: &Ctx, command: LaneCmd) -> Result<i32> {
             status_file,
             item,
         } => {
+            let intent = intent
+                .as_deref()
+                .map(crate::model::WorkIntent::parse)
+                .transpose()?;
             let status = match (status, status_file) {
                 (None, None) => None,
                 (status, status_file) => Some(crate::commands::read_body(status, status_file)?),
@@ -15638,6 +15659,7 @@ fn lane(ctx: &Ctx, command: LaneCmd) -> Result<i32> {
             event.ttl_seconds = Some(ttl_seconds);
             event.scope = Some(scope);
             event.lane_item = lane_item;
+            event.work_intent = intent;
             event.status = status;
             append_event(ctx, &dir, &event)?;
         }

@@ -244,6 +244,7 @@ struct BindingRow {
 
 /// Everything one dispatch records.
 pub struct DispatchInput {
+    pub intent: Option<String>,
     pub route: String,
     pub worktree: String,
     pub change: Option<String>,
@@ -257,6 +258,7 @@ pub struct DispatchInput {
 /// Record that a caller dispatched a run through a resolved route.
 pub fn dispatch_run(ctx: &Ctx, dispatch: DispatchInput) -> Result<()> {
     let DispatchInput {
+        intent,
         route,
         worktree,
         change,
@@ -266,6 +268,10 @@ pub fn dispatch_run(ctx: &Ctx, dispatch: DispatchInput) -> Result<()> {
         brief_event_id,
         note,
     } = dispatch;
+    let work_intent = intent
+        .as_deref()
+        .map(crate::model::WorkIntent::parse)
+        .transpose()?;
     let named: Vec<&str> = [
         change.as_ref().map(|_| "--change"),
         fork.as_ref().map(|_| "--fork"),
@@ -306,6 +312,7 @@ pub fn dispatch_run(ctx: &Ctx, dispatch: DispatchInput) -> Result<()> {
         &store,
         Store::REPOSITORY_SCOPE,
         Payload::RunDispatched {
+            work_intent,
             route,
             worktree,
             change,
@@ -878,6 +885,7 @@ fn run_row(
         journal,
         brief_event_id,
         note,
+        ..
     } = &round.dispatch.payload
     else {
         unreachable!("rounds() yields dispatch events only");

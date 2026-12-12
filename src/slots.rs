@@ -164,6 +164,178 @@ fn owned_by(root: &Path, common: &Path) -> bool {
         .is_ok_and(|record| record.schema == POOL_SCHEMA && Path::new(&record.repository) == common)
 }
 
+/// A bounded observation of private metadata. Never acquire a lock, follow a
+/// metadata symlink, wait on a pipe, or materialize a missing file.
+pub(crate) fn read_metadata(path: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+    const LIMIT: u64 = 256 * 1024;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(file.metadata()?.is_file(), "expected regular metadata");
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    anyhow::ensure!(text.len() as u64 <= LIMIT, "oversized metadata");
+    Ok(Some(text))
+}
+
+#[derive(Serialize)]
+pub(crate) struct PoolObservation {
+    pub status: &'static str,
+    pub capacity: Option<u32>,
+    pub slots: Vec<SlotObservation>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SlotObservation {
+    pub name: String,
+    pub reason: &'static str,
+    pub phase: &'static str,
+    pub holder_change: Option<String>,
+    pub leased_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub age_seconds: Option<i64>,
+}
+
+impl PoolObservation {
+    pub(crate) fn unknown(status: &'static str) -> Self {
+        Self {
+            status,
+            capacity: None,
+            slots: Vec::new(),
+        }
+    }
+}
+
+/// Only the registered checkout and its own pool declaration select storage.
+/// Absent slot metadata gives no observation of use or availability.
+pub(crate) fn observe_pool(
+    top: &Path,
+    common: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<PoolObservation> {
+    let Some(text) = read_metadata(&top.join(".arc/worktrees.toml"))? else {
+        return Ok(PoolObservation::unknown("undeclared"));
+    };
+    let Some(declaration) = crate::warm_worktree::parse_slots(&text, true)? else {
+        return Ok(PoolObservation::unknown("undeclared"));
+    };
+    let mut result = PoolObservation {
+        status: "missing",
+        capacity: Some(declaration.size),
+        slots: Vec::new(),
+    };
+    let primary = common.parent().context("unknown primary checkout")?;
+    let root = match &declaration.root {
+        Some(root) => crate::config::expand_tilde(root)?,
+        None => {
+            anyhow::ensure!(common.ends_with(".git"), "unknown default pool location");
+            let name = primary
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("unknown checkout name")?;
+            crate::config::load()?
+                .worktrees_dir
+                .join(format!("{name}-slots"))
+        }
+    };
+    anyhow::ensure!(root.is_absolute(), "ambiguous pool");
+    if !root.try_exists()? {
+        return Ok(result);
+    }
+    let root = root.canonicalize()?;
+    anyhow::ensure!(
+        !root.starts_with(common)
+            && !common.starts_with(&root)
+            && !root.starts_with(primary)
+            && !root.starts_with(top),
+        "invalid pool location"
+    );
+    let record: PoolRecord = serde_json::from_str(
+        &read_metadata(&root.join(POOL_FILE))?.context("pool metadata missing")?,
+    )?;
+    anyhow::ensure!(
+        record.schema == POOL_SCHEMA
+            && Path::new(&record.repository) == common
+            && record.size == declaration.size
+            && record.id.parse::<ulid::Ulid>().is_ok(),
+        "invalid pool metadata"
+    );
+    let pool = Pool {
+        root,
+        id: record.id,
+        size: record.size,
+    };
+    result.status = "observed";
+    for name in pool.names() {
+        let reading = observe_slot(&pool, &name, now).unwrap_or(SlotObservation {
+            name,
+            phase: "unknown",
+            reason: "unreadable-or-invalid",
+            holder_change: None,
+            leased_at: None,
+            age_seconds: None,
+        });
+        result.slots.push(reading);
+    }
+    Ok(result)
+}
+
+fn observe_slot(
+    pool: &Pool,
+    name: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<SlotObservation> {
+    let mut slot = SlotObservation {
+        name: name.to_owned(),
+        phase: "unknown",
+        reason: "missing-record",
+        holder_change: None,
+        leased_at: None,
+        age_seconds: None,
+    };
+    let Some(text) = read_metadata(&pool.state_path(name))? else {
+        return Ok(slot);
+    };
+    let state: SlotState = serde_json::from_str(&text)?;
+    anyhow::ensure!(
+        state.schema == SLOT_SCHEMA && state.name == name,
+        "invalid slot"
+    );
+    if state.is_free() {
+        slot.phase = "unleased";
+        slot.reason = "no-recorded-lease";
+        return Ok(slot);
+    }
+    let lease = state.lease.context("missing lease")?;
+    anyhow::ensure!(
+        state.phase != Phase::Free
+            && lease.token.parse::<ulid::Ulid>().is_ok()
+            && lease.change_id.is_some() == lease.branch.is_some(),
+        "inconsistent lease"
+    );
+    if let Some(id) = &lease.change_id {
+        crate::ids::validate_id_component(id)?;
+    }
+    let at = lease.leased_at.parse::<chrono::DateTime<chrono::Utc>>()?;
+    anyhow::ensure!(at <= now, "future lease");
+    slot.phase = state.phase.label();
+    slot.reason = if slot.phase == "warming" {
+        "warming"
+    } else {
+        "slot-leased"
+    };
+    slot.holder_change = lease.change_id;
+    slot.leased_at = Some(at);
+    slot.age_seconds = Some((now - at).num_seconds());
+    Ok(slot)
+}
+
 /// A slot pool owned by this repository.
 pub struct Pool {
     pub root: PathBuf,

@@ -463,7 +463,11 @@ pub fn slot_declaration(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("cannot read .arc/worktrees.toml"),
     };
-    let value: toml::Value = match toml::from_str(&text) {
+    parse_slots(&text, strict)
+}
+
+pub(crate) fn parse_slots(text: &str, strict: bool) -> Result<Option<crate::slots::Declaration>> {
+    let value: toml::Value = match toml::from_str(text) {
         Ok(value) => value,
         Err(error) if strict => {
             return Err(error).context("invalid .arc/worktrees.toml");
@@ -473,7 +477,7 @@ pub fn slot_declaration(
     if value.get("slots").is_none() {
         return Ok(None);
     }
-    let config: Configuration = toml::from_str(&text).context("invalid .arc/worktrees.toml")?;
+    let config: Configuration = toml::from_str(text).context("invalid .arc/worktrees.toml")?;
     config
         .slots
         .map(crate::slots::Declaration::validated)

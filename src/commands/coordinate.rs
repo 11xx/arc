@@ -8,7 +8,7 @@ use super::progress::reader::{
 use super::run::{self, RunSubject};
 use super::Ctx;
 use crate::journal::{self, milestone::TrackRole, series, JournalEvent};
-use crate::model::{Payload, RunOutcome};
+use crate::model::{Access, AccessKind, AccessMode, Payload, RunOutcome, WorkIntent};
 use crate::state::{self, ClaimIdentity, ClaimState};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
@@ -37,7 +37,47 @@ pub(crate) struct CoordinateArgs {
     /// Exact dispatch event ID, optionally qualified as PROJECT::DISPATCH
     #[arg(long)]
     dispatch: Option<String>,
-    /// Emit arc-coordination/1 JSON instead of plain text
+    /// Compare explicit scopes, recorded edits and pressure (arc-overlap/1)
+    ///
+    /// Includes the selected coordination report. Pair sides index rows and
+    /// entries from zero. A null entry compares a whole declaration. Dispatch
+    /// spans and project lanes index that report. Lane opening indices refer
+    /// to replayed events at the recorded journal revision.
+    /// Ended, expired, noncurrent and foreign-replica declarations are
+    /// inactive. Only local metadata at the selected checkout supplies
+    /// declared account locks and slot observations. Recorded
+    /// footprints are whole-change observations, never attribution. Historical
+    /// pairs describe the selected revisions only. An empty result cannot
+    /// certify disjointness. Null times mean unavailable measurements.
+    /// Gate names describe declared demand. Lease age, phase and historical
+    /// timings establish neither live use nor available capacity. No locks,
+    /// identity commands, gate runs or reservations. Limits per read are
+    /// 32 repositories, 512 rows, 4096 entries, reasons and gate readings.
+    /// Metadata files are limited to 256 KiB each. Paths without an
+    /// unambiguous ledger root stay outside the path comparison.
+    #[arg(long)]
+    overlap: bool,
+    /// Hypothetical arc-work-intent/1 JSON, repeatable. Prefix with REPOSITORY_ID= for multiple repositories
+    ///
+    /// Also accepted by run dispatch --intent and journal lane open --item
+    /// ... --intent. Example JSON
+    /// {"schema":"arc-work-intent/1","entries":[{"kind":"contract","name":"api:wire","mode":"write"}]}.
+    /// Give 1..64 unique kind/name pairs, up to 256 bytes per name and
+    /// 32768 bytes of input. Use read/write for literal path, directory
+    /// (component prefix) or contract (namespace:key). Use shared/exclusive
+    /// for resource (host:key or account:key). Labels contain ASCII letters,
+    /// digits, dots, underscores and hyphens. Paths are repository-relative
+    /// with slash separators, no dot segments, .git, backslashes, ~, $, colon,
+    /// controls, replacement characters or padded segments. Omit private
+    /// locators. Wildcards are literal. A declaration confers no authority.
+    /// A single journal without a ledger can compare proposed contracts
+    /// and resources only. Name a repository for ambiguous selections.
+    #[arg(long, requires = "overlap", value_name = "[REPOSITORY_ID=]JSON")]
+    propose: Vec<String>,
+    /// Select a recorded footprint by exact REPOSITORY_ID::CHANGE=PATCHSET (repeatable, default latest)
+    #[arg(long, requires = "overlap")]
+    at_patchset: Vec<String>,
+    /// Emit arc-coordination/1 JSON, or arc-overlap/1 with --overlap
     #[arg(long)]
     json: bool,
 }
@@ -80,6 +120,8 @@ pub(crate) struct Project {
 
 #[derive(Serialize)]
 pub(crate) struct Lane {
+    #[serde(skip)]
+    opening: usize,
     pub(crate) topic: String,
     pub(crate) owner: journal::LaneOwner,
     pub(crate) state: String,
@@ -285,6 +327,7 @@ struct Selection {
 }
 
 struct Observation<'a> {
+    comparison: Option<&'a mut Comparison>,
     home: &'a Registered,
     registry: &'a Registry,
     selected: BTreeMap<&'a Path, (&'a Registered, Selection)>,
@@ -534,6 +577,7 @@ impl<'a> Observation<'a> {
                     continue;
                 };
                 row.lanes.push(Lane {
+                    opening: lane.opening,
                     expires_at,
                     topic: lane.topic,
                     owner: lane.owner,
@@ -555,6 +599,9 @@ impl<'a> Observation<'a> {
             );
             return Ok(());
         };
+        if let Some(comparison) = self.comparison.as_mut() {
+            comparison.edits(repository_id, id, &state)?;
+        }
         let patchset = state.latest_patchset();
         self.report.changes.push(Change {
             repository_id: repository_id.to_string(),
@@ -671,6 +718,26 @@ impl<'a> Observation<'a> {
                     run::ensure_portable_bindings(std::slice::from_ref(candidate.event))?;
                 }
             }
+            if let Some(comparison) = self.comparison.as_mut() {
+                let Payload::RunDispatched { work_intent, .. } = &round.dispatch.payload else {
+                    unreachable!()
+                };
+                comparison.assignment(
+                    Some(&round.dispatch.repository_id),
+                    Source::Dispatch {
+                        span: self.report.dispatches.len(),
+                        drift: "unknown",
+                    },
+                    work_intent.as_ref(),
+                    if round.ending.is_some() {
+                        Some("ended")
+                    } else if round.dispatch.repository_id != store.repository_id {
+                        Some("foreign-replica")
+                    } else {
+                        None
+                    },
+                );
+            }
             self.report.dispatches.push(Span::of(round, lineage));
         }
         if let Some(id) = selection.dispatch {
@@ -742,11 +809,47 @@ impl<'a> Observation<'a> {
                 }
                 Err(error) => return Err(error),
             }
+            if let Some(comparison) = self.comparison.as_mut() {
+                for (lane, selected) in row.lanes.iter().enumerate() {
+                    let opening = selected.opening;
+                    let event = &events(project)?[opening];
+                    comparison.assignment(
+                        row.repository_id.as_deref(),
+                        Source::Lane {
+                            project: self.report.projects.len(),
+                            lane,
+                            opening,
+                        },
+                        event.work_intent.as_ref(),
+                        (selected.state != "live").then_some("expired"),
+                    );
+                }
+            }
             self.report.projects.push(row);
+        }
+        if self.comparison.is_some() {
+            ensure!(
+                repositories.len() <= 32,
+                "more than 32 selected repositories"
+            );
+        }
+        if let Some(comparison) = self.comparison.as_mut() {
+            for row in &mut comparison.rows {
+                if row
+                    .repository_id
+                    .as_ref()
+                    .is_some_and(|id| ambiguous.contains(id))
+                {
+                    row.repository_id = None;
+                }
+            }
         }
         for (id, (project, store, selection)) in repositories {
             if ambiguous.contains(id) {
                 continue;
+            }
+            if let Some(comparison) = self.comparison.as_mut() {
+                comparison.resources(project, id, self.report.observed_at);
             }
             if let Err(error) = self.ledger(project, store, selection, &journals) {
                 if explicit || std::ptr::eq(project, self.home) {
@@ -769,6 +872,15 @@ pub(crate) enum Subject<'a> {
 }
 
 pub(crate) fn build(ctx: &Ctx, subject: Subject<'_>, now: DateTime<Utc>) -> Result<Coordination> {
+    build_with(ctx, subject, now, None)
+}
+
+fn build_with(
+    ctx: &Ctx,
+    subject: Subject<'_>,
+    now: DateTime<Utc>,
+    comparison: Option<&mut Comparison>,
+) -> Result<Coordination> {
     let dir = journal::resolve_dir(&ctx.cwd)?;
     let (kind, name) = match subject {
         Subject::Series(name) => ("series", name),
@@ -792,6 +904,7 @@ pub(crate) fn build(ctx: &Ctx, subject: Subject<'_>, now: DateTime<Utc>) -> Resu
         }
     };
     let mut observation = Observation {
+        comparison,
         home,
         registry: &registry,
         selected: BTreeMap::new(),
@@ -828,11 +941,597 @@ pub(crate) fn run(ctx: &Ctx, args: CoordinateArgs) -> Result<i32> {
         (None, None, None, Some(name)) => Subject::Dispatch(name),
         _ => bail!("select exactly one scope"),
     };
-    let report = build(ctx, subject, Utc::now())?;
-    if args.json {
+    let mut comparison = Comparison::default();
+    for pin in &args.at_patchset {
+        let (key, patchset) = pin
+            .split_once('=')
+            .context("expected REPOSITORY_ID::CHANGE=PATCHSET")?;
+        ensure!(
+            comparison
+                .pins
+                .insert(key.to_owned(), patchset.to_owned())
+                .is_none(),
+            "duplicate patchset selection"
+        );
+    }
+    let report = if args.overlap {
+        build_with(ctx, subject, Utc::now(), Some(&mut comparison))?
+    } else {
+        build(ctx, subject, Utc::now())?
+    };
+    if args.overlap {
+        comparison.finish(&report, &args.propose)?;
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&Overlap {
+                    schema: OVERLAP_SCHEMA,
+                    coordination: &report,
+                    comparison: &comparison
+                })?
+            );
+        } else {
+            view::print_report(&report);
+            view::print_comparison(&comparison, &report);
+        }
+    } else if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         view::print_report(&report);
     }
     Ok(0)
+}
+
+const OVERLAP_SCHEMA: &str = "arc-overlap/1";
+
+#[derive(Serialize)]
+struct Overlap<'a> {
+    schema: &'static str,
+    coordination: &'a Coordination,
+    #[serde(flatten)]
+    comparison: &'a Comparison,
+}
+
+/// Indices refer to the arrays of this observation only. The nested
+/// coordination report supplies the exact identities and subject pins.
+#[derive(Default, Serialize)]
+struct Comparison {
+    rows: Vec<Row>,
+    pairs: Vec<Pair>,
+    candidate_pairs: usize,
+    undeclared: usize,
+    pressure: Vec<Pressure>,
+    history: Vec<History>,
+    #[serde(skip)]
+    pins: BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct Row {
+    repository_id: Option<String>,
+    source: Source,
+    status: &'static str,
+    entries: Vec<Access>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum Source {
+    Lane {
+        project: usize,
+        lane: usize,
+        opening: usize,
+    },
+    Dispatch {
+        span: usize,
+        drift: &'static str,
+    },
+    Proposal {
+        number: usize,
+    },
+    Gate {
+        name: String,
+    },
+    Footprint {
+        change: String,
+        patchset: Option<String>,
+        head: Option<String>,
+        base: Option<String>,
+        brief: Option<String>,
+        current_brief: Option<String>,
+        recorded_at: Option<DateTime<Utc>>,
+    },
+}
+
+#[derive(Serialize)]
+struct Pressure {
+    repository_id: String,
+    pool: crate::slots::PoolObservation,
+    gate_locks: &'static str,
+    live_use: &'static str,
+}
+
+#[derive(Serialize)]
+struct History {
+    repository_id: String,
+    change: String,
+    event: String,
+    revision: String,
+    recorded_at: DateTime<Utc>,
+    gate: String,
+    admission_ms: Option<u64>,
+    wait_ms: Option<u64>,
+    prepare_ms: Option<u64>,
+    run_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Evidence {
+    row: usize,
+    entry: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct Pair {
+    left: Evidence,
+    right: Evidence,
+    reason: &'static str,
+}
+
+impl Row {
+    fn comparable(&self) -> bool {
+        matches!(
+            self.status,
+            "declared" | "proposed" | "observed" | "historical"
+        )
+    }
+}
+
+impl Comparison {
+    fn assignment(
+        &mut self,
+        repository_id: Option<&str>,
+        source: Source,
+        intent: Option<&WorkIntent>,
+        inactive: Option<&'static str>,
+    ) {
+        self.undeclared += usize::from(intent.is_none());
+        self.rows.push(Row {
+            repository_id: repository_id.map(str::to_owned),
+            source,
+            status: inactive.unwrap_or(if intent.is_some() {
+                "declared"
+            } else {
+                "undeclared"
+            }),
+            entries: intent.map(|i| i.entries.clone()).unwrap_or_default(),
+        });
+    }
+
+    fn edits(&mut self, repo: &str, id: &str, state: &state::ChangeState) -> Result<()> {
+        let key = format!("{repo}::{id}");
+        let latest = state.latest_patchset();
+        let patch = if let Some(pin) = self.pins.get(&key) {
+            let mut found = state.patchsets.iter().filter(|p| &p.id == pin);
+            let patch = found.next().context("unknown patchset selection")?;
+            ensure!(found.next().is_none(), "ambiguous patchset selection");
+            Some(patch)
+        } else {
+            latest
+        };
+        let mut row = Row {
+            repository_id: Some(repo.to_owned()),
+            source: Source::Footprint {
+                change: id.to_owned(),
+                patchset: patch.map(|p| p.id.clone()),
+                head: patch.map(|p| p.head.clone()),
+                base: patch.map(|p| p.base.clone()),
+                brief: patch
+                    .and_then(|p| p.brief_ref.as_ref())
+                    .map(|b| b.event_id.clone()),
+                current_brief: state.latest_brief().map(|b| b.event_id.clone()),
+                recorded_at: patch.map(|p| p.created_at),
+            },
+            status: if patch.is_none() {
+                "no-patchset"
+            } else {
+                "missing-footprint"
+            },
+            entries: Vec::new(),
+        };
+        if let Some((patch, footprint)) = patch.and_then(|p| p.footprint.as_ref().map(|f| (p, f))) {
+            ensure!(
+                footprint.paths.len() <= 4096,
+                "footprint exceeds 4096 paths"
+            );
+            let mut seen = BTreeSet::new();
+            row.entries = footprint
+                .paths
+                .iter()
+                .map(|name| Access {
+                    kind: AccessKind::Path,
+                    name: name.clone(),
+                    mode: AccessMode::Write,
+                })
+                .collect();
+            row.status = if footprint.files != row.entries.len()
+                || !row
+                    .entries
+                    .iter()
+                    .all(|entry| entry.valid() && seen.insert(&entry.name))
+            {
+                row.entries.clear();
+                "ambiguous-footprint"
+            } else if state.closure.is_some()
+                || patch.base != state.base
+                || Some(&patch.id) != latest.map(|p| &p.id)
+            {
+                "historical"
+            } else {
+                "observed"
+            };
+        }
+        self.pins.remove(&key);
+        self.rows.push(row);
+        for verification in &state.verifications {
+            let Some(gate) = &verification.gate else {
+                continue;
+            };
+            let timing = &verification.timing;
+            ensure!(
+                self.history.len() < 4096,
+                "more than 4096 historical gate readings"
+            );
+            self.history.push(History {
+                repository_id: repo.to_owned(),
+                change: id.to_owned(),
+                event: verification.event_id.clone(),
+                revision: verification.recorded_revision.clone(),
+                recorded_at: verification.created_at,
+                gate: gate.clone(),
+                admission_ms: timing.admission_ms,
+                wait_ms: timing.wait_ms,
+                prepare_ms: timing.prepare_ms,
+                run_ms: timing.run_ms,
+            });
+        }
+        Ok(())
+    }
+
+    fn resources(&mut self, project: &Registered, repo: &str, now: DateTime<Utc>) {
+        use crate::slots::{observe_pool, PoolObservation};
+        let mut pressure = Pressure {
+            repository_id: repo.to_owned(),
+            pool: PoolObservation::unknown("checkout-unknown"),
+            gate_locks: "unknown",
+            live_use: "unknown",
+        };
+        if let Some((top, common)) = checkout(project) {
+            pressure.pool = observe_pool(&top, &common, now)
+                .unwrap_or_else(|_| PoolObservation::unknown("unreadable-or-invalid"));
+            if let Ok(locks) = declared_locks(&top, &common) {
+                pressure.gate_locks = "observed";
+                for (name, access) in locks {
+                    self.rows.push(Row {
+                        repository_id: Some(repo.to_owned()),
+                        source: Source::Gate { name },
+                        status: "declared",
+                        entries: vec![access],
+                    });
+                }
+            }
+        }
+        self.pressure.push(pressure);
+    }
+
+    fn finish(&mut self, report: &Coordination, proposals: &[String]) -> Result<()> {
+        ensure!(self.pins.is_empty(), "patchset outside selected coverage");
+        for (number, raw) in proposals.iter().enumerate() {
+            let (repo, text) = if raw.trim_start().starts_with('{') {
+                let repo = match &self.pressure[..] {
+                    [one]
+                        if report
+                            .projects
+                            .iter()
+                            .all(|p| p.repository_id.as_ref() == Some(&one.repository_id)) =>
+                    {
+                        Some(&one.repository_id)
+                    }
+                    [] if report.projects.len() == 1 => None,
+                    _ => bail!("qualify proposals with a selected repository ID"),
+                };
+                (repo, raw.as_str())
+            } else {
+                let (repo, text) = raw.split_once('=').context("expected REPOSITORY_ID=JSON")?;
+                let selected = self
+                    .pressure
+                    .iter()
+                    .find(|p| p.repository_id == repo)
+                    .context("proposal outside selected repositories")?;
+                (Some(&selected.repository_id), text)
+            };
+            let entries = WorkIntent::parse(text)?.entries;
+            ensure!(
+                repo.is_some()
+                    || entries.iter().all(|entry| matches!(
+                        entry.kind,
+                        AccessKind::Contract | AccessKind::Resource
+                    )),
+                "proposed paths require an unambiguous selected repository"
+            );
+            self.rows.push(Row {
+                repository_id: repo.cloned(),
+                source: Source::Proposal { number },
+                status: "proposed",
+                entries,
+            });
+        }
+        ensure!(
+            self.rows.len() <= 512
+                && self.rows.iter().map(|r| r.entries.len()).sum::<usize>() <= 4096,
+            "overlap exceeds 512 rows or 4096 entries, narrow the selection"
+        );
+        self.compare_edits(report)?;
+        let mut index: BTreeMap<(Option<&str>, AccessKind, &str), Vec<Evidence>> = BTreeMap::new();
+        for (candidates, (row, r)) in self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.comparable())
+            .enumerate()
+        {
+            self.candidate_pairs += candidates;
+            for (entry, access) in r.entries.iter().enumerate() {
+                let repo = match access.kind {
+                    AccessKind::Path | AccessKind::Directory => {
+                        let Some(id) = r.repository_id.as_deref() else {
+                            continue;
+                        };
+                        Some(id)
+                    }
+                    _ => None,
+                };
+                index
+                    .entry((repo, access.kind, &access.name))
+                    .or_default()
+                    .push(Evidence {
+                        row,
+                        entry: Some(entry),
+                    });
+            }
+        }
+        for (&(repo, kind, name), group) in &index {
+            for (i, &left) in group.iter().enumerate() {
+                for &right in &group[..i] {
+                    compare(&self.rows, report, left, right, &mut self.pairs)?;
+                }
+                if repo.is_some() {
+                    for (end, _) in name.match_indices('/') {
+                        if let Some(parents) =
+                            index.get(&(repo, AccessKind::Directory, &name[..end]))
+                        {
+                            for &right in parents {
+                                compare(&self.rows, report, left, right, &mut self.pairs)?;
+                            }
+                        }
+                    }
+                    if kind == AccessKind::Path {
+                        if let Some(dirs) = index.get(&(repo, AccessKind::Directory, name)) {
+                            for &right in dirs {
+                                compare(&self.rows, report, left, right, &mut self.pairs)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare the whole change with each explicitly scoped round. This
+    /// says nothing about which executor made any particular edit.
+    fn compare_edits(&mut self, report: &Coordination) -> Result<()> {
+        let edits: BTreeMap<_, _> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let Source::Footprint {
+                    change,
+                    brief,
+                    current_brief,
+                    ..
+                } = &row.source
+                else {
+                    return None;
+                };
+                Some((
+                    (row.repository_id.clone(), change.clone()),
+                    (index, brief.clone(), current_brief.clone(), row.status),
+                ))
+            })
+            .collect();
+        for i in 0..self.rows.len() {
+            let row = &self.rows[i];
+            let Source::Dispatch { span, .. } = row.source else {
+                continue;
+            };
+            let dispatch = &report.dispatches[span];
+            let Some(RunSubject::Change { id }) = &dispatch.subject else {
+                continue;
+            };
+            if !row.comparable() {
+                continue;
+            }
+            let Some((index, brief, current, status)) =
+                edits.get(&(row.repository_id.clone(), id.clone()))
+            else {
+                self.rows[i].status = "unknown-change";
+                continue;
+            };
+            if dispatch.brief_event_id.is_some() && dispatch.brief_event_id != *current {
+                self.rows[i].status = if current.is_none() {
+                    "unknown-brief"
+                } else {
+                    "noncurrent-brief"
+                };
+                continue;
+            }
+            let coverage = if *status != "observed" {
+                *status
+            } else if *brief != dispatch.brief_event_id || *brief != *current {
+                "unmatched-brief"
+            } else if !row
+                .entries
+                .iter()
+                .any(|e| matches!(e.kind, AccessKind::Directory | AccessKind::Path))
+            {
+                "paths-undeclared"
+            } else {
+                let before = self.pairs.len();
+                for (observed, path) in self.rows[*index].entries.iter().enumerate() {
+                    if !row.entries.iter().any(|e| {
+                        matches!(e.kind, AccessKind::Directory | AccessKind::Path)
+                            && e.mode == AccessMode::Write
+                            && (e.name == path.name
+                                || (e.kind == AccessKind::Directory
+                                    && path
+                                        .name
+                                        .strip_prefix(&e.name)
+                                        .is_some_and(|s| s.starts_with('/'))))
+                    }) {
+                        ensure!(
+                            self.pairs.len() < 4096,
+                            "more than 4096 overlap reasons, narrow the selection"
+                        );
+                        self.pairs.push(Pair {
+                            left: Evidence {
+                                row: i,
+                                entry: None,
+                            },
+                            right: Evidence {
+                                row: *index,
+                                entry: Some(observed),
+                            },
+                            reason: "out-of-intent",
+                        });
+                    }
+                }
+                if self.pairs.len() == before {
+                    "no-observed-drift"
+                } else {
+                    "out-of-intent"
+                }
+            };
+            self.rows[i].source = Source::Dispatch {
+                span,
+                drift: coverage,
+            };
+        }
+        Ok(())
+    }
+}
+
+fn compare(
+    rows: &[Row],
+    report: &Coordination,
+    left: Evidence,
+    right: Evidence,
+    pairs: &mut Vec<Pair>,
+) -> Result<()> {
+    if left.row == right.row {
+        return Ok(());
+    }
+    let a = &rows[left.row];
+    let b = &rows[right.row];
+    if let (Source::Dispatch { span, .. }, Source::Footprint { change, .. })
+    | (Source::Footprint { change, .. }, Source::Dispatch { span, .. }) = (&a.source, &b.source)
+    {
+        if a.repository_id == b.repository_id
+            && matches!(&report.dispatches[*span].subject,Some(RunSubject::Change{id}) if id==change)
+        {
+            return Ok(());
+        }
+    }
+    let x = &a.entries[left.entry.context("missing indexed entry")?];
+    let y = &b.entries[right.entry.context("missing indexed entry")?];
+    use AccessMode::*;
+    let reason = match (x.mode, y.mode) {
+        (Shared, Shared) => "shared-resource",
+        (Exclusive, _) | (_, Exclusive) => "exclusive-contention",
+        (Read, Read) => "shared-read",
+        (Write, Write) => "write-write",
+        _ if x.kind == AccessKind::Contract => "producer-consumer",
+        _ => "read-write",
+    };
+    ensure!(
+        pairs.len() < 4096,
+        "more than 4096 overlap reasons, narrow the selection"
+    );
+    pairs.push(Pair {
+        left,
+        right,
+        reason,
+    });
+    Ok(())
+}
+
+/// Resolve the ordinary primary or linked checkout from local metadata.
+/// Unrecognized layouts provide no evidence about the pool or account.
+fn checkout(project: &Registered) -> Option<(PathBuf, PathBuf)> {
+    let repo = crate::gitio::answers::repository(project.ledger.repo.as_deref()?)?;
+    if repo.admin == repo.directory {
+        return None;
+    }
+    let common = match crate::slots::read_metadata(&repo.admin.join("commondir")).ok()? {
+        None => repo.admin,
+        Some(path) => repo.admin.join(path.trim_end()).canonicalize().ok()?,
+    };
+    if !common.ends_with(".git")
+        || !common.join("objects").is_dir()
+        || repo.directory.join(".arc").is_symlink()
+    {
+        return None;
+    }
+    Some((repo.directory, common))
+}
+
+/// Read the two declaration layers only. No gate selection, policy
+/// evaluation, invariant reads or admission takes place.
+fn declared_locks(top: &Path, common: &Path) -> Result<BTreeMap<String, Access>> {
+    use crate::slots::read_metadata;
+    let mut locks = BTreeMap::new();
+    for (path, operator) in [
+        (top.join(".arc/gates.toml"), false),
+        (common.join("arc/operator-policy.toml"), true),
+    ] {
+        let Some(text) = read_metadata(&path)? else {
+            continue;
+        };
+        let layer = if operator {
+            crate::gates::parse_operator_text(&text)?
+        } else {
+            toml::from_str::<crate::gates::GatesFile>(&text)?
+        };
+        for (name, gate) in layer.gates {
+            if let Some(lock) = gate.exclusive {
+                let access = Access {
+                    kind: AccessKind::Resource,
+                    name: format!("account:{lock}"),
+                    mode: AccessMode::Exclusive,
+                };
+                ensure!(
+                    access.valid()
+                        && name.len() <= 256
+                        && !name.chars().any(char::is_control)
+                        && locks
+                            .get(&name)
+                            .is_none_or(|held: &Access| held.name == access.name),
+                    "ambiguous gate lock"
+                );
+                locks.insert(name, access);
+            }
+        }
+    }
+    Ok(locks)
 }
