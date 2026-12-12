@@ -1395,7 +1395,12 @@ pub enum JournalCmd {
     /// --body-file -` (or `--other "<answer>"`). Batch mode: `arc journal answer
     /// --handle <opaque> --batch <file|-> [--body-file <file>]`, reading lines
     /// `<slot><letter>`, `<slot>=<option>`, or `<slot> other <text>` (blank
-    /// lines and `#` comments ignored). Batch answering is validated as a
+    /// lines and `#` comments ignored). Everything after `=` up to the LF or
+    /// CRLF line ending is the exact option, including spaces and tabs.
+    /// Letters select positions a through z, ignoring ASCII case. Only use
+    /// letters shown on the ballot. A letter naming another option is
+    /// ambiguous, and menus over 26 options have no shortcuts.
+    /// Batch answering is validated as a
     /// whole, applied in slot order, safe to re-run: invalid, conflicting, or
     /// ambiguous single-letter lines refuse with zero writes, while exact-same
     /// already-settled slots report `already settled` and skip. Pass global
@@ -9298,7 +9303,8 @@ fn parse_batch_entries(input: &str) -> Result<Vec<BatchEntry>> {
         if raw_line.contains('\r') {
             bail!("batch line {line_no}: line must not contain bare carriage returns");
         }
-        let trimmed = raw_line.trim();
+        let line = raw_line.trim_start();
+        let trimmed = line.trim_end();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -9321,7 +9327,7 @@ fn parse_batch_entries(input: &str) -> Result<Vec<BatchEntry>> {
             bail!("batch line {line_no}: slot numbers start at 1, got 0");
         }
         let rest = &trimmed[digit_len..];
-        let choice = if let Some(option) = rest.strip_prefix('=') {
+        let choice = if let Some(option) = line[digit_len..].strip_prefix('=') {
             if option.trim().is_empty() {
                 bail!("batch line {line_no}: missing option name after `{slot}=`");
             }
@@ -9370,9 +9376,23 @@ fn parse_batch_entries(input: &str) -> Result<Vec<BatchEntry>> {
     Ok(entries)
 }
 
+/// A positional shortcut is ambiguous only when its letter also names a
+/// different option. Both renderers and the batch resolver use this test.
+fn ballot_letter<'a>(idx: usize, offered: impl ExactSizeIterator<Item = &'a str>) -> Option<char> {
+    if offered.len() > 26 || idx >= offered.len() {
+        return None;
+    }
+    let letter = b'a' + idx as u8;
+    let collides = offered
+        .enumerate()
+        .any(|(other, name)| other != idx && name.as_bytes().eq_ignore_ascii_case(&[letter]));
+    (!collides).then_some(letter as char)
+}
+
 fn resolve_letter_option(slot: usize, letter: char, offered: &[String]) -> Result<String> {
-    if offered.is_empty() {
-        bail!("slot {slot} offers no options");
+    let idx = (letter as u8 - b'a') as usize;
+    if ballot_letter(idx, offered.iter().map(String::as_str)).is_some() {
+        return Ok(offered[idx].clone());
     }
     if offered.len() > 26 {
         bail!(
@@ -9380,26 +9400,10 @@ fn resolve_letter_option(slot: usize, letter: char, offered: &[String]) -> Resul
             offered.len()
         );
     }
-    for (idx, opt) in offered.iter().enumerate() {
-        let positional = (b'a' + idx as u8) as char;
-        if opt.len() == 1
-            && opt.as_bytes()[0].is_ascii_alphabetic()
-            && opt.as_bytes()[0].to_ascii_lowercase() as char != positional
-        {
-            bail!(
-                "slot {slot}: shorthand `{slot}{letter}` is ambiguous because option {} ({opt:?}) is a single ASCII letter differing from its positional letter `{positional}`; use `{slot}=<option>` instead",
-                idx + 1
-            );
-        }
+    if idx >= offered.len() {
+        bail!("slot {slot}: letter `{letter}` is out of range; use `{slot}=<option>` instead");
     }
-    let idx = (letter as u8 - b'a') as usize;
-    offered.get(idx).cloned().ok_or_else(|| {
-        let max_letter = (b'a' + (offered.len() - 1) as u8) as char;
-        anyhow::anyhow!(
-            "slot {slot}: letter `{letter}` is out of range (valid letters: a..={max_letter}; offered: {})",
-            offered.join(", ")
-        )
-    })
+    bail!("slot {slot}: shorthand `{slot}{letter}` is ambiguous because another option is named `{letter}` ignoring case; use `{slot}=<option>` instead")
 }
 
 /// Answer one or more slots of a handle-grouped ballot.
@@ -10585,6 +10589,15 @@ struct QuestionView {
     waited_by: Option<QuestionWaitedBy>,
 }
 
+impl QuestionView {
+    fn reply_letter(&self, idx: usize) -> Option<char> {
+        if self.status != Some("open") {
+            return None;
+        }
+        ballot_letter(idx, self.question.options.iter().map(|o| o.option.as_str()))
+    }
+}
+
 fn standing_series_waiter_matches(item: &series::Item, file: &str, question_id: &str) -> bool {
     item.stands()
         && item.state != series::ItemState::Done
@@ -11078,6 +11091,7 @@ fn questions(
             "ballot {handle} ({answered_count} of {} answered):",
             views.len()
         );
+        let mut has_letters = false;
         for view in &views {
             let slot = view.slot.unwrap_or(0);
             let question = &view.question;
@@ -11104,8 +11118,8 @@ fn questions(
             }
             println!("    {} in {}", question.question, question.file);
             for (idx, option) in question.options.iter().enumerate() {
-                if idx < 26 {
-                    let letter = (b'a' + idx as u8) as char;
+                if let Some(letter) = view.reply_letter(idx) {
+                    has_letters = true;
                     println!(
                         "    {letter}) {} ({} argued)",
                         option.option, option.positions
@@ -11145,8 +11159,13 @@ fn questions(
             }
         }
         if answered_count < views.len() {
+            let shortcut = if has_letters {
+                "`<slot><letter>` where labeled, "
+            } else {
+                ""
+            };
             println!(
-                "answer batch: arc journal answer --handle {handle} --batch -  (lines: `<slot><letter>`, `<slot>=<option>`, or `<slot> other <text>`)"
+                "answer batch: arc journal answer --handle {handle} --batch -  (lines: {shortcut}`<slot>=<option>` or `<slot> other <text>`)"
             );
         }
         return Ok(0);
@@ -24523,7 +24542,7 @@ mod ownership_regressions {
         assert_eq!(resolve_letter_option(1, 'a', &matching).unwrap(), "a");
         assert_eq!(resolve_letter_option(1, 'b', &matching).unwrap(), "b");
 
-        // Any single-letter option differing from its positional letter is refused.
+        // A letter naming a different option is ambiguous.
         let swapped = vec!["b".to_string(), "a".to_string()];
         let err = resolve_letter_option(1, 'a', &swapped)
             .unwrap_err()

@@ -874,15 +874,9 @@ impl Page<'_> {
 
         let mut html = String::new();
         if !fragment {
-            html.push_str(
-                "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n",
-            );
-            html.push_str(
-                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
-            );
-            html.push_str("<meta name=\"color-scheme\" content=\"light dark\">\n");
-            html.push_str("<meta name=\"referrer\" content=\"no-referrer\">\n");
-            html.push_str("<meta name=\"generator\" content=\"arc\">\n");
+            html.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n");
+            html.push_str(COMMON_META);
+            html.push_str(PAGE_META);
             html.push_str(&format!("<title>{}</title>\n", escape(&title)));
             html.push_str(&format!("<style>\n{STYLE}</style>\n</head>\n<body>\n"));
         }
@@ -1506,22 +1500,35 @@ fn escape(text: &str) -> String {
     out
 }
 
+const COMMON_META: &str = concat!(
+    "<meta charset=\"utf-8\">\n",
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+);
+const PAGE_META: &str = concat!(
+    "<meta name=\"color-scheme\" content=\"light dark\">\n",
+    "<meta name=\"referrer\" content=\"no-referrer\">\n",
+    "<meta name=\"generator\" content=\"arc\">\n",
+);
+
 /// The last guard on a page: an element that runs, embeds, submits or
 /// redirects. Nothing the renderer emits is one, so finding one is a defect
 /// in the renderer, never a page to write.
 fn refuse_active_content(html: &str) -> Result<()> {
     let lower = html.to_ascii_lowercase();
-    for element in [
-        "<script",
-        "<iframe",
-        "<form",
-        "<object",
-        "<embed",
-        "<input",
-        "http-equiv",
-    ] {
+    for element in ["<script", "<iframe", "<form", "<object", "<embed", "<input"] {
         if lower.contains(element) {
             bail!("the rendered page carries `{element}`; refusing to write it");
+        }
+    }
+    // Only fixed metadata is emitted. Check whole tags so prose can discuss
+    // http-equiv and attribute order or quoting cannot hide a redirect.
+    for (start, _) in lower.match_indices("<meta") {
+        if !COMMON_META
+            .lines()
+            .chain(PAGE_META.lines())
+            .any(|tag| lower[start..].starts_with(tag))
+        {
+            bail!("the rendered page carries an unexpected `<meta` tag; refusing to write it");
         }
     }
     Ok(())
@@ -1692,6 +1699,7 @@ const BALLOT_STYLE: &str = "\
   flex-shrink: 0;
 }
 .arc-ballot-option-text {
+  white-space: break-spaces;
   color: var(--foreground, #1f2328);
   min-width: 0;
   flex: 1 1 auto;
@@ -1871,6 +1879,7 @@ fn draw_questions_html(
         }
     }
 
+    let mut has_letters = false;
     for view in views {
         let question = &view.question;
         let q_label = match view.slot {
@@ -1955,8 +1964,9 @@ fn draw_questions_html(
         if !question.options.is_empty() {
             body.push_str("<ul class=\"arc-ballot-options\">\n");
             for (idx, option) in question.options.iter().enumerate() {
-                let key = if handle.is_some() && idx < 26 {
-                    format!("{})", (b'a' + idx as u8) as char)
+                let key = if let Some(letter) = view.reply_letter(idx) {
+                    has_letters = true;
+                    format!("{letter})")
                 } else {
                     "-".to_string()
                 };
@@ -2143,9 +2153,14 @@ fn draw_questions_html(
 
     if let Some(h) = rendered_handle.as_deref() {
         if answered_count < views.len() {
+            let shortcut = if has_letters {
+                "<code>&lt;slot&gt;&lt;letter&gt;</code> where labeled, "
+            } else {
+                ""
+            };
             body.push_str(&format!(
-                "<div class=\"arc-ballot-hint\">Reply with <code>&lt;slot&gt;&lt;letter&gt;</code>, \
-                 <code>&lt;slot&gt;=&lt;option&gt;</code>, or <code>&lt;slot&gt; other &lt;text&gt;</code> \
+                "<div class=\"arc-ballot-hint\">Reply with {shortcut}\
+                 <code>&lt;slot&gt;=&lt;option&gt;</code> or <code>&lt;slot&gt; other &lt;text&gt;</code> \
                  — <code>arc journal answer --handle {} --batch -</code>.</div>\n",
                 escape(h)
             ));
@@ -2167,8 +2182,7 @@ fn draw_questions_html(
             None => "Open Questions".to_string(),
         };
         format!(
-            "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
-             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+            "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n{COMMON_META}\
              <title>{}</title>\n<style>\n{BALLOT_STYLE}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
             escape(&title)
         )
@@ -2308,6 +2322,24 @@ mod tests {
     }
 
     #[test]
+    fn ballot_guard_distinguishes_escaped_prose_from_active_elements() {
+        for markup in [
+            "<META HTTP-EQUIV=refresh content='0'>",
+            "<meta content=\"0; url=example\"\nhttp-equiv = 'Refresh'>",
+            "<meta data-label='>' http-equiv=refresh>",
+            "<script>",
+            "<iframe>",
+            "<form>",
+            "<object>",
+            "<embed>",
+            "<input>",
+        ] {
+            assert!(refuse_active_content(markup).is_err(), "{markup}");
+            refuse_active_content(&escape(markup)).unwrap();
+        }
+    }
+
+    #[test]
     fn ballot_html_handles_empty_states_and_past_26_options() {
         let scanner = Rc::new(Scanner::new(Vec::<PathBuf>::new()));
         let (empty_ballot, findings) = draw_questions_html(
@@ -2359,8 +2391,12 @@ mod tests {
         };
         let (html, _) =
             draw_questions_html(scanner, Some("b1"), &[view], true, PrivateText::Refuse).unwrap();
-        assert!(html.contains("<span class=\"arc-ballot-option-key\">a)</span>"));
-        assert!(html.contains("<span class=\"arc-ballot-option-key\">z)</span>"));
+        assert_eq!(
+            html.matches("class=\"arc-ballot-option-key\">-</span>")
+                .count(),
+            28
+        );
+        assert!(!html.contains("&lt;letter&gt;"));
         assert!(html.contains(
             "<span class=\"arc-ballot-option-key\">-</span><span class=\"arc-ballot-option-text\">opt-26</span>"
         ));

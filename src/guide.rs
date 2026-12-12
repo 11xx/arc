@@ -927,7 +927,9 @@ SETTLE A QUESTION (before it is work)
   ballot in first-delivery order within one journal (`questions --handle <h>`
   keeps settled slots; unanchored omits slots). `answer --handle <h> --batch
   <file|->` is validated as a whole, applied in slot order, safe to re-run
-  (`--on-behalf-of` for an operator's reply). Every question view then reports
+  (`--on-behalf-of` for an operator's reply). Use only displayed shortcuts.
+  See `arc journal answer --help` for exact replies and letter conflicts.
+  Every question view then reports
   `delivery`:
   `unasked` means prompting work remains, `delivered` means the reply is
   merely pending, `answered` ends it, and `unknown` marks a question older

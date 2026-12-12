@@ -19924,6 +19924,164 @@ fn journal_answer_layers_milestone_wave_blockers_and_skips_split_transferred() {
     assert!(!answer_out.contains("track-a:i4"), "{answer_out}");
 }
 
+fn ballot_slot(repo: &Repo, file: &str, options: &[&str]) {
+    let question = pose_choice(repo, file, options);
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "delivered",
+            file,
+            "--question",
+            &question,
+            "--to",
+            "person",
+            "--handle",
+            "menu",
+        ])
+        .assert()
+        .success();
+}
+
+const MENU: [&str; 4] = ["journal", "questions", "--handle", "menu"];
+const REPLY: [&str; 6] = ["journal", "answer", "--handle", "menu", "--batch", "-"];
+
+#[test]
+fn ballot_exact_choices_keep_whitespace_through_settlement_and_replay() {
+    let repo = Repo::new();
+    let file = discussion_named(&repo, "spaces", "# Spaces\n");
+    ballot_slot(&repo, &file, &["alpha", "alpha "]);
+    ballot_slot(&repo, &file, &[" beta", " beta\t"]);
+    let batch = "  1=alpha \r\n2= beta\t";
+    repo.arc(&repo.root)
+        .args(REPLY)
+        .write_stdin(batch)
+        .assert()
+        .success();
+    let view = json_stdout(repo.arc(&repo.root).args(MENU).arg("--json"));
+    assert_eq!(view["questions"][0]["answer"]["option"], "alpha ");
+    assert_eq!(view["questions"][1]["answer"]["option"], " beta\t");
+
+    let events = journal_dir(&repo).join("events.jsonl");
+    let before = fs::read(&events).unwrap();
+    repo.arc(&repo.root)
+        .args(REPLY)
+        .write_stdin(batch)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("already settled").count(2));
+    for (line, reason) in [
+        ("1=alpha\n", "already answered"),
+        ("1=alpha  \n", "not one of"),
+    ] {
+        repo.arc(&repo.root)
+            .args(REPLY)
+            .write_stdin(line)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(reason));
+    }
+    assert_eq!(fs::read(events).unwrap(), before);
+}
+
+#[test]
+fn ballot_shortcuts_exclude_only_colliding_letters() {
+    let repo = Repo::new();
+    let file = discussion_named(&repo, "letters", "# Letters\n");
+    ballot_slot(&repo, &file, &["x", "defer"]);
+    ballot_slot(&repo, &file, &["keep", "A", "c"]);
+    let text = stdout(repo.arc(&repo.root).args(MENU));
+    let html = stdout(repo.arc(&repo.root).args(MENU).arg("--html"));
+    for (key, value) in [("a)", "x"), ("-", "keep"), ("b)", "A"), ("c)", "c")] {
+        assert!(text.contains(&format!("    {key} {value} (")), "{text}");
+        assert!(html.contains(&format!("class=\"arc-ballot-option-key\">{key}</span><span class=\"arc-ballot-option-text\">{value}</span>")), "{value}");
+    }
+    assert!(text.contains("<slot><letter>"));
+    assert!(html.contains("&lt;slot&gt;&lt;letter&gt;"));
+    let events = journal_dir(&repo).join("events.jsonl");
+    let before = fs::read(&events).unwrap();
+    repo.arc(&repo.root)
+        .args(REPLY)
+        .write_stdin("1a\n2A\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("slot 2").and(predicates::str::contains("ambiguous")));
+    assert_eq!(fs::read(events).unwrap(), before);
+    repo.arc(&repo.root)
+        .args(REPLY)
+        .write_stdin("1A  \n2b\n")
+        .assert()
+        .success();
+    let view = json_stdout(repo.arc(&repo.root).args(MENU).arg("--json"));
+    assert_eq!(view["questions"][0]["answer"]["option"], "x");
+    assert_eq!(view["questions"][1]["answer"]["option"], "A");
+}
+
+#[test]
+fn ballot_large_menu_has_only_exact_and_other_replies() {
+    let repo = Repo::new();
+    let file = discussion_named(&repo, "large", "# Large\n");
+    let options: Vec<_> = (1..=27).map(|i| format!("item-{i}")).collect();
+    let values: Vec<_> = options.iter().map(String::as_str).collect();
+    ballot_slot(&repo, &file, &values[..26]);
+    ballot_slot(&repo, &file, &values);
+    let text = stdout(repo.arc(&repo.root).args(MENU));
+    assert_eq!(text.matches("    z) item-26 ").count(), 1);
+    repo.arc(&repo.root)
+        .args(REPLY)
+        .write_stdin("1z\n")
+        .assert()
+        .success();
+    let text = stdout(repo.arc(&repo.root).args(MENU));
+    let html = stdout(
+        repo.arc(&repo.root)
+            .args(MENU)
+            .args(["--html", "--fragment"]),
+    );
+    assert!(!text.contains("<letter>") && text.contains("<slot>=<option>"));
+    assert!(!html.contains("&lt;letter&gt;") && html.contains("&lt;slot&gt;=&lt;option&gt;"));
+    assert_eq!(text.matches("    - item-").count(), 53);
+    assert_eq!(
+        html.matches("class=\"arc-ballot-option-key\">-</span>")
+            .count(),
+        53
+    );
+    repo.arc(&repo.root)
+        .args(REPLY)
+        .write_stdin("2a\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("more than 26"));
+    repo.arc(&repo.root)
+        .args(REPLY)
+        .write_stdin("2=item-27\n")
+        .assert()
+        .success();
+    let view = json_stdout(repo.arc(&repo.root).args(MENU).arg("--json"));
+    assert_eq!(view["questions"][0]["answer"]["option"], "item-26");
+    assert_eq!(view["questions"][1]["answer"]["option"], "item-27");
+}
+
+#[test]
+fn ballot_html_allows_http_equiv_prose_and_escapes_markup() {
+    let repo = Repo::new();
+    let file = discussion_named(&repo, "markup", "# Markup\n");
+    ballot_slot(
+        &repo,
+        &file,
+        &["document http-equiv", "<meta http-equiv=refresh>"],
+    );
+    for fragment in [false, true] {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.args(MENU).arg("--html");
+        if fragment {
+            cmd.arg("--fragment");
+        }
+        let html = stdout(&mut cmd);
+        assert!(html.contains("document http-equiv or &lt;meta http-equiv=refresh&gt;?"));
+        assert!(!html.contains("<meta http-equiv"));
+    }
+}
+
 /// Claim: `arc journal questions --handle <h>` groups delivered questions across
 /// discussions into immutable 1-based slots ordered by first delivery (including
 /// settled slots so numbers never shift, while unanchored `questions` omits
