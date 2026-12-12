@@ -234,7 +234,7 @@ mod tests {
         let plan = Plan::default();
         let opened = revision(file.path()).unwrap();
         let candidate = || batch.candidate(&resolved, "pi", &plan, 1, 0).unwrap();
-        let save = |facts| candidate().arm().unwrap().remember(facts, Some(&opened));
+        let save = |facts: &CostFacts| candidate().arm().unwrap().remember(facts, Some(&opened));
         facts.request_terms.sole_raw = Some(("x".repeat(BUDGET), None));
         save(&facts);
         assert!(candidate().lookup().is_none());
