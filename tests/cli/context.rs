@@ -3206,6 +3206,37 @@ fn startup_activity_recovers_planning_through_archive_and_retraction() {
 }
 
 #[test]
+fn startup_activity_omits_references_to_hidden_items() {
+    let repo = Repo::new();
+    let (_, todo) = journal_artifact(&repo, "tail", "todo", "# CANARY\n");
+    let mut start = repo.arc(&repo.root);
+    start.args(["progress", "start", "size", "--title", "Work"]);
+    for _ in 0..13 {
+        start.args(["--item", "task"]);
+    }
+    start.args(["--from", &format!("i13={todo}")]);
+    let output = stdout(&mut start);
+    let file = output.lines().next().unwrap();
+    let view = startup(&repo, &repo.root, &["--journal", file]);
+    assert_eq!(view["items"].as_array().unwrap().len(), 12);
+    assert_eq!(view["omitted"]["items"], 1);
+    assert_eq!(view["sources"].as_array().unwrap().len(), 1, "{view}");
+    assert_eq!(view["sources"][0]["at"], "artifact");
+    assert_eq!(view["omitted"]["sources"], 1);
+    let text = stdout(
+        repo.arc(&repo.root)
+            .args(["resume", "--startup", "--journal", file]),
+    );
+    assert!(text.contains("Omitted sources: 1"), "{text}");
+    assert!(!text.contains("index=12"), "{text}");
+
+    let item = startup(&repo, &repo.root, &["--item", "size:i13"]);
+    assert_eq!(item["sources"][0]["at"], "item");
+    assert_eq!(item["sources"][0]["index"], 0);
+    assert_eq!(item["items"][0]["id"], "i13");
+}
+
+#[test]
 fn startup_activity_limits_subjects_and_follows_only_published_transitions() {
     let repo = Repo::new();
     let (dir, todo) = journal_artifact(&repo, "preflight", "todo", "# CANARY\n");

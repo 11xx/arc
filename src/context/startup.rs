@@ -162,10 +162,36 @@ impl View {
         out
     }
 
+    // Item references index the emitted rows. Both the row cap and the
+    // wire budget can shorten that array independently of the sources.
+    fn omit_hidden_item_sources(&mut self) {
+        if !self.omitted.contains_key("items") {
+            return;
+        }
+        let visible = self
+            .facts
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if let Some(sources) = self.facts.get_mut("sources").and_then(Value::as_array_mut) {
+            let before = sources.len();
+            sources.retain(|source| {
+                !matches!(
+                    source["at"].as_str(),
+                    Some("item" | "series" | "resolution")
+                ) || source["index"].as_u64().is_some_and(|i| i < visible as u64)
+            });
+            if sources.len() < before {
+                *self.omitted.entry("sources").or_default() += before - sources.len();
+            }
+        }
+    }
+
     fn bounded(mut self, json: bool) -> String {
         // Budget the actual wire form including the final newline. Drop whole
         // references, retaining their counts and the higher priority facts.
         loop {
+            self.omit_hidden_item_sources();
             let body = self.render(json);
             if body.len() < LIMIT {
                 return body;
