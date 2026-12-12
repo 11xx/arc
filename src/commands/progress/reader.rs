@@ -1871,26 +1871,26 @@ pub(crate) fn build(ctx: &Ctx, name: Option<&str>, ready_only: bool) -> Result<P
     })
 }
 
-/// One project's active series as the workspace reports them: each in full
-/// from the project's own journal and ledger, its relations named without
-/// reading the related series, so whether one is mutual is left absent.
-pub(crate) fn project_series(
-    journal_dir: &Path,
-    anchor: Option<&Path>,
-    shared: Option<(&Registry, &str)>,
-    now: DateTime<Utc>,
-) -> Result<Vec<SeriesReport>> {
-    series_of(journal_dir, anchor, shared, now)
-}
-
-/// [`project_series`] through `shared`, the registry the caller already
-/// read with this project's slug in it. Without it the registry is read, and
-/// only when an item or a relation names another project.
+/// Active series for the progress listing, which holds no observations
+/// between invocations.
 pub(crate) fn series_of(
     journal_dir: &Path,
     anchor: Option<&Path>,
     shared: Option<(&Registry, &str)>,
     now: DateTime<Utc>,
+) -> Result<Vec<SeriesReport>> {
+    project_series(journal_dir, anchor, shared, now, &mut BTreeSet::new())
+}
+
+/// One project's active series as the workspace reports them. Retain the
+/// dependencies actually consulted, even when the result omits a satisfied
+/// blocker or a later read fails. A relation reads only its registry label.
+pub(crate) fn project_series(
+    journal_dir: &Path,
+    anchor: Option<&Path>,
+    shared: Option<(&Registry, &str)>,
+    now: DateTime<Utc>,
+    dependencies: &mut BTreeSet<String>,
 ) -> Result<Vec<SeriesReport>> {
     let owned_events;
     let events: &[JournalEvent] =
@@ -1943,22 +1943,27 @@ pub(crate) fn series_of(
         &questions,
         now,
     );
-    active
+    let reports = active
         .iter()
         .map(|series| {
             let relations = series
                 .related
                 .iter()
-                .map(|relation| Relation {
-                    project: registry.label(&relation.project),
-                    slug: relation.project.clone(),
-                    file: relation.file.clone(),
-                    mutual: None,
+                .map(|relation| {
+                    reader.touch_project(&relation.project);
+                    Relation {
+                        project: registry.label(&relation.project),
+                        slug: relation.project.clone(),
+                        file: relation.file.clone(),
+                        mutual: None,
+                    }
                 })
                 .collect();
             series_report(series, &reader, relations)
         })
-        .collect()
+        .collect();
+    dependencies.extend(reader.take_touched_projects());
+    reports
 }
 
 /// Fill each relation's `mutual` from the series this command read: `true`
@@ -2005,23 +2010,6 @@ pub(crate) fn settle_mutual(projects: &mut [ProjectProgress]) {
             }
         }
     }
-}
-
-/// Whether any item of `series`, as [`project_series`] reports them, follows
-/// a change of one of `projects`, named by registry slug.
-pub(crate) fn links_into(series: &serde_json::Value, projects: &BTreeSet<&str>) -> bool {
-    !projects.is_empty()
-        && series.as_array().into_iter().flatten().any(|series| {
-            series["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|item| {
-                    item["project_slug"]
-                        .as_str()
-                        .is_some_and(|slug| projects.contains(slug))
-                })
-        })
 }
 
 #[cfg(test)]

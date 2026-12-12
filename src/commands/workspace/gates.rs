@@ -47,6 +47,7 @@ pub(super) fn report(scope: WorkspaceScope, show_retired: bool, json: bool) -> R
     let mut reports = observe_projects(
         &registered,
         |project| observed_in(&scope, project),
+        None,
         |project, anchor| project_report(&cfg, project, anchor),
     );
     for (index, project) in registered.into_iter().enumerate() {

@@ -1261,6 +1261,109 @@ fn restack_advise_prints_rebase_for_dependent_and_writes_nothing() {
     let _ = base;
 }
 
+/// Two target names for the same revision need one count, and all reachable
+/// heads share a single path batch. Report consumes neither movement field.
+#[test]
+fn workspace_movement_shares_resolved_targets_and_batches_heads() {
+    let repo = Repo::new();
+    git(&repo.root, &["branch", "peer"]);
+    for index in 0..4 {
+        let slug = format!("move-{index}");
+        let target = if index % 2 == 0 { "master" } else { "peer" };
+        stdout(
+            repo.arc(&repo.root)
+                .args(["begin", &slug, "--no-worktree", "--target", target]),
+        );
+        repo.commit(&repo.root, &slug, "topic", "feat: topic");
+        stdout(repo.arc(&repo.root).arg("snapshot"));
+        git(&repo.root, &["switch", "master"]);
+    }
+    repo.commit(&repo.root, "move-1", "target", "feat: advance");
+    git(&repo.root, &["branch", "-f", "peer", "master"]);
+    let read = |view: &str| {
+        let trace = repo.home.join(view);
+        fs::write(&trace, "").unwrap();
+        let mut command = repo.arc(&repo.root);
+        command
+            .env("GIT_TRACE2_EVENT", &trace)
+            .args(["workspace", view, "--json"]);
+        let value = json_stdout(&mut command);
+        let mut counts = [0; 3];
+        for line in fs::read_to_string(trace).unwrap().lines() {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            if event["event"] == "start" {
+                let argv = &event["argv"];
+                match (argv[1].as_str(), argv[2].as_str()) {
+                    (Some("rev-list"), Some("--count")) => counts[0] += 1,
+                    (Some("diff-tree"), Some("--stdin")) => counts[1] += 1,
+                    (Some("diff"), Some("--name-only")) => counts[2] += 1,
+                    _ => {}
+                }
+            }
+        }
+        (value, counts)
+    };
+    let (backlog, counts) = read("backlog");
+    let rows = backlog["projects"][0]["needs_review"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row["behind_target"], 1);
+        let expected = if index == 1 { vec!["move-1"] } else { vec![] };
+        assert_eq!(row["target_path_overlap"], serde_json::json!(expected));
+    }
+    assert_eq!(counts, [1, 1, 0]);
+    let (report, counts) = read("report");
+    assert_eq!(report["projects"][0]["in_flight"], 4);
+    assert_eq!(counts, [0, 0, 0]);
+
+    git(&repo.root, &["branch", "-D", "peer"]);
+    let (backlog, _) = read("backlog");
+    let rows = backlog["projects"][0]["needs_review"].as_array().unwrap();
+    assert_eq!(rows[0]["behind_target"], 1);
+    assert!(rows[1]["behind_target"].is_null());
+    assert!(rows[1]["target_path_overlap"].is_null());
+}
+
+/// A failed path batch must fall back to Git's individual result. An
+/// invalid rename setting is rejected by diff even when diff-tree accepts
+/// the trees, and says nothing about the independently readable count.
+#[test]
+fn workspace_movement_keeps_a_known_count_when_diff_rejects_config() {
+    let repo = Repo::new();
+    change_with_patchset(&repo, "config-failure");
+    git(&repo.root, &["config", "diff.renames", "invalid"]);
+    let mut command = repo.arc(&repo.root);
+    command.args(["workspace", "backlog", "--json"]);
+    let value = json_stdout_any_status(&mut command);
+    let row = &value["projects"][0]["needs_review"][0];
+    assert_eq!(row["behind_target"], 0);
+    assert!(row["target_path_overlap"].is_null());
+}
+
+/// A rewritten target's distance counts all commits outside the base's
+/// history. Its paths start at the merge base, excluding base-only changes.
+#[test]
+fn workspace_movement_keeps_distance_and_triple_dot_paths_separate() {
+    let repo = Repo::new();
+    git(&repo.root, &["branch", "side"]);
+    repo.commit(&repo.root, "only-base", "base", "feat: base");
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "diverged", "--no-worktree"]),
+    );
+    repo.commit(&repo.root, "only-base", "topic", "feat: topic");
+    stdout(repo.arc(&repo.root).arg("snapshot"));
+    git(&repo.root, &["switch", "side"]);
+    repo.commit(&repo.root, "other", "target", "feat: target");
+    git(&repo.root, &["branch", "-f", "master", "side"]);
+    let mut command = repo.arc(&repo.root);
+    command.args(["workspace", "backlog", "--json"]);
+    let value = json_stdout(&mut command);
+    let row = &value["projects"][0]["needs_review"][0];
+    assert_eq!(row["behind_target"], 1);
+    assert_eq!(row["target_path_overlap"], serde_json::json!([]));
+}
+
 /// Commit distance is integration staleness. Unrelated target work does not
 /// become conflict risk merely because there is more of it.
 #[test]

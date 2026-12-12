@@ -453,7 +453,8 @@ pub fn workspace(ctx: &Ctx, view: WorkspaceView, json: bool) -> Result<i32> {
             scope,
             previous.as_deref(),
             show_retired,
-            JournalRead {
+            RowRead {
+                ranges: false,
                 items: true,
                 library,
                 progress,
@@ -473,7 +474,8 @@ pub fn workspace(ctx: &Ctx, view: WorkspaceView, json: bool) -> Result<i32> {
             scope,
             previous.as_deref(),
             show_retired,
-            JournalRead {
+            RowRead {
+                ranges: false,
                 items: true,
                 library,
                 progress,
@@ -1120,11 +1122,10 @@ struct ProjectBacklog {
     /// the project has any.
     #[serde(skip)]
     milestones: Option<serde_json::Value>,
-    /// Foreign project slugs read while projecting `milestones` (attached
-    /// tracks, change links, prerequisites, source artifacts, and transfer
-    /// hops), used by `arc workspace watch --milestones` for invalidation.
+    /// Registry slugs consulted for progress and milestones, including
+    /// dependencies hidden by the current state of a prerequisite.
     #[serde(skip)]
-    milestone_deps: BTreeSet<String>,
+    dependencies: BTreeSet<String>,
     project: String,
     anchor: String,
     /// The journal directory this project's questions and items were read
@@ -1776,9 +1777,12 @@ struct LibraryRow {
     artifact: crate::journal::LibraryEntry,
 }
 
-/// Which journal projections a per-project read retains.
+/// Which fields the caller consumes from each project.
 #[derive(Clone, Copy)]
-struct JournalRead {
+struct RowRead {
+    /// Only the backlog publishes movement and debt paths. Report and watch
+    /// classify inbox predicates and debt declarations without those ranges.
+    ranges: bool,
     items: bool,
     library: bool,
     progress: bool,
@@ -1795,10 +1799,11 @@ fn project_row(
     project: &crate::registry::Project,
     anchor: &Path,
     cutoff: Option<chrono::DateTime<chrono::Utc>>,
-    journal: JournalRead,
+    journal: RowRead,
     shared_registry: Option<&super::progress::reader::Registry>,
 ) -> ProjectBacklog {
     let mut failures: Vec<ComponentFailure> = Vec::new();
+    let mut dependencies = BTreeSet::new();
     let shared = shared_registry.map(|registry| (registry, project.slug.as_str()));
 
     // The journal and the fork inventory read nothing of the ledger, so they
@@ -1818,6 +1823,7 @@ fn project_row(
                             Some(anchor),
                             shared,
                             chrono::Utc::now(),
+                            &mut dependencies,
                         )
                     }),
                     journal.milestones.then(|| {
@@ -1832,7 +1838,7 @@ fn project_row(
             });
             let ledger = match &project.ledger {
                 Some(root) => {
-                    let queues = match ledger_queues(root, Some(anchor)) {
+                    let queues = match ledger_queues(root, anchor, journal.ranges) {
                         Ok(queues) => queues,
                         Err(error) => {
                             failures.push(ComponentFailure {
@@ -1987,11 +1993,10 @@ fn project_row(
             None
         })
     });
-    let mut milestone_deps = BTreeSet::new();
     let milestones = milestones.and_then(|read| {
         let items = read.and_then(|milestones| {
             for ms in &milestones {
-                milestone_deps.extend(ms.referenced_projects.iter().cloned());
+                dependencies.extend(ms.referenced_projects.iter().cloned());
             }
             Ok((!milestones.is_empty())
                 .then(|| serde_json::to_value(milestones))
@@ -2009,7 +2014,7 @@ fn project_row(
         library,
         progress,
         milestones,
-        milestone_deps,
+        dependencies,
         project: project.label(),
         anchor: anchor.display().to_string(),
         journal_dir: project.journal_dir.display().to_string(),
@@ -2073,7 +2078,7 @@ struct Listed {
 fn collect_backlog(
     ctx: &Ctx,
     since: Option<&str>,
-    journal: JournalRead,
+    journal: RowRead,
     scope: WorkspaceScope,
     listed: Listed,
     rank_by: RankBasis,
@@ -2325,7 +2330,8 @@ fn workspace_backlog(
     } = collect_backlog(
         ctx,
         since,
-        JournalRead {
+        RowRead {
+            ranges: true,
             items: show_items,
             library: false,
             progress: false,
@@ -2793,7 +2799,7 @@ fn workspace_report(
     scope: WorkspaceScope,
     previous: Option<&Path>,
     show_retired: bool,
-    journal: JournalRead,
+    journal: RowRead,
     json: bool,
 ) -> Result<i32> {
     let listed = Listed {
@@ -3350,11 +3356,14 @@ fn observe_rows(
     registered: &[crate::registry::Project],
     observe: impl Fn(&crate::registry::Project) -> bool,
     cutoff: Option<chrono::DateTime<chrono::Utc>>,
-    journal: JournalRead,
+    journal: RowRead,
 ) -> BTreeMap<usize, ProjectBacklog> {
     let shared_registry = (journal.progress || journal.milestones)
         .then(|| super::progress::reader::Registry::of_slice(registered));
-    observe_projects(registered, observe, |project, anchor| {
+    // Each project runs its movement probes serially on its own worker.
+    // This also bounds individual Git fallbacks across the whole collection.
+    let limit = journal.ranges.then_some(4);
+    observe_projects(registered, observe, limit, |project, anchor| {
         project_row(
             ctx,
             project,
@@ -3370,6 +3379,7 @@ fn observe_rows(
 fn observe_projects<T: Send>(
     registered: &[crate::registry::Project],
     observe: impl Fn(&crate::registry::Project) -> bool,
+    limit: Option<usize>,
     row_of: impl Fn(&crate::registry::Project, &Path) -> T + Sync,
 ) -> BTreeMap<usize, T> {
     let changes = |project: &crate::registry::Project| {
@@ -3388,7 +3398,8 @@ fn observe_projects<T: Send>(
     let rows = std::sync::Mutex::new(BTreeMap::new());
     let workers = std::thread::available_parallelism()
         .map_or(4, |count| count.get())
-        .min(selected.len());
+        .min(selected.len())
+        .min(limit.unwrap_or(usize::MAX));
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
@@ -3407,28 +3418,15 @@ fn observe_projects<T: Send>(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn ledger_queues(root: &Path, anchor: Option<&Path>) -> Result<LedgerQueues> {
+fn ledger_queues(root: &Path, anchor: &Path, ranges: bool) -> Result<LedgerQueues> {
     let Some(mut store) = Store::open_at(root)? else {
         return Ok(LedgerQueues::default());
     };
-    if let Some(anchor) = anchor {
-        store.operator_policy_path = Some(crate::policy::operator_path(anchor)?);
-    }
+    store.operator_policy_path = Some(crate::policy::operator_path(anchor)?);
     let states = store.readable_states_shared()?;
     let now = chrono::Utc::now();
-    let reviewable: Vec<(&ChangeState, &crate::state::Patchset)> = states
-        .values()
-        .filter(|state| !state.is_closed() && crate::inbox::needs_review(state))
-        .filter_map(|state| Some((state, state.latest_patchset()?)))
-        .collect();
-    // The debts' surfaces and each reviewable change's target movement are
-    // separate Git reads, so they run side by side.
-    let (surfaces, movements) = std::thread::scope(|scope| {
-        let movements: Vec<_> = reviewable
-            .iter()
-            .map(|(state, patchset)| scope.spawn(|| target_movement(root, state, patchset)))
-            .collect();
-        let surfaces = crate::commands::messaging::DebtSurfaces::read(
+    let surfaces = ranges.then(|| {
+        crate::commands::messaging::DebtSurfaces::read(
             root,
             states.values().filter_map(|state| {
                 state
@@ -3437,21 +3435,21 @@ fn ledger_queues(root: &Path, anchor: Option<&Path>) -> Result<LedgerQueues> {
                     .filter(|_| state.debt_outstanding())
                     .map(|debt| (state, debt))
             }),
-        );
-        let movements: BTreeMap<&str, (Option<usize>, Option<Vec<String>>)> = reviewable
-            .iter()
-            .zip(movements)
-            .map(|((state, _), movement)| {
-                (
-                    state.change_id.as_str(),
-                    movement
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                )
-            })
-            .collect();
-        (surfaces, movements)
+        )
     });
+    let mut movements = if ranges {
+        target_movements(
+            root,
+            states.values().filter_map(|state| {
+                if state.is_closed() || !crate::inbox::needs_review(state) {
+                    return None;
+                }
+                Some((state, state.latest_patchset()?))
+            }),
+        )
+    } else {
+        BTreeMap::new()
+    };
     let mut needs_review = Vec::new();
     let mut no_patchset = Vec::new();
     let mut debt_owed = Vec::new();
@@ -3461,7 +3459,7 @@ fn ledger_queues(root: &Path, anchor: Option<&Path>) -> Result<LedgerQueues> {
         if state.debt_outstanding() {
             if let Some(debt) = &state.debt {
                 debt_owed.push(DebtOwed {
-                    surfaces: surfaces.of(state, debt),
+                    surfaces: surfaces.as_ref().and_then(|read| read.of(state, debt)),
                     change_id: state.change_id.clone(),
                     declared_at: debt.declared_at,
                     age_days: days_between(debt.declared_at, now),
@@ -3495,9 +3493,8 @@ fn ledger_queues(root: &Path, anchor: Option<&Path>) -> Result<LedgerQueues> {
             match state.latest_patchset() {
                 Some(patchset) => {
                     let (behind_target, target_path_overlap) = movements
-                        .get(state.change_id.as_str())
-                        .cloned()
-                        .unwrap_or_else(|| target_movement(root, state, patchset));
+                        .remove(state.change_id.as_str())
+                        .unwrap_or_default();
                     needs_review.push(ReviewOwed {
                         change_id: state.change_id.clone(),
                         recorded_by: patchset.actor.clone(),
@@ -3565,27 +3562,57 @@ fn shared_surfaces(debts: &[DebtOwed]) -> BTreeMap<String, Vec<String>> {
     by_path
 }
 
-/// Target distance measures integration staleness; overlapping paths name
-/// direct file overlap. Semantic conflicts can cross files and require gates
-/// against the combined tree. Each probe preserves failure independently.
-fn target_movement(
+type Movement = (Option<usize>, Option<Vec<String>>);
+
+/// One checkout and one observation. Resolve each name once so aliases of
+/// the same tip share both questions. If resolution fails, let each Git
+/// command answer the original range independently.
+fn target_movements<'a>(
     root: &Path,
-    state: &ChangeState,
-    patchset: &crate::state::Patchset,
-) -> (Option<usize>, Option<Vec<String>>) {
-    let behind_target = crate::gitio::ahead_count(root, &patchset.base, &state.target_branch).ok();
-    let target_path_overlap =
-        crate::gitio::changed_paths(root, &patchset.base, &state.target_branch)
-            .ok()
-            .zip(crate::gitio::changed_paths(root, &patchset.base, &patchset.head).ok())
-            .map(|(target, patchset)| {
-                let patchset: BTreeSet<_> = patchset.into_iter().collect();
-                target
-                    .into_iter()
-                    .filter(|path| patchset.contains(path))
-                    .collect()
-            });
-    (behind_target, target_path_overlap)
+    reviewable: impl Iterator<Item = (&'a ChangeState, &'a crate::state::Patchset)>,
+) -> BTreeMap<&'a str, Movement> {
+    let mut tips = BTreeMap::new();
+    let mut resolve = |name: &'a str| {
+        tips.entry(name)
+            .or_insert_with(|| {
+                crate::gitio::rev_parse(root, name).unwrap_or_else(|_| name.to_owned())
+            })
+            .clone()
+    };
+    let mut distances = BTreeMap::new();
+    let mut ranges = BTreeSet::new();
+    let mut changes = Vec::new();
+    for (state, patchset) in reviewable {
+        let base = resolve(&patchset.base);
+        let target = (base.clone(), resolve(&state.target_branch));
+        let patch = (base, resolve(&patchset.head));
+        distances
+            .entry(target.clone())
+            .or_insert_with(|| crate::gitio::ahead_count(root, &target.0, &target.1).ok());
+        ranges.insert(target.clone());
+        ranges.insert(patch.clone());
+        changes.push((state.change_id.as_str(), target, patch));
+    }
+    let paths = crate::gitio::changed_paths_of(root, &ranges.into_iter().collect::<Vec<_>>());
+    changes
+        .into_iter()
+        .map(|(change, target, patch)| {
+            // A count covers base..target even when the triple-dot diff needs
+            // another merge base. An unreadable side leaves overlap unknown.
+            let overlap = paths
+                .get(&target)
+                .zip(paths.get(&patch))
+                .map(|(target, patch)| {
+                    let touched: BTreeSet<_> = patch.iter().collect();
+                    target
+                        .iter()
+                        .filter(|path| touched.contains(path))
+                        .cloned()
+                        .collect()
+                });
+            (change, (distances[&target], overlap))
+        })
+        .collect()
 }
 
 /// How many shared paths the text view names before it starts counting.

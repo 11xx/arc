@@ -698,6 +698,56 @@ fn watch_progress_follows_an_item_linked_into_another_project() {
     reader.join().unwrap();
 }
 
+/// A foreign prerequisite can change readiness without any change link.
+/// The owner must follow its journal even after the blocker disappears.
+#[test]
+fn watch_progress_tracks_foreign_prerequisites_without_change_links() {
+    let repo = Repo::new();
+    let other = super::progress::sibling_project(&repo, "upstream");
+    let upstream = stdout(repo.arc(&other).args([
+        "progress", "start", "up", "--title", "Upstream", "--item", "First",
+    ]));
+    let file = upstream.lines().next().unwrap().trim();
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "down",
+        "--title",
+        "Downstream",
+        "--item",
+        "Second",
+    ]));
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "depend",
+        "down",
+        "i1",
+        "--on",
+        &format!("upstream::{file}:i1"),
+    ]));
+    let mut watch =
+        RunningWatch(repo.spawn_arc_piped(&repo.root, &["workspace", "watch", "--progress"]));
+    let (mut lines, _) = PipeReader::new(watch.0.stdout.take().unwrap(), None);
+    let mut check = |expected: &str| {
+        let line = bare(lines.next_line(OWED).unwrap().unwrap());
+        let mut fresh = repo.arc(&repo.root);
+        fresh.args(["workspace", "report", "--json", "--progress"]);
+        assert_eq!(line, bare(json_stdout_any_status(&mut fresh)));
+        let local = line["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["project"] == "repo")
+            .unwrap();
+        assert_eq!(local["progress"][0]["items"][0]["readiness"], expected);
+    };
+    check("blocked");
+    stdout(repo.arc(&other).args(["progress", "done", file, "i1"]));
+    check("ready");
+    stdout(repo.arc(&other).args(["progress", "reopen", file, "i1"]));
+    check("blocked");
+}
+
 /// Claim: `arc workspace watch --milestones` invalidates a milestone owner's
 /// row when a foreign project referenced only through an item's `depends_on`
 /// prerequisite completes that prerequisite, so the milestone's derived

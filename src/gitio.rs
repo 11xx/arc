@@ -4547,18 +4547,6 @@ pub(crate) fn close_object_readers() {
     }
 }
 
-/// Forget the paths held for each range read in a directory `keep`
-/// refuses.
-pub(crate) fn retain_range_paths(keep: impl Fn(&Path) -> bool) {
-    if let Some(held) = RANGE_PATHS.get() {
-        let mut held = held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        held.retain(|(cwd, _), _| keep(cwd));
-        held.shrink_to_fit();
-    }
-}
-
 fn read_changed_paths_of(
     cwd: &Path,
     ranges: &[(String, String)],
@@ -4566,7 +4554,7 @@ fn read_changed_paths_of(
     let mut answers = std::collections::HashMap::new();
     let mut alone: Vec<&(String, String)> = Vec::new();
     let mut batched: Vec<(&(String, String), String, String)> = Vec::new();
-    let names: Vec<String> = ranges
+    let names: BTreeSet<String> = ranges
         .iter()
         .flat_map(|(base, head)| {
             [
@@ -4589,7 +4577,17 @@ fn read_changed_paths_of(
     let commit = |rev: &str| resolved.get(&format!("{rev}^{{commit}}"));
     let tree = |rev: &str| resolved.get(&format!("{rev}^{{tree}}"));
     let heads: BTreeSet<&String> = ranges.iter().filter_map(|(_, head)| commit(head)).collect();
-    let parents = parent_map(cwd, heads.into_iter().map(String::as_str));
+    // With a common base, no ancestor of it can prove a path back to it.
+    // Keep the boundary edges but avoid retaining the entire older history.
+    let boundary = ranges
+        .first()
+        .and_then(|(base, _)| commit(base))
+        .filter(|base| ranges.iter().all(|(other, _)| commit(other) == Some(*base)));
+    let parents = parent_map(
+        cwd,
+        heads.into_iter().map(String::as_str),
+        boundary.map(String::as_str),
+    );
     for range in ranges {
         let (base, head) = range;
         match (commit(base), commit(head), tree(base), tree(head), &parents) {
@@ -4606,32 +4604,37 @@ fn read_changed_paths_of(
             .iter()
             .map(|(_, base, head)| format!("{base} {head}\n"))
             .collect();
-        let mut args = vec!["diff-tree", "--stdin", "-r", "--name-only"];
-        args.extend(rename_detection(cwd));
-        match git_piped(cwd, &args, input.as_bytes()) {
-            Ok(output) => {
-                let text = String::from_utf8_lossy(&output);
-                let headers: std::collections::HashSet<String> = batched
-                    .iter()
-                    .map(|(_, base, head)| format!("{base} {head}"))
-                    .collect();
-                let mut lines = text.lines().peekable();
-                for (range, base, head) in &batched {
-                    let header = format!("{base} {head}");
-                    if lines.next_if(|line| *line == header).is_none() {
-                        break;
-                    }
-                    let mut paths = Vec::new();
-                    while let Some(line) = lines.next_if(|line| !headers.contains(*line)) {
-                        let line = line.trim();
-                        if !line.is_empty() {
-                            paths.push(line.to_string());
-                        }
-                    }
-                    answers.insert((*range).clone(), paths);
+        let output = rename_detection(cwd).and_then(|renames| {
+            let args = ["diff-tree", "--stdin", "-r", "--name-only", renames];
+            git_piped(cwd, &args, input.as_bytes()).ok()
+        });
+        if let Some(output) = output {
+            let text = String::from_utf8_lossy(&output);
+            let headers: std::collections::HashSet<String> = batched
+                .iter()
+                .map(|(_, base, head)| format!("{base} {head}"))
+                .collect();
+            let mut lines = text.lines().peekable();
+            let mut parsed = Vec::new();
+            for (range, base, head) in &batched {
+                let header = format!("{base} {head}");
+                if lines.next_if(|line| *line == header).is_none() {
+                    break;
                 }
+                let mut paths = Vec::new();
+                while let Some(line) = lines.next_if(|line| !headers.contains(*line)) {
+                    let line = line.trim();
+                    if !line.is_empty() {
+                        paths.push(line.to_string());
+                    }
+                }
+                parsed.push(((*range).clone(), paths));
             }
-            Err(_) => alone.extend(batched.iter().map(|(range, _, _)| *range)),
+            // A filename can have the exact spelling of a tree-pair
+            // header. Accept only an unambiguous, complete sequence.
+            if parsed.len() == batched.len() && lines.next().is_none() {
+                answers.extend(parsed);
+            }
         }
         alone.extend(
             batched
@@ -4649,13 +4652,19 @@ fn read_changed_paths_of(
 }
 
 /// The rename detection `git diff` applies by default, as `diff.renames`
-/// sets it, for a plumbing diff that applies none of its own.
+/// sets it, for a plumbing diff that applies none of its own. Unknown
+/// settings require the individual command, which may reject them.
 fn rename_detection(cwd: &Path) -> Option<&'static str> {
-    let setting = git(cwd, &["config", "--get", "diff.renames"]).unwrap_or_default();
-    match setting.trim().to_ascii_lowercase().as_str() {
-        "false" | "no" | "off" | "0" => None,
+    let setting = git(
+        cwd,
+        &["config", "--default", "true", "--get", "diff.renames"],
+    )
+    .ok()?;
+    match setting.to_ascii_lowercase().as_str() {
+        "false" | "no" | "off" | "0" => Some("--no-renames"),
+        "true" | "yes" | "on" | "1" => Some("-M"),
         "copy" | "copies" => Some("-C"),
-        _ => Some("-M"),
+        _ => None,
     }
 }
 
@@ -4664,10 +4673,14 @@ fn rename_detection(cwd: &Path) -> Option<&'static str> {
 fn parent_map<'a>(
     cwd: &Path,
     heads: impl Iterator<Item = &'a str>,
+    boundary: Option<&str>,
 ) -> Option<std::collections::HashMap<String, Vec<String>>> {
-    let input: String = heads.map(|head| format!("{head}\n")).collect();
+    let mut input: String = heads.map(|head| format!("{head}\n")).collect();
     if input.is_empty() {
         return Some(Default::default());
+    }
+    if let Some(base) = boundary {
+        input.push_str(&format!("^{base}\n"));
     }
     let listed = git_piped(cwd, &["rev-list", "--parents", "--stdin"], input.as_bytes()).ok()?;
     Some(

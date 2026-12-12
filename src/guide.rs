@@ -307,7 +307,8 @@ FROM A WORKSPACE ROOT (outside a project)
                        The report as one JSON line, then again each time a
                        notice changes it: only the projects the feed names are
                        read again, and with --progress or --milestones each
-                       project referencing a written project. When the feed
+                       project depending on a changed ledger, journal or
+                       registration, including foreign prerequisites. When the feed
                        directory is absent at startup, it writes nothing,
                        watches the nearest existing searchable parent, and
                        attaches once a writer creates it; observed generation

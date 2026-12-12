@@ -34,7 +34,7 @@ pub(super) fn watch(
     scope: WorkspaceScope,
     previous: Option<&Path>,
     show_retired: bool,
-    journal: JournalRead,
+    journal: RowRead,
 ) -> Result<i32> {
     crate::store::share_reads();
     // The feed is followed from its end before the first read, so a write
@@ -124,7 +124,7 @@ impl Dirty {
 }
 
 struct Watch<'a> {
-    journal: JournalRead,
+    journal: RowRead,
     ctx: &'a Ctx,
     scope: ResolvedWorkspaceScope,
     listed: Listed,
@@ -162,7 +162,7 @@ impl<'a> Watch<'a> {
         ctx: &'a Ctx,
         scope: WorkspaceScope,
         show_retired: bool,
-        journal: JournalRead,
+        journal: RowRead,
     ) -> Result<Self> {
         let mut watch = Watch {
             journal,
@@ -331,6 +331,7 @@ impl<'a> Watch<'a> {
     fn read_or_name_failure(&mut self, out: &mut impl Write) {
         if let Err(error) = self.read_and_emit(out) {
             eprintln!("arc: workspace watch: {error:#}");
+            self.shed();
             self.dirty.everything = true;
         }
     }
@@ -366,8 +367,7 @@ impl<'a> Watch<'a> {
         let dirty = std::mem::take(&mut self.dirty);
         if dirty.everything {
             crate::store::forget_shared_reads(None);
-            crate::journal::forget_projections();
-            crate::gitio::retain_range_paths(|_| false);
+            crate::gitio::forget_answers();
             self.rows.clear();
             self.facts.clear();
             self.health.clear();
@@ -431,22 +431,14 @@ impl<'a> Watch<'a> {
                 }
             }
         }
-        let written: BTreeSet<&str> = written_slugs.iter().map(String::as_str).collect();
-        let linking: Vec<PathBuf> = self
-            .rows
-            .iter()
-            .filter(|(_, row)| {
-                row.progress
-                    .as_ref()
-                    .is_some_and(|series| super::super::progress::links_into(series, &written))
-                    || row
-                        .milestone_deps
-                        .iter()
-                        .any(|slug| written.contains(slug.as_str()))
-            })
-            .map(|(dir, _)| dir.clone())
-            .collect();
-        stale.extend(linking);
+        if !written_slugs.is_empty() {
+            stale.extend(
+                self.rows
+                    .iter()
+                    .filter(|(_, row)| !row.dependencies.is_disjoint(&written_slugs))
+                    .map(|(dir, _)| dir.clone()),
+            );
+        }
         if !dirty.everything {
             for dir in &stale {
                 self.hot.retain(|held| held != dir);
@@ -547,17 +539,10 @@ impl<'a> Watch<'a> {
             .iter()
             .map(|project| canonical(&project.journal_dir))
             .collect();
-        let checkouts: Vec<&Path> = hot
-            .iter()
-            .flat_map(|project| [project.ledger.as_deref(), project.anchor.as_deref()])
-            .flatten()
-            .collect();
         crate::store::retain_shared_reads(|root| ledgers.iter().any(|hot| hot == root));
         crate::journal::retain_projections(|dir| journals.iter().any(|hot| hot == dir));
-        crate::gitio::retain_range_paths(|cwd| checkouts.contains(&cwd));
         crate::store::shed_events();
         crate::gitio::forget_answers();
-        crate::gitio::close_object_readers();
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         // SAFETY: `malloc_trim` only returns free heap pages to the system.
         unsafe {

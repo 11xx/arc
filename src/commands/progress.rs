@@ -22,8 +22,8 @@ mod view;
 
 use reader::{build, own_slug, same_dir, series_of, settle_mutual, Ledger, Registry};
 pub(crate) use reader::{
-    links_into, project_series, Counts, Integration, ItemRow, ProgressFailure, ProgressReport,
-    ProjectProgress, RelatedReport, SeriesReport, WaitingQuestion,
+    project_series, Counts, Integration, ItemRow, ProgressFailure, ProgressReport, ProjectProgress,
+    RelatedReport, SeriesReport, WaitingQuestion,
 };
 
 /// The schema `arc workspace progress --json` prints.

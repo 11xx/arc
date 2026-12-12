@@ -289,10 +289,10 @@ pub(crate) enum WorkspaceCmd {
     /// Each line is `arc-workspace-report/3` as `report --json` prints it,
     /// on one line. The watch follows the workspace feed (`arc guide
     /// workspace`): once the feed has been quiet for 250 ms, or 2 s after a
-    /// notice, it reads again only the projects the notices name, and with
-    /// `--progress` each project whose series hold an item linked into a
-    /// ledger they name, and emits the report when anything but its
-    /// observation times changed. The first ledger write for an already
+    /// notice, it rereads the named projects. With `--progress` or
+    /// `--milestones` it also rereads projects whose series or milestones
+    /// depend on a changed journal, ledger or registration. It emits the
+    /// report when anything but its observation times changed. The first ledger write for an already
     /// registered project is a notice too, including a directory bound
     /// to a journal before Git was initialized there. Between notices the
     /// watch sleeps on inotify and holds no Git process. When the
