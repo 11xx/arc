@@ -1,6 +1,8 @@
 //! A composition diagnostic has no intent, attempt, checkout or install step.
 //! Observations bracket each plan and a second independent plan checks the
 //! entire selection before any result (including a conflict) is published.
+mod diagnosis;
+
 use super::*;
 use crate::commands::gatekeeping;
 use serde_json::{json, Value};
@@ -90,6 +92,10 @@ struct Repository {
     layers: Vec<Layer>,
     tree: Option<String>,
     failure: Option<Failure>,
+    #[serde(skip)]
+    tip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnosis: Option<diagnosis::Report>,
     replay_ms: u128,
     scratch_bytes: u64,
     #[serde(skip)]
@@ -148,7 +154,10 @@ impl Repository {
         )?;
         self.replay_ms = start.elapsed().as_millis();
         match result {
-            Ok(tip) => self.tree = Some(gitio::commit_tree(scratch, &tip)?),
+            Ok(tip) => {
+                self.tree = Some(gitio::commit_tree(scratch, &tip)?);
+                self.tip = Some(tip);
+            }
             Err(refusal) => {
                 self.failure = Some(Failure {
                     change_id: self.plan.members[completed.len()].change_id.clone(),
@@ -309,6 +318,8 @@ fn read(
         layers: Vec::new(),
         tree: None,
         failure: None,
+        tip: None,
+        diagnosis: None,
         replay_ms: 0,
         scratch_bytes: 0,
     }))
@@ -341,6 +352,16 @@ fn selection(ctx: &Ctx, args: &LandArgs) -> Result<(Vec<RepoGroup>, Selection)> 
 }
 
 pub(super) fn run(ctx: &Ctx, args: &LandArgs) -> Result<i32> {
+    if args.diagnose.is_some()
+        && (!(2..=8).contains(&args.changes.len())
+            || args.evidence.len() > 32
+            || args
+                .changes
+                .iter()
+                .any(|s| s.contains(crate::journal::REFERENCE_SEPARATOR)))
+    {
+        bail!("diagnosis needs 2–8 local members and at most 32 evidence references");
+    }
     let (groups, selected) = selection(ctx, args)?;
     let multi = groups.len() > 1;
     let mut repositories: Vec<Repository> = Vec::new();
@@ -398,6 +419,11 @@ pub(super) fn run(ctx: &Ctx, args: &LandArgs) -> Result<i32> {
                         repositories[index].confirm(repo)?;
                     } else if code == 0 {
                         repo.compose(scratch)?;
+                        if let Some(check) = &args.diagnose {
+                            repo.diagnosis = Some(diagnosis::compare(
+                                local, store, scratch, repo, args, check,
+                            )?);
+                        }
                     }
                 }
                 Ok(result)
@@ -450,6 +476,9 @@ pub(super) fn run(ctx: &Ctx, args: &LandArgs) -> Result<i32> {
                     "  {} tree {} -> {} (identical edit: {})",
                     layer.change_id, layer.before_tree, layer.after_tree, layer.identical_edit
                 );
+            }
+            if let Some(report) = &repo.diagnosis {
+                report.render();
             }
             if repo.tree.is_none() && repo.failure.is_none() {
                 println!("  skipped after an earlier repository failed");

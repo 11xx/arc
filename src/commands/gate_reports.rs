@@ -3,6 +3,7 @@
 use super::*;
 mod compare;
 pub use compare::compare_gates;
+pub(super) use compare::{BoundCheck, Expected};
 mod concurrent;
 pub(super) mod landing;
 use serde::Serialize;

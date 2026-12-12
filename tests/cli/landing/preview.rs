@@ -1,5 +1,6 @@
 //! Preview must leave even unreachable objects and linked indexes untouched.
 use super::*;
+mod diagnosis;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 

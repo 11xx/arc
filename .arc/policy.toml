@@ -151,6 +151,7 @@ paths = [
   "src/commands/land.rs",
   # Diagnostic isolation protects source objects and landing state.
   "src/commands/land/preview.rs",
+  "src/commands/land/preview/diagnosis.rs",
   "src/gitio/preview.rs",
   "src/landing.rs",
   "src/provisional.rs",

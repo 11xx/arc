@@ -2,6 +2,7 @@
 //! may be narrower than the required set even when every terminal is present.
 
 mod checks;
+pub(in crate::commands) use checks::{BoundCheck, Expected};
 
 use super::*;
 use crate::base_pass::{digest, valid_digest};
@@ -618,7 +619,7 @@ fn observation(event: &Event, state: &ChangeState) -> (String, Observation) {
     (name, fact)
 }
 
-fn compare(base: Endpoint, head: Endpoint) -> Comparison {
+fn pairs(base: &Endpoint, head: &Endpoint) -> Vec<Pair> {
     let names = base
         .observations
         .keys()
@@ -700,6 +701,11 @@ fn compare(base: Endpoint, head: Endpoint) -> Comparison {
             reasons,
         });
     }
+    pairs
+}
+
+fn compare(base: Endpoint, head: Endpoint) -> Comparison {
+    let pairs = pairs(&base, &head);
     let coverage = if pairs.is_empty() || pairs.iter().any(|p| p.outcome == "incomparable") {
         "incomplete"
     } else {

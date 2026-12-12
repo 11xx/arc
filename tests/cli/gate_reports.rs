@@ -1899,7 +1899,7 @@ timeout = '5s'
     repo
 }
 
-fn check_manifest(actual: Option<i64>) -> Value {
+pub(crate) fn check_manifest(actual: Option<i64>) -> Value {
     let mut test = json!({
         "target":"cli", "name":"module::a_check", "requested":true, "outcome":"pass",
         "exit_code":0, "observed_sha256":"a".repeat(64), "truncated":false,

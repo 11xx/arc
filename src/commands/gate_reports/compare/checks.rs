@@ -396,20 +396,7 @@ fn classify(a: &Fact, b: &Fact, comparable: bool, reasons: &mut Reasons) -> &'st
     }
 }
 
-pub(super) fn report(
-    parent: &Comparison,
-    files: [Option<&str>; 2],
-    store: Option<&Store>,
-) -> Report {
-    let now = chrono::Utc::now().timestamp_millis();
-    let read = |side, file| {
-        load(side, file, store, now).unwrap_or_else(|status| Source {
-            status,
-            ..Default::default()
-        })
-    };
-    let base = read(&parent.base, files[0]);
-    let head = read(&parent.head, files[1]);
+fn differences(base: &Source, head: &Source, pairs: &[super::Pair]) -> Reasons {
     let mut reasons = vec![];
     if base.status != "complete" || head.status != "complete" {
         reasons.push("incomplete-evidence");
@@ -417,7 +404,7 @@ pub(super) fn report(
     if let (Some(a), Some(b)) = (&base.gate, &head.gate) {
         if a != b {
             reasons.push("gate-mismatch");
-        } else if let Some(gate) = parent.pairs.iter().find(|p| &p.name == a) {
+        } else if let Some(gate) = pairs.iter().find(|p| &p.name == a) {
             reasons.extend_from_slice(&gate.reasons);
         }
         for (differs, reason) in [
@@ -447,6 +434,24 @@ pub(super) fn report(
             }
         }
     }
+    reasons
+}
+
+pub(super) fn report(
+    parent: &Comparison,
+    files: [Option<&str>; 2],
+    store: Option<&Store>,
+) -> Report {
+    let now = chrono::Utc::now().timestamp_millis();
+    let read = |side, file| {
+        load(side, file, store, now).unwrap_or_else(|status| Source {
+            status,
+            ..Default::default()
+        })
+    };
+    let base = read(&parent.base, files[0]);
+    let head = read(&parent.head, files[1]);
+    let reasons = differences(&base, &head, &parent.pairs);
     let mut pairs = Vec::new();
     let mut unmatched = 0;
     for key in base
@@ -551,5 +556,218 @@ impl Report {
                 row.reasons.join(", ")
             );
         }
+    }
+}
+
+/// A selected check and the exact projection its terminal must answer.
+/// The empty member list describes the unchanged destination.
+pub(in crate::commands) struct Expected<'a> {
+    pub gate: &'a str,
+    pub target: &'a str,
+    pub name: &'a str,
+    pub branch: &'a str,
+    pub destination: &'a str,
+    pub tree: &'a str,
+    pub commit: Option<&'a str>,
+    pub members: &'a [crate::model::LandingPin],
+    pub require_attempt: bool,
+}
+
+/// One validated private manifest, held for comparison without reopening it.
+/// Only the selected check can speak for the supplied test name.
+pub(in crate::commands) struct BoundCheck {
+    endpoint: Endpoint,
+    source: Source,
+    fact: Fact,
+    key: Key,
+    pub attempt: Option<String>,
+    pub declaration: String,
+    pub recorded_ms: i64,
+    pub event: String,
+}
+
+impl BoundCheck {
+    pub(in crate::commands) fn read(
+        store: &Store,
+        read: &crate::store::LedgerRead<'_>,
+        cwd: &std::path::Path,
+        reference: &str,
+        expected: &Expected<'_>,
+    ) -> Checked<Self> {
+        use crate::gate_budget::BudgetVerdict;
+        use crate::model::{GateEvent, Payload, VerifyResult};
+        let (change, spec) = reference.split_once(':').ok_or("invalid-reference")?;
+        crate::ids::validate_id_component(change).map_err(|_| "invalid-reference")?;
+        let mut parts = spec.splitn(4, ':');
+        let (Some(owner), Some(run), Some(event), Some(_)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err("invalid-reference");
+        };
+        if owner != store.repository_id {
+            return Err("foreign-store");
+        }
+        let events = read.held_events(change).map_err(|_| "unavailable-change")?;
+        let terminal = events
+            .iter()
+            .find(|e| e.event_id == event)
+            .ok_or("missing-terminal")?;
+        let Payload::VerificationRecorded { revision, .. } = &terminal.payload else {
+            return Err("no-direct-execution");
+        };
+        if terminal.repository_id != owner {
+            return Err("foreign-store");
+        }
+        if super::run_of(terminal) != Some(run) {
+            return Err("wrong-run");
+        }
+        let state = read.project(&events).map_err(|_| "unreadable-history")?;
+        let mut endpoint = Endpoint::default();
+        endpoint
+            .resolve(
+                cwd,
+                event,
+                &events,
+                &state,
+                read.rewrites().map_err(|_| "unavailable-rewrites")?,
+            )
+            .map_err(|_| "unavailable-receipt")?;
+        if endpoint.revision != *revision || endpoint.event != Some(GateEvent::Integration) {
+            return Err("run-mismatch");
+        }
+        if !endpoint
+            .selected
+            .as_ref()
+            .is_some_and(|gates| gates.iter().filter(|g| *g == expected.gate).count() == 1)
+        {
+            return Err("gate-mismatch");
+        }
+        let obs = endpoint
+            .observations
+            .get_mut(expected.gate)
+            .ok_or("gate-mismatch")?;
+        let attempt = obs.landing.clone();
+        if let Some(id) = &attempt {
+            let history = read.landings().map_err(|_| "unavailable-attempt")?;
+            let start = history.prepared(id).ok_or("missing-attempt")?;
+            let end = history.abandonment(id).ok_or("not-abandoned")?;
+            let Payload::LandingPrepared {
+                target_branch,
+                target_before,
+                members,
+                ..
+            } = &start.payload
+            else {
+                return Err("missing-attempt");
+            };
+            if start.repository_id != store.repository_id
+                || end.repository_id != store.repository_id
+                || history.completion(id).is_some()
+                || members != expected.members
+                || members.last().is_none_or(|m| m.change_id != change)
+                || target_branch != expected.branch
+                || target_before != expected.destination
+                || endpoint
+                    .started_ms
+                    .is_none_or(|ms| ms < start.created_at.timestamp_millis())
+                || terminal.created_at > end.created_at
+            {
+                return Err("attempt-mismatch");
+            }
+            // Composed terminals carry their destination through the prepared
+            // event. Normalize only this private view after matching every pin.
+            if obs.target_revision.is_none() {
+                obs.target_revision = Some(target_before.clone());
+                obs.reasons.retain(|r| *r != "missing-target");
+            }
+            obs.landing = None;
+        } else if expected.require_attempt {
+            return Err("missing-attempt");
+        }
+        if obs.against_target.is_some()
+            || obs.target_revision.as_deref() != Some(expected.destination)
+        {
+            return Err("target-mismatch");
+        }
+        if obs.kind == "not-admitted" {
+            return Err("not-admitted");
+        }
+        if matches!(
+            obs.budget_verdict,
+            Some(BudgetVerdict::OverBudget | BudgetVerdict::Unmeasured)
+        ) {
+            return Err("budget-refusal");
+        }
+        if obs.tested_tree.as_deref() != Some(expected.tree) {
+            return Err("tree-mismatch");
+        }
+        if expected.commit.is_some_and(|commit| commit != revision) {
+            return Err("commit-mismatch");
+        }
+        if let Some(reason) = endpoint.reasons.first().or(obs.reasons.first()) {
+            return Err(reason);
+        }
+        let declaration = obs.declaration.clone().ok_or("missing-declaration")?;
+        let recorded_ms = obs.recorded_ms;
+        let result = obs.result;
+        let source = load(
+            &endpoint,
+            Some(spec),
+            Some(store),
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        if source.status != "complete" {
+            return Err(source.status);
+        }
+        if source.order != Some(Order::Isolated) {
+            return Err("unknown-order");
+        }
+        let key = (expected.target.to_owned(), expected.name.to_owned());
+        let fact = source
+            .inventory
+            .get(&key)
+            .ok_or("missing-check")?
+            .fact(&key);
+        if !fact.requested {
+            return Err("excluded");
+        }
+        if fact.truncated {
+            return Err("truncated");
+        }
+        if fact.outcome == Outcome::Fail && fact.signature.is_none() {
+            return Err("missing-diagnostic");
+        }
+        if expected.require_attempt
+            && (result != Some(VerifyResult::Fail) || fact.outcome != Outcome::Fail)
+        {
+            return Err("no-observed-failure");
+        }
+        Ok(Self {
+            endpoint,
+            source,
+            fact,
+            key,
+            attempt,
+            declaration,
+            recorded_ms,
+            event: event.to_owned(),
+        })
+    }
+
+    pub(in crate::commands) fn signature(&self) -> Option<&str> {
+        self.fact.signature.as_deref()
+    }
+
+    pub(in crate::commands) fn compare(&self, other: &Self) -> (&'static str, Reasons) {
+        let pairs = super::pairs(&self.endpoint, &other.endpoint);
+        let mut reasons = differences(&self.source, &other.source, &pairs);
+        if self.fact.definition.is_some() != other.fact.definition.is_some() {
+            reasons.push("definition-coverage-mismatch");
+        }
+        if self.key != other.key {
+            reasons.push("check-mismatch");
+        }
+        let outcome = classify(&self.fact, &other.fact, reasons.is_empty(), &mut reasons);
+        (outcome, reasons)
     }
 }

@@ -2029,6 +2029,8 @@ RUN A CHANGE
   cleanup reports its location. Shallow or substituted history, custom
   Git drivers and checkout checks involving submodules can prevent an
   isolated comparison. Gate environments stay unobserved.
+  Add `--diagnose GATE:TARGET:NAME --max-comparisons N` to compare supplied
+  check evidence for whole components. See `arc land --help`.
 
   Across repositories, preview retains single-change integration preflight.
   It supports fast-forwards from the recorded base and refuses unsupported
@@ -8220,6 +8222,7 @@ SCHEMAS
     `arc-integration-plan/1`         arc integrate --dry-run --json
     `arc-landing-plan/1`             arc land --dry-run --json
     `arc-composition-preview/1`      arc land --preview --json
+    `arc-composition-diagnosis/1`    arc land --preview --diagnose --json
     `arc-multi-repo-landing-plan/1`  arc land <local> <proj>::<chg> --dry-run --json
     `arc-verify-preview/1`           arc verify --dry-run --json
     `arc-check-timings/1`            optional gate timings file; guide gate-costs

@@ -3374,6 +3374,9 @@ enum Cmd {
     /// change-landing`
     #[command(
         group(clap::ArgGroup::new("land_diagnostic").args(["dry_run", "preview"])),
+        group(clap::ArgGroup::new("land_comparison")
+            .args(["diagnose", "max_comparisons", "evidence"]).multiple(true)
+            .conflicts_with_all(["dry_run", "recover", "abandon", "reason", "max_attempts"])),
         after_help = "Exit status: 0 for a successful plan, landing, recovery or abandonment. A refusal before anything moved exits with its blocker's `arc check` code (3 no valid approval, including a changed replay without --debt, 7 prerequisite, 11 a replay that conflicts, 19 lands-with, 20 a pending landing, 5 no required gates or a gate failed). Other refusals exit 1, including a field that moved during the gate or an attempt recovery cannot finish. Exit 17 applies when a paired replica lacks integration authority."
     )]
     Land {
@@ -3402,6 +3405,34 @@ enum Cmd {
         /// Runs no gates or environment probes and grants no permission to land.
         #[arg(long, conflicts_with_all = ["recover", "abandon", "reason", "max_attempts"])]
         preview: bool,
+        /// With --preview in one local repository (2–8 members), compare
+        /// one exact check (TARGET is cli or unit). The optional diagnosis
+        /// in the preview is `arc-composition-diagnosis/1`. A matching failure
+        /// needs the same scoped diagnostic. An interaction candidate needs
+        /// distinct, comparable passes for the target and every proper subset
+        /// of the observed group. No cause, permission or minimality is implied.
+        /// Runs no commands from the project, attempts or splits.
+        #[arg(long, value_name = "GATE:TARGET:NAME", requires_all = ["preview", "max_comparisons"])]
+        diagnose: Option<String>,
+        /// Bound diagnosis to 1–32 sets including the full selection, then
+        /// the baseline, then supplied subsets in argument order. At most
+        /// one missing legal comparison is suggested within the limit.
+        #[arg(long, value_name = "N", requires = "diagnose", value_parser = clap::value_parser!(u8).range(1..=32))]
+        max_comparisons: Option<u8>,
+        /// One explicit local terminal per set (up to 32). SET is full,
+        /// base, or comma-separated full change IDs in preview order.
+        /// CHANGE owns the receipt. STORE:RUN:EVENT:PATH follows
+        /// `arc gates compare --help` including private file and digest rules.
+        /// Full requires a failed check from the exact abandoned landing.
+        /// Controls must match the target, tree (exact projected revision
+        /// for commit gates), declaration, environment and check selection.
+        /// A missing or changed observation leaves the comparison open.
+        #[arg(
+            long,
+            value_name = "SET=CHANGE:STORE:RUN:EVENT:PATH",
+            requires = "diagnose"
+        )]
+        evidence: Vec<String>,
         /// With --preview, print `arc-composition-preview/1`. With --dry-run,
         /// print `arc-landing-plan/1` or `arc-multi-repo-landing-plan/1`.
         #[arg(long, requires = "land_diagnostic")]
@@ -8668,6 +8699,9 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             debt,
             dry_run,
             preview,
+            diagnose,
+            max_comparisons,
+            evidence,
             json,
             recover,
             abandon,
@@ -8682,6 +8716,9 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 debt,
                 dry_run,
                 preview,
+                diagnose,
+                max_comparisons,
+                evidence,
                 json,
                 recover,
                 abandon,

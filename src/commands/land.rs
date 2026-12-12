@@ -954,6 +954,9 @@ pub struct LandArgs {
     pub debt: Option<String>,
     pub dry_run: bool,
     pub preview: bool,
+    pub diagnose: Option<String>,
+    pub max_comparisons: Option<u8>,
+    pub evidence: Vec<String>,
     pub json: bool,
     pub recover: Option<String>,
     pub abandon: Option<String>,
@@ -2181,6 +2184,9 @@ pub fn land(ctx: &Ctx, args: LandArgs) -> Result<i32> {
     if args.preview {
         return preview::run(ctx, &args);
     }
+    if args.diagnose.is_some() || args.max_comparisons.is_some() || !args.evidence.is_empty() {
+        bail!("composition diagnosis requires --preview");
+    }
     if let Some(attempt) = args.recover.as_deref() {
         if !args.changes.is_empty() || args.abandon.is_some() || args.debt.is_some() {
             bail!("--recover takes only the attempt it finishes");
@@ -3131,6 +3137,19 @@ fn land_multi_repo(
     Ok(0)
 }
 
+fn landing_pins(plan: &Plan) -> Vec<crate::model::LandingPin> {
+    plan.members
+        .iter()
+        .map(|member| crate::model::LandingPin {
+            change_id: member.change_id.clone(),
+            patchset_id: member.patchset_id.clone(),
+            base: member.base.clone(),
+            head: member.head.clone(),
+            brief_digest: member.brief_digest.clone(),
+        })
+        .collect()
+}
+
 /// A must-land-together component, or a member that lands alone, as a
 /// split moves it: whole, its members in landing order.
 type Node = Vec<String>;
@@ -3405,17 +3424,7 @@ fn run_attempt(
     // Intent, durable before anything moves.
     let attempt = crate::ids::new_identifier();
     report.attempt = Some(attempt.clone());
-    let pins: Vec<crate::model::LandingPin> = pinned
-        .members
-        .iter()
-        .map(|member| crate::model::LandingPin {
-            change_id: member.change_id.clone(),
-            patchset_id: member.patchset_id.clone(),
-            base: member.base.clone(),
-            head: member.head.clone(),
-            brief_digest: member.brief_digest.clone(),
-        })
-        .collect();
+    let pins = landing_pins(&pinned);
     let mut intent = landing::Intent {
         schema: landing::INTENT_SCHEMA.into(),
         attempt: attempt.clone(),
