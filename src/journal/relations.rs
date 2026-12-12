@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum, PartialEq)]
 #[serde(rename_all = "kebab-case")]
-enum Kind {
+pub(super) enum Kind {
     Overlap,
     DuplicateOf,
     Distinct,
@@ -50,7 +50,7 @@ pub struct Options {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Link {
-    kind: Kind,
+    pub(super) kind: Kind,
     /// The canonical title, body and attachment digest survives a recorded
     /// redaction, so the typed part can still be verified independently.
     pub(super) content_digest: String,
@@ -60,9 +60,9 @@ pub(super) struct Link {
     pub(super) change: Option<String>,
     pub(super) event: Option<String>,
     reason: String,
-    portion: Option<String>,
+    pub(super) portion: Option<String>,
     pub(super) residual: Option<String>,
-    condition: Option<String>,
+    pub(super) condition: Option<String>,
 }
 
 impl Options {

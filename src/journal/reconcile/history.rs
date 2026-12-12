@@ -189,6 +189,7 @@ impl Observation<'_> {
                 }
             }
             if e.event == "consumed" {
+                disposition::history(e, &amendments, &mut row);
                 row["id"] = json!(e.consumption_id());
                 row["active"] = json!(active.iter().any(|a| std::ptr::eq(a.event, e)));
             }
@@ -543,6 +544,9 @@ pub(super) fn render(view: &Value) {
                         "standing_answer",
                         "outcome",
                         "active",
+                        "disputed",
+                        "disposition",
+                        "reopens",
                         "decision",
                         "comparison",
                         "inspect"

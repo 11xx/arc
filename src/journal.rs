@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod attachments;
 pub(crate) mod deployment;
+mod disposition;
 pub(crate) mod guide_topics;
 pub(crate) mod milestone;
 mod page;
@@ -1907,15 +1908,61 @@ pub enum JournalCmd {
     /// Consuming more than one artifact requires `--kind` so mixed-kind
     /// selections are refused before any event is written. `--dry-run`
     /// validates the selection and previews exact filenames, kinds, and
-    /// outcome without writing
+    /// outcome without writing.
+    ///
+    /// For a bound project journal use --disposition FILE --kind KIND
+    /// --dry-run. Inspect the JSON, then repeat the selection with --apply
+    /// TOKEN in place of --dry-run within 15 minutes. The token binds the
+    /// caller, project, ordered selection, recorded events, bodies, claims,
+    /// questions, local ledger observations and effects. Apply checks them
+    /// again under the journal locks before publishing one batch. The ledger
+    /// is observed separately. Neither a token nor evidence grants authority.
+    ///
+    /// FILE (or - for stdin) is a JSON array of 1 to 100 objects, up to 1 MiB.
+    /// Each names file (unique live actionable filename), action, reason
+    /// and evidence (one current typed evidence ID on that file). Use
+    /// journal evidence --relation with a whole local --ref and --basis.
+    /// Reason and acceptance are single lines of 1 to 2048 bytes each.
+    ///
+    /// done requires acceptance accounting in "acceptance" and a "decision"
+    /// filename matching whole supports evidence for an active decision
+    /// (a conclusion also works outside discussions). discarded needs whole
+    /// supports evidence. superseded names "owner" matching duplicate-of
+    /// (same kind) or the live residual of partial evidence. Partial coverage
+    /// never establishes done. keep and defer leave work and claims open.
+    /// For closure, list every open claim ID in "acknowledge_claims".
+    /// Resolve conflicts or questions separately, then refresh evidence.
+    /// An operator question needs its standing operator answer. A withdrawal
+    /// disputes a recorded disposition in journal reconcile --history
+    /// without reopening work. Applied items report exact consumption IDs.
+    ///
+    /// For example, a duplicate has {"file":"SOURCE","action":"superseded",
+    /// "reason":"Same acceptance scope","owner":"OWNER","evidence":"evd-ID"}.
+    /// Use exact filenames for SOURCE and OWNER and put the object in an array.
+    /// The arc-journal-disposition/1 report gives issued_at and expires_at in
+    /// Unix seconds, a token (issue time and SHA-256 digest), ledger_observed_at,
+    /// and the checked items. Any journal event invalidates the preview.
+    /// Use an active project binding without --global or ARC_JOURNAL_DIR.
+    /// Finish interrupted journal writes separately before retrying.
     Consume {
         /// Artifact filenames inside the journal dir (names, not paths)
-        #[arg(required = true, num_args = 1..)]
+        #[arg(required_unless_present = "disposition", num_args = 1..)]
         filenames: Vec<String>,
         /// Require every selected artifact to be this kind (required when
         /// consuming more than one artifact)
         #[arg(long, value_parser = parse_journal_kind_filter)]
         kind: Option<String>,
+        /// Select explicit local dispositions from a JSON file or - for stdin
+        #[arg(long, value_name = "FILE", requires = "kind", conflicts_with_all = ["filenames", "outcome", "note", "decision", "drop_questions", "acknowledge_claim"])]
+        disposition: Option<PathBuf>,
+        /// Apply exactly the preview identified by this unexpired token
+        #[arg(
+            long,
+            value_name = "TOKEN",
+            requires = "disposition",
+            conflicts_with = "dry_run"
+        )]
+        apply: Option<String>,
         /// How it was discharged
         #[arg(long, value_enum, default_value = "done")]
         outcome: ConsumeOutcome,
@@ -1947,7 +1994,10 @@ pub enum JournalCmd {
     /// replica exchange; history keeps both `consumed` and `reopened` events.
     /// Structural handoff consumptions (`journal transition`,
     /// `begin --from-journal`, and `journal promote --global`) are protected
-    /// in both selectors. Explicit filenames bind a reversal to every active
+    /// in every selector. With one project file, --consumption ID reverses
+    /// only that active ID (from the apply result or journal reconcile
+    /// --history). Other consumptions remain active, including on exchange.
+    /// Otherwise explicit filenames bind a reversal to every active
     /// unreversed consumption on each named artifact; the `--session` /
     /// `--since` (and optional `--until`) batch form selects only currently
     /// consumed non-handoff artifacts whose standing (and every active)
@@ -1959,6 +2009,9 @@ pub enum JournalCmd {
         /// Artifact filenames inside the journal dir (names, not paths).
         /// Required unless reopening by `--session` and `--since`.
         files: Vec<String>,
+        /// Reverse only this exact active consumption on one local project file
+        #[arg(long, value_name = "ID", conflicts_with_all = ["since", "until"])]
+        consumption: Option<String>,
         /// Reopen every currently consumed artifact whose standing (and every
         /// active) consumption was recorded by this session inside the
         /// `--since`/`--until` window. Pass an explicit acting session before
@@ -2371,7 +2424,16 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
     if cmd.writes()
         && !matches!(
             cmd,
-            JournalCmd::Import { .. } | JournalCmd::Reattribute { dry_run: true, .. }
+            JournalCmd::Import { .. }
+                | JournalCmd::Reattribute { dry_run: true, .. }
+                | JournalCmd::Consume {
+                    disposition: Some(_),
+                    ..
+                }
+                | JournalCmd::Reopen {
+                    consumption: Some(_),
+                    ..
+                }
         )
     {
         if let Ok(dir) = resolve_dir(&ctx.cwd) {
@@ -2683,6 +2745,21 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
         JournalCmd::Lane { command } => lane(ctx, command),
         JournalCmd::Workbench(args) => workbench::run(ctx, args),
         JournalCmd::Consume {
+            disposition: Some(path),
+            kind,
+            apply,
+            dry_run,
+            ..
+        } => disposition::consume(
+            ctx,
+            &path,
+            kind.as_deref().context("missing --kind")?,
+            dry_run,
+            apply.as_deref(),
+        ),
+        JournalCmd::Consume {
+            disposition: None,
+            apply: _,
             filenames,
             kind,
             outcome,
@@ -2703,6 +2780,20 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             dry_run,
         ),
         JournalCmd::Reopen {
+            consumption: Some(id),
+            files,
+            session,
+            reason,
+            dry_run,
+            ..
+        } => {
+            if session.is_some() || files.len() != 1 {
+                bail!("--consumption requires one filename and no session filter");
+            }
+            disposition::reverse(ctx, &files[0], &id, &reason, dry_run)
+        }
+        JournalCmd::Reopen {
+            consumption: None,
             files,
             session,
             since,
@@ -14181,7 +14272,15 @@ fn write_event(dir: &Path, event: &JournalEvent) -> Result<()> {
 }
 
 fn write_events(dir: &Path, records: &[JournalEvent]) -> Result<()> {
-    let _events = lock_journal_events(dir)?;
+    let events = lock_journal_events(dir)?;
+    write_events_locked(dir, records, &events)
+}
+
+fn write_events_locked(
+    dir: &Path,
+    records: &[JournalEvent],
+    _events: &JournalTransitionLock,
+) -> Result<()> {
     let basis = event_log_bytes(dir)?;
     check_event_tail(dir, basis.as_bytes())?;
     let mut events = basis.clone();

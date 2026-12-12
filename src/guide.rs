@@ -589,26 +589,18 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     arc journal reopen FILE... --reason TEXT [--dry-run]
     arc journal reopen --session ID --since TIME [--until TIME]
         --reason TEXT [--dry-run]
-                         Reverse recorded consumptions without editing the
-                         event log: appends typed `reopened` events under the
-                         event lock bound (`reopens`) to each active unreversed
-                         consumption so each artifact returns to its prior live
-                         state without clearing a distinct, later consumption
-                         imported from another replica, while history keeps
-                         both events. Structural handoff consumptions
-                         (`journal transition`, `begin --from-journal`,
-                         `journal promote --global`) are protected in both
-                         selectors. Explicit files bind a reversal to every
-                         active unreversed consumption on each named artifact
-                         and refuse any artifact not currently consumed; the
-                         session-window form selects only currently consumed
-                         non-handoff artifacts whose standing (and every
-                         active) consumption was recorded by that session
-                         inside `[since, until]` (RFC 3339 or journal stamp),
-                         skipping artifacts with another active consumption
-                         outside the window. `--dry-run` names each matched
-                         artifact without writing, and `--global` targets the
-                         operator journal.
+    arc journal reopen FILE --consumption ID --reason TEXT [--dry-run]
+                         Reversal preserves both events. Structural handoffs
+                         (transition, begin --from-journal, global promotion)
+                         stay protected. Explicit filenames reverse all active
+                         consumptions, or one exact ID on one local project file.
+                         The session form skips files with active consumptions
+                         outside that session or inclusive window (RFC 3339 or
+                         journal stamp). Preview with --dry-run. Ordinary file
+                         and session selectors also support --global.
+    arc journal consume --kind KIND --disposition FILE --dry-run
+                         Preview an exact local selection. See journal consume
+                         --help for evidence, claims and explicit --apply.
   Pending
   storage moves appear in journal doctor and must be retried before other
   writes; the retry validates the operation's paths and body digest.
@@ -8468,10 +8460,11 @@ SCHEMAS
     `arc-journal-questions/4`        arc journal questions --json; optional handle/slot/status/answer/suggestion_summary/waited_by
     `journal-discussion/5`           arc journal discussion --json
     `journal-source/2`               arc journal source --json
-    `arc-journal-filed/1`            arc journal filed --json
+    `arc-journal-disposition/1` arc journal consume --disposition
+    `arc-journal-filed/1` arc journal filed --json
     `arc-journal-reconcile/1`        arc journal reconcile --json
-    `arc-journal-latest/1`           arc journal latest --json
-    `arc-journal-scaffolds/2`        arc journal scaffolds --json
+    `arc-journal-latest/1` arc journal latest --json
+    `arc-journal-scaffolds/2` arc journal scaffolds --json
     `arc-checkpoint/1`               arc checkpoint show --json
     `arc-checkpoint-list/1`          arc checkpoint list --json
 
@@ -8533,7 +8526,7 @@ SCHEMAS
     `arc-received-evidence/1`        arc candidate register --evidence-file
     `arc-replica-bundle/3`           arc replica export / import
     `arc-replica-event/3`            one event inside an arc-replica-bundle
-    `arc-journal-bundle/2`           arc journal export / import
+    `arc-journal-bundle/2` arc journal export / import
     `journal-events/2`               events.jsonl, streamed by arc journal events
     `arc-workspace-feed/1`           <ai-home>/arc/feed/events.jsonl (arc guide workspace)
     `arc-journal-spool/2`            .arc/outbox/<ts>-<kind>-<topic>.json

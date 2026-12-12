@@ -95,6 +95,7 @@ mod integrate;
 mod journal;
 mod journal_attachments;
 mod journal_bind;
+mod journal_disposition;
 mod journal_exchange;
 mod journal_living;
 mod journal_pages;

@@ -267,6 +267,7 @@ paths = [
   ".arc/review-ladder*.toml",
   # Artifact storage operations move the only copy of journal history.
   "src/journal.rs",
+  "src/journal/disposition.rs",
   # Validates typed references before a journal transaction is published.
   "src/journal/relations.rs",
   "src/journal/deployment.rs",
