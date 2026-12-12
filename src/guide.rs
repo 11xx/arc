@@ -4336,24 +4336,19 @@ FINAL REVIEW ROUND
   missing snapshot keep their priority. `arc show` and `arc resume` give
   the lead the next step. Triage leaves the verdict and blockers intact.
 
-  `arc status CHANGE --get review_guards` reports both episodes, unresolved
-  findings, effective limits and observed growth. The lead is unassigned
-  until a decision names the actor. For each pending guard, take its full
-  token and cite a rationale recorded with `arc keep`. For example, run
+  `arc status CHANGE --get review_guards` shows both guards and their
+  triggers. Supply each pending guard’s full token and the event ID of
+  an `arc keep` rationale. Decide `round-limit` and `scope-growth` separately.
     arc guard-decision CHANGE scope-growth narrow-repair --basis TOKEN --rationale-event ID
-  Use `round-limit` separately. See command help for actions and targets.
-  The write checks the guard again under the change lock. The opening,
-  brief, reviewed and current snapshots, eligible refusals, verdict,
-  findings, override and policy bind the choice. Changed inputs invalidate
-  it. History keeps the actor and exact basis. A contested verdict or
-  unavailable basis withholds a token. Imports carry facts only. They can
-  show conflicting history but cannot appoint the receiving lead.
 
-  Status, inbox, show and resume distinguish intent from effects. A causal
-  brief, effective named deferral (including a linked change), round override
-  or subsequent eligible review establishes only its own act. A smaller diff
-  cannot prove a narrower repair. Read the cited kept event for reasoning.
-  No choice changes routing, findings, review credit, debt or permission.
+  Arc rechecks the token under lock. Changes to the opening, brief,
+  reviewed or current snapshot, eligible refusals, verdict, findings,
+  override or policy invalidate intent. Contested or incomplete evidence
+  withholds the token. Only local decisions identify the current lead.
+  Imported decisions and conflicts remain historical.
+  Status, inbox, show and resume distinguish intent from later briefs,
+  deferrals, overrides and reviews. A smaller diff cannot prove a repair.
+  Decisions leave routing, findings, review credit, debt and permissions intact.
 
   Optional `[review] final_round_max_lines = N` (positive integer, no default,
   no new-file cap; layered minimum-wins across project and operator policy)
