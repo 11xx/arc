@@ -8426,7 +8426,7 @@ REVIEW
   a debt that stays owed.
   Approval binds its patchset. An identical replay can carry it.
   Gates must cover the tree that will ship. See arc guide repair.
-  Owed reviews: arc inbox, arc query --debt, arc debt-list [--packet]. Use arc audit.
+  Owed reviews: arc inbox, arc query --debt, arc debt-list [--packet]. Use arc audit --actor.
   Findings: arc findings <change> (--audit after integration); arc resolve disposes.
   A read-only reviewer's reading: arc receipt template, then --receipt.
   arc review-ladder              import or inspect dated capability tables.
