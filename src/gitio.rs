@@ -4695,6 +4695,32 @@ fn reaches(
     false
 }
 
+/// Run the calling test in a child harness. Only that process may enable
+/// sharing, which lasts for the lifetime of the process.
+#[cfg(test)]
+fn shared_read_child() -> bool {
+    const CHILD: &str = "ARC_TEST_CHILD_SHARED_READS";
+    if crate::harness_entry::in_child_mode(CHILD) {
+        crate::store::share_reads();
+        return true;
+    }
+    let (switch, token) = crate::harness_entry::child_switch(CHILD);
+    let test = std::thread::current();
+    let output = crate::child_command::command(std::env::current_exe().unwrap())
+        .env(switch, token)
+        .args(["--exact", test.name().unwrap(), "--nocapture"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed; 0 ignored"),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

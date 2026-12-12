@@ -763,21 +763,9 @@ mod tests {
     /// answers. Rejects an old file or changed-path list after a replacement ref.
     #[test]
     fn shared_readers_and_ranges_refresh_after_project_commands() {
-        const CHILD: &str = "ARC_TEST_SHARED_ANSWER_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = crate::child_command::command(std::env::current_exe().unwrap())
-                .env(CHILD, "1")
-                .args(["--exact", "gitio::answers::tests::shared_readers_and_ranges_refresh_after_project_commands", "--nocapture"])
-                .output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !gitio::shared_read_child() {
             return;
         }
-        crate::store::share_reads();
         let (_directory, root) = fixture();
         let first = head(&root).unwrap();
         commit(&root, "second");

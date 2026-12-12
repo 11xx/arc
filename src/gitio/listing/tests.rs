@@ -214,7 +214,9 @@ fn batched_cleanliness_is_each_status_answer() {
 /// `base..head` and `target..head` ranges.
 #[test]
 fn batched_identities_read_raw_objects_and_distinguish_base_from_target() {
-    crate::store::share_reads();
+    if !gitio::shared_read_child() {
+        return;
+    }
     let fixture = Fixture::new();
     let root = &fixture.root;
     let initial = gitio::head(root).unwrap();
