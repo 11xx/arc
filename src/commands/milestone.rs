@@ -1,4 +1,4 @@
-use super::progress::Form;
+use super::progress::{settlement, Form};
 use super::Ctx;
 use crate::commands::progress::reader::Registry;
 use crate::journal::{
@@ -6,7 +6,7 @@ use crate::journal::{
     milestone::{Placement, Track, TrackRole},
     series,
 };
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::{ArgGroup, Args, Subcommand};
 use serde::Serialize;
 use std::path::Path;
@@ -52,6 +52,10 @@ pub struct MilestoneArgs {
     /// Ignore wave barriers when deriving readiness (explicit prerequisites still apply)
     #[arg(long)]
     ignore_waves: bool,
+    /// Trace intent for one named milestone across critical tracks and
+    /// exact prerequisites. See `arc guide settlement` (JSON: arc-settlement/1)
+    #[arg(long, requires = "milestone", conflicts_with_all = ["ready", "ignore_waves"])]
+    settlement: bool,
     #[command(subcommand)]
     command: Option<MilestoneCmd>,
 }
@@ -269,6 +273,13 @@ enum TrackCmd {
 }
 
 pub fn run(ctx: &Ctx, args: MilestoneArgs) -> Result<i32> {
+    if args.settlement {
+        return settlement::report(
+            ctx,
+            settlement::Root::Milestone(args.milestone.as_deref().context("missing milestone")?),
+            args.json,
+        );
+    }
     match args.command {
         None => report(
             ctx,

@@ -4156,7 +4156,8 @@ enum Cmd {
     /// form. Also available via the `arc series` alias. The default is a view
     /// for a person, painted when standard output is a terminal; `--plain`
     /// prints every recorded fact as text and `--json` the versioned
-    /// `arc-progress/1`. See `arc guide progress`.
+    /// `arc-progress/1`. See `arc guide progress` and, for the separate
+    /// `--settlement` report, `arc guide settlement`.
     #[command(alias = "series")]
     Progress(commands::progress::ProgressArgs),
 

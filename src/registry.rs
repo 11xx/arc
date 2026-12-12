@@ -628,6 +628,62 @@ pub(crate) fn journal_projects(cfg: &Config) -> Result<Vec<Project>> {
     Ok(discovery.projects)
 }
 
+/// Resolve a stored journal slug without enumerating the workspace or
+/// consulting labels. Only matching routes can supply a binding.
+pub(crate) fn journal_by_slug(cfg: &Config, slug: &str) -> Result<Project> {
+    anyhow::ensure!(
+        !slug.is_empty() && !matches!(slug, "." | "..") && !slug.contains(['/', '\\', '\0']),
+        "invalid journal slug"
+    );
+    let root = journals_root(cfg);
+    let mut dirs = BTreeSet::new();
+    let default = root.join(slug);
+    if default.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+        && !slug
+            .strip_suffix("-archive")
+            .is_some_and(|hot| root.join(hot).is_dir())
+    {
+        dirs.insert(default);
+    }
+    let mut prefixes = Vec::new();
+    for (anchor, directory) in &cfg.journal_dirs {
+        let path = crate::config::expand_tilde(directory)?;
+        if path.is_absolute() {
+            if path.file_name().is_some_and(|name| name == slug) {
+                dirs.insert(path);
+            }
+        } else {
+            let prefix = crate::config::expand_tilde(anchor)?;
+            if prefix.is_absolute() {
+                prefixes.push(prefix);
+            }
+        }
+    }
+    let TruncatedSlugLookup::Complete(mut matches) =
+        find_truncated_relative_projects_by_slug(cfg, slug, &prefixes)?
+    else {
+        anyhow::bail!("incomplete journal lookup for {slug:?}");
+    };
+    for dir in dirs {
+        if !matches
+            .iter()
+            .any(|p| canonical_or_normalized(&p.journal_dir) == canonical_or_normalized(&dir))
+        {
+            matches.push(project_from_entry(KnownJournal {
+                slug: slug.to_string(),
+                configured_anchor: configured_absolute_anchor(cfg, &dir)?,
+                journal_dir: dir,
+                relative_prefix: None,
+            })?);
+        }
+    }
+    match matches.len() {
+        0 => anyhow::bail!("unregistered project {slug:?}"),
+        1 => Ok(matches.remove(0)),
+        _ => anyhow::bail!("ambiguous project {slug:?}"),
+    }
+}
+
 fn project_from_entry(entry: KnownJournal) -> Result<Project> {
     let slug = entry.slug;
     let journal_dir = entry.journal_dir;

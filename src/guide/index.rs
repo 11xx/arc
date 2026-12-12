@@ -75,6 +75,7 @@ const SECTIONS: &[Section] = &[
     Section { name: "base-passes", family: "base-passes", title: "Project adoption, baseline proofs and publication audits", start: "BASE PASSES" },
     Section { name: "slots", family: "slots", title: "Leased fixed-path checkouts kept across changes", start: "SLOTS" },
     Section { name: "progress", family: "progress", title: "Where a series of work stands, read on request", start: "PROGRESS" },
+    Section { name: "settlement", family: "progress", title: "Intent and gaps in a named series or milestone", start: "SETTLEMENT" },
     Section { name: "milestones", family: "milestones", title: "Tracks, waves, readiness and deferral above progress series", start: "MILESTONES" },
     Section { name: "bounded-plans", family: "milestones", title: "Bounded multi-slice plans across series, milestones, briefs and proofs", start: "BOUNDED PLANS" },
     Section { name: "schemas", family: "schemas", title: "Versioned surfaces", start: "SCHEMAS" },

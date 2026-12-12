@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub(crate) mod reader;
+pub(super) mod settlement;
 mod view;
 
 use reader::{build, own_slug, same_dir, series_of, settle_mutual, Ledger, Registry};
@@ -48,6 +49,10 @@ pub struct ProgressArgs {
     /// not waiting on a person)
     #[arg(long)]
     ready: bool,
+    /// Trace intent for one named series, including removed items and
+    /// exact prerequisites. See `arc guide settlement` (JSON: arc-settlement/1)
+    #[arg(long, requires = "series", conflicts_with = "ready")]
+    settlement: bool,
 }
 
 /// The form a report is printed in.
@@ -535,6 +540,13 @@ fn placement<'a>(before: &'a Option<String>, after: &'a Option<String>) -> Place
 }
 
 pub fn run(ctx: &Ctx, args: ProgressArgs) -> Result<i32> {
+    if args.settlement {
+        return settlement::report(
+            ctx,
+            settlement::Root::Series(args.series.as_deref().context("missing series")?),
+            args.json,
+        );
+    }
     let Some(command) = args.command else {
         return report(
             ctx,

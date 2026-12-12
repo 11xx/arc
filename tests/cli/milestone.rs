@@ -1965,3 +1965,169 @@ fn milestone_final_round_max_lines_renders_inherits_and_refuses_conflicts() {
             "conflicting milestone final-round max lines",
         ));
 }
+
+/// A complete critical count can hide a transferred promise. Keep both links
+/// to a shared change, and read only the transfer and explicit prerequisite.
+#[test]
+fn settlement_follows_required_items_beyond_the_critical_count() {
+    let repo = Repo::new();
+    let dest = sibling_project(&repo, "destination");
+    let side = sibling_project(&repo, "optional");
+    let core = start_series(&repo, &repo.root, "core");
+    let remote = start_series(&repo, &dest, "next");
+    let context = start_series(&repo, &side, "extras");
+    for title in ["First", "Second", "Move"] {
+        arc(&repo, &["progress", "add", &core, title]);
+    }
+    for title in ["Dependency", "Unrelated"] {
+        stdout(repo.arc(&side).args(["progress", "add", &context, title]));
+    }
+    stdout(repo.arc(&dest).args(["progress", "add", &remote, "Decoy"]));
+    let ms = arc(
+        &repo,
+        &["milestone", "start", "release", "--title", "Release"],
+    );
+    let ms = ms.trim();
+    arc(&repo, &["milestone", "track", "add", ms, &core]);
+    arc(
+        &repo,
+        &[
+            "milestone",
+            "track",
+            "add",
+            ms,
+            &format!("optional::{context}"),
+            "--role",
+            "sideband",
+        ],
+    );
+    arc(
+        &repo,
+        &[
+            "progress",
+            "transfer",
+            &core,
+            "i3",
+            "--to",
+            &format!("destination::{remote}"),
+            "--reason",
+            "Carry forward",
+        ],
+    );
+    let change = opened_change_id(&arc(
+        &repo,
+        &[
+            "begin",
+            "shared",
+            "--no-worktree",
+            "--item",
+            "core:i1",
+            "--item",
+            "core:i2",
+        ],
+    ));
+    repo.commit(&repo.root, "both", "shared\n", "feat: shared");
+    arc(&repo, &["snapshot", &change]);
+    git(&repo.root, &["update-ref", "refs/heads/master", "HEAD"]);
+    arc(&repo, &["close", &change, "--assert-integrated", "HEAD"]);
+
+    let journal = |cwd: &Path| {
+        Path::new(stdout(repo.arc(cwd).args(["journal", "dir"])).trim()).join("events.jsonl")
+    };
+    let dest_log = journal(&dest);
+    let side_log = journal(&side);
+    let dest_bytes = fs::read(&dest_log).unwrap();
+    let side_bytes = fs::read(&side_log).unwrap();
+    fs::write(&dest_log, "not-json\n").unwrap();
+    fs::write(&side_log, "not-json\n").unwrap();
+    let before = report(&repo, ms);
+    assert_eq!(before["counts"]["critical"]["percent"], 100);
+    let local = journal(&repo.root);
+    let recorded = fs::read(&local).unwrap();
+    let count = event_count(&repo, &change);
+    let args = ["milestone", ms, "--settlement", "--json"];
+    let read = || json_stdout(repo.arc(&repo.root).args(args));
+    let partial = read();
+    assert_eq!(partial["schema"], "arc-settlement/1");
+    assert_eq!(partial["partial"], true);
+    assert_eq!(partial["coverage_judgment"], "missing");
+    assert_eq!(partial["items"].as_array().unwrap().len(), 3);
+    assert_eq!(partial["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["changes"][0]["stage"], "integrated");
+    for i in 0..2 {
+        assert_eq!(partial["items"][i]["link"]["change"], change);
+    }
+    assert_eq!(partial["items"][2]["transferred_to"]["series"], remote);
+    assert_eq!(partial["unknowns"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["unknowns"][0]["subject"]["series"], remote);
+    assert_eq!(partial["projects"].as_array().unwrap().len(), 2);
+    let (trace, _, code) = super::landing_reads::traced(&repo, &repo.root, &args);
+    assert_eq!(code, Some(0));
+    assert_eq!(trace["counts"]["journal_projections"], 2, "{trace}");
+    assert_eq!(trace["counts"]["changes_reduced"], 1, "{trace}");
+    let plain = arc(&repo, &["milestone", ms, "--settlement", "--plain"]);
+    assert!(plain.contains("coverage judgment missing") && plain.contains(&remote));
+    assert_eq!(plain, arc(&repo, &["milestone", ms, "--settlement"]));
+    assert_eq!(before, report(&repo, ms));
+    assert_eq!(recorded, fs::read(&local).unwrap());
+    assert_eq!(count, event_count(&repo, &change));
+    let decoy = String::from_utf8(dest_bytes.clone())
+        .unwrap()
+        .replace(r#""item":"i3""#, r#""item":"i9""#);
+    fs::write(&dest_log, decoy).unwrap();
+    let mismatch = read();
+    assert_eq!(mismatch["items"].as_array().unwrap().len(), 3);
+    assert!(mismatch["unknowns"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("origin mismatch"));
+    fs::write(&dest_log, dest_bytes).unwrap();
+    let restored = read();
+    assert_eq!(restored["unknowns"], serde_json::json!([]));
+    assert_eq!(restored["partial"], false);
+    assert_eq!(restored["changes"], partial["changes"]);
+    assert_eq!(restored["items"].as_array().unwrap().len(), 4);
+    assert_eq!(restored["items"][3]["transferred_from"]["series"], core);
+    assert_eq!(restored["items"][3]["state"], "open");
+    assert_eq!(restored["items"][3]["unmapped"], true);
+    assert!(!restored.to_string().contains("Decoy"));
+
+    fs::write(&side_log, &side_bytes).unwrap();
+    stdout(repo.arc(&dest).args([
+        "progress",
+        "depend",
+        &remote,
+        "i2",
+        "--on",
+        "optional::extras:i1",
+    ]));
+    let dependent = read();
+    assert_eq!(dependent["items"].as_array().unwrap().len(), 5);
+    assert_eq!(dependent["items"][4]["title"], "Dependency");
+    assert_eq!(dependent["items"][4]["in_root"], false);
+    assert!(!dependent.to_string().contains("Unrelated"));
+    fs::write(&side_log, "not-json\n").unwrap();
+    let missing = read();
+    assert_eq!(missing["unknowns"][0]["subject"]["series"], context);
+    assert_eq!(missing["unknowns"][0]["subject"]["item"], "i1");
+    arc(
+        &repo,
+        &[
+            "milestone",
+            "track",
+            "role",
+            ms,
+            &format!("optional::{context}"),
+            "critical",
+        ],
+    );
+    assert!(read()["unknowns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["subject"]["role"] == "critical"));
+    for filter in ["--ready", "--ignore-waves"] {
+        refuses(&repo, &["milestone", ms, "--settlement", filter], filter);
+    }
+    refuses(&repo, &["milestone", "--settlement"], "<MILESTONE>");
+}

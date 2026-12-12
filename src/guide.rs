@@ -7977,8 +7977,9 @@ PROGRESS
   series under a `==` header line. `--json` prints the versioned shape. A
   reader that acts on the report takes `--plain` or `--json`.
 
-  A report
-  reads one event log per journal it shows and reduces only the linked
+  See `arc guide settlement`.
+
+  A report reads one event log per journal it shows and reduces only the linked
   changes; finding a stage starts no Git process of its own. So what it
   reads follows its series, linked items and related series. Git runs to
   locate a project and open its ledger, and wherever reducing a linked
@@ -8023,6 +8024,36 @@ PROGRESS
   project as `projects[].progress`, for a page that draws the workspace,
   each project read alone, so no relation's `mutual` is filled there; a
   series that cannot be read is a failed `progress` component there.
+
+SETTLEMENT
+  `arc progress <series> --settlement` (alias `arc series`) and
+  `arc milestone <name> --settlement` trace the promises in one named
+  scope. Use a topic or exact filename. A missing, ambiguous or unreadable
+  root fails the read. Omit `--ready` and `--ignore-waves`. The default and
+  `--plain` print one fact per line. `--json` prints `arc-settlement/1`.
+  Success means the report was produced. Missing parts make the report
+  `partial` and appear in `unknowns` with the affected reference and reason.
+  A transfer destination must refer back to the exact origin.
+
+  A series selects all its items. A milestone selects every critical track.
+  Sideband tracks and related series supply context only. Explicit prerequisites,
+  split parts and transfer destinations select just the named items and their
+  own dependencies. Each project number identifies one journal in this report,
+  with 0 for the root. Stored slugs resolve uniquely. An unqualified edge is
+  relative to its owning journal and an omitted series to its owning series.
+  Each item appears once by project, series filename and item ID. `in_root`
+  distinguishes directly selected series from dependency items. Every link
+  remains on its item even when several links share one repository and change.
+
+  `unmapped` marks standing items with neither a change link nor a resolution
+  citation. Inspect the recorded state alongside any linked change stage,
+  source storage and consumption, waits, drop reasons and transfer references.
+  A closed change can be abandoned or superseded. A transferred item leaves
+  the progress count even when its destination is unavailable. A done item
+  can still have an open filing. Retirement and milestone closure describe
+  history. Coverage judgment stays missing even for an empty scope or a
+  complete progress bar. The read makes no claim of proof, deployment or
+  authority to conclude and changes no state.
 
 MILESTONES
   `arc milestone` composes local and cross-project `arc progress` series into a
@@ -8098,6 +8129,7 @@ MILESTONES
   `arc workspace report` and `arc workspace watch`, given `--milestones`,
   carry each project's active milestones as `projects[].milestones`.
   For using milestones as a bounded-plan runtime, see `arc guide bounded-plans`.
+  For the intent behind the matrix, see `arc guide settlement`.
 
 BOUNDED PLANS
   Bounded multi-slice plans map onto existing Arc surfaces with no new journal
@@ -8299,8 +8331,9 @@ SCHEMAS
     `arc-workspace-pins/1`           arc workspace pins --json
     `arc-coordination/1`             arc coordinate --json
     `arc-overlap/1`  coordinate --overlap --json
-    `arc-progress/1`                 arc progress --json
-    `arc-milestone/1`                arc milestone --json
+    `arc-progress/1`         arc progress --json
+    `arc-milestone/1`        arc milestone --json
+    `arc-settlement/1`       arc progress, arc milestone --settlement --json
     `arc-workspace-progress/1`       arc workspace progress --json
     `arc-workspace-milestones/1`     arc workspace milestones --json
     `arc-workspace-retirement/1`     arc workspace retire|restore --json

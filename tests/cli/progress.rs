@@ -4928,3 +4928,163 @@ fn progress_list_subcommand_and_hidden_series_alias() {
     );
     assert!(progress_guide.contains("arc series"), "{progress_guide}");
 }
+
+/// A series keeps its original scope even when its items change state.
+/// Selecting a dependency does not select its siblings or a same-topic filing.
+#[test]
+fn settlement_keeps_intent_separate_from_disposition() {
+    let repo = Repo::new();
+    let write =
+        |kind, topic| write_journal_artifact(&repo, &repo.root, kind, topic, "# Private body\n");
+    let plan = write("plan", "scope");
+    let todo = write("todo", "source");
+    let by = write("conclusion", "finish");
+    let (discussion, question) = open_question(&repo, "decision");
+    let file = progress(
+        &repo,
+        &repo.root,
+        &[
+            "start",
+            "scope",
+            "--title",
+            "Intent",
+            "--follows",
+            &plan,
+            "--item",
+            "Resolved",
+            "--from",
+            &format!("i1={todo}"),
+            "--item",
+            "Parent",
+            "--item",
+            "Abandoned",
+        ],
+    );
+    let file = file.lines().next().unwrap();
+    let change = begin_change(&repo, "abandon", None);
+    let edit = |args: &[&str]| progress(&repo, &repo.root, args);
+    edit(&["done", file, "i1", "--by", &by]);
+    edit(&[
+        "split",
+        file,
+        "i2",
+        "--into",
+        "First",
+        "--into",
+        "Second",
+        "--reason",
+        "two parts",
+    ]);
+    edit(&["drop", file, "i4", "--reason", "excluded"]);
+    edit(&["wait", file, "i5", &discussion, "--question", &question]);
+    edit(&["link", file, "i3", &change]);
+    stdout(repo.arc(&repo.root).args(["close", &change, "--abandoned"]));
+    edit(&["retire", file, "--by", &by]);
+    let read = || {
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["progress", file, "--settlement", "--json"]),
+        )
+    };
+    let doc = read();
+    assert_eq!(
+        doc,
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["series", "scope", "--settlement", "--json"])
+        )
+    );
+    assert_eq!(doc["coverage_judgment"], "missing");
+    assert_eq!(doc["series"][0]["follows"]["file"], plan);
+    assert_eq!(doc["series"][0]["retired"]["by"], by);
+    assert_eq!(doc["items"][0]["source"]["file"], todo);
+    assert_eq!(doc["items"][0]["source"]["consumed"], false);
+    assert_eq!(doc["items"][0]["resolved_by"]["target"], by);
+    assert_eq!(
+        doc["items"][1]["split_into"],
+        serde_json::json!(["i4", "i5"])
+    );
+    assert_eq!(doc["items"][2]["state"], "dropped");
+    assert_eq!(doc["items"][2]["note"], "excluded");
+    assert_eq!(doc["items"][3]["waits_on"]["facts"]["state"], "open");
+    assert_eq!(doc["items"][3]["unmapped"], true);
+    assert_eq!(doc["changes"][0]["stage"], "closed");
+    assert_eq!(doc["changes"][0]["closure"], "abandoned");
+    assert_eq!(doc["unknowns"], serde_json::json!([]));
+    let plain = edit(&[file, "--plain", "--settlement"]);
+    for fact in [&plan, &todo, &by, &change, &question] {
+        assert!(plain.contains(fact), "{plain}");
+    }
+    assert!(!plain.contains("Private body"));
+    let dir = journal_dir(&repo, &repo.root);
+    fs::remove_file(dir.join(&todo)).unwrap();
+    let partial = read();
+    assert_eq!(partial["unknowns"][0]["subject"]["file"], todo);
+    assert_eq!(partial["items"][0]["state"], "done");
+    fs::remove_file(dir.join(file)).unwrap();
+    repo.arc(&repo.root)
+        .args(["progress", file, "--settlement"])
+        .assert()
+        .failure();
+}
+
+/// Unknown coverage persists with zero items. Cycles and ambiguous roots
+/// must neither silently choose an item nor expand into the whole journal.
+#[test]
+fn settlement_requires_one_root_and_bounds_cycles() {
+    use std::io::Write;
+    let repo = Repo::new();
+    let empty = start(&repo, &repo.root, "empty", &[]);
+    let root = start(&repo, &repo.root, "cycle", &["One", "Two"]);
+    let read = |file: &str| {
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["series", file, "--settlement", "--json"]),
+        )
+    };
+    let zero = read(&empty);
+    assert_eq!(zero["items"], serde_json::json!([]));
+    assert_eq!(zero["coverage_judgment"], "missing");
+    for args in [
+        vec!["progress", "--settlement"],
+        vec!["series", "--settlement", "--json"],
+        vec!["progress", "list", "--settlement"],
+        vec!["progress", &root, "--settlement", "--ready"],
+        vec!["series", "absent", "--settlement"],
+    ] {
+        repo.arc(&repo.root).args(args).assert().failure();
+    }
+    progress(&repo, &repo.root, &["depend", &root, "i1", "--on", "i2"]);
+    let dir = journal_dir(&repo, &repo.root);
+    let events = journal_event_log(&dir);
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("events.jsonl"))
+        .unwrap();
+    let mut reverse = events
+        .iter()
+        .find(|e| e["event"] == "item-depended")
+        .unwrap()
+        .clone();
+    reverse["item"] = "i2".into();
+    reverse["depends_on"]["item"] = "i1".into();
+    writeln!(log, "{reverse}").unwrap();
+    let mut duplicate = events
+        .iter()
+        .find(|e| e["event"] == "note" && e["file"] == root)
+        .unwrap()
+        .clone();
+    let other = "20260201T111111Z-cycle-progress.md";
+    duplicate["file"] = other.into();
+    fs::copy(dir.join(&root), dir.join(other)).unwrap();
+    writeln!(log, "{duplicate}").unwrap();
+    repo.arc(&repo.root)
+        .args(["progress", "cycle", "--settlement"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("several series"));
+    let doc = read(&root);
+    assert_eq!(doc["items"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["series"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["unknowns"][0]["reason"], "dependency cycle");
+}
