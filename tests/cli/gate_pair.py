@@ -111,34 +111,40 @@ def run(*options, stop=None, interrupt=False, move=False, inherited=()):
     assert preview["attempts"] == [] and snapshot() == before
     child = subprocess.Popen([*args, "--execute", preview["token"]], cwd=root, env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=inherited)
-    if interrupt or move:
-        # Watch only descendants of this fixture invocation.
-        def descendants(pid):
-            try:
-                children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
-                for pid in children:
-                    yield pid
-                    yield from descendants(pid)
-            except FileNotFoundError:
-                return
-        end = time.monotonic() + 10
-        while child.poll() is None and time.monotonic() < end:
-            sleepers = []
-            for pid in descendants(child.pid):
+    try:
+        if interrupt or move:
+            # Watch only descendants of this fixture invocation.
+            def descendants(pid):
                 try:
-                    if Path(f"/proc/{pid}/comm").read_text().strip() == "sleep":
-                        sleepers.append(pid)
-                except FileNotFoundError:
-                    pass
-            if sleepers:
-                break
-            time.sleep(.02)
-        assert sleepers, child.communicate()
-        if interrupt:
-            child.send_signal(signal.SIGTERM)
-        if move:
-            call("git", "commit", "-qm", "test: drift", "--allow-empty")
-    out, err = child.communicate(timeout=35)
+                    children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+                    for pid in children:
+                        yield pid
+                        yield from descendants(pid)
+                except (FileNotFoundError, ProcessLookupError):
+                    return
+            sleepers = []
+            end = time.monotonic() + 10
+            while child.poll() is None and time.monotonic() < end:
+                sleepers = []
+                for pid in descendants(child.pid):
+                    try:
+                        if Path(f"/proc/{pid}/comm").read_text().strip() == "sleep":
+                            sleepers.append(pid)
+                    except (FileNotFoundError, ProcessLookupError):
+                        pass
+                if sleepers:
+                    break
+                time.sleep(.02)
+            assert sleepers, "fixture never reached its blocking command"
+            if interrupt:
+                child.send_signal(signal.SIGTERM)
+            if move:
+                call("git", "commit", "-qm", "test: drift", "--allow-empty")
+        out, err = child.communicate(timeout=35)
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.communicate(timeout=35)
     result = json.loads(out)
     print(options, result["elapsed_ms"], len(out), result["stop"],
           [a["status"] for a in result["attempts"]], result["reasons"], flush=True)
@@ -150,7 +156,10 @@ def run(*options, stop=None, interrupt=False, move=False, inherited=()):
     if interrupt:
         for pid in sleepers:
             stat = Path(f"/proc/{pid}/stat")
-            assert not stat.exists() or stat.read_text().split()[2] == "Z"
+            try:
+                assert stat.read_text().split()[2] == "Z"
+            except (FileNotFoundError, ProcessLookupError):
+                pass
         lock = home / ".local/ai/arc/exclusive" / (sha256(b"paired").hexdigest()+".lock")
         with lock.open() as held:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
