@@ -226,6 +226,8 @@ pub(crate) struct Span {
     pub(crate) brief_event_id: Option<String>,
     pub(crate) caller: Caller,
     pub(crate) dispatched_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) operator_corrections: Vec<run::RunCorrection>,
     pub(crate) assignment: &'static str,
     pub(crate) bindings: Vec<Binding>,
     pub(crate) ending_event_id: Option<String>,
@@ -257,7 +259,7 @@ pub(crate) struct Binding {
 }
 
 impl Span {
-    fn of(round: run::Round<'_>, journal_lineage: Option<Vec<String>>) -> Self {
+    fn of(round: &run::Round<'_>, journal_lineage: Option<Vec<String>>) -> Self {
         let event = round.dispatch;
         let Payload::RunDispatched {
             route,
@@ -289,7 +291,8 @@ impl Span {
         Self {
             repository_id: event.repository_id.clone(),
             dispatch_event_id: event.event_id.clone(),
-            subject: round.subject,
+            subject: round.subject.clone(),
+            operator_corrections: Vec::new(),
             journal_digest: journal.as_ref().map(|j| j.digest.clone()),
             journal_lineage,
             round: round.round,
@@ -591,7 +594,15 @@ impl<'a> Observation<'a> {
         Ok(row)
     }
 
-    fn change(&mut self, project: &Registered, repository_id: &str, id: &str) -> Result<()> {
+    fn change(
+        &mut self,
+        project: &Registered,
+        repository_id: &str,
+        id: &str,
+        rounds: &[run::Round],
+        first: usize,
+        local: &std::cell::OnceCell<Option<Vec<JournalEvent>>>,
+    ) -> Result<()> {
         let Some(state) = project.ledger.state(id)? else {
             self.gap(
                 format!("{repository_id}::{id}"),
@@ -601,6 +612,24 @@ impl<'a> Observation<'a> {
         };
         if let Some(comparison) = self.comparison.as_mut() {
             comparison.edits(repository_id, id, &state)?;
+        }
+        if crate::operator_corrections::applies(&state) {
+            let journal = if std::ptr::eq(project, self.home) {
+                local
+                    .get_or_init(|| journal::local_events(&project.journal_dir).ok().flatten())
+                    .as_deref()
+                    .map(|events| (project.journal_dir.as_path(), events))
+            } else {
+                None
+            };
+            let mut corrections = run::by_dispatch(crate::operator_corrections::derive(
+                &state, rounds, journal, false,
+            ));
+            for span in &mut self.report.dispatches[first..] {
+                if let Some(rows) = corrections.remove(&span.dispatch_event_id) {
+                    span.operator_corrections = rows;
+                }
+            }
         }
         let patchset = state.latest_patchset();
         self.report.changes.push(Change {
@@ -674,7 +703,10 @@ impl<'a> Observation<'a> {
         let mut changes = selection.changes;
         let mut found = false;
         let mut lineages = BTreeMap::new();
-        for round in run::rounds(&events) {
+        let rounds = run::rounds(&events);
+        let first = self.report.dispatches.len();
+        let local = std::cell::OnceCell::new();
+        for round in &rounds {
             let event_id = &round.dispatch.event_id;
             let selected = if let Some(id) = &selection.dispatch {
                 id == event_id
@@ -744,7 +776,9 @@ impl<'a> Observation<'a> {
             ensure!(found, "no dispatch with event id {id}");
         }
         for id in changes {
-            if let Err(error) = self.change(project, &store.repository_id, &id) {
+            if let Err(error) =
+                self.change(project, &store.repository_id, &id, &rounds, first, &local)
+            {
                 if std::ptr::eq(project, self.home)
                     || matches!(self.report.scope.kind, "change" | "dispatch")
                 {

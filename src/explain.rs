@@ -866,6 +866,9 @@ fn contract_slot(state: &ChangeState, subject: Option<&Patchset>) -> Slot {
     }
     for cause in &brief.caused_by {
         let standing = match cause {
+            BriefCause::Operator { .. } => Standing::declared(
+                "operator source recorded on the brief; inspect status for current standing",
+            ),
             BriefCause::External { .. } => {
                 Standing::declared("an external cause is a note arc cannot check")
             }
@@ -1936,6 +1939,10 @@ fn describe(detail: &Detail) -> String {
         },
         Detail::BaseRevision { revision } => format!("base revision {}", opt(revision)),
         Detail::Cause { cause } => match cause {
+            Some(BriefCause::Operator { source }) => format!(
+                "operator answer {} on {} replacing {}",
+                source.question, source.file, source.previous
+            ),
             Some(BriefCause::Finding { finding_id }) => format!("caused by finding {finding_id}"),
             Some(BriefCause::Verdict { event_id }) => format!("caused by verdict {event_id}"),
             Some(BriefCause::BlockedOnStage { event_id }) => {

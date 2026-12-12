@@ -56,6 +56,7 @@ mod journal_exchange;
 mod landing;
 mod model;
 mod operation_output;
+mod operator_corrections;
 mod perf;
 mod policy;
 mod process_group;
@@ -665,6 +666,7 @@ enum Cmd {
     /// against their recorded sessions. A read recorded from a receipt names the receipt
     /// item's key and the file's digest, and each finding disposition it published inside
     /// its own event.
+    /// Operator correction history and affected dispatches follow status.
     /// With a registry file, bindings and author facts appear as
     /// `review_context`; see `arc guide debt-clearance`. An integrated change
     /// states its landing time and parts (`landing_time` in JSON; without
@@ -1134,6 +1136,9 @@ enum Cmd {
         /// Earlier ledger fact that caused this version (repeatable):
         /// finding:<id>, verdict:<event> naming a changes-requested verdict,
         /// blocked-on:<event>, or forge:<observation>:<generation>, each on this change.
+        /// operator:OLD_EVENT:FILE:QUESTION:sha256:HEX cites the current brief
+        /// and the answer block digest from arc journal events. Requires a
+        /// local person question explicitly answered for or by operator.
         /// v1 permits forge:<observation>:<generation> origins and refuses renegotiation
         /// causes; every later version requires at least one cause, from this flag or
         /// --cause-note
@@ -1418,6 +1423,8 @@ enum Cmd {
     },
     /// Machine-readable status report (the versioned arc-status/27 schema).
     ///
+    /// `operator_corrections` links ruling references to dispatches and
+    /// separately reported delivery and result evidence. See arc guide rules-runs.
     /// `review_guards` gives pending tokens, decision history and evidence
     /// after a request for changes. See `arc guide repair`.
     /// `debt_standing` is `declared` before the change integrates, `owed` after, and
@@ -1440,6 +1447,7 @@ enum Cmd {
     /// intent and recovery command. Recorded producer models that are missing, placeholders
     /// or session ids print as model not recorded. JSON production identities and review
     /// coverage retain raw values with model_recorded: false; valid models omit the flag.
+    /// Operator correction history and affected dispatches follow status.
     /// With a registry file, bindings and author facts appear as
     /// `review_context`; see `arc guide debt-clearance`.
     /// Gate rows carry recorded wait, preparation, command wall and CPU time and
@@ -1858,6 +1866,7 @@ enum Cmd {
     ///
     /// Human blocker reports name the guide topics owning their recovery rules.
     #[command(after_help = blockers::exit_status_help())]
+    /// Operator correction history and affected dispatches follow status.
     /// With a registry file, bindings and author facts appear as
     /// `review_context`; see `arc guide debt-clearance`.
     Check {
@@ -2250,6 +2259,7 @@ enum Cmd {
     /// authority transfer. Clearing it requires applicable explicit supersession; event-ID
     /// order and wall clock cannot make an earlier approval supersede an unobserved
     /// refusal. Scoped admission, trust and independence determine review eligibility.
+    /// Operator correction history and affected dispatches follow status.
     /// With a registry file, bindings and author facts appear as
     /// `review_context`; see `arc guide debt-clearance`.
     /// Under assessed policy with a target ladder, arc decides capability
@@ -2898,6 +2908,8 @@ enum Cmd {
     },
     /// Resume one change with its brief, live state, and journal context
     ///
+    /// See status.operator_corrections for assignment history and arc guide
+    /// orient for bounded startup references.
     /// Records no events; ledger reads do not require a parseable append policy. Recorded
     /// producer models that are missing, placeholders or session ids print as model not
     /// recorded. JSON production identities and review coverage retain raw values with
@@ -4128,6 +4140,8 @@ enum Cmd {
     /// Changes and dispatches are unique by repository and local ID. Each
     /// dispatch carries every distinct binding, with no winner on conflict.
     /// Each change shows its recorded base and latest patchset revision.
+    /// Dispatches show operator corrections separately from intent and
+    /// binding. A foreign journal ruling stays unchecked.
     /// Journal revisions hash the replayed events of journals read for items
     /// and claims. Missing readings have no revision.
     ///
@@ -5866,7 +5880,8 @@ enum RunCmd {
     /// Exactly one subject is named among --change, --fork, --range, and --journal: rounds
     /// are numbered within it, so a run against nothing belongs to no sequence. Prints the
     /// round and `event: <id>`, the id `run bind` and `run end` take. A follow-up or resume
-    /// is its own dispatch with its own binding
+    /// is its own dispatch with its own binding. Use exact --change and
+    /// --brief-event IDs for correction tracking. See arc guide rules-runs.
     Dispatch {
         /// Resolved route used for dispatch
         #[arg(long)]
@@ -5901,6 +5916,11 @@ enum RunCmd {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Record a lead's evidence of delivery, acknowledgement, or an ending's
+    /// result brief. Requires a current local operator correction, the exact
+    /// dispatch and its unambiguous binding. An acknowledgement proves no
+    /// action. Only result takes --ending-event. Sends nothing.
+    Correction(operator_corrections::Args),
     /// Record which backend session executed a dispatched run.
     ///
     /// Written any time after the dispatch, its ending included; prints `event: <id>`. A
@@ -5978,7 +5998,9 @@ enum RunCmd {
     /// `runs` array. Rows carry `binding` as null or {event_id, executor_harness,
     /// executor_session, handle, forked_from, parent_session, role, bound_at}, with
     /// `conflicts` listing other distinct tuples when imports disagree. Equal tuples are
-    /// harmless duplicate observations; a conflict names every distinct tuple, including
+    /// harmless duplicate observations. operator_corrections names the relevant
+    /// briefs, delivery and result status. correction_gap identifies an absent or
+    /// unreadable change. A conflict names every distinct tuple, including
     /// fork origins. A held locator refuses the view without echoing it Records no events;
     /// ledger reads do not require a parseable append policy.
     List {
@@ -6539,6 +6561,14 @@ fn role_refusal(
     // Brief reads are open to every role, while writes are lead-only; the
     // handler must inspect --body-file, so Brief cannot live in this deny-list.
     if role != ExecutionRole::Lead {
+        if matches!(
+            command,
+            Cmd::Run {
+                cmd: RunCmd::Correction(_)
+            }
+        ) {
+            return Some(("run correction", "lead"));
+        }
         if matches!(command, Cmd::GuardDecision(_)) {
             return Some(("guard-decision", "lead"));
         }
@@ -9300,6 +9330,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             CheckpointCmd::List { json } => commands::list_checkpoints(&ctx, json).map(|_| 0),
         },
         Cmd::Run { cmd } => match cmd {
+            RunCmd::Correction(args) => commands::run::correction(&ctx, args).map(|_| 0),
             RunCmd::Dispatch {
                 intent,
                 route,

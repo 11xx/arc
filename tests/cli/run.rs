@@ -12,6 +12,7 @@ fn json_run_list_has_a_versioned_envelope_for_empty_and_populated_lists() {
     assert_eq!(populated["schema"], "arc-run-list/1", "{populated}");
     assert_eq!(populated["runs"].as_array().unwrap().len(), 1);
     assert_eq!(populated["runs"][0]["dispatch_event_id"], dispatch_id);
+    assert_eq!(populated["runs"][0]["correction_gap"], "change-missing");
 }
 
 fn run_rows(repo: &Repo) -> serde_json::Value {
@@ -1301,4 +1302,491 @@ fn fork_origin_is_validated_like_an_executor_session() {
     }
     let rows = run_rows(&repo);
     assert!(row_for(&rows, &dispatch_id)["binding"].is_null());
+}
+
+fn operator_answer(repo: &Repo, file: &str, q: &str, dir: &Path) -> String {
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "--on-behalf-of",
+                "operator",
+                "journal",
+                "answer",
+                file,
+                "--question",
+                q,
+                "--option",
+                "b",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("private-ruling-canary\n"),
+    );
+    journal_event_log(dir)
+        .into_iter()
+        .rev()
+        .find(|e| e["event"] == "answer")
+        .unwrap()["digest"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+fn correction_question(repo: &Repo) -> (PathBuf, String, String) {
+    let (dir, file) = journal_artifact(repo, "private-topic-canary", "discussion", "# Ruling\n");
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "question",
+                &file,
+                "--placement",
+                "opening",
+                "--option",
+                "a",
+                "--option",
+                "b",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Choose scope\n"),
+    );
+    let q = journal_event_log(&dir)
+        .into_iter()
+        .find(|e| e["event"] == "question")
+        .unwrap()["question_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (dir, file, q)
+}
+
+fn initial_contract(repo: &Repo, id: &str) -> String {
+    event_id(&stdout(repo.arc(&repo.root).args([
+        "brief",
+        id,
+        "--body",
+        "shared original",
+    ])))
+}
+
+fn assigned(repo: &Repo, id: &str, brief: &str) -> String {
+    event_id(&stdout(repo.arc(&repo.root).args([
+        "run",
+        "dispatch",
+        "--change",
+        id,
+        "--brief-event",
+        brief,
+        "--route",
+        "test",
+        "--worktree",
+        "private-tree-canary",
+    ])))
+}
+
+fn bind_assignment(repo: &Repo, dispatch: &str, session: &str) -> String {
+    event_id(&stdout(repo.arc(&repo.root).args([
+        "run",
+        "bind",
+        dispatch,
+        "--executor-harness",
+        "test",
+        "--executor-session",
+        session,
+    ])))
+}
+
+#[test]
+fn operator_correction_tracks_only_exact_assignments_across_harnesses() {
+    let repo = Repo::new();
+    let a = begin_change(&repo, "affected", None);
+    let b = begin_change(&repo, "sibling", None);
+    let old = initial_contract(&repo, &a);
+    let sibling = initial_contract(&repo, &b);
+    let unaffected = assigned(&repo, &b, &sibling);
+    let sibling_before = run_rows(&repo)[0].clone();
+    let live = assigned(&repo, &a, &old);
+    let binding = bind_assignment(&repo, &live, "worker");
+    let queued = assigned(&repo, &a, &old);
+    let (dir, file, q) = correction_question(&repo);
+    let digest = operator_answer(&repo, &file, &q, &dir);
+    let cause = format!("operator:{old}:{file}:{q}:{digest}");
+    let new = event_id(&stdout(repo.arc(&repo.root).args([
+        "brief",
+        &a,
+        "--body",
+        "private-brief-canary",
+        "--caused-by",
+        &cause,
+    ])));
+    let report = || {
+        json_stdout(
+            repo.arc(&repo.root)
+                .env("ARC_HARNESS", "other")
+                .env("ARC_SESSION", "new-lead")
+                .args(["status", &a, "--get", "operator_corrections"]),
+        )
+    };
+    let pending = report();
+    assert_eq!(pending[0]["standing"], "operative", "{pending}");
+    assert_eq!(pending[0]["assignments"][0]["delivery"], "pending");
+    assert_eq!(pending[0]["assignments"][1]["delivery"], "unbound");
+    let record = |dispatch: &str, kind: &str, proof: &str| {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.args([
+            "run",
+            "correction",
+            &a,
+            dispatch,
+            kind,
+            "--brief-event",
+            &new,
+            "--binding-event",
+            &binding,
+            "--evidence",
+            proof,
+        ]);
+        cmd
+    };
+    record(&queued, "acknowledged", "receipt-0")
+        .assert()
+        .failure();
+    record(&live, "delivered", "unknown").assert().failure();
+    stdout(&mut record(&live, "delivered", "send-1"));
+    record(&live, "delivered", "send-2").assert().failure();
+    assert_eq!(report()[0]["assignments"][0]["delivery"], "unconfirmed");
+    stdout(&mut record(&live, "acknowledged", "receipt-1"));
+    let ending = event_id(&stdout(repo.arc(&repo.root).args([
+        "run",
+        "end",
+        &live,
+        "--outcome",
+        "completed",
+    ])));
+    let stale = report();
+    assert_eq!(stale[0]["assignments"][0]["delivery"], "acknowledged");
+    assert_eq!(stale[0]["assignments"][0]["result"], "stale");
+    record(&live, "acknowledged", "receipt-2")
+        .assert()
+        .failure();
+    record(&live, "result", "receipt-1")
+        .args(["--ending-event", &ending])
+        .assert()
+        .failure();
+    record(&live, "result", "work-1")
+        .args(["--ending-event", &binding])
+        .assert()
+        .failure();
+    stdout(record(&live, "result", "work-1").args(["--ending-event", &ending]));
+    let completed = report();
+    assert_eq!(completed[0]["assignments"][0]["result"], "reported-current");
+    assert_eq!(completed[0]["assignments"][0]["result_brief"], new);
+    let resumed = assigned(&repo, &a, &new);
+    bind_assignment(&repo, &resumed, "worker");
+    record(&resumed, "acknowledged", "receipt-2")
+        .assert()
+        .failure();
+    let stale_dispatch = stdout(repo.arc(&repo.root).args([
+        "run",
+        "dispatch",
+        "--change",
+        &a,
+        "--brief-event",
+        &old,
+        "--route",
+        "other",
+        "--worktree",
+        "w",
+    ]));
+    assert!(
+        stale_dispatch.contains("brief mismatch") && stale_dispatch.contains("receipt unknown")
+    );
+    let rows = run_rows(&repo);
+    let resumed_row = &row_for(&rows, &resumed)["operator_corrections"][0];
+    assert_eq!(resumed_row["delivery"], "assigned");
+    assert_eq!(resumed_row["reports"], serde_json::json!([]));
+    assert_eq!(
+        row_for(&rows, &queued)["operator_corrections"][0]["delivery"],
+        "unbound"
+    );
+    assert_eq!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["dispatch_event_id"] == unaffected)
+            .unwrap(),
+        &sibling_before
+    );
+}
+
+#[test]
+fn operator_correction_distinguishes_suggestions_retractions_and_stale_evidence() {
+    let repo = Repo::new();
+    let id = begin_change(&repo, "ruling", None);
+    let old = initial_contract(&repo, &id);
+    let dispatch = assigned(&repo, &id, &old);
+    let binding = bind_assignment(&repo, &dispatch, "private-session-canary");
+    let (dir, file, q) = correction_question(&repo);
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "suggest",
+                &file,
+                "--question",
+                &q,
+                "--option",
+                "b",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("private-advice-canary\n"),
+    );
+    let revise = |event: &str, digest: &str| {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.args([
+            "brief",
+            &id,
+            "--body",
+            "private-contract-canary",
+            "--caused-by",
+            &format!("operator:{event}:{file}:{q}:{digest}"),
+        ]);
+        cmd
+    };
+    let false_digest = format!("sha256:{}", "a".repeat(64));
+    revise(&old, &false_digest).assert().failure();
+    let digest = operator_answer(&repo, &file, &q, &dir);
+    revise(&old, &false_digest).assert().failure();
+    revise(&dispatch, &digest).assert().failure();
+    revise(&old, &digest)
+        .env("ARC_ROLE", "implementer")
+        .assert()
+        .code(9);
+    revise(&old, &digest)
+        .arg("--on-behalf-of")
+        .arg("operator")
+        .assert()
+        .failure();
+    let new = event_id(&stdout(&mut revise(&old, &digest)));
+    let acknowledge = || {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.args([
+            "run",
+            "correction",
+            &id,
+            &dispatch,
+            "acknowledged",
+            "--brief-event",
+            &new,
+            "--binding-event",
+            &binding,
+            "--evidence",
+            "private-evidence-canary",
+        ]);
+        cmd
+    };
+    for role in ["implementer", "reviewer"] {
+        acknowledge().env("ARC_ROLE", role).assert().code(9);
+    }
+    let status = || {
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["status", &id, "--get", "operator_corrections"]),
+        )
+    };
+    let shown = json_stdout(repo.arc(&repo.root).args(["show", &id, "--json"]));
+    assert_eq!(shown["operator_corrections"], status());
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args([
+            "resume",
+            &id,
+            "--get",
+            "status.operator_corrections"
+        ])),
+        status()
+    );
+    let scoped =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["coordinate", "--dispatch", &dispatch, "--json"]),
+        );
+    assert_eq!(
+        scoped["dispatches"][0]["operator_corrections"][0]["delivery"], "pending",
+        "{scoped}"
+    );
+    stdout(&mut acknowledge());
+    let count = event_count(&repo, &id);
+    for json in [true, false] {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.env("ARC_HARNESS", "other")
+            .env("ARC_SESSION", "successor")
+            .args(["resume", "--startup", &id]);
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.assert().success();
+        let out = output.get_output();
+        assert!(out.stdout.len() <= 8192 && out.stderr.is_empty());
+        let body = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !body.contains("canary") && body.contains("acknowledged") && body.contains("operative"),
+            "{body}"
+        );
+    }
+    assert_eq!(count, event_count(&repo, &id));
+    let source = dir.join(&file);
+    let original = fs::read_to_string(&source).unwrap();
+    fs::write(&source, original.replace("private-ruling-canary", "edited")).unwrap();
+    assert_eq!(status()[0]["standing"], "unavailable");
+    let startup = json_stdout(
+        repo.arc(&repo.root)
+            .args(["resume", "--startup", &id, "--json"]),
+    );
+    assert!(startup["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "operator-ruling-unconfirmed"));
+    assert!(!startup.to_string().contains("canary"));
+    fs::write(source, original).unwrap();
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "retract",
+                &file,
+                "--target",
+                &format!("answer:{q}"),
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("withdraw\n"),
+    );
+    assert_eq!(status()[0]["standing"], "withdrawn-or-changed");
+    acknowledge().assert().failure();
+    let reopened = operator_answer(&repo, &file, &q, &dir);
+    assert_ne!(digest, reopened);
+    assert_eq!(status()[0]["standing"], "withdrawn-or-changed");
+    revise(&old, &reopened).assert().failure();
+    let replacement = event_id(&stdout(&mut revise(&new, &reopened)));
+    let replaced = status();
+    assert_eq!(replaced[0]["brief"], replacement);
+    assert_eq!(replaced[0]["standing"], "operative");
+    assert_eq!(replaced[1]["standing"], "superseded");
+    acknowledge().assert().failure();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "consume", &file, "--outcome", "discarded"]),
+    );
+    stdout(repo.arc(&repo.root).args(["journal", "archive", &file]));
+    assert_eq!(status()[0]["standing"], "operative");
+    let archived = json_stdout(repo.arc(&repo.root).args([
+        "resume",
+        "--startup",
+        "--journal",
+        &file,
+        "--json",
+    ]));
+    assert_eq!(archived["operator_corrections"][0]["brief"], replacement);
+    assert!(!archived.to_string().contains("canary"));
+    let history = json_stdout(
+        repo.arc(&repo.root)
+            .args(["show", &id, "--at", &new, "--json"]),
+    );
+    assert_eq!(history["operator_corrections"][0]["standing"], "historical");
+    assert_eq!(history["operator_corrections"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn operator_correction_import_requires_exact_change_brief_dispatch_binding_and_actor() {
+    let repo = Repo::new();
+    let id = begin_change(&repo, "import-ruling", None);
+    let old = initial_contract(&repo, &id);
+    let dispatch = assigned(&repo, &id, &old);
+    let binding = bind_assignment(&repo, &dispatch, "executor");
+    let (dir, file, q) = correction_question(&repo);
+    let digest = operator_answer(&repo, &file, &q, &dir);
+    let new = event_id(&stdout(repo.arc(&repo.root).args([
+        "brief",
+        &id,
+        "--body",
+        "new",
+        "--caused-by",
+        &format!("operator:{old}:{file}:{q}:{digest}"),
+    ])));
+    stdout(repo.arc(&repo.root).args([
+        "run",
+        "correction",
+        &id,
+        &dispatch,
+        "acknowledged",
+        "--brief-event",
+        &new,
+        "--binding-event",
+        &binding,
+        "--evidence",
+        "receipt",
+    ]));
+    let path = repo.home.join("bundle.json");
+    let path = path.to_str().unwrap();
+    stdout(repo.arc(&repo.root).args(["export", &id, "--output", path]));
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(!original.to_string().contains("private-ruling-canary"));
+    let receiver = Repo::new();
+    deliver_git_objects(&repo, &receiver);
+    for (pointer, bad) in [
+        ("/events/2/caused_by/0/source/previous", dispatch.as_str()),
+        (
+            "/events/2/caused_by/0/source/file",
+            "../other-discussion.md",
+        ),
+        ("/events/2/caused_by/0/source/change", "other"),
+        ("/events/3/report/brief", old.as_str()),
+        ("/events/3/report/dispatch", binding.as_str()),
+        ("/events/3/report/binding", dispatch.as_str()),
+        ("/events/3/actor", ""),
+    ] {
+        let mut invalid = original.clone();
+        *invalid
+            .pointer_mut(pointer)
+            .unwrap_or_else(|| panic!("{pointer}: {original}")) = bad.into();
+        refresh_bundle_checksum(&mut invalid);
+        fs::write(path, json_file_bytes(&invalid)).unwrap();
+        receiver
+            .arc(&receiver.root)
+            .args(["import", path])
+            .assert()
+            .failure();
+        assert!(!receiver.root.join(".git/arc/imports").exists());
+    }
+    let mut conflict = original.clone();
+    let events = conflict["repository_events"].as_array_mut().unwrap();
+    let mut other = events
+        .iter()
+        .find(|e| e["event_type"] == "run-bound")
+        .unwrap()
+        .clone();
+    other["event_id"] = "01Z0000000000000000000000Z".into();
+    other["executor_session"] = "second".into();
+    events.push(other);
+    fs::write(path, json_file_bytes(&conflict)).unwrap();
+    stdout(repo.arc(&repo.root).args(["import", path]));
+    let disputed = run_rows(&repo);
+    assert_eq!(
+        row_for(&disputed, &dispatch)["operator_corrections"][0]["delivery"],
+        "conflict"
+    );
+    fs::write(path, json_file_bytes(&original)).unwrap();
+    stdout(receiver.arc(&receiver.root).args(["import", path]));
+    let history = json_stdout(receiver.arc(&receiver.root).args(["show", &id, "--json"]));
+    assert_eq!(
+        history["operator_corrections"][0]["standing"], "imported",
+        "{history}"
+    );
+    assert_eq!(
+        history["operator_corrections"][0]["assignments"][0]["delivery"],
+        "imported"
+    );
 }

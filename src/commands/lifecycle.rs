@@ -1151,6 +1151,7 @@ pub fn show_selection(
 /// prefix, and each is validated against the kind it claims to be — a
 /// reference that merely exists is not evidence of the relationship asserted.
 fn resolve_brief_causes(
+    ctx: &Ctx,
     state: &ChangeState,
     caused_by: &[String],
     cause_note: Option<&str>,
@@ -1165,6 +1166,9 @@ fn resolve_brief_causes(
             bail!("--caused-by {raw} has an empty reference");
         }
         causes.push(match kind {
+            "operator" => BriefCause::Operator {
+                source: Box::new(crate::operator_corrections::Source::resolve(ctx, state, reference)?),
+            },
             "forge" => BriefCause::Forge {
                 source: crate::forge_observation::resolve_source(&state.forge, reference)?,
             },
@@ -1198,7 +1202,7 @@ fn resolve_brief_causes(
                 )?,
             },
             other => {
-                bail!("unknown cause kind {other}; expected finding, verdict, blocked-on, or forge")
+                bail!("unknown cause kind {other}; expected finding, verdict, blocked-on, forge, or operator")
             }
         });
     }
@@ -1258,6 +1262,7 @@ pub fn brief(
     if body.is_some() && body_file.is_some() {
         bail!("--body and --body-file are mutually exclusive");
     }
+    let operator = caused_by.iter().any(|cause| cause.starts_with("operator:"));
     if !contribution_roles.is_empty() && !writing {
         bail!("--planned-by requires a brief write; use arc roles to assert roles directly");
     }
@@ -1279,10 +1284,8 @@ pub fn brief(
             bail!("--version cannot be used when recording a brief");
         }
         let records_plan = plan_ref.is_some();
-        let journal_lock = plan_ref
-            .as_deref()
-            .map(|reference| crate::journal::lock_reference_transition(ctx, reference))
-            .transpose()?;
+        let journal_lock =
+            crate::journal::lock_begin_transitions(ctx, plan_ref.as_deref(), operator)?;
         let plan_source = if let (Some(plan_ref), Some(plan_slice)) = (&plan_ref, &plan_slice) {
             Some(crate::journal::plan_source(ctx, plan_ref, plan_slice)?)
         } else {
@@ -1458,7 +1461,7 @@ pub fn brief(
         let output_base_revision = base_revision.clone();
         warn_on_gate_shaped_probes(ctx, &state, &acceptance_probes)?;
         let next_version = state.briefs.len() + 1;
-        let causes = resolve_brief_causes(&state, &caused_by, cause_note.as_deref())?;
+        let causes = resolve_brief_causes(ctx, &state, &caused_by, cause_note.as_deref())?;
         let has_causes = !causes.is_empty();
         let has_non_forge_causes = causes
             .iter()
@@ -1497,6 +1500,9 @@ pub fn brief(
             ));
         }
         let mut event = ctx.event(&store, &change_id, payload)?;
+        if let Payload::BriefRecorded { caused_by, .. } = &event.payload {
+            crate::operator_corrections::validate_brief(&state, &event, caused_by)?;
+        }
         let event_plan_source = plan_source.clone();
         store.append_local_event(&mut event)?;
         let event_id = event.event_id.clone();
@@ -1607,6 +1613,14 @@ pub fn brief(
             }))?
         );
         return Ok(0);
+    }
+    for cause in &selected.caused_by {
+        if let BriefCause::Operator { source } = cause {
+            println!(
+                "operator answer: {} {} replacing {} (see status for standing)",
+                source.file, source.question, source.previous
+            );
+        }
     }
     if let Some(base_revision) = &selected.base_revision {
         let drift = base_drift
@@ -2139,8 +2153,24 @@ pub(crate) fn print_projected(
     Ok(())
 }
 
+/// Correction evidence belongs to the requested account of the change.
+/// Eligibility and action checks use the status report alone.
+fn view_report(
+    ctx: &Ctx,
+    store: &Store,
+    state: &ChangeState,
+    at: Option<&str>,
+) -> Result<StatusReport> {
+    let mut report = match at {
+        None => ctx.report(store, state)?,
+        Some(_) => ctx.report_as_of(store, state, at)?,
+    };
+    report.operator_corrections = crate::operator_corrections::project(ctx, store, state, at)?;
+    Ok(report)
+}
+
 pub(crate) fn status_output(ctx: &Ctx, store: &Store, state: &ChangeState) -> Result<StatusOutput> {
-    status_output_with(store, state, ctx.report(store, state)?)
+    status_output_with(store, state, view_report(ctx, store, state, None)?)
 }
 
 fn status_output_as_of(
@@ -2149,7 +2179,7 @@ fn status_output_as_of(
     state: &ChangeState,
     at: &str,
 ) -> Result<StatusOutput> {
-    status_output_with(store, state, ctx.report_as_of(store, state, Some(at))?)
+    status_output_with(store, state, view_report(ctx, store, state, Some(at))?)
 }
 
 fn status_output_with(
@@ -2309,12 +2339,13 @@ fn show(
     };
     if json {
         let mut value = serde_json::to_value(&st)?;
-        match match at {
-            Some(_) => ctx.report_as_of(&store, &st, at),
-            None => ctx.report(&store, &st),
-        } {
+        match view_report(ctx, &store, &st, at) {
             Ok(report) => {
                 value["gate_status"] = serde_json::to_value(&report.gates)?;
+                if !report.operator_corrections.is_empty() {
+                    value["operator_corrections"] =
+                        serde_json::to_value(&report.operator_corrections)?;
+                }
                 if let Some(guards) = &report.review_guards {
                     value["review_guards"] = serde_json::to_value(guards)?;
                 }
@@ -2377,10 +2408,7 @@ fn show(
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         let states = store.readable_states()?;
-        let report = match at {
-            Some(_) => ctx.report_as_of(&store, &st, at)?,
-            None => ctx.report(&store, &st)?,
-        };
+        let report = view_report(ctx, &store, &st, at)?;
         let alternatives = if report.blocker_status.blocked {
             find_unblocked_changes(&st.change_id, &states)
         } else {
@@ -2449,9 +2477,13 @@ fn show_tagged(ctx: &Ctx, tags: Vec<String>, json: bool) -> Result<()> {
             .iter()
             .map(|state| {
                 let mut value = serde_json::to_value(state)?;
-                match ctx.report(&store, state) {
+                match view_report(ctx, &store, state, None) {
                     Ok(report) => {
                         value["gate_status"] = serde_json::to_value(&report.gates)?;
+                        if !report.operator_corrections.is_empty() {
+                            value["operator_corrections"] =
+                                serde_json::to_value(&report.operator_corrections)?;
+                        }
                         if let Some(guards) = &report.review_guards {
                             value["review_guards"] = serde_json::to_value(guards)?;
                         }
@@ -2479,7 +2511,7 @@ fn show_tagged(ctx: &Ctx, tags: Vec<String>, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&projected)?);
     } else {
         for state in selected {
-            let report = ctx.report(&store, state)?;
+            let report = view_report(ctx, &store, state, None)?;
             let alternatives = if report.blocker_status.blocked {
                 find_unblocked_changes(&state.change_id, &states)
             } else {

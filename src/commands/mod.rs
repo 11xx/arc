@@ -1790,6 +1790,7 @@ mod tests {
             review_rounds_unlimited: false,
             review_rounds_override: None,
             guard_decisions: Vec::new(),
+            correction_reports: Vec::new(),
             final_round_max_lines: None,
             milestone_final_round_max_lines: None,
             budget_raises: Vec::new(),

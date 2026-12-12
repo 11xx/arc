@@ -147,6 +147,7 @@ impl View {
             "items",
             "questions",
             "linked_changes",
+            "operator_corrections",
             "activity",
             "runs",
             "exits",
@@ -206,6 +207,7 @@ impl View {
                 "questions",
                 "items",
                 "runs",
+                "operator_corrections",
             ];
             // Retain a pointer in each section until every longer list
             // has been shortened. A long run history can crowd out intent.
@@ -526,6 +528,8 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
     describe(ctx, &store, &states, state, agreed, view);
     if !view.subject_only {
         activity::change(ctx, &store, &states, state, view);
+    } else if crate::operator_corrections::applies(state) {
+        view.gap("operator-corrections-unchecked");
     }
     Ok(())
 }

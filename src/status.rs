@@ -2290,6 +2290,8 @@ pub const DEFAULT_ROUTING_REVIEW_ROUNDS: u32 = 2;
 
 #[derive(Debug, Serialize)]
 pub struct StatusReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub operator_corrections: Vec<crate::operator_corrections::Correction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_guards: Option<crate::review_guards::Report>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4857,6 +4859,7 @@ fn build_report(
         .filter(|(_, verdict)| verdict.valid_for_current_head)
         .map(|(_, verdict)| verdict.event_id.clone());
     let mut report = StatusReport {
+        operator_corrections: Vec::new(),
         review_guards: None,
         review_rounds,
         routing_review_rounds,

@@ -4,14 +4,13 @@
 use super::{event_id, Anchor, ChangeState, Ctx, States, Store, View};
 use crate::commands::progress::reader::{recorded_stage, ItemRow};
 use crate::commands::run::{self, RunSubject};
+use crate::ids;
 use crate::journal::{self, milestone, series, JournalEvent};
 use crate::model::{Closure, Payload};
-use crate::{config, ids};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(super) fn exits(view: &mut View, states: &States) {
@@ -32,20 +31,7 @@ struct Local {
 
 impl Local {
     fn read(dir: PathBuf) -> Result<Option<Self>> {
-        anyhow::ensure!(
-            config::resolved(&dir) != config::resolved(&config::global_journal_dir()?),
-            "global journal"
-        );
-        anyhow::ensure!(
-            !std::env::var_os("ARC_JOURNAL_DIR").is_some_and(|s| s.is_empty()),
-            "empty journal override"
-        );
-        for path in [&dir, &dir.join("events.jsonl")] {
-            if let Ok(meta) = fs::symlink_metadata(path) {
-                anyhow::ensure!(!meta.is_symlink(), "redirected journal");
-            }
-        }
-        Ok(journal::read_events_strict_in(&dir)?.map(|events| Self {
+        Ok(journal::local_events(&dir)?.map(|events| Self {
             dir,
             events,
             now: Utc::now(),
@@ -194,11 +180,13 @@ pub(super) fn inspect(ctx: &Ctx, anchor: Anchor<'_>, view: &mut View) {
             .values()
             .filter(|state| ids::validate_id_component(&state.change_id).is_ok())
         {
-            if origins(state).iter().any(|source| {
-                source
-                    .local(&local)
-                    .is_some_and(|f| links.files.contains_key(f))
-            }) {
+            if crate::operator_corrections::names_discussion(state, file)
+                || origins(state).iter().any(|source| {
+                    source
+                        .local(&local)
+                        .is_some_and(|f| links.files.contains_key(f))
+                })
+            {
                 links.changes.insert(state.change_id.clone());
             }
         }
@@ -629,7 +617,58 @@ impl Links {
         let deferrals = run::open_deferrals(&events);
         let mut rows = Vec::new();
         let (mut open, mut unbound, mut conflicts, mut deferred) = (0, 0, 0, 0);
-        for round in run::rounds(&events) {
+        let rounds = run::rounds(&events);
+        let mut corrections = Vec::new();
+        let mut affected = BTreeMap::<String, Vec<_>>::new();
+        for state in self.changes.iter().filter_map(|id| states.get(id)) {
+            for c in crate::operator_corrections::derive(
+                state,
+                &rounds,
+                local.map(|l| (l.dir.as_path(), l.events.as_slice())),
+                false,
+            ) {
+                if matches!(
+                    c.standing,
+                    "unavailable" | "withdrawn-or-changed" | "imported"
+                ) {
+                    view.gap("operator-ruling-unconfirmed");
+                }
+                let mut pending = 0;
+                let mut stale = 0;
+                let mut uncertain = 0;
+                for a in &c.assignments {
+                    pending += usize::from(a.delivery != "acknowledged" && a.result == "open");
+                    stale += usize::from(a.result == "stale");
+                    uncertain += usize::from(
+                        matches!(a.result, "unconfirmed" | "unknown")
+                            || matches!(
+                                a.delivery,
+                                "unconfirmed"
+                                    | "unreached"
+                                    | "unknown-brief"
+                                    | "unbound"
+                                    | "conflict"
+                                    | "imported"
+                            ),
+                    );
+                    affected.entry(a.dispatch.clone()).or_default().push(json!({
+                        "brief":event_id(&c.brief),"standing":c.standing,"delivery":a.delivery,"result":a.result
+                    }));
+                }
+                if c.standing == "operative" && (pending > 0 || stale > 0 || uncertain > 0) {
+                    view.gap("correction-follow-up");
+                }
+                corrections.push(
+                    json!({"change_id":state.change_id,"brief":event_id(&c.brief),
+                    "previous":event_id(&c.source.previous),"standing":c.standing,
+                    "assignments":c.assignments.len(),"pending":pending,"stale":stale,"uncertain":uncertain}),
+                );
+            }
+        }
+        if !corrections.is_empty() {
+            view.rows("operator_corrections", corrections.into_iter());
+        }
+        for round in rounds {
             let dispatch = round.dispatch;
             let Payload::RunDispatched {
                 journal,
@@ -702,12 +741,19 @@ impl Links {
             deferred += count;
             open += usize::from(end.is_none());
             let priority = end.is_none() || count > 0 || binding == "conflict";
-            let row = json!({
+            let mut row = json!({
                 "event": event_id(&dispatch.event_id), "subject": subject, "round": round.round,
                 "change_id": change_id, "binding": binding, "brief": brief, "digest": digest,
                 "liveness": "unknown", "outcome": end.map(|e| e.outcome),
                 "ending": end.and_then(|e| event_id(&e.event.event_id)), "open_deferrals": count
             });
+            if let Some(links) = affected.remove(&dispatch.event_id) {
+                row["operator_correction"] = links[0].clone();
+                if links.len() > 1 {
+                    *view.omitted.entry("run_corrections").or_default() += links.len() - 1;
+                    view.incomplete = true;
+                }
+            }
             rows.push((!priority, row));
         }
         if conflicts > 0 {

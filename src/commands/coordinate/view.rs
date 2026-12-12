@@ -182,6 +182,9 @@ pub(super) fn print_report(report: &Coordination) {
             span.route,
             span.worktree
         );
+        for correction in &span.operator_corrections {
+            println!("  {}", correction.summary());
+        }
         if let Some(actor) = &span.caller.on_behalf_of {
             println!("  on behalf of {actor}");
         }

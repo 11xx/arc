@@ -287,6 +287,9 @@ pub struct ExternalThreadRef {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum BriefCause {
+    Operator {
+        source: Box<crate::operator_corrections::Source>,
+    },
     Finding {
         finding_id: String,
     },
@@ -2079,6 +2082,9 @@ pub enum Payload {
         note: Option<String>,
         debt_event_id: String,
     },
+    RunCorrectionRecorded {
+        report: Box<crate::operator_corrections::Evidence>,
+    },
     GuardDecisionRecorded {
         decision: Box<crate::review_guards::Decision>,
     },
@@ -3699,6 +3705,7 @@ pub fn append_permission(payload: &Payload) -> AppendPermission {
     match payload {
         Payload::ChangeCheckoutBound { .. }
         | Payload::MetadataUpdated { .. }
+        | Payload::RunCorrectionRecorded { .. }
         | Payload::GuardDecisionRecorded { .. }
         | Payload::ReviewRoundsSet { .. }
         | Payload::BriefRecorded { .. }

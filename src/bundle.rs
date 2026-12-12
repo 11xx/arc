@@ -1257,6 +1257,10 @@ pub fn parse_typed_event(value: &Value) -> Result<Option<Event>> {
         return Ok(None);
     }
     match &event.payload {
+        Payload::RunCorrectionRecorded { report } => report.validate(&event)?,
+        Payload::BriefRecorded { caused_by, .. } => {
+            crate::operator_corrections::validate_source(&event, caused_by)?;
+        }
         Payload::GuardDecisionRecorded { decision } => decision.validate(&event)?,
         Payload::RunBound {
             executor_harness,

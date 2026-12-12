@@ -182,8 +182,48 @@ struct RunListDocument {
 }
 
 #[derive(Debug, Serialize)]
+pub(crate) struct RunCorrection {
+    brief: String,
+    standing: &'static str,
+    #[serde(flatten)]
+    assignment: crate::operator_corrections::Assignment,
+}
+
+impl RunCorrection {
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "correction {} ({}): {}  result={}",
+            self.brief, self.standing, self.assignment.delivery, self.assignment.result
+        )
+    }
+}
+
+/// Preserve the same dispatch join in the run and coordination views.
+pub(crate) fn by_dispatch(
+    corrections: Vec<crate::operator_corrections::Correction>,
+) -> HashMap<String, Vec<RunCorrection>> {
+    let mut rows = HashMap::<String, Vec<RunCorrection>>::new();
+    for correction in corrections {
+        for assignment in correction.assignments {
+            rows.entry(assignment.dispatch.clone())
+                .or_default()
+                .push(RunCorrection {
+                    brief: correction.brief.clone(),
+                    standing: correction.standing,
+                    assignment,
+                });
+        }
+    }
+    rows
+}
+
+#[derive(Debug, Serialize)]
 struct RunRow {
     dispatch_event_id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    operator_corrections: Vec<RunCorrection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    correction_gap: Option<&'static str>,
     route: String,
     worktree: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -240,6 +280,51 @@ struct BindingRow {
     /// Other distinct binding tuples held for this dispatch.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     conflicts: Vec<BindingRow>,
+}
+
+pub fn correction(ctx: &Ctx, args: crate::operator_corrections::Args) -> Result<()> {
+    use crate::operator_corrections::{self, Evidence, Record};
+    let store = ctx.store()?;
+    let _journal = crate::journal::lock_begin_transitions(ctx, None, true)?;
+    let id = store.resolve_change(&args.change)?;
+    let _transition = store.lock_transition(&id)?;
+    let _repository = store.lock_repository_events()?;
+    let state = store.state(&id)?;
+    let events = store.repository_events()?;
+    let (dir, journal) = operator_corrections::local_journal(ctx)?;
+    let current =
+        operator_corrections::derive(&state, &rounds(&events), Some((&dir, &journal)), false);
+    let assignment = current
+        .iter()
+        .find(|r| r.brief == args.brief_event && r.standing == "operative")
+        .and_then(|r| r.assignments.iter().find(|a| a.dispatch == args.dispatch))
+        .context("stale or unconfirmed operator correction")?;
+    anyhow::ensure!(
+        matches!(
+            assignment.delivery,
+            "assigned" | "pending" | "acknowledged" | "unconfirmed" | "unreached"
+        ),
+        "correction needs an unambiguous local assignment"
+    );
+    let report = Evidence {
+        dispatch: args.dispatch,
+        binding: args.binding_event,
+        brief: args.brief_event,
+        kind: args.kind,
+        evidence: args.evidence,
+        ending: args.ending_event,
+    };
+    let payload = Payload::RunCorrectionRecorded {
+        report: Box::new(report),
+    };
+    ensure_append_allowed(&state, &payload)?;
+    let mut event = ctx.event(&store, &id, payload)?;
+    if let Payload::RunCorrectionRecorded { report } = &event.payload {
+        Record::replay(&state, &event, report, &events)?;
+    }
+    store.append_local_event(&mut event)?;
+    println!("event: {}", event.event_id);
+    Ok(())
 }
 
 /// Everything one dispatch records.
@@ -335,6 +420,33 @@ pub fn dispatch_run(ctx: &Ctx, dispatch: DispatchInput) -> Result<()> {
         println!("round: {round} of {}", subject.label());
     }
     println!("event: {}", event.event_id);
+    drop(_repository_events);
+    if let Some(RunSubject::Change { id }) = subject {
+        // The dispatch is published. A missing observation cannot turn it
+        // into a failed write or imply receipt of the revised assignment.
+        if store.holds_change(&id).unwrap_or(false) {
+            match store
+                .state(&id)
+                .and_then(|state| crate::operator_corrections::project(ctx, &store, &state, None))
+            {
+                Ok(rows) => {
+                    if let Some(c) = rows.first().filter(|c| c.standing != "superseded") {
+                        let given = matches!(&event.payload,Payload::RunDispatched {brief_event_id:Some(id),..} if id==&c.brief);
+                        let basis = if given {
+                            "assigned"
+                        } else {
+                            "brief mismatch or missing"
+                        };
+                        println!(
+                            "operator correction: {} ({}) {basis}, receipt unknown",
+                            c.brief, c.standing
+                        );
+                    }
+                }
+                Err(_) => eprintln!("warning: operator corrections unavailable"),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -682,7 +794,52 @@ pub fn list_runs(ctx: &Ctx, json: bool) -> Result<()> {
     ensure_portable_bindings(&events)?;
     let open = open_deferrals(&events);
     let mut lineages: HashMap<String, Option<Vec<String>>> = HashMap::new();
-    let rows = rounds(&events)
+    let rounds = rounds(&events);
+    let mut corrections = HashMap::<String, Vec<RunCorrection>>::new();
+    let changes: std::collections::BTreeSet<_> = rounds
+        .iter()
+        .filter_map(|round| match &round.subject {
+            Some(RunSubject::Change { id }) => Some(id),
+            _ => None,
+        })
+        .collect();
+    let local = std::cell::OnceCell::new();
+    let mut gaps = HashMap::new();
+    let read = std::cell::OnceCell::new();
+    for id in changes {
+        match store.holds_change(id) {
+            Ok(true) => {}
+            Ok(false) => {
+                gaps.insert(id, "change-missing");
+                continue;
+            }
+            Err(_) => {
+                gaps.insert(id, "change-unavailable");
+                continue;
+            }
+        }
+        let Some(state) = read
+            .get_or_init(|| store.read().ok())
+            .as_ref()
+            .and_then(|r| r.state(id).ok())
+        else {
+            gaps.insert(id, "change-unavailable");
+            continue;
+        };
+        if !crate::operator_corrections::applies(&state) {
+            continue;
+        }
+        let journal = local.get_or_init(|| crate::operator_corrections::local_journal(ctx).ok());
+        corrections.extend(by_dispatch(crate::operator_corrections::derive(
+            &state,
+            &rounds,
+            journal
+                .as_ref()
+                .map(|(dir, events)| (dir.as_path(), events.as_slice())),
+            false,
+        )));
+    }
+    let rows = rounds
         .iter()
         .rev()
         .map(|round| {
@@ -693,7 +850,12 @@ pub fn list_runs(ctx: &Ctx, json: bool) -> Result<()> {
                     .clone(),
                 _ => None,
             };
-            run_row(round, &open, lineage)
+            let mut row = run_row(round, &open, lineage);
+            row.correction_gap = row.change.as_ref().and_then(|id| gaps.get(id).copied());
+            row.operator_corrections = corrections
+                .remove(&row.dispatch_event_id)
+                .unwrap_or_default();
+            row
         })
         .collect::<Vec<_>>();
 
@@ -796,6 +958,12 @@ fn print_round(row: &RunRow) {
         line.push_str(&format!("  ending-note={}", crate::render::one_line(note)));
     }
     println!("{line}");
+    if let Some(reason) = row.correction_gap {
+        println!("    operator corrections unchecked ({reason})");
+    }
+    for c in &row.operator_corrections {
+        println!("    {}", c.summary());
+    }
     match &row.binding {
         Some(binding) => {
             if !binding.conflicts.is_empty() {
@@ -905,6 +1073,8 @@ fn run_row(
         .cloned()
         .collect();
     RunRow {
+        operator_corrections: Vec::new(),
+        correction_gap: None,
         dispatch_event_id: round.dispatch.event_id.clone(),
         route: route.clone(),
         worktree: worktree.clone(),
@@ -1025,7 +1195,14 @@ impl RunBinding<'_> {
 /// All distinct binding tuples for one dispatch, with conflicts carried on
 /// the first observation. Imported duplicates do not change assignment.
 pub fn binding_for<'a>(events: &'a [Event], dispatch_event_id: &str) -> Option<RunBinding<'a>> {
-    let mut bindings = events.iter().filter_map(|event| match &event.payload {
+    bindings(events.iter(), dispatch_event_id)
+}
+
+pub(crate) fn bindings<'a>(
+    events: impl Iterator<Item = &'a Event>,
+    dispatch_event_id: &str,
+) -> Option<RunBinding<'a>> {
+    let mut bindings = events.filter_map(|event| match &event.payload {
         Payload::RunBound {
             dispatch_event_id: id,
             executor_harness,

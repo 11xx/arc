@@ -848,6 +848,9 @@ pub fn resume(
              this change's own patchset, gates, and verdict are what integration reads."
         );
     }
+    for correction in &status.report.operator_corrections {
+        println!("\n## Operator correction\n\n{}", correction.summary());
+    }
     if let Some(guards) = &status.report.review_guards {
         let summary = guards.summary();
         if !summary.is_empty() {

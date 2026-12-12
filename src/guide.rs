@@ -417,6 +417,10 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     Inspect `arc run list` by dispatch event for bindings, outcomes and
     uncollected deferrals. A recorded dispatch without an ending leaves
     liveness unknown. An unknown outcome with an ending is terminal.
+    Full startup shows operator corrections by brief and dispatch. Counts
+    include hidden rows. Pending or stale work calls for inspection in
+    status. An exact local discussion also links the briefs citing its
+    operator answers. Subject-only reads leave correction delivery unchecked.
     Activity totals include omitted runs. An ending gives no evidence of
     delivery, approval or integration. Use `arc messages --change CHANGE`
     and `arc status CHANGE` for local correspondence and proof.
@@ -5577,6 +5581,31 @@ RULES THAT CHANGE WHAT YOU DO
     subject, round, binding and terminal outcome; journal subjects carry
     `journal` and, when their journal resolves, `journal_lineage`. An empty
     list carries `runs: []`.
+  - A lead can cite one operator ruling when revising a brief. Use
+    `--caused-by operator:OLD_EVENT:FILE:QUESTION:sha256:HEX` with the exact
+    previous brief event and the digest of the standing answer in
+    `arc journal events`. FILE names a local discussion. The person question
+    needs an explicit operator answer (actor operator or `--on-behalf-of
+    operator`) and a recorded actor. Suggestions and prompts settle nothing.
+    A changed or withdrawn answer needs a fresh settlement. Archived
+    discussions retain their identities. A newer brief supersedes that
+    correction. Imported records and historical reads preserve attribution
+    without establishing a current local ruling.
+  - `arc status CHANGE --get operator_corrections` shows each source,
+    brief and assignment. Inspect `arc run list` or `arc coordinate` for
+    individual dispatches. Name the exact change and brief event at
+    dispatch. Missing or conflicting bindings and unmatched briefs leave
+    receipt unknown. A resumed executor has a separate dispatch. Its
+    recorded intent belongs to that round even after a correction.
+  - `arc run correction` records a declared lead's evidence ID against
+    the exact current brief, dispatch and binding. Record delivered for
+    a reported send (unconfirmed), acknowledged for reported receipt,
+    and result with the completed ending ID for separate evidence that
+    the result used this brief. Reports of delivery or acknowledgement
+    require an open dispatch. An ending on the prior assignment stays
+    stale without result evidence. Even a current assignment leaves the
+    result brief unconfirmed until reported. Arc sends nothing, infers no
+    compliance and grants no permission. See `arc run correction --help`.
   - `arc run bind <dispatch> --executor-harness <h> --executor-session <id>
     [--handle <handle>] [--forked-from <session>]` records which backend
     session executed a dispatch, at any time after it, its ending included.
@@ -6175,8 +6204,8 @@ RULES THAT CHANGE WHAT YOU DO
     implementer may not record a verdict, an external verdict, `resolve`,
     `hold`, `release-hold`, `audit`, `debt`, `close`, or `integrate`. A
     reviewer may not run `debt`, `close`, or `integrate`. Recording a brief
-    or a guard decision, changing review rounds and suspending budgets
-    (`arc gates suspend`) require the lead role. `arc gates resume`
+    or a guard decision, `run correction`, changing review rounds and
+    suspending budgets (`arc gates suspend`) require the lead role. `arc gates resume`
     is open to any role. An unset role is `lead`, with full access.
 
 EXIT CODES
@@ -8224,7 +8253,7 @@ SCHEMAS
     `arc-changelog/1`                arc changelog --json
     `arc-changelog-render-request/1` stdin of a command changelog renderer
     `arc-forks/3`                    arc fork list --json
-    `arc-run-list/1`                 arc run list --json
+    `arc-run-list/1`                 arc run list --json (operator_corrections, rules-runs)
     `arc-doctor/6`                   arc doctor --json
     `arc-slots/1`                    arc slots status --json
     `arc-perf/1`                     ARC_TRACE=1, one line on stderr at exit

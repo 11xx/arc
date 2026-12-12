@@ -33,6 +33,7 @@ paths = [
   "src/store.rs",
   "src/replica.rs",
   "src/review_guards.rs",
+  "src/operator_corrections.rs",
   "src/state.rs",
   "src/model.rs",
   "src/forge_observation.rs",

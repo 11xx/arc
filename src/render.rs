@@ -1214,6 +1214,9 @@ pub fn markdown(
         }
     }
 
+    for correction in &report.operator_corrections {
+        let _ = writeln!(w, "\n## Operator correction\n\n{}", correction.summary());
+    }
     if let Some(guards) = &report.review_guards {
         let summary = guards.summary();
         if !summary.is_empty() {
@@ -3438,6 +3441,10 @@ pub(crate) fn event_kind_summary(payload: &Payload) -> (&'static str, String) {
                 ),
                 None => format!("{} (against {})", rank.as_str(), debt_event_id),
             },
+        ),
+        Payload::RunCorrectionRecorded { report } => (
+            "run-correction-recorded",
+            format!("{:?} for dispatch {} on brief {}", report.kind, report.dispatch, report.brief),
         ),
         Payload::GuardDecisionRecorded { decision } => (
             "guard-decision-recorded",

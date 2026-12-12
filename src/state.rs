@@ -2008,6 +2008,8 @@ pub struct ChangeState {
     pub review_rounds_override: Option<ReviewRoundsOverride>,
     #[serde(skip)]
     pub guard_decisions: Vec<crate::review_guards::Record>,
+    #[serde(skip)]
+    pub correction_reports: Vec<crate::operator_corrections::Record>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub milestone_review_rounds: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2809,6 +2811,7 @@ pub fn reduce_with_repository(
                     review_rounds: *review_rounds,
                     review_rounds_unlimited: *review_rounds_unlimited,
                     review_rounds_override: None,
+                    correction_reports: Vec::new(),
                     guard_decisions: Vec::new(),
                     milestone_review_rounds: *milestone_review_rounds,
                     final_round_max_lines: *final_round_max_lines,
@@ -2904,6 +2907,9 @@ pub fn reduce_with_repository(
     let mut legacy_checks_binding = false;
     for ev in iter {
         crate::gate_work::validate_event(ev)?;
+        if let Payload::BriefRecorded { caused_by, .. } = &ev.payload {
+            crate::operator_corrections::validate_brief(&state, ev, caused_by)?;
+        }
         if matches!(
             ev.payload,
             Payload::BriefRecorded { .. } | Payload::PatchsetAdded { .. }
@@ -3743,6 +3749,11 @@ pub fn reduce_with_repository(
                     session: ev.session.clone(),
                     declared_at: ev.created_at,
                 });
+            }
+            Payload::RunCorrectionRecorded { report } => {
+                let record =
+                    crate::operator_corrections::Record::replay(&state, ev, report, repository)?;
+                state.correction_reports.push(record);
             }
             Payload::GuardDecisionRecorded { decision } => {
                 let record = crate::review_guards::Record::replay(&state, ev, decision)?;

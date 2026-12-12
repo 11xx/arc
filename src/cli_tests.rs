@@ -77,6 +77,7 @@ fn every_leaf_command_has_an_io_classification() {
         "pass abandon",
         "run dispatch",
         "run bind",
+        "run correction",
         "run end",
         "cost retain",
         "policy write",

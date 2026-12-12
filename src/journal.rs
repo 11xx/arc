@@ -153,15 +153,6 @@ pub(super) fn lock_depend_graph(fallback_dir: &Path) -> Result<JournalTransition
     Ok(JournalTransitionLock(file))
 }
 
-/// The transition lock of the journal a reference names, which is another
-/// project's journal for a `<journal-dir>::<file>` reference.
-pub(crate) fn lock_reference_transition(
-    ctx: &Ctx,
-    reference: &str,
-) -> Result<JournalTransitionLock> {
-    lock_journal_transition(&locate_artifact(ctx, reference)?.hot)
-}
-
 /// Transition locks held by `arc begin` across source promotion and item
 /// linking. When `--from-journal` and `--item` live in different journals,
 /// both transition locks are acquired in canonical path order and kept until
@@ -11428,6 +11419,108 @@ pub(crate) fn answered_questions_in(events: &[JournalEvent]) -> HashSet<(&str, &
         .filter_map(|event| Some((event.file.as_deref()?, event.question_id.as_deref()?)))
         .filter(|(file, question)| amendments(file).answer_stands(question))
         .collect()
+}
+
+/// Automatic joins may use only this project's regular local journal.
+pub(crate) fn local_events(dir: &Path) -> Result<Option<Vec<JournalEvent>>> {
+    anyhow::ensure!(
+        crate::config::resolved(dir)
+            != crate::config::resolved(&crate::config::global_journal_dir()?),
+        "global journal"
+    );
+    anyhow::ensure!(
+        !std::env::var_os("ARC_JOURNAL_DIR").is_some_and(|s| s.is_empty()),
+        "empty journal override"
+    );
+    for path in [dir, &dir.join("events.jsonl")] {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            anyhow::ensure!(!meta.is_symlink(), "redirected journal");
+        }
+    }
+    read_events_strict_in(dir)
+}
+
+/// A local person settlement explicitly attributed to the operator. A
+/// correction to the question or the standing answer needs a fresh basis.
+pub(crate) fn operator_answer(
+    dir: &Path,
+    events: &[JournalEvent],
+    file: &str,
+    question: &str,
+    digest: &str,
+) -> Result<Option<(String, String)>> {
+    use std::io::Read;
+    anyhow::ensure!(
+        series::bare_artifact_kind(file).as_deref() == Some("discussion")
+            && valid_question_id(question)
+            && valid_digest(digest),
+        "invalid operator answer reference"
+    );
+    ensure_storage_settled(dir, events, file)?;
+    anyhow::ensure!(
+        !pending_transition(dir, events, file) && relocation(events, file).is_none(),
+        "operator source unavailable"
+    );
+    let held: Vec<_> = events
+        .iter()
+        .filter(|e| e.file.as_deref() == Some(file))
+        .cloned()
+        .collect();
+    let mut amendments = Amendments::default();
+    let mut posed = None;
+    let mut answer = None;
+    for event in &held {
+        if event.question_id.as_deref() == Some(question) {
+            match event.event.as_str() {
+                "question"
+                    if posed.is_none()
+                        && event.known()
+                        && matches!(event.settle_by.as_deref(), None | Some("person")) =>
+                {
+                    posed = Some(event)
+                }
+                "answer"
+                    if posed.is_some() && event.known() && !amendments.answer_stands(question) =>
+                {
+                    answer = Some(event);
+                }
+                "question" | "answer" => return Ok(None),
+                _ => {}
+            }
+        }
+        amendments.observe(event);
+    }
+    let Some(answer) = answer else {
+        return Ok(None);
+    };
+    let Some(actor) = answer.actor.as_ref().filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if answer.on_behalf_of.as_ref().unwrap_or(actor) != "operator"
+        || answer.digest.as_deref() != Some(digest)
+        || !amendments.answer_stands(question)
+        || !amendments.corrected_fields(question).is_empty()
+        || !amendments
+            .corrected_fields(&format!("answer:{question}"))
+            .is_empty()
+    {
+        return Ok(None);
+    }
+    let settlement = answer
+        .settlement_id()
+        .context("missing operator settlement")?;
+    let mut body = String::new();
+    open_artifact_body_nofollow(dir, file)?
+        .context("missing discussion")?
+        .read_to_string(&mut body)?;
+    let sections = crate::journal_exchange::sections(&body, &held)?;
+    let key = format!("answer:{question}:{settlement}");
+    anyhow::ensure!(
+        sections.iter().any(|s| s.id == key
+            && crate::journal_exchange::body_digest(&body[s.start..s.end]) == digest),
+        "operator source bytes unavailable"
+    );
+    Ok(Some((settlement, actor.clone())))
 }
 
 /// Settlement and delivery facts without looking up the question's prose.
