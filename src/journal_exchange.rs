@@ -578,11 +578,27 @@ fn revision<'a>(
         .iter()
         .filter_map(|event| event.exchange_block().map(|block| (event, block)))
         .collect();
+    let keyed = events
+        .iter()
+        .any(|event| event.evidence_payload_digest.is_some());
+    let mut seen_headings = BTreeSet::new();
     let mut starts = Vec::new();
     let mut offset = 0;
     let mut fence: Option<(char, usize)> = None;
     for line in body.split_inclusive('\n') {
         let text = line.trim_end_matches(['\r', '\n']);
+        // Both boundaries of a keyed block matter. Its heading or the
+        // next recorded entry can terminate an unfinished code fence.
+        if keyed && text.starts_with("### ") {
+            if let Some((_, (heading, _, _, _))) = descriptors
+                .iter()
+                .find(|(_, (heading, _, _, _))| text.starts_with(heading))
+            {
+                if seen_headings.insert(heading) {
+                    fence = None;
+                }
+            }
+        }
         let trimmed = text.trim_start_matches(' ');
         if text.len() - trimmed.len() <= 3 {
             let character = trimmed.chars().next().unwrap_or(' ');
@@ -644,7 +660,7 @@ fn revision<'a>(
             })
             .collect();
         matching.sort_by_key(|(_, (_, _, ts, _))| ts.parse::<DateTime<Utc>>().ok());
-        let Some((event, (_, id, ts, _))) = matching.first().copied() else {
+        let Some((event, (_, id, ts, recorded))) = matching.first().copied() else {
             let (_, (_, id, _, _)) = candidates[0];
             bail!("{id} (block digest differs from its event or duplicate block identity)");
         };
@@ -654,6 +670,16 @@ fn revision<'a>(
                 .all(|(_, (_, id, _, _))| id.starts_with("answer:"))
         {
             bail!("{heading} (no unique append event)");
+        }
+        if event.evidence_payload_digest.is_some() {
+            let original = recorded.context("missing evidence block digest")?;
+            if digest == original {
+                event
+                    .check_evidence_payload(block)
+                    .with_context(|| format!("invalid evidence receipt {id}"))?;
+            } else if !rewrites.leads(id, original, &digest) {
+                bail!("{id} (evidence rewrite does not descend from its receipt)");
+            }
         }
         seen.insert(id.as_str());
         blocks.push(RevisionBlock {

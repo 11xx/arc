@@ -1356,3 +1356,47 @@ fn corrupt_destination_attachment_refuses_import_atomically_without_blocking_wri
         .assert()
         .success();
 }
+
+#[test]
+fn keyed_evidence_binds_image_content_independently_of_input_paths() {
+    let repo = Repo::new();
+    let (dir, file) = journal_artifact(&repo, "images", "todo", "# Images\n");
+    let image = repo.home.join("image.png");
+    let alias = repo.home.join("alias.png");
+    fs::write(&image, sample_png(1)).unwrap();
+    fs::copy(&image, &alias).unwrap();
+    let submit = |path: &Path| {
+        let mut command = repo.arc(&repo.root);
+        command
+            .args([
+                "journal",
+                "evidence",
+                &file,
+                "--source",
+                "intake=tray item=image",
+                "--item-key",
+                "photo",
+                "--attach",
+            ])
+            .arg(path);
+        command
+    };
+    let first = stdout(&mut submit(&image));
+    let before = fs::read(dir.join("events.jsonl")).unwrap();
+    assert_eq!(
+        stdout(&mut submit(&alias)),
+        first.replace("recorded:", "existing:")
+    );
+    fs::write(&image, sample_png(2)).unwrap();
+    submit(&image)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("conflicting evidence payload"));
+    assert_eq!(fs::read(dir.join("events.jsonl")).unwrap(), before);
+    assert_eq!(fs::read_dir(dir.join("attachments")).unwrap().count(), 1);
+    let shown = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &file, "--json"]),
+    );
+    assert_eq!(shown["attachments"][0]["status"], "available");
+}

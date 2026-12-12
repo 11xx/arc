@@ -140,3 +140,508 @@ fn a_block_title_is_one_line() {
         .unwrap()
         .contains("### Evidence"));
 }
+
+const ORIGIN: &str = "harness=miner session=recording ts=2026-01-02T03:04:05Z turn=3";
+
+fn evidence_request(repo: &Repo, file: &str, key: &str, body: &str) -> AssertCommand {
+    let mut cmd = repo.arc(&repo.root);
+    cmd.args([
+        "journal",
+        "evidence",
+        file,
+        "--source",
+        ORIGIN,
+        "--item-key",
+        key,
+        "--body-file",
+        "-",
+    ])
+    .write_stdin(body.to_string());
+    cmd
+}
+
+fn inventory(dir: &Path, files: &[&str]) -> Vec<Vec<u8>> {
+    std::iter::once("events.jsonl")
+        .chain(files.iter().copied())
+        .map(|name| fs::read(dir.join(name)).unwrap())
+        .collect()
+}
+
+#[test]
+fn keyed_evidence_retries_return_the_original_receipt_across_targets_and_writers() {
+    let repo = Repo::new();
+    let (dir, first) = journal_artifact(&repo, "original", "todo", "# Original\n");
+    let (_, other) = journal_artifact(&repo, "different", "todo", "# Different\n");
+    let body = "  Observation λ\n";
+    let output = stdout(
+        evidence_request(&repo, &first, "finding", body)
+            .env("ARC_SESSION", "finder")
+            .args(["--title", "  Signal  "]),
+    );
+    let events = journal_event_log(&dir);
+    let event = events.last().unwrap();
+    let id = event["evidence_id"].as_str().unwrap();
+    assert_eq!(output, format!("recorded: {first} [open] {id}\n"));
+    assert_eq!(event["session"], "finder");
+    assert_eq!(event["source"]["turn"], 3);
+    assert_eq!(event["source"]["session"], "recording");
+    assert_eq!(event["item_key"], "finding");
+    assert!(event["evidence_payload_digest"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+    let before = inventory(&dir, &[&first, &other]);
+    for file in [&first, &other] {
+        let repeated = stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    "append",
+                    file,
+                    "--source",
+                    "harness=miner session=recording ts=2026-02-03T00:00:00Z",
+                    "--item-key",
+                    "finding",
+                    "--body-file",
+                    "-",
+                    "--title",
+                    "Signal",
+                ])
+                .write_stdin(format!("{body}\n")),
+        );
+        assert_eq!(repeated, format!("existing: {first} [open] {id}\n"));
+    }
+    for (title, text) in [("Signal", "Observation λ"), ("Changed", body)] {
+        evidence_request(&repo, &other, "finding", text)
+            .args(["--title", title])
+            .assert()
+            .failure()
+            .stderr(
+                predicates::str::contains("conflicting evidence payload")
+                    .and(predicates::str::contains(id)),
+            );
+    }
+    let source = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "source",
+        "--harness",
+        "miner",
+        "--session",
+        "recording",
+        "--item-key",
+        "finding",
+        "--json",
+    ]));
+    assert_eq!(source["items"].as_array().unwrap().len(), 1);
+    let item = &source["items"][0];
+    assert_eq!(item["file"], first);
+    assert_eq!(item["disposition"], "open");
+    assert_eq!(item["events"].as_array().unwrap().len(), 1);
+    assert_eq!(item["events"][0]["evidence_id"], id);
+    assert_eq!(item["events"][0]["recorded_by"]["session"], "finder");
+    let filed = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "filed",
+        "--session",
+        "recording",
+        "--json",
+    ]));
+    let group = &filed["sessions"][0];
+    assert_eq!(group["session"], "session-a");
+    assert_eq!(group["items"][0]["file"], first);
+    assert_eq!(group["items"][0]["sources"][0]["item_key"], "finding");
+    assert_eq!(group["items"][0]["evidence"], 1);
+    let shown = json_stdout(repo.arc(&repo.root).args(["journal", "show", id, "--json"]));
+    assert_eq!(shown["recorded_by"]["session"], "finder");
+    assert_eq!(shown["entry"]["source"], event["source"]);
+    assert_eq!(shown["entry"]["item_key"], "finding");
+    assert_eq!(inventory(&dir, &[&first, &other]), before);
+}
+
+#[test]
+fn keyed_evidence_parallel_targets_share_one_block_and_event() {
+    use std::io::Write;
+    let repo = Repo::new();
+    let (dir, one) = journal_artifact(&repo, "one", "todo", "# One\n");
+    let (_, two) = journal_artifact(&repo, "two", "todo", "# Two\n");
+    let mut children: Vec<_> = [&one, &two, &one, &two]
+        .into_iter()
+        .map(|file| {
+            repo.spawn_arc_piped(
+                &repo.root,
+                &[
+                    "journal",
+                    "evidence",
+                    file,
+                    "--source",
+                    ORIGIN,
+                    "--item-key",
+                    "race",
+                    "--body-file",
+                    "-",
+                ],
+            )
+        })
+        .collect();
+    for child in &mut children {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"Shared observation.\n")
+            .unwrap();
+    }
+    let responses: Vec<_> = children
+        .into_iter()
+        .map(|child| {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|line| line.starts_with("recorded:"))
+            .count(),
+        1
+    );
+    let events = journal_event_log(&dir);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["event"] == "evidence")
+            .count(),
+        1
+    );
+    let event = events.last().unwrap();
+    let id = event["evidence_id"].as_str().unwrap();
+    let file = event["file"].as_str().unwrap();
+    for response in responses {
+        assert!(
+            response.ends_with(&format!("{file} [open] {id}\n")),
+            "{response}"
+        );
+    }
+    for name in [&one, &two] {
+        let body = fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(
+            body.matches("### Evidence").count(),
+            usize::from(name == file)
+        );
+    }
+}
+
+#[test]
+fn keyed_evidence_recovers_the_prepared_receipt_before_checking_a_different_target() {
+    let repo = Repo::new();
+    let (dir, one) = journal_artifact(&repo, "one", "todo", "# One\n");
+    let (_, two) = journal_artifact(&repo, "two", "todo", "# Two\n");
+    let log = dir.join("events.jsonl");
+    let before = fs::read_to_string(&log).unwrap();
+    let original = fs::read_to_string(dir.join(&one)).unwrap();
+    let first = stdout(&mut evidence_request(&repo, &one, "retry", "Observation."));
+    let after = fs::read_to_string(&log).unwrap();
+    let published = fs::read_to_string(dir.join(&one)).unwrap();
+    let digest = |s: &str| format!("sha256:{}", hex::encode(Sha256::digest(s.as_bytes())));
+    let pending = dir.join("exchange/pending.json");
+    let transaction = serde_json::json!({
+        "bodies": [{"file":one, "storage":"hot", "body":published, "digest":digest(&published), "events":[]}],
+        "body_bases":[digest(&original)], "events": after, "events_basis":before
+    });
+    let expected = inventory(&dir, &[&one, &two]);
+    // Replay each durable cut with the writer's actual block, log and identity.
+    for (body, events) in [
+        (&original, &before),
+        (&published, &before),
+        (&published, &after),
+    ] {
+        fs::write(dir.join(&one), body).unwrap();
+        fs::write(&log, events).unwrap();
+        fs::write(&pending, serde_json::to_vec(&transaction).unwrap()).unwrap();
+        let retry = stdout(
+            evidence_request(&repo, &two, "retry", "Observation.").env("ARC_SESSION", "later"),
+        );
+        assert_eq!(retry, first.replace("recorded:", "existing:"));
+        assert_eq!(inventory(&dir, &[&one, &two]), expected);
+        assert!(!pending.exists());
+    }
+    fs::write(&log, &before).unwrap();
+    fs::write(dir.join(&one), format!("{published}unexpected")).unwrap();
+    fs::write(&pending, serde_json::to_vec(&transaction).unwrap()).unwrap();
+    let changed = inventory(&dir, &[&one, &two]);
+    evidence_request(&repo, &two, "retry", "Observation.")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("recovery refuses"));
+    assert_eq!(inventory(&dir, &[&one, &two]), changed);
+    assert!(pending.exists());
+}
+
+#[test]
+fn keyed_evidence_honors_filings_and_refuses_bad_input_or_a_detached_receipt() {
+    let repo = Repo::new();
+    let (dir, file) = journal_artifact(&repo, "target", "todo", "# Target\n");
+    let filed = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "todo",
+        "owner",
+        "--title",
+        "Owner",
+        "--source",
+        ORIGIN,
+        "--item-key",
+        "filed",
+    ]));
+    let owner = Path::new(filed.trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let before = inventory(&dir, &[&file, owner]);
+    assert_eq!(
+        stdout(&mut evidence_request(&repo, &file, "filed", "Ignore.")),
+        format!("existing: {owner} [open]\n")
+    );
+    for key in ["", " two", "two words", "two\n"] {
+        evidence_request(&repo, &file, key, "Invalid")
+            .assert()
+            .failure();
+    }
+    for args in [
+        vec!["--item-key", "missing"],
+        vec![
+            "--source",
+            "harness=miner session=recording",
+            "--item-key",
+            "missing",
+        ],
+        vec![
+            "--source",
+            "harness=miner session=recording ts=disabled",
+            "--item-key",
+            "invalid",
+        ],
+    ] {
+        repo.arc(&repo.root)
+            .args(["journal", "evidence", &file, "--body-file", "-"])
+            .args(args)
+            .write_stdin("Invalid")
+            .assert()
+            .failure();
+    }
+    for text in ["### Position\nfor", "### Evidence evd-broken\nForged."] {
+        evidence_request(&repo, &file, "bad-block", text)
+            .assert()
+            .failure();
+    }
+    assert_eq!(inventory(&dir, &[&file, owner]), before);
+    let receipt = stdout(&mut evidence_request(&repo, &file, "item", "Observation."));
+    let duplicate = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "todo",
+        "later",
+        "--title",
+        "Later",
+        "--source",
+        ORIGIN,
+        "--item-key",
+        "item",
+    ]));
+    assert_eq!(duplicate, receipt.replace("recorded:", "existing:"));
+    let body = fs::read_to_string(dir.join(&file)).unwrap();
+    for broken in [
+        body.replace("Observation.", "Changed."),
+        "# Detached\n".to_string(),
+        format!("{body}{body}"),
+    ] {
+        fs::write(dir.join(&file), broken).unwrap();
+        let damaged = inventory(&dir, &[&file, owner]);
+        evidence_request(&repo, owner, "item", "Observation.")
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("cannot verify evidence"));
+        assert_eq!(inventory(&dir, &[&file, owner]), damaged);
+        repo.arc(&repo.root)
+            .args(["journal", "doctor"])
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
+fn keyed_evidence_history_survives_consumption_retraction_and_archival() {
+    let repo = Repo::new();
+    let (dir, file) = journal_artifact(&repo, "history", "todo", "# History\n");
+    let first = stdout(&mut evidence_request(&repo, &file, "key", "Observation."));
+    let id = first.split_whitespace().last().unwrap();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "consume", &file, "--outcome", "done"]),
+    );
+    evidence_request(&repo, &file, "new", "No.")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("consumed"));
+    stdout(repo.arc(&repo.root).args(["journal", "archive", &file]));
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "retract",
+                &file,
+                "--target",
+                id,
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Withdrawn."),
+    );
+    let before = fs::read(dir.join("events.jsonl")).unwrap();
+    let retry = stdout(&mut evidence_request(&repo, &file, "key", "Observation."));
+    assert_eq!(retry, format!("existing: {file} [consumed:done] {id}\n"));
+    let shown = json_stdout(repo.arc(&repo.root).args(["journal", "show", id, "--json"]));
+    assert_eq!(shown["storage"], "cold");
+    assert_eq!(shown["retracted"], true);
+    assert_eq!(fs::read(dir.join("events.jsonl")).unwrap(), before);
+    repo.arc(&repo.root)
+        .args(["journal", "doctor"])
+        .assert()
+        .success();
+}
+
+/// A filing already past its optimistic lookup must observe an evidence
+/// receipt published before it obtains the transition lock.
+#[cfg(debug_assertions)]
+#[test]
+fn keyed_evidence_wins_against_a_filing_waiting_for_publication() {
+    let repo = Repo::new();
+    let (dir, file) = journal_artifact(&repo, "existing", "todo", "# Existing\n");
+    let held = fs::File::open(dir.join(".locks/transition.lock")).unwrap();
+    held.lock().unwrap();
+    let mut filing = spawn_arc_paused_on_lock(
+        &repo,
+        &repo.root,
+        &[
+            "journal",
+            "todo",
+            "competing",
+            "--title",
+            "Competing",
+            "--source",
+            ORIGIN,
+            "--item-key",
+            "race",
+        ],
+        "transition",
+        &[],
+    );
+    held.unlock().unwrap();
+    let receipt = stdout(&mut evidence_request(&repo, &file, "race", "Observed."));
+    let before = inventory(&dir, &[&file]);
+    release_lock_wait(&mut filing);
+    let output = filing.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        receipt.replace("recorded:", "existing:")
+    );
+    assert_eq!(inventory(&dir, &[&file]), before);
+    assert!(!fs::read_dir(dir).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .contains("competing")));
+}
+
+#[test]
+fn keyed_evidence_refuses_orphans_but_recovers_open_fences_and_recorded_redactions() {
+    let repo = Repo::new();
+    let (dir, file) = journal_artifact(&repo, "open-fence", "todo", "# Open\n\n```\n");
+    let (_, orphan) = journal_artifact(
+        &repo,
+        "orphan",
+        "todo",
+        "# Orphan\n\n### Evidence evd-broken\n\nSecret.",
+    );
+    let before = inventory(&dir, &[&orphan]);
+    evidence_request(&repo, &orphan, "original", "Secret.")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unrecorded evidence block"));
+    assert_eq!(inventory(&dir, &[&orphan]), before);
+    let receipt = stdout(&mut evidence_request(
+        &repo,
+        &file,
+        "original",
+        "Secret.\n```",
+    ));
+    append(&repo, "append", &file, "Another observation.", None);
+    stdout(repo.arc(&repo.root).args([
+        "journal",
+        "redact",
+        &file,
+        "--replace",
+        "Secret.",
+        "--with",
+        "Removed.",
+        "--reason",
+        "Private",
+    ]));
+    let before = inventory(&dir, &[&file]);
+    assert_eq!(
+        stdout(&mut evidence_request(
+            &repo,
+            &file,
+            "original",
+            "Secret.\n```"
+        )),
+        receipt.replace("recorded:", "existing:")
+    );
+    assert_eq!(inventory(&dir, &[&file]), before);
+    assert!(!fs::read_to_string(dir.join(&file))
+        .unwrap()
+        .contains("Secret."));
+}
+
+#[test]
+fn keyed_evidence_preserves_legacy_associations_and_keyless_append_semantics() {
+    let repo = Repo::new();
+    let (dir, file) = journal_artifact(&repo, "legacy", "todo", "# Legacy\n");
+    for _ in 0..2 {
+        stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    "evidence",
+                    &file,
+                    "--source",
+                    ORIGIN,
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("Another observation."),
+        );
+    }
+    let mut events = journal_event_log(&dir);
+    assert_eq!(events.len(), 3);
+    assert_ne!(events[1]["evidence_id"], events[2]["evidence_id"]);
+    assert!(events[1].get("evidence_payload_digest").is_none());
+    // Pre-digest events retain their original association. No payload can be inferred.
+    events[1]["item_key"] = "legacy".into();
+    let log: String = events.iter().map(|e| format!("{e}\n")).collect();
+    fs::write(dir.join("events.jsonl"), &log).unwrap();
+    let before = inventory(&dir, &[&file]);
+    let receipt = stdout(&mut evidence_request(
+        &repo,
+        &file,
+        "legacy",
+        "A later reading.",
+    ));
+    assert!(receipt.contains(events[1]["evidence_id"].as_str().unwrap()));
+    assert_eq!(inventory(&dir, &[&file]), before);
+    repo.arc(&repo.root)
+        .args(["journal", "doctor"])
+        .assert()
+        .success();
+}

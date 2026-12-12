@@ -662,6 +662,12 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          discussion with `journal position`, and replace a
                          recorded field with `journal correct`. A consumed
                          item is closed: file a successor.
+                         Use `--source <spec> --item-key <key>` to bind a
+                         finding to its origin. A retry returns the original
+                         artifact, disposition and evidence ID, even on
+                         another target or after archive. Changed payloads
+                         refuse. A prior filing answers for itself. See
+                         `arc journal evidence --help` for payload rules.
                          Structural position headings in evidence refuse;
                          fenced and indented examples are prose. Evidence and
                          position check target availability before reading the
@@ -962,8 +968,8 @@ SETTLE A QUESTION (before it is work)
   session=<id> ts=<rfc3339>'`, with optional `turn=`, `schema=`, and
   `coverage=` recorded only when an emitter supplies them, plus
   `--item-key <k>` naming one item inside that recording. The coordinate is
-  all that is kept: no transcript text, credential, or digest enters the
-  journal, and arc never opens the recording to infer a project or a body.
+  independent of the writer. Arc never opens the recording or stores its
+  transcript, credentials or digest. Evidence retries digest the submission.
 
   That reference is what makes rescanning the same endings cheap. A write
   whose recording and key were already recorded writes nothing and prints
@@ -8365,7 +8371,8 @@ SCHEMAS
   event may carry an optional `promoted_to_global` memory filename, a
   `reopened` event may carry an optional `reopens` consumption digest,
   `note` and `evidence` events may carry optional `feedback_key` and
-  `feedback_route` fields, and write/append events may carry optional
+  `feedback_route` fields. Keyed evidence may bind `evidence_payload_digest`
+  and a block `digest`. Write/append events may carry optional
   `attachments` metadata (`path`, `sha256`, `media_type`, `bytes`). These
   additive input fields keep `journal-events/2`; events without them remain
   valid. `arc-journal-bundle/2` and `arc-journal-spool/2` carry optional

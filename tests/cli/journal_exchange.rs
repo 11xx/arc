@@ -2199,3 +2199,103 @@ fn a_pinned_document_with_titled_blocks_round_trips_and_grows() {
         .assert()
         .success();
 }
+
+#[test]
+fn keyed_evidence_exchange_validates_payload_and_preserves_one_receipt() {
+    let a = Repo::new();
+    let b = Repo::new();
+    pair(&a, &b, "a", "b");
+    let file = write_artifact(&a, "source", "todo", "# Source\n");
+    let other = write_artifact(&b, "other", "todo", "# Other\n");
+    let submit = |repo: &Repo, target: &str| {
+        stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    "evidence",
+                    target,
+                    "--source",
+                    "intake=tray item=one",
+                    "--item-key",
+                    "key",
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("Observation."),
+        )
+    };
+    let first = submit(&a, &file);
+    let path = bundle_file(&a, "evidence");
+    export(&a, &[&file], &path);
+    let mut bad: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let event = &mut bad["artifacts"][0]["events"][1];
+    assert_eq!(event["event"], "evidence");
+    event["evidence_payload_digest"] = format!("sha256:{}", "0".repeat(64)).into();
+    rewrite_bundle_checksum(&mut bad);
+    let corrupt = bundle_file(&a, "corrupt");
+    fs::write(&corrupt, serde_json::to_vec(&bad).unwrap()).unwrap();
+    let dir = journal_dir(&b);
+    let baseline = journal_events_dir(&dir);
+    let failed = import(&b, &corrupt, false);
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("evidence payload"),
+        "{failed:?}"
+    );
+    assert_eq!(journal_events_dir(&dir), baseline);
+    assert!(!dir.join(&file).exists());
+    let result = import(&b, &path, false);
+    assert!(result.status.success(), "{result:?}");
+    let imported = journal_events_dir(&dir);
+    assert_eq!(submit(&b, &other), first.replace("recorded:", "existing:"));
+    assert!(import(&b, &path, false).status.success());
+    assert_eq!(journal_events_dir(&dir), imported);
+    let back = bundle_file(&b, "back");
+    export(&b, &[&file], &back);
+    assert!(import(&a, &back, false).status.success());
+    assert_eq!(events_for(&journal_dir(&a), &file).len(), 2);
+
+    // A concurrent filing on a peer may own the origin before delivery.
+    let collision = stdout(a.arc(&a.root).args([
+        "journal",
+        "todo",
+        "separate",
+        "--source",
+        "intake=tray item=two",
+        "--item-key",
+        "key",
+        "--title",
+        "Filed",
+    ]));
+    let collision = Path::new(collision.trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    stdout(
+        b.arc(&b.root)
+            .args([
+                "journal",
+                "evidence",
+                &other,
+                "--source",
+                "intake=tray item=two",
+                "--item-key",
+                "key",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Another."),
+    );
+    let path = bundle_file(&a, "collision");
+    export(&a, &[collision], &path);
+    let before = journal_events_dir(&dir);
+    let result = import(&b, &path, false);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("conflicting source item"),
+        "{result:?}"
+    );
+    assert_eq!(journal_events_dir(&dir), before);
+    assert!(!dir.join(collision).exists());
+}
