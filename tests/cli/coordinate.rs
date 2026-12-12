@@ -423,3 +423,43 @@ fn private_binding_refuses_only_the_selected_assignment() {
     assert_eq!(scoped["dispatches"][0]["dispatch_event_id"], other);
     assert!(!scoped.to_string().contains("/private/locator"));
 }
+
+/// A qualified subject still names the selected series. The exact same
+/// filename in a different journal cannot select a sibling dispatch.
+#[test]
+fn series_assignments_match_their_qualified_journal_only() {
+    let repo = Repo::new();
+    let file = stdout(repo.arc(&repo.root).args([
+        "progress", "start", "pilot", "--title", "Pilot", "--item", "Work",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_owned();
+    let local = stdout(repo.arc(&repo.root).args(["journal", "dir"]));
+    let other = sibling_project(&repo, "other");
+    let foreign = stdout(repo.arc(&other).args(["journal", "dir"]));
+    let local = Path::new(local.trim());
+    let foreign = Path::new(foreign.trim());
+    assert_ne!(local, foreign);
+    fs::create_dir_all(foreign).unwrap();
+    fs::copy(local.join(&file), foreign.join(&file)).unwrap();
+    let bare = dispatch(&repo, "--journal", &file);
+    let qualified = dispatch(&repo, "--journal", &format!("{}::{file}", local.display()));
+    let decoy = dispatch(
+        &repo,
+        "--journal",
+        &format!("{}::{file}", foreign.display()),
+    );
+    let actual = report(&repo, "--series", "pilot");
+    let ids: Vec<_> = actual["dispatches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["dispatch_event_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&bare.as_str()));
+    assert!(ids.contains(&qualified.as_str()), "{actual}");
+    assert!(!ids.contains(&decoy.as_str()));
+    assert_eq!(ids.len(), 2);
+}

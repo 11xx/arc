@@ -621,6 +621,7 @@ impl<'a> Observation<'a> {
         project: &'a Registered,
         store: &crate::store::Store,
         selection: Selection,
+        journals: &BTreeMap<&Path, BTreeSet<String>>,
     ) -> Result<()> {
         let events = store.repository_events()?;
         let mut changes = selection.changes;
@@ -633,7 +634,12 @@ impl<'a> Observation<'a> {
             } else {
                 match &round.subject {
                     Some(RunSubject::Change { id }) => changes.contains(id),
-                    Some(RunSubject::Journal { file }) => selection.files.contains(file),
+                    Some(RunSubject::Journal { file }) => match journal::split_qualified(file) {
+                        None => selection.files.contains(file),
+                        Some((dir, name)) => journals.iter().any(|(selected, names)| {
+                            names.contains(name) && reader::same_dir(selected, Path::new(dir))
+                        }),
+                    },
                     _ => false,
                 }
             };
@@ -690,6 +696,13 @@ impl<'a> Observation<'a> {
         // Distinct item paths can converge on the same repository. Keep the
         // journal observations separate and union their ledger subjects before
         // numbering rounds or rendering any work.
+        // An assignment may name another selected journal with a qualified
+        // reference. Keep its filename paired with the owning directory.
+        let journals = self
+            .selected
+            .values()
+            .map(|(project, selection)| (project.journal_dir.as_path(), selection.files.clone()))
+            .collect();
         let mut repositories = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
         let explicit = matches!(self.report.scope.kind, "change" | "dispatch");
@@ -735,7 +748,7 @@ impl<'a> Observation<'a> {
             if ambiguous.contains(id) {
                 continue;
             }
-            if let Err(error) = self.ledger(project, store, selection) {
+            if let Err(error) = self.ledger(project, store, selection, &journals) {
                 if explicit || std::ptr::eq(project, self.home) {
                     return Err(error);
                 }
