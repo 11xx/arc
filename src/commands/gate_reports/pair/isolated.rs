@@ -231,6 +231,23 @@ fn launch(source: &Path, plan: &Plan, job: &Job, manifest: bool) -> Result<Owned
         cmd.arg(if manifest { "manifest" } else { "gate" })
             .arg(&plan.gate.command);
     }
+    // An already-open file retains its access across both mounts and Landlock.
+    // SAFETY: the child only sets close-on-exec flags by integer bounds. The
+    // spawn error pipe stays usable until exec and no parent descriptor changes.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     Ok(OwnedGroup::spawn(&mut cmd)?)
 }
 

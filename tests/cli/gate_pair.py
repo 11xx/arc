@@ -104,13 +104,13 @@ def snapshot():
             for p in parent.rglob("*") if p.is_file()}
 
 
-def run(*options, stop=None, interrupt=False, move=False):
+def run(*options, stop=None, interrupt=False, move=False, inherited=()):
     args = [ARC, "gates", "pair", "trial", "--gate", "fixture", "--json", *options]
     before = snapshot()
     preview = json.loads(call(*args, "--preview"))
     assert preview["attempts"] == [] and snapshot() == before
     child = subprocess.Popen([*args, "--execute", preview["token"]], cwd=root, env=env,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=inherited)
     if interrupt or move:
         # Watch only descendants of this fixture invocation.
         def descendants(pid):
@@ -191,6 +191,9 @@ with tempfile.TemporaryDirectory() as scratch:
     run(stop="environment probe failed")
     project("dd if=/dev/zero of=/tmp/a bs=1M count=5 && dd if=/dev/zero of=/tmp/b bs=1M count=5")
     assert [a["status"] for a in run()["attempts"]] == ["fail", "fail"]
+    with tempfile.TemporaryFile(dir=scratch) as stream:
+        project(f"python3 -c 'import os; os.fstat({stream.fileno()})'")
+        assert [a["status"] for a in run(inherited=(stream.fileno(),))["attempts"]] == ["fail", "fail"]
     project("yes")
     capped = run(stop="output cap")
     assert capped["attempts"][0]["truncated"] and capped["attempts"][0]["observed_bytes"] <= 65536
