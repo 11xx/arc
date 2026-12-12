@@ -378,6 +378,8 @@ acknowledged_safe = [
   # Projects journal pins into labelled guide text; writes no state and grants
   # no workflow authority.
   "src/journal/guide_topics.rs",
+  # Local reconciliation only projects recorded facts and comparison hints.
+  "src/journal/reconcile.rs",
   # Progress series: items are advisory journal events, and the report reads
   # the ledger to describe stages. Nothing reads either to decide a merge, and
   # a defect renders a wrong list rather than a wrong integration.

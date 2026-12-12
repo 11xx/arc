@@ -1,0 +1,585 @@
+use super::common::*;
+use serde_json::Value;
+
+fn report(repo: &Repo, args: &[&str]) -> Value {
+    json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "reconcile", "--json"])
+            .args(args),
+    )
+}
+
+fn row<'a>(report: &'a Value, file: &str) -> &'a Value {
+    report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["file"] == file)
+        .unwrap_or_else(|| panic!("missing {file}: {report}"))
+}
+
+fn slice(repo: &Repo, file: &str, slug: &str, part: &str) {
+    stdout(repo.arc(&repo.root).args(["begin", slug]));
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                slug,
+                "--plan-ref",
+                file,
+                "--plan-slice",
+                part,
+                "--probe",
+                "sentinel=test -f sentinel",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(format!("Deliver {part}\n")),
+    );
+}
+
+#[test]
+fn a_landed_slice_leaves_the_plan_open_and_preserves_the_residual() {
+    let repo = Repo::new();
+    let (dir, plan) = journal_artifact(&repo, "build", "plan", "# Delivery\nOne and two.\n");
+    let (_, other) = journal_artifact(&repo, "distinct", "plan", "# Delivery\nAnother intent.\n");
+    age_journal_events(&dir, 20 * 86400);
+    slice(&repo, &plan, "first", "one");
+    let tree = repo.home.join(".worktrees/repo-first");
+    repo.commit(&tree, "sentinel", "present", "feat: mark first slice");
+    stdout(repo.arc(&tree).args(["snapshot", "first"]));
+    stdout(
+        repo.arc(&tree)
+            .args(["verify", "first", "--probe", "sentinel"]),
+    );
+    let head = repo.head(&tree);
+    git(&repo.root, &["merge", "--ff-only", &head]);
+    stdout(
+        repo.arc(&tree)
+            .args(["close", "first", "--assert-integrated", &head]),
+    );
+    slice(&repo, &plan, "second", "two");
+    let before = report(&repo, &[]);
+    assert_eq!(before["counts"]["total"], 2);
+    assert_eq!(before["counts"]["integrated"], 1);
+    assert_eq!(before["counts"]["open_pickup"], 1);
+    assert_eq!(row(&before, &other)["fate"], "stale");
+    assert_eq!(row(&before, &plan)["fate"], "taken");
+    assert_eq!(before["hints"][0]["basis"]["rule"], "title");
+    assert_eq!(before["inferred"], serde_json::json!([]));
+    let first = &row(&before, &plan)["links"]["promotions"][0];
+    assert_eq!(first["comparison"], "same");
+    assert_eq!(first["promotion"]["closure"]["integrated_commit"], head);
+    assert_eq!(first["probe_results"][0]["result"], "pass");
+    assert_eq!(first["probe_results"][0]["revision"], head);
+    assert_eq!(first["landed_brief"], true);
+    stdout(
+        repo.arc(&repo.root)
+            .args(["close", "second", "--abandoned"]),
+    );
+    stdout(repo.arc(&repo.root).args([
+        "journal", "correct", &plan, "--target", "artifact", "--field", "title", "--value",
+        "Revised",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "append", &plan, "--body-file", "-"])
+            .write_stdin("Remaining work.\n"),
+    );
+    let after = report(&repo, &[&plan]);
+    let item = row(&after, &plan);
+    assert_eq!(after["counts"]["total"], 1);
+    assert!(item["raw_title"].is_null());
+    assert_eq!(item["effective_title"], "Revised");
+    assert_eq!(item["links"]["promotions"][1]["promotion"]["slice"], "two");
+    assert_eq!(item["links"]["promotions"][1]["comparison"], "amended");
+    assert_eq!(item["links"]["citations"][0]["comparison"], "amended");
+    assert_eq!(item["pickup"]["abandoned"].as_array().unwrap().len(), 1);
+    assert_eq!(item["pickup"]["abandoned_only"], false);
+    assert_eq!(item["pickup"]["mixed_outcomes"], true);
+    assert!(item["resolution"].is_null());
+    for field in ["acceptance", "scope_coverage", "deployment"] {
+        assert_eq!(item[field], "unknown");
+    }
+    let text = stdout(repo.arc(&repo.root).args(["journal", "reconcile", &plan]));
+    for part in [
+        "Revised",
+        "abandoned",
+        "amended",
+        "acceptance",
+        "arc journal show",
+        &head,
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+}
+
+#[test]
+fn cohort_bounds_precede_counts_and_lost_pickups_are_outside_current_work() {
+    let repo = Repo::new();
+    let (dir, old) = journal_artifact(&repo, "outside", "todo", "# Outside\n");
+    let (_, lost) = journal_artifact(&repo, "lost", "todo", "# Track\n");
+    let (_, done) = journal_artifact(&repo, "done-item", "todo", "# Done\n");
+    let (_, review) = journal_artifact(&repo, "notes", "review", "# Reference\n");
+    let (_, feedback) = journal_artifact(&repo, "report", "feedback", "# Feedback\n");
+    begin_without_checkout(&repo, "lost", &["--from-journal", &lost]);
+    stdout(repo.arc(&repo.root).args(["close", "lost", "--abandoned"]));
+    stdout(repo.arc(&repo.root).args(["journal", "archive", &lost]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "consume", &done, "--outcome", "done"]),
+    );
+    let mut events = journal_event_log(&dir);
+    for e in events.iter_mut().filter(|e| e["event"] == "note") {
+        e["ts"] = if e["file"] == old {
+            "2026-10-03T00:00:00Z"
+        } else {
+            "2026-10-01T00:00:00Z"
+        }
+        .into();
+    }
+    let log = dir.join("events.jsonl");
+    fs::write(
+        &log,
+        events.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let ordinary = || {
+        let filed = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+        let backlog =
+            json_stdout(
+                repo.arc(&repo.root)
+                    .args(["workspace", "backlog", "--here", "--json"]),
+            );
+        let projects = backlog["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 1, "{backlog}");
+        (
+            filed["counts"].clone(),
+            projects[0]["open_items"].as_u64().unwrap(),
+            fs::read(&log).unwrap(),
+            fs::read(dir.join(&feedback)).unwrap(),
+            fs::read(dir.join("bindings.jsonl")).unwrap(),
+        )
+    };
+    let baseline = ordinary();
+    let current = report(&repo, &[]);
+    assert_eq!(current["counts"]["total"], 2, "{current}");
+    assert_eq!(row(&current, &feedback)["actionable"], true);
+    assert_eq!(current["possible_lost_follow_ups"][0]["file"], lost);
+    let cohort = report(
+        &repo,
+        &[
+            "--scope",
+            "actionable",
+            "--since",
+            "20261001T000000Z",
+            "--until",
+            "2026-10-03T00:00:00Z",
+        ],
+    );
+    assert_eq!(cohort["counts"]["total"], 3);
+    assert_eq!(cohort["counts"]["abandoned_only"], 1);
+    assert_eq!(cohort["counts"]["by_fate"]["done"], 1);
+    assert_eq!(cohort["coverage"]["bodies_read"], 3);
+    assert_eq!(
+        row(&cohort, &lost)["pickup"]["closed_without_landing"],
+        true
+    );
+    let exact = report(&repo, &[&lost]);
+    assert_eq!(row(&exact, &lost)["storage"], "archived");
+    assert_eq!(row(&exact, &lost)["resolution"], "superseded");
+    let refs = report(&repo, &["--scope", "all", "--kind", "review"]);
+    assert_eq!(refs["counts"]["reference"], 1);
+    assert_eq!(refs["coverage"]["bodies_read"], 1);
+    assert_eq!(row(&refs, &review)["actionable"], false);
+    assert_eq!(baseline, ordinary());
+}
+
+#[test]
+fn keyed_receipts_remain_distinct_and_withdrawal_survives_archive() {
+    let repo = Repo::new();
+    let (dir, a) = journal_artifact(&repo, "first", "todo", "# First\n");
+    let (_, b) = journal_artifact(&repo, "second", "todo", "# Second\n");
+    let append = |file: &str, key: &str| {
+        stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    "evidence",
+                    file,
+                    "--source",
+                    "harness=miner session=one ts=2026-01-02T03:04:05Z",
+                    "--item-key",
+                    key,
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("Observation."),
+        )
+    };
+    let receipt = append(&a, "a");
+    let id = receipt.split_whitespace().last().unwrap();
+    append(&b, "b");
+    let view = report(&repo, &[]);
+    assert_eq!(view["inferred"], serde_json::json!([]));
+    let source = &row(&view, &a)["sources"][0];
+    assert_eq!(source["item_key"], "a");
+    assert_eq!(source["evidence_id"], id);
+    assert!(source["payload_digest"].is_string());
+    assert_eq!(source["receipt_verified"], true);
+    assert_eq!(source["source"]["session"], "one");
+    stdout(repo.arc(&repo.root).args(["journal", "consume", &a]));
+    stdout(repo.arc(&repo.root).args(["journal", "archive", &a]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "retract", &a, "--target", id, "--body-file", "-"])
+            .write_stdin("Withdrawn."),
+    );
+    let log = fs::read(dir.join("events.jsonl")).unwrap();
+    assert_eq!(
+        row(&report(&repo, &[&a]), &a)["sources"][0]["retracted"],
+        true
+    );
+    assert_eq!(
+        append(&b, "a"),
+        format!("existing: {a} [consumed:done] {id}\n")
+    );
+    assert_eq!(log, fs::read(dir.join("events.jsonl")).unwrap());
+}
+
+#[test]
+fn lease_expiry_is_distinct_from_inactivity_and_verification() {
+    let repo = Repo::new();
+    begin_change(&repo, "setup", None);
+    let (dir, item) = journal_artifact(&repo, "queued", "todo", "# Work\n");
+    stdout(repo.arc(&repo.root).args(["claim", &item, "--ttl", "1m"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "checkpoint", &item, "--body-file", "-"])
+            .write_stdin("Read this."),
+    );
+    age_journal_events(&dir, 180);
+    let view = report(&repo, &[]);
+    let entry = row(&view, &item);
+    assert_eq!(entry["claims"][0]["condition"], "expired");
+    assert_eq!(
+        entry["claims"][0]["checkpoint_tips"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(entry["activity"]["event"], "checkpoint");
+    assert_eq!(entry["fate"], "open");
+    assert!(entry["verified"].is_null());
+    age_journal_events(&dir, 20 * 86400);
+    assert_eq!(row(&report(&repo, &[]), &item)["fate"], "stale");
+    stdout(repo.arc(&repo.root).args(["claim", &item]));
+    assert_eq!(
+        row(&report(&repo, &[]), &item)["claims"][1]["condition"],
+        "active"
+    );
+}
+
+#[test]
+fn unavailable_ledger_keeps_recorded_promotions_and_refuses_legacy_inference() {
+    let repo = Repo::new();
+    let (dir, file) = journal_artifact(&repo, "taken", "todo", "# Pick up\n");
+    begin_without_checkout(&repo, "picked", &["--from-journal", &file]);
+    fs::write(repo.root.join(".git/config"), "[bad\n").unwrap();
+    let broken = || {
+        json_stdout(repo.arc(&repo.root).env("ARC_JOURNAL_DIR", &dir).args([
+            "journal",
+            "reconcile",
+            &file,
+            "--json",
+        ]))
+    };
+    let explicit = broken();
+    assert_eq!(explicit["partial"], true);
+    assert_eq!(explicit["coverage"]["ledger"], "unreadable");
+    assert!(explicit["coverage"]["gaps"]
+        .to_string()
+        .contains("bad config"));
+    assert_eq!(row(&explicit, &file)["fate"], "taken");
+    assert_eq!(explicit["counts"]["unknown_pickup"], 1);
+    let mut events = journal_event_log(&dir);
+    for e in &mut events {
+        e.as_object_mut().unwrap().remove("promotion");
+    }
+    fs::write(
+        dir.join("events.jsonl"),
+        events.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    assert_eq!(row(&broken(), &file)["fate"], "unknown");
+}
+
+#[test]
+fn operator_history_is_explicit_and_local_matches_are_separate_from_hints() {
+    let repo = Repo::new();
+    let (_, a) = journal_artifact(&repo, "a", "todo", "# Shared\nExact body.\n");
+    let (_, b) = journal_artifact(&repo, "b", "todo", "# Shared\nExact body.\n");
+    let path = stdout(repo.arc(&repo.root).args([
+        "journal", "--global", "todo", "operator", "--title", "Private",
+    ]));
+    let file = Path::new(path.trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let project = report(&repo, &[]);
+    assert_eq!(project["counts"]["total"], 2);
+    assert_eq!(project["inferred"][0]["basis"]["rule"], "body");
+    assert_eq!(project["inferred"][0]["files"], serde_json::json!([a, b]));
+    assert_eq!(project["hints"][0]["basis"]["rule"], "title");
+    assert!(!project.to_string().contains(file));
+    let global = report(&repo, &["--global"]);
+    assert_eq!(global["coverage"]["ledger"], "out-of-scope");
+    assert_eq!(global["counts"]["total"], 1);
+    assert!(row(&global, file)["inspect"]
+        .as_str()
+        .unwrap()
+        .contains("--global"));
+    for flags in [
+        &["../outside-todo.md"][..],
+        &["other::20260101T000000Z-topic-todo.md"],
+        &["--since", "20261201T000000Z", "--until", "20260101T000000Z"],
+    ] {
+        repo.arc(&repo.root)
+            .args(["journal", "reconcile"])
+            .args(flags)
+            .assert()
+            .failure();
+    }
+    let guide = stdout(repo.arc(&repo.root).args(["guide", "orient"]));
+    assert!(guide.contains("arc journal reconcile"));
+    let help = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "reconcile", "--help"]),
+    );
+    for word in [
+        "--since",
+        "--until",
+        "--kind",
+        "--scope",
+        "--stale",
+        "--json",
+        "[FILE]",
+        "acceptance",
+    ] {
+        assert!(help.contains(word), "{help}");
+    }
+}
+
+#[test]
+fn transitions_need_publication_and_incomplete_history_stays_partial() {
+    let repo = Repo::new();
+    let (dir, source) = journal_artifact(&repo, "move", "todo", "# Work\n");
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "transition", &source, "--to", "plan"]),
+    );
+    let events = journal_event_log(&dir);
+    let target = events.iter().find(|e| e["event"] == "transition").unwrap()["file"]
+        .as_str()
+        .unwrap();
+    let view = report(&repo, &[]);
+    assert_eq!(row(&view, target)["lineage"][0]["from"], source);
+    assert_eq!(
+        row(&report(&repo, &[&source]), &source)["lineage"][0]["to"],
+        target
+    );
+    fs::write(dir.join(target), "truncated").unwrap();
+    let partial = report(&repo, &[]);
+    assert_eq!(partial["partial"], true);
+    assert_eq!(partial["pending_transitions"][0]["file"], target);
+    assert_eq!(partial["counts"]["total"], 0);
+    fs::remove_file(dir.join("events.jsonl")).unwrap();
+    let missing = report(&repo, &[target]);
+    assert_eq!(missing["partial"], true);
+    assert!(row(&missing, target)["activity"]["at"].is_null());
+    assert_eq!(row(&missing, target)["fate"], "unknown");
+}
+
+#[test]
+fn question_waits_keep_their_progress_and_milestone_origins() {
+    let repo = Repo::new();
+    let (dir, discussion) = journal_artifact(&repo, "choice", "discussion", "# Choose\n");
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "question",
+                &discussion,
+                "--placement",
+                "opening",
+                "--option",
+                "a",
+                "--option",
+                "b",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Which?"),
+    );
+    let events = journal_event_log(&dir);
+    let id = events.iter().find(|e| e["event"] == "question").unwrap()["question_id"]
+        .as_str()
+        .unwrap();
+    stdout(repo.arc(&repo.root).args([
+        "progress", "start", "system", "--title", "System", "--item", "One",
+    ]));
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "wait",
+        "system",
+        "i1",
+        &discussion,
+        "--question",
+        id,
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["milestone", "start", "launch", "--title", "Launch"]),
+    );
+    stdout(repo.arc(&repo.root).args([
+        "milestone",
+        "wave",
+        "add",
+        "launch",
+        "one",
+        "--after-question",
+        &format!("{discussion}:{id}"),
+    ]));
+    for state in ["open", "answered"] {
+        let view = report(&repo, &[]);
+        let entry = row(&view, &discussion);
+        assert_eq!(entry["questions"][0]["state"], state);
+        let waits = entry["links"]["progress"].as_array().unwrap();
+        assert_eq!(waits.len(), 2);
+        for wait in waits {
+            assert_eq!(wait["wait"]["state"], state);
+        }
+        if state == "open" {
+            stdout(
+                repo.arc(&repo.root)
+                    .args([
+                        "journal",
+                        "answer",
+                        &discussion,
+                        "--question",
+                        id,
+                        "--option",
+                        "a",
+                        "--body-file",
+                        "-",
+                    ])
+                    .write_stdin("Use a."),
+            );
+        }
+    }
+}
+
+#[test]
+fn pinned_and_missing_bodies_do_not_supply_current_overlap() {
+    let repo = Repo::new();
+    let (dir, a) = journal_artifact(&repo, "pin", "todo", "# Shared\n");
+    let (_, b) = journal_artifact(&repo, "same", "todo", "# Shared\n");
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "pin", &a, "--reason", "reference"]),
+    );
+    let current = report(&repo, &[]);
+    assert_eq!(current["counts"]["total"], 1);
+    assert_eq!(current["inferred"], serde_json::json!([]));
+    let focused = report(&repo, &[&a]);
+    assert_eq!(row(&focused, &a)["pinned"], true);
+    assert_eq!(focused["inferred"][0]["basis"]["rule"], "body");
+    fs::remove_file(dir.join(&b)).unwrap();
+    std::os::unix::fs::symlink(dir.join(&a), dir.join(&b)).unwrap();
+    let unavailable = report(&repo, &["--scope", "actionable"]);
+    assert_eq!(unavailable["partial"], true);
+    assert_eq!(unavailable["inferred"], serde_json::json!([]));
+    assert!(row(&unavailable, &b)["body_digest"].is_null());
+}
+
+#[test]
+fn shared_briefs_and_slice_references_explain_overlap_without_merging_filings() {
+    let repo = Repo::new();
+    let (_, a) = journal_artifact(&repo, "one", "plan", "# First\n");
+    let (_, b) = journal_artifact(&repo, "two", "plan", "# Second\n");
+    slice(&repo, &a, "alpha", "common");
+    slice(&repo, &b, "beta", "common");
+    slice(&repo, &b, "gamma", "common");
+    let view = report(&repo, &[]);
+    assert_eq!(view["counts"]["total"], 2);
+    assert_eq!(view["counts"]["open_pickup"], 2);
+    assert_eq!(view["inferred"][0]["basis"]["rule"], "brief");
+    assert_eq!(
+        row(&view, &b)["links"]["same_plan_slice"]["common"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        row(&view, &a)["links"]["same_plan_slice"],
+        serde_json::json!({})
+    );
+}
+
+#[test]
+fn a_non_git_binding_needs_only_the_matching_project_directory() {
+    let repo = Repo::new();
+    let project = repo.root.parent().unwrap().join("plain");
+    fs::create_dir(&project).unwrap();
+    stdout(repo.arc(&project).args(["journal", "bind"]));
+    let path = stdout(
+        repo.arc(&project)
+            .args(["journal", "todo", "plain", "--title", "Own"]),
+    );
+    let other = Path::new(path.trim())
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("unrelated");
+    fs::create_dir(&other).unwrap();
+    fs::create_dir(other.join("bindings.jsonl")).unwrap();
+    let view = json_stdout(repo.arc(&project).args(["journal", "reconcile", "--json"]));
+    assert_eq!(view["counts"]["total"], 1);
+    assert_eq!(view["items"][0]["effective_title"], "Own");
+    assert_eq!(view["coverage"]["ledger"], "absent");
+}
+
+#[test]
+fn historical_source_matches_require_both_origin_and_key() {
+    let repo = Repo::new();
+    let (dir, a) = journal_artifact(&repo, "alpha", "todo", "# First\n");
+    let (_, b) = journal_artifact(&repo, "beta", "todo", "# Second\n");
+    let (_, c) = journal_artifact(&repo, "gamma", "todo", "# Third\n");
+    let (_, d) = journal_artifact(&repo, "delta", "todo", "# Fourth\n");
+    let mut events = journal_event_log(&dir);
+    for e in events.iter_mut().filter(|e| e["event"] == "note") {
+        e["source"] = serde_json::json!({"harness":"miner","session":if e["file"]==c {"other"} else {"one"},
+            "ts":if e["file"]==a {"2026-01-01T00:00:00Z"} else {"2026-06-01T00:00:00Z"}});
+        e["item_key"] = if e["file"] == d {
+            "different"
+        } else {
+            "shared"
+        }
+        .into();
+    }
+    fs::write(
+        dir.join("events.jsonl"),
+        events.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let view = report(&repo, &[]);
+    let matches = view["inferred"].as_array().unwrap();
+    assert_eq!(matches.len(), 1, "{view}");
+    assert_eq!(matches[0]["basis"]["rule"], "keyed-source");
+    assert_eq!(matches[0]["files"], serde_json::json!([a, b]));
+    assert_eq!(view["counts"]["total"], 4);
+}

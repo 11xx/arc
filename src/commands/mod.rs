@@ -280,6 +280,7 @@ pub(crate) const READ_ONLY_COMMANDS: &[&str] = &[
     "journal doctor",
     "journal source",
     "journal filed",
+    "journal reconcile",
     "journal scaffolds",
     "journal questions",
     "journal events",

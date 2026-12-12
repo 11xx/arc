@@ -41,6 +41,7 @@ mod page;
 mod pins;
 mod private_text;
 mod reattribute;
+mod reconcile;
 pub(crate) mod series;
 pub use series::ProofMode;
 mod workbench;
@@ -1024,6 +1025,25 @@ pub enum JournalCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Compare local filings, pickup, delivery evidence and gaps (arc-journal-reconcile/1)
+    ///
+    /// Reads one journal and its local ledger. Select the operator journal explicitly
+    /// with --global. The default covers live unpinned work including feedback.
+    /// Use --scope actionable for a historical cohort, or --scope all to include
+    /// references. Bounds and kinds filter before counting. An exact file is
+    /// compared with current work but counts only itself. Pending transitions and
+    /// up to 20 possible lost follow-ups sit outside the current queue counts.
+    ///
+    /// Recorded lineage, citations, promotions and waits retain their own standing.
+    /// Exact nonblank bytes, brief digests, plan slices and keyed origins suggest
+    /// overlap. A shared topic or effective title is only a search hint. Counts of
+    /// pickup outcomes can overlap across slices. A landing or a recorded done
+    /// outcome alone establishes neither full coverage, acceptance nor deployment.
+    /// Probe results bind their own briefs and revisions. Staleness follows filed
+    /// activity, independently of handoff age, verification and lease expiry.
+    /// Gaps mean partial observations. No foreign ledger or registry is consulted.
+    /// For a non-Git binding outside the project slug, set ARC_JOURNAL_DIR.
+    Reconcile(reconcile::Options),
     /// Filed artifacts grouped by their writing session, with source references,
     /// changes that took them up, and consumption outcomes (arc-journal-filed/1).
     /// Direct writes and published transition successors retain their original writers,
@@ -2200,6 +2220,7 @@ impl JournalCmd {
             | JournalCmd::Doctor { .. }
             | JournalCmd::Source { .. }
             | JournalCmd::Filed { .. }
+            | JournalCmd::Reconcile(_)
             | JournalCmd::Scaffolds { .. }
             | JournalCmd::Questions { .. }
             | JournalCmd::Events { .. }
@@ -2411,6 +2432,7 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             stale,
             json,
         } => filed(ctx, session.as_deref(), stale, json),
+        JournalCmd::Reconcile(options) => reconcile::run(ctx, global, options),
         JournalCmd::Position {
             filename,
             reference,
@@ -5887,10 +5909,16 @@ fn is_global_dir(path: &Path) -> Result<bool> {
 }
 
 fn resolve(cwd: &Path) -> Result<JournalResolution> {
-    resolve_with_unbound(cwd, false)
+    resolve_with(cwd, JournalSearch::Registered)
 }
 
-fn resolve_with_unbound(cwd: &Path, allow_unbound: bool) -> Result<JournalResolution> {
+enum JournalSearch {
+    Registered,
+    Bind,
+    Local,
+}
+
+fn resolve_with(cwd: &Path, search: JournalSearch) -> Result<JournalResolution> {
     if is_global_dir(cwd)? {
         return Ok(JournalResolution {
             directory: config::global_journal_dir()?,
@@ -5959,6 +5987,24 @@ fn resolve_with_unbound(cwd: &Path, allow_unbound: bool) -> Result<JournalResolu
         });
     }
 
+    // A local projection can verify the directory at the exact project slug.
+    // Discovering a different binding would require enumerating other journals.
+    if matches!(search, JournalSearch::Local) {
+        let directory =
+            crate::registry::journals_root(&cfg).join(config::path_slug(&canonical_cwd));
+        if !directory.is_dir()
+            || recorded_anchor(&directory)?.is_some_and(|a| Path::new(&a) != canonical_cwd)
+        {
+            bail!("no local journal resolved for {}. Set ARC_JOURNAL_DIR to select a binding without a registry scan",canonical_cwd.display());
+        }
+        return Ok(JournalResolution {
+            directory,
+            source: ResolutionSource::SluggedPath,
+            anchor: Some(canonical_cwd),
+            relative_config_prefix: false,
+        });
+    }
+
     if let Some((directory, source)) = rootless_journal(&cfg, &canonical_cwd)? {
         return Ok(JournalResolution {
             directory,
@@ -5984,7 +6030,7 @@ fn resolve_with_unbound(cwd: &Path, allow_unbound: bool) -> Result<JournalResolu
     }
 
     let proposed = crate::registry::journals_root(&cfg).join(config::path_slug(&canonical_cwd));
-    if allow_unbound {
+    if matches!(search, JournalSearch::Bind) {
         return Ok(JournalResolution {
             directory: proposed,
             source: ResolutionSource::SluggedPath,
@@ -6075,7 +6121,7 @@ fn bind(ctx: &Ctx, dir: Option<&Path>) -> Result<i32> {
             journal.display()
         );
     }
-    let resolution = resolve_with_unbound(&anchor, true)?;
+    let resolution = resolve_with(&anchor, JournalSearch::Bind)?;
     if !matches!(resolution.source, ResolutionSource::SluggedPath) {
         bail!(
             "{} already has a journal at {} (source: {}); no binding created",
@@ -8223,6 +8269,47 @@ fn filed_store(dir: &Path, project: &Path) -> Result<Option<Store>> {
     }
 }
 
+fn filing_fate(related: &[JournalEvent], file: &str, promotions: &[String]) -> String {
+    let consumed = standing_consumption(related, file);
+    let promoted_consumption = consumed.is_some_and(|event| {
+        event.outcome.as_deref() == Some("superseded")
+            && (event.promotion.is_some()
+                || event.note.as_deref().is_some_and(|note| {
+                    promotions
+                        .iter()
+                        .any(|change| note == format!("change {change}"))
+                }))
+    });
+    if relocation(related, file).is_some() {
+        "relocated".to_string()
+    } else if promoted_consumption || (consumed.is_none() && !promotions.is_empty()) {
+        "taken".to_string()
+    } else if let Some(outcome) = consumption(related, file) {
+        outcome
+    } else {
+        "open".to_string()
+    }
+}
+
+fn filing_is_stale(
+    fate: &str,
+    kind: &str,
+    claimed: bool,
+    pinned: bool,
+    activity: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    stale_days: u64,
+) -> bool {
+    fate == "open"
+        && is_actionable_kind(kind)
+        && !claimed
+        && !pinned
+        && activity.is_some_and(|at| {
+            now.signed_duration_since(at).num_seconds().max(0) as u64
+                > stale_days.saturating_mul(86_400)
+        })
+}
+
 pub(crate) fn filed_report_in(
     dir: &Path,
     project: &Path,
@@ -8292,25 +8379,7 @@ pub(crate) fn filed_report_in(
         );
         promotions.sort();
         promotions.dedup();
-        let consumed = standing_consumption(related, file);
-        let promoted_consumption = consumed.is_some_and(|event| {
-            event.outcome.as_deref() == Some("superseded")
-                && (event.promotion.is_some()
-                    || event.note.as_deref().is_some_and(|note| {
-                        promotions
-                            .iter()
-                            .any(|change| note == format!("change {change}"))
-                    }))
-        });
-        let fate = if relocation(related, file).is_some() {
-            "relocated".to_string()
-        } else if promoted_consumption || (consumed.is_none() && !promotions.is_empty()) {
-            "taken".to_string()
-        } else if let Some(outcome) = consumption(related, file) {
-            outcome
-        } else {
-            "open".to_string()
-        };
+        let fate = filing_fate(related, file, &promotions);
         let evidence = related
             .iter()
             .filter(|event| event.event == "evidence" && event.file.as_deref() == Some(file))
@@ -8318,12 +8387,15 @@ pub(crate) fn filed_report_in(
         let claimed = open_artifact_claims(related, file)
             .iter()
             .any(|claim| state::claim_timing_at(&claim.state, now).active);
-        let stale = fate == "open"
-            && is_actionable_kind(&kind)
-            && !claimed
-            && !pinned.contains(file)
-            && now.signed_duration_since(activity).num_seconds().max(0) as u64
-                > stale_days.saturating_mul(86_400);
+        let stale = filing_is_stale(
+            &fate,
+            &kind,
+            claimed,
+            pinned.contains(file),
+            Some(activity),
+            now,
+            stale_days,
+        );
         let untouched_days = (fate == "open").then_some(age);
         let fate = if stale {
             stale_count += 1;
@@ -16328,7 +16400,10 @@ pub(crate) struct PatchsetCitation {
     pub(crate) via: Option<JournalRefVia>,
 }
 
-fn inventory_citations(changes: &[ChangeState], filename: &str) -> Vec<PatchsetCitation> {
+fn inventory_citations<'a>(
+    changes: impl IntoIterator<Item = &'a ChangeState>,
+    filename: &str,
+) -> Vec<PatchsetCitation> {
     let mut citations = Vec::new();
     for change in changes {
         for patchset in &change.patchsets {

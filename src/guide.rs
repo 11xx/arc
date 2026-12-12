@@ -485,6 +485,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          sessions may rank inside --sessions. Failures are reported.
                          Pending transitions carry diagnostics and supply neither
                          filings nor naming handoffs/conclusions.
+  arc journal reconcile --help   Local filing cohorts, overlap and gaps. Pickup and landing leave acceptance open.
   arc journal filed [--session ID] [--stale 14] [--json]
                          Filed artifacts grouped by writing session, retaining
                          distillation sources and superseded origins. Direct writes
@@ -8346,6 +8347,7 @@ SCHEMAS
     `journal-discussion/5`           arc journal discussion --json
     `journal-source/2`               arc journal source --json
     `arc-journal-filed/1`            arc journal filed --json
+    `arc-journal-reconcile/1`        arc journal reconcile --json
     `arc-journal-latest/1`           arc journal latest --json
     `arc-journal-scaffolds/2`        arc journal scaffolds --json
     `arc-checkpoint/1`               arc checkpoint show --json
