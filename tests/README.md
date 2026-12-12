@@ -35,6 +35,58 @@ integration gate.
 The runner's own acceptance checks are `python3 .arc/test_binary_test.py`.
 `cargo test --locked` runs the whole remaining Rust tree with the development executable.
 
+## Private check observations
+
+An explicitly selected diagnostic command can run
+`python3 .arc/test-binary.py invariants --checks target/checks.json` on a
+clean checkout. Use a fresh private file for each attempt. The selection is
+the exact invariant list validated against both Cargo harnesses. Each check
+has its own process. Array position describes the inventory, never the
+execution order. The ordinary invariant command writes only its usual timing
+file. The diagnostic variant writes no timings and emits only
+`arc-checks/1 <hex>\n`, where `<hex>` is the lowercase SHA-256 of the exact
+file bytes. A wrapper adding output invalidates the commitment.
+
+Supply the file to `arc gates compare` using
+`--base-checks STORE:RUN:EVENT:PATH` or `--head-checks STORE:RUN:EVENT:PATH`.
+Use the producing store, verification run start and direct terminal IDs from
+the selected side. The reader requires a caller-owned regular file private
+to its owner, disallows a final symlink, and checks the digest line against
+the terminal's entire observed output by byte count and SHA-256. The selected
+store must be local. The observation must fall within that run before the
+terminal, on the tested tree, at most seven days ago. An independently
+supplied observation stays attributed to the explicit file. No check
+observation establishes cause, coverage outside its selection or clearance.
+
+The private UTF-8 JSON object has schema `arc-checks/1` and a 1 MiB limit.
+
+- `tested_tree` is a full Git object ID. `captured_ms` counts Unix milliseconds.
+  `runner` is a `sha256:` digest of the runner source. `profile`, `scope`,
+  `workers` and `order` identify the variant, selection, positive worker count
+  and process isolation (`isolated` or `unknown`).
+- `complete` describes inventory completeness. `inventory_count` counts all
+  scoped `checks`, including exclusions, with a maximum of 512. An optional
+  `interruption` names the failed `phase` (`build`, `setup`, `lock`, `timeout`,
+  `resource` or `parser`) and any known `exit_code` or `signal`. Each row has
+  a unique (`target`, `name`) pair, using `cli` or `unit` and the full libtest
+  name. `requested` is false exactly for `excluded`. Optional `definition`
+  is a `sha256:` test-definition digest when known. A compiled harness digest
+  cannot identify a single test definition.
+- `outcome` is `pass`, `fail`, `excluded`, `ignored`, `zero`, `unexecuted`,
+  `aborted`, `build`, `setup`, `lock`, `timeout`, `resource` or `parser`.
+  Only pass and fail count as terminal test results. Each terminal needs
+  `observed_sha256` (hex digest of the complete combined check output) and
+  either `exit_code` or `signal`. Every row records `truncated`.
+- An optional private `diagnostic` records `kind` (`assertion` or `refusal`),
+  `location`, `assertion`, `expected` and `actual` as nonempty strings of
+  at most 4096 bytes each. The runner recognizes one scoped Rust assertion
+  within a complete 64 KiB capture. It removes the known checkout prefix
+  only from the source location. Other paths and assertion values remain
+  significant. The report shows integers and a signature over the scoped
+  diagnostic and process result. It omits private strings and raw output.
+
+## Witnesses and publication
+
 To add or replace a witness, name the invariant and rejected state in its doc
 comment. First demonstrate failure for that state on the unfixed implementation
 or a faulty variant; then demonstrate success. Add its full name and claim to

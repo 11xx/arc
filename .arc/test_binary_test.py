@@ -1,11 +1,14 @@
 """Acceptance claims for the exact-name artifact runner; run on demand."""
 
+import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -113,6 +116,121 @@ class RunnerClaims(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"^{name} is set"):
                     runner.main()
             run.assert_not_called()
+
+    def test_only_an_explicit_request_collects_private_scoped_checks(self):
+        """The optional collector cannot replace dispatch or write normal gate timings."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / ".arc").mkdir()
+            (root / ".arc/invariants.tsv").write_text(
+                "invariant\ttarget\ttest\tclaim\nI1\tcli\tarea::witness\tclaim\n")
+            harness = root / "harness"
+            harness.write_text("""#!/usr/bin/env python3
+import os, sys
+assert sys.argv[1:] == ["--exact", "area::witness", "--nocapture"]
+assert os.environ["ARC_TEST_CONFINEMENT"] == "required"
+assert os.environ["ARC_TEST_BIN_RECEIPT"].startswith("build=")
+assert not any(k.startswith("ARC_TEST_CHILD_") for k in os.environ)
+print("raw-log-canary")
+print("thread 'area::witness' (123) panicked at tests/file.rs:12:5:")
+print("assertion `left == right` failed")
+print("  left: 16")
+print(" right: 13")
+print("test area::witness ... FAILED")
+print("test result: FAILED. 0 passed; 1 failed; 0 ignored;")
+sys.exit(101)
+""")
+            harness.chmod(0o700)
+            artifacts = {name: runner.Artifact(str(harness), True) for name in ["arc", "unit", "cli"]}
+            path = root / "private.json"
+            env = {"PATH": os.environ["PATH"], "ARC_TEST_CHILD_FAKE": "1", "RUST_TEST_THREADS": "2"}
+            with patch.object(runner, "ROOT", root), patch.object(runner.os, "chdir"), \
+                    patch.dict(os.environ, env, clear=True), patch.object(runner, "artifacts", return_value=artifacts), \
+                    patch.object(runner, "inventory", return_value={"area::witness"}), \
+                    patch.object(runner.subprocess, "check_output", return_value="a" * 40), \
+                    patch.object(sys, "stderr", io.StringIO()), patch.object(sys, "stdout", io.StringIO()) as out:
+                with patch.object(sys, "argv", ["runner", "invariants"]):
+                    self.assertEqual(runner.main(), 1)
+                    self.assertFalse(path.exists())
+                    timings = root / "target/invariant-timings.tsv"
+                    before = timings.read_bytes()
+                    self.assertIn(b"I1:cli:area::witness", before)
+                out.seek(0)
+                out.truncate()
+                with patch.object(sys, "argv", ["runner", "invariants", "--checks", str(path)]):
+                    self.assertEqual(runner.main(), 1)
+                    self.assertEqual(timings.read_bytes(), before)
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    data = path.read_bytes()
+                    self.assertEqual(out.getvalue(), "arc-checks/1 " + hashlib.sha256(data).hexdigest() + "\n")
+                    self.assertNotIn(b"raw-log-canary", data)
+                    m = json.loads(data)
+                    self.assertEqual((m["workers"], m["order"], m["inventory_count"]), (2, "isolated", 1))
+                    row, = m["checks"]
+                    self.assertEqual((row["target"], row["name"], row["exit_code"], row["outcome"]),
+                                     ("cli", "area::witness", 101, "fail"))
+                    self.assertEqual(row["diagnostic"]["actual"], "16")
+                    with self.assertRaisesRegex(ValueError, "new file"):
+                        runner.main()
+                    self.assertEqual(path.read_bytes(), data)
+
+    def test_pre_dispatch_failure_keeps_the_phase_and_does_not_invent_test_failures(self):
+        rows = [{"target": "cli", "test": "area::absent"}]
+        here = runner.Artifact(str(Path(__file__)), True)
+        with tempfile.TemporaryDirectory() as scratch, patch.object(sys, "stdout", io.StringIO()), \
+                patch.object(runner.subprocess, "check_output", return_value="a" * 40), \
+                patch.object(runner, "observe_check") as dispatch:
+            for phase in ["build", "setup"]:
+                path = Path(scratch) / phase
+                error = subprocess.CalledProcessError(101, ["cargo"]) if phase == "build" else None
+                with patch.object(runner, "artifacts", side_effect=error,
+                                  return_value={"cli": here, "unit": here, "arc": here}), \
+                        patch.object(runner, "inventory", return_value=set()):
+                    self.assertEqual(runner.write_checks(path, rows), 1)
+                manifest = json.loads(path.read_bytes())
+                self.assertEqual(manifest["interruption"]["phase"], phase)
+                self.assertEqual(manifest["interruption"]["exit_code"], 101 if phase == "build" else None)
+                self.assertEqual(manifest["checks"][0]["outcome"], "unexecuted")
+                self.assertFalse(manifest["complete"])
+            dispatch.assert_not_called()
+
+    def test_diagnostics_preserve_values_and_strip_only_the_checkout_location(self):
+        def failure(root, name="area::test", actual="16"):
+            return (f"thread '{name}' (512) panicked at {root}/src/check.rs:12:13:\n"
+                    f"assertion `left == right` failed\n  left: {actual}\n right: 13\n\n")
+        def parse(root, output):
+            with patch.object(runner, "ROOT", Path(root)):
+                return runner.diagnostic("area::test", output)
+        first = parse("/scratch/a", failure("/scratch/a"))
+        self.assertEqual(first["location"], "src/check.rs:12:13")
+        self.assertEqual(first, parse("/scratch/b", failure("/scratch/b")))
+        self.assertNotEqual(first, parse("/scratch/a", failure("/scratch/another")))
+        self.assertNotEqual(first, parse("/scratch/a", failure("/scratch/a", actual="17")))
+        self.assertEqual(parse("/scratch/a", failure("/scratch/a", actual="/scratch/a"))["actual"], "/scratch/a")
+        for output in [failure("/x", name="other"), failure("/x") * 2,
+                       failure("/x").split(" right:")[0], failure("/x", actual="1" * 4097)]:
+            self.assertIsNone(parse("/x", output))
+
+    def test_observer_never_infers_success_from_zero_ignored_or_incomplete_output(self):
+        for code, data, outcome in [
+            (0, b"test result: ok. 0 passed; 0 failed; 0 ignored;", "zero"),
+            (0, b"test exact ... ignored\ntest result: ok. 0 passed; 0 failed; 1 ignored;", "ignored"),
+            (0, b"test other ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;", "parser"),
+            (0, b"test exact ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;", "pass"),
+            (-9, b"interrupted", "aborted"),
+            (101, b"x" * 65537, "parser"),
+            (101, b"\xff", "parser"),
+        ]:
+            with patch.object(runner.subprocess, "Popen") as popen:
+                child = popen.return_value.__enter__.return_value
+                child.stdout = io.BytesIO(data)
+                child.returncode = code
+                check = runner.observe_check({"target": "cli", "test": "exact"},
+                                             {"cli": runner.Artifact("/test", True)}, {})
+            self.assertEqual(check["outcome"], outcome)
+            self.assertEqual(check["observed_sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual(check["truncated"], len(data) > 65536)
+            self.assertEqual(check["signal"], 9 if code < 0 else None)
 
 
 if __name__ == "__main__":

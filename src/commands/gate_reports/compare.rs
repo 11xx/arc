@@ -1,6 +1,8 @@
 //! Pair immutable verification facts. A run start records a selection, which
 //! may be narrower than the required set even when every terminal is present.
 
+mod checks;
+
 use super::*;
 use crate::base_pass::{digest, valid_digest};
 use crate::rewrite::{Fate, RewriteMap};
@@ -16,6 +18,8 @@ struct Comparison {
     head: Endpoint,
     pairs: Vec<Pair>,
     coverage: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checks: Option<checks::Report>,
 }
 
 #[derive(Serialize)]
@@ -28,6 +32,8 @@ struct Pair {
 #[derive(Default, Serialize)]
 struct Endpoint {
     reference: String,
+    #[serde(skip)]
+    started_ms: Option<i64>,
     revision: String,
     projected_revision: Option<String>,
     brief_base: Option<String>,
@@ -49,6 +55,10 @@ struct Endpoint {
 #[derive(Default, Serialize)]
 struct Observation {
     kind: &'static str,
+    #[serde(skip)]
+    recorded_ms: i64,
+    #[serde(skip)]
+    output: Option<crate::verification_output::OutputArtifact>,
     event_id: Option<String>,
     producing_store: Option<String>,
     source_event_id: Option<String>,
@@ -96,7 +106,13 @@ struct Phase {
     overlaid_paths: Vec<String>,
 }
 
-pub fn compare_gates(ctx: &Ctx, base: &str, head: &str, json: bool) -> Result<i32> {
+pub fn compare_gates(
+    ctx: &Ctx,
+    base: &str,
+    head: &str,
+    files: [Option<&str>; 2],
+    json: bool,
+) -> Result<i32> {
     let store = Store::discover_existing_for_reading(&ctx.cwd)?;
     let read = store.as_ref().map(Store::read).transpose()?;
     let mut histories = BTreeMap::new();
@@ -137,7 +153,10 @@ pub fn compare_gates(ctx: &Ctx, base: &str, head: &str, json: bool) -> Result<i3
         side.resolve(&ctx.cwd, id, &history.0, &history.1, read.rewrites()?)?;
         Ok(side)
     };
-    let report = compare(resolve(base)?, resolve(head)?);
+    let mut report = compare(resolve(base)?, resolve(head)?);
+    if files.iter().any(Option::is_some) {
+        report.checks = Some(checks::report(&report, files, store.as_ref()));
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -203,6 +222,7 @@ impl Endpoint {
         {
             self.revision = revision.clone();
             self.run_id = run_id.map(str::to_owned);
+            self.started_ms = start.map(|event| event.created_at.timestamp_millis());
             self.profile = profile.clone();
             self.event = Some(*event);
             self.mode = Some(*mode);
@@ -349,6 +369,7 @@ impl Observation {
 fn observation(event: &Event, state: &ChangeState) -> (String, Observation) {
     let mut fact = Observation {
         event_id: Some(event.event_id.clone()),
+        recorded_ms: event.created_at.timestamp_millis(),
         producing_store: Some(event.repository_id.clone()),
         started: Some(false),
         ..Default::default()
@@ -431,6 +452,7 @@ fn observation(event: &Event, state: &ChangeState) -> (String, Observation) {
             result,
             exit_code,
             duration_ms,
+            output_artifact,
             timing,
             attested,
             probe,
@@ -452,6 +474,7 @@ fn observation(event: &Event, state: &ChangeState) -> (String, Observation) {
             landing,
             ..
         } => {
+            fact.output = output_artifact.clone();
             fact.kind = if *attested {
                 "attested"
             } else if *result == VerifyResult::NotAdmitted {
@@ -688,6 +711,7 @@ fn compare(base: Endpoint, head: Endpoint) -> Comparison {
         head,
         pairs,
         coverage,
+        checks: None,
     }
 }
 
@@ -743,5 +767,8 @@ impl Comparison {
             println!();
         }
         println!("coverage {} (observations only)", self.coverage);
+        if let Some(checks) = &self.checks {
+            checks.render();
+        }
     }
 }

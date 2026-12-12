@@ -6587,7 +6587,8 @@ GATES
   unknown. Missing terminals leave execution unknown. Reuse, selector skips,
   bypasses and attestations supply no fresh execution. Only selected evidence
   is compared. A candidate describes a difference under recorded conditions
-  and grants no clearance.
+  and grants no clearance. Optional manifests join exact checks. Symptom
+  matches require complete diagnostics. Timings cannot prove order.
 
   `arc gates paths [--json]` reports tracked paths, affected gates and why
   coverage is mandatory, using one `git ls-files` with no ledger reads or
@@ -8210,6 +8211,7 @@ SCHEMAS
     `arc-gates/1`                    arc gates --json
     `arc-gate-paths/1`               arc gates paths --json
     `arc-gate-comparison/1`          arc gates compare --json
+    `arc-checks/1`  private runner manifest
     `arc-workspace-gates/1`          arc workspace gates --json
     `arc-stats/2`                    arc stats --json (optional `window` with `--since`/`--until`)
     `arc-stats-by-model/2`           arc stats --by-model --json (optional `window` with `--since`/`--until`)

@@ -4557,11 +4557,28 @@ enum GatesCmd {
     /// identity leaves a pair incomparable. Failures on both sides do not
     /// establish a common cause. Budgets are shown as recorded, independently
     /// of command results. See arc guide gates.
+    ///
+    /// Each optional check file is a private arc-checks/1 manifest (1 MiB,
+    /// 512 checks, seven days). Prefix its path with the local producing
+    /// store, run start and terminal event IDs separated by colons. The
+    /// selected direct receipt must record exactly "arc-checks/1 HEX" and a
+    /// newline, where HEX is the lowercase SHA-256 of the file. Capture must
+    /// fall within the run on the tested tree. Only caller-owned regular
+    /// files with no group or other access qualify. An absent or rejected
+    /// file leaves check coverage unresolved. The report attributes explicit
+    /// observations and withholds log content. A candidate needs matching
+    /// inputs and selection. Scope excludes checks outside that selection.
     Compare {
         /// Baseline change and event, or a revision without evidence
         base: String,
         /// Head change and event, or a revision without evidence
         head: String,
+        /// Supply baseline checks for one selected terminal
+        #[arg(long, value_name = "STORE:RUN:EVENT:PATH")]
+        base_checks: Option<String>,
+        /// Supply head checks for one selected terminal
+        #[arg(long, value_name = "STORE:RUN:EVENT:PATH")]
+        head_checks: Option<String>,
         /// Emit arc-gate-comparison/1 JSON
         #[arg(long)]
         json: bool,
@@ -7501,8 +7518,16 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             Some(GatesCmd::Compare {
                 base,
                 head,
+                base_checks,
+                head_checks,
                 json: local,
-            }) => commands::compare_gates(&ctx, &base, &head, json || local),
+            }) => commands::compare_gates(
+                &ctx,
+                &base,
+                &head,
+                [base_checks.as_deref(), head_checks.as_deref()],
+                json || local,
+            ),
             Some(GatesCmd::Paths { json: paths_json }) => {
                 commands::gate_paths(&ctx, json || paths_json)
             }

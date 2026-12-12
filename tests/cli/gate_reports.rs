@@ -1879,3 +1879,377 @@ fn compare_matching_gaps_do_not_establish_matching_inputs() {
         .assert()
         .failure();
 }
+
+// The gate emits the same one-line commitment as the runner. It gets no
+// manifest path or values from the reader.
+fn check_repo() -> Repo {
+    let repo = Repo::new();
+    repo.redeclare_gates(r#"[gates.unit]
+command = '''
+set -eu
+test -z "${ARC_TEST_COMPARE_MARKER:-}" || touch "$ARC_TEST_COMPARE_MARKER"
+umask 077
+printf '{"tested_tree":"%s","captured_ms":%s,%s\n' "$(git rev-parse HEAD^{tree})" "$(date +%s%3N)" "$ARC_CHECK_BODY" >"$ARC_CHECK_PATH"
+printf 'arc-checks/1 %s\n' "$(sha256sum <"$ARC_CHECK_PATH" | cut -d' ' -f1)"
+exit "$ARC_CHECK_EXIT"
+'''
+environment = 'printf fixed'
+timeout = '5s'
+"#);
+    repo
+}
+
+fn check_manifest(actual: Option<i64>) -> Value {
+    let mut test = json!({
+        "target":"cli", "name":"module::a_check", "requested":true, "outcome":"pass",
+        "exit_code":0, "observed_sha256":"a".repeat(64), "truncated":false,
+        "definition":format!("sha256:{}", "b".repeat(64)),
+    });
+    if let Some(actual) = actual {
+        test["outcome"] = json!("fail");
+        test["exit_code"] = json!(101);
+        test["diagnostic"] = json!({"kind":"assertion","location":"tests/test.rs:9:4",
+            "assertion":"private-diagnostic", "actual":actual.to_string(), "expected":"13"});
+    }
+    json!({"schema":"arc-checks/1", "scope":"invariants", "profile":"dev",
+        "runner":format!("sha256:{}", "c".repeat(64)), "workers":2, "order":"isolated",
+        "inventory_count":1, "complete":true, "checks":[test]})
+}
+
+struct CheckReceipt {
+    reference: String,
+    spec: String,
+    path: PathBuf,
+}
+
+fn record_checks(repo: &Repo, slug: &str, manifest: Value, exit: i32) -> CheckReceipt {
+    let (id, wt, _) = change_with_patchset(repo, slug);
+    let path = repo.home.join(format!("private-{slug}"));
+    repo.arc(&wt)
+        .env("ARC_CHECK_PATH", &path)
+        .env("ARC_CHECK_BODY", &manifest.to_string()[1..])
+        .env("ARC_CHECK_EXIT", exit.to_string())
+        .args(["verify", "--all", "--rerun"])
+        .assert()
+        .code(exit);
+    let reference = last_reference(repo, &id, "verification-run-started");
+    let terminal = last_reference(repo, &id, "verification-recorded");
+    let event = terminal.split_once(':').unwrap().1;
+    let data: Value = serde_json::from_slice(
+        &fs::read(event_dir(repo, &id).join(format!("{event}.json"))).unwrap(),
+    )
+    .unwrap();
+    let store = data["repository_id"].as_str().unwrap();
+    let run = data["run_id"].as_str().unwrap();
+    let spec = format!("{store}:{run}:{event}:{}", path.display());
+    CheckReceipt {
+        reference,
+        spec,
+        path,
+    }
+}
+
+fn check_report(repo: &Repo, a: &CheckReceipt, b: &CheckReceipt) -> Value {
+    let marker = repo.home.join("unexpected-execution");
+    let report = json_stdout(
+        repo.arc(&repo.root)
+            .env("ARC_TEST_COMPARE_MARKER", &marker)
+            .args([
+                "gates",
+                "compare",
+                &a.reference,
+                &b.reference,
+                "--base-checks",
+                &a.spec,
+                "--head-checks",
+                &b.spec,
+                "--json",
+            ]),
+    );
+    assert!(!marker.exists());
+    let text = report.to_string();
+    assert!(!text.contains("private-") && !text.contains("tests/test.rs") && text.len() < 32768);
+    report
+}
+
+#[test]
+fn compare_checks_binds_the_whole_output_and_preserves_diagnostic_values() {
+    let repo = check_repo();
+    let a = record_checks(&repo, "baseline", check_manifest(Some(16)), 1);
+    let mut b = record_checks(&repo, "worse", check_manifest(Some(17)), 1);
+    let clean = record_checks(&repo, "clean", check_manifest(None), 0);
+    b.reference = last_reference(
+        &repo,
+        b.reference.split_once(':').unwrap().0,
+        "verification-recorded",
+    );
+    let before = tree_bytes(&repo.root.join(".git"));
+    for (base, head, expected) in [
+        (&a, &a, "matching-failure-symptom"),
+        (&a, &b, "changed-failure"),
+        (&clean, &clean, "both-passed"),
+        (&clean, &b, "new-failure-candidate"),
+        (&a, &clean, "recovery-candidate"),
+    ] {
+        let report = check_report(&repo, base, head);
+        let checks = &report["checks"];
+        assert_eq!(checks["pairs"][0]["outcome"], expected, "{report}");
+        assert_eq!(checks["attribution"], "explicit");
+        assert_eq!(checks["coverage"], "requested-only");
+    }
+    let report = check_report(&repo, &a, &b);
+    let pair = &report["checks"]["pairs"][0];
+    assert_eq!(report["pairs"][0]["outcome"], "both-failed");
+    assert_eq!(pair["base"]["actual"], 16);
+    assert_eq!(pair["head"]["actual"], 17);
+    assert_eq!(pair["head"]["expected"], 13);
+    assert_eq!(pair["head"]["exit_code"], 101);
+    assert_ne!(pair["base"]["signature"], pair["head"]["signature"]);
+    let text = stdout(repo.arc(&repo.root).args([
+        "gates",
+        "compare",
+        &a.reference,
+        &b.reference,
+        "--base-checks",
+        &a.spec,
+        "--head-checks",
+        &b.spec,
+    ]));
+    assert!(
+        text.contains("actual 16 expected 13")
+            && text.contains("actual 17 expected 13")
+            && text.contains("changed-failure")
+            && !text.contains("private-"),
+        "{text}"
+    );
+    assert_eq!(before, tree_bytes(&repo.root.join(".git")));
+    let ordinary = compare(&repo, &a.reference, &b.reference);
+    assert!(ordinary.get("checks").is_none());
+    assert_eq!(ordinary["pairs"], report["pairs"]);
+}
+
+// Recommit the bytes to the fixture's observed digest to exercise validation
+// behind the digest boundary. The retained tail deliberately stays unchanged.
+fn replace_checks(repo: &Repo, side: &CheckReceipt, data: &Value) {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(data).unwrap();
+    fs::write(&side.path, &bytes).unwrap();
+    let line = format!("arc-checks/1 {:x}\n", Sha256::digest(bytes));
+    rewrite_event(
+        repo,
+        side.reference.split_once(':').unwrap().0,
+        "verification-recorded",
+        |v| {
+            v["output_artifact"]["observed_sha256"] =
+                json!(format!("{:x}", Sha256::digest(line.as_bytes())));
+        },
+    );
+}
+
+#[test]
+fn compare_checks_keeps_absence_selection_and_failure_phase_distinct() {
+    let repo = check_repo();
+    let a = record_checks(&repo, "baseline", check_manifest(Some(16)), 1);
+    let b = record_checks(&repo, "variant", check_manifest(Some(16)), 1);
+    let original: Value = serde_json::from_slice(&fs::read(&b.path).unwrap()).unwrap();
+    for (field, value, reason) in [
+        ("truncated", json!(true), "truncated"),
+        ("diagnostic", Value::Null, "missing-diagnostic"),
+        (
+            "definition",
+            json!(format!("sha256:{}", "d".repeat(64))),
+            "changed-test",
+        ),
+    ] {
+        let mut m = original.clone();
+        m["checks"][0][field] = value;
+        replace_checks(&repo, &b, &m);
+        let report = check_report(&repo, &a, &b);
+        let row = &report["checks"]["pairs"][0];
+        assert_eq!(row["outcome"], "unresolved", "{report}");
+        assert_eq!(row["reasons"][0], reason);
+    }
+    let mut missing = original.clone();
+    missing["checks"][0]["diagnostic"]
+        .as_object_mut()
+        .unwrap()
+        .remove("assertion");
+    replace_checks(&repo, &b, &missing);
+    let report = check_report(&repo, &a, &b);
+    assert_eq!(
+        report["checks"]["pairs"][0]["reasons"],
+        json!(["missing-diagnostic"])
+    );
+    for phase in [
+        "ignored",
+        "zero",
+        "unexecuted",
+        "aborted",
+        "build",
+        "setup",
+        "timeout",
+        "lock",
+        "resource",
+        "parser",
+        "excluded",
+    ] {
+        let mut m = original.clone();
+        let c = &mut m["checks"][0];
+        c["outcome"] = json!(phase);
+        c["exit_code"] = Value::Null;
+        c["diagnostic"] = Value::Null;
+        c["requested"] = json!(phase != "excluded");
+        if phase == "aborted" {
+            c["signal"] = json!(9);
+        }
+        replace_checks(&repo, &b, &m);
+        let report = check_report(&repo, &a, &b);
+        let checks = &report["checks"];
+        assert_eq!(checks["coverage"], "incomplete", "{report}");
+        let row = &checks["pairs"][0];
+        assert_eq!(row["outcome"], "unresolved");
+        assert_eq!(row["head"]["outcome"], phase);
+        if phase == "aborted" {
+            assert_eq!(row["head"]["signal"], 9);
+        }
+        if phase == "excluded" {
+            assert!(checks["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("selection-mismatch")));
+        }
+    }
+    let mut m = original.clone();
+    m["checks"] = json!([]);
+    replace_checks(&repo, &b, &m);
+    let report = check_report(&repo, &a, &b);
+    assert_eq!(report["checks"]["head"]["status"], "incomplete-inventory");
+    assert_eq!(report["checks"]["unmatched"], 1);
+    assert_eq!(report["checks"]["pairs"][0]["reasons"][0], "missing-head");
+    m = original.clone();
+    m["order"] = json!("unknown");
+    m["checks"][0]["target"] = json!("unit");
+    replace_checks(&repo, &b, &m);
+    let report = check_report(&repo, &a, &b);
+    assert_eq!(report["checks"]["unmatched"], 2);
+    assert_eq!(
+        report["checks"]["reasons"],
+        json!(["unknown-order", "selection-mismatch"])
+    );
+}
+
+#[test]
+fn compare_checks_never_promotes_stale_ambiguous_or_foreign_evidence() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = check_repo();
+    let a = record_checks(&repo, "baseline", check_manifest(Some(16)), 1);
+    let mut b = record_checks(&repo, "variant", check_manifest(Some(16)), 1);
+    let original: Value = serde_json::from_slice(&fs::read(&b.path).unwrap()).unwrap();
+    let status = |side: &CheckReceipt, expected: &str| {
+        let report = check_report(&repo, &a, side);
+        assert_eq!(report["checks"]["head"]["status"], expected, "{report}");
+        assert_eq!(report["checks"]["pairs"][0]["outcome"], "unresolved");
+        assert_eq!(report["pairs"][0]["outcome"], "both-failed");
+    };
+    for (key, value, reason) in [
+        ("captured_ms", json!(0), "expired"),
+        ("captured_ms", json!(i64::MAX), "outside-run"),
+        ("tested_tree", json!("0".repeat(40)), "wrong-tree"),
+        (
+            "checks",
+            json!([original["checks"][0], original["checks"][0]]),
+            "duplicate-check",
+        ),
+        ("complete", json!(false), "incomplete-inventory"),
+        ("inventory_count", json!(513), "invalid-manifest"),
+    ] {
+        let mut m = original.clone();
+        m[key] = value;
+        replace_checks(&repo, &b, &m);
+        status(&b, reason);
+    }
+    let spec = b.spec.clone();
+    for (index, reason) in ["foreign-store", "wrong-run", "wrong-terminal"]
+        .iter()
+        .enumerate()
+    {
+        let mut segments = spec.splitn(4, ':').collect::<Vec<_>>();
+        segments[index] = "foreign";
+        b.spec = segments.join(":");
+        status(&b, reason);
+    }
+    b.spec = spec;
+    fs::write(&b.path, b"private-tamper").unwrap();
+    status(&b, "digest-mismatch");
+    fs::write(&b.path, vec![0u8; 1_048_577]).unwrap();
+    status(&b, "oversized");
+    fs::set_permissions(&b.path, fs::Permissions::from_mode(0o644)).unwrap();
+    status(&b, "not-private");
+    fs::remove_file(&b.path).unwrap();
+    status(&b, "unavailable");
+    std::os::unix::fs::symlink(&a.path, &b.path).unwrap();
+    status(&b, "unavailable");
+    let report = json_stdout(repo.arc(&repo.root).args([
+        "gates",
+        "compare",
+        &a.reference,
+        &b.reference,
+        "--base-checks",
+        &a.spec,
+        "--json",
+    ]));
+    assert_eq!(report["checks"]["head"]["status"], "not-supplied");
+}
+
+#[test]
+fn compare_checks_keeps_parent_gaps_and_explicit_interruptions() {
+    let repo = check_repo();
+    let a = record_checks(&repo, "baseline", check_manifest(Some(16)), 1);
+    let b = record_checks(&repo, "variant", check_manifest(Some(16)), 1);
+    let original: Value = serde_json::from_slice(&fs::read(&b.path).unwrap()).unwrap();
+    for phase in ["build", "setup", "lock", "timeout", "resource", "parser"] {
+        let mut data = original.clone();
+        data["interruption"] = json!({"phase":phase,"signal":9});
+        replace_checks(&repo, &b, &data);
+        let report = check_report(&repo, &a, &b);
+        assert_eq!(report["checks"]["head"]["interruption"]["phase"], phase);
+        assert_eq!(report["checks"]["head"]["interruption"]["signal"], 9);
+        assert_eq!(report["checks"]["pairs"][0]["outcome"], "unresolved");
+    }
+    for (field, value, reason) in [
+        ("scope", json!("other"), "scope-mismatch"),
+        ("workers", json!(1), "worker-mismatch"),
+        ("profile", json!("other"), "check-profile-mismatch"),
+        (
+            "runner",
+            json!(format!("sha256:{}", "a".repeat(64))),
+            "check-runner-mismatch",
+        ),
+    ] {
+        let mut data = original.clone();
+        data[field] = value;
+        replace_checks(&repo, &b, &data);
+        let report = check_report(&repo, &a, &b);
+        assert_eq!(report["checks"]["reasons"], json!([reason]));
+        assert_eq!(report["checks"]["pairs"][0]["outcome"], "unresolved");
+    }
+    replace_checks(&repo, &b, &original);
+    for side in [&a, &b] {
+        rewrite_event(
+            &repo,
+            side.reference.split_once(':').unwrap().0,
+            "verification-recorded",
+            |event| {
+                event.as_object_mut().unwrap().remove("environment");
+                event.as_object_mut().unwrap().remove("target_revision");
+            },
+        );
+    }
+    let report = check_report(&repo, &a, &b);
+    assert_eq!(
+        report["pairs"][0]["reasons"],
+        json!(["unverified-environment", "missing-target"])
+    );
+    assert_eq!(report["checks"]["reasons"], report["pairs"][0]["reasons"]);
+    assert_eq!(report["checks"]["pairs"][0]["outcome"], "unresolved");
+}
