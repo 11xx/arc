@@ -9,7 +9,8 @@
 //! read runs Git as it would without a listing.
 
 use super::{
-    batch_check, batch_check_raw, git, git_piped, read_commits, read_commits_raw, MergeOutcome,
+    batch_check, batch_check_raw, git, git_piped, read_commits_raw, read_listed_commits,
+    MergeOutcome,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -128,7 +129,7 @@ pub fn prefetch(cwd: &Path, wanted: &Wanted) {
         .flat_map(|(_, commits, _)| commits.iter().map(String::as_str))
         .collect();
     let listed: Vec<&str> = listed.into_iter().collect();
-    let read: HashMap<&str, super::RawCommit> = read_commits(cwd, &listed)
+    let read: HashMap<&str, super::RawCommit> = read_listed_commits(cwd, &listed)
         .map(|read| listed.iter().copied().zip(read).collect())
         .unwrap_or_default();
 
@@ -338,6 +339,26 @@ fn resolve_commits_with<'a>(
     no_replace_objects: bool,
 ) -> HashMap<String, String> {
     let names: Vec<String> = revisions.map(|rev| format!("{rev}^{{commit}}")).collect();
+    if !no_replace_objects
+        && !names.is_empty()
+        && names.iter().all(|name| {
+            !super::is_cwd_sensitive_spec(name.as_bytes()) && !name.contains(['\n', '\r', '\0'])
+        })
+    {
+        if let Some(resolved) = super::with_object_reader(cwd, |reader| {
+            let mut resolved = HashMap::new();
+            for name in &names {
+                if let super::ObjectInfo::Found { id, kind } = reader.info(name.as_bytes())? {
+                    if kind == "commit" {
+                        resolved.insert(name.strip_suffix("^{commit}")?.to_string(), id);
+                    }
+                }
+            }
+            Some(resolved)
+        }) {
+            return resolved;
+        }
+    }
     let checked = if no_replace_objects {
         batch_check_raw(cwd, names.iter().map(String::as_str))
     } else {

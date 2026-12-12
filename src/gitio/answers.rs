@@ -312,7 +312,11 @@ pub(crate) fn command_scope(command: &Command) -> Option<WriteScope> {
         .or_else(|| std::env::current_dir().ok());
     let hook = cwd.as_deref().is_some_and(|cwd| {
         text(cwd, &["hooks_directory"], true, || {
-            super::git_path(cwd, "hooks").map(|path| path.to_string_lossy().into_owned())
+            let path = match super::checkout_paths(cwd) {
+                Some(paths) => paths.hooks,
+                None => super::git_path(cwd, "hooks")?,
+            };
+            Ok(path.to_string_lossy().into_owned())
         })
         .is_ok_and(|hooks| {
             use std::os::unix::fs::PermissionsExt;
@@ -385,6 +389,145 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    /// A project command can replace a full commit, move the checkout and
+    /// change which hooks may run. Neither visible authors nor ancestry
+    /// survive that boundary. Raw identities must ignore replacements.
+    #[test]
+    fn project_changes_refresh_walks_authors_and_hook_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_directory, root) = fixture();
+        let base = head(&root).unwrap();
+        commit(&root, "original");
+        let tip = head(&root).unwrap();
+        let other = gitio::git(
+            &root,
+            &[
+                "-c",
+                "user.name=Other",
+                "-c",
+                "user.email=other@arc-fixture.dev",
+                "commit-tree",
+                "HEAD^{tree}",
+                "-m",
+                "other",
+            ],
+        )
+        .unwrap();
+        let replacement = gitio::git(
+            &root,
+            &[
+                "-c",
+                "user.name=Other",
+                "-c",
+                "user.email=other@arc-fixture.dev",
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                &other,
+                "-m",
+                "replacement",
+            ],
+        )
+        .unwrap();
+        let hooks = root.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("reference-transaction");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        gitio::git(&root, &["config", "core.hooksPath", "hooks"]).unwrap();
+        assert_eq!(gitio::merge_base(&root, &base, &tip).unwrap(), base);
+        assert_eq!(
+            gitio::range_messages(&root, &base, &tip).unwrap()[0].1,
+            b"original\n"
+        );
+        assert_eq!(
+            gitio::commit_identity(&root, &tip).unwrap().author_name,
+            "Tester"
+        );
+        assert_eq!(head(&root).unwrap(), tip);
+        let result = crate::child_command::command("sh")
+            .current_dir(&root)
+            .args(["-ec", r#"git replace "$1" "$2"; git checkout --detach "$3"; chmod +x hooks/reference-transaction; exit 7"#, "sh", &tip, &replacement, &base])
+            .counted_output().unwrap();
+        assert_eq!(result.status.code(), Some(7));
+        assert_eq!(head(&root).unwrap(), base);
+        assert!(gitio::merge_base(&root, &base, &tip).is_err());
+        assert_eq!(gitio::range_messages(&root, &base, &tip).unwrap().len(), 2);
+        assert_eq!(
+            gitio::commit_identity(&root, &tip).unwrap().author_name,
+            "Other"
+        );
+        assert_eq!(
+            gitio::read_commits_raw(&root, &[&tip]).unwrap()[0]
+                .author
+                .name,
+            "Tester"
+        );
+        assert!(gitio::update_ref(&root, "refs/arc/check", &base).is_err());
+        std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+        gitio::update_ref(&root, "refs/arc/check", &base).unwrap();
+    }
+
+    /// Git chooses one of two incomparable best merge bases. A target range
+    /// omits both, while a range from the selected base must include the other.
+    #[test]
+    fn trailer_walk_preserves_git_base_selection_and_missing_objects() {
+        let (_directory, root) = fixture();
+        let base = head(&root).unwrap();
+        let make = |name: &str, parents: &[&str]| {
+            let mut args = vec![
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=tester@arc-fixture.dev",
+                "commit-tree",
+                "HEAD^{tree}",
+                "-m",
+                name,
+            ];
+            for parent in parents {
+                args.extend(["-p", parent]);
+            }
+            gitio::git(&root, &args).unwrap()
+        };
+        let a = make("a", &[&base]);
+        let b = make("b", &[&base]);
+        let left = make("left", &[&a, &b]);
+        let right = make("right", &[&b, &a]);
+        let selected = gitio::git(&root, &["merge-base", &left, &right]).unwrap();
+        assert_eq!(gitio::merge_base(&root, &left, &right).unwrap(), selected);
+        assert_eq!(
+            gitio::range_messages(&root, &left, &right).unwrap().len(),
+            1
+        );
+        let messages = gitio::range_messages(&root, &selected, &right).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(&messages[0].0, if selected == a { &b } else { &a });
+        assert_eq!(
+            crate::integration::ancestry(&root, &left, &right).unwrap(),
+            (false, false)
+        );
+        let path = root
+            .join(".git/objects")
+            .join(&right[..2])
+            .join(&right[2..]);
+        let object = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(gitio::fresh_read(|| gitio::merge_base(&root, &left, &right)).is_err());
+        assert!(gitio::range_messages(&root, &left, &right).is_err());
+        std::fs::write(path, object).unwrap();
+        assert_eq!(gitio::merge_base(&root, &left, &right).unwrap(), selected);
+
+        // Resolving the first parent alone does not detect a damaged merge.
+        let sibling = root.join(".git/objects").join(&b[..2]).join(&b[2..]);
+        std::fs::remove_file(sibling).unwrap();
+        assert_eq!(
+            gitio::fresh_read(|| rev_parse(&root, &format!("{left}^1"))).unwrap(),
+            a
+        );
+        assert!(gitio::git(&root, &["merge-base", &a, &left]).is_err());
+        assert!(gitio::merge_base(&root, &a, &left).is_err());
     }
 
     /// Claim: aliases share the invoking checkout's answers, while a nested

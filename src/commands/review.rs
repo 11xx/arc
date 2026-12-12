@@ -831,7 +831,14 @@ pub(super) fn snapshot_holding(
                         && p.thread == thread))
         })
         .map(|p| p.id.clone());
-    let identity = gitio::commit_identity(&ctx.cwd, &head)?;
+    let combined = unchanged_patchset
+        .is_none()
+        .then(|| gitio::single_commit_snapshot(&ctx.cwd, &base_rev, &head))
+        .flatten();
+    let (identity, tip_footprint) = match combined {
+        Some((identity, footprint)) => (identity, Some(footprint)),
+        None => (gitio::commit_identity(&ctx.cwd, &head)?, None),
+    };
     let now = chrono::Utc::now();
     let snapshot_claim = st
         .claim
@@ -917,7 +924,7 @@ pub(super) fn snapshot_holding(
         })
         .map(|previous| previous.id.clone());
     let footprint = if unchanged_patchset.is_none() {
-        gitio::patchset_footprint(&ctx.cwd, &base_rev, &head).ok()
+        tip_footprint.or_else(|| gitio::patchset_footprint(&ctx.cwd, &base_rev, &head).ok())
     } else {
         None
     };

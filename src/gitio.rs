@@ -271,9 +271,76 @@ fn join_before_deadline<T>(
         .with_context(|| format!("git probe timed out waiting for {name}"))
 }
 
+/// Absolute paths reported together by Git for one checkout. Bare repositories,
+/// unusual path framing and older Git versions use individual queries instead.
+struct CheckoutPaths {
+    common: PathBuf,
+    admin: PathBuf,
+    top: PathBuf,
+    hooks: PathBuf,
+}
+
+fn checkout_paths(cwd: &Path) -> Option<CheckoutPaths> {
+    let paths = answers::text(cwd, &["checkout_paths"], true, || {
+        // Administrative directories and bare repositories need no worktree.
+        if answers::repository(cwd).is_some_and(|repo| repo.directory == repo.admin) {
+            bail!("administrative directory");
+        }
+        let bytes = git_bytes(
+            cwd,
+            &[
+                "rev-parse",
+                "--git-common-dir",
+                "--absolute-git-dir",
+                "--show-toplevel",
+                "--path-format=absolute",
+                "--git-path",
+                "hooks",
+            ],
+        )?;
+        let output = std::str::from_utf8(&bytes)?;
+        let mut fields = output.split_terminator('\n');
+        let common = fields.next().context("missing common directory")?;
+        let admin = fields.next().context("missing administrative directory")?;
+        let top = fields.next().context("missing checkout")?;
+        let hooks = fields.next().context("missing hooks directory")?;
+        if fields.next().is_some()
+            || !output.ends_with('\n')
+            || output.contains('\0')
+            || common.is_empty()
+            || [admin, top, hooks]
+                .iter()
+                .any(|path| !Path::new(path).is_absolute())
+            || [common, admin, top, hooks]
+                .iter()
+                .any(|path| path.trim_end() != *path)
+        {
+            bail!("ambiguous checkout paths");
+        }
+        // Git can spell the common directory relative to the query directory.
+        // Resolve it before sharing the answer with a sibling subdirectory.
+        let common = cwd.join(common).canonicalize()?;
+        Ok(format!(
+            "{}\0{admin}\0{top}\0{hooks}",
+            common.to_str().context("non-UTF8 common directory")?
+        ))
+    })
+    .ok()?;
+    let mut fields = paths.split('\0');
+    Some(CheckoutPaths {
+        common: fields.next()?.into(),
+        admin: fields.next()?.into(),
+        top: fields.next()?.into(),
+        hooks: fields.next()?.into(),
+    })
+}
+
 /// The common Git directory, retained through Git writes and refreshed after
 /// project commands. Canonical checkout and administrative paths scope the answer.
 pub fn common_dir(cwd: &Path) -> Result<PathBuf> {
+    if let Some(paths) = checkout_paths(cwd) {
+        return Ok(paths.common);
+    }
     let absolute = answers::text(cwd, &["common_dir"], true, || {
         let output = command_output(
             git_command()
@@ -332,6 +399,10 @@ struct WorktreeOwner {
 }
 
 pub fn worktree_admin_dir(checkout: &Path) -> Result<PathBuf> {
+    if let Some(paths) = checkout_paths(checkout) {
+        return fs::canonicalize(paths.admin)
+            .context("cannot resolve worktree administrative directory");
+    }
     std::fs::canonicalize(answers::text(
         checkout,
         &["worktree_admin_dir"],
@@ -409,6 +480,9 @@ pub fn worktree_owner_matches(checkout: &Path, change_id: &str, token: Option<&s
 }
 
 pub fn toplevel(cwd: &Path) -> Result<PathBuf> {
+    if let Some(paths) = checkout_paths(cwd) {
+        return Ok(paths.top);
+    }
     Ok(PathBuf::from(answers::text(
         cwd,
         &["toplevel"],
@@ -676,8 +750,55 @@ pub fn changed_paths(cwd: &Path, base: &str, head: &str) -> Result<Vec<String>> 
         .collect())
 }
 
+fn concrete_pair(a: &str, b: &str) -> bool {
+    a.len() == b.len() && is_full_object_id(a) && is_full_object_id(b)
+}
+
+/// Git must resolve the effective parent (including shallow boundaries),
+/// and the replacement-aware commit must name only that parent. A merge
+/// with an unreadable side parent can still resolve `^1`. Grafts can supply
+/// parents absent from the object, so leave those histories to Git's walk.
+fn sole_parent_is(cwd: &Path, base: &str, head: &str) -> bool {
+    if !concrete_pair(base, head) || std::env::var_os("GIT_GRAFT_FILE").is_some() {
+        return false;
+    }
+    let single = query_object_reader(cwd, false, |reader| {
+        let parent = reader.info(format!("{head}^1^0").as_bytes())?;
+        if !matches!(parent, ObjectInfo::Found { id, kind } if kind == "commit" && id == base) {
+            return Some(false);
+        }
+        let Object::Found { kind, bytes } = reader.contents(head.as_bytes())? else {
+            return Some(false);
+        };
+        Some(
+            kind == "commit"
+                && parse_commit_object(&bytes).is_ok_and(|commit| commit.parents == [base]),
+        )
+    });
+    single == Some(true)
+        && common_dir(cwd)
+            .is_ok_and(|dir| matches!(dir.join("info/grafts").try_exists(), Ok(false)))
+}
+
 pub fn merge_base(cwd: &Path, a: &str, b: &str) -> Result<String> {
-    git(cwd, &["merge-base", a, b])
+    let direct = || git(cwd, &["merge-base", a, b]);
+    if !concrete_pair(a, b) {
+        return direct();
+    }
+    answers::maybe_cached_text(cwd, &["merge_base", a, b], false, || {
+        let base = if sole_parent_is(cwd, a, b) {
+            a.to_owned()
+        } else {
+            direct()?
+        };
+        if !is_full_object_id(&base) {
+            bail!("invalid git merge-base response");
+        }
+        // Forty hex digits can be an abbreviation in a SHA-256 repository.
+        let concrete = base.len() == a.len();
+        Ok((Some(base), concrete))
+    })?
+    .context("git omitted merge base")
 }
 
 /// What merging one revision into another would produce, computed without a
@@ -1046,14 +1167,53 @@ pub fn range_messages(cwd: &Path, base: &str, head: &str) -> Result<Vec<(String,
     if let Some(messages) = listing::range_messages(cwd, base, head) {
         return Ok(messages);
     }
-    let commits = git(cwd, &["rev-list", "--reverse", &format!("{base}..{head}")])?;
+    // Even a concrete range can change with shallow boundaries or replacement
+    // refs. Its ordered walk belongs to this mutable observation only.
+    let walk = || git(cwd, &["rev-list", "--reverse", &format!("{base}..{head}")]);
+    let commits = if concrete_pair(base, head) {
+        answers::maybe_cached_text(cwd, &["message_walk", base, head], false, || {
+            let commits = walk()?;
+            if !commits.lines().all(is_full_object_id) {
+                bail!("invalid git rev-list response");
+            }
+            let concrete = commits
+                .lines()
+                .next()
+                .is_some_and(|id| id.len() == base.len());
+            Ok((Some(commits), concrete))
+        })?
+        .context("git omitted commit walk")?
+    } else {
+        walk()?
+    };
     let revisions: Vec<_> = commits.lines().collect();
-    let read = read_commits(cwd, &revisions)?;
+    let read = read_listed_commits(cwd, &revisions)?;
     Ok(revisions
         .into_iter()
         .zip(read)
         .map(|(revision, commit)| (revision.to_string(), commit.message))
         .collect())
+}
+
+/// Listing and trailer walks supply concrete commit IDs. Share their ordinary
+/// object stream, keeping raw identity reads and bounded commands separate.
+fn read_listed_commits(cwd: &Path, revisions: &[&str]) -> Result<Vec<RawCommit>> {
+    if !revisions.is_empty() && revisions.iter().all(|rev| is_full_object_id(rev)) {
+        if let Some(commits) = with_object_reader(cwd, |reader| {
+            revisions
+                .iter()
+                .map(|rev| match reader.contents(rev.as_bytes())? {
+                    Object::Found { kind, bytes } if kind == "commit" => {
+                        parse_commit_object(&bytes).ok()
+                    }
+                    _ => None,
+                })
+                .collect()
+        }) {
+            return Ok(commits);
+        }
+    }
+    read_commits(cwd, revisions)
 }
 
 /// Read one commit object whole.
@@ -3837,6 +3997,51 @@ pub fn commit_identity(cwd: &Path, rev: &str) -> Result<CommitIdentity> {
         cwd,
         &["show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", rev],
     )?;
+    parse_commit_identity(&out)
+}
+
+/// A single-parent tip's numstat is the entire patchset footprint exactly
+/// when Git names the chosen base as that parent. Keep Git's own identity
+/// rendering and decline the combined answer on any other framing or graph.
+pub(crate) fn single_commit_snapshot(
+    cwd: &Path,
+    base: &str,
+    head: &str,
+) -> Option<(CommitIdentity, crate::model::PatchsetFootprint)> {
+    if !sole_parent_is(cwd, base, head) {
+        return None;
+    }
+    let output = git_bytes(
+        cwd,
+        &[
+            "-c",
+            "diff.relative=false",
+            "show",
+            "-z",
+            "--numstat",
+            "--no-renames",
+            "--format=%P%x00%an%x00%ae%x00%cn%x00%ce",
+            head,
+        ],
+    )
+    .ok()?;
+    let mut fields = output.splitn(6, |byte| *byte == 0);
+    if fields.next()? != base.as_bytes() {
+        return None;
+    }
+    let stat = fields.nth(4)?;
+    let end = output.len() - stat.len() - 1;
+    let identity = String::from_utf8_lossy(&output[base.len() + 1..end]);
+    let identity = parse_commit_identity(identity.trim_end()).ok()?;
+    let stat = if stat.is_empty() {
+        stat
+    } else {
+        stat.strip_prefix(b"\n")?
+    };
+    Some((identity, parse_numstat_z(stat).ok()?))
+}
+
+fn parse_commit_identity(out: &str) -> Result<CommitIdentity> {
     let mut fields = out.split('\0');
     let identity = CommitIdentity {
         author_name: fields
@@ -4169,6 +4374,16 @@ fn with_object_reader<T>(
     cwd: &Path,
     query: impl FnOnce(&mut ObjectReader) -> Option<T>,
 ) -> Option<T> {
+    query_object_reader(cwd, true, query)
+}
+
+/// A speculative question can use an open stream without launching an
+/// extra process when its answer would still need an independent Git walk.
+fn query_object_reader<T>(
+    cwd: &Path,
+    start: bool,
+    query: impl FnOnce(&mut ObjectReader) -> Option<T>,
+) -> Option<T> {
     // Bounded reads use the runner that kills and reaps a timed-out process group.
     if COMMAND_DEADLINE.get().is_some() || !answers::reads_are_stable() {
         return None;
@@ -4181,6 +4396,7 @@ fn with_object_reader<T>(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match readers.get(&repository.admin) {
             Some(slot) => std::sync::Arc::clone(slot),
+            None if !start => return None,
             None => std::sync::Arc::clone(readers.entry(repository.admin).or_default()),
         }
     };
@@ -4190,7 +4406,7 @@ fn with_object_reader<T>(
     if state.retired || !answers::reads_are_stable() {
         return None;
     }
-    if state.reader.is_none() {
+    if start && state.reader.is_none() {
         state.reader = Some(ObjectReader::spawn(cwd)?);
     }
     let answer = query(state.reader.as_mut()?);
@@ -4515,6 +4731,109 @@ mod tests {
         )
         .unwrap();
         root
+    }
+
+    /// A linked SHA-256 worktree uses its own admin directory and hook path
+    /// from every subdirectory. Snapshot identities and statistics must match
+    /// separate Git reads, even for empty changes and binary or unusual paths.
+    #[test]
+    fn linked_checkout_paths_and_snapshot_match_independent_git_reads() {
+        // The object stream is deliberately unavailable during any concurrent
+        // write. Exercise the combined read in a harness with no other writers.
+        const CHILD: &str = "ARC_TEST_CHILD_LINKED_SNAPSHOT";
+        if !crate::harness_entry::in_child_mode(CHILD) {
+            let (switch, token) = crate::harness_entry::child_switch(CHILD);
+            let test = std::thread::current();
+            let output = crate::child_command::command(std::env::current_exe().unwrap())
+                .env(switch, token)
+                .args(["--exact", test.name().unwrap(), "--nocapture"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("main");
+        let linked = tmp.path().join("linked");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-b", "master", "--object-format=sha256"]).unwrap();
+        git(&root, &["config", "user.name", "Committer"]).unwrap();
+        git(
+            &root,
+            &["config", "user.email", "committer@arc-fixture.dev"],
+        )
+        .unwrap();
+        git(&root, &["config", "core.hooksPath", "custom-hooks"]).unwrap();
+        git(&root, &["commit", "--allow-empty", "-m", "root"]).unwrap();
+        let base = head(&root).unwrap();
+        add_worktree_new_branch(&root, &linked, "topic", &base).unwrap();
+        let sub = linked.join("nested");
+        fs::create_dir(&sub).unwrap();
+        let admin = PathBuf::from(git(&sub, &["rev-parse", "--absolute-git-dir"]).unwrap());
+        assert_eq!(common_dir(&sub).unwrap(), root.join(".git"));
+        assert_eq!(worktree_admin_dir(&linked).unwrap(), admin);
+        assert_eq!(toplevel(&sub).unwrap(), linked);
+        assert_eq!(
+            checkout_paths(&linked).unwrap().hooks,
+            linked.join("custom-hooks")
+        );
+        assert_eq!(common_dir(&admin).unwrap(), root.join(".git"));
+        assert_eq!(worktree_admin_dir(&root).unwrap(), root.join(".git"));
+        let mut parent = base.clone();
+        for empty in [false, true] {
+            if !empty {
+                fs::write(linked.join("binary"), b"a\0b").unwrap();
+                fs::write(sub.join("line\nbreak"), b"row\n").unwrap();
+                git(&linked, &["add", "."]).unwrap();
+            }
+            git(
+                &linked,
+                &[
+                    "commit",
+                    "--allow-empty",
+                    "--author=Writer <writer@arc-fixture.dev>",
+                    "-m",
+                    "tip",
+                ],
+            )
+            .unwrap();
+            let tip = head(&linked).unwrap();
+            assert_eq!(tip.len(), 64);
+            assert_eq!(
+                single_commit_snapshot(&sub, &parent, &tip).unwrap(),
+                (
+                    commit_identity(&sub, &tip).unwrap(),
+                    diff_footprint_between(&sub, &parent, &tip).unwrap()
+                )
+            );
+            if empty {
+                assert!(single_commit_snapshot(&sub, &base, &tip).is_none());
+            }
+            parent = tip;
+        }
+    }
+
+    /// A new observation must honor a new shallow boundary, even for the
+    /// same two immutable commit IDs. A missing parent cannot prove ancestry.
+    #[test]
+    fn fresh_walk_honors_shallow_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fixture(&tmp, &[]);
+        let base = head(&root).unwrap();
+        git(&root, &["commit", "--allow-empty", "-m", "tip"]).unwrap();
+        let tip = head(&root).unwrap();
+        assert_eq!(merge_base(&root, &base, &tip).unwrap(), base);
+        assert_eq!(range_messages(&root, &tip, &base).unwrap().len(), 0);
+        fs::write(root.join(".git/shallow"), format!("{tip}\n")).unwrap();
+        assert!(fresh_read(|| merge_base(&root, &base, &tip)).is_err());
+        assert_eq!(range_messages(&root, &tip, &base).unwrap().len(), 1);
+        assert!(single_commit_snapshot(&root, &base, &tip).is_none());
     }
 
     /// Claim: `ancestry` answers yes and no for held commits and reports a
