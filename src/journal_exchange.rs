@@ -383,6 +383,12 @@ fn validate_artifact(artifact: &BundledArtifact) -> Result<()> {
     let mut seen = BTreeSet::new();
     for raw in &artifact.events {
         let event: serde_json::Value = serde_json::from_str(raw.get())?;
+        if event.get("deployment").is_some() {
+            let typed: JournalEvent = serde_json::from_str(raw.get())?;
+            if !typed.known() || typed.deployment.is_none() {
+                bail!("invalid deployment evidence");
+            }
+        }
         if !event["event"].is_string() || !event["schema"].is_string() {
             bail!(
                 "journal bundle artifact {} carries an event without a kind or schema",
@@ -681,7 +687,7 @@ fn revision<'a>(
             event.check_withdrawal(block)?;
         }
         if event.evidence_payload_digest.is_some() {
-            event.check_relation_binding()?;
+            event.check_typed_binding()?;
             let original = recorded.context("missing evidence block digest")?;
             if digest == original {
                 event

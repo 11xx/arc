@@ -35,6 +35,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod attachments;
+pub(crate) mod deployment;
 pub(crate) mod guide_topics;
 pub(crate) mod milestone;
 mod page;
@@ -1163,6 +1164,10 @@ pub enum JournalCmd {
     Evidence {
         #[command(flatten)]
         link: Box<relations::Options>,
+        /// Declare applicability or record a witnessed deployment for one series item.
+        /// See `arc guide settlement` for JSON fields, identity and withdrawal rules.
+        #[arg(long, value_name = "JSON", conflicts_with = "relation")]
+        deployment: Option<String>,
         #[command(flatten)]
         source: SourceArgs,
         /// Artifact filename inside the journal dir (a name, not a path)
@@ -2487,6 +2492,7 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
         ),
         JournalCmd::Evidence {
             link,
+            deployment,
             source,
             filename,
             body_file,
@@ -2494,7 +2500,13 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             attach,
         } => evidence(
             ctx,
-            link.link()?,
+            (
+                link.link()?,
+                deployment
+                    .as_deref()
+                    .map(deployment::Submission::parse)
+                    .transpose()?,
+            ),
             &source,
             &filename,
             body_file.as_deref(),
@@ -3099,6 +3111,15 @@ fn locate_exchange_artifact(hot: &Path, file: &str) -> Result<&'static str> {
 /// that settled the work; both are followed so the bundle can stand alone.
 pub(crate) fn artifact_references(event: &JournalEvent) -> Result<Vec<ArtifactReference>> {
     let mut references = Vec::new();
+    if let Some(receipt) = &event.deployment {
+        references.extend(
+            receipt
+                .submission
+                .references()
+                .cloned()
+                .map(ArtifactReference::Local),
+        );
+    }
     if let Some(link) = &event.relation {
         link.validate()?;
         references.extend(link.local().cloned().map(ArtifactReference::Local));
@@ -3151,7 +3172,16 @@ impl JournalEvent {
             .flatten()
     }
 
-    pub(crate) fn check_relation_binding(&self) -> Result<()> {
+    fn typed_evidence(&self) -> bool {
+        self.relation.is_some() || self.deployment.is_some()
+    }
+
+    pub(crate) fn check_typed_binding(&self) -> Result<()> {
+        if let Some(receipt) = &self.deployment {
+            if self.evidence_payload_digest.as_ref() != Some(&receipt.payload_digest()?) {
+                bail!("evidence payload differs from its deployment");
+            }
+        }
         if let Some(link) = &self.relation {
             if self.evidence_payload_digest.as_ref() != Some(&link.payload_digest()?) {
                 bail!("evidence payload differs from its typed relation");
@@ -3193,7 +3223,9 @@ impl JournalEvent {
         let content = self
             .relation
             .as_ref()
-            .map_or(expected, |link| &link.content_digest);
+            .map(|link| &link.content_digest)
+            .or_else(|| self.deployment.as_ref().map(|r| &r.content_digest))
+            .unwrap_or(expected);
         if !heading.ends_with(&suffix)
             || evidence_payload_digest(title, body, &self.attachments)? != *content
         {
@@ -7074,6 +7106,10 @@ fn commit_body_and_event(
         let events = read_events_strict_in(dir)?.unwrap_or_default();
         link.check_write(ctx, dir, &events)?;
     }
+    if let Some(receipt) = &event.deployment {
+        let events = read_events_strict_in(dir)?.unwrap_or_default();
+        receipt.submission.check_write(dir, &events)?;
+    }
     if existing_body_digest.is_none() && path.exists() {
         bail!(
             "cannot create {} (an artifact with this second's timestamp already exists)",
@@ -8092,6 +8128,8 @@ struct SourceItemEvent {
     recorded_by: Option<RecordedIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     link: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment_receipt: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -8177,6 +8215,10 @@ fn source_report(
             file: event.file.clone(),
             source: source.clone(),
             evidence_id: event.evidence_id.clone(),
+            deployment_receipt: event
+                .deployment
+                .as_ref()
+                .map(|_| deployment::describe(event, &events)),
             link: event
                 .relation
                 .as_ref()
@@ -8274,6 +8316,8 @@ pub(crate) struct FiledItem {
     evidence: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     relations: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    deployments: Vec<serde_json::Value>,
     sources: Vec<ArtifactSource>,
 }
 
@@ -8525,6 +8569,11 @@ pub(crate) fn filed_report_in(
             untouched_days,
             changes: promotions,
             evidence,
+            deployments: related
+                .iter()
+                .filter(|e| e.file.as_deref() == Some(file) && e.deployment.is_some())
+                .map(|e| deployment::describe(e, related))
+                .collect(),
             relations: related
                 .iter()
                 .filter(|e| e.file.as_deref() == Some(file) && e.relation.is_some())
@@ -9051,7 +9100,7 @@ fn check_evidence_blocks(body: &str, events: &[JournalEvent], file: &str) -> Res
 /// activity time, and the writer.
 fn evidence(
     ctx: &Ctx,
-    mut relation: Option<relations::Link>,
+    (mut relation, submission): (Option<relations::Link>, Option<deployment::Submission>),
     declared: &SourceArgs,
     filename: &str,
     body_file: Option<&str>,
@@ -9103,12 +9152,22 @@ fn evidence(
     }
 
     let _transition = lock_journal_transition(&dir)?;
-    let recorded = if key.is_some() || relation.is_some() {
+    let typed = relation.is_some() || submission.is_some();
+    let recorded = if key.is_some() || typed {
         read_events_strict_in(&dir)?.unwrap_or_default()
     } else {
         read_events(&dir)?
     };
-    let payload = if let Some(link) = &mut relation {
+    let mut deployment = None;
+    let payload = if let Some(submission) = submission {
+        let receipt = deployment::Receipt {
+            submission,
+            content_digest: evidence_payload_digest(title.as_deref(), &body, &attachments)?,
+        };
+        let digest = receipt.payload_digest()?;
+        deployment = Some(Box::new(receipt));
+        Some(digest)
+    } else if let Some(link) = &mut relation {
         link.content_digest = evidence_payload_digest(title.as_deref(), &body, &attachments)?;
         Some(link.payload_digest()?)
     } else if key.is_some() {
@@ -9141,7 +9200,7 @@ fn evidence(
             return Ok(0);
         }
     }
-    if relation.is_some() {
+    if typed {
         check_evidence_keys(&recorded)?;
     }
     let (_, path, topic, _kind) = open_artifact(ctx, filename)?;
@@ -9180,7 +9239,8 @@ fn evidence(
     event.item_key = item_key;
     event.evidence_payload_digest = payload;
     event.relation = relation;
-    if event.source.is_some() || event.relation.is_some() {
+    event.deployment = deployment;
+    if event.source.is_some() || typed {
         let mut contents =
             std::io::read_to_string(workbench::open_journal_file(&dir, false, filename)?)?;
         let basis = crate::journal_exchange::body_digest(&contents);
@@ -9190,9 +9250,9 @@ fn evidence(
             event.digest = Some(crate::journal_exchange::body_digest(&block));
             if event.relation.is_some() {
                 event.relation_scope = Some(crate::journal_exchange::body_digest(&contents));
-                if !event.known() {
-                    bail!("typed evidence requires a declared actor or harness and session");
-                }
+            }
+            if typed && !event.known() {
+                bail!("typed evidence requires a declared actor or harness and session and valid metadata at or before recording");
             }
             let mut events = recorded;
             events.push(event.clone());
@@ -9222,7 +9282,7 @@ fn evidence(
             att.bytes.len()
         );
     }
-    if event.item_key.is_some() || event.relation.is_some() {
+    if event.item_key.is_some() || typed {
         println!("recorded: {filename} [open] {evidence_id}");
     } else {
         println!("{}", path.display());
@@ -10773,7 +10833,7 @@ fn retract(ctx: &Ctx, filename: &str, target: &str, body_file: &str) -> Result<i
     event.note = Some(body.trim().to_string());
     if events
         .iter()
-        .any(|e| e.file == event.file && e.evidence_id == event.target && e.relation.is_some())
+        .any(|e| e.file == event.file && e.evidence_id == event.target && e.typed_evidence())
     {
         if !relations::attributable(&event) {
             bail!("withdrawing typed evidence requires a declared actor or harness and session");
@@ -12377,13 +12437,15 @@ pub(crate) struct JournalEvent {
     position_id: Option<String>,
     /// Stable ID of an `evidence` event and the block its heading carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    evidence_id: Option<String>,
+    pub(crate) evidence_id: Option<String>,
     /// Digest of the submitted evidence, independent of the target and writer.
     /// The separate block digest binds the exact published heading and text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) evidence_payload_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relation: Option<relations::Link>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) deployment: Option<Box<deployment::Receipt>>,
     /// Digest of the source including this block, for scope comparisons only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relation_scope: Option<String>,
@@ -12920,6 +12982,7 @@ impl JournalEvent {
             evidence_id: None,
             evidence_payload_digest: None,
             relation: None,
+            deployment: None,
             relation_scope: None,
             stance: None,
             reference: None,
@@ -13076,10 +13139,19 @@ impl JournalEvent {
                     self.event != "evidence"
                         || !valid_digest(payload)
                         || !self.digest.as_deref().is_some_and(valid_digest)
-                        || (self.relation.is_none() && self.item_key.is_none())
+                        || (!self.typed_evidence() && self.item_key.is_none())
                         || self.item_key.as_deref().is_some_and(|s| !valid_item_key(s))
                 })
         {
+            return false;
+        }
+        if self.deployment.as_ref().is_some_and(|d| {
+            self.relation.is_some()
+                || self.evidence_payload_digest.is_none()
+                || !relations::attributable(self)
+                || !d.valid(self)
+                || self.check_typed_binding().is_err()
+        }) {
             return false;
         }
         if self.relation.is_some() != self.relation_scope.is_some()
@@ -19104,6 +19176,9 @@ fn structured_entries(
             "retracted": id.is_some_and(|id| amendments.is_retracted(id)),
         });
         if kind == "evidence" {
+            if let Some(event) = event.filter(|e| e.deployment.is_some()) {
+                value["deployment_receipt"] = deployment::describe(event, events);
+            }
             if let Some(event) = event.filter(|e| e.relation.is_some()) {
                 value["link"] = relations::describe(event, events);
             }

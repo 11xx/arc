@@ -840,3 +840,90 @@ fn redacted_typed_evidence_still_verifies_the_submitted_relation() {
         .failure();
     assert_eq!(before, inventory(&dir, &[&file, &target]));
 }
+
+/// Retry identity covers the typed target and observed facts. A version,
+/// a path, a malformed build or a reference to a different item cannot
+/// establish measured identity.
+#[test]
+fn deployment_binds_submission_without_changing_plain_or_relation_receipts() {
+    use serde_json::json;
+    let repo = Repo::new();
+    let (dir, file) = journal_artifact(&repo, "installation", "note", "# Notes\n");
+    let series = stdout(repo.arc(&repo.root).args([
+        "progress", "start", "app", "--title", "App", "--item", "One", "--item", "Two",
+    ]));
+    let series = series.lines().next().unwrap();
+    let digest = json!({"digest":format!("sha256:{}","a".repeat(64))});
+    let data = json!({"series":series,"item":"i1","deliverable":"app","destination":"client","at":"2026-01-01T00:00:00Z","observer":"observer","basis":"receipt",
+        "fact":{"required":{"expected":digest,"restart":false}}});
+    let submit = |key: &str, fields: &serde_json::Value| {
+        let mut request = evidence_request(&repo, &file, key, "same text");
+        request.args(["--deployment", &fields.to_string()]);
+        request
+    };
+    let written = stdout(&mut submit("intent", &data));
+    let id = written.split_whitespace().last().unwrap();
+    let mut observed = data.clone();
+    observed["fact"] = json!({"observed":{"file":file,"requirement":id,"outcome":"measured","resolved":"client","installed":digest}});
+    let receipt = stdout(&mut submit("result", &observed));
+    let receipt_id = receipt.split_whitespace().last().unwrap();
+    let held = inventory(&dir, &[&file, series]);
+    assert!(stdout(submit("result", &observed).env("ARC_ACTOR", "Other")).contains(receipt_id));
+    let mut other = observed.clone();
+    other["fact"]["observed"]["resolved"] = "other".into();
+    submit("result", &other)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("conflicting evidence payload"));
+    let mut changed = data.clone();
+    changed["destination"] = "other".into();
+    submit("intent", &changed)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("conflicting evidence payload"));
+    evidence_request(&repo, &file, "result", "same text")
+        .assert()
+        .failure();
+    submit("invalid", &data)
+        .args(["--relation", "supports", "--reason", "test"])
+        .assert()
+        .failure();
+    for (field, value) in [
+        ("observer", json!("/private/host")),
+        ("basis", json!("")),
+        ("item", json!("i2")),
+        ("at", json!("2999-01-01T00:00:00Z")),
+        ("extra", json!("untyped")),
+        (
+            "fact",
+            json!({"required":{"expected":{"version":"1"},"restart":false}}),
+        ),
+        (
+            "fact",
+            json!({"required":{"expected":{"git":{"repository":"app","revision":"a".repeat(40),"tree":"b".repeat(40),"clean":false}},"restart":true}}),
+        ),
+        (
+            "fact",
+            json!({"observed":{"file":file,"requirement":id,"outcome":"measured"}}),
+        ),
+    ] {
+        let mut invalid = observed.clone();
+        invalid[field] = value;
+        submit("invalid", &invalid).assert().failure();
+    }
+    assert_eq!(held, inventory(&dir, &[&file, series]));
+    let show = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", receipt_id, "--json"]),
+    );
+    assert_eq!(show["entry"]["deployment_receipt"]["deployment"], observed);
+    let events = journal_event_log(&dir);
+    let saved = events.last().unwrap();
+    assert!(saved["relation"].is_null());
+    assert_ne!(
+        saved["evidence_payload_digest"],
+        saved["deployment"]["content_digest"]
+    );
+    assert_eq!(saved["deployment"]["submission"], observed);
+    assert!(saved["source"].is_object());
+}

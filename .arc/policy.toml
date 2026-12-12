@@ -269,6 +269,7 @@ paths = [
   "src/journal.rs",
   # Validates typed references before a journal transaction is published.
   "src/journal/relations.rs",
+  "src/journal/deployment.rs",
   "src/journal/reattribute.rs",
   # Bundle import writes foreign artifact bodies and events into the journal.
   "src/journal_exchange.rs",
@@ -396,6 +397,7 @@ acknowledged_safe = [
   "src/commands/coordinate/view.rs",
   "src/commands/progress/reader.rs",
   "src/commands/progress/settlement.rs",
+  "src/commands/progress/settlement/deployment.rs",
   "src/commands/progress/view.rs",
   "src/commands/milestone/matrix.rs",
   "src/commands/milestone/view.rs",

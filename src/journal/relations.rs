@@ -253,8 +253,10 @@ pub(super) fn check_identities<'a>(events: impl Iterator<Item = &'a JournalEvent
     let mut linked = HashSet::new();
     let mut withdrawals = Vec::new();
     for event in events {
-        if let Some(link) = &event.relation {
+        if event.typed_evidence() {
             linked.insert((&event.file, &event.evidence_id));
+        }
+        if let Some(link) = &event.relation {
             if let (Some(file), Some(id)) = (&link.file, &link.entry) {
                 cited.push((file, id));
             }
@@ -290,11 +292,12 @@ pub(crate) fn validate_bundle(
     artifacts: &[crate::journal_exchange::BundledArtifact],
     events: &[JournalEvent],
 ) -> Result<()> {
-    if !events.iter().any(|e| e.relation.is_some()) {
+    if !events.iter().any(JournalEvent::typed_evidence) {
         return Ok(());
     }
     check_evidence_keys(events)?;
     check_identities(events.iter())?;
+    deployment::check_scopes(events)?;
     let bodies: HashMap<_, _> = artifacts
         .iter()
         .map(|artifact| (&artifact.file, &artifact.body))
@@ -311,7 +314,9 @@ pub(crate) fn validate_bundle(
 }
 
 pub(super) fn inspect(dir: &Path, events: &[JournalEvent], problems: &mut Vec<DoctorFinding>) {
-    if let Err(error) = check_identities(events.iter()) {
+    if let Err(error) =
+        check_identities(events.iter()).and_then(|_| deployment::check_scopes(events))
+    {
         problems.push(DoctorFinding {
             code: "invalid-evidence-reference",
             detail: error.to_string(),

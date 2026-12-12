@@ -5291,3 +5291,308 @@ fn settlement_separates_shipped_source_from_landing_and_later_receipts() {
     assert!(gone["changes"][0]["integration"]["reachable"].is_null());
     assert_eq!(gone["changes"][0]["gate_basis"], shared["gate_basis"]);
 }
+
+fn deployment(repo: &Repo, root: &Path, file: &str, data: serde_json::Value) -> String {
+    stdout(
+        repo.arc(root)
+            .args([
+                "journal",
+                "evidence",
+                file,
+                "--deployment",
+                &data.to_string(),
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("private installation notes"),
+    )
+    .split_whitespace()
+    .last()
+    .unwrap()
+    .to_owned()
+}
+
+/// A clean executable and a running instance identify separate builds.
+/// The observer's time orders evidence even when publication order differs.
+#[test]
+fn deployment_distinguishes_installed_running_and_withdrawn_builds() {
+    use serde_json::json;
+    let repo = Repo::new();
+    let root = &repo.root;
+    let file = start(&repo, root, "runtime", &["Release", "Another"]);
+    let read = || {
+        json_stdout(
+            repo.arc(root)
+                .args(["progress", &file, "--settlement", "--json"]),
+        )
+    };
+    let target = || read()["deployments"][0].clone();
+    assert_eq!(read()["items"][0]["deployment_applicability"], "unknown");
+    let build = |revision: &str| json!({"git":{"repository":"app","revision":revision.repeat(40),"tree":"b".repeat(40),"clean":true}});
+    let a = build("a");
+    let b = build("b");
+    let record = |second: u8, fact| {
+        deployment(
+            &repo,
+            root,
+            &file,
+            json!({
+                "series":file,"item":"i1","deliverable":"app","destination":"worker","observer":"tester","basis":"v1",
+                "at":format!("2026-01-01T00:00:{second:02}Z"),"fact":fact
+            }),
+        )
+    };
+    let require = |second, expected, restart| {
+        record(
+            second,
+            json!({"required":{"expected":expected,"restart":restart}}),
+        )
+    };
+    let first = require(1, &a, true);
+    assert_eq!(target()["status"], "missing");
+    let measured = |id: &str, installed: &serde_json::Value| json!({"file":file,"requirement":id,"outcome":"measured","resolved":"worker","installed":installed});
+    let mut evidence = measured(&first, &a);
+    record(2, json!({"observed":evidence}));
+    assert_eq!(target()["status"], "missing-instance");
+    evidence["running"] = json!({"instance":"old","build":b});
+    record(3, json!({"observed":evidence}));
+    assert_eq!(target()["status"], "stale-instance");
+    evidence["running"] = json!({"instance":"new","build":a});
+    let restarted = record(5, json!({"observed":evidence}));
+    record(4, json!({"observed":measured(&first,&a)}));
+    let good = target();
+    assert_eq!(good["status"], "observed");
+    assert_eq!(good["observation"], restarted);
+    assert_eq!(good["history"][3]["superseded"], true);
+    assert_eq!(good["history"][4]["superseded"], false);
+    assert_eq!(
+        good["history"][4]["deployment"]["at"],
+        "2026-01-01T00:00:05Z"
+    );
+    assert_eq!(target(), good);
+    assert_eq!(read()["items"][1]["deployment_applicability"], "unknown");
+    assert!(!read().to_string().contains("private installation notes"));
+    let withdraw = |id: &str| {
+        stdout(
+            repo.arc(root)
+                .args([
+                    "journal",
+                    "retract",
+                    &file,
+                    "--target",
+                    id,
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("private reason"),
+        )
+    };
+    withdraw(&restarted);
+    assert_eq!(target()["status"], "observation-withdrawn");
+    record(6, json!({"observed":evidence}));
+    let next = require(7, &b, false);
+    assert_eq!(target()["status"], "outdated");
+    record(8, json!({"observed":measured(&next,&a)}));
+    assert_eq!(target()["status"], "different-installation");
+    let mut measurement = measured(&next, &b);
+    measurement["installed"]["git"]["clean"] = false.into();
+    record(9, json!({"observed":measurement}));
+    assert_eq!(target()["status"], "dirty-installation");
+    record(10, json!({"observed":measured(&next,&b)}));
+    assert_eq!(target()["status"], "observed");
+    let rollback = record(
+        11,
+        json!({"observed":{"file":file,"requirement":next,"outcome":"rolled-back"}}),
+    );
+    assert_eq!(target()["status"], "rolled-back");
+    withdraw(&rollback);
+    assert_eq!(target()["status"], "observation-withdrawn");
+    for (second, outcome, expected) in [
+        (12, "reported", "self-reported"),
+        (13, "unavailable", "unavailable"),
+        (14, "unverifiable", "unverifiable"),
+    ] {
+        record(
+            second,
+            json!({"observed":{"file":file,"requirement":next,"outcome":outcome}}),
+        );
+        assert_eq!(target()["status"], expected);
+    }
+    record(14, json!({"observed":measured(&next,&b)}));
+    assert_eq!(target()["status"], "ambiguous-observation-order");
+    assert!(target()["observation"].is_null());
+    let exemption = record(15, json!("not-applicable"));
+    assert_eq!(target()["status"], "not-applicable");
+    withdraw(&exemption);
+    assert_eq!(target()["status"], "declaration-withdrawn");
+    require(15, &a, true);
+    assert!(target()["declaration"].is_null());
+    assert_eq!(target()["status"], "conflicting-declarations");
+    let plain = progress(&repo, root, &[&file, "--settlement", "--plain"]);
+    assert!(plain.contains("conflicting-declarations") && plain.contains(&restarted));
+    assert!(!plain.contains("private"));
+}
+
+/// Only the selected partner's current measured observation can underpin a
+/// compatibility witness. A single-series read cannot follow an implicit peer.
+#[test]
+fn deployment_couples_exact_observations_across_selected_projects() {
+    use serde_json::json;
+    let repo = Repo::new();
+    let other = sibling_project(&repo, "peer");
+    let local = start(&repo, &repo.root, "core", &["Host"]);
+    let remote = start(&repo, &other, "extra", &["Extension"]);
+    let arc = |args: &[&str]| stdout(repo.arc(&repo.root).args(args));
+    let ms = arc(&["milestone", "start", "release", "--title", "Release"]);
+    for track in [&local, &format!("peer::{remote}")] {
+        arc(&["milestone", "track", "add", ms.trim(), track]);
+    }
+    let digest = json!({"digest":format!("sha256:{}","a".repeat(64))});
+    let record = |root: &Path, series: &str, second, fact| {
+        deployment(
+            &repo,
+            root,
+            series,
+            json!({
+                "series":series,"item":"i1","deliverable":"pair","destination":"test","observer":"observer","basis":"log",
+                "at":format!("2026-01-01T00:00:{second:02}Z"),"fact":fact
+            }),
+        )
+    };
+    let partner = record(
+        &other,
+        &remote,
+        1,
+        json!({"required":{"expected":digest,"restart":false}}),
+    );
+    let intent = record(
+        &repo.root,
+        &local,
+        1,
+        json!({"required":{"expected":digest,"restart":false,"partner":partner}}),
+    );
+    let measure = |file: &str, id: &str| json!({"file":file,"requirement":id,"outcome":"measured","resolved":"test","installed":digest});
+    let remote_fact = json!({"observed":measure(&remote,&partner)});
+    let peer = record(&other, &remote, 2, remote_fact.clone());
+    let mut host = measure(&local, &intent);
+    record(&repo.root, &local, 3, json!({"observed":host}));
+    let read = || {
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["milestone", ms.trim(), "--settlement", "--json"]),
+        )
+    };
+    assert_eq!(
+        read()["deployments"][0]["compatibility"],
+        "missing-compatibility"
+    );
+    host["compatibility"] = json!({"observation":peer,"witness":"transition-1"});
+    record(&repo.root, &local, 4, json!({"observed":host}));
+    let doc = read();
+    assert_eq!(doc["deployments"][0]["compatibility"], "witnessed");
+    assert_eq!(doc["deployments"][1]["status"], "observed");
+    assert_eq!(doc["partial"], false);
+    let single =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["series", &local, "--settlement", "--json"]),
+        );
+    assert_eq!(
+        single["deployments"][0]["compatibility"],
+        "partner-unavailable"
+    );
+    record(&other, &remote, 5, remote_fact);
+    assert_eq!(
+        read()["deployments"][0]["compatibility"],
+        "outdated-compatibility"
+    );
+    let path = journal_dir(&repo, &other).join(&remote);
+    let body = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        body.replace("private installation notes", "other text"),
+    )
+    .unwrap();
+    assert_eq!(read()["deployments"][1]["status"], "unverifiable");
+    assert_eq!(
+        read()["deployments"][0]["compatibility"],
+        "unconfirmed-pair"
+    );
+}
+
+/// A cited after-integration result is supporting evidence only for the exact
+/// linked revision and tree. It cannot replace the runtime observation.
+#[test]
+fn deployment_checks_the_cited_after_integration_receipt() {
+    use serde_json::json;
+    let repo = Repo::new();
+    let root = &repo.root;
+    let series = start(&repo, root, "shipped", &["CLI"]);
+    let arc = |args: &[&str]| stdout(repo.arc(root).args(args));
+    let id = opened_change_id(&arc(&[
+        "begin",
+        "command",
+        "--no-worktree",
+        "--item",
+        "shipped:i1",
+    ]));
+    repo.commit(root, "marker", "ok", "feat: command");
+    arc(&["snapshot", &id]);
+    git(root, &["update-ref", "refs/heads/master", "HEAD"]);
+    arc(&["close", &id, "--assert-integrated", "HEAD"]);
+    let tip = repo.head(root);
+    for (result, code) in [("pass", 0), ("fail", 1)] {
+        repo.arc(root)
+            .args([
+                "verify",
+                &id,
+                "--attest",
+                "--after-integration",
+                "--command",
+                "test -f marker",
+                "--result",
+                result,
+                "--tested-revision",
+                &tip,
+                "--execution-host",
+                "ci",
+                "--runner",
+                "fixture",
+            ])
+            .assert()
+            .code(code);
+    }
+    let read = || {
+        json_stdout(
+            repo.arc(root)
+                .args(["progress", &series, "--settlement", "--json"]),
+        )
+    };
+    let before = read();
+    let change = &before["changes"][0];
+    let receipts = &change["after_integration"];
+    let build = json!({"git":{"repository":change["repository"],"revision":tip,"tree":receipts[0]["tree"],"clean":true}});
+    let record = |second, fact| {
+        deployment(
+            &repo,
+            root,
+            &series,
+            json!({
+                "series":series,"item":"i1","deliverable":"cli","destination":"tool","at":format!("2026-01-01T00:00:{second:02}Z"),"observer":"tester","basis":"log","fact":fact
+            }),
+        )
+    };
+    let requirement = record(1, json!({"required":{"expected":build,"restart":false}}));
+    assert_eq!(read()["deployments"][0]["status"], "missing");
+    for (second, receipt, expected) in [
+        (2, &receipts[1], "unverifiable-receipt"),
+        (3, &receipts[0], "observed"),
+    ] {
+        record(
+            second,
+            json!({"observed":{"file":series,"requirement":requirement,"outcome":"measured","resolved":"tool","installed":build,"after_integration":receipt["event_id"]}}),
+        );
+        assert_eq!(read()["deployments"][0]["status"], expected);
+    }
+    assert_eq!(read()["changes"], before["changes"]);
+}

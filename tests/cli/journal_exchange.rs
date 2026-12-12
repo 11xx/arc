@@ -2452,3 +2452,123 @@ fn typed_evidence_exchange_carries_the_withdrawn_basis_and_residual() {
             .success();
     }
 }
+
+/// A consumed observation and its requirement travel with their series.
+/// Metadata tampering and missing scope must fail before import. A later
+/// cold withdrawal survives repeated exchange and a replay of the old bundle.
+#[test]
+fn deployment_exchange_preserves_scope_and_cold_withdrawal() {
+    use serde_json::json;
+    let a = Repo::new();
+    let b = Repo::new();
+    pair(&a, &b, "alpha", "beta");
+    let series = stdout(a.arc(&a.root).args([
+        "progress", "start", "runtime", "--title", "Runtime", "--item", "Ship",
+    ]));
+    let series = series.lines().next().unwrap();
+    let intent = write_artifact(&a, "intent", "plan", "# Scope\n");
+    let source = write_artifact(&a, "result", "note", "# Result\n");
+    let digest = json!({"digest":format!("sha256:{}","a".repeat(64))});
+    let evidence = |file: &str, second, fact| {
+        let data = json!({"series":series,"item":"i1","deliverable":"app","destination":"local","observer":"observer","basis":"log","at":format!("2026-01-01T00:00:{second:02}Z"),"fact":fact});
+        stdout(
+            a.arc(&a.root)
+                .args([
+                    "journal",
+                    "append",
+                    file,
+                    "--deployment",
+                    &data.to_string(),
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("observed"),
+        )
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .to_string()
+    };
+    let requirement = evidence(
+        &intent,
+        1,
+        json!({"required":{"expected":digest,"restart":false}}),
+    );
+    let observed = evidence(
+        &source,
+        2,
+        json!({"observed":{"file":intent,"requirement":requirement,"outcome":"measured","resolved":"local","installed":digest}}),
+    );
+    stdout(a.arc(&a.root).args(["journal", "consume", &source]));
+    stdout(a.arc(&a.root).args(["journal", "archive", &source]));
+    let before = bundle_file(&a, "first");
+    export(&a, &[&source], &before);
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(&before).unwrap()).unwrap();
+    assert_eq!(raw["artifacts"].as_array().unwrap().len(), 3);
+    for case in ["series", "intent", "target", "outcome", "time", "observer"] {
+        let mut bad = raw.clone();
+        let artifacts = bad["artifacts"].as_array_mut().unwrap();
+        match case {
+            "series" => artifacts.retain(|a| a["file"] != series),
+            "intent" => artifacts.retain(|a| a["file"] != intent),
+            _ => {
+                let entry = artifacts.iter_mut().find(|a| a["file"] == source).unwrap();
+                let event = &mut entry["events"][1];
+                let data = &mut event["deployment"]["submission"];
+                match case {
+                    "target" => data["destination"] = "other".into(),
+                    "outcome" => data["fact"]["observed"]["outcome"] = "reported".into(),
+                    "time" => data["at"] = "2026-01-01T00:00:04Z".into(),
+                    _ => data["observer"] = "other".into(),
+                }
+            }
+        }
+        rewrite_bundle_checksum(&mut bad);
+        let path = bundle_file(&a, case);
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(!import(&b, &path, false).status.success(), "{case}");
+        assert!(journal_events_dir(&journal_dir(&b)).is_empty());
+    }
+    let send = |path: &Path| {
+        let result = import(&b, path, false);
+        assert!(result.status.success(), "{result:?}");
+    };
+    let target = |repo: &Repo| {
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["progress", series, "--settlement", "--json"]),
+        )["deployments"][0]
+            .clone()
+    };
+    send(&before);
+    assert_eq!(target(&b)["status"], "observed");
+    stdout(
+        a.arc(&a.root)
+            .env("ARC_ACTOR", "Withdrawer")
+            .args([
+                "journal",
+                "retract",
+                &source,
+                "--target",
+                &observed,
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("private reason"),
+    );
+    let after = bundle_file(&a, "second");
+    export(&a, &[&source], &after);
+    send(&after);
+    send(&after);
+    send(&before);
+    for repo in [&a, &b] {
+        let view = target(repo);
+        assert_eq!(view["status"], "observation-withdrawn");
+        assert_eq!(
+            view["history"][1]["withdrawals"][0]["writer"]["actor"],
+            "Withdrawer"
+        );
+        assert_eq!(view["history"][1]["evidence_id"], observed);
+        assert!(!view.to_string().contains("private reason"));
+    }
+}

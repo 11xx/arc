@@ -8102,6 +8102,81 @@ SETTLEMENT
   A zero-test probe records zero even if its command ran. Worker outcomes
   and claims establish no verification. The reader runs no checks.
 
+  Deployment is an observation at a stated time. Each item's
+  `deployment_applicability` is unknown until evidence identifies targets.
+  Read `deployments` by project, exact series filename, item, deliverable
+  and destination. A named target has its own status and history. There
+  is no inferred list of required destinations. A report without gaps
+  cannot establish that every destination was declared.
+
+  Use `arc journal evidence FILE --deployment JSON --body-file -` on a
+  live local artifact. Declare an actor or harness and session. After
+  consumption, submit new evidence on a live successor. The source can
+  be the series itself. The ordinary evidence body and attachments stay
+  with the artifact. Settlement reads only typed facts and references.
+  Use private logical identifiers, never paths, commands or credentials.
+
+  Supply one JSON object of at most 4096 bytes. Use the following fields.
+    series        Exact local progress filename
+    item          Item ID in that series
+    deliverable   Logical component
+    destination   Intended resolved executable or service identifier
+    observer      Who declared the requirement or witnessed the result
+    basis         Evidence reference for this declaration or observation
+    at            RFC 3339 witness time through the recording second
+    fact          One of the three forms below
+
+  Logical identifiers and basis or witness references use 1–128 ASCII
+  letters, digits, dots, underscores or hyphens with at least one letter
+  or digit. A build is {"digest":"sha256:HEX"} with 64 lowercase hex
+  digits, or {"git":{"repository":"ID","revision":"OID","tree":"OID",
+  "clean":true}} with full lowercase object IDs of the same length.
+  Record dirty builds with clean false. Only clean expectations are valid.
+
+    "not-applicable"
+      The basis identifies why this target needs no deployment.
+    {"required":{"expected":BUILD,"restart":true}}
+      Set restart false when installation suffices. Optional partner
+      names the exact evd-ID of a second target's requirement.
+    {"observed":{"file":"FILE","requirement":"evd-ID","outcome":"measured",
+      "resolved":"ID","installed":BUILD,"running":{"instance":"ID",
+      "build":BUILD}}}
+      Name the declaration's artifact and evidence ID. Repeat its exact
+      target. A measurement needs the resolved identity and installed
+      build. Supply the post-restart instance and its live build when
+      restart is required. A missing instance leaves a gap. A different
+      live build stays stale even beside a matching executable.
+      Other outcomes are reported, unavailable, unverifiable and
+      rolled-back. None can confirm a target. An optional after_integration
+      event ID cites a passing receipt on the item's linked change for
+      the exact expected Git repository, revision and tree. An absent,
+      failed or set-aside citation cannot support a measurement.
+      For a required pair include an observed field
+      "compatibility":{"observation":"evd-ID","witness":"ID"} naming
+      the partner's current measurement and an explicit witness covering
+      the transition. Both targets must be selected and observed by then.
+      Compatibility has a separate status. No peer journal is opened
+      solely because of a deployment reference.
+
+  Arc compares supplied facts. Even measured identities rely on the
+  observer. Arc authenticates no observer, installs nothing and never
+  probes a host. Prose, version labels, command exits, Git ancestry and
+  gate receipts alone establish no deployment or health.
+
+  The latest declaration and latest observation use witness time,
+  independent of append and exchange order. Equal times within either
+  set leave a conflict. A fresh requirement needs its own measurement
+  at or after declaration. Withdraw by evidence ID with `arc journal
+  retract`, including after archival. Withdrawal or rollback preserves
+  the history and cannot reinstate an older success. An unavailable
+  or inconsistent evidence block leaves the target unverifiable.
+
+  Keep --relation separate. The entire typed submission participates in
+  source-key retry identity. Inspect the recorded writer, source and
+  withdrawal separately with `arc journal show evd-ID --json`. Exporting
+  the observation carries its local declaration and series. Foreign
+  partner IDs and ledger receipts are references only.
+
 MILESTONES
   `arc milestone` composes local and cross-project `arc progress` series into a
   two-dimensional wave-by-track matrix, closed by a checkpoint and/or conclusion.

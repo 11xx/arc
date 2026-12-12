@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+mod deployment;
+
 const SETTLEMENT_SCHEMA: &str = "arc-settlement/1";
 
 pub(crate) enum Root<'a> {
@@ -80,6 +82,7 @@ struct Report {
     series: Vec<Value>,
     items: Vec<Value>,
     changes: Vec<Value>,
+    deployments: Vec<Value>,
     unknowns: Vec<Value>,
 }
 
@@ -112,6 +115,7 @@ struct Scope {
     artifacts: BTreeMap<(usize, String), Value>,
     roots: BTreeSet<(usize, String)>,
     repositories: BTreeMap<String, Repository>,
+    selected: BTreeMap<ItemKey, usize>,
     report: Report,
 }
 
@@ -356,7 +360,9 @@ impl Scope {
         } else {
             json!({"status":"missing","reason": if item.resolved_by.is_some() {"resolution citation only"} else {"no change link"}})
         };
+        self.selected.insert(key.clone(), self.report.items.len());
         self.report.items.push(json!({
+            "deployment_applicability":"unknown",
             "standing":item.stands(), "proof_required":item.stands() && s.item_requires_proof(item), "proof":proof,
             "key":key, "in_root":self.roots.contains(&(project,key.series.clone())),
             "title":item.title,"state":item.state,"note":item.note,"wave":item.wave,
@@ -472,6 +478,7 @@ impl Scope {
                     .gap(json!({"repository":id}), format!("{error:#}"));
             }
         }
+        deployment::project(&self.projects, &self.selected, &mut self.report);
         for (id, p) in self.projects.iter().enumerate() {
             let slugs: Vec<_> = self
                 .slugs
@@ -527,6 +534,7 @@ pub(crate) fn report(ctx: &Ctx, root: Root<'_>, json: bool) -> Result<i32> {
             ("series", report.series.as_slice()),
             ("item", report.items.as_slice()),
             ("change", report.changes.as_slice()),
+            ("deployment", report.deployments.as_slice()),
             ("unknown", report.unknowns.as_slice()),
         ] {
             for row in rows {
