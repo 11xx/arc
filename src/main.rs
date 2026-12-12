@@ -688,7 +688,8 @@ enum Cmd {
     /// supplied context (the journal artifact the change was opened from,
     /// and every patchset's journal references with the operation that
     /// supplied each, `begin`, `brief`, `flag`, or `unrecorded`, and its
-    /// thread), declared facts (every kept fact, with the events it cites),
+    /// thread), declared facts (every kept fact with its citations, relations
+    /// and each debt importance declaration before integration),
     /// observed reads, rejected alternatives (kept facts of kind `rejected`,
     /// and each registration answering the same brief version as a promoted
     /// candidate, `declared` with its judgements or `inferred` while
@@ -698,8 +699,8 @@ enum Cmd {
     /// acceptance (the verdicts, waiver, and debt the integration event's
     /// authorization recorded), and later knowledge (audits, audit findings
     /// and dispositions, review findings' post-integration dispositions,
-    /// debts, debt discharges, and verification receipts recorded after the
-    /// integration).
+    /// debts, importance declarations, debt discharges and verification
+    /// receipts recorded after integration).
     ///
     /// Every row carries a standing: `recorded` (an event records it),
     /// `declared` (somebody stated it and arc did not check it), `inferred`

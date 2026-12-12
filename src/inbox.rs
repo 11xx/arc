@@ -521,7 +521,7 @@ impl Inbox {
 }
 
 /// Canonical queue order for owed review debt, shared across `query --debt`,
-/// `inbox`, `catchup`, and `workspace backlog`:
+/// `inbox`, `catchup`, `workspace backlog` and `workspace report`:
 /// 1. effective importance (`critical` .. `low`),
 /// 2. deficit kind (`nothing-read` .. `findings-deferred`),
 /// 3. within `ineligible-review`, `below-floor` reads first,
@@ -533,20 +533,41 @@ pub fn debt_sort_key<'a>(
     ineligible: Option<&crate::state::DebtRead>,
     declared_at: Option<chrono::DateTime<chrono::Utc>>,
     change_id: &'a str,
-) -> (
-    DebtImportance,
-    DebtMissing,
-    bool,
-    Option<chrono::DateTime<chrono::Utc>>,
-    &'a str,
-) {
+) -> (DebtPriority, &'a str) {
     (
-        importance,
-        missing.unwrap_or(DebtMissing::IndependentReview),
-        !ineligible.is_some_and(crate::state::DebtRead::below_floor),
-        declared_at,
+        DebtPriority::new(
+            importance,
+            missing,
+            ineligible.is_some_and(crate::state::DebtRead::below_floor),
+            declared_at,
+        ),
         change_id,
     )
+}
+
+/// The part of the canonical debt order independent of change identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DebtPriority {
+    importance: DebtImportance,
+    missing: DebtMissing,
+    within_floor: bool,
+    declared_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl DebtPriority {
+    pub fn new(
+        importance: DebtImportance,
+        missing: Option<DebtMissing>,
+        below_floor: bool,
+        declared_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Self {
+        Self {
+            importance,
+            missing: missing.unwrap_or(DebtMissing::IndependentReview),
+            within_floor: !below_floor,
+            declared_at,
+        }
+    }
 }
 
 /// One effective importance rank and how many outstanding obligations carry it.

@@ -593,42 +593,45 @@ fn build(ctx: &Ctx, reference: &str, at: Option<&str>) -> Result<Explanation> {
     let integration = full
         .closure
         .as_ref()
-        .filter(|closure| closure.outcome == crate::model::Closure::Integrated)
-        .map(|closure| closure.event_id.clone());
+        .filter(|closure| closure.outcome == crate::model::Closure::Integrated);
+    // A landing derives the member's closure from a repository event. Its ID
+    // still separates earlier and later change events in replay order.
+    let accepted_len = integration.map_or(events.len(), |closure| {
+        events.partition_point(|event| event.event_id <= closure.event_id)
+    });
     let outcome = match &full.closure {
         None => "open".to_string(),
         Some(closure) => kebab(&closure.outcome),
     };
 
     let candidates = commands::candidate::load_ledger(&store)?;
-    let (subject_state, mut contract, evaluation, coverage, later) = match &integration {
-        Some(integration_id) => {
-            let integration_position = events
-                .iter()
-                .position(|event| &event.event_id == integration_id)
-                .expect("the closure event is on the change's own ledger");
-            let at_integration = commands::reduce_at(&store, &change_id, integration_id)?;
+    let (subject_state, mut contract, evaluation, coverage, later) = match integration {
+        Some(closure) => {
+            let integration_id = &closure.event_id;
+            let at_integration = match &closure.landing {
+                Some(landing) => store.project_state_before(
+                    &events[..accepted_len],
+                    &store.rewrites()?,
+                    &landing.completion_event_id,
+                )?,
+                None => commands::reduce_at(&store, &change_id, integration_id)?,
+            };
             let boundary_state = match at {
                 Some(at) => commands::reduce_at(&store, &change_id, at)?,
                 None => full.clone(),
             };
             let later_events = match at_position {
-                Some(position) if position <= integration_position => None,
-                Some(position) => Some(&events[integration_position + 1..=position]),
-                None => Some(&events[integration_position + 1..]),
+                Some(position) if position < accepted_len => None,
+                _ => Some(&in_view[accepted_len..]),
             };
             let at_acceptance = discharge(&at_integration, &events).map(|(found, _)| found);
             let discharge = discharge(&boundary_state, &events)
-                .filter(|(_, position)| *position > integration_position)
+                .filter(|(_, position)| *position >= accepted_len)
                 .map(|(found, _)| found);
-            let authorization = full
-                .closure
-                .as_ref()
-                .and_then(|closure| closure.authorization.as_ref());
-            let shipped = full
-                .closure
-                .as_ref()
-                .and_then(|closure| closure.source_patchset_id.as_deref())
+            let authorization = closure.authorization.as_ref();
+            let shipped = closure
+                .source_patchset_id
+                .as_deref()
                 .and_then(|id| full.patchsets.iter().find(|patchset| patchset.id == id));
             let later = match later_events {
                 None => Slot::empty(Standing::absent(format!(
@@ -739,11 +742,16 @@ fn build(ctx: &Ctx, reference: &str, at: Option<&str>) -> Result<Explanation> {
         slug: full.slug.clone(),
         title: full.title.clone(),
         outcome,
-        integration_event_id: integration,
+        integration_event_id: integration.map(|closure| closure.event_id.clone()),
         at: at.map(str::to_string),
         contract,
         supplied_context: supplied_context(ctx, &subject_state),
-        declared_facts: declared_facts(&subject_state, &relations, &subject),
+        declared_facts: declared_facts(
+            &subject_state,
+            &relations,
+            &subject,
+            &in_view[..accepted_len.min(in_view.len())],
+        ),
         observed_reads: observed_reads(&relations, &subject),
         rejected_alternatives: rejected_alternatives(&subject_state, &candidates),
         evaluation,
@@ -1009,7 +1017,12 @@ fn kept_row(kept: &crate::state::KeptContext) -> Row {
     )
 }
 
-fn declared_facts(state: &ChangeState, relations: &Relations, subject: &RelationSubject) -> Slot {
+fn declared_facts(
+    state: &ChangeState,
+    relations: &Relations,
+    subject: &RelationSubject,
+    before_integration: &[Event],
+) -> Slot {
     let mut kept: Vec<_> = state.kept.iter().collect();
     kept.sort_by_key(|kept| kept.kind.as_str());
     let mut rows: Vec<Row> = kept.into_iter().map(kept_row).collect();
@@ -1030,9 +1043,10 @@ fn declared_facts(state: &ChangeState, relations: &Relations, subject: &Relation
             },
         )
     }));
+    rows.extend(before_integration.iter().filter_map(importance_row));
     Slot::of(
         rows,
-        Standing::absent("no fact was kept and no relation declared on the change"),
+        Standing::absent("no kept fact, relation or debt importance declaration in view"),
     )
 }
 
@@ -1614,9 +1628,33 @@ fn unintegrated_debt_slot(state: &ChangeState, not_accepted: &str) -> Slot {
     .with_basis("declared on a change that has not integrated")
 }
 
+fn importance_row(event: &Event) -> Option<Row> {
+    let Payload::DebtImportanceDeclared {
+        rank,
+        note,
+        debt_event_id,
+    } = &event.payload
+    else {
+        return None;
+    };
+    Some(row(
+        Standing::recorded(),
+        Detail::DebtImportanceDeclared {
+            event_id: event.event_id.clone(),
+            rank: *rank,
+            note: note.clone(),
+            against: debt_event_id.clone(),
+        },
+    ))
+}
+
 fn later_knowledge(events: &[Event], discharge: Option<&Discharge>, at: Option<&str>) -> Slot {
     let mut rows = Vec::new();
     for event in events {
+        if let Some(importance) = importance_row(event) {
+            rows.push(importance);
+            continue;
+        }
         let reviewer = event
             .on_behalf_of
             .clone()
@@ -1745,19 +1783,6 @@ fn later_knowledge(events: &[Event], discharge: Option<&Discharge>, at: Option<&
                     event_id: event.event_id.clone(),
                     debt_reason: reason.clone(),
                     missing: None,
-                },
-            )),
-            Payload::DebtImportanceDeclared {
-                rank,
-                note,
-                debt_event_id,
-            } => rows.push(row(
-                Standing::recorded(),
-                Detail::DebtImportanceDeclared {
-                    event_id: event.event_id.clone(),
-                    rank: *rank,
-                    note: note.clone(),
-                    against: debt_event_id.clone(),
                 },
             )),
             Payload::ReviewRoundsSet {

@@ -3,6 +3,7 @@
 //! transport/import validation, and `arc integrate --debt --importance`.
 
 use super::common::*;
+use serde_json::Value;
 
 fn repo_with_policy(policy_toml: &str) -> Repo {
     let repo = Repo::new();
@@ -789,7 +790,7 @@ fn integrate_dry_run_and_final_round_support_importance() {
 }
 
 #[test]
-fn authorized_import_requires_facts_role_for_importance_and_views_display_it() {
+fn importance_requires_debt_input_or_waiver_and_views_display_it() {
     let source = repo_with_policy("[policy]\nforbid_self_approval = true\n");
     let (change_id, _) = begin_and_snapshot(&source, "auth-imp", "a.rs", &[]);
     source
@@ -1024,4 +1025,293 @@ fn authorized_import_requires_facts_role_for_importance_and_views_display_it() {
             .args(["show", &change_id, "--json"]),
     );
     assert_eq!(imported["debt"]["importance"]["rank"], "critical");
+}
+
+#[test]
+fn schemas_names_the_import_authority_for_debt_importance() {
+    let repo = Repo::new();
+    let schemas = stdout(repo.arc(&repo.root).args(["guide", "schemas"]));
+    let paragraph = schemas
+        .split("\n\n")
+        .find(|p| p.contains("`debt-importance-declared`"))
+        .unwrap();
+    assert!(
+        paragraph.contains("`debt-input`")
+            && paragraph.contains("`waiver`")
+            && !paragraph.contains("`Facts`"),
+        "{paragraph}"
+    );
+}
+
+#[test]
+fn report_orders_equal_ranks_by_kind_below_floor_and_age() {
+    let repo = repo_with_policy("[policy]\nforbid_self_approval = true\n");
+    for (slug, qualifier) in [("a-mild", "same-family"), ("b-weak", "below-floor")] {
+        super::ineligible_review::read_change(&repo, slug);
+        integrate_with_debt(
+            &repo,
+            slug,
+            &["--kind", "ineligible-review", "--qualifier", qualifier],
+        );
+    }
+    for slug in ["z-old", "y-young", "x-critical"] {
+        begin_and_snapshot(&repo, slug, slug, &[]);
+        integrate_with_debt(
+            &repo,
+            slug,
+            if slug == "x-critical" {
+                &["--importance", "critical"]
+            } else {
+                &[]
+            },
+        );
+    }
+    let backlog = json_stdout(
+        repo.arc(&repo.root)
+            .args(["workspace", "backlog", "--json"]),
+    );
+    let expected = backlog["projects"][0]["debt_owed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["change_id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        expected
+            .iter()
+            .map(|id| id.split('-').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["x", "z", "y", "b", "a"]
+    );
+    let report = json_stdout(repo.arc(&repo.root).args(["workspace", "report", "--json"]));
+    let rows = report["sections"]["review_owed"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["change_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let text = stdout(repo.arc(&repo.root).args(["workspace", "report"]));
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("review owed  "))
+            .map(|line| line.split_whitespace().nth(3).unwrap())
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+fn importance_rows<'a>(explanation: &'a Value, slot: &str) -> Vec<&'a Value> {
+    explanation[slot]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["item"] == "debt-importance-declared")
+        .collect()
+}
+
+#[test]
+fn explain_partitions_rank_history_at_integration_and_respects_at() {
+    let repo = Repo::new();
+    let (id, _) = begin_and_snapshot(&repo, "history", "h", &[]);
+    stdout(repo.arc(&repo.root).args([
+        "debt",
+        &id,
+        "--reason",
+        "owed",
+        "--importance",
+        "low",
+        "--note",
+        "first",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["debt", &id, "--importance", "high"]),
+    );
+    let open = json_stdout(repo.arc(&repo.root).args(["explain", &id, "--json"]));
+    stdout(repo.arc(&repo.root).args(["integrate", &id]));
+    for rank in ["normal", "critical"] {
+        stdout(
+            repo.arc(&repo.root)
+                .args(["debt", &id, "--importance", rank]),
+        );
+    }
+    let state = json_stdout(repo.arc(&repo.root).args(["show", &id, "--json"]));
+    let history = state["debt_importance_history"].as_array().unwrap();
+    assert_eq!(history.len(), 4);
+    let integrated = json_stdout(repo.arc(&repo.root).args(["explain", &id, "--json"]));
+    let coverage = integrated["coverage_at_acceptance"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["item"] == "debt")
+        .unwrap();
+    assert_eq!(coverage["importance"]["rank"], "high");
+    let check = |explanation: &Value, before: usize, later: usize| {
+        let mut rows = importance_rows(explanation, "declared_facts");
+        assert_eq!(rows.len(), before);
+        rows.extend(importance_rows(explanation, "later_knowledge"));
+        assert_eq!(rows.len(), before + later);
+        assert!(importance_rows(explanation, "coverage_at_acceptance").is_empty());
+        for (row, entry) in rows.iter().zip(history) {
+            assert_eq!(row["standing"], "recorded");
+            for field in ["event_id", "rank", "note", "against"] {
+                assert_eq!(row[field], entry[field]);
+            }
+        }
+    };
+    check(&open, 2, 0);
+    check(&integrated, 2, 2);
+    for (at, before, later) in [
+        (&history[0]["event_id"], 1, 0),
+        (&integrated["integration_event_id"], 2, 0),
+        (&history[2]["event_id"], 2, 1),
+    ] {
+        let bounded = json_stdout(repo.arc(&repo.root).args([
+            "explain",
+            &id,
+            "--at",
+            at.as_str().unwrap(),
+            "--json",
+        ]));
+        check(&bounded, before, later);
+    }
+    let text = stdout(repo.arc(&repo.root).args(["explain", &id]));
+    assert_eq!(text.matches("debt importance declared `").count(), 4);
+}
+
+#[test]
+fn importance_requires_preceding_debt_even_when_held_locally() {
+    check_debt_predecessor(false);
+}
+
+#[test]
+fn importance_requires_preceding_debt_even_when_joined_from_a_landing() {
+    check_debt_predecessor(true);
+}
+
+fn check_debt_predecessor(land: bool) {
+    let source = Repo::new();
+    if land {
+        source.redeclare_gates("[gates.smoke]\ncommand = 'true'\n");
+    }
+    let (id, tree) = begin_and_snapshot(&source, "ranked", "ranked.txt", &[]);
+    if land {
+        let head = source.head(&tree);
+        let (other, _) = begin_and_snapshot(&source, "other", "other.txt", &["--base", &head]);
+        stdout(
+            source
+                .arc(&source.root)
+                .args(["land", &id, &other, "--debt", "owed"]),
+        );
+    } else {
+        stdout(
+            source
+                .arc(&source.root)
+                .args(["debt", &id, "--reason", "owed"]),
+        );
+    }
+    let prefix = source.home.join("prefix.json");
+    let exported = stdout(source.arc(&source.root).args([
+        "export",
+        &id,
+        "--output",
+        prefix.to_str().unwrap(),
+    ]));
+    let token = exported
+        .lines()
+        .find_map(|line| line.strip_prefix("sha256: "))
+        .unwrap();
+    stdout(
+        source
+            .arc(&source.root)
+            .args(["debt", &id, "--importance", "high"]),
+    );
+    let full = source.home.join("full.json");
+    stdout(
+        source
+            .arc(&source.root)
+            .args(["export", &id, "--output", full.to_str().unwrap()]),
+    );
+    let dest = Repo::new();
+    deliver_git_objects(&source, &dest);
+    let import = |path: &Path| {
+        stdout(
+            dest.arc(&dest.root)
+                .args(["import", path.to_str().unwrap()]),
+        );
+    };
+    import(&prefix);
+    let delta = source.home.join("delta.json");
+    stdout(source.arc(&source.root).args([
+        "export",
+        &id,
+        "--since",
+        token,
+        "--output",
+        delta.to_str().unwrap(),
+    ]));
+    import(&delta);
+    import(&full);
+    let state = json_stdout(dest.arc(&dest.root).args(["show", &id, "--json"]));
+    assert_eq!(state["debt"]["importance"]["rank"], "high");
+    assert_eq!(
+        state["debt_importance_history"].as_array().unwrap().len(),
+        1
+    );
+
+    // Give the rank an unused ID just after the snapshot, before the debt.
+    let mut bundle: Value = serde_json::from_slice(&fs::read(&full).unwrap()).unwrap();
+    let events = bundle["events"].as_array_mut().unwrap();
+    let snapshot = events
+        .iter()
+        .find(|e| e["event_type"] == "patchset-added")
+        .unwrap();
+    let after = snapshot["event_id"]
+        .as_str()
+        .unwrap()
+        .parse::<ulid::Ulid>()
+        .unwrap()
+        .increment()
+        .unwrap()
+        .to_string();
+    let rank = events
+        .iter_mut()
+        .find(|e| e["event_type"] == "debt-importance-declared")
+        .unwrap();
+    assert!(after.as_str() < rank["debt_event_id"].as_str().unwrap());
+    rank["event_id"] = Value::String(after);
+    events.sort_by(|a, b| a["event_id"].as_str().cmp(&b["event_id"].as_str()));
+    refresh_bundle_checksum(&mut bundle);
+    let bad = source.home.join("forward.json");
+    fs::write(&bad, serde_json::to_vec(&bundle).unwrap()).unwrap();
+    let fresh = Repo::new();
+    deliver_git_objects(&source, &fresh);
+    for dry in [true, false] {
+        let mut cmd = fresh.arc(&fresh.root);
+        cmd.args(["import", bad.to_str().unwrap()]);
+        if dry {
+            cmd.arg("--dry-run");
+        }
+        let result = cmd.output().unwrap();
+        assert!(!result.status.success(), "forward reference was accepted");
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            err.contains("debt importance") && err.contains("preceding"),
+            "{err}"
+        );
+        assert!(!fresh.root.join(".git/arc/changes").join(&id).exists());
+    }
+    stdout(
+        fresh
+            .arc(&fresh.root)
+            .args(["import", full.to_str().unwrap()]),
+    );
+    if land {
+        let explanation = json_stdout(fresh.arc(&fresh.root).args(["explain", &id, "--json"]));
+        assert!(importance_rows(&explanation, "declared_facts").is_empty());
+        let later = importance_rows(&explanation, "later_knowledge");
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0]["against"], state["debt"]["event_id"]);
+    }
 }

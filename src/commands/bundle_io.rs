@@ -1957,24 +1957,24 @@ fn validate_import_candidate(
     // of its history: what follows them is judged as following a closure.
     let repository_events = combined_repository_events(store, repository)?;
     let candidate = crate::landing::joined(&candidate, &repository_events);
-    let debt_events: BTreeSet<&str> = candidate
-        .iter()
-        .filter_map(|event| match &event.payload {
-            Payload::DebtDeclared { .. } | Payload::AuditDebtDeclared { .. } => {
-                Some(event.event_id.as_str())
-            }
-            Payload::ChangeIntegrated {
-                authorization:
-                    Some(crate::model::AuthorizationBasis {
+    // Local and landing-derived debts count at their position in replay,
+    // even when this import adds only the rank.
+    let mut debt_events = BTreeSet::new();
+    for event in &candidate {
+        if matches!(
+            &event.payload,
+            Payload::DebtDeclared { .. }
+                | Payload::AuditDebtDeclared { .. }
+                | Payload::ChangeIntegrated {
+                    authorization: Some(crate::model::AuthorizationBasis {
                         reviewed_with_findings: Some(_),
                         ..
                     }),
-                ..
-            } => Some(event.event_id.as_str()),
-            _ => None,
-        })
-        .collect();
-    for event in &candidate {
+                    ..
+                }
+        ) {
+            debt_events.insert(event.event_id.as_str());
+        }
         if !new_events.contains(&event.event_id) {
             continue;
         }
@@ -1993,9 +1993,12 @@ fn validate_import_candidate(
                     );
                 }
             }
-            if debt_event_id.trim().is_empty() || !debt_events.contains(debt_event_id.as_str()) {
+            if debt_event_id.trim().is_empty()
+                || debt_event_id >= &event.event_id
+                || !debt_events.contains(debt_event_id.as_str())
+            {
                 bail!(
-                    "bundled event {} declares debt importance against unknown or non-debt event {:?} on {}; nothing was imported",
+                    "bundled event {} declares debt importance against unknown or non-debt event {:?} on {}: expected a preceding debt declaration or completion; nothing was imported",
                     event.event_id,
                     debt_event_id,
                     validated.bundle.change_id

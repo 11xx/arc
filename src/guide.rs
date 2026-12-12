@@ -3810,11 +3810,13 @@ IMPORTANCE
   underlying audit obligation or integration authorization. On bundle import,
   `debt-importance-declared` requires `debt-input` or `waiver` authority.
 
-  QUEUES AND FILTERING. `arc query --debt`, `arc inbox`, `arc catchup`, and
-  `arc workspace backlog` share one queue order: effective importance
+  QUEUES AND FILTERING. `arc query --debt`, `arc inbox`, `arc catchup`,
+  `arc workspace backlog` and `arc workspace report` share one queue order.
+  Sort by effective importance
   (`critical`..`low`), then deficit kind (`nothing-read`..`findings-deferred`),
   then `below-floor` reads within `ineligible-review`, then oldest declaration
-  first, then `change_id`. Narrow `arc query --debt` with repeatable
+  first, then `change_id`. Project breaks any remaining ties in the report.
+  Narrow `arc query --debt` with repeatable
   `--importance <rank>` or `--min-importance <rank>`. `arc show`, `arc
   status`, `arc check`, `arc explain`, and JSON views expose effective `rank`,
   `source` (`declared`, `danger`, `default`), `declared`, `danger`, and
@@ -8113,8 +8115,9 @@ SCHEMAS
   are recovery evidence, separate from versioned journal events.
 
   `debt-importance-declared` is an optional append-only change event that
-  stamps no store format and authorizes nothing (import requires `Facts` and a
-  matching debt event in the change's combined history). Derived `debt.importance`
+  stamps no store format and authorizes nothing. Import requires `debt-input`
+  or `waiver` authority and a matching earlier debt in the change's combined
+  history, including local events and completed landings. Derived `debt.importance`
   objects (`rank`, `source`, optional `declared` and `danger`) appear on
   `arc-state/3` (with `debt_importance_history`), `arc-status/27`, `arc-check/4`
   (`debt_importance`), and `arc-explain/2`; flat importance fields and count

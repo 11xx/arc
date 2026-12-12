@@ -3660,7 +3660,7 @@ pub fn restack(ctx: &Ctx, reference: &str, advise: bool) -> Result<()> {
 /// backlog observation, an optional previous report, and the recorded fate of
 /// each artifact that left the backlog since that report.
 mod report {
-    use serde::Serialize;
+    use serde::{Deserialize, Serialize};
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -3909,6 +3909,8 @@ mod report {
 
     #[derive(Debug, Serialize)]
     struct DebtRow {
+        #[serde(skip)]
+        priority: crate::inbox::DebtPriority,
         project: String,
         change_id: String,
         title: String,
@@ -4500,6 +4502,15 @@ mod report {
                 let change_id = text(debt, "change_id");
                 summary.review_owed += 1;
                 sections.review_owed.push(DebtRow {
+                    priority: crate::inbox::DebtPriority::new(
+                        crate::model::DebtImportance::deserialize(&debt["importance"])
+                            .unwrap_or(crate::model::DebtImportance::Normal),
+                        crate::model::DebtMissing::deserialize(&debt["effective_missing"]).ok(),
+                        array(&debt["ineligible"], "qualifiers")
+                            .iter()
+                            .any(|q| q == "below-floor"),
+                        chrono::DateTime::deserialize(&debt["declared_at"]).ok(),
+                    ),
                     project: name.clone(),
                     title: debt_titles.get(&change_id).cloned().unwrap_or_default(),
                     change_id,
@@ -4685,18 +4696,7 @@ mod report {
             .in_flight
             .sort_by(|a, b| (&a.project, &a.change_id).cmp(&(&b.project, &b.change_id)));
         sections.review_owed.sort_by(|a, b| {
-            let rank = |name: &str| match name {
-                "critical" => 0u8,
-                "high" => 1,
-                "normal" => 2,
-                "low" => 3,
-                _ => 2,
-            };
-            (rank(&a.importance), &a.project, &a.change_id).cmp(&(
-                rank(&b.importance),
-                &b.project,
-                &b.change_id,
-            ))
+            (a.priority, &a.change_id, &a.project).cmp(&(b.priority, &b.change_id, &b.project))
         });
         sections.needs_person.sort_by(|a, b| {
             (&a.project, &a.asked_at, &a.question).cmp(&(&b.project, &b.asked_at, &b.question))
