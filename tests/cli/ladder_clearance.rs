@@ -515,6 +515,41 @@ fn composed_observed_model_binding_cannot_be_bypassed_by_a_capable_declaration()
         .to_string()
         .contains("unbound"));
 }
+
+/// The sender stamped the commits during integration. Admitting that rewrite
+/// and accepting review authority are independent decisions.
+fn import_stamped_review(receiver: &Repo, bundle: &Path, reader: &str, trusted: bool) {
+    let bytes = fs::read(bundle).unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    let origin = value["repository_id"].as_str().unwrap();
+    let publisher = value["source_replica_id"].as_str().unwrap_or(origin);
+    let (trusted_replicas, review_role) = if trusted {
+        (format!("['{origin}']"), "review-authority")
+    } else {
+        ("[]".to_string(), "review-input")
+    };
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let import = |rewrite: &str| {
+        receiver.declare_gates_locally(&format!(
+            "[replica]\ntrusted_review_replicas={trusted_replicas}\n\
+             [[replica.publishers]]\nprincipal='channel'\nsource_replica_id='{publisher}'\n\
+             [[replica.publishers.origins]]\nreplica_id='{origin}'\n\
+             roles=['facts','{review_role}','debt-input','integration'{rewrite}]\n\
+             actors=['tester','Writer','{reader}']\n"
+        ));
+        receiver
+            .arc(&receiver.root)
+            .arg("import")
+            .arg(bundle)
+            .args(["--publisher", "channel", "--received-sha256", &digest])
+            .assert()
+    };
+    import("")
+        .code(18)
+        .stderr(predicates::str::contains("missing capability [Rewrite]"));
+    import(",'rewrite'").success();
+}
+
 /// An imported capable read remains a fact without receiver review authority.
 #[test]
 fn composed_import_authority_cannot_be_supplied_by_the_ladder() {
@@ -528,28 +563,9 @@ fn composed_import_authority_cannot_be_supplied_by_the_ladder() {
         .arg(&bundle)
         .assert()
         .success();
-    let value: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
     let receiver = repo(true, true, None);
     deliver_git_objects(&source, &receiver);
-    let publisher = value["source_replica_id"]
-        .as_str()
-        .unwrap_or_else(|| value["repository_id"].as_str().unwrap());
-    let origin = value["repository_id"].as_str().unwrap();
-    receiver.declare_gates_locally(&format!(
-        "[replica]\ntrusted_review_replicas=[]\n[[replica.publishers]]\nprincipal='channel'\nsource_replica_id='{publisher}'\n[[replica.publishers.origins]]\nreplica_id='{origin}'\nroles=['facts','review-input','debt-input','integration']\nactors=['tester','Writer','Reader']\n"));
-    let digest = hex::encode(Sha256::digest(fs::read(&bundle).unwrap()));
-    receiver
-        .arc(&receiver.root)
-        .args([
-            "import",
-            bundle.to_str().unwrap(),
-            "--publisher",
-            "channel",
-            "--received-sha256",
-            &digest,
-        ])
-        .assert()
-        .success();
+    import_stamped_review(&receiver, &bundle, "Reader", false);
     let shown = show(&receiver, "foreign");
     assert_eq!(judgment(&shown)["clears"], true);
     assert!(shown["debt"]["discharged_by"].is_null());
@@ -631,7 +647,6 @@ fn a_foreign_preintegration_verdict_uses_the_receivers_registry() {
         .arg(&bundle)
         .assert()
         .success();
-    let value: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
     let receiver = repo(true, true, None);
     let mut lower = table();
     lower["version"][0]["model"][1]["efforts"][1]["rank"] = json!(1);
@@ -646,25 +661,7 @@ fn a_foreign_preintegration_verdict_uses_the_receivers_registry() {
         &["commit", "-m", "test: receiver capability basis"],
     );
     deliver_git_objects(&source, &receiver);
-    let publisher = value["source_replica_id"]
-        .as_str()
-        .unwrap_or_else(|| value["repository_id"].as_str().unwrap());
-    let origin = value["repository_id"].as_str().unwrap();
-    receiver.declare_gates_locally(&format!(
-        "[replica]\ntrusted_review_replicas=[\'{origin}\']\n[[replica.publishers]]\nprincipal=\'channel\'\nsource_replica_id=\'{publisher}\'\n[[replica.publishers.origins]]\nreplica_id=\'{origin}\'\nroles=[\'facts\',\'review-authority\',\'debt-input\',\'integration\']\nactors=[\'tester\',\'Writer\',\'Reader\']\n"));
-    let digest = hex::encode(Sha256::digest(fs::read(&bundle).unwrap()));
-    receiver
-        .arc(&receiver.root)
-        .args([
-            "import",
-            bundle.to_str().unwrap(),
-            "--publisher",
-            "channel",
-            "--received-sha256",
-            &digest,
-        ])
-        .assert()
-        .success();
+    import_stamped_review(&receiver, &bundle, "Reader", true);
     let shown = show(&receiver, "received-verdict");
     assert!(shown["debt"]["discharged_by"].is_null());
     let event = shown["verdicts"].as_array().unwrap().last().unwrap()["event_id"]
@@ -1259,7 +1256,6 @@ mod basis_time {
                 .arg(&bundle)
                 .assert()
                 .success();
-            let value: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
             let receiver = dated_repo();
             let path = receiver.root.join(".arc/review-ladder.toml");
             let mut own: Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -1271,26 +1267,12 @@ mod basis_time {
             git(&receiver.root, &["add", ".arc/review-ladder.toml"]);
             git(&receiver.root, &["commit", "-m", "test: receiver history"]);
             deliver_git_objects(&source, &receiver);
-            let publisher = value["source_replica_id"]
-                .as_str()
-                .unwrap_or_else(|| value["repository_id"].as_str().unwrap());
-            let origin = value["repository_id"].as_str().unwrap();
-            let reader = format!("codex:{SESSION}:{FABLE}");
-            receiver.declare_gates_locally(&format!(
-                "[replica]\ntrusted_review_replicas=['{origin}']\n[[replica.publishers]]\nprincipal='channel'\nsource_replica_id='{publisher}'\n[[replica.publishers.origins]]\nreplica_id='{origin}'\nroles=['facts','review-authority','debt-input','integration']\nactors=['tester','Writer','{reader}']\n"));
-            let digest = hex::encode(Sha256::digest(fs::read(&bundle).unwrap()));
-            receiver
-                .arc(&receiver.root)
-                .args([
-                    "import",
-                    bundle.to_str().unwrap(),
-                    "--publisher",
-                    "channel",
-                    "--received-sha256",
-                    &digest,
-                ])
-                .assert()
-                .success();
+            import_stamped_review(
+                &receiver,
+                &bundle,
+                &format!("codex:{SESSION}:{FABLE}"),
+                true,
+            );
             let shown = show(&receiver, "transport-time");
             for field in ["basis_time", "basis_source", "basis_version"] {
                 assert_eq!(
@@ -1466,12 +1448,44 @@ fn approved_by_sol(repo: &Repo, slug: &str) -> (PathBuf, PathBuf) {
 fn integrating_into_a_branch_without_a_ladder_judges_by_its_context() {
     let repo = repo_with_a_release_without_a_ladder();
     let (wt, file) = approved_by_sol(&repo, "declared");
+    let status = json_stdout(repo.arc(&wt).args(["status", "declared", "--json"]));
+    assert_eq!(status["has_valid_approval"], true);
     repo.arc(&wt)
         .args([
             "integrate",
             "declared",
             "--into",
             "release",
+            "--no-trailers",
+        ])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains("missing or stale approval"));
+
+    // The ladder commit belongs to master and is also in release..HEAD.
+    // Exercise destination clearance without rewriting shared history.
+    repo.arc(&wt)
+        .args([
+            "integrate",
+            "declared",
+            "--into",
+            "release",
+            "--dry-run",
+            "--debt",
+            "ladder read",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "commits are reachable from refs/heads/master",
+        ));
+    repo.arc(&wt)
+        .args([
+            "integrate",
+            "declared",
+            "--into",
+            "release",
+            "--no-trailers",
             "--debt",
             "ladder read",
         ])
@@ -1492,6 +1506,7 @@ fn integrating_into_a_branch_without_a_ladder_judges_by_its_context() {
             "derived",
             "--into",
             "release",
+            "--no-trailers",
             "--debt",
             "ladder read",
         ])
