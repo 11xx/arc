@@ -295,7 +295,15 @@ pub(crate) enum WorkspaceCmd {
     /// observation times changed. The first ledger write for an already
     /// registered project is a notice too, including a directory bound
     /// to a journal before Git was initialized there. Between notices the
-    /// watch sleeps on one inotify watch and holds no Git process.
+    /// watch sleeps on inotify and holds no Git process. When the
+    /// feed directory does not yet exist at startup, the watch creates
+    /// nothing, observes the nearest existing searchable parent, and attaches
+    /// once a writer creates it. When a feed generation cannot be proven
+    /// contiguous, notices are lost, or the feed directory or an observed
+    /// ancestor is moved or removed, the watch discards held reads, reloads
+    /// registrations, and reconciles every project once. If watch coverage of
+    /// the feed path cannot be established or reattached, the watch fails with
+    /// an error rather than continuing silently detached.
     ///
     /// Only arc's own writes reach the feed. A commit made outside arc, a
     /// moved branch, Git configuration change, or a vanished anchor shows at the next refresh, and

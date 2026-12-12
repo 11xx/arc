@@ -45,9 +45,21 @@ impl Follower {
             let now = Instant::now();
             if let Some(feed) = &mut self.feed {
                 let mut relevant_notice = false;
-                if feed.drain_wakeups() {
-                    let (lines, lost) = feed.lines();
-                    relevant_notice = lost || lines.iter().any(|line| relevant(line));
+                match feed.drain_wakeups() {
+                    Ok(true) => match feed.lines() {
+                        Ok((lines, lost)) => {
+                            relevant_notice = lost || lines.iter().any(|line| relevant(line));
+                        }
+                        Err(_) => {
+                            self.feed = None;
+                            return Ok(true);
+                        }
+                    },
+                    Ok(false) => {}
+                    Err(_) => {
+                        self.feed = None;
+                        return Ok(true);
+                    }
                 }
                 if relevant_notice || now >= self.recheck {
                     self.recheck = now + self.recovery_period;

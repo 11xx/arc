@@ -1,8 +1,8 @@
 //! `arc workspace watch`: the workspace report, emitted again each time arc
 //! records something that changes it.
 //!
-//! The watch follows the workspace feed (`crate::feed`) through one inotify
-//! watch on its directory and sleeps in `poll` between notices, so an idle
+//! The watch follows the workspace feed (`crate::feed`) through inotify
+//! watches on its path and sleeps in `poll` between notices, so an idle
 //! watch spends no CPU and holds no Git process. Once the feed has been quiet
 //! for `SETTLE`, it forgets what the notices name, reads again only the
 //! projects they belong to, and emits the report when anything but its
@@ -58,9 +58,8 @@ pub(super) fn watch(
         if ready.output_gone {
             return Ok(0);
         }
-        if ready.feed {
-            feed.drain_wakeups();
-            let (lines, lost) = feed.lines();
+        if ready.feed && feed.drain_wakeups()? {
+            let (lines, lost) = feed.lines()?;
             for line in lines {
                 watch.note(&line);
             }

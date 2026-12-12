@@ -294,16 +294,27 @@ FROM A WORKSPACE ROOT (outside a project)
                        notice (`source` `journal`) names the journal `dir`,
                        with `binding` true when the write changed what the
                        registry says of it. Each carries `at`. Reads append
-                       nothing. A notice
-                       follows its write: failing to append fails nothing,
-                       and a follower that missed notices reads again. Past
-                       1 MiB the file moves to `events.jsonl.1`, replacing it.
+                       nothing and never create the feed directory. A notice
+                       follows its write: failing to append fails nothing.
+                       Writers serialize open, append, size check, and rotation
+                       past 1 MiB to `events.jsonl.1`, replacing it, and drop
+                       the notice if the feed lock stays busy past its bound.
+                       Followers drain a finalized generation before switching
+                       and reconcile every project when a generation transition
+                       cannot be proven contiguous or the feed directory or an
+                       observed ancestor is moved or removed.
   arc workspace watch [--previous FILE] [--library] [--progress] [--milestones]
                        The report as one JSON line, then again each time a
                        notice changes it: only the projects the feed names are
                        read again, and with --progress or --milestones each
-                       project referencing a written project.
-                       Requests on stdin compare with a previous
+                       project referencing a written project. When the feed
+                       directory is absent at startup, it writes nothing,
+                       watches the nearest existing searchable parent, and
+                       attaches once a writer creates it; observed generation
+                       loss or watch invalidation reconciles every project
+                       once, and unwatchable path coverage fails the watch
+                       rather than staying silently detached. Requests on stdin
+                       compare with a previous
                        report or refresh every project; it ends when stdin
                        closes. --library retains each project's library beside
                        its row and reads it again only when that project is
