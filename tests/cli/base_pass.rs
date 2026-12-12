@@ -952,10 +952,7 @@ fn standalone_import_requires_baseline_integration_authority() {
         .assert()
         .success();
     let original: Value = serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
-    assert_eq!(
-        original["store_format"], 13,
-        "exports must fence pre-S6 importers"
-    );
+    assert_export_format(&original);
     let origin = original["repository_id"].as_str().unwrap();
     for integration in [false, true] {
         let receiver = Repo::new();

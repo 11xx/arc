@@ -801,6 +801,26 @@ fn arc_command(repo: &Repo, cwd: &Path, args: &[&str], session: &str, stderr: St
     command
 }
 
+/// The writer advertises the maximum in `arc guide schemas` even when the
+/// exported history alone would need a lower format. The next format must
+/// be refused before any of that history can be admitted.
+pub(crate) fn assert_export_format(bundle: &serde_json::Value) {
+    const WRITER_FORMAT: u32 = 16;
+    let receiver = Repo::new();
+    let file = receiver.home.join("newer.json");
+    let mut newer = bundle.clone();
+    newer["store_format"] = (WRITER_FORMAT + 1).into();
+    fs::write(&file, serde_json::to_vec(&newer).unwrap()).unwrap();
+    receiver
+        .arc(&receiver.root)
+        .arg("import")
+        .arg(file)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("bundle was written by a newer arc"));
+    assert_eq!(bundle["store_format"], WRITER_FORMAT);
+}
+
 pub(crate) fn refresh_bundle_checksum(bundle: &mut serde_json::Value) {
     let mut digest = Sha256::new();
     for event in bundle["events"].as_array().unwrap() {
