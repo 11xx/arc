@@ -7103,6 +7103,27 @@ mod closed_cache_codec {
     }
 
     #[derive(Serialize, Deserialize)]
+    struct CachedVerdictEntry {
+        entry: VerdictEntry,
+        #[serde(default)]
+        schema_version: u32,
+    }
+
+    impl CachedVerdictEntry {
+        fn from_ref(entry: &VerdictEntry) -> Self {
+            Self {
+                entry: entry.clone(),
+                schema_version: entry.schema_version,
+            }
+        }
+
+        fn into_value(mut self) -> VerdictEntry {
+            self.entry.schema_version = self.schema_version;
+            self.entry
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
     struct CachedExternalVerdictEntry {
         origin_replica_id: String,
         source: String,
@@ -7745,7 +7766,7 @@ mod closed_cache_codec {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         findings: BTreeMap<String, FindingState>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        verdicts: Vec<VerdictEntry>,
+        verdicts: Vec<CachedVerdictEntry>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         external_verdicts: Vec<CachedExternalVerdictEntry>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7956,7 +7977,7 @@ mod closed_cache_codec {
                 messages: messages.clone(),
                 comments: comments.clone(),
                 findings: findings.clone(),
-                verdicts: verdicts.clone(),
+                verdicts: verdicts.iter().map(CachedVerdictEntry::from_ref).collect(),
                 external_verdicts,
                 ready_to_send: ready_to_send.clone(),
                 audit_verdicts: audit_verdicts.clone(),
@@ -8075,7 +8096,11 @@ mod closed_cache_codec {
                 messages: self.messages,
                 comments: self.comments,
                 findings: self.findings,
-                verdicts: self.verdicts,
+                verdicts: self
+                    .verdicts
+                    .into_iter()
+                    .map(CachedVerdictEntry::into_value)
+                    .collect(),
                 external_verdicts,
                 ready_to_send: self.ready_to_send,
                 audit_verdicts: self.audit_verdicts,
