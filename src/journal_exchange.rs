@@ -337,6 +337,8 @@ fn validate_events(
     direction: Direction,
 ) -> Result<()> {
     let mut seen = BTreeSet::new();
+    let mut artifact_positions: BTreeMap<String, bool> = BTreeMap::new();
+    let mut accepted_targets: Vec<(String, String)> = Vec::new();
     for event in &artifact.events {
         let Ok(event) = serde_json::from_str::<JournalEvent>(event.get()) else {
             continue;
@@ -354,6 +356,20 @@ fn validate_events(
                 "journal bundle artifact {} carries a duplicate event",
                 artifact.file
             );
+        }
+        if event.event == "position" {
+            if let Some(pos_id) = event.position_id.as_ref() {
+                artifact_positions.insert(pos_id.clone(), event.accepts.is_some());
+            }
+            if let Some(target_id) = event.accepts.as_ref() {
+                accepted_targets.push((
+                    event
+                        .position_id
+                        .clone()
+                        .unwrap_or_else(|| "position".to_string()),
+                    target_id.clone(),
+                ));
+            }
         }
         for reference in artifact_references(&event)? {
             match reference {
@@ -374,6 +390,22 @@ fn validate_events(
             }
         }
         known.push(event);
+    }
+    for (source_id, target_id) in accepted_targets {
+        match artifact_positions.get(&target_id) {
+            None => bail!(
+                "journal bundle artifact {} position {source_id} accepts {target_id}, which is \
+                 not recorded on {}",
+                artifact.file,
+                artifact.file
+            ),
+            Some(true) => bail!(
+                "journal bundle artifact {} position {source_id} accepts {target_id}, which is \
+                 itself an acceptance",
+                artifact.file
+            ),
+            Some(false) => {}
+        }
     }
     Ok(())
 }

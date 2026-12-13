@@ -1281,3 +1281,137 @@ fn ob2_html_ballot_rendering_and_privacy() {
     }
     assert!(!dummy_out.exists());
 }
+
+/// Claim: rendered discussion pages display typed acceptances with an in-page
+/// anchor link to the accepted position and its revision prefix, surface
+/// `Agreed on <id>` in the page header when active, and mark stale acceptances
+/// inactive when the accepted position is later edited.
+#[test]
+fn rendered_discussion_page_shows_active_and_stale_acceptances() {
+    let repo = Repo::new();
+    let seed = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "note",
+                "page-accept",
+                "--kind",
+                "discussion",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Page acceptance\n"),
+    );
+    let file = PathBuf::from(seed.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &file,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Keep the page static.\n")
+        .assert()
+        .success();
+    let dir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+    let pos1 = fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .rev()
+        .find(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &file,
+            "--accepts",
+            &pos1,
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .write_stdin("Looks good, watch mobile spacing.\n")
+        .assert()
+        .success();
+
+    let out_active = repo.home.join("active-accept.html");
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "render",
+            &file,
+            "--out",
+            out_active.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let html_active = fs::read_to_string(&out_active).unwrap();
+    assert!(
+        html_active.contains(&format!("Agreed on {pos1}")),
+        "{html_active}"
+    );
+    assert!(
+        html_active.contains(&format!(
+            "<p class=\"block-acceptance\">Accepts <a href=\"#{pos1}\"><code>{pos1}</code></a>"
+        )),
+        "{html_active}"
+    );
+    assert!(
+        html_active.contains("Looks good, watch mobile spacing."),
+        "{html_active}"
+    );
+
+    // Edit pos1 via redact -> page must mark the acceptance inactive and drop `Agreed on`.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "redact",
+            &file,
+            "--replace",
+            "Keep the page static.",
+            "--with",
+            "Keep the page static and compact.",
+            "--reason",
+            "clarify wording",
+        ])
+        .assert()
+        .success();
+    let out_stale = repo.home.join("stale-accept.html");
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "render",
+            &file,
+            "--out",
+            out_stale.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let html_stale = fs::read_to_string(&out_stale).unwrap();
+    assert!(
+        !html_stale.contains(&format!("Agreed on {pos1}")),
+        "{html_stale}"
+    );
+    assert!(
+        html_stale.contains("block-acceptance-inactive")
+            && html_stale.contains("(inactive: target-edited)"),
+        "{html_stale}"
+    );
+}

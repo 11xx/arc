@@ -2635,3 +2635,104 @@ fn deployment_exchange_preserves_scope_and_cold_withdrawal() {
         assert!(!view.to_string().contains("private reason"));
     }
 }
+
+/// Claim: typed position acceptances travel verbatim through journal export and
+/// import, preserve exact agreement on the receiving replica, and detect
+/// revision divergence when a concurrent redaction rewrites the accepted
+/// position on another replica.
+#[test]
+fn journal_exchange_preserves_acceptances_and_detects_concurrent_edit_divergence() {
+    let a = Repo::new();
+    let b = Repo::new();
+    pair(&a, &b, "a", "b");
+
+    let file = write_artifact(&a, "exchange-accept", "discussion", "# Shared debate\n");
+    a.arc(&a.root)
+        .args([
+            "journal",
+            "position",
+            &file,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Original proposal text.\n")
+        .assert()
+        .success();
+    let pos1 = events_for(&journal_dir(&a), &file)
+        .into_iter()
+        .find(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Sync initial discussion with pos1 to replica b.
+    let seed_bundle = bundle_file(&a, "seed");
+    export(&a, &[&file], &seed_bundle);
+    assert!(import(&b, &seed_bundle, false).status.success());
+
+    // Replica b accepts pos1 at its original revision.
+    b.arc(&b.root)
+        .args(["journal", "position", &file, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .success();
+
+    let b_before = json_stdout(
+        b.arc(&b.root)
+            .args(["journal", "discussion", &file, "--json"]),
+    );
+    assert_eq!(b_before["convergence"]["state"], "agreed");
+    assert_eq!(b_before["convergence"]["accepted_position"]["id"], pos1);
+
+    // Export acceptance from b and import into a -> a converges identically!
+    let accept_bundle = bundle_file(&b, "accept");
+    export(&b, &[&file], &accept_bundle);
+    assert!(import(&a, &accept_bundle, false).status.success());
+
+    let a_agreed = json_stdout(
+        a.arc(&a.root)
+            .args(["journal", "discussion", &file, "--json"]),
+    );
+    assert_eq!(a_agreed["convergence"]["state"], "agreed");
+    assert_eq!(
+        a_agreed["convergence"]["accepted_position"],
+        b_before["convergence"]["accepted_position"]
+    );
+
+    // Now replica a redacts pos1's body and exports back to replica b ->
+    // b merges the redacted pos1 and immediately detects target-edited (`open`).
+    a.arc(&a.root)
+        .args([
+            "journal",
+            "redact",
+            &file,
+            "--replace",
+            "Original proposal text.",
+            "--with",
+            "Modified proposal text.",
+            "--reason",
+            "post-acceptance edit",
+        ])
+        .assert()
+        .success();
+    let edit_bundle = bundle_file(&a, "edit");
+    export(&a, &[&file], &edit_bundle);
+    assert!(import(&b, &edit_bundle, false).status.success());
+
+    let b_after = json_stdout(
+        b.arc(&b.root)
+            .args(["journal", "discussion", &file, "--json"]),
+    );
+    assert_eq!(b_after["convergence"]["state"], "open");
+    assert!(b_after["convergence"]["accepted_position"].is_null());
+    assert_eq!(
+        b_after["convergence"]["inactive_acceptances"][0]["reason"],
+        "target-edited"
+    );
+}

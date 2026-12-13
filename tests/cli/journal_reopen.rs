@@ -2692,3 +2692,113 @@ fn reopen_protects_imported_legacy_global_memory_promotions_across_operator_home
         "{beta_doctor}"
     );
 }
+
+/// Claim: reopening a consumed discussion restores pre-consumption convergence
+/// state without losing recorded acceptance, and any new position or amendment
+/// appended after reopening invalidates prior agreement without carrying it
+/// forward.
+#[test]
+fn reopen_discussion_preserves_acceptance_until_post_reopen_position_supersedes_it() {
+    let repo = Repo::new();
+    let disc = write_artifact(&repo, "reopen-accept", "discussion", "# Reopen accept\n");
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Initial resolution.\n")
+        .assert()
+        .success();
+    let pos1 = events_in(&journal_dir(&repo))
+        .into_iter()
+        .rev()
+        .find(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .args(["journal", "position", &disc, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .success();
+    let pos2 = events_in(&journal_dir(&repo))
+        .into_iter()
+        .rev()
+        .find(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    consume_artifact(&repo, &disc, "done");
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "reopen",
+            &disc,
+            "--reason",
+            "new evidence arrived",
+        ])
+        .assert()
+        .success();
+
+    // Pre-consumption agreement is restored while resolution is open again.
+    let reopened =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &disc, "--json"]),
+        );
+    assert!(reopened["resolution"].is_null());
+    assert_eq!(reopened["convergence"]["state"], "agreed");
+    assert_eq!(reopened["convergence"]["accepted_position"]["id"], pos1);
+
+    // Appending a new position after reopening invalidates the earlier acceptance.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--ref",
+            &pos2,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Re-evaluating scope after reopen.\n")
+        .assert()
+        .success();
+
+    let after_post =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &disc, "--json"]),
+        );
+    assert_eq!(after_post["convergence"]["state"], "open");
+    assert!(after_post["convergence"]["accepted_position"].is_null());
+    assert_eq!(
+        after_post["convergence"]["inactive_acceptances"][0]["position_id"],
+        pos2
+    );
+    assert_eq!(
+        after_post["convergence"]["inactive_acceptances"][0]["reason"],
+        "superseded-by-later-position"
+    );
+    assert_eq!(
+        after_post["convergence"]["next_participant"],
+        "gpt-6.2-sol via codex"
+    );
+}

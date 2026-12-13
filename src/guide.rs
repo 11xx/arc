@@ -902,6 +902,7 @@ SANDBOX (rehearse something destructive)
 SETTLE A QUESTION (before it is work)
   arc journal note <topic> --kind discussion --body-file -
   arc journal position <file> --body-file - [--stance <for|against|amend>]
+    [--accepts <id>]                   Exact revision acceptance; prose never amends it.
   arc journal question <file> --placement opening|closing --option <a> --option <b> --body-file -
   arc journal questions [--handle <h>] Open questions, or handle ballot (1..N).
     --html [--out FILE] [--fragment]   Static HTML ballot; fails closed on
@@ -912,7 +913,7 @@ SETTLE A QUESTION (before it is work)
   arc journal answer <file> --question <id> --option <choice> --body-file -
     --other "<answer>"                 Settle (reports cleared waits); --other is off-menu.
     --handle <h> --batch <file|->      Batch reply: validated as a whole, slot order, safe to re-run.
-  arc journal discussion <file>        Read stances, branches, and open questions.
+  arc journal discussion <file>        Read stances, branches, questions, and convergence.
                                        The file is read hot or cold from the project
                                        journal; ORIENT shows how to find one.
   arc journal suggest <file> --question <id> --option <opt> --body-file -
@@ -8631,7 +8632,7 @@ SCHEMAS
     `arc-replica-id/1`               arc replica id --json
     `arc-replica/2`                  arc replica status --json
     `arc-journal-questions/4`        arc journal questions --json; optional handle/slot/status/answer/suggestion_summary/waited_by
-    `journal-discussion/5`           arc journal discussion --json
+    `journal-discussion/5`           arc journal discussion --json; includes convergence
     `journal-source/2`               arc journal source --json
     `arc-journal-disposition/1` arc journal consume --disposition
     `arc-journal-filed/1` arc journal filed --json
@@ -8718,14 +8719,13 @@ SCHEMAS
   `arc-journal-bundle/1`. Absent model provenance stays absent.
   Ledger events and `arc-state/3` may carry `recorder_model`.
 
-  Optional fields in `journal-events/2` preserve older inputs.
-  - `pinned` can name a `guide` topic, `consumed` a `promoted_to_global`
-    memory filename and `reopened` a `reopens` consumption digest.
-  - `note` and `evidence` can carry `feedback_key` and `feedback_route`.
-    Evidence can bind `relation`, `relation_scope`, `evidence_payload_digest` and block `digest`.
-  - Writes and appends can list `attachments` with `path`, `sha256`,
-    `media_type` and `bytes`. Optional `attachments` arrays in
-    `arc-journal-bundle/2` and `arc-journal-spool/2` carry the raster images.
+  Optional fields in `journal-events/2` preserve older inputs:
+  - `pinned` `guide`; `consumed` `promoted_to_global`; `reopened` `reopens`;
+    `position` `accepts`, `accepts_revision`.
+  - `note`/`evidence` `feedback_key`, `feedback_route`; `evidence` `relation`,
+    `relation_scope`, `evidence_payload_digest`, `digest`.
+  - Writes/appends `attachments` (`path`, `sha256`, `media_type`, `bytes`),
+    carried in `arc-journal-bundle/2` and `arc-journal-spool/2`.
 
   `journal-events/2` omits unestablished harness or session keys.
   Owned claim and lane events need complete identities. An incomplete

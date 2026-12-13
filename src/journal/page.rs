@@ -13,12 +13,12 @@ use super::attachments::{self, AttachmentId, ReadOutcome};
 use super::private_text::{Finding, Scanner};
 use super::{
     append_event, archive_dir, artifact_body_path, canonical_dir, check_artifact_name,
-    ensure_storage_settled, entry_id_kind, heading_from_topic, is_global_dir, locate_artifact,
-    lock_journal_transition, markdown_syntax_line, missing_write_target, newest_live_under,
-    parse_artifact_name, pins, quoted_entry_line, read_events, read_located_body_in,
-    recorded_anchor, recorded_entry, registered_project_in, resolve, resolve_dir,
-    short_artifact_topic, valid_topic, AddressJournal, Amendments, ArtifactLocation, EntryScan,
-    JournalAddress, JournalEvent, QuestionView,
+    derive_convergence, ensure_storage_settled, entry_id_kind, heading_from_topic, is_global_dir,
+    locate_artifact, lock_journal_transition, markdown_syntax_line, missing_write_target,
+    newest_live_under, parse_artifact_name, pins, position_blocks, position_events,
+    quoted_entry_line, read_events, read_located_body_in, recorded_anchor, recorded_entry,
+    registered_project_in, resolve, resolve_dir, short_artifact_topic, valid_topic, AddressJournal,
+    Amendments, ArtifactLocation, EntryScan, JournalAddress, JournalEvent, QuestionView,
 };
 use crate::commands::Ctx;
 use anyhow::{bail, Context, Result};
@@ -568,11 +568,17 @@ fn block_heading(line: &str) -> Option<(&'static str, &str, &str)> {
 }
 
 /// The text a page shows beside a block's title: its writer and time, from
-/// the heading, without the title the heading repeats.
+/// the heading, without the title or trailing structural qualifiers the
+/// heading repeats.
 fn block_stamp(rest: &str, title: Option<&str>) -> String {
     let rest = title
         .and_then(|title| rest.strip_suffix(&format!(": {title}")))
         .unwrap_or(rest);
+    let rest = rest.strip_suffix(" [archived]").unwrap_or(rest);
+    let rest = match rest.rsplit_once(" accepts ") {
+        Some((before, id)) if super::valid_position_id(id) => before,
+        _ => rest,
+    };
     rest.strip_prefix('(')
         .and_then(|inner| inner.strip_suffix(')'))
         .filter(|inner| !inner.contains(['(', ')']))
@@ -794,6 +800,35 @@ impl Page<'_> {
             .map(|section| section.token.to_string())
             .collect();
 
+        let pos_events = position_events(self.events, self.file);
+        let pos_blocks = position_blocks(body, self.events, self.file);
+        let recorded_ids: BTreeSet<&str> = pos_events
+            .iter()
+            .filter_map(|event| event.position_id.as_deref())
+            .collect();
+        let unplaced = pos_blocks
+            .iter()
+            .filter(|block| {
+                block
+                    .id
+                    .as_deref()
+                    .is_none_or(|id| !recorded_ids.contains(id))
+            })
+            .count();
+        let convergence = derive_convergence(
+            self.events,
+            self.file,
+            body,
+            self.amendments,
+            &pos_events,
+            unplaced,
+        );
+        let inactive_by_pos: HashMap<&str, &str> = convergence
+            .inactive_acceptances
+            .iter()
+            .map(|entry| (entry.position_id.as_str(), entry.reason))
+            .collect();
+
         let mut used: BTreeSet<String> = ["top", "contents"].map(str::to_string).into();
         let mut toc = Vec::new();
         let mut main = String::new();
@@ -853,6 +888,44 @@ impl Page<'_> {
                     escape(&self.privacy.text(Some("retraction reason"), reason))
                 ));
             }
+            if section.label == "Position" {
+                if let Some(pos_event) = id.and_then(|id| {
+                    self.events
+                        .iter()
+                        .find(|event| event.position_id.as_deref() == Some(id))
+                }) {
+                    if let Some(target_id) = pos_event.accepts.as_deref() {
+                        let rev = pos_event
+                            .accepts_revision
+                            .as_deref()
+                            .map(|r| r.get(..19).unwrap_or(r))
+                            .unwrap_or("");
+                        let target_html = if self.links.block_ids.contains(target_id) {
+                            format!(
+                                "<a href=\"#{}\"><code>{}</code></a>",
+                                escape(target_id),
+                                escape(target_id)
+                            )
+                        } else {
+                            format!("<code>{}</code>", escape(target_id))
+                        };
+                        let inactive = id.and_then(|id| inactive_by_pos.get(id).copied());
+                        let status_suffix = match inactive {
+                            Some(reason) => format!(" (inactive: {})", escape(reason)),
+                            None => String::new(),
+                        };
+                        let class = if inactive.is_some() {
+                            "block-acceptance block-acceptance-inactive"
+                        } else {
+                            "block-acceptance"
+                        };
+                        main.push_str(&format!(
+                            "<p class=\"{class}\">Accepts {target_html} (<code>{}</code>){status_suffix}</p>\n",
+                            escape(rev)
+                        ));
+                    }
+                }
+            }
             main.push_str("</header>\n");
             main.push_str(&self.markdown(text, Shift::Block, &mut used, &mut toc));
             main.push_str("</section>\n");
@@ -868,6 +941,11 @@ impl Page<'_> {
             "{blocks} appended block{}",
             if blocks == 1 { "" } else { "s" }
         ));
+        if let Some(accepted) = &convergence.accepted_position {
+            if kind == "discussion" {
+                meta.push(format!("Agreed on {}", accepted.id));
+            }
+        }
         if let Some(updated) = self.last_update() {
             meta.push(format!("Updated {updated}"));
         }
@@ -943,6 +1021,14 @@ impl Page<'_> {
                     format!("Position: {}", self.privacy.text(Some("stance"), stance)),
                     without_stance_line(section.body),
                 );
+            }
+            if let Some(target_id) = id.and_then(|id| {
+                self.events
+                    .iter()
+                    .find(|event| event.position_id.as_deref() == Some(id))
+                    .and_then(|event| event.accepts.as_deref())
+            }) {
+                return (format!("Accepts {target_id}"), section.body);
             }
         }
         if let Some((heading, rest)) = split_opening_heading(section.body) {

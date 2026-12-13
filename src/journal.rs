@@ -1092,7 +1092,11 @@ pub enum JournalCmd {
     },
     /// Add a position block to an artifact and emit a typed `position` event.
     /// `--stance` writes the `Position: for | against | amend` line above the
-    /// body; without it, the body can provide that line itself.
+    /// body; without it, the body can provide that line itself. `--accepts
+    /// <position-id>` records exact acceptance of that position's current
+    /// recorded revision; any body text is preserved as commentary without
+    /// amending the accepted resolution, and `--stance amend` or `against` is
+    /// refused. Conditional acceptance is `--stance amend` without `--accepts`.
     /// Use `arc journal position <file> --body-file - --question <id> --option
     /// <opt>` to argue under one branch of an open question instead of
     /// unconditionally. Target availability is checked before reading the body
@@ -1106,12 +1110,19 @@ pub enum JournalCmd {
         reference: Option<String>,
         /// Body source: a file path, or '-' for stdin (the position argument,
         /// written verbatim below a tool-computed `### Position` heading).
-        #[arg(long)]
-        body_file: String,
+        /// Optional when `--accepts` is given
+        #[arg(long, required_unless_present = "accepts")]
+        body_file: Option<String>,
         /// Stance to write above the body and record on the typed event. Omit
         /// this when the body already opens with its own `Position:` line.
         #[arg(long, value_enum)]
         stance: Option<PositionStance>,
+        /// Position ID whose exact recorded resolution this position accepts.
+        /// Binds the target position's current revision digest so later edits
+        /// or amendments do not carry acceptance forward; incompatible with
+        /// `--stance amend` or `against`
+        #[arg(long, value_name = "POSITION_ID")]
+        accepts: Option<String>,
         /// Argue under one option of an open question, rather than
         /// unconditionally. Pass the question ID; `--option` names the branch
         #[arg(long)]
@@ -1844,8 +1855,15 @@ pub enum JournalCmd {
         json: bool,
     },
     /// Derived summary of a discussion: stance tally, participants, replies,
-    /// age, and resolution with a resolver-participation flag (read-only).
+    /// convergence state, age, and resolution with a resolver-participation
+    /// flag (read-only).
     /// JSON lists typed evidence backlinks separately from the stance tally.
+    /// Convergence derives `agreed` or `open` strictly from typed `--accepts`
+    /// events matching the target position's exact current revision (never
+    /// from prose), reports the accepted position and revision, accepting
+    /// participant, observed round, each participant's last position, repeated
+    /// same-party turns, and `next_participant` when strict two-party
+    /// alternation uniquely determines one (or null with an uncertainty reason).
     /// The tally counts `Position: for | against | amend` lines inside
     /// `### Position` blocks, and flags blocks that state no stance. Indented
     /// code and unrecorded fenced entry examples are prose; recorded position,
@@ -2542,6 +2560,7 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             reference,
             body_file,
             stance,
+            accepts,
             question,
             option,
             archived,
@@ -2550,8 +2569,9 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             ctx,
             &filename,
             reference.as_deref(),
-            &body_file,
+            body_file.as_deref(),
             stance,
+            accepts.as_deref(),
             question.as_deref(),
             option.as_deref(),
             archived,
@@ -5651,11 +5671,12 @@ fn position_references(
 ) -> Vec<Option<String>> {
     positions
         .iter()
-        .map(|event| match event.position_id.as_deref() {
-            Some(id) => amendments
-                .field(id, "ref", event.reference.as_deref())
-                .map(str::to_string),
-            None => event.reference.clone(),
+        .map(|event| {
+            let recorded = event.reference.as_deref().or(event.accepts.as_deref());
+            match event.position_id.as_deref() {
+                Some(id) => amendments.field(id, "ref", recorded).map(str::to_string),
+                None => recorded.map(str::to_string),
+            }
         })
         .collect()
 }
@@ -5741,6 +5762,35 @@ fn inspect_amendments(dir: &Path, events: &[JournalEvent], problems: &mut Vec<Do
                     ),
                 });
             }
+        }
+    }
+}
+
+/// Report typed position acceptances whose target position was never recorded
+/// on the same artifact.
+fn inspect_acceptances(events: &[JournalEvent], problems: &mut Vec<DoctorFinding>) {
+    for event in events
+        .iter()
+        .filter(|event| event.known() && event.event == "position" && event.accepts.is_some())
+    {
+        let Some(file) = event.file.as_deref() else {
+            continue;
+        };
+        let Some(target) = event.accepts.as_deref() else {
+            continue;
+        };
+        let exists = events.iter().any(|candidate| {
+            candidate.known()
+                && candidate.event == "position"
+                && candidate.file.as_deref() == Some(file)
+                && candidate.position_id.as_deref() == Some(target)
+        });
+        if !exists {
+            let source = event.position_id.as_deref().unwrap_or("position");
+            problems.push(DoctorFinding {
+                code: "dangling-acceptance-target",
+                detail: format!("{file}: {source} accepts {target}, which it never recorded"),
+            });
         }
     }
 }
@@ -5918,6 +5968,7 @@ fn doctor(ctx: &Ctx, json: bool) -> Result<i32> {
     inspect_transition_integrity(&dir, &cold, &hot_files, &events, &mut problems)?;
     inspect_fork_marker_paths(&dir, &hot_files, &mut problems)?;
     inspect_amendments(&dir, &events, &mut problems);
+    inspect_acceptances(&events, &mut problems);
     inspect_entry_blocks(&dir, &cold, &events, &mut problems)?;
     inspect_relocations_and_redactions(&dir, &cold, &events, &mut problems)?;
     workbench::inspect(&dir, &events, &mut problems)?;
@@ -8981,8 +9032,9 @@ fn position(
     ctx: &Ctx,
     filename: &str,
     reference: Option<&str>,
-    body_file: &str,
+    body_file: Option<&str>,
     stance: Option<PositionStance>,
+    accepts: Option<&str>,
     question: Option<&str>,
     option: Option<&str>,
     archived: bool,
@@ -8999,6 +9051,26 @@ fn position(
             bail!("--option needs --question: name the question the branch belongs to")
         }
     };
+    if let Some(target_id) = accepts {
+        if !valid_position_id(target_id) {
+            bail!("{target_id:?} is not a valid position ID (expected `pos-<id>`)");
+        }
+        match stance {
+            Some(PositionStance::Amend) => {
+                bail!(
+                    "cannot combine --accepts with --stance amend; conditional acceptance is an \
+                     amendment (`--stance amend --ref {target_id}`) without --accepts"
+                );
+            }
+            Some(PositionStance::Against) => {
+                bail!(
+                    "cannot combine --accepts with --stance against; accepting {target_id} \
+                     contradicts arguing against it"
+                );
+            }
+            Some(PositionStance::For) | None => {}
+        }
+    }
     // Refuse a malformed name or a branch on a non-discussion before the body
     // is read: with `--body-file -` the read waits on stdin, and a caller who
     // mistyped the filename would wait with it rather than being told.
@@ -9015,7 +9087,10 @@ fn position(
     let scanner = privacy_scanner_for_journal(ctx, &dir_preview);
     let loaded_attachments = attachments::load_sources(attach, &scanner)?;
     // Body reads hold no transition lock; the target is checked again under it.
-    let body = read_body_verbatim(body_file)?;
+    let body = match body_file {
+        Some(source) => read_body_verbatim(source)?,
+        None => String::new(),
+    };
     if let Some(requested) = stance {
         if let Some(body_stance) = opening_position_stance(&body) {
             let body_label = if body_stance.is_empty() {
@@ -9033,6 +9108,22 @@ fn position(
                 "body opens with stance {body_label}, but --stance {} requests a different stance",
                 requested.as_str()
             );
+        }
+    }
+    if let Some(target_id) = accepts {
+        if let Some(body_stance) = opening_position_stance(&body) {
+            if body_stance == PositionStance::Amend.as_str() {
+                bail!(
+                    "cannot combine --accepts with opening `Position: amend`; conditional \
+                     acceptance is an amendment (`--stance amend --ref {target_id}`) without --accepts"
+                );
+            }
+            if body_stance == PositionStance::Against.as_str() {
+                bail!(
+                    "cannot combine --accepts with opening `Position: against`; accepting \
+                     {target_id} contradicts arguing against it"
+                );
+            }
         }
     }
 
@@ -9054,13 +9145,15 @@ fn position(
         (dir, path, topic, kind, "hot")
     };
     let existing = read_events(&dir)?;
+    let artifact_text = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let amendments = Amendments::collect(&existing, filename);
     // A branch naming a question that was never posed, or an option it never
     // offered, is an orphan: it renders under nothing and silently drops out of
     // every branch count. Refuse it rather than record it.
     if let Some((question, option)) = &branch {
-        let artifact = std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read {}", path.display()))?;
-        let (_, unrecorded_answers) = unrecorded_question_blocks(&artifact, &existing, filename);
+        let (_, unrecorded_answers) =
+            unrecorded_question_blocks(&artifact_text, &existing, filename);
         if unrecorded_answers.iter().any(|id| id == question) {
             bail!(
                 "{question} has a visible answer block with no typed event; repair the journal before extending its branches"
@@ -9081,7 +9174,7 @@ fn position(
                 offered.join(", ")
             );
         }
-        if Amendments::collect(&existing, filename).answer_stands(question)
+        if amendments.answer_stands(question)
             && existing.iter().any(|event| {
                 event.event == "answer"
                     && event.file.as_deref() == Some(filename)
@@ -9093,6 +9186,149 @@ fn position(
     }
 
     let now = Utc::now();
+    let prospective = JournalEvent::base(ctx, now, &topic, "position");
+    let caller_party = position_party(&prospective, &amendments);
+    let effective_new_stance = stance
+        .map(|s| s.as_str().to_string())
+        .or_else(|| opening_position_stance(&body));
+
+    // Refuse contradictory amendment of a position the same participant already
+    // holds a standing exact acceptance of.
+    if effective_new_stance.as_deref() == Some(PositionStance::Amend.as_str()) {
+        if let (Some(ref_id), Some(party)) = (
+            reference.filter(|r| valid_position_id(r)),
+            caller_party.as_deref(),
+        ) {
+            let blocks = artifact_entry_blocks(&artifact_text, &existing, filename);
+            if let Some(target_event) = existing.iter().find(|event| {
+                event.known()
+                    && event.event == "position"
+                    && event.file.as_deref() == Some(filename)
+                    && event.position_id.as_deref() == Some(ref_id)
+            }) {
+                let target_rev = blocks
+                    .iter()
+                    .find(|block| block.kind == "position" && block.id.as_deref() == Some(ref_id))
+                    .and_then(|block| {
+                        position_revision(target_event, block, &amendments, &existing, filename)
+                            .ok()
+                    });
+                if let Some(current_rev) = target_rev {
+                    let already_accepted = existing.iter().any(|event| {
+                        event.known()
+                            && event.event == "position"
+                            && event.file.as_deref() == Some(filename)
+                            && !amendments.position_retracted(event)
+                            && event.accepts.as_deref() == Some(ref_id)
+                            && event.accepts_revision.as_deref() == Some(current_rev.as_str())
+                            && position_party(event, &amendments).as_deref() == Some(party)
+                    });
+                    if already_accepted {
+                        bail!(
+                            "{party} already holds a standing acceptance of {ref_id}; retract that \
+                             acceptance before amending {ref_id}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let accepts_revision = if let Some(target_id) = accepts {
+        let Some(party) = caller_party.as_deref() else {
+            bail!(
+                "--accepts requires an established participant identity \
+                 (--actor, --model, --on-behalf-of, or harness/session)"
+            );
+        };
+        let Some(target_event) = existing.iter().find(|event| {
+            event.known()
+                && event.event == "position"
+                && event.file.as_deref() == Some(filename)
+                && event.position_id.as_deref() == Some(target_id)
+        }) else {
+            if let Some(foreign) = existing.iter().find(|event| {
+                event.known()
+                    && event.event == "position"
+                    && event.file.as_deref() != Some(filename)
+                    && event.position_id.as_deref() == Some(target_id)
+            }) {
+                let other_file = foreign.file.as_deref().unwrap_or("<unknown>");
+                bail!(
+                    "{target_id} belongs to {other_file}, not {filename}; cannot accept a \
+                     position from another discussion"
+                );
+            }
+            bail!("no recorded position {target_id} on {filename}");
+        };
+        if amendments.is_retracted(target_id) {
+            bail!("position {target_id} on {filename} was retracted and cannot be accepted");
+        }
+        if let Some(orig) = target_event.accepts.as_deref() {
+            bail!("position {target_id} is itself an acceptance of {orig}; accept {orig} directly");
+        }
+        if let Some((q, opt)) = &branch {
+            if target_event.question_id.as_deref() == Some(q.as_str())
+                && amendments.position_branch(target_event).as_deref() != Some(opt.as_str())
+            {
+                bail!(
+                    "cannot accept {target_id} under {q}={opt}; {target_id} argues a different branch"
+                );
+            }
+        }
+        if let Some(ref_val) = reference.filter(|r| valid_position_id(r) && *r != target_id) {
+            let ref_on_file = existing.iter().any(|event| {
+                event.known()
+                    && event.event == "position"
+                    && event.file.as_deref() == Some(filename)
+                    && event.position_id.as_deref() == Some(ref_val)
+            });
+            if !ref_on_file {
+                if let Some(foreign) = existing.iter().find(|event| {
+                    event.known()
+                        && event.event == "position"
+                        && event.file.as_deref() != Some(filename)
+                        && event.position_id.as_deref() == Some(ref_val)
+                }) {
+                    let other_file = foreign.file.as_deref().unwrap_or("<unknown>");
+                    bail!("{ref_val} belongs to {other_file}, not {filename}");
+                }
+                bail!("no recorded position {ref_val} on {filename}");
+            }
+        }
+        let target_party = position_party(target_event, &amendments);
+        if target_party.as_deref() == Some(party) {
+            bail!("cannot accept your own position {target_id} ({party})");
+        }
+        let blocks = artifact_entry_blocks(&artifact_text, &existing, filename);
+        let Some(target_block) = blocks
+            .iter()
+            .find(|block| block.kind == "position" && block.id.as_deref() == Some(target_id))
+        else {
+            bail!(
+                "position {target_id} on {filename} has no matching body block; cannot bind \
+                 acceptance to an exact revision"
+            );
+        };
+        let target_rev =
+            position_revision(target_event, target_block, &amendments, &existing, filename)?;
+        let duplicate = existing.iter().any(|event| {
+            event.known()
+                && event.event == "position"
+                && event.file.as_deref() == Some(filename)
+                && !amendments.position_retracted(event)
+                && event.accepts.as_deref() == Some(target_id)
+                && event.accepts_revision.as_deref() == Some(target_rev.as_str())
+                && position_party(event, &amendments).as_deref() == Some(party)
+        });
+        if duplicate {
+            bail!("{party} already accepted {target_id} at its current revision ({target_rev})");
+        }
+        Some(target_rev)
+    } else {
+        None
+    };
+
     let ts = now.to_rfc3339_opts(SecondsFormat::Secs, true);
     let position_id = format!("pos-{}", ulid::Ulid::new().to_string().to_ascii_lowercase());
     let (harness, _) = identity(ctx);
@@ -9103,15 +9339,21 @@ fn position(
         Some((question, option)) => format!(" under {question}={option}"),
         None => String::new(),
     };
+    let accepts_suffix = match accepts {
+        Some(target_id) => format!(" accepts {target_id}"),
+        None => String::new(),
+    };
     let heading = format!(
-        "### Position {position_id} ({}){under}{}",
+        "### Position {position_id} ({}){under}{accepts_suffix}{}",
         heading_stamp(attribution(ctx, harness.as_deref()), &ts),
         if archived { " [archived]" } else { "" }
     );
     let body = attachments::append_markdown_references(&body, &loaded_attachments);
-    let position_body = match stance {
-        Some(stance) => format!("Position: {}\n{body}", stance.as_str()),
-        None => body,
+    let position_body = match (stance, accepts) {
+        (Some(stance), _) if body.trim().is_empty() => format!("Position: {}", stance.as_str()),
+        (Some(stance), _) => format!("Position: {}\n{body}", stance.as_str()),
+        (None, Some(target_id)) if body.trim().is_empty() => format!("Accepts: {target_id}"),
+        (None, _) => body,
     };
     let block = format!("\n{heading}\n\n{}\n", position_body.trim_end_matches('\n'));
     let attachment_store = if archived {
@@ -9136,11 +9378,15 @@ fn position(
             .with_context(|| format!("cannot append to {}", path.display()))?;
     }
 
-    let mut event = JournalEvent::base(ctx, now, &topic, "position");
+    let mut event = prospective;
     event.file = Some(filename.to_string());
     event.position_id = Some(position_id);
-    event.reference = reference.map(str::to_string);
+    event.reference = reference
+        .map(str::to_string)
+        .or_else(|| accepts.map(str::to_string));
     event.stance = stance.map(|stance| stance.as_str().to_string());
+    event.accepts = accepts.map(str::to_string);
+    event.accepts_revision = accepts_revision;
     event.storage_at_write = Some(storage.to_string());
     event.attachments = loaded_attachments
         .iter()
@@ -10876,6 +11122,15 @@ fn correct(
     if field == "option" {
         check_branch_correction(&events, filename, &parsed, value)?;
     }
+    if field == "stance" && matches!(value, "amend" | "against") {
+        if let Some(record) = parsed.record(&events, filename) {
+            if let Some(accepted) = record.accepts.as_deref() {
+                bail!(
+                    "cannot correct stance of {target} to {value:?}: {target} accepts {accepted}"
+                );
+            }
+        }
+    }
     let settlement = settlement_of(&events, filename, &parsed);
 
     let now = Utc::now();
@@ -12574,7 +12829,7 @@ pub(crate) struct JournalEvent {
     /// Stable reply target for a position. Optional so pre-ID journal events
     /// remain valid journal event input.
     #[serde(skip_serializing_if = "Option::is_none")]
-    position_id: Option<String>,
+    pub(crate) position_id: Option<String>,
     /// Stable ID of an `evidence` event and the block its heading carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) evidence_id: Option<String>,
@@ -12600,6 +12855,16 @@ pub(crate) struct JournalEvent {
     /// events.
     #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
     reference: Option<String>,
+    /// Position ID whose exact recorded resolution this position accepts
+    /// (`journal position --accepts`). Optional so existing position events
+    /// remain valid `journal-events/2` input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) accepts: Option<String>,
+    /// Digest of the accepted position's resolution revision at acceptance
+    /// time, binding its body, effective stance, question branch, and reply
+    /// reference so later edits or amendments do not carry acceptance forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) accepts_revision: Option<String>,
     /// Stable ID of a question. Set on the `question` event that opens one, on
     /// an `answer` event that settles it, and on a `position` event argued
     /// under one of its options. Optional, so every event written before
@@ -13126,6 +13391,8 @@ impl JournalEvent {
             relation_scope: None,
             stance: None,
             reference: None,
+            accepts: None,
+            accepts_revision: None,
             question_id: None,
             placement: None,
             options: None,
@@ -13181,6 +13448,9 @@ impl JournalEvent {
         dir: &Path,
         related: impl Fn(&str) -> &'a [JournalEvent],
     ) -> bool {
+        if (self.accepts.is_some() || self.accepts_revision.is_some()) && self.event != "position" {
+            return false;
+        }
         match self.event.as_str() {
             "note" => true,
             "transition"
@@ -13338,6 +13608,9 @@ impl JournalEvent {
         {
             return false;
         }
+        if (self.accepts.is_some() || self.accepts_revision.is_some()) && self.event != "position" {
+            return false;
+        }
         match self.event.as_str() {
             // A log line carries an outcome only to stand as the no-action
             // disposition of a source item, which needs the item it answers
@@ -13374,6 +13647,16 @@ impl JournalEvent {
                         .stance
                         .as_deref()
                         .is_none_or(|stance| PositionStance::parse(stance).is_some())
+                    && match (self.accepts.as_deref(), self.accepts_revision.as_deref()) {
+                        (None, None) => true,
+                        (Some(target), Some(revision)) => {
+                            valid_position_id(target)
+                                && valid_digest(revision)
+                                && self.position_id.as_deref() != Some(target)
+                                && !matches!(self.stance.as_deref(), Some("amend" | "against"))
+                        }
+                        _ => false,
+                    }
                     && self.placement.is_none()
                     && self.options.is_none()
                     && match (self.question_id.as_deref(), self.option.as_deref()) {
@@ -20147,6 +20430,11 @@ fn structured_entries(
             ));
             value["question_id"] =
                 serde_json::json!(event.and_then(|event| event.question_id.as_deref()));
+            if let Some(accepted) = event.and_then(|event| event.accepts.as_deref()) {
+                value["accepts"] = serde_json::json!(accepted);
+                value["accepts_revision"] =
+                    serde_json::json!(event.and_then(|event| event.accepts_revision.as_deref()));
+            }
         }
         value
     };
@@ -21524,8 +21812,8 @@ struct DiscussionAnswer {
     pub(crate) on_behalf_of: Option<String>,
 }
 
-/// One position in a round: its stable id, and the same identity pair an
-/// answer carries.
+/// One position in a round: its stable id, identity pair, and optional
+/// exact acceptance binding.
 #[derive(Serialize)]
 struct DiscussionPosition {
     id: String,
@@ -21533,6 +21821,78 @@ struct DiscussionPosition {
     pub(crate) actor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) on_behalf_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepts: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepts_revision: Option<String>,
+}
+
+/// The exact position and revision digest currently agreed upon.
+#[derive(Clone, Serialize)]
+struct AcceptedPosition {
+    id: String,
+    revision: String,
+}
+
+/// One standing participant's latest non-retracted position in the discussion.
+#[derive(Clone, Serialize)]
+struct ParticipantLastPosition {
+    participant: String,
+    position_id: String,
+    round: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepts: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+}
+
+/// A contiguous run of two or more standing positions by the same participant
+/// with no intervening reply from another participant.
+#[derive(Clone, Serialize)]
+struct RepeatedTurn {
+    participant: String,
+    position_ids: Vec<String>,
+    count: usize,
+}
+
+/// A recorded typed acceptance that does not currently establish agreement.
+#[derive(Clone, Serialize)]
+struct InactiveAcceptance {
+    position_id: String,
+    accepts: String,
+    accepts_revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepted_by: Option<String>,
+    round: usize,
+    reason: &'static str,
+}
+
+/// Derived convergence state of a discussion, computed solely from typed
+/// position and acceptance events and exact revision digests — never from prose.
+#[derive(Clone, Serialize)]
+struct DiscussionConvergence {
+    state: &'static str,
+    accepted_position: Option<AcceptedPosition>,
+    accepted_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepted_actor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepted_on_behalf_of: Option<String>,
+    accepted_in_position: Option<String>,
+    accepted_round: Option<usize>,
+    last_positions: Vec<ParticipantLastPosition>,
+    repeated_same_party_turns: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    repeated_turns: Vec<RepeatedTurn>,
+    next_participant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_participant_uncertainty: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inactive_acceptances: Vec<InactiveAcceptance>,
 }
 
 #[derive(Serialize)]
@@ -21586,6 +21946,7 @@ struct DiscussionSummary {
     unrecorded_answer_blocks: Vec<String>,
     rounds: Vec<DiscussionRound>,
     unanswered: Vec<String>,
+    convergence: DiscussionConvergence,
     #[serde(skip_serializing_if = "Option::is_none")]
     resolution: Option<Resolution>,
 }
@@ -21812,6 +22173,8 @@ fn discussion_rounds(
                 .map(str::to_string),
             id: position_id.clone(),
             on_behalf_of: event.on_behalf_of.clone(),
+            accepts: event.accepts.clone(),
+            accepts_revision: event.accepts_revision.clone(),
         });
         let participant = amendments.identity_label(event);
         if !round.participants.contains(&participant) {
@@ -21841,6 +22204,435 @@ fn discussion_rounds(
         .collect::<HashSet<_>>();
 
     (rounds, unanswered, answered)
+}
+
+/// Canonical participant identity for discussion convergence and turn tracking.
+///
+/// Follows Arc's attribution precedence: a represented subject (`--on-behalf-of`)
+/// identifies the party being represented; otherwise a validly recorded model
+/// (qualified by harness when present) is primary; otherwise a declared actor
+/// (qualified by harness when present); otherwise harness or session. Returns
+/// `None` when no participant identity is established.
+fn position_party(event: &JournalEvent, amendments: &Amendments) -> Option<String> {
+    if let Some(subject) = event
+        .on_behalf_of
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(subject.to_string());
+    }
+    let id = event.position_id.as_deref();
+    let model = id
+        .and_then(|id| amendments.field(id, "model", event.model.as_deref()))
+        .or(event.model.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(model) = model {
+        if crate::coordinate::model_defect(model, event.session()).is_none() {
+            return Some(crate::coordinate::display_model(
+                event.harness(),
+                Some(model),
+                event.session(),
+                crate::coordinate::ModelStyle::Via,
+            ));
+        }
+    }
+    let actor = id
+        .and_then(|id| amendments.field(id, "actor", event.actor.as_deref()))
+        .or(event.actor.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(actor) = actor {
+        return Some(match event.harness() {
+            Some(harness) => format!("{actor} via {harness}"),
+            None => actor.to_string(),
+        });
+    }
+    if event.harness().is_some() {
+        return Some(amendments.identity_label(event));
+    }
+    event
+        .session()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Effective stance of a recorded position after amendments and block parsing.
+fn effective_position_stance(
+    event: &JournalEvent,
+    block: Option<&ArtifactEntryBlock<'_>>,
+    amendments: &Amendments,
+    events: &[JournalEvent],
+    filename: &str,
+) -> Option<String> {
+    let block_stance = block.and_then(|block| block_stance_word(block.body, events, filename));
+    let recorded = block_stance.or(event.stance.as_deref());
+    match event.position_id.as_deref() {
+        Some(id) => amendments.field(id, "stance", recorded).map(str::to_string),
+        None => recorded.map(str::to_string),
+    }
+}
+
+/// Content-addressed digest of a position's resolution at its current revision.
+///
+/// Binds the position ID, exact body text, effective stance, question branch,
+/// and effective reply reference. Any body edit (via `journal redact` or manual
+/// rewrite) or resolution-affecting correction (`stance`, `option`, `ref`)
+/// produces a new digest so prior acceptances do not carry forward silently.
+fn position_revision(
+    event: &JournalEvent,
+    block: &ArtifactEntryBlock<'_>,
+    amendments: &Amendments,
+    events: &[JournalEvent],
+    filename: &str,
+) -> Result<String> {
+    let id = event
+        .position_id
+        .as_deref()
+        .context("position event missing position_id")?;
+    let effective_stance =
+        effective_position_stance(event, Some(block), amendments, events, filename);
+    let effective_option = amendments.field(id, "option", event.option.as_deref());
+    let effective_ref = amendments.field(id, "ref", event.reference.as_deref());
+    let payload = serde_json::to_string(&(
+        id,
+        block.body,
+        effective_stance.as_deref(),
+        event.question_id.as_deref(),
+        effective_option,
+        effective_ref,
+    ))?;
+    Ok(crate::journal_exchange::body_digest(&payload))
+}
+
+struct StandingPositionInfo<'a> {
+    pos_idx: usize,
+    log_idx: usize,
+    event: &'a JournalEvent,
+    id: String,
+    party: Option<String>,
+    depth: usize,
+    stance: Option<String>,
+    revision: Option<String>,
+}
+
+/// Derive convergence state, participant last positions, repeated same-party
+/// turns, and next-turn attribution from typed journal events and current
+/// artifact blocks.
+fn derive_convergence(
+    events: &[JournalEvent],
+    filename: &str,
+    body: &str,
+    amendments: &Amendments,
+    position_events: &[&JournalEvent],
+    unplaced: usize,
+) -> DiscussionConvergence {
+    let entry_blocks = artifact_entry_blocks(body, events, filename);
+    let block_by_id: HashMap<&str, &ArtifactEntryBlock<'_>> = entry_blocks
+        .iter()
+        .filter(|block| block.kind == "position")
+        .filter_map(|block| block.id.as_deref().map(|id| (id, block)))
+        .collect();
+
+    let indexed_positions: Vec<(usize, &JournalEvent)> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            event.event == "position" && event.file.as_deref() == Some(filename) && event.known()
+        })
+        .collect();
+    let reopened_indices: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            event.event == "reopened" && event.file.as_deref() == Some(filename) && event.known()
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let positions_by_id: HashMap<&str, usize> = position_events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| event.position_id.as_deref().map(|id| (id, index)))
+        .collect();
+    let references = position_references(position_events, amendments);
+
+    let mut all_info: Vec<StandingPositionInfo<'_>> = Vec::with_capacity(indexed_positions.len());
+    for (pos_idx, (log_idx, event)) in indexed_positions.iter().enumerate() {
+        let Some(id) = event.position_id.clone() else {
+            continue;
+        };
+        let block = block_by_id.get(id.as_str()).copied();
+        let party = position_party(event, amendments);
+        let depth = position_depth(pos_idx, &references, &positions_by_id);
+        let stance = effective_position_stance(event, block, amendments, events, filename);
+        let revision =
+            block.and_then(|b| position_revision(event, b, amendments, events, filename).ok());
+        all_info.push(StandingPositionInfo {
+            pos_idx,
+            log_idx: *log_idx,
+            event,
+            id,
+            party,
+            depth,
+            stance,
+            revision,
+        });
+    }
+
+    let info_by_id: HashMap<&str, usize> = all_info
+        .iter()
+        .enumerate()
+        .map(|(i, info)| (info.id.as_str(), i))
+        .collect();
+
+    let standing: Vec<&StandingPositionInfo<'_>> = all_info
+        .iter()
+        .filter(|info| !amendments.position_retracted(info.event))
+        .collect();
+
+    // Each participant's latest standing position, in first-appearance order.
+    let mut last_positions: Vec<ParticipantLastPosition> = Vec::new();
+    for info in &standing {
+        let Some(participant) = info.party.as_ref() else {
+            continue;
+        };
+        let entry = ParticipantLastPosition {
+            participant: participant.clone(),
+            position_id: info.id.clone(),
+            round: info.depth,
+            stance: info.stance.clone(),
+            accepts: info.event.accepts.clone(),
+            revision: info.revision.clone(),
+        };
+        if let Some(existing) = last_positions
+            .iter_mut()
+            .find(|item| item.participant == *participant)
+        {
+            *existing = entry;
+        } else {
+            last_positions.push(entry);
+        }
+    }
+
+    // Consecutive same-party turns among standing positions (in ledger order).
+    let mut repeated_turns: Vec<RepeatedTurn> = Vec::new();
+    let mut run_party: Option<String> = None;
+    let mut run_ids: Vec<String> = Vec::new();
+    for info in &standing {
+        match (&run_party, &info.party) {
+            (Some(prev), Some(curr)) if prev == curr => {
+                run_ids.push(info.id.clone());
+            }
+            _ => {
+                if let Some(prev) = run_party.take() {
+                    if run_ids.len() >= 2 {
+                        repeated_turns.push(RepeatedTurn {
+                            participant: prev,
+                            count: run_ids.len(),
+                            position_ids: std::mem::take(&mut run_ids),
+                        });
+                    }
+                }
+                run_ids.clear();
+                if let Some(curr) = &info.party {
+                    run_party = Some(curr.clone());
+                    run_ids.push(info.id.clone());
+                }
+            }
+        }
+    }
+    if let Some(prev) = run_party {
+        if run_ids.len() >= 2 {
+            repeated_turns.push(RepeatedTurn {
+                participant: prev,
+                count: run_ids.len(),
+                position_ids: run_ids,
+            });
+        }
+    }
+    let repeated_same_party_turns = !repeated_turns.is_empty();
+
+    // Evaluate standing typed acceptances against exact target revisions and
+    // subsequent challenges/amendments.
+    let mut active_acceptance: Option<&StandingPositionInfo<'_>> = None;
+    let mut inactive_acceptances: Vec<InactiveAcceptance> = Vec::new();
+
+    for (standing_idx, info) in standing.iter().enumerate() {
+        let (Some(target_id), Some(recorded_rev)) = (
+            info.event.accepts.as_deref(),
+            info.event.accepts_revision.as_deref(),
+        ) else {
+            continue;
+        };
+
+        let mut inactive_reason: Option<(&'static str, Option<String>)> = None;
+        if info.party.is_none() || matches!(info.stance.as_deref(), Some("amend" | "against")) {
+            inactive_reason = Some(("invalid-acceptance", None));
+        } else if let Some(&target_idx) = info_by_id.get(target_id) {
+            let target = &all_info[target_idx];
+            if amendments.is_retracted(target_id) {
+                inactive_reason = Some(("target-retracted", target.revision.clone()));
+            } else if target.event.accepts.is_some() || target.party == info.party {
+                inactive_reason = Some(("invalid-acceptance", target.revision.clone()));
+            } else if target.revision.is_none() {
+                inactive_reason = Some(("target-missing", None));
+            } else if target.revision.as_deref() != Some(recorded_rev) {
+                inactive_reason = Some(("target-edited", target.revision.clone()));
+            } else {
+                // Check whether any later standing position supersedes or challenges this acceptance.
+                let superseded = standing[standing_idx + 1..].iter().any(|later| {
+                    let corroborates = later.event.accepts.as_deref() == Some(target_id)
+                        && later.event.accepts_revision.as_deref() == Some(recorded_rev);
+                    if corroborates {
+                        return false;
+                    }
+                    let challenges_stance =
+                        matches!(later.stance.as_deref(), Some("amend" | "against"));
+                    let accepts_other = later.event.accepts.is_some();
+                    let new_root = references[later.pos_idx].is_none();
+                    let after_reopen = reopened_indices
+                        .iter()
+                        .any(|&r| r > info.log_idx && r < later.log_idx);
+                    challenges_stance || accepts_other || new_root || after_reopen
+                });
+                if superseded {
+                    inactive_reason =
+                        Some(("superseded-by-later-position", target.revision.clone()));
+                }
+            }
+        } else {
+            inactive_reason = Some(("target-missing", None));
+        }
+
+        if let Some((reason, current_revision)) = inactive_reason {
+            inactive_acceptances.push(InactiveAcceptance {
+                position_id: info.id.clone(),
+                accepts: target_id.to_string(),
+                accepts_revision: recorded_rev.to_string(),
+                current_revision,
+                accepted_by: info.party.clone(),
+                round: info.depth,
+                reason,
+            });
+        } else {
+            active_acceptance = Some(info);
+        }
+    }
+
+    let (
+        state,
+        accepted_position,
+        accepted_by,
+        accepted_actor,
+        accepted_on_behalf_of,
+        accepted_in_position,
+        accepted_round,
+    ) = match active_acceptance {
+        Some(info) => (
+            "agreed",
+            Some(AcceptedPosition {
+                id: info.event.accepts.clone().unwrap_or_default(),
+                revision: info.event.accepts_revision.clone().unwrap_or_default(),
+            }),
+            info.party.clone(),
+            amendments
+                .field(&info.id, "actor", info.event.actor.as_deref())
+                .map(str::to_string),
+            info.event.on_behalf_of.clone(),
+            Some(info.id.clone()),
+            Some(info.depth),
+        ),
+        None => ("open", None, None, None, None, None, None),
+    };
+
+    // Determine next_participant strictly when two-party alternation uniquely
+    // identifies one; otherwise report explicit uncertainty.
+    let (next_participant, next_participant_uncertainty) = if state == "agreed" {
+        (None, Some("agreed"))
+    } else if unplaced > 0 {
+        (None, Some("unplaced-positions"))
+    } else if standing.is_empty() {
+        (None, Some("no-positions"))
+    } else if standing.iter().any(|info| info.party.is_none()) {
+        (None, Some("unattributed-participant"))
+    } else {
+        let mut distinct_parties: Vec<&str> = Vec::new();
+        for info in &standing {
+            if let Some(p) = info.party.as_deref() {
+                if !distinct_parties.contains(&p) {
+                    distinct_parties.push(p);
+                }
+            }
+        }
+        if distinct_parties.len() == 1 {
+            (None, Some("single-participant"))
+        } else if distinct_parties.len() > 2 {
+            (None, Some("multi-party"))
+        } else if repeated_same_party_turns {
+            (None, Some("repeated-same-party-turns"))
+        } else {
+            let max_depth = standing.iter().map(|info| info.depth).max().unwrap_or(0);
+            let at_max_depth = standing
+                .iter()
+                .filter(|info| info.depth == max_depth)
+                .count();
+            let standing_ids: HashSet<&str> =
+                standing.iter().map(|info| info.id.as_str()).collect();
+            let answered_standing: HashSet<&str> = standing
+                .iter()
+                .filter_map(|info| {
+                    let r = references[info.pos_idx].as_deref()?;
+                    (r != info.id && standing_ids.contains(r)).then_some(r)
+                })
+                .collect();
+            let mut unanswered_parties: Vec<&str> = Vec::new();
+            for info in &standing {
+                if !answered_standing.contains(info.id.as_str()) {
+                    if let Some(p) = info.party.as_deref() {
+                        if !unanswered_parties.contains(&p) {
+                            unanswered_parties.push(p);
+                        }
+                    }
+                }
+            }
+            if at_max_depth > 1 || unanswered_parties.len() > 1 {
+                (None, Some("simultaneous-positions"))
+            } else {
+                let last_party = standing
+                    .last()
+                    .and_then(|info| info.party.as_deref())
+                    .unwrap_or_default();
+                let other = distinct_parties
+                    .iter()
+                    .copied()
+                    .find(|&p| p != last_party)
+                    .map(str::to_string);
+                match other {
+                    Some(next) => (Some(next), None),
+                    None => (None, Some("single-participant")),
+                }
+            }
+        }
+    };
+
+    DiscussionConvergence {
+        state,
+        accepted_position,
+        accepted_by,
+        accepted_actor,
+        accepted_on_behalf_of,
+        accepted_in_position,
+        accepted_round,
+        last_positions,
+        repeated_same_party_turns,
+        repeated_turns,
+        next_participant,
+        next_participant_uncertainty,
+        inactive_acceptances,
+    }
 }
 
 /// A thematic break, or the underline of a setext heading. Either one ends the
@@ -22229,6 +23021,14 @@ fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
 
     let (resolution_status, resolution_basis) = artifact_resolution(&events, filename);
     let (last_position_at, has_archived_positions) = position_metadata(&events, filename);
+    let convergence = derive_convergence(
+        &events,
+        filename,
+        &body,
+        &amendments,
+        &position_events,
+        unplaced,
+    );
     let summary = DiscussionSummary {
         cited_by: relations::backlinks(&events, filename, None),
         storage: if dir.join(filename).try_exists()? {
@@ -22256,6 +23056,7 @@ fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
         unrecorded_answer_blocks,
         rounds,
         unanswered,
+        convergence,
         resolution,
     };
 
@@ -22386,6 +23187,70 @@ fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
              counted in the rounds above; any unmatched text is reported as unplaced",
             summary.detached,
             if summary.detached == 1 { "" } else { "s" },
+        );
+    }
+    match &summary.convergence.accepted_position {
+        Some(accepted) => {
+            let short_rev = accepted.revision.get(..19).unwrap_or(&accepted.revision);
+            println!(
+                "convergence: agreed — {} accepted {} ({short_rev}) in round {} (via {})",
+                summary
+                    .convergence
+                    .accepted_by
+                    .as_deref()
+                    .unwrap_or("unknown"),
+                accepted.id,
+                summary.convergence.accepted_round.unwrap_or(0),
+                summary
+                    .convergence
+                    .accepted_in_position
+                    .as_deref()
+                    .unwrap_or("unknown"),
+            );
+        }
+        None => {
+            println!("convergence: open");
+        }
+    }
+    if let Some(next) = &summary.convergence.next_participant {
+        println!("next turn: {next}");
+    } else if let Some(reason) = summary.convergence.next_participant_uncertainty {
+        if summary.convergence.state == "open" && summary.positions > 0 {
+            println!("next turn: uncertain ({reason})");
+        }
+    }
+    if summary.convergence.repeated_same_party_turns {
+        for run in &summary.convergence.repeated_turns {
+            println!(
+                "repeated turns: {} posted {} consecutive positions without an intervening reply ({})",
+                run.participant,
+                run.count,
+                run.position_ids.join(", ")
+            );
+        }
+    }
+    if !summary.convergence.last_positions.is_empty() {
+        println!("last positions:");
+        for last in &summary.convergence.last_positions {
+            let mut meta = vec![format!("round {}", last.round)];
+            if let Some(stance) = &last.stance {
+                meta.push(format!("stance {stance}"));
+            }
+            if let Some(accepts) = &last.accepts {
+                meta.push(format!("accepts {accepts}"));
+            }
+            println!(
+                "  {}: {} ({})",
+                last.participant,
+                last.position_id,
+                meta.join(", ")
+            );
+        }
+    }
+    for inactive in &summary.convergence.inactive_acceptances {
+        println!(
+            "inactive acceptance: {} accepted {} (round {}) — {}",
+            inactive.position_id, inactive.accepts, inactive.round, inactive.reason
         );
     }
     match &summary.resolution {

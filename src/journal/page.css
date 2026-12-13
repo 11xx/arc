@@ -232,6 +232,19 @@ th:last-child, td:last-child { padding-right: 0; }
   font-size: .8rem;
   line-height: 1.4;
 }
+.block-acceptance {
+  display: inline-block;
+  margin: .6rem 0 0;
+  padding: .25em .6em;
+  border-radius: 3px;
+  background: var(--wash);
+  color: var(--ink);
+  font-size: .8rem;
+  line-height: 1.4;
+}
+.block-acceptance-inactive {
+  color: var(--muted);
+}
 .retracted > :not(.block-header), .retracted .block-header h2 { color: var(--muted); }
 .retracted .block-kind { background: var(--wash); color: var(--muted); }
 

@@ -21020,3 +21020,978 @@ fn journal_projection_cache_is_byte_identical_invalidates_immediately_and_falls_
     strip_ages(&mut r2);
     assert_eq!(c1, r2);
 }
+
+fn latest_position_id(repo: &Repo) -> String {
+    journal_events(&journal_dir(repo))
+        .into_iter()
+        .rev()
+        .find(|event| event["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Claim: `journal position --accepts <id>` records exact typed acceptance
+/// bound to the target position's current revision, deriving `agreed` in
+/// round 2 with exact position ID, revision, accepting actor/participant,
+/// observed round, and participant last positions in JSON, text, and `show`.
+#[test]
+fn journal_discussion_exact_acceptance_converges_in_round_two() {
+    let repo = Repo::new();
+    let file = discussion_fixture(&repo, "exact-accept");
+
+    // Empty discussion starts open with no invented agreement or next turn.
+    let initial =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &file, "--json"]),
+        );
+    assert_eq!(initial["schema"], "journal-discussion/5");
+    assert_eq!(initial["convergence"]["state"], "open");
+    assert!(initial["convergence"]["accepted_position"].is_null());
+    assert!(initial["convergence"]["accepted_by"].is_null());
+    assert!(initial["convergence"]["accepted_round"].is_null());
+    assert!(initial["convergence"]["next_participant"].is_null());
+    assert_eq!(
+        initial["convergence"]["next_participant_uncertainty"],
+        "no-positions"
+    );
+    assert_eq!(initial["convergence"]["repeated_same_party_turns"], false);
+
+    // Round 1: Opus proposes a resolution.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &file,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .env("ARC_ACTOR", "opus-actor")
+        .write_stdin("Adopt strategy A with explicit revision binding.\n")
+        .assert()
+        .success();
+    let pos1 = latest_position_id(&repo);
+
+    let after_p1 =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &file, "--json"]),
+        );
+    assert_eq!(after_p1["convergence"]["state"], "open");
+    assert!(after_p1["convergence"]["next_participant"].is_null());
+    assert_eq!(
+        after_p1["convergence"]["next_participant_uncertainty"],
+        "single-participant"
+    );
+    assert_eq!(
+        after_p1["convergence"]["last_positions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        after_p1["convergence"]["last_positions"][0]["position_id"],
+        pos1
+    );
+    assert_eq!(after_p1["convergence"]["last_positions"][0]["round"], 1);
+    let rev1 = after_p1["convergence"]["last_positions"][0]["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(rev1.starts_with("sha256:"), "{rev1}");
+
+    // Round 2: Sol replies with typed acceptance (no --body-file required).
+    repo.arc(&repo.root)
+        .args(["journal", "position", &file, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .env("ARC_ACTOR", "sol-actor")
+        .assert()
+        .success();
+    let pos2 = latest_position_id(&repo);
+
+    let summary =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &file, "--json"]),
+        );
+    assert_eq!(summary["convergence"]["state"], "agreed");
+    assert_eq!(summary["convergence"]["accepted_position"]["id"], pos1);
+    assert_eq!(
+        summary["convergence"]["accepted_position"]["revision"],
+        rev1
+    );
+    assert_eq!(
+        summary["convergence"]["accepted_by"],
+        "gpt-6.2-sol via codex"
+    );
+    assert_eq!(summary["convergence"]["accepted_actor"], "sol-actor");
+    assert_eq!(summary["convergence"]["accepted_in_position"], pos2);
+    assert_eq!(summary["convergence"]["accepted_round"], 2);
+    assert_eq!(summary["convergence"]["repeated_same_party_turns"], false);
+    assert!(summary["convergence"]["next_participant"].is_null());
+    assert_eq!(
+        summary["convergence"]["next_participant_uncertainty"],
+        "agreed"
+    );
+    assert_eq!(
+        summary["convergence"]["last_positions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        summary["convergence"]["last_positions"][1]["position_id"],
+        pos2
+    );
+    assert_eq!(summary["convergence"]["last_positions"][1]["accepts"], pos1);
+    assert_eq!(summary["rounds"][1]["depth"], 2);
+    assert_eq!(summary["rounds"][1]["positions"][0]["accepts"], pos1);
+    assert_eq!(
+        summary["rounds"][1]["positions"][0]["accepts_revision"],
+        rev1
+    );
+
+    // Human text summary and `journal show --json` carry the same facts.
+    let text = stdout(repo.arc(&repo.root).args(["journal", "discussion", &file]));
+    assert!(
+        text.contains(&format!(
+            "convergence: agreed — gpt-6.2-sol via codex accepted {pos1}"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("in round 2"), "{text}");
+
+    let shown = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &file, "--json"]),
+    );
+    assert_eq!(shown["positions"][1]["accepts"], pos1);
+    assert_eq!(shown["positions"][1]["accepts_revision"], rev1);
+}
+
+/// Claim: acceptance with commentary prose ("I accept, though watch X")
+/// remains `agreed` — structural facts govern, prose never amends the
+/// resolution, and the commentary is preserved verbatim.
+#[test]
+fn journal_discussion_acceptance_with_commentary_remains_agreed() {
+    let repo = Repo::new();
+    let file = discussion_fixture(&repo, "accept-commentary");
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &file,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-a")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Keep the timeout at 10s.\n")
+        .assert()
+        .success();
+    let pos1 = latest_position_id(&repo);
+
+    let commentary = "I accept, though watch X — but check edge case Y during rollout.\n";
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &file,
+            "--accepts",
+            &pos1,
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-b")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .write_stdin(commentary)
+        .assert()
+        .success();
+
+    let summary =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &file, "--json"]),
+        );
+    assert_eq!(summary["convergence"]["state"], "agreed");
+    assert_eq!(summary["convergence"]["accepted_position"]["id"], pos1);
+    assert_eq!(summary["convergence"]["accepted_round"], 2);
+
+    let body = fs::read_to_string(journal_dir(&repo).join(&file)).unwrap();
+    assert!(body.contains("I accept, though watch X"), "{body}");
+}
+
+/// Claim: conditional acceptance filed as `--stance amend` keeps the
+/// discussion `open` and passes the turn back; a later amendment after an
+/// earlier acceptance does not inherit that acceptance and requires fresh
+/// acceptance of the new position.
+#[test]
+fn journal_discussion_amendment_stays_open_and_does_not_carry_earlier_acceptance() {
+    let repo = Repo::new();
+    let file = discussion_fixture(&repo, "amend-no-carry");
+
+    // Round 1: Opus proposes.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &file,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Proposal v1.\n")
+        .assert()
+        .success();
+    let pos1 = latest_position_id(&repo);
+
+    // Round 2: Sol posts conditional acceptance as `--stance amend`.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &file,
+            "--ref",
+            &pos1,
+            "--stance",
+            "amend",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .write_stdin("I accept if we add guard X (Proposal v2).\n")
+        .assert()
+        .success();
+    let pos2 = latest_position_id(&repo);
+
+    let mid = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "discussion", &file, "--json"]),
+    );
+    assert_eq!(mid["convergence"]["state"], "open");
+    assert!(mid["convergence"]["accepted_position"].is_null());
+    assert_eq!(
+        mid["convergence"]["next_participant"],
+        "claude-opus-4-6 via claude"
+    );
+    assert!(mid["convergence"]["next_participant_uncertainty"].is_null());
+
+    // Round 3: Opus accepts Proposal v2 -> agreed on pos2.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &file,
+            "--accepts",
+            &pos2,
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Agreed on v2.\n")
+        .assert()
+        .success();
+    let pos3 = latest_position_id(&repo);
+
+    let agreed = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "discussion", &file, "--json"]),
+    );
+    assert_eq!(agreed["convergence"]["state"], "agreed");
+    assert_eq!(agreed["convergence"]["accepted_position"]["id"], pos2);
+    assert_eq!(agreed["convergence"]["accepted_round"], 3);
+    let rev2 = agreed["convergence"]["accepted_position"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Round 4: Sol posts a new amendment replying to pos3 -> earlier acceptance
+    // of pos2 must NOT carry over; state returns to `open` and turn passes to Opus.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &file,
+            "--ref",
+            &pos3,
+            "--stance",
+            "amend",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .write_stdin("Actually, Proposal v3 changes the scope.\n")
+        .assert()
+        .success();
+    let pos4 = latest_position_id(&repo);
+
+    let reopened_by_amend =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &file, "--json"]),
+        );
+    assert_eq!(reopened_by_amend["convergence"]["state"], "open");
+    assert!(reopened_by_amend["convergence"]["accepted_position"].is_null());
+    assert_eq!(
+        reopened_by_amend["convergence"]["next_participant"],
+        "claude-opus-4-6 via claude"
+    );
+    assert_eq!(
+        reopened_by_amend["convergence"]["inactive_acceptances"][0]["position_id"],
+        pos3
+    );
+    assert_eq!(
+        reopened_by_amend["convergence"]["inactive_acceptances"][0]["reason"],
+        "superseded-by-later-position"
+    );
+
+    // Round 5: Fresh acceptance of pos4 converges on pos4 with a distinct revision.
+    repo.arc(&repo.root)
+        .args(["journal", "position", &file, "--accepts", &pos4])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .assert()
+        .success();
+    let final_view =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &file, "--json"]),
+        );
+    assert_eq!(final_view["convergence"]["state"], "agreed");
+    assert_eq!(final_view["convergence"]["accepted_position"]["id"], pos4);
+    assert_ne!(
+        final_view["convergence"]["accepted_position"]["revision"],
+        rev2
+    );
+    assert_eq!(final_view["convergence"]["accepted_round"], 5);
+}
+
+/// Claim: contradictory, duplicate, missing, foreign, self-accepting,
+/// retracted, and acceptance-of-acceptance relationships are cleanly refused
+/// without writing any block or event.
+#[test]
+fn journal_position_accepts_refuses_contradictory_duplicate_missing_foreign_and_self() {
+    let repo = Repo::new();
+    let disc_a = discussion_fixture(&repo, "accept-rules-a");
+    let disc_b = discussion_fixture(&repo, "accept-rules-b");
+
+    // Seed positions in disc_a and disc_b.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc_a,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Position A1.\n")
+        .assert()
+        .success();
+    let pos_a1 = latest_position_id(&repo);
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc_b,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Foreign position B1.\n")
+        .assert()
+        .success();
+    let pos_b1 = latest_position_id(&repo);
+
+    let events_before = fs::read_to_string(journal_dir(&repo).join("events.jsonl")).unwrap();
+    let body_before = fs::read_to_string(journal_dir(&repo).join(&disc_a)).unwrap();
+
+    // 1. Contradictory --accepts + --stance amend.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc_a,
+            "--accepts",
+            &pos_a1,
+            "--stance",
+            "amend",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .write_stdin("Conditional.\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "cannot combine --accepts with --stance amend",
+        ));
+
+    // 2. Contradictory --accepts + --stance against.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc_a,
+            "--accepts",
+            &pos_a1,
+            "--stance",
+            "against",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .write_stdin("Nope.\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "cannot combine --accepts with --stance against",
+        ));
+
+    // 3. Contradictory --accepts + body opening with `Position: amend`.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc_a,
+            "--accepts",
+            &pos_a1,
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .write_stdin("Position: amend\nChanging scope.\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("opening `Position: amend`"));
+
+    // 4. Missing / nonexistent position ID.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc_a,
+            "--accepts",
+            "pos-01000000000000000000000000",
+        ])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no recorded position"));
+
+    // 5. Foreign-discussion position ID.
+    repo.arc(&repo.root)
+        .args(["journal", "position", &disc_a, "--accepts", &pos_b1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(&disc_b));
+
+    // 6. Self-acceptance (same participant).
+    repo.arc(&repo.root)
+        .args(["journal", "position", &disc_a, "--accepts", &pos_a1])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus-2")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("cannot accept your own position"));
+
+    // None of the refusals wrote any event or Markdown text.
+    assert_eq!(
+        fs::read_to_string(journal_dir(&repo).join("events.jsonl")).unwrap(),
+        events_before
+    );
+    assert_eq!(
+        fs::read_to_string(journal_dir(&repo).join(&disc_a)).unwrap(),
+        body_before
+    );
+
+    // Now Sol accepts pos_a1 validly.
+    repo.arc(&repo.root)
+        .args(["journal", "position", &disc_a, "--accepts", &pos_a1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .success();
+    let pos_accept = latest_position_id(&repo);
+
+    // 7. Duplicate acceptance by the same participant at the same revision.
+    repo.arc(&repo.root)
+        .args(["journal", "position", &disc_a, "--accepts", &pos_a1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("already accepted"));
+
+    // 8. Contradictory amendment by the same participant who holds a standing acceptance.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc_a,
+            "--ref",
+            &pos_a1,
+            "--stance",
+            "amend",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .write_stdin("Wait, amend it.\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "already holds a standing acceptance",
+        ));
+
+    // 9. Accepting an acceptance position itself is refused.
+    repo.arc(&repo.root)
+        .args(["journal", "position", &disc_a, "--accepts", &pos_accept])
+        .env("ARC_HARNESS", "opencode")
+        .env("ARC_SESSION", "s-third")
+        .env("ARC_MODEL", "kimi-k3")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("is itself an acceptance"));
+
+    // 10. Correcting an accepting position's stance to amend is refused.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "correct",
+            &disc_a,
+            "--target",
+            &pos_accept,
+            "--field",
+            "stance",
+            "--value",
+            "amend",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("cannot correct stance"));
+}
+
+/// Claim: editing an accepted position (via `journal redact`), correcting its
+/// resolution-affecting fields (`stance`), or retracting it invalidates prior
+/// acceptance so it does not carry forward; fresh acceptance of the new
+/// revision succeeds.
+#[test]
+fn journal_discussion_edit_correction_and_retraction_invalidate_acceptance() {
+    let repo = Repo::new();
+    let file = discussion_fixture(&repo, "edit-invalidates");
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &file,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Ship version alpha.\n")
+        .assert()
+        .success();
+    let pos1 = latest_position_id(&repo);
+
+    repo.arc(&repo.root)
+        .args(["journal", "position", &file, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .success();
+    let pos2 = latest_position_id(&repo);
+
+    let before = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "discussion", &file, "--json"]),
+    );
+    assert_eq!(before["convergence"]["state"], "agreed");
+    let old_rev = before["convergence"]["accepted_position"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Redact pos1's body text -> acceptance must NOT carry over.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "redact",
+            &file,
+            "--replace",
+            "Ship version alpha.",
+            "--with",
+            "Ship version beta.",
+            "--reason",
+            "revised target text",
+        ])
+        .assert()
+        .success();
+
+    let after_edit =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &file, "--json"]),
+        );
+    assert_eq!(after_edit["convergence"]["state"], "open");
+    assert!(after_edit["convergence"]["accepted_position"].is_null());
+    assert_eq!(
+        after_edit["convergence"]["inactive_acceptances"][0]["position_id"],
+        pos2
+    );
+    assert_eq!(
+        after_edit["convergence"]["inactive_acceptances"][0]["reason"],
+        "target-edited"
+    );
+    assert_eq!(
+        after_edit["convergence"]["inactive_acceptances"][0]["accepts_revision"],
+        old_rev
+    );
+    let new_rev = after_edit["convergence"]["inactive_acceptances"][0]["current_revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(new_rev, old_rev);
+
+    // Sol can accept pos1 again at its NEW revision (not a duplicate of old_rev).
+    repo.arc(&repo.root)
+        .args(["journal", "position", &file, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .success();
+    let after_reaccept =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &file, "--json"]),
+        );
+    assert_eq!(after_reaccept["convergence"]["state"], "agreed");
+    assert_eq!(
+        after_reaccept["convergence"]["accepted_position"]["revision"],
+        new_rev
+    );
+
+    // Correcting pos1's stance also invalidates acceptance.
+    repo.arc(&repo.root)
+        .args([
+            "journal", "correct", &file, "--target", &pos1, "--field", "stance", "--value", "amend",
+        ])
+        .assert()
+        .success();
+    let after_correct =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &file, "--json"]),
+        );
+    assert_eq!(after_correct["convergence"]["state"], "open");
+
+    // Retracting pos1 marks it retracted and refuses new acceptance.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "retract",
+            &file,
+            "--target",
+            &pos1,
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Withdrawn proposal.\n")
+        .assert()
+        .success();
+    let after_retract =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &file, "--json"]),
+        );
+    assert_eq!(after_retract["convergence"]["state"], "open");
+    assert!(after_retract["convergence"]["inactive_acceptances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["reason"] == "target-retracted"));
+
+    repo.arc(&repo.root)
+        .args(["journal", "position", &file, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("was retracted"));
+}
+
+/// Claim: consecutive positions by the same participant without an intervening
+/// reply are flagged; simultaneous and multi-party writers report uncertain
+/// `next_participant`.
+#[test]
+fn journal_discussion_flags_repeated_turns_and_uncertain_next_participant() {
+    let repo = Repo::new();
+
+    // 1. Repeated same-party consecutive turns (replaying four posts without a reply).
+    let repeated_file = discussion_fixture(&repo, "repeated-turns");
+    let mut ids = Vec::new();
+    for i in 1..=4 {
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "position",
+                &repeated_file,
+                "--stance",
+                "for",
+                "--body-file",
+                "-",
+            ])
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_MODEL", "claude-opus-4-6")
+            .write_stdin(format!("Burst position {i}.\n"))
+            .assert()
+            .success();
+        ids.push(latest_position_id(&repo));
+    }
+    let rep_view =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &repeated_file, "--json"]),
+        );
+    assert_eq!(rep_view["convergence"]["repeated_same_party_turns"], true);
+    assert_eq!(rep_view["convergence"]["repeated_turns"][0]["count"], 4);
+    assert_eq!(
+        rep_view["convergence"]["repeated_turns"][0]["position_ids"],
+        serde_json::json!(ids)
+    );
+    assert!(rep_view["convergence"]["next_participant"].is_null());
+
+    // Text view flags repeated turns explicitly.
+    let rep_text = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "discussion", &repeated_file]),
+    );
+    assert!(
+        rep_text.contains("posted 4 consecutive positions without an intervening reply"),
+        "{rep_text}"
+    );
+
+    // 2. Simultaneous two-party writers (both in round 1 without replying to each other).
+    let sim_file = discussion_fixture(&repo, "simultaneous-writers");
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &sim_file,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Opening from Opus.\n")
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &sim_file,
+            "--stance",
+            "against",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .write_stdin("Simultaneous opening from Sol.\n")
+        .assert()
+        .success();
+    let sim_view =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &sim_file, "--json"]),
+        );
+    assert_eq!(sim_view["convergence"]["state"], "open");
+    assert!(sim_view["convergence"]["next_participant"].is_null());
+    assert_eq!(
+        sim_view["convergence"]["next_participant_uncertainty"],
+        "simultaneous-positions"
+    );
+
+    // 3. Multi-party writers (3 distinct participants).
+    let multi_file = discussion_fixture(&repo, "multi-party");
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &multi_file,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Party 1.\n")
+        .assert()
+        .success();
+    let mp1 = latest_position_id(&repo);
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &multi_file,
+            "--ref",
+            &mp1,
+            "--stance",
+            "amend",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .write_stdin("Party 2.\n")
+        .assert()
+        .success();
+    let mp2 = latest_position_id(&repo);
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &multi_file,
+            "--ref",
+            &mp2,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "opencode")
+        .env("ARC_MODEL", "kimi-k3")
+        .write_stdin("Party 3.\n")
+        .assert()
+        .success();
+    let multi_view =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &multi_file, "--json"]),
+        );
+    assert_eq!(multi_view["convergence"]["state"], "open");
+    assert!(multi_view["convergence"]["next_participant"].is_null());
+    assert_eq!(
+        multi_view["convergence"]["next_participant_uncertainty"],
+        "multi-party"
+    );
+    assert_eq!(
+        multi_view["convergence"]["last_positions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+/// Claim: legacy prose-only discussions (including prose containing `agree: yes`
+/// or `I accept`) replay unchanged as `open` with no invented agreement or
+/// next participant.
+#[test]
+fn journal_discussion_legacy_prose_only_replays_open_without_invented_agreement() {
+    let repo = Repo::new();
+    let seed = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "note",
+                "legacy-prose",
+                "--kind",
+                "discussion",
+                "--no-scaffold",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(
+                "# Legacy prose debate\n\n\
+                 ### Position (alice, 2026-01-01T00:00:00Z)\n\n\
+                 Position: for\n\
+                 Proposal A.\n\n\
+                 ### Position (bob, 2026-01-01T00:05:00Z)\n\n\
+                 Position: for\n\
+                 agree: yes — I accept Proposal A.\n",
+            ),
+    );
+    let file = PathBuf::from(seed.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    let summary =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &file, "--json"]),
+        );
+    assert_eq!(summary["positions"], 2);
+    assert_eq!(summary["unplaced"], 2);
+    assert_eq!(summary["convergence"]["state"], "open");
+    assert!(summary["convergence"]["accepted_position"].is_null());
+    assert!(summary["convergence"]["accepted_by"].is_null());
+    assert!(summary["convergence"]["accepted_round"].is_null());
+    assert!(summary["convergence"]["last_positions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(summary["convergence"]["repeated_same_party_turns"], false);
+    assert!(summary["convergence"]["next_participant"].is_null());
+    assert_eq!(
+        summary["convergence"]["next_participant_uncertainty"],
+        "unplaced-positions"
+    );
+}
