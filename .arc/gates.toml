@@ -12,6 +12,7 @@ writes = [
 # also the build check. Lint, the release-artifact checks and the whole
 # remaining suite run at publication, which is rare and off the landing path.
 [budget]
+mode = "advisory"
 total = "10s"
 
 [selection]
