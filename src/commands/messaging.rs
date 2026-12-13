@@ -1338,11 +1338,15 @@ fn render_waiting_spools(ctx: &Ctx, states: &BTreeMap<String, crate::state::Chan
     println!("  file them with: arc journal spool --promote (from the worktree)");
 }
 
+/// Maximum number of primary open journal items shown inline in default
+/// `arc catchup` text output before pointing to `arc journal open`.
+const CATCHUP_JOURNAL_PREVIEW_LIMIT: usize = 3;
+
 /// Orient a session in one call: the ledger's actionable buckets, then the
 /// journal's lanes, memories, and backlog. `inbox` answers what is already
 /// open; this answers what is waiting, which is the larger question and the
 /// one a session starting cold actually has.
-pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, json: bool) -> Result<i32> {
+pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) -> Result<i32> {
     // Recordings are discovered while the ledger and journal are read: the
     // scan needs only the checkout. A sandbox points discovery's environment
     // at its own roots, which is process-wide, so there it runs in turn.
@@ -1575,8 +1579,9 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, json: bool) -> Result<i
     render_deferred(&inbox.deferred);
     render_finding_deferrals(&inbox.finding_deferrals);
     render_unowned(&inbox, Some(limit));
+    let journal_preview_limit = (!all).then_some(limit.min(CATCHUP_JOURNAL_PREVIEW_LIMIT));
     match journal {
-        Ok(journal) => journal.render(),
+        Ok(journal) => journal.render(journal_preview_limit),
         Err(error) => println!("journal: unavailable ({error:#})"),
     }
     Ok(0)

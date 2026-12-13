@@ -1175,3 +1175,113 @@ fn pre_change_lane_compares_a_contract_without_creating_a_ledger() {
     assert_eq!(fs::read(&log).unwrap(), before);
     assert!(!ledger.exists());
 }
+
+/// Claim: `arc coordinate --series` text output shows open/in-flight/blocked
+/// changes and collapses integrated/closed changes to one summary line
+/// (`N integrated — pass --all to show`) by default, expands all changes with
+/// `--all`, and keeps `arc-coordination/1` JSON full and unchanged.
+#[test]
+fn series_coordinate_collapses_integrated_changes_by_default_and_keeps_json_full() {
+    let repo = Repo::new();
+    stdout(repo.arc(&repo.root).args([
+        "progress", "start", "ship", "--title", "Ship", "--item", "Landed", "--item", "Active",
+    ]));
+
+    // Landed change linked to i1, with a completed dispatch.
+    let landed = opened_change_id(&stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "landed", "--item", "ship:i1"]),
+    ));
+    let landed_wt = repo.home.join(".worktrees/repo-landed");
+    repo.commit(&landed_wt, "landed.txt", "done\n", "feat: landed");
+    stdout(repo.arc(&landed_wt).args(["snapshot", "landed"]));
+    let ended_dispatch = dispatch(&repo, "--change", &landed);
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "end", &ended_dispatch, "--outcome", "completed"]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["review", "landed", "--verdict", "approved"]),
+    );
+    stdout(repo.arc(&repo.root).args(["integrate", "landed"]));
+    git(
+        &repo.root,
+        &["worktree", "remove", landed_wt.to_str().unwrap()],
+    );
+    git(&repo.root, &["branch", "-d", "arc/landed"]);
+
+    // Active change linked to i2, with an active (unended) dispatch.
+    let active = opened_change_id(&stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "active", "--item", "ship:i2"]),
+    ));
+    let active_dispatch = dispatch(&repo, "--change", &active);
+
+    // Default text collapses the integrated change (and its ended dispatch)
+    // while showing the open change and its active dispatch.
+    let default_text = stdout(
+        repo.arc(&repo.root)
+            .args(["coordinate", "--series", "ship"]),
+    );
+    assert!(
+        default_text.contains("1 integrated — pass --all to show"),
+        "{default_text}"
+    );
+    assert!(
+        default_text
+            .lines()
+            .any(|line| { line.starts_with("change ") && line.contains(&active) }),
+        "active change missing:\n{default_text}"
+    );
+    assert!(
+        !default_text
+            .lines()
+            .any(|line| { line.starts_with("change ") && line.contains(&landed) }),
+        "integrated change should be collapsed by default:\n{default_text}"
+    );
+    assert!(
+        default_text.contains(&active_dispatch),
+        "active dispatch should stay visible:\n{default_text}"
+    );
+    assert!(
+        !default_text.contains(&ended_dispatch),
+        "ended dispatch on collapsed integrated change should be omitted:\n{default_text}"
+    );
+
+    // `--all` expands integrated changes and their dispatches in full.
+    let expanded_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["coordinate", "--series", "ship", "--all"]),
+        );
+    assert!(
+        !expanded_text.contains("pass --all to show"),
+        "{expanded_text}"
+    );
+    assert!(
+        expanded_text
+            .lines()
+            .any(|line| { line.starts_with("change ") && line.contains(&landed) }),
+        "integrated change missing with --all:\n{expanded_text}"
+    );
+    assert!(
+        expanded_text.contains(&ended_dispatch),
+        "ended dispatch missing with --all:\n{expanded_text}"
+    );
+
+    // `arc-coordination/1` JSON remains full without `--all`.
+    let json = report(&repo, "--series", "ship");
+    assert_eq!(json["schema"], "arc-coordination/1", "{json}");
+    let changes = json["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2, "{json}");
+    assert!(
+        changes.iter().any(|c| c["change_id"] == landed),
+        "integrated change missing from JSON:\n{json}"
+    );
+    assert!(
+        changes.iter().any(|c| c["change_id"] == active),
+        "active change missing from JSON:\n{json}"
+    );
+    assert_eq!(json["dispatches"].as_array().unwrap().len(), 2, "{json}");
+}

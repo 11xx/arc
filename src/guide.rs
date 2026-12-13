@@ -8027,11 +8027,10 @@ PROGRESS
   items), and `arc watch <series> --until item-ready|wave-done [--wave W]`
   waits on the workspace feed until a ready item or completed wave appears.
 
-  `arc progress` and `arc progress list` (`--plain`, `--json`, `--ready`)
-  print every non-retired series of this project in full, one block per
-  series; `arc progress <series>` narrows to one and reads a retired series
-  too. After the local blocks come any open journal questions waiting on a
-  person.
+  `arc progress` / `arc progress list` (`--plain`, `--json`, `--ready`,
+  `--all`) expand incomplete series and collapse 100%-complete unretired
+  ones (`--all` or `--plain` expands); `arc progress <series>` reads one
+  (retired too). Open person questions follow.
 
   One report prints in three forms. The default is a view for a person. A
   series is its title, a bar of twenty cells shared in proportion between

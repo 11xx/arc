@@ -77,6 +77,9 @@ pub(crate) struct CoordinateArgs {
     /// Select a recorded footprint by exact REPOSITORY_ID::CHANGE=PATCHSET (repeatable, default latest)
     #[arg(long, requires = "overlap")]
     at_patchset: Vec<String>,
+    /// Show integrated and closed changes in text output instead of collapsing them
+    #[arg(long)]
+    all: bool,
     /// Emit arc-coordination/1 JSON, or arc-overlap/1 with --overlap
     #[arg(long)]
     json: bool,
@@ -1005,13 +1008,13 @@ pub(crate) fn run(ctx: &Ctx, args: CoordinateArgs) -> Result<i32> {
                 })?
             );
         } else {
-            view::print_report(&report);
+            view::print_report(&report, args.all);
             view::print_comparison(&comparison, &report);
         }
     } else if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        view::print_report(&report);
+        view::print_report(&report, args.all);
     }
     Ok(0)
 }

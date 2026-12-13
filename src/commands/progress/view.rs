@@ -16,6 +16,9 @@ const TITLE_COLUMN: usize = 56;
 /// The columns a narrow terminal keeps free after a stage, enough for a
 /// revision and an age.
 const DETAIL: usize = 20;
+/// Maximum open person questions shown inline in a default terminal listing
+/// before pointing to `arc journal questions` or `--all`.
+const WAITING_QUESTIONS_DEFAULT_LIMIT: usize = 5;
 
 pub(super) struct View {
     look: Look,
@@ -37,8 +40,11 @@ impl View {
     }
 
     /// One project's report: its series, the related series of other
-    /// projects, then the questions that wait on a person.
-    pub(super) fn project(&mut self, report: &ProgressReport) {
+    /// projects, then the questions that wait on a person. When
+    /// `collapse_complete` is set, 100%-complete unretired series collapse to
+    /// one line with a retire hint and verbose waiting-question lists cap to
+    /// a compact preview.
+    pub(super) fn project(&mut self, report: &ProgressReport, collapse_complete: bool) {
         if report.series.is_empty() {
             self.lines.push(
                 "no active progress series; start one with `arc progress start <topic> --title <title>`"
@@ -47,7 +53,11 @@ impl View {
         }
         for series in &report.series {
             self.blank();
-            self.series(series);
+            if collapse_complete && is_complete_unretired(series) {
+                self.series_collapsed(series);
+            } else {
+                self.series(series);
+            }
         }
         if !report.related.is_empty() {
             self.section("related series in other projects");
@@ -62,8 +72,25 @@ impl View {
                 report.waiting_on_person.len()
             ));
             self.blank();
-            for question in &report.waiting_on_person {
+            let shown = if collapse_complete {
+                report
+                    .waiting_on_person
+                    .len()
+                    .min(WAITING_QUESTIONS_DEFAULT_LIMIT)
+            } else {
+                report.waiting_on_person.len()
+            };
+            for question in &report.waiting_on_person[..shown] {
                 self.question(question);
+            }
+            let omitted = report.waiting_on_person.len().saturating_sub(shown);
+            if omitted > 0 {
+                self.lines.push(format!(
+                    "  {}",
+                    self.dim(&format!(
+                        "+{omitted} more — arc journal questions (or pass --all)"
+                    ))
+                ));
             }
         }
     }
@@ -116,6 +143,25 @@ impl View {
             "{} {}",
             self.dim("──"),
             self.look.paint(BOLD, name)
+        ));
+    }
+
+    fn series_collapsed(&mut self, series: &SeriesReport) {
+        self.lines.push(format!(
+            "{} {}  {}  {}",
+            self.look.paint(GREEN, "✓"),
+            self.look.paint(BOLD, &series.title),
+            self.look.paint(
+                GREEN,
+                &format!(
+                    "{} of {} · 100%",
+                    series.counts.complete, series.counts.items
+                )
+            ),
+            self.dim(&format!(
+                "complete — arc progress retire {} (or pass --all)",
+                topic(&series.file)
+            ))
         ));
     }
 
@@ -516,6 +562,14 @@ impl View {
             seconds => format!("{}d ago", seconds / 86_400),
         }
     }
+}
+
+/// Whether a series is 100%-complete and still unretired, eligible for
+/// single-line collapsing in default terminal listings.
+fn is_complete_unretired(series: &SeriesReport) -> bool {
+    series.retired.is_none()
+        && series.counts.items > 0
+        && series.counts.complete == series.counts.items
 }
 
 /// The topic a series is named by on the command line, or its filename when
@@ -981,5 +1035,53 @@ ship-it · 1 added since the start
         }
         stripped.push_str(rest);
         assert_eq!(stripped, text);
+    }
+
+    /// Complete unretired series collapse to one compact line with a retire
+    /// hint when `collapse_complete` is enabled, while incomplete series render
+    /// in full and `collapse_complete = false` expands everything.
+    #[test]
+    fn complete_unretired_series_collapses_in_default_list_view() {
+        let mut done_series = series(vec![row("i1", "Finished step", "integrated")]);
+        done_series.file = "20260101T000000Z-done-work-progress.md".to_string();
+        done_series.title = "Done work".to_string();
+        let active_series = sample();
+        let report = ProgressReport {
+            schema: "arc-progress/1",
+            journal_dir: "/journal".to_string(),
+            series: vec![done_series, active_series],
+            related: Vec::new(),
+            waiting_on_person: Vec::new(),
+        };
+
+        let mut compact = View::new(look(false, None), now());
+        compact.project(&report, true);
+        let compact_text = compact.finish();
+        assert!(
+            compact_text.contains(
+                "✓ Done work  1 of 1 · 100%  complete — arc progress retire done-work (or pass --all)"
+            ),
+            "{compact_text}"
+        );
+        assert!(
+            !compact_text.contains("Finished step"),
+            "collapsed series should omit per-item rows:\n{compact_text}"
+        );
+        assert!(
+            compact_text.contains("Lay the keel") && compact_text.contains("Launch"),
+            "active incomplete series should render in full:\n{compact_text}"
+        );
+
+        let mut expanded = View::new(look(false, None), now());
+        expanded.project(&report, false);
+        let expanded_text = expanded.finish();
+        assert!(
+            expanded_text.contains("Finished step"),
+            "expanded view should list items of complete series:\n{expanded_text}"
+        );
+        assert!(
+            !expanded_text.contains("arc progress retire done-work"),
+            "expanded view should not emit collapsed retire hint:\n{expanded_text}"
+        );
     }
 }

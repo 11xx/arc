@@ -49,6 +49,10 @@ pub struct ProgressArgs {
     /// not waiting on a person)
     #[arg(long)]
     ready: bool,
+    /// Expand 100%-complete unretired series in the terminal listing instead of
+    /// collapsing each to one summary line
+    #[arg(long, conflicts_with = "settlement")]
+    all: bool,
     /// Trace intent for one named series, including removed items and
     /// exact prerequisites. See `arc guide settlement` (JSON: arc-settlement/1)
     #[arg(long, requires = "series", conflicts_with = "ready")]
@@ -80,8 +84,8 @@ impl Form {
 pub enum ProgressCmd {
     /// List every active (non-retired) series of this project
     ///
-    /// Equivalent to bare `arc progress`, accepting `--plain`, `--json`, and
-    /// `--ready`.
+    /// Equivalent to bare `arc progress`, accepting `--plain`, `--json`,
+    /// `--ready`, and `--all`.
     List {
         /// Print the complete text, one fact per line and never painted,
         /// instead of the terminal view
@@ -94,6 +98,10 @@ pub enum ProgressCmd {
         /// not waiting on a person)
         #[arg(long)]
         ready: bool,
+        /// Expand 100%-complete unretired series in the terminal listing
+        /// instead of collapsing each to one summary line
+        #[arg(long)]
+        all: bool,
     },
     /// Start a series: write a `progress` artifact and declare its items
     ///
@@ -552,12 +560,18 @@ pub fn run(ctx: &Ctx, args: ProgressArgs) -> Result<i32> {
             ctx,
             args.series.as_deref(),
             args.ready,
+            args.all,
             Form::of(args.plain, args.json),
         );
     };
     match command {
-        ProgressCmd::List { plain, json, ready } => {
-            return report(ctx, None, ready, Form::of(plain, json));
+        ProgressCmd::List {
+            plain,
+            json,
+            ready,
+            all,
+        } => {
+            return report(ctx, None, ready, all, Form::of(plain, json));
         }
         ProgressCmd::Start {
             topic,
@@ -1367,14 +1381,14 @@ fn recorded_relation(ctx: &Ctx, name: &str, target: &str) -> Result<RelatedSerie
 
 // --- Reporting -----------------------------------------------------------
 
-fn report(ctx: &Ctx, name: Option<&str>, ready_only: bool, form: Form) -> Result<i32> {
+fn report(ctx: &Ctx, name: Option<&str>, ready_only: bool, all: bool, form: Form) -> Result<i32> {
     let report = build(ctx, name, ready_only)?;
     match form {
         Form::Json => println!("{}", serde_json::to_string_pretty(&report)?),
         Form::Plain => render_report(&report),
         Form::Terminal => {
             let mut view = view::View::new(crate::terminal::Look::of_stdout(), Utc::now());
-            view.project(&report);
+            view.project(&report, name.is_none() && !all);
             println!("{}", view.finish());
         }
     }

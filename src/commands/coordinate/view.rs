@@ -1,4 +1,6 @@
 use super::{Claim, Coordination, RunOutcome, RunSubject, TrackRole};
+use crate::model::Closure;
+use std::collections::BTreeSet;
 
 fn show_claim(claim: &Claim) {
     let status = if claim.expired {
@@ -21,7 +23,8 @@ fn show_claim(claim: &Claim) {
     );
 }
 
-pub(super) fn print_report(report: &Coordination) {
+pub(super) fn print_report(report: &Coordination, all: bool) {
+    let active_only = report.scope.kind == "series" && !all;
     println!(
         "{} {}  observed {}  (non-atomic, process liveness unknown)",
         report.scope.kind, report.scope.reference, report.observed_at
@@ -125,7 +128,22 @@ pub(super) fn print_report(report: &Coordination) {
             );
         }
     }
+    let mut collapsed_changes: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut collapsed_integrated = 0usize;
+    let mut collapsed_other = 0usize;
     for change in &report.changes {
+        if active_only {
+            if let Some(closure) = &change.closure {
+                collapsed_changes
+                    .insert((change.repository_id.as_str(), change.change_id.as_str()));
+                if *closure == Closure::Integrated {
+                    collapsed_integrated += 1;
+                } else {
+                    collapsed_other += 1;
+                }
+                continue;
+            }
+        }
         println!(
             "change {}::{}  {}  base={}",
             change.repository_id, change.change_id, change.branch, change.base
@@ -161,7 +179,25 @@ pub(super) fn print_report(report: &Coordination) {
             );
         }
     }
+    match (collapsed_integrated, collapsed_other) {
+        (0, 0) => {}
+        (integrated, 0) => println!("{integrated} integrated — pass --all to show"),
+        (0, closed) => println!("{closed} closed — pass --all to show"),
+        (integrated, closed) => {
+            println!("{integrated} integrated, {closed} closed — pass --all to show")
+        }
+    }
     for span in &report.dispatches {
+        if active_only
+            && span.outcome.is_some()
+            && matches!(
+                &span.subject,
+                Some(RunSubject::Change { id })
+                    if collapsed_changes.contains(&(span.repository_id.as_str(), id.as_str()))
+            )
+        {
+            continue;
+        }
         println!(
             "dispatch {}::{}  {}  round {}  {}  {}",
             span.repository_id,

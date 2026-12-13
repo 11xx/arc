@@ -6183,3 +6183,86 @@ fn settlement_discharge_keeps_the_independent_deferred_finding() {
         "deferred"
     );
 }
+
+/// Claim: default `arc progress list` (and bare `arc progress`) shows active
+/// incomplete series in full and collapses each 100%-complete unretired series
+/// to one compact line with an `arc progress retire <series>` hint, while
+/// `--all`, `--plain`, named `arc progress <series>`, and `arc-progress/1` JSON
+/// preserve every item in full.
+#[test]
+fn progress_list_collapses_complete_unretired_series_by_default_and_keeps_json_full() {
+    let repo = Repo::new();
+    let complete = start(
+        &repo,
+        &repo.root,
+        "finished",
+        &["First done", "Second done"],
+    );
+    progress(&repo, &repo.root, &["done", "finished", "i1"]);
+    progress(&repo, &repo.root, &["done", "finished", "i2"]);
+    let active = start(&repo, &repo.root, "ongoing", &["Still open", "Done step"]);
+    progress(&repo, &repo.root, &["done", "ongoing", "i2"]);
+
+    // Default `arc progress list` and bare `arc progress` agree, collapse the
+    // 100%-complete unretired series with a retire hint, and keep the active
+    // incomplete series in full.
+    let listed = progress(&repo, &repo.root, &["list"]);
+    let bare = progress(&repo, &repo.root, &[]);
+    assert_eq!(listed, bare);
+    assert!(
+        listed.contains(
+            "✓ finished  2 of 2 · 100%  complete — arc progress retire finished (or pass --all)"
+        ),
+        "{listed}"
+    );
+    assert!(
+        !listed.contains("First done") && !listed.contains("Second done"),
+        "collapsed 100%-complete series should omit item lines:\n{listed}"
+    );
+    assert!(
+        listed.contains("Still open") && listed.contains("Done step"),
+        "incomplete active series should stay expanded:\n{listed}"
+    );
+
+    // `--all` expands the 100%-complete series on both `list` and bare `progress`.
+    let listed_all = progress(&repo, &repo.root, &["list", "--all"]);
+    let bare_all = progress(&repo, &repo.root, &["--all"]);
+    assert_eq!(listed_all, bare_all);
+    assert!(
+        listed_all.contains("First done") && listed_all.contains("Second done"),
+        "`--all` should expand complete series:\n{listed_all}"
+    );
+    assert!(
+        !listed_all.contains("arc progress retire finished"),
+        "`--all` should not show collapsed retire hint:\n{listed_all}"
+    );
+
+    // Named `arc progress <series>` and `--plain` still expand every item.
+    let named = progress(&repo, &repo.root, &["finished"]);
+    assert!(
+        named.contains("First done") && named.contains("Second done"),
+        "named series read should stay expanded:\n{named}"
+    );
+    let plain = progress(&repo, &repo.root, &["list", "--plain"]);
+    assert!(
+        plain.contains("First done") && plain.contains("Second done"),
+        "`--plain` should preserve every recorded fact:\n{plain}"
+    );
+
+    // `arc-progress/1` JSON remains full and unchanged.
+    let json = report(&repo, &repo.root, &["list"]);
+    assert_eq!(json["schema"], "arc-progress/1", "{json}");
+    let complete_json = series(&json, &complete);
+    assert_eq!(complete_json["counts"]["percent"], 100, "{complete_json}");
+    assert_eq!(
+        complete_json["items"].as_array().unwrap().len(),
+        2,
+        "{complete_json}"
+    );
+    let active_json = series(&json, &active);
+    assert_eq!(
+        active_json["items"].as_array().unwrap().len(),
+        2,
+        "{active_json}"
+    );
+}

@@ -4100,6 +4100,9 @@ enum Cmd {
     /// reports age buckets (`<=7d`, `8-30d`, `>30d`), and caps `debt-owed` entries to
     /// `--limit` with a `+N more — arc debt-list` pointer; unowned branches, merged
     /// branches with no owner, and unowned worktrees obey `--limit` with `(+N more)`.
+    /// The text journal queue reports exact tier counts with a compact preview of up to
+    /// 3 primary open items (bounded by `--limit`) and a `full queue: arc journal open`
+    /// pointer; pass `--all` to render the full queue.
     /// JSON retains full lists and adds optional `debt_summary` with `age_buckets` and
     /// full `surfaces`.
     /// A journal project outside Git reports its journal without a ledger;
@@ -4119,10 +4122,14 @@ enum Cmd {
         #[arg(long, default_value = "5")]
         sessions: usize,
         /// Cap the entries listed per ledger bucket (including debt-owed, unowned
-        /// branches, merged branches, and unowned worktrees); the journal queue is
-        /// always rendered in full, since finding it is the point
+        /// branches, merged branches, and unowned worktrees) and bound the journal
+        /// queue preview (up to 3 primary items by default; use `--all` or
+        /// `arc journal open` for the full queue)
         #[arg(long, default_value = "10")]
         limit: usize,
+        /// Render the full journal queue instead of the compact backlog preview
+        #[arg(long)]
+        all: bool,
         /// Emit the machine-readable JSON view instead of text
         #[arg(long)]
         json: bool,
@@ -4163,13 +4170,14 @@ enum Cmd {
     /// registered project's; `arc status` is the live reading. Multiple items
     /// may link to one change, and opt-in `proof = required` items block
     /// local readiness until covered by a discriminating brief probe. Without
-    /// an argument, or with `arc progress list`, every series not retired is
-    /// printed in full, then each related series of another project in compact
-    /// form. Also available via the `arc series` alias. The default is a view
-    /// for a person, painted when standard output is a terminal; `--plain`
-    /// prints every recorded fact as text and `--json` the versioned
-    /// `arc-progress/1`. See `arc guide progress` and, for the separate
-    /// `--settlement` report, `arc guide settlement`.
+    /// an argument, or with `arc progress list`, incomplete non-retired series
+    /// print in full while 100%-complete unretired series collapse to one line
+    /// with a retire hint (`--all` or `--plain` expands them), followed by each
+    /// related series of another project in compact form. Also available via
+    /// the `arc series` alias. The default is a view for a person, painted when
+    /// standard output is a terminal; `--plain` prints every recorded fact as
+    /// text and `--json` the versioned `arc-progress/1`. See `arc guide progress`
+    /// and, for the separate `--settlement` report, `arc guide settlement`.
     #[command(alias = "series")]
     Progress(commands::progress::ProgressArgs),
 
@@ -4200,6 +4208,8 @@ enum Cmd {
     /// Ownership is advisory. A dispatch records no process liveness. Readings
     /// share an observation time for leases but are not an atomic workspace
     /// snapshot. Unavailable dependencies remain unknown with reasons.
+    /// In default `--series` text output, integrated and closed changes collapse
+    /// into one summary line (`--all` expands them; `--json` stays full).
     /// See `arc guide rules-runs`, `rules-claims`, `progress` and `milestones`.
     Coordinate(commands::coordinate::CoordinateArgs),
 
@@ -9902,8 +9912,9 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         Cmd::Catchup {
             limit,
             sessions,
+            all,
             json,
-        } => commands::catchup(&ctx, limit, sessions, json),
+        } => commands::catchup(&ctx, limit, sessions, all, json),
         Cmd::Fr { write } => journal::feature_request(&ctx, write),
         Cmd::Feedback(args) => commands::feedback::run(&ctx, args),
         Cmd::Progress(args) => commands::progress::run(&ctx, args),

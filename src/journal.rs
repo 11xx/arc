@@ -24464,8 +24464,9 @@ mod tests {
 }
 
 /// The journal half of `arc catchup`: live lanes, shared memories, and the
-/// actionable queue in full. Rendered beside ledger state so one command
-/// answers "what is waiting on this project" from both stores at once.
+/// actionable queue (full in JSON and `--all`, compact preview in default text).
+/// Rendered beside ledger state so one command answers "what is waiting on this
+/// project" from both stores at once.
 #[derive(Serialize)]
 pub(crate) struct Orientation {
     /// Standing references, listed first: what this project keeps coming
@@ -24553,14 +24554,14 @@ pub(crate) fn orientation(ctx: &Ctx) -> Result<Orientation> {
 }
 
 impl Orientation {
-    pub(crate) fn render(&self) {
+    pub(crate) fn render(&self, queue_preview_limit: Option<usize>) {
         if let Some(error) = &self.project_journal_error {
             println!(
                 "journal: unavailable ({})",
                 error.replace(['\n', '\r'], " ")
             );
         } else {
-            self.render_project();
+            self.render_project(queue_preview_limit);
             return;
         }
         self.render_global();
@@ -24577,7 +24578,7 @@ impl Orientation {
         }
     }
 
-    fn render_project(&self) {
+    fn render_project(&self, queue_preview_limit: Option<usize>) {
         if !self.pins.is_empty() {
             pins::render_pins(&self.pins, Utc::now());
         }
@@ -24613,6 +24614,41 @@ impl Orientation {
         }
         render_memories(&self.memories);
         self.render_global();
+        match queue_preview_limit {
+            Some(cap) => self.render_queue_preview(cap),
+            None => self.render_queue_full(),
+        }
+    }
+
+    fn render_queue_preview(&self, cap: usize) {
+        let (open, later, feature_requests) = self.queue.tier_counts();
+        let feedback = self.queue.feedback.len();
+        let pending = self.queue.pending.len();
+        println!("journal: {}", self.queue.dir());
+        if open == 0 && later == 0 && feature_requests == 0 && feedback == 0 && pending == 0 {
+            println!("  (none)");
+            return;
+        }
+        let mut counts = format!("{open} open, {later} later, {feature_requests} feature-request");
+        if feedback > 0 {
+            counts.push_str(&format!(", {feedback} feedback"));
+        }
+        if pending > 0 {
+            counts.push_str(&format!(", {pending} pending transition"));
+        }
+        println!("  {counts}");
+        let preview = self.queue.primary_preview(cap);
+        for (file, kind, heading) in &preview {
+            println!("  {file}  {kind}  {heading}");
+        }
+        let omitted = open.saturating_sub(preview.len());
+        if omitted > 0 {
+            println!("  (+{omitted} more open)");
+        }
+        println!("  full queue: arc journal open");
+    }
+
+    fn render_queue_full(&self) {
         println!("journal: {}", self.queue.dir());
         println!("  {OPEN_TIER_LEGEND}");
         for (label, entries) in [

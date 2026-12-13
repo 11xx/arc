@@ -329,3 +329,136 @@ fn catchup_caps_unowned_branches_merged_branches_and_worktrees_by_limit() {
         );
     }
 }
+
+/// Claim: default `arc catchup` text output caps the journal queue to exact
+/// tier counts plus a compact preview of up to 3 primary open items (bounded by
+/// `--limit`) and a `full queue: arc journal open` pointer, expands in full
+/// with `--all`, updates `--limit` help text cleanly, and keeps `arc-catchup/12`
+/// JSON full and unchanged.
+#[test]
+fn catchup_caps_journal_queue_in_default_text_and_keeps_json_full() {
+    let repo = Repo::new();
+    for index in 1..=5 {
+        repo.arc(&repo.root)
+            .args(["journal", "todo", &format!("open-item-{index:02}")])
+            .write_stdin(format!(
+                "# Open item {index:02}\n\nDetails for item {index:02}.\n"
+            ))
+            .args(["--body-file", "-"])
+            .assert()
+            .success();
+    }
+    for index in 1..=2 {
+        repo.arc(&repo.root)
+            .args(["fr", &format!("feature-idea-{index:02}")])
+            .write_stdin(format!(
+                "# Feature idea {index:02}\n\nProposal {index:02}.\n"
+            ))
+            .args(["--body-file", "-"])
+            .assert()
+            .success();
+    }
+
+    // Default text output shows exact tier counts, a compact preview of 3 open
+    // items, the omitted count, and `full queue: arc journal open` (no inline
+    // feature-request dump).
+    let default_text = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    let journal_body = section_body_lines(&default_text, "journal:");
+    assert_eq!(
+        journal_body[0], "  5 open, 0 later, 2 feature-request",
+        "{journal_body:#?}"
+    );
+    assert_eq!(
+        journal_body
+            .iter()
+            .filter(|line| line.contains("-todo.md"))
+            .count(),
+        3,
+        "default preview should cap to 3 open items:\n{journal_body:#?}"
+    );
+    assert!(
+        journal_body.contains(&"  (+2 more open)"),
+        "{journal_body:#?}"
+    );
+    assert_eq!(
+        *journal_body.last().unwrap(),
+        "  full queue: arc journal open",
+        "{journal_body:#?}"
+    );
+    assert!(
+        !default_text.contains("Feature idea 01") && !default_text.contains("Feature idea 02"),
+        "default text should not dump feature-request entries inline:\n{default_text}"
+    );
+
+    // Explicit tighter `--limit` bounds the preview further.
+    let limited_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["catchup", "--sessions", "0", "--limit", "1"]),
+        );
+    let limited_body = section_body_lines(&limited_text, "journal:");
+    assert_eq!(
+        limited_body
+            .iter()
+            .filter(|line| line.contains("-todo.md"))
+            .count(),
+        1,
+        "{limited_body:#?}"
+    );
+    assert!(
+        limited_body.contains(&"  (+4 more open)"),
+        "{limited_body:#?}"
+    );
+
+    // `--all` expands the full journal queue across all tiers.
+    let full_text = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "0", "--all"]),
+    );
+    for expected in [
+        "open (5):",
+        "feature-request (2):",
+        "Open item 01",
+        "Open item 05",
+        "Feature idea 01",
+        "Feature idea 02",
+    ] {
+        assert!(
+            full_text.contains(expected),
+            "missing {expected}:\n{full_text}"
+        );
+    }
+
+    // `--limit` help no longer claims the journal queue is always rendered in full.
+    let help = stdout(repo.arc(&repo.root).args(["catchup", "--help"]));
+    assert!(
+        !help.contains("always rendered in full"),
+        "stale --limit help remains:\n{help}"
+    );
+    assert!(help.contains("arc journal open"), "{help}");
+    assert!(help.contains("--all"), "{help}");
+
+    // `arc-catchup/12` JSON remains full and unchanged even with small `--limit`.
+    let json = json_stdout(repo.arc(&repo.root).args([
+        "catchup",
+        "--sessions",
+        "0",
+        "--limit",
+        "1",
+        "--json",
+    ]));
+    assert_eq!(json["schema"], "arc-catchup/12", "{json}");
+    assert_eq!(
+        json["journal"]["open"].as_array().unwrap().len(),
+        5,
+        "{json}"
+    );
+    assert_eq!(
+        json["journal"]["feature_requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{json}"
+    );
+}
