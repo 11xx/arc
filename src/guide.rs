@@ -978,12 +978,12 @@ SETTLE A QUESTION (before it is work)
                          recorded position, evidence, question, and answer
                          markers terminate an open fence, and a heading that
                          repeats an entry ID already met is a quotation.
-                         Entry bodies keep their indentation. Question readers,
-                         `show --json`, discussion tallies, and doctor share
-                         quotation and stance rules.
+                         Entry bodies keep indentation. Readers share quotation,
+                         stance, and inherited-entry rules (`arc guide
+                         rules-journal`).
   arc journal doctor
-                         Matches position and evidence blocks with typed events
-                         for every artifact kind in hot and cold storage. Either
+                         Matches position and evidence blocks with direct or
+                         inherited events across hot and cold storage; any
                          missing half is a problem.
   arc journal retract <file> --target <t> --body-file -
   arc journal reattribute <file> --set-actor <a> --set-harness <h>
@@ -5774,6 +5774,16 @@ RULES THAT CHANGE WHAT YOU DO
     corrections, claims, and storage transitions use the same replay order;
     journal doctor checks question state in that order too. Concurrent body
     sections exchanged between replicas merge by timestamp and event ID.
+  - A verified completed kind transition preserves provenance for copied
+    `### Position` and `### Evidence` blocks across single- and multi-step
+    hot or cold chains without duplicating producer events or relabelling
+    authorship. `journal doctor`, `journal show --json`, and `journal
+    discussion` share that resolution: each inherited block must match its
+    predecessor's entry ID, heading, and body bytes (apart from exact
+    generated transition footers) through completed, settled, non-relocated
+    transitions. Modified bodies or headings, fabricated IDs, pending or
+    incomplete transitions, detached events, and unrelated files gain no
+    provenance.
   - A spool made inside a change's worktree is deleted with that worktree, so
     `snapshot` and `integrate` file it from the change's recorded worktree
     first and print what they promoted; one they cannot file is named and left

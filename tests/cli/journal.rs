@@ -20866,7 +20866,10 @@ fn journal_projection_cache_is_byte_identical_invalidates_immediately_and_falls_
 
     let repo = Repo::new();
     // Initialize the repository ledger store so `.git/arc/cache/` is active.
-    repo.arc(&repo.root).args(["list"]).assert().success();
+    repo.arc(&repo.root)
+        .args(["begin", "seed-cache"])
+        .assert()
+        .success();
     let todo = filed_artifact(&repo, "todo", "alpha", "# Alpha Title AAAA\n\nWork.\n");
     let _later = filed_artifact(&repo, "later", "beta", "# Beta Later\n\nLater.\n");
     let _mem = filed_artifact(&repo, "memory", "gamma", "# Gamma Memory\n\nFact.\n");
@@ -22878,4 +22881,1055 @@ fn journal_doctor_reports_dangling_and_contradictory_decision_bases() {
     assert!(codes.contains(&"dangling-decision-basis-target"), "{doc}");
     assert!(codes.contains(&"dangling-decision-basis-position"), "{doc}");
     assert!(codes.contains(&"contradictory-decision-basis"), "{doc}");
+}
+
+#[test]
+fn inherited_entry_blocks_single_step_transition_agrees_across_doctor_show_and_discussion() {
+    let repo = Repo::new();
+    let plan = filed_artifact(&repo, "plan", "inherit-single", "# Inherit single\n");
+
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-alice")
+        .args([
+            "journal",
+            "position",
+            &plan,
+            "--actor",
+            "alice",
+            "--model",
+            "model-a",
+            "--stance",
+            "amend",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("First inherited position.\n")
+        .assert()
+        .success();
+    let dir = journal_dir(&repo);
+    let pos1 = journal_events(&dir)
+        .into_iter()
+        .find(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-bob")
+        .args([
+            "journal",
+            "evidence",
+            &plan,
+            "--actor",
+            "bob",
+            "--model",
+            "model-b",
+            "--title",
+            "Field note",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Observed measurement in predecessor.\n")
+        .assert()
+        .success();
+    let evd1 = journal_events(&dir)
+        .into_iter()
+        .find(|e| e["event"] == "evidence")
+        .unwrap()["evidence_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-alice")
+        .args([
+            "journal",
+            "correct",
+            &plan,
+            "--target",
+            &pos1,
+            "--field",
+            "stance",
+            "--value",
+            "against",
+            "--note",
+            "clarified stance",
+        ])
+        .assert()
+        .success();
+
+    // Last block in predecessor so `journal transition` appends its footer right after it.
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-carol")
+        .args([
+            "journal",
+            "position",
+            &plan,
+            "--actor",
+            "carol",
+            "--model",
+            "model-c",
+            "--stance",
+            "for",
+            "--ref",
+            &pos1,
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Trailing inherited position.\n")
+        .assert()
+        .success();
+    let pos2 = journal_events(&dir)
+        .into_iter()
+        .rfind(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let pred_disc =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &plan, "--json"]),
+        );
+    let pred_pos2_rev = pred_disc["convergence"]["last_positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["position_id"] == pos2)
+        .unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-trans")
+        .args(["journal", "transition", &plan, "--to", "later"])
+        .assert()
+        .success();
+
+    let events_after_transition = journal_events(&dir);
+    let later = events_after_transition
+        .iter()
+        .find(|e| e["event"] == "transition" && e["supersedes"] == plan)
+        .unwrap()["file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Transition must not fabricate duplicate producer events on the successor.
+    assert!(
+        !events_after_transition.iter().any(|e| {
+            e["file"] == later && matches!(e["event"].as_str(), Some("position" | "evidence"))
+        }),
+        "transition duplicated producer events on successor"
+    );
+
+    // Append direct position and keyed evidence on the successor.
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-dave")
+        .args([
+            "journal",
+            "position",
+            &later,
+            "--actor",
+            "dave",
+            "--model",
+            "model-d",
+            "--stance",
+            "amend",
+            "--ref",
+            &pos2,
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Successor follow-up position.\n")
+        .assert()
+        .success();
+    let pos3 = journal_events(&dir)
+        .into_iter()
+        .rfind(|e| e["event"] == "position" && e["file"] == later)
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-dave")
+        .args([
+            "journal",
+            "evidence",
+            &later,
+            "--actor",
+            "dave",
+            "--model",
+            "model-d",
+            "--source",
+            "intake=triage item=42",
+            "--item-key",
+            "item-42",
+            "--title",
+            "Keyed successor evidence",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Keyed evidence on transitioned artifact.\n")
+        .assert()
+        .success();
+    let evd2 = journal_events(&dir)
+        .into_iter()
+        .rfind(|e| e["event"] == "evidence" && e["file"] == later)
+        .unwrap()["evidence_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. doctor: completely clean.
+    let doctor = json_stdout(repo.arc(&repo.root).args(["journal", "doctor", "--json"]));
+    assert_eq!(doctor["problems"], serde_json::json!([]), "{doctor}");
+
+    // 2. show --json: original attribution and clean canonical bodies.
+    let shown = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &later, "--json"]),
+    );
+    let shown_positions = shown["positions"].as_array().unwrap();
+    assert_eq!(shown_positions.len(), 3, "{shown}");
+    assert_eq!(shown_positions[0]["id"], pos1);
+    assert_eq!(shown_positions[0]["actor"], "alice");
+    assert_eq!(shown_positions[0]["model"], "model-a");
+    assert_eq!(shown_positions[0]["stance"], "against");
+    assert_eq!(shown_positions[0]["recorded_by"]["session"], "sess-alice");
+    assert_eq!(shown_positions[1]["id"], pos2);
+    assert_eq!(shown_positions[1]["actor"], "carol");
+    assert_eq!(shown_positions[1]["model"], "model-c");
+    assert_eq!(shown_positions[1]["ref"], pos1);
+    assert_eq!(shown_positions[1]["recorded_by"]["session"], "sess-carol");
+    assert!(
+        !shown_positions[1]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Transitioned from"),
+        "inherited trailing block should omit generated transition footer: {}",
+        shown_positions[1]["body"]
+    );
+    assert_eq!(shown_positions[2]["id"], pos3);
+    assert_eq!(shown_positions[2]["actor"], "dave");
+    assert_eq!(shown_positions[2]["recorded_by"]["session"], "sess-dave");
+
+    let shown_evidence = shown["evidence"].as_array().unwrap();
+    assert_eq!(shown_evidence.len(), 2, "{shown}");
+    assert_eq!(shown_evidence[0]["id"], evd1);
+    assert_eq!(shown_evidence[0]["actor"], "bob");
+    assert_eq!(shown_evidence[0]["model"], "model-b");
+    assert_eq!(shown_evidence[0]["title"], "Field note");
+    assert_eq!(shown_evidence[0]["recorded_by"]["session"], "sess-bob");
+    assert_eq!(shown_evidence[1]["id"], evd2);
+    assert_eq!(shown_evidence[1]["actor"], "dave");
+
+    // 3. discussion --json: agrees with doctor and show identically.
+    let disc = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "discussion", &later, "--json"]),
+    );
+    assert_eq!(disc["unplaced"], 0, "{disc}");
+    assert_eq!(disc["detached"], 0, "{disc}");
+    assert_eq!(disc["positions"], 3, "{disc}");
+    assert_eq!(disc["reply_refs"], 2, "{disc}");
+    assert_eq!(disc["stances"]["against"], 1, "{disc}");
+    assert_eq!(disc["stances"]["for"], 1, "{disc}");
+    assert_eq!(disc["stances"]["amend"], 1, "{disc}");
+    assert_eq!(
+        disc["participants"],
+        serde_json::json!([
+            "model-a via codex",
+            "model-c via claude",
+            "model-d via codex"
+        ]),
+        "{disc}"
+    );
+    assert_eq!(disc["rounds"].as_array().unwrap().len(), 3, "{disc}");
+    let succ_pos2_rev = disc["convergence"]["last_positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["position_id"] == pos2)
+        .unwrap()["revision"]
+        .as_str()
+        .unwrap();
+    assert_eq!(succ_pos2_rev, pred_pos2_rev, "{disc}");
+}
+
+#[test]
+fn inherited_entry_blocks_multi_step_hot_and_archived_chains() {
+    let repo = Repo::new();
+    let step_a = filed_artifact(&repo, "plan", "inherit-chain", "# Chain\n");
+    let dir = journal_dir(&repo);
+
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-a")
+        .args([
+            "journal",
+            "position",
+            &step_a,
+            "--actor",
+            "author-a",
+            "--model",
+            "model-a",
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Origin position on A.\n")
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-a")
+        .args([
+            "journal",
+            "evidence",
+            &step_a,
+            "--actor",
+            "author-a",
+            "--model",
+            "model-a",
+            "--title",
+            "Origin evidence",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Origin evidence on A.\n")
+        .assert()
+        .success();
+    let pos_a = journal_events(&dir)
+        .into_iter()
+        .find(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let evd_a = journal_events(&dir)
+        .into_iter()
+        .find(|e| e["event"] == "evidence")
+        .unwrap()["evidence_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A -> B (later)
+    repo.arc(&repo.root)
+        .args(["journal", "transition", &step_a, "--to", "later"])
+        .assert()
+        .success();
+    let step_b = journal_events(&dir)
+        .into_iter()
+        .find(|e| e["event"] == "transition" && e["supersedes"] == step_a)
+        .unwrap()["file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-b")
+        .args([
+            "journal",
+            "position",
+            &step_b,
+            "--actor",
+            "author-b",
+            "--model",
+            "model-b",
+            "--stance",
+            "amend",
+            "--ref",
+            &pos_a,
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Middle position on B.\n")
+        .assert()
+        .success();
+    let pos_b = journal_events(&dir)
+        .into_iter()
+        .rfind(|e| e["event"] == "position" && e["file"] == step_b)
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // B -> C (todo) with no new blocks, then C -> D (discussion): stacks footers on pos_b.
+    repo.arc(&repo.root)
+        .args(["journal", "transition", &step_b, "--to", "todo"])
+        .assert()
+        .success();
+    let step_c = journal_events(&dir)
+        .into_iter()
+        .find(|e| e["event"] == "transition" && e["supersedes"] == step_b)
+        .unwrap()["file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .args(["journal", "transition", &step_c, "--to", "discussion"])
+        .assert()
+        .success();
+    let step_d = journal_events(&dir)
+        .into_iter()
+        .find(|e| e["event"] == "transition" && e["supersedes"] == step_c)
+        .unwrap()["file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let assert_chain_clean = |expected_storage: &str| {
+        let doctor = json_stdout(repo.arc(&repo.root).args(["journal", "doctor", "--json"]));
+        assert_eq!(doctor["problems"], serde_json::json!([]), "{doctor}");
+
+        let shown = json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "show", &step_d, "--json"]),
+        );
+        let positions = shown["positions"].as_array().unwrap();
+        assert_eq!(positions.len(), 2, "{shown}");
+        assert_eq!(positions[0]["id"], pos_a);
+        assert_eq!(positions[0]["actor"], "author-a");
+        assert_eq!(positions[0]["recorded_by"]["session"], "sess-a");
+        assert_eq!(positions[1]["id"], pos_b);
+        assert_eq!(positions[1]["actor"], "author-b");
+        assert_eq!(positions[1]["recorded_by"]["session"], "sess-b");
+        assert!(
+            !positions[1]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Transitioned from"),
+            "{}",
+            positions[1]["body"]
+        );
+
+        let evidence = shown["evidence"].as_array().unwrap();
+        assert_eq!(evidence.len(), 1, "{shown}");
+        assert_eq!(evidence[0]["id"], evd_a);
+        assert_eq!(evidence[0]["actor"], "author-a");
+        assert_eq!(evidence[0]["recorded_by"]["session"], "sess-a");
+
+        let disc =
+            json_stdout(
+                repo.arc(&repo.root)
+                    .args(["journal", "discussion", &step_d, "--json"]),
+            );
+        assert_eq!(disc["storage"], expected_storage, "{disc}");
+        assert_eq!(disc["unplaced"], 0, "{disc}");
+        assert_eq!(disc["detached"], 0, "{disc}");
+        assert_eq!(disc["positions"], 2, "{disc}");
+        assert_eq!(disc["reply_refs"], 1, "{disc}");
+        assert_eq!(disc["rounds"].as_array().unwrap().len(), 2, "{disc}");
+        assert_eq!(
+            disc["participants"],
+            serde_json::json!(["model-a via codex", "model-b via claude"]),
+            "{disc}"
+        );
+    };
+
+    // Multi-step hot chain.
+    assert_chain_clean("hot");
+
+    // Archive consumed predecessors A, B, C into cold storage while D stays hot.
+    repo.arc(&repo.root)
+        .args(["journal", "archive", "--consumed"])
+        .assert()
+        .success();
+    assert!(!dir.join(&step_a).exists());
+    assert!(!dir.join(&step_b).exists());
+    assert!(!dir.join(&step_c).exists());
+    assert_chain_clean("hot");
+
+    // Archive D itself so the entire chain is in cold storage.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "archive",
+            &step_d,
+            "--unresolved",
+            "--note",
+            "parked for test",
+        ])
+        .assert()
+        .success();
+    assert!(!dir.join(&step_d).exists());
+    assert_chain_clean("archived");
+}
+
+#[test]
+fn inherited_entry_blocks_negative_controls_gain_no_provenance() {
+    // 1. Modified copied position body and modified copied evidence body.
+    {
+        let repo = Repo::new();
+        let src = filed_artifact(&repo, "plan", "neg-modified", "# Modified\n");
+        let dir = journal_dir(&repo);
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "sess-orig")
+            .args([
+                "journal",
+                "position",
+                &src,
+                "--actor",
+                "orig",
+                "--model",
+                "model-orig",
+                "--stance",
+                "for",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Exact original position text.\n")
+            .assert()
+            .success();
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "sess-orig")
+            .args([
+                "journal",
+                "evidence",
+                &src,
+                "--actor",
+                "orig",
+                "--model",
+                "model-orig",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Exact original evidence text.\n")
+            .assert()
+            .success();
+        let pos_id = journal_events(&dir)
+            .into_iter()
+            .find(|e| e["event"] == "position")
+            .unwrap()["position_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let evd_id = journal_events(&dir)
+            .into_iter()
+            .find(|e| e["event"] == "evidence")
+            .unwrap()["evidence_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        repo.arc(&repo.root)
+            .args(["journal", "transition", &src, "--to", "later"])
+            .assert()
+            .success();
+        let dst = journal_events(&dir)
+            .into_iter()
+            .find(|e| e["event"] == "transition" && e["supersedes"] == src)
+            .unwrap()["file"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let tampered = fs::read_to_string(dir.join(&dst))
+            .unwrap()
+            .replace("Exact original position text.", "Modified position text.")
+            .replace("Exact original evidence text.", "Modified evidence text.");
+        fs::write(dir.join(&dst), tampered).unwrap();
+
+        let out = repo
+            .arc(&repo.root)
+            .args(["journal", "doctor", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let problems = doc["problems"].as_array().unwrap();
+        assert!(
+            problems.iter().any(|p| {
+                p["code"] == "unrecorded-position-block"
+                    && p["detail"] == format!("{dst}: {pos_id}")
+            }),
+            "{doc}"
+        );
+        assert!(
+            problems.iter().any(|p| {
+                p["code"] == "unrecorded-evidence-block"
+                    && p["detail"] == format!("{dst}: {evd_id}")
+            }),
+            "{doc}"
+        );
+
+        let shown = json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "show", &dst, "--json"]),
+        );
+        assert!(shown["positions"][0]["recorded_by"].is_null(), "{shown}");
+        assert!(shown["evidence"][0]["recorded_by"].is_null(), "{shown}");
+
+        let disc =
+            json_stdout(
+                repo.arc(&repo.root)
+                    .args(["journal", "discussion", &dst, "--json"]),
+            );
+        assert_eq!(disc["unplaced"], 1, "{disc}");
+        assert_eq!(disc["participants"], serde_json::json!([]), "{disc}");
+        assert_eq!(
+            disc["convergence"]["next_participant_uncertainty"], "unplaced-positions",
+            "{disc}"
+        );
+    }
+
+    // 2. Fabricated position & evidence IDs in a completed transition successor.
+    {
+        let repo = Repo::new();
+        let src = filed_artifact(&repo, "plan", "neg-fabricated", "# Fabricated\n");
+        let dir = journal_dir(&repo);
+        repo.arc(&repo.root)
+            .args(["journal", "transition", &src, "--to", "later"])
+            .assert()
+            .success();
+        let dst = journal_events(&dir)
+            .into_iter()
+            .find(|e| e["event"] == "transition" && e["supersedes"] == src)
+            .unwrap()["file"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let fake_pos = "pos-01zzzzzzzzzzzzzzzzzzzzzz";
+        let fake_evd = "evd-01zzzzzzzzzzzzzzzzzzzzzz";
+        let mut body = fs::read_to_string(dir.join(&dst)).unwrap();
+        body.push_str(&format!(
+            "\n### Position {fake_pos} (forged, 2026-10-01T00:00:00Z)\n\nPosition: for\nFake.\n\n\
+             ### Evidence {fake_evd} (forged, 2026-10-01T00:00:00Z)\n\nFake evidence.\n"
+        ));
+        fs::write(dir.join(&dst), body).unwrap();
+
+        let out = repo
+            .arc(&repo.root)
+            .args(["journal", "doctor", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let problems = doc["problems"].as_array().unwrap();
+        assert!(
+            problems.iter().any(|p| {
+                p["code"] == "unrecorded-position-block"
+                    && p["detail"] == format!("{dst}: {fake_pos}")
+            }),
+            "{doc}"
+        );
+        assert!(
+            problems.iter().any(|p| {
+                p["code"] == "unrecorded-evidence-block"
+                    && p["detail"] == format!("{dst}: {fake_evd}")
+            }),
+            "{doc}"
+        );
+
+        let shown = json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "show", &dst, "--json"]),
+        );
+        assert!(shown["positions"][0]["recorded_by"].is_null(), "{shown}");
+        assert!(shown["evidence"][0]["recorded_by"].is_null(), "{shown}");
+
+        let disc =
+            json_stdout(
+                repo.arc(&repo.root)
+                    .args(["journal", "discussion", &dst, "--json"]),
+            );
+        assert_eq!(disc["unplaced"], 1, "{disc}");
+    }
+
+    // 3. Pending / interrupted transition (successor written with complete bytes,
+    //    prepared copy present, source retirement missing).
+    {
+        let repo = Repo::new();
+        let src = filed_artifact(&repo, "plan", "neg-pending", "# Pending\n");
+        let dir = journal_dir(&repo);
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "sess-p")
+            .args([
+                "journal",
+                "position",
+                &src,
+                "--actor",
+                "alice",
+                "--model",
+                "model-a",
+                "--stance",
+                "amend",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Pending transition position.\n")
+            .assert()
+            .success();
+        let pos_id = journal_events(&dir)
+            .into_iter()
+            .find(|e| e["event"] == "position")
+            .unwrap()["position_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        repo.arc(&repo.root)
+            .args(["journal", "transition", &src, "--to", "later"])
+            .assert()
+            .success();
+        let mut events = journal_events(&dir);
+        let dst = events
+            .iter()
+            .find(|e| e["event"] == "transition" && e["supersedes"] == src)
+            .unwrap()["file"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let complete = fs::read(dir.join(&dst)).unwrap();
+        events.retain(|e| !(e["event"] == "consumed" && e["file"] == src));
+        fs::write(
+            dir.join("events.jsonl"),
+            events.iter().map(|e| format!("{e}\n")).collect::<String>(),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join(".transitions")).unwrap();
+        fs::write(dir.join(".transitions").join(&dst), &complete).unwrap();
+
+        let out = repo
+            .arc(&repo.root)
+            .args(["journal", "doctor", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let problems = doc["problems"].as_array().unwrap();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p["code"] == "incomplete-transition"),
+            "{doc}"
+        );
+        assert!(
+            problems.iter().any(|p| {
+                p["code"] == "unrecorded-position-block"
+                    && p["detail"] == format!("{dst}: {pos_id}")
+            }),
+            "{doc}"
+        );
+
+        let shown = json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "show", &dst, "--json"]),
+        );
+        assert!(shown["positions"][0]["recorded_by"].is_null(), "{shown}");
+
+        let disc =
+            json_stdout(
+                repo.arc(&repo.root)
+                    .args(["journal", "discussion", &dst, "--json"]),
+            );
+        assert_eq!(disc["unplaced"], 1, "{disc}");
+        assert_eq!(disc["participants"], serde_json::json!([]), "{disc}");
+    }
+
+    // 4. Unrelated file copying genuine recorded blocks verbatim.
+    {
+        let repo = Repo::new();
+        let src = filed_artifact(&repo, "plan", "neg-unrelated-src", "# Source\n");
+        let other = filed_artifact(&repo, "later", "neg-unrelated-dst", "# Unrelated\n");
+        let dir = journal_dir(&repo);
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "sess-u")
+            .args([
+                "journal",
+                "position",
+                &src,
+                "--actor",
+                "alice",
+                "--model",
+                "model-a",
+                "--stance",
+                "for",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Copied into unrelated file.\n")
+            .assert()
+            .success();
+        let pos_id = journal_events(&dir)
+            .into_iter()
+            .find(|e| e["event"] == "position")
+            .unwrap()["position_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let src_body = fs::read_to_string(dir.join(&src)).unwrap();
+        let block_start = src_body.find("### Position ").unwrap();
+        let mut other_body = fs::read_to_string(dir.join(&other)).unwrap();
+        other_body.push('\n');
+        other_body.push_str(&src_body[block_start..]);
+        fs::write(dir.join(&other), other_body).unwrap();
+
+        let out = repo
+            .arc(&repo.root)
+            .args(["journal", "doctor", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            doc["problems"].as_array().unwrap().iter().any(|p| {
+                p["code"] == "unrecorded-position-block"
+                    && p["detail"] == format!("{other}: {pos_id}")
+            }),
+            "{doc}"
+        );
+
+        let shown = json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "show", &other, "--json"]),
+        );
+        assert!(shown["positions"][0]["recorded_by"].is_null(), "{shown}");
+
+        let disc =
+            json_stdout(
+                repo.arc(&repo.root)
+                    .args(["journal", "discussion", &other, "--json"]),
+            );
+        assert_eq!(disc["unplaced"], 1, "{disc}");
+    }
+
+    // 5. Detached genuine event: missing from predecessor breaks inheritance on
+    //    successor, and a detached direct event on successor stays flagged.
+    {
+        let repo = Repo::new();
+        let src = filed_artifact(&repo, "plan", "neg-detached", "# Detached\n");
+        let dir = journal_dir(&repo);
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "sess-d1")
+            .args([
+                "journal",
+                "position",
+                &src,
+                "--actor",
+                "alice",
+                "--model",
+                "model-a",
+                "--stance",
+                "for",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Removed from predecessor later.\n")
+            .assert()
+            .success();
+        let pos_src = journal_events(&dir)
+            .into_iter()
+            .find(|e| e["event"] == "position")
+            .unwrap()["position_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        repo.arc(&repo.root)
+            .args(["journal", "transition", &src, "--to", "later"])
+            .assert()
+            .success();
+        let dst = journal_events(&dir)
+            .into_iter()
+            .find(|e| e["event"] == "transition" && e["supersedes"] == src)
+            .unwrap()["file"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", "sess-d2")
+            .args([
+                "journal",
+                "position",
+                &dst,
+                "--actor",
+                "bob",
+                "--model",
+                "model-b",
+                "--stance",
+                "against",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Removed from successor later.\n")
+            .assert()
+            .success();
+        let pos_dst = journal_events(&dir)
+            .into_iter()
+            .find(|e| e["event"] == "position" && e["file"] == dst)
+            .unwrap()["position_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Strip pos_src from predecessor A (detaching A's event) and strip pos_dst from successor B.
+        fs::write(dir.join(&src), "# Detached\n").unwrap();
+        let dst_body = fs::read_to_string(dir.join(&dst)).unwrap();
+        let pos_dst_start = dst_body.find(&format!("### Position {pos_dst}")).unwrap();
+        fs::write(dir.join(&dst), &dst_body[..pos_dst_start]).unwrap();
+
+        let out = repo
+            .arc(&repo.root)
+            .args(["journal", "doctor", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let problems = doc["problems"].as_array().unwrap();
+        assert!(
+            problems.iter().any(|p| {
+                p["code"] == "detached-position-event" && p["detail"] == format!("{src}: {pos_src}")
+            }),
+            "{doc}"
+        );
+        assert!(
+            problems.iter().any(|p| {
+                p["code"] == "unrecorded-position-block"
+                    && p["detail"] == format!("{dst}: {pos_src}")
+            }),
+            "{doc}"
+        );
+        assert!(
+            problems.iter().any(|p| {
+                p["code"] == "detached-position-event" && p["detail"] == format!("{dst}: {pos_dst}")
+            }),
+            "{doc}"
+        );
+
+        let shown = json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "show", &dst, "--json"]),
+        );
+        let pos_src_row = shown["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == pos_src)
+            .unwrap();
+        assert!(pos_src_row["recorded_by"].is_null(), "{shown}");
+        let pos_dst_row = shown["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == pos_dst)
+            .unwrap();
+        assert!(pos_dst_row["heading"].is_null(), "{shown}");
+        assert!(pos_dst_row["body"].is_null(), "{shown}");
+
+        let disc =
+            json_stdout(
+                repo.arc(&repo.root)
+                    .args(["journal", "discussion", &dst, "--json"]),
+            );
+        assert_eq!(disc["unplaced"], 1, "{disc}");
+        assert_eq!(disc["detached"], 1, "{disc}");
+    }
+}
+
+#[test]
+fn inherited_position_can_be_accepted_and_agrees_across_surfaces() {
+    let repo = Repo::new();
+    let todo = filed_artifact(&repo, "todo", "inherit-accept", "# Accept inherited\n");
+    let dir = journal_dir(&repo);
+
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-proposer")
+        .args([
+            "journal",
+            "position",
+            &todo,
+            "--actor",
+            "proposer",
+            "--model",
+            "model-a",
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Adopt strategy X.\n")
+        .assert()
+        .success();
+    let pos1 = journal_events(&dir)
+        .into_iter()
+        .find(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .args(["journal", "transition", &todo, "--to", "discussion"])
+        .assert()
+        .success();
+    let disc_file = journal_events(&dir)
+        .into_iter()
+        .find(|e| e["event"] == "transition" && e["supersedes"] == todo)
+        .unwrap()["file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-accepter")
+        .args([
+            "journal",
+            "position",
+            &disc_file,
+            "--actor",
+            "accepter",
+            "--model",
+            "model-b",
+            "--stance",
+            "for",
+            "--accepts",
+            &pos1,
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Agreed with strategy X.\n")
+        .assert()
+        .success();
+
+    let doctor = json_stdout(repo.arc(&repo.root).args(["journal", "doctor", "--json"]));
+    assert_eq!(doctor["problems"], serde_json::json!([]), "{doctor}");
+
+    let disc =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &disc_file, "--json"]),
+        );
+    assert_eq!(disc["unplaced"], 0, "{disc}");
+    assert_eq!(disc["convergence"]["state"], "agreed", "{disc}");
+    assert_eq!(
+        disc["convergence"]["accepted_position"]["id"], pos1,
+        "{disc}"
+    );
 }

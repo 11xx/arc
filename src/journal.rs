@@ -3344,7 +3344,7 @@ fn collect_exchange_artifacts(
             let bundled = attachments::BundledAttachment::from_verified(&id, &raw);
             bundled_attachments.insert(id, bundled);
         }
-        check_evidence_blocks(&body, events, &file)?;
+        check_evidence_blocks_in(Some(hot), &body, events, &file)?;
         let digest = crate::journal_exchange::body_digest(&body);
         let recorded = records
             .iter()
@@ -5935,8 +5935,9 @@ fn inspect_amendments(dir: &Path, events: &[JournalEvent], problems: &mut Vec<Do
 }
 
 /// Report typed position acceptances whose target position was never recorded
-/// on the same artifact.
-fn inspect_acceptances(events: &[JournalEvent], problems: &mut Vec<DoctorFinding>) {
+/// on the same artifact (directly or through verified transition inheritance).
+fn inspect_acceptances(dir: &Path, events: &[JournalEvent], problems: &mut Vec<DoctorFinding>) {
+    let mut cache: HashMap<&str, Option<String>> = HashMap::new();
     for event in events
         .iter()
         .filter(|event| event.known() && event.event == "position" && event.accepts.is_some())
@@ -5947,13 +5948,11 @@ fn inspect_acceptances(events: &[JournalEvent], problems: &mut Vec<DoctorFinding
         let Some(target) = event.accepts.as_deref() else {
             continue;
         };
-        let exists = events.iter().any(|candidate| {
-            candidate.known()
-                && candidate.event == "position"
-                && candidate.file.as_deref() == Some(file)
-                && candidate.position_id.as_deref() == Some(target)
+        let body = cache.entry(file).or_insert_with(|| {
+            artifact_body_path(dir, file).and_then(|path| std::fs::read_to_string(path).ok())
         });
-        if !exists {
+        let resolved = resolve_artifact_entries(dir, events, file, body.as_deref());
+        if !resolved.has_position(target) {
             let source = event.position_id.as_deref().unwrap_or("position");
             problems.push(DoctorFinding {
                 code: "dangling-acceptance-target",
@@ -6001,13 +6000,11 @@ fn inspect_decision_bases(
                         ),
                     });
                 } else if let Some(pos_id) = basis.accepted_position.as_deref() {
-                    let exists = events.iter().any(|candidate| {
-                        candidate.known()
-                            && candidate.event == "position"
-                            && candidate.file.as_deref() == Some(target_file)
-                            && candidate.position_id.as_deref() == Some(pos_id)
-                    });
-                    if !exists {
+                    let target_body = artifact_body_path(dir, target_file)
+                        .and_then(|path| std::fs::read_to_string(path).ok());
+                    let resolved =
+                        resolve_artifact_entries(dir, events, target_file, target_body.as_deref());
+                    if !resolved.has_position(pos_id) {
                         problems.push(DoctorFinding {
                             code: "dangling-decision-basis-position",
                             detail: format!(
@@ -6216,7 +6213,7 @@ fn doctor(ctx: &Ctx, json: bool) -> Result<i32> {
     inspect_transition_integrity(&dir, &cold, &hot_files, &events, &mut problems)?;
     inspect_fork_marker_paths(&dir, &hot_files, &mut problems)?;
     inspect_amendments(&dir, &events, &mut problems);
-    inspect_acceptances(&events, &mut problems);
+    inspect_acceptances(&dir, &events, &mut problems);
     inspect_decision_bases(&dir, &cold, &events, &mut problems);
     inspect_entry_blocks(&dir, &cold, &events, &mut problems)?;
     inspect_relocations_and_redactions(&dir, &cold, &events, &mut problems)?;
@@ -7194,28 +7191,18 @@ fn validate_decision_basis_against_journal(
     };
     let body = std::fs::read_to_string(&target_path)
         .with_context(|| format!("cannot read {}", target_path.display()))?;
-    let amendments = Amendments::collect(events, target_file);
-    let pos_events = position_events(events, target_file);
-    let blocks = position_blocks(&body, events, target_file);
-    let recorded_ids: HashSet<&str> = pos_events
-        .iter()
-        .filter_map(|event| event.position_id.as_deref())
-        .collect();
-    let unplaced = blocks
-        .iter()
-        .filter(|block| {
-            block
-                .id
-                .as_deref()
-                .is_none_or(|id| !recorded_ids.contains(id))
-        })
-        .count();
-    let convergence = derive_convergence(
+    let resolved = resolve_artifact_entries(dir, events, target_file, Some(&body));
+    let amendments = resolved.effective_amendments(events, target_file);
+    let indexed_positions = resolved.position_events_indexed();
+    let pos_events: Vec<&JournalEvent> =
+        indexed_positions.iter().map(|(_, event)| *event).collect();
+    let unplaced = resolved.unplaced_positions();
+    let convergence = derive_convergence_resolved(
         events,
         target_file,
-        &body,
+        &resolved,
         &amendments,
-        &pos_events,
+        &indexed_positions,
         unplaced,
     );
     let observed_rounds = standing_observed_rounds(&amendments, &pos_events);
@@ -7295,17 +7282,14 @@ fn validate_decision_basis_against_journal(
                          resolution position"
                     );
                 }
-                let entry_blocks = artifact_entry_blocks(&body, events, target_file);
-                let Some(block) = entry_blocks
-                    .iter()
-                    .find(|block| block.kind == "position" && block.id.as_deref() == Some(pos_id))
-                else {
+                let Some(block_body) = resolved.position_block_body(pos_id) else {
                     bail!(
                         "cannot adopt detached position {pos_id} on {target_file}: no matching \
                          position block"
                     );
                 };
-                let rev = position_revision(pos_event, block, &amendments, events, target_file)?;
+                let rev =
+                    position_revision(pos_event, block_body, &amendments, events, target_file)?;
                 (Some(pos_id.to_string()), Some(rev))
             } else {
                 (None, None)
@@ -9701,7 +9685,8 @@ fn position(
     let existing = read_events(&dir)?;
     let artifact_text = std::fs::read_to_string(&path)
         .with_context(|| format!("cannot read {}", path.display()))?;
-    let amendments = Amendments::collect(&existing, filename);
+    let resolved = resolve_artifact_entries(&dir, &existing, filename, Some(&artifact_text));
+    let amendments = resolved.effective_amendments(&existing, filename);
     // A branch naming a question that was never posed, or an option it never
     // offered, is an orphan: it renders under nothing and silently drops out of
     // every branch count. Refuse it rather than record it.
@@ -9753,30 +9738,22 @@ fn position(
             reference.filter(|r| valid_position_id(r)),
             caller_party.as_deref(),
         ) {
-            let blocks = artifact_entry_blocks(&artifact_text, &existing, filename);
-            if let Some(target_event) = existing.iter().find(|event| {
-                event.known()
-                    && event.event == "position"
-                    && event.file.as_deref() == Some(filename)
-                    && event.position_id.as_deref() == Some(ref_id)
-            }) {
-                let target_rev = blocks
-                    .iter()
-                    .find(|block| block.kind == "position" && block.id.as_deref() == Some(ref_id))
-                    .and_then(|block| {
-                        position_revision(target_event, block, &amendments, &existing, filename)
-                            .ok()
-                    });
+            if let Some(target_event) = resolved.position_event(ref_id) {
+                let target_rev = resolved.position_block_body(ref_id).and_then(|block_body| {
+                    position_revision(target_event, block_body, &amendments, &existing, filename)
+                        .ok()
+                });
                 if let Some(current_rev) = target_rev {
-                    let already_accepted = existing.iter().any(|event| {
-                        event.known()
-                            && event.event == "position"
-                            && event.file.as_deref() == Some(filename)
-                            && !amendments.position_retracted(event)
-                            && event.accepts.as_deref() == Some(ref_id)
-                            && event.accepts_revision.as_deref() == Some(current_rev.as_str())
-                            && position_party(event, &amendments).as_deref() == Some(party)
-                    });
+                    let already_accepted = resolved
+                        .position_events_indexed()
+                        .into_iter()
+                        .map(|(_, event)| event)
+                        .any(|event| {
+                            !amendments.position_retracted(event)
+                                && event.accepts.as_deref() == Some(ref_id)
+                                && event.accepts_revision.as_deref() == Some(current_rev.as_str())
+                                && position_party(event, &amendments).as_deref() == Some(party)
+                        });
                     if already_accepted {
                         bail!(
                             "{party} already holds a standing acceptance of {ref_id}; retract that \
@@ -9795,12 +9772,7 @@ fn position(
                  (--actor, --model, --on-behalf-of, or harness/session)"
             );
         };
-        let Some(target_event) = existing.iter().find(|event| {
-            event.known()
-                && event.event == "position"
-                && event.file.as_deref() == Some(filename)
-                && event.position_id.as_deref() == Some(target_id)
-        }) else {
+        let Some(target_event) = resolved.position_event(target_id) else {
             if let Some(foreign) = existing.iter().find(|event| {
                 event.known()
                     && event.event == "position"
@@ -9831,13 +9803,7 @@ fn position(
             }
         }
         if let Some(ref_val) = reference.filter(|r| valid_position_id(r) && *r != target_id) {
-            let ref_on_file = existing.iter().any(|event| {
-                event.known()
-                    && event.event == "position"
-                    && event.file.as_deref() == Some(filename)
-                    && event.position_id.as_deref() == Some(ref_val)
-            });
-            if !ref_on_file {
+            if !resolved.has_position(ref_val) {
                 if let Some(foreign) = existing.iter().find(|event| {
                     event.known()
                         && event.event == "position"
@@ -9854,27 +9820,29 @@ fn position(
         if target_party.as_deref() == Some(party) {
             bail!("cannot accept your own position {target_id} ({party})");
         }
-        let blocks = artifact_entry_blocks(&artifact_text, &existing, filename);
-        let Some(target_block) = blocks
-            .iter()
-            .find(|block| block.kind == "position" && block.id.as_deref() == Some(target_id))
-        else {
+        let Some(target_block_body) = resolved.position_block_body(target_id) else {
             bail!(
                 "position {target_id} on {filename} has no matching body block; cannot bind \
                  acceptance to an exact revision"
             );
         };
-        let target_rev =
-            position_revision(target_event, target_block, &amendments, &existing, filename)?;
-        let duplicate = existing.iter().any(|event| {
-            event.known()
-                && event.event == "position"
-                && event.file.as_deref() == Some(filename)
-                && !amendments.position_retracted(event)
-                && event.accepts.as_deref() == Some(target_id)
-                && event.accepts_revision.as_deref() == Some(target_rev.as_str())
-                && position_party(event, &amendments).as_deref() == Some(party)
-        });
+        let target_rev = position_revision(
+            target_event,
+            target_block_body,
+            &amendments,
+            &existing,
+            filename,
+        )?;
+        let duplicate = resolved
+            .position_events_indexed()
+            .into_iter()
+            .map(|(_, event)| event)
+            .any(|event| {
+                !amendments.position_retracted(event)
+                    && event.accepts.as_deref() == Some(target_id)
+                    && event.accepts_revision.as_deref() == Some(target_rev.as_str())
+                    && position_party(event, &amendments).as_deref() == Some(party)
+            });
         if duplicate {
             bail!("{party} already accepted {target_id} at its current revision ({target_rev})");
         }
@@ -10006,11 +9974,24 @@ fn check_evidence_keys<'a>(events: impl IntoIterator<Item = &'a JournalEvent>) -
 /// A receipt must still identify one published block. Exchange section
 /// validation also accounts for a recorded redaction of that block.
 fn check_evidence_blocks(body: &str, events: &[JournalEvent], file: &str) -> Result<()> {
+    check_evidence_blocks_in(None, body, events, file)
+}
+
+fn check_evidence_blocks_in(
+    dir: Option<&Path>,
+    body: &str,
+    events: &[JournalEvent],
+    file: &str,
+) -> Result<()> {
     if !events
         .iter()
         .any(|e| e.file.as_deref() == Some(file) && e.evidence_payload_digest.is_some())
     {
         return Ok(());
+    }
+    if let Some(dir) = dir {
+        let resolved = resolve_artifact_entries(dir, events, file, Some(body));
+        return check_evidence_blocks_with_resolved(body, events, file, &resolved);
     }
     let own: Vec<_> = events
         .iter()
@@ -10028,6 +10009,33 @@ fn check_evidence_blocks(body: &str, events: &[JournalEvent], file: &str) -> Res
             bail!("cannot verify evidence on {file}: unrecorded evidence block; run `arc journal doctor`");
         }
     }
+    crate::journal_exchange::sections(body, &own)
+        .with_context(|| format!("cannot verify evidence on {file}"))?;
+    Ok(())
+}
+
+fn check_evidence_blocks_with_resolved(
+    body: &str,
+    events: &[JournalEvent],
+    file: &str,
+    resolved: &ResolvedArtifactEntries<'_>,
+) -> Result<()> {
+    if !events
+        .iter()
+        .any(|e| e.file.as_deref() == Some(file) && e.evidence_payload_digest.is_some())
+    {
+        return Ok(());
+    }
+    for entry in &resolved.blocks {
+        if entry.block.kind == "evidence" && entry.event.is_none() {
+            bail!("cannot verify evidence on {file}: unrecorded evidence block; run `arc journal doctor`");
+        }
+    }
+    let own: Vec<_> = events
+        .iter()
+        .filter(|e| e.file.as_deref() == Some(file))
+        .cloned()
+        .collect();
     crate::journal_exchange::sections(body, &own)
         .with_context(|| format!("cannot verify evidence on {file}"))?;
     Ok(())
@@ -10135,7 +10143,12 @@ fn evidence(
                 ensure_storage_settled(&dir, &recorded, file)?;
                 let handle = open_artifact_body_nofollow(&dir, file)?
                     .with_context(|| format!("missing evidence body; {summary}"))?;
-                check_evidence_blocks(&std::io::read_to_string(handle)?, &recorded, file)?;
+                check_evidence_blocks_in(
+                    Some(&dir),
+                    &std::io::read_to_string(handle)?,
+                    &recorded,
+                    file,
+                )?;
             }
             println!("{summary}");
             return Ok(0);
@@ -10197,7 +10210,7 @@ fn evidence(
             }
             let mut events = recorded;
             events.push(event.clone());
-            check_evidence_blocks(&contents, &events, filename)?;
+            check_evidence_blocks_in(Some(&dir), &contents, &events, filename)?;
         }
         commit_body_and_event(
             ctx,
@@ -11935,7 +11948,7 @@ fn retract(ctx: &Ctx, filename: &str, target: &str, body_file: &str) -> Result<i
         );
         let contents = artifact + &block;
         history.push(event.clone());
-        check_evidence_blocks(&contents, &history, filename)?;
+        check_evidence_blocks_in(Some(&dir), &contents, &history, filename)?;
         commit_body_and_event(ctx, &dir, filename, Some(basis), contents, &event, &[])?;
     } else {
         append_block(&path, &heading, &text)?;
@@ -18208,6 +18221,15 @@ fn artifact_resolution(
     (None, None)
 }
 
+fn position_metadata_from_events(positions: &[&JournalEvent]) -> (Option<String>, Option<bool>) {
+    let last = positions.last().map(|event| event.ts.clone());
+    let archived = positions
+        .iter()
+        .any(|event| event.storage_at_write.as_deref() == Some("archived"));
+    let known = archived || positions.iter().all(|p| p.storage_at_write.is_some());
+    (last, (known && !positions.is_empty()).then_some(archived))
+}
+
 fn position_metadata(events: &[JournalEvent], filename: &str) -> (Option<String>, Option<bool>) {
     let positions: Vec<&JournalEvent> = events
         .iter()
@@ -18215,12 +18237,7 @@ fn position_metadata(events: &[JournalEvent], filename: &str) -> (Option<String>
             event.event == "position" && event.file.as_deref() == Some(filename) && event.known()
         })
         .collect();
-    let last = positions.last().map(|event| event.ts.clone());
-    let archived = positions
-        .iter()
-        .any(|event| event.storage_at_write.as_deref() == Some("archived"));
-    let known = archived || positions.iter().all(|p| p.storage_at_write.is_some());
-    (last, (known && !positions.is_empty()).then_some(archived))
+    position_metadata_from_events(&positions)
 }
 
 /// All artifact filenames in `dir`, newest first: filenames lead with a
@@ -20938,6 +20955,373 @@ fn entry_id(event: &JournalEvent) -> Option<&str> {
     }
 }
 
+/// One verified completed transition step walking backward from a successor to
+/// its immediate predecessor.
+struct VerifiedTransitionStep {
+    source: String,
+    source_body: String,
+    footer: String,
+}
+
+/// One position or evidence block parsed from an artifact's Markdown, paired
+/// with its verified provenance event (direct on this artifact, or inherited
+/// verbatim through a verified completed transition chain).
+struct ResolvedEntryBlock<'a> {
+    block: ArtifactEntryBlock<'a>,
+    canonical_body: &'a str,
+    event: Option<&'a JournalEvent>,
+    event_index: Option<usize>,
+    /// Files along the verified chain from the entry's recording artifact up to
+    /// (and including) the inspected artifact, when inherited.
+    lineage_files: Vec<String>,
+}
+
+/// Shared entry-block provenance for `journal doctor`, `journal show`, and
+/// `journal discussion`.
+struct ResolvedArtifactEntries<'a> {
+    blocks: Vec<ResolvedEntryBlock<'a>>,
+    /// Direct `position` and `evidence` events recorded on the inspected
+    /// artifact whose IDs have no matching block in its Markdown.
+    detached_events: Vec<(usize, &'a JournalEvent)>,
+}
+
+impl<'a> ResolvedArtifactEntries<'a> {
+    /// Effective amendments for `filename`: all amendments recorded on
+    /// `filename`, plus entry-scoped amendments recorded along the verified
+    /// lineage of each verified inherited entry.
+    fn effective_amendments(&self, events: &[JournalEvent], filename: &str) -> Amendments {
+        let mut inherited_lineage: HashMap<&str, &[String]> = HashMap::new();
+        for entry in &self.blocks {
+            if entry.event.is_some() && !entry.lineage_files.is_empty() {
+                if let Some(id) = entry.block.id.as_deref() {
+                    inherited_lineage.insert(id, entry.lineage_files.as_slice());
+                }
+            }
+        }
+        if inherited_lineage.is_empty() {
+            return Amendments::collect(events, filename);
+        }
+        let mut amendments = Amendments::default();
+        for event in events {
+            let Some(file) = event.file.as_deref() else {
+                continue;
+            };
+            if file == filename {
+                amendments.observe(event);
+            } else if event.known() && matches!(event.event.as_str(), "correction" | "retraction") {
+                if let Some(target) = event.target.as_deref() {
+                    if inherited_lineage
+                        .get(target)
+                        .is_some_and(|files| files.iter().any(|name| name == file))
+                    {
+                        amendments.observe(event);
+                    }
+                }
+            }
+        }
+        amendments
+    }
+
+    /// Every verified position event for this artifact (direct, inherited, or
+    /// detached direct), in ledger append order.
+    fn position_events_indexed(&self) -> Vec<(usize, &'a JournalEvent)> {
+        let mut indexed: Vec<(usize, &'a JournalEvent)> = self
+            .blocks
+            .iter()
+            .filter(|entry| entry.block.kind == "position")
+            .filter_map(|entry| entry.event_index.zip(entry.event))
+            .chain(
+                self.detached_events
+                    .iter()
+                    .copied()
+                    .filter(|(_, event)| event.event == "position"),
+            )
+            .collect();
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.dedup_by_key(|(idx, _)| *idx);
+        indexed
+    }
+
+    fn unplaced_positions(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter(|entry| entry.block.kind == "position" && entry.event.is_none())
+            .count()
+    }
+
+    fn detached_positions(&self) -> usize {
+        self.detached_events
+            .iter()
+            .filter(|(_, event)| event.event == "position")
+            .count()
+    }
+
+    fn position_event(&self, id: &str) -> Option<&'a JournalEvent> {
+        self.blocks
+            .iter()
+            .find(|entry| entry.block.kind == "position" && entry.block.id.as_deref() == Some(id))
+            .and_then(|entry| entry.event)
+            .or_else(|| {
+                self.detached_events
+                    .iter()
+                    .find(|(_, event)| {
+                        event.event == "position" && event.position_id.as_deref() == Some(id)
+                    })
+                    .map(|(_, event)| *event)
+            })
+    }
+
+    fn has_position(&self, id: &str) -> bool {
+        self.position_event(id).is_some()
+    }
+
+    fn position_block_body(&self, id: &str) -> Option<&'a str> {
+        self.blocks
+            .iter()
+            .find(|entry| entry.block.kind == "position" && entry.block.id.as_deref() == Some(id))
+            .map(|entry| entry.canonical_body)
+    }
+
+    fn position_blocks(&self, events: &[JournalEvent], filename: &str) -> Vec<PositionBlock> {
+        self.blocks
+            .iter()
+            .filter(|entry| entry.block.kind == "position")
+            .map(|entry| PositionBlock {
+                id: entry.block.id.clone(),
+                stance: block_stance_word(entry.canonical_body, events, filename)
+                    .map_or(BlockStance::Unstated, parse_block_stance),
+            })
+            .collect()
+    }
+}
+
+/// Strip one exact trailing transition footer line generated by `journal
+/// transition` without `--body-file`.
+fn strip_trailing_footer<'a>(body: &'a str, footer: &str) -> &'a str {
+    if body == footer {
+        return "";
+    }
+    if let Some(prefix) = body.strip_suffix(footer) {
+        if prefix.ends_with('\n') {
+            return prefix.trim_end();
+        }
+    }
+    body
+}
+
+/// Strip verified transition footers in reverse transition order (newest edge
+/// first), at most once per edge.
+fn strip_chain_footers<'a>(mut body: &'a str, steps: &[VerifiedTransitionStep]) -> &'a str {
+    for step in steps {
+        body = strip_trailing_footer(body, &step.footer);
+    }
+    body
+}
+
+/// Verify that `successor` was created by a single, completed, published kind
+/// transition from an existing local predecessor (hot or cold), and read that
+/// predecessor's body.
+fn verified_transition_step(
+    dir: &Path,
+    events: &[JournalEvent],
+    successor: &str,
+) -> Option<VerifiedTransitionStep> {
+    let mut matching = events.iter().filter(|event| {
+        event.known() && event.event == "transition" && event.file.as_deref() == Some(successor)
+    });
+    let event = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    let source = event.supersedes.as_deref()?;
+    if source == successor
+        || series::bare_artifact_kind(source).is_none()
+        || series::bare_artifact_kind(successor).is_none()
+    {
+        return None;
+    }
+    if events
+        .iter()
+        .filter(|e| e.known() && e.event == "transition" && e.supersedes.as_deref() == Some(source))
+        .count()
+        != 1
+    {
+        return None;
+    }
+    if relocation(events, successor).is_some()
+        || relocation(events, source).is_some()
+        || !transition_paths_local(dir, successor)
+        || ensure_storage_settled(dir, events, successor).is_err()
+        || ensure_storage_settled(dir, events, source).is_err()
+        || !event.creates_artifact(dir, events)
+    {
+        return None;
+    }
+    let expected_note = format!("transitioned to {successor}");
+    let retired = active_consumptions(events, source).iter().any(|c| {
+        c.event.outcome.as_deref() == Some(ConsumeOutcome::Superseded.as_str())
+            && c.event.note.as_deref() == Some(expected_note.as_str())
+    });
+    if !retired {
+        return None;
+    }
+    let source_path = artifact_body_path(dir, source)?;
+    let source_body = std::fs::read_to_string(&source_path).ok()?;
+    let (_, _, from_kind) = parse_artifact_name(source)?;
+    let (_, _, to_kind) = parse_artifact_name(successor)?;
+    let footer = format!("Transitioned from `{source}`: kind {from_kind} → {to_kind}.");
+    Some(VerifiedTransitionStep {
+        source: source.to_string(),
+        source_body,
+        footer,
+    })
+}
+
+/// Walk verified completed transitions backward from `filename`, nearest
+/// predecessor first.
+fn verified_transition_predecessors(
+    dir: &Path,
+    events: &[JournalEvent],
+    filename: &str,
+) -> Vec<VerifiedTransitionStep> {
+    let mut steps = Vec::new();
+    let mut visited = HashSet::from([filename.to_string()]);
+    let mut current = filename.to_string();
+    while let Some(step) = verified_transition_step(dir, events, &current) {
+        if !visited.insert(step.source.clone()) {
+            break;
+        }
+        current = step.source.clone();
+        steps.push(step);
+    }
+    steps
+}
+
+/// Resolve direct position and evidence blocks on `filename` without walking
+/// transition predecessors.
+fn resolve_direct_artifact_entries<'a>(
+    events: &'a [JournalEvent],
+    filename: &str,
+    body: Option<&'a str>,
+) -> ResolvedArtifactEntries<'a> {
+    let direct_events: Vec<(usize, &'a JournalEvent)> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            event.known()
+                && event.file.as_deref() == Some(filename)
+                && matches!(event.event.as_str(), "position" | "evidence")
+        })
+        .collect();
+    let raw_blocks = body
+        .map(|text| artifact_entry_blocks(text, events, filename))
+        .unwrap_or_default();
+
+    let mut blocks: Vec<ResolvedEntryBlock<'a>> = Vec::with_capacity(raw_blocks.len());
+    for block in raw_blocks {
+        let direct = block.id.as_deref().and_then(|id| {
+            direct_events
+                .iter()
+                .copied()
+                .find(|(_, event)| event.event == block.kind && entry_id(event) == Some(id))
+        });
+        let canonical_body = block.body;
+        blocks.push(ResolvedEntryBlock {
+            block,
+            canonical_body,
+            event: direct.map(|(_, event)| event),
+            event_index: direct.map(|(idx, _)| idx),
+            lineage_files: Vec::new(),
+        });
+    }
+
+    let detached_events = direct_events
+        .into_iter()
+        .filter(|(_, event)| {
+            !blocks.iter().any(|entry| {
+                entry.block.kind == event.event
+                    && entry.block.id.is_some()
+                    && entry.block.id.as_deref() == entry_id(event)
+            })
+        })
+        .collect();
+
+    ResolvedArtifactEntries {
+        blocks,
+        detached_events,
+    }
+}
+
+/// Resolve every position and evidence block on `filename` to its verified
+/// direct event or, when preserved verbatim across completed transitions, its
+/// originating predecessor event.
+fn resolve_artifact_entries<'a>(
+    dir: &Path,
+    events: &'a [JournalEvent],
+    filename: &str,
+    body: Option<&'a str>,
+) -> ResolvedArtifactEntries<'a> {
+    let mut resolved = resolve_direct_artifact_entries(events, filename, body);
+    let has_unmatched_with_id = resolved
+        .blocks
+        .iter()
+        .any(|entry| entry.event.is_none() && entry.block.id.is_some());
+
+    if has_unmatched_with_id {
+        let steps = verified_transition_predecessors(dir, events, filename);
+        if !steps.is_empty() {
+            let step_blocks: Vec<Vec<ArtifactEntryBlock<'_>>> = steps
+                .iter()
+                .map(|step| artifact_entry_blocks(&step.source_body, events, &step.source))
+                .collect();
+            for entry in &mut resolved.blocks {
+                if entry.event.is_some() {
+                    continue;
+                }
+                let Some(id) = entry.block.id.as_deref() else {
+                    continue;
+                };
+                let mut mid_bodies: Vec<&str> = Vec::new();
+                for (step_idx, step) in steps.iter().enumerate() {
+                    let Some(pred_block) = step_blocks[step_idx].iter().find(|candidate| {
+                        candidate.kind == entry.block.kind
+                            && candidate.id.as_deref() == Some(id)
+                            && candidate.heading == entry.block.heading
+                    }) else {
+                        break;
+                    };
+                    if let Some((ev_idx, ev)) = events.iter().enumerate().find(|(_, event)| {
+                        event.known()
+                            && event.file.as_deref() == Some(step.source.as_str())
+                            && event.event == entry.block.kind
+                            && entry_id(event) == Some(id)
+                    }) {
+                        let canonical = strip_chain_footers(entry.block.body, &steps[..=step_idx]);
+                        let intermediates_match =
+                            mid_bodies.iter().enumerate().all(|(mid_idx, mid_body)| {
+                                strip_chain_footers(mid_body, &steps[mid_idx + 1..=step_idx])
+                                    == pred_block.body
+                            });
+                        if canonical == pred_block.body && intermediates_match {
+                            entry.canonical_body = canonical;
+                            entry.event = Some(ev);
+                            entry.event_index = Some(ev_idx);
+                            entry.lineage_files = steps[..=step_idx]
+                                .iter()
+                                .map(|s| s.source.clone())
+                                .collect();
+                        }
+                        break;
+                    }
+                    mid_bodies.push(pred_block.body);
+                }
+            }
+        }
+    }
+
+    resolved
+}
+
 /// Match both halves of each entry across all artifact kinds and storage tiers.
 /// A tombstone whose body is still in the journal is an interrupted
 /// relocation, and a redaction whose result the body does not hold is an
@@ -21033,60 +21417,43 @@ fn inspect_entry_blocks(
         let body = artifact_body_path(hot, &file)
             .map(std::fs::read_to_string)
             .transpose()?;
+        let resolved = resolve_artifact_entries(hot, events, &file, body.as_deref());
         if let Some(text) = &body {
-            if let Err(error) = check_evidence_blocks(text, events, &file) {
+            if let Err(error) = check_evidence_blocks_with_resolved(text, events, &file, &resolved)
+            {
                 problems.push(DoctorFinding {
                     code: "invalid-evidence-receipt",
                     detail: format!("{error:#}"),
                 });
             }
         }
-        let blocks = body
-            .as_deref()
-            .map(|body| artifact_entry_blocks(body, events, &file))
-            .unwrap_or_default();
-        let recorded: Vec<_> = events
-            .iter()
-            .filter(|event| {
-                event.known()
-                    && event.file.as_deref() == Some(&file)
-                    && matches!(event.event.as_str(), "position" | "evidence")
-            })
-            .collect();
-        for block in &blocks {
-            if !recorded.iter().any(|event| {
-                event.event == block.kind
-                    && block.id.is_some()
-                    && entry_id(event) == block.id.as_deref()
-            }) {
+        for entry in &resolved.blocks {
+            if entry.event.is_none() {
                 problems.push(DoctorFinding {
-                    code: if block.kind == "evidence" {
+                    code: if entry.block.kind == "evidence" {
                         "unrecorded-evidence-block"
                     } else {
                         "unrecorded-position-block"
                     },
-                    detail: format!("{file}: {}", block.id.as_deref().unwrap_or(block.heading)),
-                });
-            }
-        }
-        for event in recorded {
-            if !blocks.iter().any(|block| {
-                block.kind == event.event
-                    && block.id.is_some()
-                    && block.id.as_deref() == entry_id(event)
-            }) {
-                problems.push(DoctorFinding {
-                    code: if event.event == "evidence" {
-                        "detached-evidence-event"
-                    } else {
-                        "detached-position-event"
-                    },
                     detail: format!(
                         "{file}: {}",
-                        entry_id(event).unwrap_or("entry without an ID")
+                        entry.block.id.as_deref().unwrap_or(entry.block.heading)
                     ),
                 });
             }
+        }
+        for (_, event) in &resolved.detached_events {
+            problems.push(DoctorFinding {
+                code: if event.event == "evidence" {
+                    "detached-evidence-event"
+                } else {
+                    "detached-position-event"
+                },
+                detail: format!(
+                    "{file}: {}",
+                    entry_id(event).unwrap_or("entry without an ID")
+                ),
+            });
         }
     }
     Ok(())
@@ -21094,25 +21461,22 @@ fn inspect_entry_blocks(
 
 fn structured_entries(
     kind: &str,
-    blocks: &[ArtifactEntryBlock<'_>],
+    resolved: &ResolvedArtifactEntries<'_>,
     events: &[JournalEvent],
     file: &str,
     amendments: &Amendments,
 ) -> Vec<serde_json::Value> {
-    let recorded: Vec<_> = events
-        .iter()
-        .filter(|event| event.known() && event.event == kind && event.file.as_deref() == Some(file))
-        .collect();
-    let describe = |block: Option<&ArtifactEntryBlock<'_>>, event: Option<&JournalEvent>| {
+    let describe = |block: Option<(&ArtifactEntryBlock<'_>, &str)>,
+                    event: Option<&JournalEvent>| {
         let id = block
-            .and_then(|block| block.id.as_deref())
+            .and_then(|(block, _)| block.id.as_deref())
             .or_else(|| event.and_then(entry_id));
         let field = |name, value| id.map_or(value, |id| amendments.field(id, name, value));
-        let stance = block.and_then(|block| block_stance_word(block.body, events, file));
+        let stance = block.and_then(|(_, body)| block_stance_word(body, events, file));
         let mut value = serde_json::json!({
             "id": id,
-            "heading": block.map(|block| block.heading),
-            "body": block.map(|block| block.body),
+            "heading": block.map(|(block, _)| block.heading),
+            "body": block.map(|(_, body)| body),
             "recorded_by": event.map(RecordedIdentity::from),
             "actor": field("actor", event.and_then(|event| event.actor.as_deref())),
             "model": field("model", event.and_then(|event| event.model.as_deref())),
@@ -21159,27 +21523,18 @@ fn structured_entries(
         }
         value
     };
-    let mut entries: Vec<_> = blocks
+    let mut entries: Vec<_> = resolved
+        .blocks
         .iter()
-        .filter(|block| block.kind == kind)
-        .map(|block| {
-            let event = recorded
-                .iter()
-                .find(|event| block.id.is_some() && block.id.as_deref() == entry_id(event));
-            describe(Some(block), event.copied())
-        })
+        .filter(|entry| entry.block.kind == kind)
+        .map(|entry| describe(Some((&entry.block, entry.canonical_body)), entry.event))
         .collect();
     entries.extend(
-        recorded
-            .into_iter()
-            .filter(|event| {
-                !blocks.iter().any(|block| {
-                    block.kind == kind
-                        && block.id.is_some()
-                        && block.id.as_deref() == entry_id(event)
-                })
-            })
-            .map(|event| describe(None, Some(event))),
+        resolved
+            .detached_events
+            .iter()
+            .filter(|(_, event)| event.event == kind)
+            .map(|(_, event)| describe(None, Some(*event))),
     );
     entries
 }
@@ -21235,8 +21590,8 @@ fn show_artifact(location: &ArtifactLocation, json: bool) -> Result<i32> {
     if json {
         let metadata = planner_metadata(&body, &events, filename);
         let recorded = recorded_identity(&events, filename);
-        let amendments = Amendments::collect(&events, filename);
-        let blocks = artifact_entry_blocks(&body, &events, filename);
+        let resolved = resolve_artifact_entries(&location.hot, &events, filename, Some(&body));
+        let amendments = resolved.effective_amendments(&events, filename);
         let attachment_rows: Vec<serde_json::Value> =
             attachments::referenced_for_artifact(&body, &events, filename)
                 .into_iter()
@@ -21277,8 +21632,8 @@ fn show_artifact(location: &ArtifactLocation, json: bool) -> Result<i32> {
             "file": filename,
             "body": body,
             "attachments": attachment_rows,
-            "positions": structured_entries("position", &blocks, &events, filename, &amendments),
-            "evidence": structured_entries("evidence", &blocks, &events, filename, &amendments),
+            "positions": structured_entries("position", &resolved, &events, filename, &amendments),
+            "evidence": structured_entries("evidence", &resolved, &events, filename, &amendments),
             "corrections": amendment_events(&events, filename).into_iter()
                 .filter(|event| event.event == "correction").collect::<Vec<_>>(),
             "retractions": amendment_events(&events, filename).into_iter()
@@ -21372,8 +21727,8 @@ fn show_entry(ctx: &Ctx, address: &JournalAddress, id: &str, json: bool) -> Resu
         let kind = entry_id_kind(id).unwrap_or_default();
         let entry = matches!(kind, "position" | "evidence")
             .then(|| {
-                let blocks = artifact_entry_blocks(&body, &events, &file);
-                structured_entries(kind, &blocks, &events, &file, &amendments)
+                let resolved = resolve_artifact_entries(&hot, &events, &file, Some(&body));
+                structured_entries(kind, &resolved, &events, &file, &amendments)
                     .into_iter()
                     .find(|entry| entry["id"] == id)
             })
@@ -22714,14 +23069,12 @@ fn build_decision_basis_view(
 
     if let Some(target_file) = record.resolves.as_deref() {
         remaining_open_questions.extend(unanswered_questions(events, target_file));
-        let target_amendments = Amendments::collect(events, target_file);
+        let target_body = artifact_body_path(dir, target_file)
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        let resolved = resolve_artifact_entries(dir, events, target_file, target_body.as_deref());
+        let target_amendments = resolved.effective_amendments(events, target_file);
         if let Some(accepted) = &accepted_position {
-            let pos_event = events.iter().find(|event| {
-                event.known()
-                    && event.event == "position"
-                    && event.file.as_deref() == Some(target_file)
-                    && event.position_id.as_deref() == Some(accepted.id.as_str())
-            });
+            let pos_event = resolved.position_event(accepted.id.as_str());
             if let Some(pos_event) = pos_event {
                 proposer = Some(DecisionProposer {
                     participant: position_party(pos_event, &target_amendments),
@@ -22733,17 +23086,11 @@ fn build_decision_basis_view(
                 if target_amendments.is_retracted(&accepted.id) {
                     accepted_position_status = Some("retracted");
                     caveats.push("accepted-position-retracted".to_string());
-                } else if let Some(body) = artifact_body_path(dir, target_file)
-                    .and_then(|path| std::fs::read_to_string(path).ok())
-                {
-                    let blocks = artifact_entry_blocks(&body, events, target_file);
-                    if let Some(block) = blocks.iter().find(|block| {
-                        block.kind == "position"
-                            && block.id.as_deref() == Some(accepted.id.as_str())
-                    }) {
+                } else if target_body.is_some() {
+                    if let Some(block_body) = resolved.position_block_body(accepted.id.as_str()) {
                         match position_revision(
                             pos_event,
-                            block,
+                            block_body,
                             &target_amendments,
                             events,
                             target_file,
@@ -23257,25 +23604,42 @@ fn discussion_participants(positions: &[&JournalEvent], amendments: &Amendments)
 /// Derived here rather than at each caller so the warning `consume` prints and
 /// the view `discussion` renders cannot drift apart — a warning that disagreed
 /// with the view a resolver just read would be worse than none.
-fn untested_discussion(events: &[JournalEvent], filename: &str) -> Vec<String> {
-    let positions = position_events(events, filename);
+fn untested_discussion_from(positions: &[&JournalEvent], amendments: &Amendments) -> Vec<String> {
     if positions.is_empty() {
         return Vec::new();
     }
     let mut warnings = Vec::new();
-    let amendments = Amendments::collect(events, filename);
-    let participants = discussion_participants(&positions, &amendments);
+    let participants = discussion_participants(positions, amendments);
     if participants.len() == 1 {
         warnings.push(format!(
             "every position came from one participant ({})",
             participants[0]
         ));
     }
-    let (_, _, answered) = discussion_rounds(&positions, &amendments);
+    let (_, _, answered) = discussion_rounds(positions, amendments);
     if answered.is_empty() {
         warnings.push("no position answered another position".to_string());
     }
     warnings
+}
+
+fn untested_discussion(events: &[JournalEvent], filename: &str) -> Vec<String> {
+    let positions = position_events(events, filename);
+    let amendments = Amendments::collect(events, filename);
+    untested_discussion_from(&positions, &amendments)
+}
+
+fn untested_discussion_in(dir: &Path, events: &[JournalEvent], filename: &str) -> Vec<String> {
+    let body =
+        artifact_body_path(dir, filename).and_then(|path| std::fs::read_to_string(path).ok());
+    let resolved = resolve_artifact_entries(dir, events, filename, body.as_deref());
+    let amendments = resolved.effective_amendments(events, filename);
+    let positions: Vec<&JournalEvent> = resolved
+        .position_events_indexed()
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect();
+    untested_discussion_from(&positions, &amendments)
 }
 
 fn discussion_rounds(
@@ -23402,12 +23766,12 @@ fn position_party(event: &JournalEvent, amendments: &Amendments) -> Option<Strin
 /// Effective stance of a recorded position after amendments and block parsing.
 fn effective_position_stance(
     event: &JournalEvent,
-    block: Option<&ArtifactEntryBlock<'_>>,
+    block_body: Option<&str>,
     amendments: &Amendments,
     events: &[JournalEvent],
     filename: &str,
 ) -> Option<String> {
-    let block_stance = block.and_then(|block| block_stance_word(block.body, events, filename));
+    let block_stance = block_body.and_then(|body| block_stance_word(body, events, filename));
     let recorded = block_stance.or(event.stance.as_deref());
     match event.position_id.as_deref() {
         Some(id) => amendments.field(id, "stance", recorded).map(str::to_string),
@@ -23423,7 +23787,7 @@ fn effective_position_stance(
 /// produces a new digest so prior acceptances do not carry forward silently.
 fn position_revision(
     event: &JournalEvent,
-    block: &ArtifactEntryBlock<'_>,
+    block_body: &str,
     amendments: &Amendments,
     events: &[JournalEvent],
     filename: &str,
@@ -23433,12 +23797,12 @@ fn position_revision(
         .as_deref()
         .context("position event missing position_id")?;
     let effective_stance =
-        effective_position_stance(event, Some(block), amendments, events, filename);
+        effective_position_stance(event, Some(block_body), amendments, events, filename);
     let effective_option = amendments.field(id, "option", event.option.as_deref());
     let effective_ref = amendments.field(id, "ref", event.reference.as_deref());
     let payload = serde_json::to_string(&(
         id,
-        block.body,
+        block_body,
         effective_stance.as_deref(),
         event.question_id.as_deref(),
         effective_option,
@@ -23459,30 +23823,34 @@ struct StandingPositionInfo<'a> {
 }
 
 /// Derive convergence state, participant last positions, repeated same-party
-/// turns, and next-turn attribution from typed journal events and current
-/// artifact blocks.
+/// turns, and next-turn attribution from direct typed journal events and
+/// current artifact blocks.
 fn derive_convergence(
     events: &[JournalEvent],
     filename: &str,
     body: &str,
     amendments: &Amendments,
-    position_events: &[&JournalEvent],
+    _position_events: &[&JournalEvent],
     unplaced: usize,
 ) -> DiscussionConvergence {
-    let entry_blocks = artifact_entry_blocks(body, events, filename);
-    let block_by_id: HashMap<&str, &ArtifactEntryBlock<'_>> = entry_blocks
-        .iter()
-        .filter(|block| block.kind == "position")
-        .filter_map(|block| block.id.as_deref().map(|id| (id, block)))
-        .collect();
+    let direct = resolve_direct_artifact_entries(events, filename, Some(body));
+    let indexed = direct.position_events_indexed();
+    derive_convergence_resolved(events, filename, &direct, amendments, &indexed, unplaced)
+}
 
-    let indexed_positions: Vec<(usize, &JournalEvent)> = events
-        .iter()
-        .enumerate()
-        .filter(|(_, event)| {
-            event.event == "position" && event.file.as_deref() == Some(filename) && event.known()
-        })
-        .collect();
+/// Derive convergence state, participant last positions, repeated same-party
+/// turns, and next-turn attribution from resolved direct and inherited entry
+/// blocks.
+fn derive_convergence_resolved(
+    events: &[JournalEvent],
+    filename: &str,
+    resolved: &ResolvedArtifactEntries<'_>,
+    amendments: &Amendments,
+    indexed_positions: &[(usize, &JournalEvent)],
+    unplaced: usize,
+) -> DiscussionConvergence {
+    let position_events: Vec<&JournalEvent> =
+        indexed_positions.iter().map(|(_, event)| *event).collect();
     let reopened_indices: Vec<usize> = events
         .iter()
         .enumerate()
@@ -23497,19 +23865,19 @@ fn derive_convergence(
         .enumerate()
         .filter_map(|(index, event)| event.position_id.as_deref().map(|id| (id, index)))
         .collect();
-    let references = position_references(position_events, amendments);
+    let references = position_references(&position_events, amendments);
 
     let mut all_info: Vec<StandingPositionInfo<'_>> = Vec::with_capacity(indexed_positions.len());
     for (pos_idx, (log_idx, event)) in indexed_positions.iter().enumerate() {
         let Some(id) = event.position_id.clone() else {
             continue;
         };
-        let block = block_by_id.get(id.as_str()).copied();
+        let block_body = resolved.position_block_body(id.as_str());
         let party = position_party(event, amendments);
         let depth = position_depth(pos_idx, &references, &positions_by_id);
-        let stance = effective_position_stance(event, block, amendments, events, filename);
-        let revision =
-            block.and_then(|b| position_revision(event, b, amendments, events, filename).ok());
+        let stance = effective_position_stance(event, block_body, amendments, events, filename);
+        let revision = block_body
+            .and_then(|body| position_revision(event, body, amendments, events, filename).ok());
         all_info.push(StandingPositionInfo {
             pos_idx,
             log_idx: *log_idx,
@@ -23941,24 +24309,8 @@ fn is_position_heading(line: &str) -> bool {
     matches!(entry_heading(line), Some(("position", _)))
 }
 
-/// Count position blocks, and the stance each one states.
-///
-/// A block's stance is the first non-blank line under its heading, which is
-/// where `journal position --stance` writes it and where a hand-written body
-/// can provide it. A block whose first line argues instead of voting is counted
-/// as `unstated`, so a tally that undercounts says so instead of reading as a
-/// settled result — and a `Position:` line anywhere else, including inside a
-/// fenced example, is prose.
 fn position_blocks(body: &str, events: &[JournalEvent], filename: &str) -> Vec<PositionBlock> {
-    artifact_entry_blocks(body, events, filename)
-        .into_iter()
-        .filter(|block| block.kind == "position")
-        .map(|block| PositionBlock {
-            id: block.id,
-            stance: block_stance_word(block.body, events, filename)
-                .map_or(BlockStance::Unstated, parse_block_stance),
-        })
-        .collect()
+    resolve_direct_artifact_entries(events, filename, Some(body)).position_blocks(events, filename)
 }
 
 /// One `### Position` block as the artifact carries it.
@@ -24035,14 +24387,16 @@ fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
     let dir = resolve_dir(&ctx.cwd)?;
     let events = read_events(&dir)?;
 
-    let amendments = Amendments::collect(&events, filename);
-    let blocks = position_blocks(&body, &events, filename);
-    let heading_ids: Vec<Option<String>> = blocks.iter().map(|block| block.id.clone()).collect();
+    let resolved = resolve_artifact_entries(&dir, &events, filename, Some(&body));
+    let amendments = resolved.effective_amendments(&events, filename);
+    let blocks = resolved.position_blocks(&events, filename);
     let (positions, stances) = stance_tally(&blocks, &amendments);
     let (unrecorded_question_blocks, unrecorded_answer_blocks) =
         unrecorded_question_blocks(&body, &events, filename);
 
-    let position_events = position_events(&events, filename);
+    let indexed_positions = resolved.position_events_indexed();
+    let position_events: Vec<&JournalEvent> =
+        indexed_positions.iter().map(|(_, event)| *event).collect();
     let participants = discussion_participants(&position_events, &amendments);
     let reply_refs = position_references(&position_events, &amendments)
         .iter()
@@ -24118,31 +24472,8 @@ fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
         })
         .collect();
 
-    // The file and the event log can disagree in both directions, and each
-    // direction is a different fact. Compare the ids rather than the counts:
-    // subtraction clamped one direction to zero and mislabelled the other.
-    let recorded: HashSet<&str> = position_events
-        .iter()
-        .filter_map(|event| event.position_id.as_deref())
-        .collect();
-    let heading_id_set: HashSet<&str> = heading_ids.iter().filter_map(|id| id.as_deref()).collect();
-    // A heading no event carries: written by hand with no id, written before
-    // ids existed, or carrying an id the log never recorded. Whichever way, the
-    // graph cannot name it, so nothing can answer it.
-    let unplaced = heading_ids
-        .iter()
-        .filter(|id| match id {
-            None => true,
-            Some(id) => !recorded.contains(id.as_str()),
-        })
-        .count();
-    // A recorded ID with no recognized matching heading. The heading may have
-    // been removed or may still exist in malformed form; the ID sets prove the
-    // mismatch, not its cause.
-    let detached = recorded
-        .iter()
-        .filter(|id| !heading_id_set.contains(*id))
-        .count();
+    let unplaced = resolved.unplaced_positions();
+    let detached = resolved.detached_positions();
 
     // Resolution: the standing consumed event for this file, if any. The
     // resolver participated when a position event shares its harness-native
@@ -24161,13 +24492,14 @@ fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
     });
 
     let (resolution_status, resolution_basis) = artifact_resolution(&events, filename);
-    let (last_position_at, has_archived_positions) = position_metadata(&events, filename);
-    let convergence = derive_convergence(
+    let (last_position_at, has_archived_positions) =
+        position_metadata_from_events(&position_events);
+    let convergence = derive_convergence_resolved(
         &events,
         filename,
-        &body,
+        &resolved,
         &amendments,
-        &position_events,
+        &indexed_positions,
         unplaced,
     );
     let summary = DiscussionSummary {
@@ -24719,7 +25051,7 @@ fn consume_many(
                 outcome.as_str()
             );
             if plan.kind == JournalKind::Discussion.as_str() {
-                for warning in untested_discussion(&events, &plan.file) {
+                for warning in untested_discussion_in(&dir, &events, &plan.file) {
                     println!("warning: {warning}");
                 }
             }
@@ -24769,7 +25101,7 @@ fn consume_many(
         // ceremony a reversal survived. Discarding earns the warning too — more
         // so, since nothing at all is kept.
         if plan.kind == JournalKind::Discussion.as_str() {
-            for warning in untested_discussion(&events, &plan.file) {
+            for warning in untested_discussion_in(&dir, &events, &plan.file) {
                 println!("warning: {warning}");
             }
         }
