@@ -49,11 +49,72 @@ impl DebtEntry {
     }
 }
 
+const DEBT_SURFACES_TEXT_LIMIT: usize = 8;
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+struct DebtAgeBuckets {
+    #[serde(rename = "<=7d")]
+    within_7d: usize,
+    #[serde(rename = "8-30d")]
+    days_8_to_30: usize,
+    #[serde(rename = ">30d")]
+    over_30d: usize,
+}
+
+impl DebtAgeBuckets {
+    fn from_ages(ages_seconds: impl IntoIterator<Item = u64>) -> Self {
+        const SECS_PER_DAY: u64 = 86_400;
+        let mut buckets = Self::default();
+        for seconds in ages_seconds {
+            let days = seconds / SECS_PER_DAY;
+            if days <= 7 {
+                buckets.within_7d += 1;
+            } else if days <= 30 {
+                buckets.days_8_to_30 += 1;
+            } else {
+                buckets.over_30d += 1;
+            }
+        }
+        buckets
+    }
+
+    fn render(&self) -> String {
+        let mut parts = Vec::new();
+        if self.within_7d > 0 {
+            parts.push(format!("<=7d {}", self.within_7d));
+        }
+        if self.days_8_to_30 > 0 {
+            parts.push(format!("8-30d {}", self.days_8_to_30));
+        }
+        if self.over_30d > 0 {
+            parts.push(format!(">30d {}", self.over_30d));
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DebtSummaryJson<'a> {
+    total: usize,
+    by_kind: &'a [crate::inbox::DebtKindCount],
+    by_importance: &'a [crate::inbox::DebtImportanceCount],
+    age_buckets: &'a DebtAgeBuckets,
+    oldest_age_seconds: u64,
+    surfaces: &'a [String],
+    unknown_surface_entries: usize,
+    priority_advisory: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct DebtSummary {
     entries: Vec<DebtEntry>,
     by_kind: Vec<crate::inbox::DebtKindCount>,
     by_importance: Vec<crate::inbox::DebtImportanceCount>,
+    age_buckets: DebtAgeBuckets,
     oldest_age_seconds: u64,
     surfaces: Vec<String>,
     unknown_surface_entries: usize,
@@ -65,23 +126,48 @@ impl DebtSummary {
         self.entries.is_empty()
     }
 
-    pub(crate) fn detail(&self) -> String {
-        let surfaces = match (self.surfaces.is_empty(), self.unknown_surface_entries) {
+    fn json_view(&self) -> Option<DebtSummaryJson<'_>> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(DebtSummaryJson {
+            total: self.entries.len(),
+            by_kind: &self.by_kind,
+            by_importance: &self.by_importance,
+            age_buckets: &self.age_buckets,
+            oldest_age_seconds: self.oldest_age_seconds,
+            surfaces: &self.surfaces,
+            unknown_surface_entries: self.unknown_surface_entries,
+            priority_advisory: self.priority_advisory,
+        })
+    }
+
+    fn format_surfaces_for_text(&self) -> String {
+        let shown = self.surfaces.len().min(DEBT_SURFACES_TEXT_LIMIT);
+        let remaining = self.surfaces.len() - shown;
+        let listed = if remaining > 0 {
+            format!("{} (+{remaining} more)", self.surfaces[..shown].join(", "))
+        } else {
+            self.surfaces.join(", ")
+        };
+        match (self.surfaces.is_empty(), self.unknown_surface_entries) {
             (true, 0) => "none".to_string(),
             (true, unknown) => format!("unknown for {unknown}"),
-            (false, 0) => self.surfaces.join(", "),
-            (false, unknown) => {
-                format!("{}; unknown for {unknown}", self.surfaces.join(", "))
-            }
-        };
+            (false, 0) => listed,
+            (false, unknown) => format!("{listed}; unknown for {unknown}"),
+        }
+    }
+
+    pub(crate) fn detail(&self) -> String {
         format!(
-            "{} outstanding ({}); by importance: {}; oldest {}; surfaces ({}): {}{}",
+            "{} outstanding ({}); by importance: {}; by age: {}; oldest {}; surfaces ({}): {}{}",
             self.entries.len(),
             crate::inbox::DebtKindCount::render(&self.by_kind),
             crate::inbox::DebtImportanceCount::render(&self.by_importance),
+            self.age_buckets.render(),
             crate::journal::format_age(self.oldest_age_seconds),
             self.surfaces.len(),
-            surfaces,
+            self.format_surfaces_for_text(),
             if self.priority_advisory {
                 "; priority: advisory"
             } else {
@@ -90,14 +176,14 @@ impl DebtSummary {
         )
     }
 
-    pub(crate) fn render_summary(&self) {
+    pub(crate) fn render_summary(&self, limit: usize) {
         if !self.is_empty() {
             println!(
                 "debt-owed ({}): {}; discharge with: arc audit <change> --verdict <v> --actor <reviewer>",
                 self.entries.len(),
                 self.detail()
             );
-            for entry in &self.entries {
+            for entry in self.entries.iter().take(limit) {
                 let production = crate::render::debt_line(
                     entry.missing,
                     entry.production.as_ref(),
@@ -119,6 +205,10 @@ impl DebtSummary {
                         production
                     ),
                 }
+            }
+            let omitted = self.entries.len().saturating_sub(limit);
+            if omitted > 0 {
+                println!("  +{omitted} more — arc debt-list");
             }
         }
     }
@@ -198,6 +288,18 @@ pub(crate) fn collect_debts(
                 .map(|debt| (state, debt))
         })
         .collect();
+    if owed.is_empty() {
+        return Ok(DebtSummary {
+            entries: Vec::new(),
+            by_kind: Vec::new(),
+            by_importance: Vec::new(),
+            age_buckets: DebtAgeBuckets::default(),
+            oldest_age_seconds: 0,
+            surfaces: Vec::new(),
+            unknown_surface_entries: 0,
+            priority_advisory: false,
+        });
+    }
     let surfaces = DebtSurfaces::read(&ctx.cwd, owed.iter().copied());
     let mut entries = Vec::new();
     for (state, debt) in owed {
@@ -233,21 +335,29 @@ pub(crate) fn collect_debts(
             &b.change_id,
         ))
     });
-    let oldest = entries
+    let now = Utc::now();
+    let ages: Vec<u64> = entries
         .iter()
-        .map(|entry| entry.declared_at)
-        .min()
-        .unwrap_or_else(Utc::now);
-    let oldest_age_seconds = Utc::now()
-        .signed_duration_since(oldest)
-        .num_seconds()
-        .max(0) as u64;
-    let mut surfaces = BTreeSet::new();
+        .map(|entry| {
+            now.signed_duration_since(entry.declared_at)
+                .num_seconds()
+                .max(0) as u64
+        })
+        .collect();
+    let age_buckets = DebtAgeBuckets::from_ages(ages.iter().copied());
+    let oldest_age_seconds = ages.iter().copied().max().unwrap_or(0);
+    let mut surface_counts: BTreeMap<String, usize> = BTreeMap::new();
     for entry in &entries {
         if let Some(entry_surfaces) = &entry.surfaces {
-            surfaces.extend(entry_surfaces.iter().cloned());
+            let unique: BTreeSet<&str> = entry_surfaces.iter().map(String::as_str).collect();
+            for surface in unique {
+                *surface_counts.entry(surface.to_string()).or_default() += 1;
+            }
         }
     }
+    let mut ranked_surfaces: Vec<(String, usize)> = surface_counts.into_iter().collect();
+    ranked_surfaces.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let surfaces: Vec<String> = ranked_surfaces.into_iter().map(|(path, _)| path).collect();
     let unknown_surface_entries = entries
         .iter()
         .filter(|entry| entry.surfaces.is_none())
@@ -278,9 +388,10 @@ pub(crate) fn collect_debts(
         by_importance: crate::inbox::debt_importance_counts(
             entries.iter().map(|entry| entry.importance),
         ),
+        age_buckets,
         entries,
         oldest_age_seconds,
-        surfaces: surfaces.into_iter().collect(),
+        surfaces,
         unknown_surface_entries,
         priority_advisory,
     })
@@ -931,18 +1042,20 @@ pub fn inbox(ctx: &Ctx, assigned_to: Option<String>, json: bool) -> Result<()> {
         }
         render_deferred(&inbox.deferred);
         render_finding_deferrals(&inbox.finding_deferrals);
-        render_unowned(&inbox);
+        render_unowned(&inbox, None);
         render_journal_backlog(inbox.journal.as_ref());
     }
     Ok(())
 }
 
 /// Branches and worktrees no owner names, so a session sees the work no queue
-/// could have reported.
-fn render_unowned(inbox: &crate::inbox::Inbox) {
+/// could have reported. When `limit` is set, each section renders at most that
+/// many entries followed by a `(+N more)` count note.
+fn render_unowned(inbox: &crate::inbox::Inbox, limit: Option<usize>) {
     if !inbox.unowned_branches.is_empty() {
         println!("unowned branches ({}):", inbox.unowned_branches.len());
-        for branch in &inbox.unowned_branches {
+        let shown = limit.unwrap_or(inbox.unowned_branches.len());
+        for branch in inbox.unowned_branches.iter().take(shown) {
             let distance = match (branch.ahead, branch.behind) {
                 (Some(ahead), Some(behind)) => format!("+{ahead}/-{behind}"),
                 _ => "distance unknown".to_string(),
@@ -961,23 +1074,33 @@ fn render_unowned(inbox: &crate::inbox::Inbox) {
                 branch.name, distance, age, place, branch.action
             );
         }
+        let omitted = inbox.unowned_branches.len().saturating_sub(shown);
+        if omitted > 0 {
+            println!("  (+{omitted} more)");
+        }
     }
     if !inbox.merged_branches.is_empty() {
         println!(
             "merged branches with no owner ({} cleanup candidate(s)):",
             inbox.merged_branches.len()
         );
-        for branch in &inbox.merged_branches {
+        let shown = limit.unwrap_or(inbox.merged_branches.len());
+        for branch in inbox.merged_branches.iter().take(shown) {
             let age = branch
                 .age_days
                 .map(|days| format!("{days}d"))
                 .unwrap_or_else(|| "age unknown".to_string());
             println!("  {}  {}  {}", branch.name, age, branch.action);
         }
+        let omitted = inbox.merged_branches.len().saturating_sub(shown);
+        if omitted > 0 {
+            println!("  (+{omitted} more)");
+        }
     }
     if !inbox.unowned_worktrees.is_empty() {
         println!("unowned worktrees ({}):", inbox.unowned_worktrees.len());
-        for worktree in &inbox.unowned_worktrees {
+        let shown = limit.unwrap_or(inbox.unowned_worktrees.len());
+        for worktree in inbox.unowned_worktrees.iter().take(shown) {
             let dirt = match (worktree.dirty_files, worktree.untracked_files) {
                 (Some(dirty), Some(untracked)) => {
                     format!("{dirty} uncommitted, {untracked} untracked")
@@ -990,12 +1113,17 @@ fn render_unowned(inbox: &crate::inbox::Inbox) {
                 worktree.path, branch, dirt, worktree.action
             );
         }
+        let omitted = inbox.unowned_worktrees.len().saturating_sub(shown);
+        if omitted > 0 {
+            println!("  (+{omitted} more)");
+        }
     }
 }
 
-/// Outstanding review obligations as one actionable summary row.
-fn render_debts(summary: &DebtSummary) {
-    summary.render_summary();
+/// Outstanding review obligations as one actionable summary row, capped to
+/// `limit` entries with a drill-down pointer when truncated.
+fn render_debts(summary: &DebtSummary, limit: usize) {
+    summary.render_summary(limit);
 }
 
 /// The journal's actionable queue, summarized for the inbox. A journal that
@@ -1271,32 +1399,34 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, json: bool) -> Result<i
         .transpose()?
         .unwrap_or_default();
     let intake = intake.finish();
+    let debts = collect_debts(ctx, &states)?;
 
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "schema": "arc-catchup/12",
-                "git_health": git_health,
-                "ledger": store.as_ref().map(|_| &inbox),
-                "journal": journal.as_ref().ok(),
-                "replica": replica,
-                "provisional_integrations": provisional_integrations,
-                "budget_suspensions": budget_suspensions,
-                "recent_sessions": recent_sessions,
-                "session_discovery_errors": session_discovery_errors,
-                "stale_filed_count": filed.as_ref().ok().map(|report| report.stale_count),
-                "filed_error": filed.as_ref().err().map(|error| format!("{error:#}")),
-                // Open forks only: retired ones are history, and the JSON
-                // view answers the same question the text section does.
-                "forks": forks
-                    .iter()
-                    .filter(|fork| fork.retired.is_none())
-                    .collect::<Vec<_>>(),
-                "worktrees": worktrees,
-                "intake": intake,
-            }))?
-        );
+        let mut payload = serde_json::json!({
+            "schema": "arc-catchup/12",
+            "git_health": git_health,
+            "ledger": store.as_ref().map(|_| &inbox),
+            "journal": journal.as_ref().ok(),
+            "replica": replica,
+            "provisional_integrations": provisional_integrations,
+            "budget_suspensions": budget_suspensions,
+            "recent_sessions": recent_sessions,
+            "session_discovery_errors": session_discovery_errors,
+            "stale_filed_count": filed.as_ref().ok().map(|report| report.stale_count),
+            "filed_error": filed.as_ref().err().map(|error| format!("{error:#}")),
+            // Open forks only: retired ones are history, and the JSON
+            // view answers the same question the text section does.
+            "forks": forks
+                .iter()
+                .filter(|fork| fork.retired.is_none())
+                .collect::<Vec<_>>(),
+            "worktrees": worktrees,
+            "intake": intake,
+        });
+        if let Some(debt_summary) = debts.json_view() {
+            payload["debt_summary"] = serde_json::to_value(debt_summary)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(0);
     }
 
@@ -1311,7 +1441,6 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, json: bool) -> Result<i
         );
     }
     crate::context::render_build_warning(&ctx.cwd);
-    let debts = collect_debts(ctx, &states)?;
     let review_queue = store
         .as_ref()
         .map(|store| collect_review_queue(store, &states))
@@ -1442,10 +1571,10 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, json: bool) -> Result<i
     if let Some(worktrees) = &worktrees {
         render_worktree_accounting(worktrees);
     }
-    render_debts(&debts);
+    render_debts(&debts, limit);
     render_deferred(&inbox.deferred);
     render_finding_deferrals(&inbox.finding_deferrals);
-    render_unowned(&inbox);
+    render_unowned(&inbox, Some(limit));
     match journal {
         Ok(journal) => journal.render(),
         Err(error) => println!("journal: unavailable ({error:#})"),

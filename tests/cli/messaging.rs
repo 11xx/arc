@@ -1,0 +1,331 @@
+use super::common::*;
+
+fn integrated_debt_touching(repo: &Repo, slug: &str, files: &[(&str, &str)]) -> String {
+    let opened = stdout(repo.arc(&repo.root).args(["begin", slug]));
+    let change_id = opened_change_id(&opened);
+    let worktree = repo.home.join(".worktrees").join(format!("repo-{slug}"));
+    for (path, content) in files {
+        let full = worktree.join(path);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&full, content).unwrap();
+        git(&worktree, &["add", path]);
+    }
+    git(&worktree, &["commit", "-m", &format!("feat: {slug}")]);
+    stdout(repo.arc(&worktree).args(["snapshot", slug]));
+    repo.arc(&repo.root)
+        .args([
+            "debt",
+            slug,
+            "--reason",
+            "no reviewer reachable",
+            "--kind",
+            "nothing-read",
+        ])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", slug])
+        .assert()
+        .success();
+    git(
+        &repo.root,
+        &["worktree", "remove", worktree.to_str().unwrap()],
+    );
+    git(&repo.root, &["branch", "-d", &format!("arc/{slug}")]);
+    change_id
+}
+
+fn section_body_lines<'a>(output: &'a str, header_prefix: &str) -> Vec<&'a str> {
+    let mut lines = output.lines();
+    lines
+        .find(|line| line.starts_with(header_prefix))
+        .unwrap_or_else(|| panic!("missing section starting with {header_prefix:?}:\n{output}"));
+    lines.take_while(|line| line.starts_with("  ")).collect()
+}
+
+/// Claim: `catchup` text output caps the debt summary header's inline touched
+/// surfaces to the top 8 with `(+N more)` and caps the `debt-owed` listing by
+/// `--limit` with an explicit `+N more — arc debt-list` drill-down footer,
+/// while `arc-catchup/12` JSON retains the full uncapped lists and surfaces.
+#[test]
+fn catchup_caps_debt_surfaces_header_and_debt_owed_bucket_while_keeping_json_full() {
+    let repo = Repo::new();
+    for index in 1..=12 {
+        let slug = format!("owed-{index:02}");
+        let unique = format!("surface-{index:02}.rs");
+        let body = format!("// change {index}\n");
+        if index <= 2 {
+            integrated_debt_touching(&repo, &slug, &[(&unique, &body), ("hot-shared.rs", &body)]);
+        } else {
+            integrated_debt_touching(&repo, &slug, &[(&unique, &body)]);
+        }
+    }
+
+    // Default limit is 10: 12 owed debts -> 10 listed + drill-down footer;
+    // 13 unique surfaces -> top 8 listed (`hot-shared.rs` first by frequency) + `(+5 more)`.
+    let default_text = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    let summary_line = default_text
+        .lines()
+        .find(|line| line.starts_with("debt-owed (12):"))
+        .unwrap_or_else(|| panic!("missing debt-owed header:\n{default_text}"));
+    assert!(summary_line.contains("12 outstanding"), "{summary_line}");
+    assert!(summary_line.contains("by age: <=7d 12;"), "{summary_line}");
+    assert!(
+        summary_line.contains(
+            "surfaces (13): hot-shared.rs, surface-01.rs, surface-02.rs, surface-03.rs, \
+             surface-04.rs, surface-05.rs, surface-06.rs, surface-07.rs (+5 more);"
+        ),
+        "{summary_line}"
+    );
+    for hidden in [
+        "surface-08.rs",
+        "surface-09.rs",
+        "surface-10.rs",
+        "surface-11.rs",
+        "surface-12.rs",
+    ] {
+        assert!(
+            !summary_line.contains(hidden),
+            "surface {hidden} should be capped from summary line: {summary_line}"
+        );
+    }
+
+    let default_body = section_body_lines(&default_text, "debt-owed (12):");
+    assert_eq!(default_body.len(), 11, "{default_body:#?}");
+    assert_eq!(
+        *default_body.last().unwrap(),
+        "  +2 more — arc debt-list",
+        "{default_body:#?}"
+    );
+
+    // Explicit tighter limit caps entries and updates the drill-down count.
+    let limited_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["catchup", "--sessions", "0", "--limit", "3"]),
+        );
+    let limited_body = section_body_lines(&limited_text, "debt-owed (12):");
+    assert_eq!(limited_body.len(), 4, "{limited_body:#?}");
+    assert_eq!(
+        *limited_body.last().unwrap(),
+        "  +9 more — arc debt-list",
+        "{limited_body:#?}"
+    );
+
+    // Wider limit shows every debt without a truncation footer.
+    let full_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["catchup", "--sessions", "0", "--limit", "20"]),
+        );
+    let full_body = section_body_lines(&full_text, "debt-owed (12):");
+    assert_eq!(full_body.len(), 12, "{full_body:#?}");
+    assert!(
+        !full_body.iter().any(|line| line.contains("arc debt-list")),
+        "{full_body:#?}"
+    );
+
+    // JSON keeps `arc-catchup/12`, all 12 debt-owed rows, and all 13 surfaces
+    // even when `--limit` is small.
+    let json = json_stdout(repo.arc(&repo.root).args([
+        "catchup",
+        "--sessions",
+        "0",
+        "--limit",
+        "3",
+        "--json",
+    ]));
+    assert_eq!(json["schema"], "arc-catchup/12", "{json}");
+    assert_eq!(
+        json["ledger"]["debt-owed"].as_array().unwrap().len(),
+        12,
+        "{json}"
+    );
+    let summary = &json["debt_summary"];
+    assert_eq!(summary["total"], 12, "{summary}");
+    assert_eq!(summary["age_buckets"]["<=7d"], 12, "{summary}");
+    assert_eq!(summary["age_buckets"]["8-30d"], 0, "{summary}");
+    assert_eq!(summary["age_buckets"][">30d"], 0, "{summary}");
+    assert_eq!(
+        summary["by_kind"], json["ledger"]["debt-owed-by-kind"],
+        "{summary}"
+    );
+    assert_eq!(
+        summary["by_importance"], json["ledger"]["debt-owed-by-importance"],
+        "{summary}"
+    );
+    let surfaces: Vec<&str> = summary["surfaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert_eq!(surfaces.len(), 13, "{surfaces:?}");
+    assert_eq!(surfaces[0], "hot-shared.rs", "{surfaces:?}");
+    assert!(surfaces.contains(&"surface-12.rs"), "{surfaces:?}");
+}
+
+/// Claim: `catchup` reports debt age buckets (`<=7d`, `8-30d`, `>30d`) on the
+/// debt summary line and as optional `debt_summary.age_buckets` in
+/// `arc-catchup/12` JSON, omitting `debt_summary` when no debt is owed.
+#[test]
+fn catchup_reports_debt_age_buckets_in_text_and_json() {
+    let repo = Repo::new();
+
+    // No debt owed: `debt_summary` is omitted under `arc-catchup/12`.
+    let empty_json =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["catchup", "--sessions", "0", "--json"]),
+        );
+    assert_eq!(empty_json["schema"], "arc-catchup/12", "{empty_json}");
+    assert!(
+        empty_json.get("debt_summary").is_none(),
+        "empty debt ledger should omit optional debt_summary: {empty_json}"
+    );
+
+    const DAY: i64 = 86_400;
+    let fresh_now = integrated_debt_touching(&repo, "age-0d", &[("a0.txt", "0\n")]);
+    let fresh_7d = integrated_debt_touching(&repo, "age-7d", &[("a7.txt", "7\n")]);
+    let mid_8d = integrated_debt_touching(&repo, "age-8d", &[("a8.txt", "8\n")]);
+    let mid_30d = integrated_debt_touching(&repo, "age-30d", &[("a30.txt", "30\n")]);
+    let stale_31d = integrated_debt_touching(&repo, "age-31d", &[("a31.txt", "31\n")]);
+
+    let _ = fresh_now;
+    age_event(&repo, &fresh_7d, "debt-declared", 7 * DAY + 60);
+    age_event(&repo, &mid_8d, "debt-declared", 8 * DAY + 60);
+    age_event(&repo, &mid_30d, "debt-declared", 30 * DAY + 60);
+    age_event(&repo, &stale_31d, "debt-declared", 31 * DAY + 60);
+
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    let summary_line = text
+        .lines()
+        .find(|line| line.starts_with("debt-owed (5):"))
+        .unwrap_or_else(|| panic!("missing debt-owed header:\n{text}"));
+    assert!(
+        summary_line.contains("by age: <=7d 2, 8-30d 2, >30d 1; oldest 31d;"),
+        "{summary_line}"
+    );
+
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "0", "--json"]),
+    );
+    assert_eq!(json["schema"], "arc-catchup/12", "{json}");
+    assert_eq!(json["debt_summary"]["total"], 5, "{json}");
+    assert_eq!(
+        json["debt_summary"]["age_buckets"],
+        serde_json::json!({
+            "<=7d": 2,
+            "8-30d": 2,
+            ">30d": 1,
+        }),
+        "{json}"
+    );
+}
+
+/// Claim: `catchup` applies `--limit` consistently to `unowned branches`,
+/// `merged branches with no owner`, and `unowned worktrees` with `(+N more)`
+/// notes in text, while keeping JSON and `arc inbox` uncapped.
+#[test]
+fn catchup_caps_unowned_branches_merged_branches_and_worktrees_by_limit() {
+    let repo = Repo::new();
+    let target = git_out(&repo.root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(target, "master");
+
+    let mut worktrees = Vec::new();
+    for index in 1..=4 {
+        // Unowned unmerged branch checked out in an unowned worktree.
+        let branch = format!("work/loose-{index}");
+        git(&repo.root, &["branch", &branch]);
+        let wt = repo.home.join(format!("loose-wt-{index}"));
+        git(
+            &repo.root,
+            &["worktree", "add", wt.to_str().unwrap(), &branch],
+        );
+        repo.commit(
+            &wt,
+            &format!("loose-{index}.txt"),
+            &format!("loose {index}\n"),
+            &format!("feat: loose {index}"),
+        );
+        worktrees.push(wt);
+
+        // Merged branch with no owner.
+        git(&repo.root, &["branch", &format!("merged-cleanup-{index}")]);
+    }
+
+    let capped = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "0", "--limit", "2"]),
+    );
+    for header in [
+        "unowned branches (4):",
+        "merged branches with no owner (4 cleanup candidate(s)):",
+        "unowned worktrees (4):",
+    ] {
+        let body = section_body_lines(&capped, header);
+        assert_eq!(body.len(), 3, "section {header} body:\n{body:#?}");
+        assert_eq!(
+            *body.last().unwrap(),
+            "  (+2 more)",
+            "section {header} body:\n{body:#?}"
+        );
+    }
+
+    let uncapped =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["catchup", "--sessions", "0", "--limit", "10"]),
+        );
+    for header in [
+        "unowned branches (4):",
+        "merged branches with no owner (4 cleanup candidate(s)):",
+        "unowned worktrees (4):",
+    ] {
+        let body = section_body_lines(&uncapped, header);
+        assert_eq!(body.len(), 4, "section {header} body:\n{body:#?}");
+        assert!(
+            !body.iter().any(|line| line.contains("(+")),
+            "section {header} should not truncate:\n{body:#?}"
+        );
+    }
+
+    // JSON stays uncapped even with `--limit 2`.
+    let json = json_stdout(repo.arc(&repo.root).args([
+        "catchup",
+        "--sessions",
+        "0",
+        "--limit",
+        "2",
+        "--json",
+    ]));
+    assert_eq!(json["schema"], "arc-catchup/12", "{json}");
+    for field in ["unowned_branches", "merged_branches", "unowned_worktrees"] {
+        assert_eq!(
+            json["ledger"][field].as_array().unwrap().len(),
+            4,
+            "{field} should stay uncapped in JSON: {json}"
+        );
+    }
+
+    // `arc inbox` has no `--limit` and continues to list all entries.
+    let inbox_text = stdout(repo.arc(&repo.root).arg("inbox"));
+    for header in [
+        "unowned branches (4):",
+        "merged branches with no owner (4 cleanup candidate(s)):",
+        "unowned worktrees (4):",
+    ] {
+        let body = section_body_lines(&inbox_text, header);
+        assert_eq!(body.len(), 4, "inbox section {header} body:\n{body:#?}");
+    }
+
+    for wt in worktrees {
+        git(
+            &repo.root,
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        );
+    }
+}

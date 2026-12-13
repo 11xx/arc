@@ -111,6 +111,7 @@ mod landing_reads;
 mod lifecycle;
 mod lock_waits;
 mod lookup_reasons;
+mod messaging;
 mod milestone;
 mod model_resolution;
 mod native_child_binding;

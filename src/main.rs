@@ -4096,6 +4096,12 @@ enum Cmd {
     /// Open changes with post-review scope expansion carry a derived `[scope-expanded]`
     /// marker (`scope_expanded` in JSON), computed solely from recorded patchset
     /// footprints and ledger events without per-change Git diffs.
+    /// The text debt summary caps inline touched surfaces to the top 8 with `(+N more)`,
+    /// reports age buckets (`<=7d`, `8-30d`, `>30d`), and caps `debt-owed` entries to
+    /// `--limit` with a `+N more — arc debt-list` pointer; unowned branches, merged
+    /// branches with no owner, and unowned worktrees obey `--limit` with `(+N more)`.
+    /// JSON retains full lists and adds optional `debt_summary` with `age_buckets` and
+    /// full `surfaces`.
     /// A journal project outside Git reports its journal without a ledger;
     /// ledger, replica and worktrees are null in JSON.
     ///
@@ -4112,7 +4118,8 @@ enum Cmd {
         /// Backend scan bounds can hide sessions that would rank inside this limit
         #[arg(long, default_value = "5")]
         sessions: usize,
-        /// Cap the changes listed per ledger bucket; the journal queue is
+        /// Cap the entries listed per ledger bucket (including debt-owed, unowned
+        /// branches, merged branches, and unowned worktrees); the journal queue is
         /// always rendered in full, since finding it is the point
         #[arg(long, default_value = "10")]
         limit: usize,
