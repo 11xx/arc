@@ -24,16 +24,20 @@ pub(in crate::commands) struct ChangeCost {
     landing_attempt: Option<String>,
     #[serde(skip)]
     stage_timings: Option<crate::verification_timing::LandingStageTimings>,
+    #[serde(skip)]
+    slot: Option<String>,
 }
 
 /// One landing's stage-timing receipt, deduplicated so multi-member landings
 /// are counted once rather than once per member (D3).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(in crate::commands) struct StageReceipt {
     pub(in crate::commands) landing_attempt: Option<String>,
     pub(in crate::commands) integrated_at: DateTime<Utc>,
     pub(in crate::commands) members: Vec<String>,
+    pub(in crate::commands) slot: Option<String>,
+    pub(in crate::commands) gate_run_ms: Option<u64>,
+    pub(in crate::commands) gate_prepare_ms: Option<u64>,
     pub(in crate::commands) stage_timings: Option<crate::verification_timing::LandingStageTimings>,
 }
 
@@ -133,6 +137,7 @@ pub(in crate::commands) struct Report {
     median_exceeds_budget: Option<bool>,
     pub(in crate::commands) last_7_days: Period,
     pub(in crate::commands) last_30_days: Period,
+    pub(in crate::commands) stages: super::distributions::StageDistributions,
     changes: Vec<ChangeCost>,
 }
 
@@ -282,9 +287,17 @@ impl Costs {
             total_ms: None,
             landing_attempt,
             stage_timings: timings,
+            slot: None,
         });
         for event in events {
             match &event.payload {
+                Payload::SlotLeased { slot, .. } => {
+                    if let Some(cost) = &mut cost {
+                        if event.created_at <= cost.integrated_at {
+                            cost.slot = Some(slot.clone());
+                        }
+                    }
+                }
                 Payload::ChangeOpened {
                     branch,
                     target_branch,
@@ -337,7 +350,6 @@ impl Costs {
 
     /// Deduplicated per-landing stage timing receipts, counting each shared
     /// multi-member landing attempt once rather than once per member.
-    #[allow(dead_code)]
     pub(in crate::commands) fn unique_stage_receipts(&self) -> Vec<StageReceipt> {
         let mut by_attempt: BTreeMap<String, StageReceipt> = BTreeMap::new();
         let mut singles: Vec<StageReceipt> = Vec::new();
@@ -349,9 +361,23 @@ impl Costs {
                         landing_attempt: Some(attempt.clone()),
                         integrated_at: change.integrated_at,
                         members: Vec::new(),
+                        slot: None,
+                        gate_run_ms: Some(0),
+                        gate_prepare_ms: Some(0),
                         stage_timings: change.stage_timings.clone(),
                     });
                 entry.members.push(change.change_id.clone());
+                if entry.slot.is_none() {
+                    entry.slot = change.slot.clone();
+                }
+                entry.gate_run_ms = entry
+                    .gate_run_ms
+                    .zip(change.run_ms)
+                    .and_then(|(a, b)| a.checked_add(b));
+                entry.gate_prepare_ms = entry
+                    .gate_prepare_ms
+                    .zip(change.prepare_ms)
+                    .and_then(|(a, b)| a.checked_add(b));
                 if entry.stage_timings.is_none() {
                     entry.stage_timings = change.stage_timings.clone();
                 }
@@ -360,6 +386,9 @@ impl Costs {
                     landing_attempt: None,
                     integrated_at: change.integrated_at,
                     members: vec![change.change_id.clone()],
+                    slot: change.slot.clone(),
+                    gate_run_ms: change.run_ms,
+                    gate_prepare_ms: change.prepare_ms,
                     stage_timings: change.stage_timings.clone(),
                 });
             }
@@ -377,11 +406,45 @@ impl Costs {
     }
 
     pub(in crate::commands) fn summarize(
-        mut self,
+        self,
         cwd: &Path,
         repository: bool,
         now: DateTime<Utc>,
     ) -> Result<Report> {
+        self.summarize_since(cwd, repository, now, None)
+    }
+
+    pub(in crate::commands) fn summarize_since(
+        mut self,
+        cwd: &Path,
+        repository: bool,
+        now: DateTime<Utc>,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Report> {
+        let all_receipts = self.unique_stage_receipts();
+        let (stage_receipts, excluded_by_period) = match since {
+            Some(bound) => {
+                let mut kept = Vec::new();
+                let mut excluded = 0usize;
+                for receipt in all_receipts {
+                    if receipt.integrated_at >= bound {
+                        kept.push(receipt);
+                    } else {
+                        excluded += 1;
+                    }
+                }
+                (kept, excluded)
+            }
+            None => {
+                let total = all_receipts.len();
+                let kept: Vec<_> = all_receipts.into_iter().take(WINDOW).collect();
+                (kept, total.saturating_sub(WINDOW))
+            }
+        };
+        let stages = super::distributions::StageDistributions::from_receipts(
+            &stage_receipts,
+            excluded_by_period,
+        );
         let destination = self.destination.map(|(_, branch)| branch).or(self.branch);
         let (budget_ms, budget_warning) = if repository {
             match destination
@@ -414,12 +477,17 @@ impl Costs {
         };
         let last_7_days = Period::of(&self.changes, now - Duration::days(7), now);
         let last_30_days = Period::of(&self.changes, now - Duration::days(30), now);
+        if let Some(bound) = since {
+            self.changes.retain(|c| c.integrated_at >= bound);
+        }
         self.changes.sort_by(|a, b| {
             b.integrated_at
                 .cmp(&a.integrated_at)
                 .then_with(|| a.change_id.cmp(&b.change_id))
         });
-        self.changes.truncate(WINDOW);
+        if since.is_none() {
+            self.changes.truncate(WINDOW);
+        }
         let landings = self.changes.len();
         let mut samples = self
             .changes
@@ -472,6 +540,7 @@ impl Costs {
             total,
             last_7_days,
             last_30_days,
+            stages,
             changes: self.changes,
         })
     }
@@ -551,6 +620,7 @@ impl Report {
                 period.total_unmeasured
             );
         }
+        self.stages.render("  ");
     }
 }
 
@@ -578,6 +648,7 @@ mod tests {
             total_ms: Some(half),
             landing_attempt: None,
             stage_timings: None,
+            slot: None,
         };
         let period = Period::of(&[landing("a"), landing("b")], at - Duration::days(1), at);
         assert_eq!(period.landings, 2);
@@ -620,6 +691,7 @@ mod tests {
                 total_ms: None,
                 landing_attempt: Some("attempt-shared".into()),
                 stage_timings: Some(shared.clone()),
+                slot: None,
             });
         }
         costs.changes.push(ChangeCost {
@@ -634,6 +706,7 @@ mod tests {
             total_ms: None,
             landing_attempt: None,
             stage_timings: None,
+            slot: None,
         });
         let receipts = costs.unique_stage_receipts();
         assert_eq!(receipts.len(), 2);

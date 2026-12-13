@@ -2883,3 +2883,635 @@ fn gates_and_workspace_gates_project_performance_items_priority_recovery_and_reo
         "advisory overruns must never create review debt: {catchup}"
     );
 }
+
+/// Claim: `arc gates` and `arc stats --round-trip` deduplicate multi-member
+/// atomic landings via `unique_stage_receipts`, compute exact lower median and
+/// nearest-rank p90 on known stage distributions (n = 1, 2, 4, 10), and report
+/// explicit unknown counts, coverage, and uncertainty on incomplete/legacy
+/// samples without imputing missing values as 0 ms.
+/// Rejects double-charging stack members, zero-imputing missing stages or CPU,
+/// or using upper-middle/interpolated percentiles.
+#[test]
+fn landing_stage_distributions_use_exact_percentiles_deduplicate_stacks_and_surface_uncertainty() {
+    let repo = Repo::new();
+    repo.redeclare_gates("[gates.unit]\ncommand = 'true'\n");
+
+    // Land a 3-member atomic stack so `landing-completed` produces one shared
+    // landing attempt across three changes.
+    let (m1, wt1, _) = change_with_patchset(&repo, "stack-1");
+    repo.arc(&wt1)
+        .args(["review", &m1, "--verdict", "approved"])
+        .assert()
+        .success();
+
+    stdout(repo.arc(&repo.root).args([
+        "begin",
+        "stack-2",
+        "--base",
+        "arc/stack-1",
+        "--blocked-by",
+        &m1,
+    ]));
+    let wt2 = repo.home.join(".worktrees").join("repo-stack-2");
+    repo.commit(&wt2, "stack-2.txt", "stack-2\n", "feat: stack 2");
+    stdout(repo.arc(&wt2).args(["snapshot", "stack-2"]));
+    let m2 = json_stdout(repo.arc(&wt2).args(["show", "stack-2", "--json"]))["change_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    repo.arc(&wt2)
+        .args(["review", &m2, "--verdict", "approved"])
+        .assert()
+        .success();
+
+    stdout(repo.arc(&repo.root).args([
+        "begin",
+        "stack-3",
+        "--base",
+        "arc/stack-2",
+        "--blocked-by",
+        &m2,
+    ]));
+    let wt3 = repo.home.join(".worktrees").join("repo-stack-3");
+    repo.commit(&wt3, "stack-3.txt", "stack-3\n", "feat: stack 3");
+    stdout(repo.arc(&wt3).args(["snapshot", "stack-3"]));
+    let m3 = json_stdout(repo.arc(&wt3).args(["show", "stack-3", "--json"]))["change_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    repo.arc(&wt3)
+        .args(["review", &m3, "--verdict", "approved"])
+        .assert()
+        .success();
+
+    repo.arc(&repo.root)
+        .args(["land", &m1, &m2, &m3])
+        .assert()
+        .success();
+
+    // Pin exact stage_timings on the shared landing-completed repository event.
+    let repo_events_dir = repo.root.join(".git/arc/repository/events");
+    let mut updated_landing = false;
+    for entry in fs::read_dir(&repo_events_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let mut val: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if val["event_type"] == "landing-completed" {
+            val["stage_timings"] = json!({
+                "lock_wait": {"start_offset_ms": 0, "elapsed_ms": 10},
+                "verification": {
+                    "kind": "executed",
+                    "span": {"start_offset_ms": 10, "elapsed_ms": 100},
+                    "admission_ms": 5,
+                    "prepare_ms": 20,
+                    "run_ms": 75,
+                    "executed_gates": 1,
+                    "reused_gates": 0
+                },
+                "ref_update": {"start_offset_ms": 110, "elapsed_ms": 15}
+            });
+            fs::write(&path, serde_json::to_vec(&val).unwrap()).unwrap();
+            updated_landing = true;
+        }
+    }
+    assert!(
+        updated_landing,
+        "expected landing-completed repository event"
+    );
+
+    // n = 1 unique landing (3 landed changes, 2 deduplicated stack members).
+    let g1 = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    let s1 = &g1["landing"]["stages"];
+    assert_eq!(s1["unique_landings"], 1, "{s1}");
+    assert_eq!(s1["landed_changes"], 3, "{s1}");
+    assert_eq!(s1["deduplicated_members"], 2, "{s1}");
+    assert_eq!(s1["lock_wait"]["population"], 1);
+    assert_eq!(s1["lock_wait"]["samples"], 1);
+    assert_eq!(s1["lock_wait"]["median_ms"], 10);
+    assert_eq!(s1["lock_wait"]["p90_ms"], 10);
+    assert_eq!(s1["hooks"]["samples"], 0);
+    assert_eq!(s1["hooks"]["unknown"], 1);
+    assert_eq!(s1["hooks"]["uncertain"], true);
+    assert!(s1["hooks"]["median_ms"].is_null());
+    assert_eq!(s1["push"]["samples"], 0);
+    assert_eq!(s1["push"]["unknown"], 1);
+    assert_eq!(s1["verification_kinds"]["executed"], 1);
+
+    // Add 9 standalone landings with lock_wait = 20, 30, ..., 100 ms so we test
+    // exact n = 2, n = 4, and n = 10 distributions through the CLI.
+    let add_single_landing = |slug: &str, lock_ms: u64, kind: &str, hooks_ms: Option<u64>| {
+        let (id, wt, _) = change_with_patchset(&repo, slug);
+        repo.arc(&wt).args(["verify", "--all"]).assert().success();
+        repo.arc(&wt)
+            .args(["review", &id, "--verdict", "approved"])
+            .assert()
+            .success();
+        repo.arc(&repo.root)
+            .args(["integrate", &id])
+            .assert()
+            .success();
+        rewrite_event(&repo, &id, "change-integrated", |v| {
+            let mut st = json!({
+                "lock_wait": {"start_offset_ms": 0, "elapsed_ms": lock_ms},
+                "verification": {
+                    "kind": kind,
+                    "span": {"start_offset_ms": lock_ms, "elapsed_ms": 50},
+                    "admission_ms": 2,
+                    "prepare_ms": 10,
+                    "run_ms": if kind == "reused" { 0 } else { 38 },
+                    "executed_gates": if kind == "reused" { 0 } else { 1 },
+                    "reused_gates": if kind == "reused" { 1 } else { 0 }
+                },
+                "ref_update": {"start_offset_ms": lock_ms + 50, "elapsed_ms": 8}
+            });
+            if let Some(h) = hooks_ms {
+                st["hooks"] = json!({"start_offset_ms": lock_ms + 58, "elapsed_ms": h});
+            }
+            v["stage_timings"] = st;
+        });
+        id
+    };
+
+    // n = 2: lock_wait = [10, 20] -> lower median 10, nearest-rank p90 = 20.
+    add_single_landing("s-20", 20, "reused", Some(12));
+    let g2 = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    assert_eq!(g2["landing"]["stages"]["unique_landings"], 2);
+    assert_eq!(g2["landing"]["stages"]["lock_wait"]["median_ms"], 10);
+    assert_eq!(g2["landing"]["stages"]["lock_wait"]["p90_ms"], 20);
+    assert_eq!(g2["landing"]["stages"]["verification_kinds"]["executed"], 1);
+    assert_eq!(g2["landing"]["stages"]["verification_kinds"]["reused"], 1);
+
+    // n = 4: lock_wait = [10, 20, 30, 40] -> lower median 20, nearest-rank p90 = 40.
+    add_single_landing("s-30", 30, "mixed", None);
+    add_single_landing("s-40", 40, "none-required", None);
+    let g4 = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    assert_eq!(g4["landing"]["stages"]["unique_landings"], 4);
+    assert_eq!(g4["landing"]["stages"]["lock_wait"]["median_ms"], 20);
+    assert_eq!(g4["landing"]["stages"]["lock_wait"]["p90_ms"], 40);
+
+    // n = 10: lock_wait = [10..=100] -> lower median 50, nearest-rank p90 = 90.
+    for val in [50, 60, 70, 80, 90, 100] {
+        add_single_landing(&format!("s-{val}"), val, "executed", None);
+    }
+    let g10 = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    let s10 = &g10["landing"]["stages"];
+    assert_eq!(s10["unique_landings"], 10);
+    assert_eq!(s10["landed_changes"], 12);
+    assert_eq!(s10["deduplicated_members"], 2);
+    assert_eq!(s10["lock_wait"]["median_ms"], 50);
+    assert_eq!(s10["lock_wait"]["p90_ms"], 90);
+    assert_eq!(s10["lock_wait"]["worst_ms"], 100);
+    assert_eq!(s10["lock_wait"]["uncertain"], false);
+    assert_eq!(s10["lock_wait"]["determined_median_ms"], 50);
+    assert_eq!(s10["lock_wait"]["determined_p90_ms"], 90);
+
+    // Now add 1 legacy landing with stage_timings removed -> population 11,
+    // 10 measured, 1 unknown, uncertain = true, observed median still 50 (NOT
+    // shifted down by imputing 0 ms!).
+    let legacy_id = add_single_landing("s-legacy", 999, "executed", None);
+    rewrite_event(&repo, &legacy_id, "change-integrated", |v| {
+        v.as_object_mut().unwrap().remove("stage_timings");
+    });
+
+    let g11 = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    let s11 = &g11["landing"]["stages"];
+    assert_eq!(s11["unique_landings"], 11);
+    assert_eq!(s11["legacy_without_stage_timings"], 1);
+    assert_eq!(s11["verification_kinds"]["unknown"], 1);
+    assert_eq!(s11["lock_wait"]["samples"], 10);
+    assert_eq!(s11["lock_wait"]["unknown"], 1);
+    assert_eq!(s11["lock_wait"]["uncertain"], true);
+    assert_eq!(s11["lock_wait"]["median_ms"], 50);
+    assert_eq!(s11["lock_wait"]["p90_ms"], 90);
+    assert!(s11["lock_wait"].get("determined_median_ms").is_none());
+
+    // `arc stats --round-trip --json` agrees on deduplicated unique landings,
+    // percentiles, and uncertainty!
+    let rt = json_stdout(
+        repo.arc(&repo.root)
+            .args(["stats", "--round-trip", "--json"]),
+    );
+    assert_eq!(rt["schema"], "arc-stats-round-trip/1");
+    let rt_stages = &rt["aggregate"]["stages"];
+    assert_eq!(rt_stages["unique_landings"], 11, "{rt_stages}");
+    assert_eq!(rt_stages["landed_changes"], 13, "{rt_stages}");
+    assert_eq!(rt_stages["deduplicated_members"], 2, "{rt_stages}");
+    assert_eq!(rt_stages["legacy_without_stage_timings"], 1);
+    assert_eq!(rt_stages["lock_wait"]["median_ms"], 50);
+    assert_eq!(rt_stages["lock_wait"]["p90_ms"], 90);
+    assert_eq!(rt_stages["lock_wait"]["uncertain"], true);
+
+    let rt_text = stdout(repo.arc(&repo.root).args(["stats", "--round-trip"]));
+    assert!(
+        rt_text.contains("11 unique landings (13 landed changes, 2 deduplicated stack members); 1 legacy without stage timings"),
+        "{rt_text}"
+    );
+    assert!(rt_text.contains("unknown (uncertain)"), "{rt_text}");
+    assert!(rt_text.contains("gate timing coverage"), "{rt_text}");
+}
+
+/// Claim: `arc gates` separates incompatible commands and measurement
+/// conditions into distinct `comparable_groups`, keeps preparation apart from
+/// wall and CPU, counts excluded events explicitly, and honors `--since` and
+/// `--gate` selectors while rejecting undeclared gates or subcommand conflicts.
+#[test]
+fn comparable_groups_separate_commands_conditions_and_honor_since_and_gate_selectors() {
+    let repo = Repo::new();
+    repo.redeclare_gates(
+        "[gates.unit]\ncommand = 'true'\ntimeout = '5s'\n[gates.lint]\ncommand = 'true'\n",
+    );
+    let (c1, wt1, _) = change_with_patchset(&repo, "grp-cold");
+    repo.arc(&wt1).args(["verify", "--all"]).assert().success();
+
+    // Rewrite first unit run as a clean serial cold run with wall, CPU, and prepare.
+    rewrite_event(&repo, &c1, "verification-recorded", |v| {
+        if v["gate"] == "unit" {
+            v["created_at"] = json!("2026-12-10T10:00:00Z");
+            v["run_ms"] = json!(100);
+            v["cpu_user_ms"] = json!(60);
+            v["cpu_system_ms"] = json!(20);
+            v["prepare_ms"] = json!(350);
+            v.as_object_mut().unwrap().remove("tree_cpu_ms");
+        }
+    });
+
+    // Copy a second unit run with a DIFFERENT command ("echo alt") and NO CPU ->
+    // must form a separate comparable group with cpu.unknown = 1, uncertain = true.
+    copy_event(&repo, &c1, "verification-recorded", |v| {
+        v["gate"] = json!("unit");
+        v["command"] = json!("echo alt");
+        v["created_at"] = json!("2026-12-10T11:00:00Z");
+        v["run_ms"] = json!(250);
+        v["prepare_ms"] = json!(40);
+        for key in [
+            "cpu_user_ms",
+            "cpu_system_ms",
+            "tree_cpu_ms",
+            "work_identity",
+        ] {
+            v.as_object_mut().unwrap().remove(key);
+        }
+    });
+
+    // Copy a third unit run matching command='true' but marked concurrent ->
+    // separate comparable group from serial.
+    copy_event(&repo, &c1, "verification-recorded", |v| {
+        v["gate"] = json!("unit");
+        v["command"] = json!("true");
+        v["created_at"] = json!("2026-12-10T12:00:00Z");
+        v["run_ms"] = json!(180);
+        v["cpu_user_ms"] = json!(90);
+        v["cpu_system_ms"] = json!(10);
+        v["prepare_ms"] = json!(15);
+        v.as_object_mut().unwrap().remove("tree_cpu_ms");
+        v.as_object_mut().unwrap().remove("work_identity");
+        let host = v["hostname"].as_str().unwrap_or("localhost").to_string();
+        let store_id = v["repository_id"].as_str().unwrap_or("repo-1").to_string();
+        v["concurrent_batch"] = json!({
+            "batch_id": "b-1",
+            "acceptance": {
+                "id": "acc-1",
+                "producing_store": store_id,
+                "host": host,
+                "members": {"unit": "decl"}
+            }
+        });
+    });
+
+    // Copy an OLD run before 2026-12-01 to verify --since excludes it cleanly.
+    copy_event(&repo, &c1, "verification-recorded", |v| {
+        v["gate"] = json!("unit");
+        v["command"] = json!("true");
+        v["created_at"] = json!("2026-01-01T00:00:00Z");
+        v["run_ms"] = json!(9999);
+        v.as_object_mut().unwrap().remove("work_identity");
+    });
+
+    // Copy a work_copied receipt -> counted in excluded.copied_receipts, never double-counted.
+    copy_event(&repo, &c1, "verification-recorded", |v| {
+        v["gate"] = json!("unit");
+        v["command"] = json!("true");
+        v["created_at"] = json!("2026-12-10T13:00:00Z");
+        v["run_ms"] = json!(100);
+        v["work_copied"] = json!(true);
+        v.as_object_mut().unwrap().remove("work_identity");
+    });
+
+    let report = json_stdout(repo.arc(&repo.root).args([
+        "gates",
+        "--since",
+        "2026-12-01",
+        "--gate",
+        "unit",
+        "--json",
+    ]));
+    assert_eq!(report["period"]["since_input"], "2026-12-01");
+    assert_eq!(report["selector"]["gate"], "unit");
+    assert_eq!(report["selector"]["excluded_gates"], 1);
+    assert_eq!(report["gates"].as_array().unwrap().len(), 1);
+
+    let unit = &report["gates"][0];
+    assert_eq!(unit["name"], "unit");
+    let cov = &unit["coverage"];
+    assert_eq!(cov["runs"], 3, "{cov}");
+    assert_eq!(cov["wall"]["samples"], 3);
+    assert_eq!(cov["wall"]["unknown"], 0);
+    assert_eq!(cov["wall"]["median_ms"], 180);
+    assert_eq!(cov["wall"]["p90_ms"], 250);
+    assert_eq!(cov["cpu"]["samples"], 2);
+    assert_eq!(cov["cpu"]["unknown"], 1);
+    assert_eq!(cov["cpu"]["uncertain"], true);
+    assert_eq!(cov["cpu"]["median_ms"], 80);
+    assert_eq!(cov["cpu"]["p90_ms"], 100);
+    assert_eq!(cov["excluded"]["outside_period"], 1);
+    assert_eq!(cov["excluded"]["copied_receipts"], 1);
+
+    let groups = unit["comparable_groups"].as_array().unwrap();
+    assert_eq!(
+        groups.len(),
+        3,
+        "expected 3 distinct comparable groups: {groups:?}"
+    );
+    assert!(
+        groups.iter().any(|g| g["key"]["command"] == "echo alt"
+            && g["matches_current_declaration"] == false
+            && g["cpu"]["unknown"] == 1
+            && g["cpu"]["uncertain"] == true),
+        "{groups:?}"
+    );
+    assert!(
+        groups.iter().any(|g| g["key"]["command"] == "true"
+            && g["key"]["execution_mode"] == "serial"
+            && g["wall"]["median_ms"] == 100
+            && g["prepare"]["median_ms"] == 350),
+        "{groups:?}"
+    );
+    assert!(
+        groups.iter().any(|g| g["key"]["command"] == "true"
+            && g["key"]["execution_mode"] == "concurrent"
+            && g["wall"]["median_ms"] == 180
+            && g["prepare"]["median_ms"] == 15),
+        "{groups:?}"
+    );
+
+    // Undeclared --gate fails cleanly; --since on subcommand fails cleanly.
+    repo.arc(&repo.root)
+        .args(["gates", "--gate", "nonexistent"])
+        .assert()
+        .failure();
+    repo.arc(&repo.root)
+        .args(["gates", "--since", "7d", "paths"])
+        .assert()
+        .failure();
+}
+
+/// Claim: `arc show` (text and `--json`) surfaces landing `stage_timings` and
+/// gate wall/CPU durations cleanly while preserving legacy `landing_time`
+/// compatibility and reporting honest unknowns on legacy/incomplete changes.
+#[test]
+fn show_surfaces_stage_timings_and_gate_wall_cpu_with_honest_legacy_gaps() {
+    let repo = Repo::new();
+    repo.redeclare_gates("[gates.unit]\ncommand = 'true'\n");
+
+    let (modern, wt, _) = change_with_patchset(&repo, "show-modern");
+    repo.arc(&wt).args(["verify", "--all"]).assert().success();
+    rewrite_event(&repo, &modern, "verification-recorded", |v| {
+        v["run_ms"] = json!(145);
+        v["prepare_ms"] = json!(35);
+        v["cpu_user_ms"] = json!(90);
+        v["cpu_system_ms"] = json!(15);
+        v.as_object_mut().unwrap().remove("tree_cpu_ms");
+    });
+    repo.arc(&wt)
+        .args(["review", &modern, "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &modern])
+        .assert()
+        .success();
+
+    let shown_json = json_stdout(repo.arc(&repo.root).args(["show", &modern, "--json"]));
+    assert_eq!(shown_json["schema"], "arc-state/3");
+    assert!(shown_json["closure"]["stage_timings"].is_object());
+    assert_eq!(shown_json["timing_summary"]["stage_timings_recorded"], true);
+    assert_eq!(shown_json["timing_summary"]["verifications"]["runs"], 1);
+    assert_eq!(
+        shown_json["timing_summary"]["verifications"]["wall"]["median_ms"],
+        145
+    );
+    assert_eq!(
+        shown_json["timing_summary"]["verifications"]["cpu"]["median_ms"],
+        105
+    );
+    assert_eq!(
+        shown_json["timing_summary"]["verifications"]["prepare"]["median_ms"],
+        35
+    );
+
+    let shown_text = stdout(repo.arc(&repo.root).args(["show", &modern]));
+    assert!(
+        shown_text.contains("landing stages: lock_wait"),
+        "{shown_text}"
+    );
+    assert!(
+        shown_text
+            .contains("timing: wall 0.145s, CPU 0.105s (user 0.090s, sys 0.015s), prepare 0.035s"),
+        "{shown_text}"
+    );
+
+    // Legacy integrated change without stage_timings and with legacy duration_ms only.
+    let (legacy, wt_l, _) = change_with_patchset(&repo, "show-legacy");
+    repo.arc(&wt_l).args(["verify", "--all"]).assert().success();
+    repo.arc(&wt_l)
+        .args(["review", &legacy, "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &legacy])
+        .assert()
+        .success();
+    rewrite_event(&repo, &legacy, "verification-recorded", |v| {
+        for key in [
+            "run_ms",
+            "prepare_ms",
+            "cpu_user_ms",
+            "cpu_system_ms",
+            "tree_cpu_ms",
+        ] {
+            v.as_object_mut().unwrap().remove(key);
+        }
+        v["duration_ms"] = json!(420);
+    });
+    rewrite_event(&repo, &legacy, "change-integrated", |v| {
+        v.as_object_mut().unwrap().remove("stage_timings");
+    });
+
+    let leg_json = json_stdout(repo.arc(&repo.root).args(["show", &legacy, "--json"]));
+    assert!(leg_json["closure"].get("stage_timings").is_none());
+    assert_eq!(leg_json["timing_summary"]["stage_timings_recorded"], false);
+    assert!(leg_json["timing_summary"].get("stage_timings").is_none());
+    assert_eq!(
+        leg_json["timing_summary"]["verifications"]["legacy_duration_samples"],
+        1
+    );
+    assert_eq!(
+        leg_json["timing_summary"]["verifications"]["wall"]["unknown"],
+        1
+    );
+    assert_eq!(
+        leg_json["timing_summary"]["verifications"]["cpu"]["unknown"],
+        1
+    );
+    assert!(leg_json["timing_summary"]["verifications"]["wall"]["median_ms"].is_null());
+
+    let leg_text = stdout(repo.arc(&repo.root).args(["show", &legacy]));
+    assert!(
+        leg_text.contains("landing stages: unrecorded"),
+        "{leg_text}"
+    );
+    assert!(
+        leg_text.contains("wall unmeasured (legacy duration 0.420s includes preparation and waiting), CPU unmeasured"),
+        "{leg_text}"
+    );
+}
+
+/// Claim: a mixed cold (ordinary checkout) and warm (leased pool slot) fixture
+/// records cold vs warm preparation and command execution costs separately
+/// across `arc gates` and `arc stats --round-trip` without conflating them.
+#[test]
+fn mixed_cold_and_warm_fixture_records_preparation_and_execution_separately() {
+    let repo = Repo::new();
+    repo.redeclare_gates("[gates.unit]\ncommand = 'true'\n");
+
+    let land_case = |slug: &str, warm_slot: bool, prep_ms: u64, run_ms: u64, cpu_ms: u64| {
+        let (id, wt, _) = change_with_patchset(&repo, slug);
+        if warm_slot {
+            // Append a SlotLeased event before verification to model a warm-slot checkout.
+            let dir = event_dir(&repo, &id);
+            let mut files: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            files.sort();
+            let last: Value =
+                serde_json::from_slice(&fs::read(files.last().unwrap()).unwrap()).unwrap();
+            let next_id = ulid::Ulid::from(
+                u128::from(
+                    last["event_id"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<ulid::Ulid>()
+                        .unwrap(),
+                ) + 1,
+            )
+            .to_string();
+            let leased = json!({
+                "schema_version": last["schema_version"],
+                "event_id": next_id,
+                "repository_id": last["repository_id"],
+                "change_id": id,
+                "actor": "tester",
+                "created_at": last["created_at"],
+                "event_type": "slot-leased",
+                "root": repo.home.join(".slots").to_string_lossy(),
+                "slot": "slot-01",
+                "path": wt.to_string_lossy(),
+                "token": format!("tok-{slug}")
+            });
+            fs::write(
+                dir.join(format!("{next_id}.json")),
+                serde_json::to_vec(&leased).unwrap(),
+            )
+            .unwrap();
+        }
+        repo.arc(&wt).args(["verify", "--all"]).assert().success();
+        rewrite_event(&repo, &id, "verification-recorded", |v| {
+            v["run_ms"] = json!(run_ms);
+            v["prepare_ms"] = json!(prep_ms);
+            v["cpu_user_ms"] = json!(cpu_ms);
+            v["cpu_system_ms"] = json!(5);
+            v.as_object_mut().unwrap().remove("tree_cpu_ms");
+        });
+        repo.arc(&wt)
+            .args(["review", &id, "--verdict", "approved"])
+            .assert()
+            .success();
+        repo.arc(&repo.root)
+            .args(["integrate", &id])
+            .assert()
+            .success();
+        rewrite_event(&repo, &id, "change-integrated", |v| {
+            v["stage_timings"] = json!({
+                "lock_wait": {"start_offset_ms": 0, "elapsed_ms": 4},
+                "verification": {
+                    "kind": "executed",
+                    "span": {"start_offset_ms": 4, "elapsed_ms": prep_ms + run_ms},
+                    "admission_ms": 0,
+                    "prepare_ms": prep_ms,
+                    "run_ms": run_ms,
+                    "executed_gates": 1,
+                    "reused_gates": 0
+                },
+                "ref_update": {"start_offset_ms": 4 + prep_ms + run_ms, "elapsed_ms": 5}
+            });
+        });
+    };
+
+    // 2 cold landings (high preparation: 600ms, 800ms) + 2 warm-slot landings (low preparation: 15ms, 25ms)
+    land_case("cold-1", false, 600, 120, 95);
+    land_case("cold-2", false, 800, 140, 110);
+    land_case("warm-1", true, 15, 115, 90);
+    land_case("warm-2", true, 25, 130, 100);
+
+    let gates = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    let cw = &gates["landing"]["stages"]["cold_vs_warm"];
+    assert_eq!(cw["cold"]["landings"], 2, "{cw}");
+    assert_eq!(cw["cold"]["verification_prepare"]["median_ms"], 600);
+    assert_eq!(cw["cold"]["verification_prepare"]["p90_ms"], 800);
+    assert_eq!(cw["cold"]["verification_run"]["median_ms"], 120);
+    assert_eq!(cw["warm"]["landings"], 2, "{cw}");
+    assert_eq!(cw["warm"]["verification_prepare"]["median_ms"], 15);
+    assert_eq!(cw["warm"]["verification_prepare"]["p90_ms"], 25);
+    assert_eq!(cw["warm"]["verification_run"]["median_ms"], 115);
+
+    // Comparable groups on `unit` keep cold and warm-slot checkouts strictly separate.
+    let groups = gates["gates"][0]["comparable_groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    let cold_group = groups
+        .iter()
+        .find(|g| g["key"]["checkout"] == "cold")
+        .expect("cold comparable group");
+    let warm_group = groups
+        .iter()
+        .find(|g| g["key"]["checkout"] == "warm-slot")
+        .expect("warm comparable group");
+    assert_eq!(cold_group["prepare"]["median_ms"], 600);
+    assert_eq!(cold_group["wall"]["median_ms"], 120);
+    assert_eq!(warm_group["prepare"]["median_ms"], 15);
+    assert_eq!(warm_group["wall"]["median_ms"], 115);
+
+    // `arc stats --round-trip --json` separates cold vs warm preparation cost too.
+    let rt = json_stdout(
+        repo.arc(&repo.root)
+            .args(["stats", "--round-trip", "--json"]),
+    );
+    let cov = &rt["aggregate"]["gate_timing_coverage"];
+    assert_eq!(cov["executed_runs"], 4);
+    assert_eq!(cov["prepare_cold"]["samples"], 2);
+    assert_eq!(cov["prepare_cold"]["median_ms"], 600);
+    assert_eq!(cov["prepare_cold"]["p90_ms"], 800);
+    assert_eq!(cov["prepare_warm"]["samples"], 2);
+    assert_eq!(cov["prepare_warm"]["median_ms"], 15);
+    assert_eq!(cov["prepare_warm"]["p90_ms"], 25);
+    assert_eq!(
+        rt["aggregate"]["stages"]["cold_vs_warm"]["cold"]["landings"],
+        2
+    );
+    assert_eq!(
+        rt["aggregate"]["stages"]["cold_vs_warm"]["warm"]["landings"],
+        2
+    );
+}

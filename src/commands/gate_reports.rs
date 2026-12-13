@@ -5,6 +5,7 @@ mod compare;
 pub use compare::compare_gates;
 pub(super) use compare::{BoundCheck, Expected};
 mod concurrent;
+pub(super) mod distributions;
 mod pair;
 pub use pair::{gate_pair, PairSelection};
 pub(super) mod landing;
@@ -14,10 +15,36 @@ const GATES_SCHEMA: &str = "arc-gates/1";
 
 type BudgetSample = (chrono::DateTime<chrono::Utc>, Option<String>, u64);
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct GateReportFilter {
+    pub(super) since_raw: Option<String>,
+    pub(super) since: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) gate: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct ReportPeriod {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since_input: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    landing_window: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub(super) struct ReportSelector {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate: Option<String>,
+    excluded_gates: usize,
+}
+
 #[derive(Serialize)]
 pub(super) struct GateReport {
     confine: Option<crate::confinement::Declaration>,
     schema: &'static str,
+    period: ReportPeriod,
+    selector: ReportSelector,
     pub(super) landing: landing::Report,
     unclaimed_paths: usize,
     pub(super) budget_declared: bool,
@@ -69,6 +96,8 @@ pub(super) struct GateRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     last_advisory_overrun: Option<OverRun>,
     history: History,
+    coverage: distributions::GateCoverage,
+    comparable_groups: Vec<distributions::ComparableGateGroup>,
     diagnosis: crate::gate_diagnostics::Diagnosis,
     checks: crate::gate_diagnostics::Checks,
 }
@@ -148,6 +177,14 @@ impl Distribution {
 }
 
 pub(super) fn collect(cwd: &Path, store: Option<&Store>) -> Result<GateReport> {
+    collect_with_filter(cwd, store, &GateReportFilter::default())
+}
+
+pub(super) fn collect_with_filter(
+    cwd: &Path,
+    store: Option<&Store>,
+    filter: &GateReportFilter,
+) -> Result<GateReport> {
     let repository = super::workspace::has_git_repository(cwd)?;
     let declared = if repository {
         gates::inspect(cwd)?
@@ -165,7 +202,7 @@ pub(super) fn collect(cwd: &Path, store: Option<&Store>) -> Result<GateReport> {
             Err(error) => return Err(error.into()),
         }
     };
-    collect_declarations(cwd, store, declared, repository)
+    collect_declarations(cwd, store, declared, repository, filter)
 }
 
 fn collect_declarations(
@@ -173,8 +210,17 @@ fn collect_declarations(
     store: Option<&Store>,
     declared: gates::GatesFile,
     repository: bool,
+    filter: &GateReportFilter,
 ) -> Result<GateReport> {
     declared.ensure_unconflicted()?;
+    if let Some(selected_gate) = filter.gate.as_deref() {
+        anyhow::ensure!(
+            declared.gates.contains_key(selected_gate),
+            "undeclared gate {selected_gate:?}"
+        );
+    }
+    let total_declared_gates = declared.gates.len();
+    let now = chrono::Utc::now();
     let unclaimed_paths = if repository {
         tracked_paths(cwd)?
             .iter()
@@ -217,6 +263,14 @@ fn collect_declarations(
     let mut observations: BTreeMap<String, crate::gate_diagnostics::Observations> = BTreeMap::new();
     let mut budget_samples: BTreeMap<String, Vec<BudgetSample>> = BTreeMap::new();
     let mut preparation_samples: BTreeMap<String, (Vec<u64>, usize)> = BTreeMap::new();
+    let mut gate_wall_samples: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut gate_cpu_samples: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut gate_coverage_runs: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut gate_excluded: BTreeMap<String, distributions::ExcludedCounts> = BTreeMap::new();
+    let mut comparable_accumulators: BTreeMap<
+        String,
+        BTreeMap<distributions::ComparableGateKey, distributions::ComparableGroupAccumulator>,
+    > = BTreeMap::new();
     let current_overrun_declarations: BTreeMap<String, crate::gate_overruns::CurrentDeclaration> =
         declared
             .gates
@@ -278,6 +332,8 @@ fn collect_declarations(
                 advisory_overrun_runs: 0,
                 last_advisory_overrun: None,
                 history: History::default(),
+                coverage: distributions::GateCoverage::default(),
+                comparable_groups: Vec::new(),
                 diagnosis: Default::default(),
                 checks: Default::default(),
             };
@@ -322,10 +378,21 @@ fn collect_declarations(
             let integrated_at = landing::integrated_at(landed);
             landing_costs.observe(&id, landed, integrated_at);
             let integrated = integrated_at.is_some();
-            integrated_changes += usize::from(integrated);
+            if filter
+                .since
+                .is_none_or(|bound| integrated_at.is_some_and(|at| at >= bound))
+            {
+                integrated_changes += usize::from(integrated);
+            }
             let mut failed_first = false;
+            let mut warm_slot = false;
             for event in events.iter() {
                 overrun_collector.observe_event(event);
+                if matches!(event.payload, Payload::SlotLeased { .. }) {
+                    warm_slot = true;
+                    continue;
+                }
+                let outside_period = filter.since.is_some_and(|bound| event.created_at < bound);
                 match &event.payload {
                     Payload::VerificationRecorded {
                         gate,
@@ -338,8 +405,18 @@ fn collect_declarations(
                         output_artifact,
                         timing,
                         attested,
+                        timed_out,
                         ..
                     } => {
+                        if outside_period {
+                            if let Some(name) = gate.as_ref().filter(|n| rows.contains_key(*n)) {
+                                gate_excluded
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .outside_period += 1;
+                            }
+                            continue;
+                        }
                         let first_failure =
                             !attested && *result == VerifyResult::Fail && !failed_first;
                         failed_first |= !attested && *result == VerifyResult::Fail;
@@ -351,10 +428,15 @@ fn collect_declarations(
                         let history = &mut row.history;
                         if *attested {
                             history.attested += 1;
+                            gate_excluded.entry(row.name.clone()).or_default().attested += 1;
                             continue;
                         }
                         if *result == VerifyResult::NotAdmitted {
                             history.not_admitted += 1;
+                            gate_excluded
+                                .entry(row.name.clone())
+                                .or_default()
+                                .not_admitted += 1;
                             continue;
                         }
                         history.runs += 1;
@@ -370,6 +452,51 @@ fn collect_declarations(
                                 event_id: event.event_id.clone(),
                                 at: event.created_at,
                             });
+                        }
+                        if timing.work_copied {
+                            gate_excluded
+                                .entry(row.name.clone())
+                                .or_default()
+                                .copied_receipts += 1;
+                        } else {
+                            let (cov_runs, cov_legacy) =
+                                gate_coverage_runs.entry(row.name.clone()).or_default();
+                            *cov_runs += 1;
+                            match timing.run_ms {
+                                Some(ms) => {
+                                    gate_wall_samples
+                                        .entry(row.name.clone())
+                                        .or_default()
+                                        .push(ms);
+                                }
+                                None if duration_ms.is_some() => *cov_legacy += 1,
+                                None => {}
+                            }
+                            if let Some(cpu_ms) = crate::gate_work::observed_tree_cpu_ms(timing) {
+                                gate_cpu_samples
+                                    .entry(row.name.clone())
+                                    .or_default()
+                                    .push(cpu_ms);
+                            }
+                            let key = distributions::ComparableGateKey::from_run(
+                                command,
+                                *timeout_seconds,
+                                environment.as_ref().map(|e| e.identity.as_str()),
+                                hostname,
+                                timing,
+                                warm_slot,
+                            );
+                            comparable_accumulators
+                                .entry(row.name.clone())
+                                .or_default()
+                                .entry(key)
+                                .or_default()
+                                .record(
+                                    *result == VerifyResult::Fail,
+                                    *timed_out,
+                                    *duration_ms,
+                                    timing,
+                                );
                         }
                         if command == &row.declaration.command
                             && timeout_seconds == &row.declaration.timeout_seconds
@@ -452,16 +579,43 @@ fn collect_declarations(
                         }
                     }
                     Payload::VerificationBaseReused { gate, .. } => {
+                        if outside_period {
+                            if rows.contains_key(gate) {
+                                gate_excluded
+                                    .entry(gate.clone())
+                                    .or_default()
+                                    .outside_period += 1;
+                            }
+                            continue;
+                        }
                         if let Some((row, _, _)) = rows.get_mut(gate) {
                             row.history.base_passes += 1;
+                            gate_excluded
+                                .entry(row.name.clone())
+                                .or_default()
+                                .base_passes += 1;
                         }
                     }
                     Payload::VerificationReused { gate, delta, .. } => {
+                        if outside_period {
+                            if rows.contains_key(gate) {
+                                gate_excluded
+                                    .entry(gate.clone())
+                                    .or_default()
+                                    .outside_period += 1;
+                            }
+                            continue;
+                        }
                         if let Some((row, _, _)) = rows.get_mut(gate) {
                             if delta.is_some() {
                                 row.history.selected_out += 1;
+                                gate_excluded
+                                    .entry(row.name.clone())
+                                    .or_default()
+                                    .selected_out += 1;
                             } else {
                                 row.history.reused += 1;
+                                gate_excluded.entry(row.name.clone()).or_default().reused += 1;
                             }
                         }
                     }
@@ -470,14 +624,40 @@ fn collect_declarations(
             }
         }
     }
-    let gates = rows
+    let gates: Vec<GateRow> = rows
         .into_values()
+        .filter(|(row, _, _)| {
+            filter
+                .gate
+                .as_deref()
+                .is_none_or(|selected| selected == row.name)
+        })
         .map(|(mut row, mut samples, legacy)| {
             row.history.timing = Distribution::of(&mut samples, legacy);
             let (mut prepared, unmeasured) =
                 preparation_samples.remove(&row.name).unwrap_or_default();
             row.history.prepare_unmeasured = unmeasured;
             row.history.preparation = landing::window_timing(&mut prepared, unmeasured);
+            let (cov_runs, cov_legacy) = gate_coverage_runs.remove(&row.name).unwrap_or_default();
+            let wall_vals = gate_wall_samples.remove(&row.name).unwrap_or_default();
+            let cpu_vals = gate_cpu_samples.remove(&row.name).unwrap_or_default();
+            row.coverage = distributions::GateCoverage {
+                runs: cov_runs,
+                legacy_duration_samples: cov_legacy,
+                wall: distributions::MetricDistribution::from_values(wall_vals, cov_runs),
+                cpu: distributions::MetricDistribution::from_values(cpu_vals, cov_runs),
+                excluded: gate_excluded.remove(&row.name).unwrap_or_default(),
+            };
+            row.comparable_groups = comparable_accumulators
+                .remove(&row.name)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(key, acc)| {
+                    let matches = key.command == row.declaration.command
+                        && key.timeout_seconds == row.declaration.timeout_seconds;
+                    acc.finish(key, matches)
+                })
+                .collect();
             (row.diagnosis, row.checks) = observations
                 .remove(&row.name)
                 .unwrap_or_default()
@@ -500,10 +680,20 @@ fn collect_declarations(
             row
         })
         .collect();
+    let excluded_gates = total_declared_gates.saturating_sub(gates.len());
     Ok(GateReport {
         confine,
         schema: GATES_SCHEMA,
-        landing: landing_costs.summarize(cwd, repository, chrono::Utc::now())?,
+        period: ReportPeriod {
+            since: filter.since,
+            since_input: filter.since_raw.clone(),
+            landing_window: filter.since.is_none().then_some(100),
+        },
+        selector: ReportSelector {
+            gate: filter.gate.clone(),
+            excluded_gates,
+        },
+        landing: landing_costs.summarize_since(cwd, repository, now, filter.since)?,
         unclaimed_paths,
         budget_declared,
         budget_warning,
@@ -520,10 +710,19 @@ fn collect_declarations(
     })
 }
 
-pub fn gate_report(ctx: &Ctx, json: bool) -> Result<i32> {
+pub fn gate_report(ctx: &Ctx, json: bool, since: Option<&str>, gate: Option<&str>) -> Result<i32> {
+    let now = chrono::Utc::now();
+    let parsed_since = since
+        .map(|raw| distributions::parse_period_since(raw, now))
+        .transpose()?;
+    let filter = GateReportFilter {
+        since_raw: since.map(str::to_string),
+        since: parsed_since,
+        gate: gate.map(str::to_string),
+    };
     let root = gitio::toplevel(&ctx.cwd)?;
     let store = Store::open_at(&Store::resolve_root(&ctx.cwd)?)?;
-    let report = collect(&root, store.as_ref())?;
+    let report = collect_with_filter(&root, store.as_ref(), &filter)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -547,6 +746,22 @@ fn ms(value: Option<u64>) -> String {
 }
 
 pub(super) fn render(report: &GateReport) {
+    let period_desc = match (&report.period.since, &report.period.since_input) {
+        (Some(since), Some(raw)) => format!("since {raw} ({})", since.to_rfc3339()),
+        (Some(since), None) => format!("since {}", since.to_rfc3339()),
+        (None, _) => format!(
+            "all gate history; latest {} landings",
+            report.period.landing_window.unwrap_or(100)
+        ),
+    };
+    let selector_desc = match &report.selector.gate {
+        Some(gate) => format!(
+            "gate {gate} ({} gates excluded)",
+            report.selector.excluded_gates
+        ),
+        None => "all declared gates".to_string(),
+    };
+    println!("report scope: {period_desc}; selector: {selector_desc}");
     match &report.confine {
         Some(confine) => println!(
             "confinement: writes {:?}; required = {}",
@@ -724,6 +939,51 @@ pub(super) fn render(report: &GateReport) {
             ms(h.preparation.median_ms),
             ms(h.preparation.p90_ms)
         );
+        let cov = &gate.coverage;
+        let ex = &cov.excluded;
+        println!(
+            "  coverage ({} runs, {} legacy duration_ms): wall [{}]; CPU [{}]; excluded: {} (reused {}, selected-out {}, base-passes {}, attested {}, not-admitted {}, copied {}, outside-period {})",
+            cov.runs,
+            cov.legacy_duration_samples,
+            cov.wall.summary_line(),
+            cov.cpu.summary_line(),
+            ex.total(),
+            ex.reused,
+            ex.selected_out,
+            ex.base_passes,
+            ex.attested,
+            ex.not_admitted,
+            ex.copied_receipts,
+            ex.outside_period
+        );
+        if !gate.comparable_groups.is_empty() {
+            println!("  comparable groups ({}):", gate.comparable_groups.len());
+            for group in &gate.comparable_groups {
+                let k = &group.key;
+                let decl_tag = if group.matches_current_declaration {
+                    "current"
+                } else {
+                    "historical"
+                };
+                println!(
+                    "    [{decl_tag}] cmd={:?} timeout={} env={} host={} mode={} checkout={} ({} runs, {} failed, {} timed-out, {} legacy)",
+                    k.command,
+                    k.timeout_seconds
+                        .map_or_else(|| "none".into(), |s| format!("{s}s")),
+                    k.environment.as_deref().unwrap_or("none"),
+                    k.hostname,
+                    k.execution_mode,
+                    k.checkout,
+                    group.runs,
+                    group.failed_runs,
+                    group.timed_out_runs,
+                    group.legacy_duration_samples
+                );
+                println!("      wall: {}", group.wall.summary_line());
+                println!("      cpu: {}", group.cpu.summary_line());
+                println!("      prepare: {}", group.prepare.summary_line());
+            }
+        }
     }
 }
 
@@ -1281,7 +1541,13 @@ pub fn over_budgets(ctx: &Ctx, reference: Option<&str>, selected: Option<&str>) 
     }
     let root = gitio::toplevel(&ctx.cwd)?;
     let report = match latest_declarations {
-        Some(declared) => collect_declarations(&root, Some(&store), declared, true)?,
+        Some(declared) => collect_declarations(
+            &root,
+            Some(&store),
+            declared,
+            true,
+            &GateReportFilter::default(),
+        )?,
         None => collect(&root, Some(&store))?,
     };
     for row in report

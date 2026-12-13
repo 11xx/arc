@@ -110,7 +110,10 @@ pub enum StatsView {
     /// How often each provenance record was written where it could have been.
     Provenance,
     /// Each integrated change's final landing, split into phases.
-    RoundTrip,
+    RoundTrip {
+        since: Option<String>,
+        until: Option<String>,
+    },
 }
 
 #[derive(Serialize)]
@@ -2216,6 +2219,25 @@ struct Landing {
     /// The longest of gates, waiting, integration and rebase; the first on a
     /// tie.
     dominant_phase: &'static str,
+    /// Shared landing attempt when this closure came from `landing-completed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    landing_attempt: Option<String>,
+    /// Monotonic landing stage timings recorded at closure; absent on legacy
+    /// closures or unrecorded landings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage_timings: Option<crate::verification_timing::LandingStageTimings>,
+    /// Sum of executed gate command wall times (`run_ms`) inside the window,
+    /// present only when every executed run in the window recorded `run_ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate_wall_ms: Option<u64>,
+    /// Sum of executed gate tree CPU times inside the window, present only
+    /// when every executed run in the window recorded CPU usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate_cpu_ms: Option<u64>,
+    /// Sum of executed gate preparation times (`prepare_ms`) inside the window,
+    /// present only when every executed run in the window recorded `prepare_ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prepare_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -2225,19 +2247,42 @@ struct SlowLanding {
     dominant_phase: &'static str,
 }
 
+#[derive(Serialize, Default)]
+struct RoundTripGateCoverage {
+    executed_runs: usize,
+    legacy_duration_samples: usize,
+    excluded: super::gate_reports::distributions::ExcludedCounts,
+    wall: super::gate_reports::distributions::MetricDistribution,
+    cpu: super::gate_reports::distributions::MetricDistribution,
+    prepare_cold: super::gate_reports::distributions::MetricDistribution,
+    prepare_warm: super::gate_reports::distributions::MetricDistribution,
+}
+
 #[derive(Serialize)]
 struct RoundTripAggregate {
     landings: usize,
-    /// Nearest-rank median of `round_trip_seconds`; absent with no landings.
+    /// Lower median of `round_trip_seconds`; absent with no landings.
     median_seconds: Option<u64>,
+    /// Nearest-rank p90 of `round_trip_seconds`; absent with no landings.
+    p90_seconds: Option<u64>,
     worst_seconds: Option<u64>,
+    excluded_by_window: usize,
+    excluded_unintegrated: usize,
     /// The five longest landings, longest first.
     slowest: Vec<SlowLanding>,
+    /// Deduplicated landing-stage distributions (multi-member atomic landings
+    /// counted once) with cold vs warm checkout breakdown.
+    stages: super::gate_reports::distributions::StageDistributions,
+    /// Executed gate wall, CPU, and cold vs warm preparation coverage across
+    /// the selected landings.
+    gate_timing_coverage: RoundTripGateCoverage,
 }
 
 #[derive(Serialize)]
 struct RoundTripOutput {
     schema: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<StatsWindowEcho>,
     landings: Vec<Landing>,
     aggregate: RoundTripAggregate,
 }
@@ -2335,29 +2380,49 @@ fn landing(change_id: &str, slug: &str, events: &[Event]) -> Option<Landing> {
     let mut gates: BTreeMap<String, i64> = BTreeMap::new();
     let mut spans: Vec<(i64, i64)> = Vec::new();
     let mut reused = 0;
+    let mut gate_wall_sum: Option<u64> = Some(0);
+    let mut gate_cpu_sum: Option<u64> = Some(0);
+    let mut prepare_sum: Option<u64> = Some(0);
+    let mut executed_for_sums = 0usize;
     for event in &events[start + 1..end] {
         match &event.payload {
             Payload::VerificationRecorded {
                 gate,
                 command,
-                duration_ms: Some(duration_ms),
+                result,
+                duration_ms,
                 timing,
                 attested: false,
                 ..
             } => {
-                let ran_until = event.created_at.timestamp_millis();
-                let duration_ms = timing.run_ms.unwrap_or(*duration_ms);
-                let from = (ran_until - duration_ms as i64).clamp(recorded, integration_from);
-                let to = ran_until.clamp(recorded, integration_from);
-                *gates
-                    .entry(gate.clone().unwrap_or_else(|| command.clone()))
-                    .or_default() += to - from;
-                spans.push((from, to));
+                if *result != VerifyResult::NotAdmitted && !timing.work_copied {
+                    executed_for_sums += 1;
+                    gate_wall_sum = gate_wall_sum
+                        .zip(timing.run_ms)
+                        .and_then(|(a, b)| a.checked_add(b));
+                    gate_cpu_sum = gate_cpu_sum
+                        .zip(crate::gate_work::observed_tree_cpu_ms(timing))
+                        .and_then(|(a, b)| a.checked_add(b));
+                    prepare_sum = prepare_sum
+                        .zip(timing.prepare_ms)
+                        .and_then(|(a, b)| a.checked_add(b));
+                }
+                if let Some(duration_ms) = duration_ms {
+                    let ran_until = event.created_at.timestamp_millis();
+                    let duration_ms = timing.run_ms.unwrap_or(*duration_ms);
+                    let from = (ran_until - duration_ms as i64).clamp(recorded, integration_from);
+                    let to = ran_until.clamp(recorded, integration_from);
+                    *gates
+                        .entry(gate.clone().unwrap_or_else(|| command.clone()))
+                        .or_default() += to - from;
+                    spans.push((from, to));
+                }
             }
             Payload::VerificationReused { .. } => reused += 1,
             _ => {}
         }
     }
+    let (landing_attempt, stage_timings) = super::gate_reports::landing::stage_timings(events);
     let gate_runs = spans.len();
     spans.sort_unstable();
     let mut busy = 0;
@@ -2416,10 +2481,21 @@ fn landing(change_id: &str, slug: &str, events: &[Event]) -> Option<Landing> {
         gate_runs,
         reused,
         dominant_phase,
+        landing_attempt,
+        stage_timings,
+        gate_wall_ms: (executed_for_sums > 0).then_some(gate_wall_sum).flatten(),
+        gate_cpu_ms: (executed_for_sums > 0).then_some(gate_cpu_sum).flatten(),
+        prepare_ms: (executed_for_sums > 0).then_some(prepare_sum).flatten(),
     })
 }
 
-fn round_trip_aggregate(landings: &[Landing]) -> RoundTripAggregate {
+fn round_trip_aggregate(
+    landings: &[Landing],
+    excluded_by_window: usize,
+    excluded_unintegrated: usize,
+    stages: super::gate_reports::distributions::StageDistributions,
+    gate_timing_coverage: RoundTripGateCoverage,
+) -> RoundTripAggregate {
     let mut by_length: Vec<&Landing> = landings.iter().collect();
     by_length.sort_by(|a, b| {
         b.round_trip_seconds
@@ -2430,8 +2506,11 @@ fn round_trip_aggregate(landings: &[Landing]) -> RoundTripAggregate {
     samples.sort_unstable();
     RoundTripAggregate {
         landings: landings.len(),
-        median_seconds: (!samples.is_empty()).then(|| nearest_rank(&samples, 0.5)),
+        median_seconds: super::gate_reports::distributions::lower_median(&samples),
+        p90_seconds: super::gate_reports::distributions::nearest_rank_p90(&samples),
         worst_seconds: samples.last().copied(),
+        excluded_by_window,
+        excluded_unintegrated,
         slowest: by_length
             .into_iter()
             .take(5)
@@ -2441,23 +2520,146 @@ fn round_trip_aggregate(landings: &[Landing]) -> RoundTripAggregate {
                 dominant_phase: landing.dominant_phase,
             })
             .collect(),
+        stages,
+        gate_timing_coverage,
     }
 }
 
-fn round_trips(store: &Store, change_ids: &[String], json: bool) -> Result<()> {
+fn round_trips(
+    store: &Store,
+    change_ids: &[String],
+    json: bool,
+    window: &StatsWindow,
+) -> Result<()> {
     let read = store.read()?;
     read.rewrites()?;
     let mut landings = Vec::new();
+    let mut costs = super::gate_reports::landing::Costs::default();
+    let mut excluded_by_window = 0usize;
+    let mut excluded_unintegrated = 0usize;
+
+    let mut executed_runs = 0usize;
+    let mut legacy_duration_samples = 0usize;
+    let mut excluded = super::gate_reports::distributions::ExcludedCounts::default();
+    let mut wall_vals = Vec::new();
+    let mut cpu_vals = Vec::new();
+    let mut cold_prep_runs = 0usize;
+    let mut cold_prep_vals = Vec::new();
+    let mut warm_prep_runs = 0usize;
+    let mut warm_prep_vals = Vec::new();
+
     for change_id in change_ids {
         let events = read.events(change_id)?;
         let state = read.project(&events)?;
         let events = read.events_with_landings(change_id)?;
-        landings.extend(landing(change_id, &state.slug, &events));
+        let Some((start, end)) = final_landing(&events) else {
+            excluded_unintegrated += 1;
+            continue;
+        };
+        let integrated_ts = events[end].created_at;
+        if window.is_active() && !window.contains(integrated_ts) {
+            excluded_by_window += 1;
+            continue;
+        }
+        let Some(row) = landing(change_id, &state.slug, &events) else {
+            excluded_unintegrated += 1;
+            continue;
+        };
+        let is_warm = row.slot.is_some();
+        for event in &events[start + 1..end] {
+            match &event.payload {
+                Payload::VerificationRecorded {
+                    result,
+                    duration_ms,
+                    timing,
+                    attested,
+                    ..
+                } => {
+                    if *attested {
+                        excluded.attested += 1;
+                    } else if *result == VerifyResult::NotAdmitted {
+                        excluded.not_admitted += 1;
+                    } else if timing.work_copied {
+                        excluded.copied_receipts += 1;
+                    } else {
+                        executed_runs += 1;
+                        match timing.run_ms {
+                            Some(ms) => wall_vals.push(ms),
+                            None if duration_ms.is_some() => legacy_duration_samples += 1,
+                            None => {}
+                        }
+                        if let Some(cpu_ms) = crate::gate_work::observed_tree_cpu_ms(timing) {
+                            cpu_vals.push(cpu_ms);
+                        }
+                        if is_warm {
+                            warm_prep_runs += 1;
+                            if let Some(prep_ms) = timing.prepare_ms {
+                                warm_prep_vals.push(prep_ms);
+                            }
+                        } else {
+                            cold_prep_runs += 1;
+                            if let Some(prep_ms) = timing.prepare_ms {
+                                cold_prep_vals.push(prep_ms);
+                            }
+                        }
+                    }
+                }
+                Payload::VerificationReused { delta, .. } => {
+                    if delta.is_some() {
+                        excluded.selected_out += 1;
+                    } else {
+                        excluded.reused += 1;
+                    }
+                }
+                Payload::VerificationBaseReused { .. } => {
+                    excluded.base_passes += 1;
+                }
+                _ => {}
+            }
+        }
+        costs.observe(change_id, &events, Some(integrated_ts));
+        landings.push(row);
     }
-    let aggregate = round_trip_aggregate(&landings);
+
+    let stage_receipts = costs.unique_stage_receipts();
+    let stages = super::gate_reports::distributions::StageDistributions::from_receipts(
+        &stage_receipts,
+        excluded_by_window,
+    );
+    let gate_timing_coverage = RoundTripGateCoverage {
+        executed_runs,
+        legacy_duration_samples,
+        excluded,
+        wall: super::gate_reports::distributions::MetricDistribution::from_values(
+            wall_vals,
+            executed_runs,
+        ),
+        cpu: super::gate_reports::distributions::MetricDistribution::from_values(
+            cpu_vals,
+            executed_runs,
+        ),
+        prepare_cold: super::gate_reports::distributions::MetricDistribution::from_values(
+            cold_prep_vals,
+            cold_prep_runs,
+        ),
+        prepare_warm: super::gate_reports::distributions::MetricDistribution::from_values(
+            warm_prep_vals,
+            warm_prep_runs,
+        ),
+    };
+    let aggregate = round_trip_aggregate(
+        &landings,
+        excluded_by_window,
+        excluded_unintegrated,
+        stages,
+        gate_timing_coverage,
+    );
     if json {
         let output = RoundTripOutput {
             schema: "arc-stats-round-trip/1",
+            window: window
+                .is_active()
+                .then(|| window.echo("integration-time", "integration-time")),
             landings,
             aggregate,
         };
@@ -2488,9 +2690,14 @@ fn round_trips(store: &Store, change_ids: &[String], json: bool) -> Result<()> {
     match (aggregate.median_seconds, aggregate.worst_seconds) {
         (Some(median), Some(worst)) => {
             println!(
-                "\nRound trip ({} landings): median {}, worst {}",
+                "\nRound trip ({} landings; {} excluded by window, {} unintegrated): median {}, p90 {}, worst {}",
                 aggregate.landings,
+                aggregate.excluded_by_window,
+                aggregate.excluded_unintegrated,
                 format_duration(median),
+                aggregate
+                    .p90_seconds
+                    .map_or_else(|| "-".to_string(), format_duration),
                 format_duration(worst)
             );
             println!("slowest:");
@@ -2502,8 +2709,37 @@ fn round_trips(store: &Store, change_ids: &[String], json: bool) -> Result<()> {
                     slow.dominant_phase
                 );
             }
+            println!();
+            aggregate.stages.render("");
+            let cov = &aggregate.gate_timing_coverage;
+            let ex = &cov.excluded;
+            println!(
+                "gate timing coverage ({} executed runs, {} legacy duration_ms; excluded: {} [reused {}, selected-out {}, base-passes {}, attested {}, not-admitted {}, copied {}]):",
+                cov.executed_runs,
+                cov.legacy_duration_samples,
+                ex.total(),
+                ex.reused,
+                ex.selected_out,
+                ex.base_passes,
+                ex.attested,
+                ex.not_admitted,
+                ex.copied_receipts
+            );
+            println!("  wall: {}", cov.wall.summary_line());
+            println!("  cpu: {}", cov.cpu.summary_line());
+            println!(
+                "  preparation (cold checkouts): {}",
+                cov.prepare_cold.summary_line()
+            );
+            println!(
+                "  preparation (warm slots): {}",
+                cov.prepare_warm.summary_line()
+            );
         }
-        _ => println!("\nno landings: no selected change is integrated"),
+        _ => println!(
+            "\nno landings: no selected change is integrated ({} excluded by window, {} unintegrated)",
+            aggregate.excluded_by_window, aggregate.excluded_unintegrated
+        ),
     }
     Ok(())
 }
@@ -2534,7 +2770,10 @@ pub fn stats(ctx: &Ctx, selection: StatsSelection, json: bool, view: StatsView) 
             return reviews_stats(&store, &change_ids, json, &window);
         }
         StatsView::Provenance => return provenance(&store, &change_ids, json),
-        StatsView::RoundTrip => return round_trips(&store, &change_ids, json),
+        StatsView::RoundTrip { since, until } => {
+            let window = StatsWindow::parse(since.as_deref(), until.as_deref())?;
+            return round_trips(&store, &change_ids, json, &window);
+        }
         StatsView::Changes { since, until } => {
             StatsWindow::parse(since.as_deref(), until.as_deref())?
         }

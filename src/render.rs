@@ -565,6 +565,11 @@ pub fn markdown(
         if let Some(reference) = &c.external_reference {
             let _ = writeln!(w, "  - external outcome reference: `{reference}`");
         }
+        if let Some(stages) = &c.stage_timings {
+            let _ = writeln!(w, "  - landing stages: {}", format_stage_timings(stages));
+        } else if c.outcome == crate::model::Closure::Integrated {
+            let _ = writeln!(w, "  - landing stages: unrecorded");
+        }
     }
     if !state.tags.is_empty() {
         let _ = writeln!(w, "- Tags: {}", state.tags.join(", "));
@@ -1393,6 +1398,8 @@ pub fn markdown(
                     v.runner.as_deref().unwrap_or("unknown runner"),
                     v.hostname
                 );
+            } else if v.result != crate::model::VerifyResult::NotAdmitted {
+                let _ = writeln!(w, "  - timing: {}", format_verification_timing(v));
             }
             // A passing run that cannot be reused reads as `Pass` above, next
             // to a gate summary that says the same gate is not green. Saying
@@ -4504,6 +4511,88 @@ fn set_aside(w: &mut String, references: &[crate::state::SetAsideReference]) {
             reference.reference, reference.event_id, reference.revision, reference.follows
         );
     }
+}
+
+fn format_ms_seconds(ms: u64) -> String {
+    format!("{:.3}s", ms as f64 / 1000.0)
+}
+
+fn format_stage_timings(stages: &crate::verification_timing::LandingStageTimings) -> String {
+    let opt =
+        |value: Option<u64>| value.map_or_else(|| "unobserved".to_string(), format_ms_seconds);
+    let verification = match &stages.verification {
+        Some(v) => {
+            let kind = match v.kind {
+                Some(crate::verification_timing::VerificationStageKind::Executed) => "executed",
+                Some(crate::verification_timing::VerificationStageKind::Reused) => "reused",
+                Some(crate::verification_timing::VerificationStageKind::Mixed) => "mixed",
+                Some(crate::verification_timing::VerificationStageKind::NoneRequired) => {
+                    "none-required"
+                }
+                None => "unknown",
+            };
+            let mut details = vec![kind.to_string()];
+            if let Some(adm) = v.admission_ms {
+                details.push(format!("admission {}", format_ms_seconds(adm)));
+            }
+            if let Some(prep) = v.prepare_ms {
+                details.push(format!("prepare {}", format_ms_seconds(prep)));
+            }
+            if let Some(run) = v.run_ms {
+                details.push(format!("run {}", format_ms_seconds(run)));
+            }
+            format!(
+                "{} ({})",
+                opt(v.span.map(|s| s.elapsed_ms)),
+                details.join(", ")
+            )
+        }
+        None => "unobserved".to_string(),
+    };
+    format!(
+        "lock_wait {}, verification {}, ref_update {}, hooks {}, push {}",
+        opt(stages.lock_wait_ms()),
+        verification,
+        opt(stages.ref_update_ms()),
+        opt(stages.hooks_ms()),
+        opt(stages.push_ms())
+    )
+}
+
+fn format_verification_timing(v: &crate::state::VerificationEntry) -> String {
+    let wall = match (v.timing.run_ms, v.duration_ms) {
+        (Some(run), _) => format!("wall {}", format_ms_seconds(run)),
+        (None, Some(legacy)) => format!(
+            "wall unmeasured (legacy duration {} includes preparation and waiting)",
+            format_ms_seconds(legacy)
+        ),
+        (None, None) => "wall unmeasured".to_string(),
+    };
+    let cpu = match (
+        crate::gate_work::observed_tree_cpu_ms(&v.timing),
+        v.timing.cpu_user_ms,
+        v.timing.cpu_system_ms,
+    ) {
+        (Some(total), Some(user), Some(sys)) => format!(
+            "CPU {} (user {}, sys {})",
+            format_ms_seconds(total),
+            format_ms_seconds(user),
+            format_ms_seconds(sys)
+        ),
+        (Some(total), _, _) => format!("CPU {}", format_ms_seconds(total)),
+        (None, _, _) => "CPU unmeasured".to_string(),
+    };
+    let mut parts = vec![wall, cpu];
+    if let Some(prep) = v.timing.prepare_ms {
+        parts.push(format!("prepare {}", format_ms_seconds(prep)));
+    }
+    if let Some(adm) = v.timing.admission_ms {
+        parts.push(format!("admission {}", format_ms_seconds(adm)));
+    }
+    if let Some(wait) = v.timing.wait_ms {
+        parts.push(format!("wait {}", format_ms_seconds(wait)));
+    }
+    parts.join(", ")
 }
 
 #[cfg(test)]

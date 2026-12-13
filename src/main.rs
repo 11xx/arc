@@ -794,16 +794,25 @@ enum Cmd {
     /// Lists declarations (arc guide gates), with runs, exact-tree
     /// reuses and selector skips counted separately. Timings prefer run_ms; older
     /// duration_ms samples are identified and excluded from budget shares. Lists budgets,
-    /// totals, budget suspensions in force, recent landing costs with the
-    /// preparation they paid, arc's own command time and landing time, the
-    /// latest over-budget run, receipt cost kinds, deduplicated grouped overrun
-    /// observations with verified landing links and join gaps, and derived
-    /// active/recovered performance items (arc guide gate-costs). Reads record
-    /// no events and do not require a parseable append policy. JSON: arc-gates/1.
+    /// totals, budget suspensions in force, recent landing costs and deduplicated
+    /// landing-stage distributions (lock_wait, verification, ref_update, hooks,
+    /// push; cold vs warm), per-gate wall/CPU coverage and comparable condition
+    /// groups (arc guide change-gates), the latest over-budget run, receipt cost
+    /// kinds, deduplicated grouped overrun observations with verified landing
+    /// links and join gaps, and derived active/recovered performance items
+    /// (arc guide gate-costs). Reads record no events and do not require a
+    /// parseable append policy. JSON: arc-gates/1.
     Gates {
         /// Inspect coverage or measure commands without recording evidence
         #[command(subcommand)]
         cmd: Option<GatesCmd>,
+        /// Include only observations and landings at or after this duration
+        /// (e.g. 7d, 24h, 30m) or UTC timestamp (YYYY-MM-DD, journal stamp, or RFC 3339)
+        #[arg(long, value_name = "SINCE")]
+        since: Option<String>,
+        /// Report only the named declared gate
+        #[arg(long, value_name = "NAME")]
+        gate: Option<String>,
         /// Emit arc-gates/1 JSON
         #[arg(long)]
         json: bool,
@@ -863,17 +872,17 @@ enum Cmd {
         reviews: bool,
         /// Include only records at or after this UTC instant (`YYYY-MM-DD`,
         /// journal stamp `YYYYMMDDTHHMMSSZ`, or RFC 3339). Supported on default,
-        /// `--by-model`, and `--reviews` views; echoed as `window` in JSON.
+        /// `--by-model`, `--reviews`, and `--round-trip` views; echoed as `window` in JSON.
         /// On `--reviews`, filters verdicts, findings, and dispositions by event
         /// timestamp and change-level rounds and post-first-CR growth by the
         /// change's earliest eligible `changes-requested` timestamp.
-        #[arg(long, value_name = "TS", conflicts_with_all = ["provenance", "round_trip"])]
+        #[arg(long, value_name = "TS", conflicts_with = "provenance")]
         since: Option<String>,
         /// Include only records at or before this UTC instant (`YYYY-MM-DD`
         /// inclusive end of day, journal stamp `YYYYMMDDTHHMMSSZ`, or RFC 3339).
-        /// Supported on default, `--by-model`, and `--reviews` views; echoed as
-        /// `window` in JSON.
-        #[arg(long, value_name = "TS", conflicts_with_all = ["provenance", "round_trip"])]
+        /// Supported on default, `--by-model`, `--reviews`, and `--round-trip` views;
+        /// echoed as `window` in JSON.
+        #[arg(long, value_name = "TS", conflicts_with = "provenance")]
         until: Option<String>,
         /// How often each provenance record was written, one line per class,
         /// each count beside the population it was counted in. With `--json`,
@@ -904,9 +913,12 @@ enum Cmd {
         /// ledger, of the selected changes.
         #[arg(long, conflicts_with = "round_trip")]
         provenance: bool,
-        /// Each integrated change's final landing, split into phases, with the
-        /// median, the worst, and the five slowest. With `--json`,
-        /// `arc-stats-round-trip/1`. A change nothing integrated has no row.
+        /// Each integrated change's final landing, split into phases, with lower
+        /// median, nearest-rank p90, worst, the five slowest, deduplicated
+        /// landing-stage distributions (counting shared multi-member landings once),
+        /// wall/CPU coverage, excluded/unknown counts, and cold vs warm preparation
+        /// separately. With `--json`, `arc-stats-round-trip/1`. A change nothing
+        /// integrated has no row.
         ///
         /// The round trip runs from the `patchset-added` event of the patchset
         /// the last integration event names (or, on a legacy close, the last
@@ -7707,95 +7719,107 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             commands::log(&ctx, &change, reverse)?;
             Ok(0)
         }
-        Cmd::Gates { cmd, json } => match cmd {
-            None => commands::gate_report(&ctx, json),
-            Some(GatesCmd::Admission { name, json: local }) => {
-                commands::gate_admission(name.as_deref(), json || local)
+        Cmd::Gates {
+            cmd,
+            since,
+            gate,
+            json,
+        } => {
+            if cmd.is_some() && (since.is_some() || gate.is_some()) {
+                anyhow::bail!(
+                    "--since and --gate apply to `arc gates` report, not its subcommands"
+                );
             }
-            Some(GatesCmd::Pair {
-                change,
-                gate,
-                preview: _,
-                execute,
-                checks,
-                check,
-                after,
-                seconds,
-                json: local,
-            }) => commands::gate_pair(
-                &ctx,
-                commands::PairSelection {
+            match cmd {
+                None => commands::gate_report(&ctx, json, since.as_deref(), gate.as_deref()),
+                Some(GatesCmd::Admission { name, json: local }) => {
+                    commands::gate_admission(name.as_deref(), json || local)
+                }
+                Some(GatesCmd::Pair {
                     change,
                     gate,
+                    preview: _,
+                    execute,
                     checks,
                     check,
                     after,
                     seconds,
-                },
-                execute.as_deref(),
-                json || local,
-            ),
-            Some(GatesCmd::Compare {
-                base,
-                head,
-                base_checks,
-                head_checks,
-                json: local,
-            }) => commands::compare_gates(
-                &ctx,
-                &base,
-                &head,
-                [base_checks.as_deref(), head_checks.as_deref()],
-                json || local,
-            ),
-            Some(GatesCmd::Paths { json: paths_json }) => {
-                commands::gate_paths(&ctx, json || paths_json)
-            }
-            Some(GatesCmd::Raise {
-                gate,
-                total,
-                reason,
-            }) => {
-                anyhow::ensure!(!json, "gates raise does not accept --json");
-                let reference = infer(None)?;
-                commands::raise_budget(&ctx, &reference, gate, total, &reason)
-            }
-            Some(GatesCmd::Suspend {
-                duration,
-                until,
-                reason,
-                gates,
-            }) => {
-                anyhow::ensure!(!json, "gates suspend does not accept --json");
-                commands::suspend_budgets(
+                    json: local,
+                }) => commands::gate_pair(
                     &ctx,
-                    duration.as_deref(),
-                    until.as_deref(),
-                    &reason,
+                    commands::PairSelection {
+                        change,
+                        gate,
+                        checks,
+                        check,
+                        after,
+                        seconds,
+                    },
+                    execute.as_deref(),
+                    json || local,
+                ),
+                Some(GatesCmd::Compare {
+                    base,
+                    head,
+                    base_checks,
+                    head_checks,
+                    json: local,
+                }) => commands::compare_gates(
+                    &ctx,
+                    &base,
+                    &head,
+                    [base_checks.as_deref(), head_checks.as_deref()],
+                    json || local,
+                ),
+                Some(GatesCmd::Paths { json: paths_json }) => {
+                    commands::gate_paths(&ctx, json || paths_json)
+                }
+                Some(GatesCmd::Raise {
+                    gate,
+                    total,
+                    reason,
+                }) => {
+                    anyhow::ensure!(!json, "gates raise does not accept --json");
+                    let reference = infer(None)?;
+                    commands::raise_budget(&ctx, &reference, gate, total, &reason)
+                }
+                Some(GatesCmd::Suspend {
+                    duration,
+                    until,
+                    reason,
                     gates,
-                )
+                }) => {
+                    anyhow::ensure!(!json, "gates suspend does not accept --json");
+                    commands::suspend_budgets(
+                        &ctx,
+                        duration.as_deref(),
+                        until.as_deref(),
+                        &reason,
+                        gates,
+                    )
+                }
+                Some(GatesCmd::Resume) => {
+                    anyhow::ensure!(!json, "gates resume does not accept --json");
+                    commands::resume_budgets(&ctx)
+                }
+                Some(GatesCmd::Init { runs, publication }) => {
+                    anyhow::ensure!(!json, "gates init does not accept --json");
+                    commands::init_budgets(&ctx, runs, publication)
+                }
+                Some(GatesCmd::Over { change, gate }) => {
+                    anyhow::ensure!(!json, "gates over does not accept --json");
+                    commands::over_budgets(&ctx, change.as_deref(), gate.as_deref())
+                }
+                Some(GatesCmd::Measure {
+                    runs,
+                    gate,
+                    concurrent,
+                }) => {
+                    anyhow::ensure!(!json, "gates measure does not accept --json");
+                    commands::measure_gates(&ctx, runs, gate.as_deref(), concurrent)
+                }
             }
-            Some(GatesCmd::Resume) => {
-                anyhow::ensure!(!json, "gates resume does not accept --json");
-                commands::resume_budgets(&ctx)
-            }
-            Some(GatesCmd::Init { runs, publication }) => {
-                anyhow::ensure!(!json, "gates init does not accept --json");
-                commands::init_budgets(&ctx, runs, publication)
-            }
-            Some(GatesCmd::Over { change, gate }) => {
-                anyhow::ensure!(!json, "gates over does not accept --json");
-                commands::over_budgets(&ctx, change.as_deref(), gate.as_deref())
-            }
-            Some(GatesCmd::Measure {
-                runs,
-                gate,
-                concurrent,
-            }) => {
-                anyhow::ensure!(!json, "gates measure does not accept --json");
-                commands::measure_gates(&ctx, runs, gate.as_deref(), concurrent)
-            }
-        },
+        }
         Cmd::Stats {
             change,
             tag,
@@ -7825,7 +7849,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 (true, _, _, _) => commands::StatsView::ByModel { since, until },
                 (_, true, _, _) => commands::StatsView::Reviews { since, until },
                 (_, _, true, _) => commands::StatsView::Provenance,
-                (_, _, _, true) => commands::StatsView::RoundTrip,
+                (_, _, _, true) => commands::StatsView::RoundTrip { since, until },
                 _ => commands::StatsView::Changes { since, until },
             };
             commands::stats(&ctx, selection, json, view)?;

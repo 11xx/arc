@@ -2398,6 +2398,9 @@ fn show(
                 super::gate_reports::landing::Costs::of_change(&store, &change_id)?,
             )?;
         }
+        if let Some(summary) = build_change_timing_summary(&st) {
+            value["timing_summary"] = serde_json::to_value(summary)?;
+        }
         if crate::forge_round_trip::applies(&st) {
             value["forge_view"] = crate::forge_view::build(
                 &store,
@@ -2508,6 +2511,9 @@ fn show_tagged(ctx: &Ctx, tags: Vec<String>, json: bool) -> Result<()> {
                     Err(error) => {
                         value["gate_status_error"] = serde_json::json!(format!("{error:#}"))
                     }
+                }
+                if let Some(summary) = build_change_timing_summary(state) {
+                    value["timing_summary"] = serde_json::to_value(summary)?;
                 }
                 Ok(value)
             })
@@ -2629,4 +2635,81 @@ fn begin_adoption_recipe(
         }
     }
     args.join(" ")
+}
+
+#[derive(serde::Serialize)]
+struct ChangeVerificationTimingSummary {
+    runs: usize,
+    attested: usize,
+    not_admitted: usize,
+    legacy_duration_samples: usize,
+    wall: super::gate_reports::distributions::MetricDistribution,
+    cpu: super::gate_reports::distributions::MetricDistribution,
+    prepare: super::gate_reports::distributions::MetricDistribution,
+}
+
+#[derive(serde::Serialize)]
+struct ChangeTimingSummary {
+    stage_timings_recorded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage_timings: Option<crate::verification_timing::LandingStageTimings>,
+    verifications: ChangeVerificationTimingSummary,
+}
+
+fn build_change_timing_summary(state: &ChangeState) -> Option<ChangeTimingSummary> {
+    let stage_timings = state.closure.as_ref().and_then(|c| c.stage_timings.clone());
+    let integrated = state
+        .closure
+        .as_ref()
+        .is_some_and(|c| c.outcome == crate::model::Closure::Integrated);
+    if !integrated && state.verifications.is_empty() {
+        return None;
+    }
+    let mut runs = 0usize;
+    let mut attested = 0usize;
+    let mut not_admitted = 0usize;
+    let mut legacy_duration_samples = 0usize;
+    let mut wall = Vec::new();
+    let mut cpu = Vec::new();
+    let mut prepare = Vec::new();
+    for v in &state.verifications {
+        if v.bypass.is_some() {
+            continue;
+        }
+        if v.attested {
+            attested += 1;
+            continue;
+        }
+        if v.result == crate::model::VerifyResult::NotAdmitted {
+            not_admitted += 1;
+            continue;
+        }
+        runs += 1;
+        match v.timing.run_ms {
+            Some(ms) => wall.push(ms),
+            None if v.duration_ms.is_some() => legacy_duration_samples += 1,
+            None => {}
+        }
+        if let Some(cpu_ms) = crate::gate_work::observed_tree_cpu_ms(&v.timing) {
+            cpu.push(cpu_ms);
+        }
+        if let Some(prep_ms) = v.timing.prepare_ms {
+            prepare.push(prep_ms);
+        }
+    }
+    Some(ChangeTimingSummary {
+        stage_timings_recorded: stage_timings.is_some(),
+        stage_timings,
+        verifications: ChangeVerificationTimingSummary {
+            runs,
+            attested,
+            not_admitted,
+            legacy_duration_samples,
+            wall: super::gate_reports::distributions::MetricDistribution::from_values(wall, runs),
+            cpu: super::gate_reports::distributions::MetricDistribution::from_values(cpu, runs),
+            prepare: super::gate_reports::distributions::MetricDistribution::from_values(
+                prepare, runs,
+            ),
+        },
+    })
 }

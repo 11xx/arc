@@ -1502,6 +1502,30 @@ RUN A CHANGE
   post-publication hooks, and unobserved stages stay absent rather than
   fabricated. Shared landings record one receipt rather than one per member.
 
+  `arc gates [--since SINCE] [--gate NAME]`, `arc show`, and `arc stats
+  --round-trip [--since TS] [--until TS]` (text and JSON) report these stage
+  distributions and per-gate wall/CPU coverage read-only without introducing
+  automatic thresholds:
+  - Percentiles use lower median (`(n - 1) / 2`) and nearest-rank p90
+    (`ceil(0.9 * n)` 1-indexed, clamped to `[1, n]`).
+  - Shared multi-member landings deduplicate by `landing_attempt`, counting
+    each atomic landing once in stage distributions (`deduplicated_members`
+    reports stack members collapsed).
+  - Missing `stage_timings`, CPU, or `run_ms` (including legacy `duration_ms`-only
+    receipts) are counted explicitly as `unknown` with coverage ratios and
+    `uncertain = true` on incomplete samples; unknowns are never imputed as 0 ms.
+    Non-executed, attested, not-admitted, copied (`work_copied`), and
+    out-of-period events are counted explicitly under `excluded`.
+  - Per-gate `comparable_groups` partition runs by comparable command and
+    measurement conditions (`command`, `timeout_seconds`, `environment`,
+    `hostname`, `cpu_model`, `logical_cpus`, `execution_mode`, `checkout`
+    [`cold` vs `warm-slot`], and `confined`), keeping preparation, wait,
+    admission, CPU, and command wall separate. Cold vs warm-slot preparation
+    and run costs are also reported separately on stage and round-trip views.
+  - `arc show` renders recorded landing stages and per-verification wall/CPU
+    durations in text and exposes `closure.stage_timings` and `timing_summary`
+    on `arc-state/3` JSON without altering `landing_time`.
+
   A pass already recorded for the content answers again instead of running
   again: `verify`, `snapshot --verify`, `done`, `rebase --verify` and an
   integration queue record `verification-reused` for each declared gate whose
@@ -7094,18 +7118,15 @@ GATE CONFINEMENT
   process through sockets.
 
 GATE COSTS
-  `arc gates` in text and JSON and `arc gates over` diagnose command costs
-  from receipts. Indicators can overlap; they suggest what to measure and do
-  not establish a cause or alter gate acceptance. Time distributions use at
-  most the latest 20 executed runs matching the current command and declared
-  timeout, in the newest recorded environment. Medians use the lower middle.
-  `gates over` uses the selected overrun's effective declarations, including
-  gates declared only on its change, from any checkout. Without an overrun it
-  uses the invoking checkout's declarations.
-  Each measure reports its sample count. Missing fields are unmeasured:
-  legacy duration_ms never substitutes for command, CPU, wait or preparation.
-  `arc gates` `overruns` groups deduplicated budgeted runs by target, gate,
-  declaration and budget, reporting verified landed trees and explicit join gaps.
+  `arc gates [--since SINCE] [--gate NAME]` and `arc gates over` diagnose costs
+  from receipts without altering acceptance. Indicators suggest what to measure.
+  Diagnostic medians (lower middle) use up to the latest 20 executed runs for
+  the current command, timeout and newest environment. `gates over` uses the
+  overrun's effective declarations from any checkout (or the checkout's own).
+  Missing fields stay unmeasured (legacy duration_ms never substitutes). Stage
+  distributions, wall/CPU coverage, comparable groups and cold/warm splits are
+  in `arc guide change-gates`; `overruns` groups runs by target, gate,
+  declaration and budget.
 
   Linux counts user-space instructions across inherited descendants with a
   holder-owned perf_event_open counter installed before exec and read after
