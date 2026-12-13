@@ -2301,3 +2301,320 @@ fn accept_dry_run_refuses_conflicting_rewrite_on_delivery_target_branch() {
         "accept --dry-run refusal should surface the target-branch conflict:\n{combined}"
     );
 }
+
+/// Claim: under a facts-only receiver enrollment, unrelated untrusted rewrites
+/// (both branch-scoped and manual maps) and unrelated repository events stay
+/// absent from ordinary scoped delivery and never block `arc accept`, while an
+/// explicit `--scope full-repository` bundle carrying those outside-closure
+/// rewrites refuses atomically naming the blocking event and scoped re-export
+/// remedy without mutating receiver stores.
+#[test]
+fn accept_succeeds_under_facts_only_policy_despite_unrelated_untrusted_rewrites() {
+    let mut d = Delivery::new();
+    let source_id = json_stdout(
+        d.source
+            .arc(&d.source.root)
+            .args(["replica", "id", "--json"]),
+    )["repository_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Restrict the receiver enrollment to facts only (no rewrite capability).
+    d.receiver.declare_gates_locally(&format!(
+        "[[replica.publishers]]\nprincipal='channel'\nsource_replica_id='{source_id}'\n\
+         [[replica.publishers.origins]]\nreplica_id='{source_id}'\nroles=['facts']\nactors=['worker','tester']\n"
+    ));
+
+    // Create an unrelated change on the worker and record BOTH a branch-scoped
+    // rewrite and a manual `--map` rewrite with no refs/retained, plus an
+    // unrelated checkpoint.
+    let unrelated_out = stdout(
+        d.source
+            .arc(&d.source.root)
+            .env("ARC_ACTOR", "worker")
+            .args(["begin", "unrelated-rw", "--target", "master"]),
+    );
+    let unrelated_id = opened_change_id(&unrelated_out);
+    let unrelated_wt = d.source.home.join(".worktrees/repo-unrelated-rw");
+    d.source
+        .commit(&unrelated_wt, "other.txt", "other\n", "feat: unrelated");
+    let unrelated_old = d.source.head(&unrelated_wt);
+    stdout(
+        d.source
+            .arc(&unrelated_wt)
+            .env("ARC_ACTOR", "worker")
+            .args(["snapshot", &unrelated_id, "--contributors", "worker"]),
+    );
+    d.source
+        .arc(&unrelated_wt)
+        .env("ARC_ACTOR", "worker")
+        .args([
+            "rewrite",
+            "trailers",
+            "--from",
+            &unrelated_old,
+            "--no-sign",
+            "--append",
+            "Planned-by: Worker <worker@example.invalid>",
+        ])
+        .assert()
+        .success();
+
+    // Also record a manual `--map` rewrite over unrelated commits with no refs.
+    let base_tree = git_out(
+        &d.source.root,
+        &["rev-parse", &format!("{}^{{tree}}", d.base)],
+    );
+    let manual_old = git_out(
+        &d.source.root,
+        &["commit-tree", &base_tree, "-p", &d.base, "-m", "manual old"],
+    );
+    let manual_new = git_out(
+        &d.source.root,
+        &["commit-tree", &base_tree, "-p", &d.base, "-m", "manual new"],
+    );
+    git(
+        &d.source.root,
+        &["update-ref", "refs/test/manual-old", &manual_old],
+    );
+    git(
+        &d.source.root,
+        &["update-ref", "refs/test/manual-new", &manual_new],
+    );
+    let manual_out = stdout(
+        d.source
+            .arc(&d.source.root)
+            .env("ARC_ACTOR", "worker")
+            .args([
+                "history",
+                "rewrite",
+                "--map",
+                "-",
+                "--reason",
+                "unrelated manual rewrite",
+            ])
+            .write_stdin(format!("{manual_old} {manual_new}\n")),
+    );
+    let manual_rw_id = manual_out
+        .lines()
+        .find_map(|line| line.strip_prefix("event: "))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Export the fresh delivery change with default scoped delivery (`change-closure`).
+    let scoped_path = d.source.home.join("scoped-delivery.json");
+    let export_summary = json_stdout(d.source.arc(&d.source.root).args([
+        "export",
+        &d.change,
+        "--output",
+        scoped_path.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(export_summary["scope"], "change-closure");
+    assert_eq!(
+        export_summary["inventory"]["repository_event_ids"],
+        serde_json::json!([])
+    );
+    let scoped_bundle: serde_json::Value =
+        serde_json::from_slice(&fs::read(&scoped_path).unwrap()).unwrap();
+    assert_eq!(scoped_bundle["delivery_scope"], "change-closure");
+    assert!(scoped_bundle.get("repository_events").is_none());
+
+    // Explicit `--scope full-repository` stays distinct and carries the unrelated rewrites.
+    let broad_path = d.source.home.join("broad-delivery.json");
+    let broad_summary = json_stdout(d.source.arc(&d.source.root).args([
+        "export",
+        &d.change,
+        "--scope",
+        "full-repository",
+        "--output",
+        broad_path.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(broad_summary["scope"], "full-repository");
+    let broad_bundle: serde_json::Value =
+        serde_json::from_slice(&fs::read(&broad_path).unwrap()).unwrap();
+    assert_eq!(broad_bundle["delivery_scope"], "full-repository");
+    assert!(broad_bundle["repository_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|ev| ev["event_id"] == manual_rw_id));
+
+    // Deliver all Git objects so object availability is satisfied for both bundles.
+    deliver_git_objects(&d.source, &d.receiver);
+
+    // Accepting the broad bundle under facts-only policy MUST refuse atomically
+    // naming the blocking rewrite event, origin, missing capability, outside-closure
+    // status, and the scoped re-export remedy, with zero receiver writes.
+    d.input = broad_path;
+    let refs_before = git_out(&d.receiver.root, &["show-ref"]);
+    for dry_run in [true, false] {
+        let mut cmd = d.command();
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(18),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let transcript: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(transcript["stopped_at"], "import-preview");
+        let outcome = transcript["steps"][0]["outcome"].as_str().unwrap();
+        assert!(
+            outcome.contains("missing capability [Rewrite]"),
+            "{outcome}"
+        );
+        assert!(outcome.contains(&source_id), "{outcome}");
+        assert!(
+            outcome.contains("outside") && outcome.contains("dependency closure"),
+            "{outcome}"
+        );
+        assert!(outcome.contains("arc export"), "{outcome}");
+        assert!(!d.receiver.root.join(".git/arc/changes").exists());
+        assert!(!d.receiver.root.join(".git/arc/imports").exists());
+        assert_eq!(git_out(&d.receiver.root, &["show-ref"]), refs_before);
+    }
+
+    // Now accept the ordinary scoped delivery under the exact same facts-only policy:
+    // both `--dry-run` and real execution succeed cleanly!
+    d.input = scoped_path;
+    let dry = d.command().arg("--dry-run").output().unwrap();
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let real = d.command().output().unwrap();
+    assert!(
+        matches!(real.status.code(), Some(0 | 3)),
+        "scoped accept under facts-only policy must succeed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&real.stdout),
+        String::from_utf8_lossy(&real.stderr),
+    );
+    let doctor = json_stdout(d.receiver.arc(&d.receiver.root).args(["doctor", "--json"]));
+    assert_eq!(doctor["problems"], serde_json::json!([]), "{doctor}");
+}
+
+/// Claim: a required rewrite inside the delivered change's dependency closure
+/// travels in the scoped bundle and refuses atomically under a facts-only
+/// enrollment, naming the blocking rewrite event, origin, missing capability,
+/// inside-closure status, and explicit grant / authority-native replacement
+/// remedy without mutating receiver stores.
+#[test]
+fn accept_refuses_required_unauthorized_rewrite_atomically_with_remedy() {
+    let mut d = Delivery::new();
+    let source_id = json_stdout(
+        d.source
+            .arc(&d.source.root)
+            .args(["replica", "id", "--json"]),
+    )["repository_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Restrict receiver enrollment to facts only (no rewrite capability).
+    d.receiver.declare_gates_locally(&format!(
+        "[[replica.publishers]]\nprincipal='channel'\nsource_replica_id='{source_id}'\n\
+         [[replica.publishers.origins]]\nreplica_id='{source_id}'\nroles=['facts']\nactors=['worker','tester']\n"
+    ));
+
+    // Rewrite the delivered change's own commit so the rewrite IS inside its closure.
+    let tree = git_out(
+        &d.source.root,
+        &["rev-parse", &format!("{}^{{tree}}", d.head)],
+    );
+    let rewritten_head = git_out(
+        &d.source.root,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &d.base,
+            "-m",
+            "feat: deliver feature\n\nPlanned-by: Worker <worker@example.invalid>",
+        ],
+    );
+    git(
+        &d.source.root,
+        &["update-ref", "refs/test/rewritten-head", &rewritten_head],
+    );
+    let rw_out = stdout(
+        d.source
+            .arc(&d.source.root)
+            .env("ARC_ACTOR", "worker")
+            .args([
+                "history",
+                "rewrite",
+                "--map",
+                "-",
+                "--reason",
+                "rewrite delivered head",
+            ])
+            .write_stdin(format!("{} {rewritten_head}\n", d.head)),
+    );
+    let required_rw_id = rw_out
+        .lines()
+        .find_map(|line| line.strip_prefix("event: "))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let bundle_path = d.source.home.join("required-rw-delivery.json");
+    stdout(d.source.arc(&d.source.root).args([
+        "export",
+        &d.change,
+        "--output",
+        bundle_path.to_str().unwrap(),
+    ]));
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&fs::read(&bundle_path).unwrap()).unwrap();
+    assert!(parsed["repository_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|ev| ev["event_id"] == required_rw_id));
+
+    deliver_git_objects(&d.source, &d.receiver);
+    d.input = bundle_path;
+    let refs_before = git_out(&d.receiver.root, &["show-ref"]);
+    for dry_run in [true, false] {
+        let mut cmd = d.command();
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(18),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let transcript: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(transcript["stopped_at"], "import-preview");
+        let outcome = transcript["steps"][0]["outcome"].as_str().unwrap();
+        assert!(outcome.contains(&required_rw_id), "{outcome}");
+        assert!(outcome.contains(&source_id), "{outcome}");
+        assert!(
+            outcome.contains("missing capability [Rewrite]"),
+            "{outcome}"
+        );
+        assert!(
+            outcome.contains("required by") && outcome.contains("dependency closure"),
+            "{outcome}"
+        );
+        assert!(
+            outcome.contains("operator-policy.toml")
+                && outcome.contains("authority-native replacement"),
+            "{outcome}"
+        );
+        assert!(!d.receiver.root.join(".git/arc/changes").exists());
+        assert!(!d.receiver.root.join(".git/arc/imports").exists());
+        assert_eq!(git_out(&d.receiver.root, &["show-ref"]), refs_before);
+    }
+}

@@ -73,6 +73,10 @@ pub struct Bundle {
     /// Full related change histories required by source references and adoption.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_changes: Vec<Bundle>,
+    /// Declared delivery scope (`change-closure` or `full-repository`). Absent
+    /// on legacy bundles written before scoped dependency closures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_scope: Option<crate::delivery_closure::DeliveryScope>,
     // Validated at parse, not at write: an import that discovered a malformed
     // one halfway through would already have written change events.
 }
@@ -84,290 +88,57 @@ fn legacy_store_format() -> u32 {
 }
 
 impl Bundle {
-    /// Export one change. `since` names the checksum of a prefix the caller
-    /// holds; the bundle then carries only the events after it, and its own
-    /// `events_sha256` remains the checksum of the whole history so the
-    /// receiver can verify the suffix against that prefix.
-    pub fn export(store: &Store, cwd: &Path, change_id: &str, since: Option<&str>) -> Result<Self> {
-        let mut bundle = Self::export_one(store, cwd, change_id, since)?;
-        let repository = store.load_repository_events()?;
-        let mut pending = vec![change_id.to_string()];
-        let mut seen = BTreeSet::new();
-        let mut related = BTreeSet::new();
-        let mut predecessor_history = None;
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            let events = store.load_events(&id)?;
-            for event in events.iter().chain(&repository) {
-                if event.change_id == Store::REPOSITORY_SCOPE {
-                    pending.extend(crate::forge_round_trip::source_changes(&event.payload));
-                    if crate::forge_round_trip::has_predecessor(&event.payload) {
-                        if predecessor_history.is_none() {
-                            predecessor_history =
-                                Some(crate::forge_round_trip::held_events(store)?);
-                        }
-                        pending.extend(crate::forge_round_trip::predecessor_changes(
-                            &event.payload,
-                            predecessor_history
-                                .as_deref()
-                                .expect("loaded predecessor history"),
-                        ));
-                    }
-                }
-                if event.change_id == id {
-                    pending.extend(crate::forge_round_trip::source_changes(&event.payload));
-                    if crate::forge_round_trip::has_predecessor(&event.payload) {
-                        if predecessor_history.is_none() {
-                            predecessor_history =
-                                Some(crate::forge_round_trip::held_events(store)?);
-                        }
-                        pending.extend(crate::forge_round_trip::predecessor_changes(
-                            &event.payload,
-                            predecessor_history
-                                .as_deref()
-                                .expect("loaded predecessor history"),
-                        ));
-                    }
-                    if let Payload::ChangeClosed {
-                        superseded_by: Some(successor),
-                        ..
-                    } = &event.payload
-                    {
-                        pending.push(successor.clone());
-                    }
-                }
-                if let Payload::CandidateSelected {
-                    candidate_id,
-                    destination,
-                    ..
-                } = &event.payload
-                {
-                    if destination != &id {
-                        continue;
-                    }
-                    let mut candidates = vec![candidate_id.clone()];
-                    let mut visited = BTreeSet::new();
-                    while let Some(candidate) = candidates.pop() {
-                        if !visited.insert(candidate.clone()) {
-                            continue;
-                        }
-                        for registered in &repository {
-                            match &registered.payload {
-                                Payload::CandidateRegistered {
-                                    candidate_id,
-                                    brief,
-                                    parents,
-                                    adopts,
-                                    ..
-                                } if candidate_id == &candidate => {
-                                    pending.push(brief.change_id.clone());
-                                    candidates.extend(parents.iter().chain(adopts).cloned());
-                                }
-                                Payload::ContextDeclared {
-                                    subject:
-                                        crate::model::RelationSubject::Candidate { candidate_id },
-                                    ..
-                                } if candidate_id == &candidate => {
-                                    pending.extend(crate::forge_round_trip::source_changes(
-                                        &registered.payload,
-                                    ));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-            if id != change_id {
-                related.insert(id);
-            }
-        }
-        for id in related {
-            bundle
-                .related_changes
-                .push(Self::export_one(store, cwd, &id, None)?);
-        }
-        let mut objects: BTreeSet<_> = bundle
-            .objects
-            .take()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        for related in &bundle.related_changes {
-            objects.extend(related.objects.clone().unwrap_or_default());
-        }
-        bundle.objects = Some(objects.into_iter().collect());
-        Ok(bundle)
-    }
-
-    fn export_one(store: &Store, cwd: &Path, change_id: &str, since: Option<&str>) -> Result<Self> {
-        ids::validate_id_component(change_id)?;
-        let (raw, repository_events) = store.read_event_cursor(|| {
-            let reservation = store.oldest_event_reservation()?;
-            let mut raw = store.raw_events(change_id)?;
-            let mut repository =
-                store.raw_repository_events_unseen(&std::collections::BTreeSet::new())?;
-            if let Some(reserved) = &reservation {
-                raw.retain(|(id, _)| id < reserved);
-                repository.retain(|(id, _)| id < reserved);
-                if raw.is_empty() {
-                    bail!(
-                        "change {change_id} export waits below provisional reservation {reserved}"
-                    );
-                }
-            }
-            Ok((
-                raw,
-                repository
-                    .into_iter()
-                    .map(|(_, value)| value)
-                    .collect::<Vec<_>>(),
-            ))
-        })?;
-        if raw.is_empty() {
-            bail!("change {change_id:?} has no events");
-        }
-        // A landing attempt still pending is local: it travels once a
-        // completion or an abandonment finishes it.
-        let cited_baselines: std::collections::BTreeSet<_> = raw
-            .iter()
-            .filter_map(|(_, value)| {
-                (value["event_type"] == "verification-base-reused")
-                    .then(|| value["witness"]["baseline_event_id"].as_str())
-                    .flatten()
-                    .map(str::to_owned)
-            })
-            .collect();
-        let finished: std::collections::BTreeSet<String> = repository_events
-            .iter()
-            .filter(|value| {
-                matches!(
-                    value["event_type"].as_str(),
-                    Some("landing-completed" | "landing-abandoned")
-                )
-            })
-            .filter_map(|value| value["attempt"].as_str().map(str::to_string))
-            .collect();
-        let repository_events: Vec<Value> = repository_events
-            .into_iter()
-            .filter(|value| {
-                value["event_type"] != "gate-baseline-recorded"
-                    || value["event_id"]
-                        .as_str()
-                        .is_some_and(|id| cited_baselines.contains(id))
-            })
-            // A budget suspension binds the ledger that recorded it and
-            // stays there.
-            .filter(|value| {
-                !matches!(
-                    value["event_type"].as_str(),
-                    Some("gate-budgets-suspended" | "gate-budgets-resumed")
-                )
-            })
-            .filter(|value| {
-                value["event_type"] != "landing-prepared"
-                    || value["attempt"]
-                        .as_str()
-                        .is_some_and(|attempt| finished.contains(attempt))
-            })
-            .collect();
-        let repository_events =
-            filter_exported_rewrites(store, change_id, &raw, repository_events)?;
-        for value in &repository_events {
-            if matches!(
-                value["event_type"].as_str(),
-                Some("cost-facts-retained" | "run-bound")
-            ) {
-                parse_typed_event(value)?;
-            }
-        }
-
-        let mut all = Vec::with_capacity(raw.len());
-        for (file_event_id, value) in raw {
-            let envelope = event_envelope(&value)?;
-            if envelope.event_id != file_event_id {
-                bail!(
-                    "event file {file_event_id:?} contains event_id {:?}",
-                    envelope.event_id
-                );
-            }
-            if envelope.change_id != change_id {
-                bail!(
-                    "event {} belongs to change {:?}, not {change_id:?}",
-                    envelope.event_id,
-                    envelope.change_id
-                );
-            }
-            if matches!(
-                value["event_type"].as_str(),
-                Some("cost-facts-retained" | "run-bound")
-            ) {
-                parse_typed_event(&value)?;
-            }
-            all.push(value);
-        }
-        all.sort_by(|a, b| {
-            event_id(a)
-                .expect("validated event")
-                .cmp(event_id(b).expect("validated event"))
-        });
-        // The opening event identifies the originating store. Later events
-        // may legitimately come from other stores after transfer, and a
-        // suffix bundle begins at neither the opener nor its own start.
-        let opening = all
-            .iter()
-            .find(|value| value["event_type"] == "change-opened")
-            .context("change has no opening event")?;
-        let repository_id = event_envelope(opening)?.repository_id.to_string();
-        // The checksum always covers the complete history at export: for a
-        // full bundle that is its events, and for a delta it is the prefix
-        // plus the suffix, which is what doubles as the next `--since` token
-        // and what the receiver verifies the suffix against.
-        let history_sha256 = checksum(&all)?;
-        // Repository facts travel even when the change's ledger has not
-        // advanced: a withdrawal cannot depend on another change event.
-        let (events, since) = match since {
-            None => (all, None),
-            Some(prefix_sha256) => {
-                let (prefix_event_count, suffix) =
-                    if prefix_sha256 == history_sha256 && !repository_events.is_empty() {
-                        (all.len(), Vec::new())
-                    } else {
-                        split_at_prefix(&all, prefix_sha256)?
-                    };
-                (
-                    suffix,
-                    Some(BundlePrefix {
-                        sha256: prefix_sha256.to_string(),
-                        event_count: prefix_event_count,
-                    }),
-                )
-            }
-        };
-
-        let objects = exported_objects(cwd, change_id, &events, &repository_events)?;
-        let events_sha256 = history_sha256;
-        // The checksum covers the change's events, which is what the receiver
-        // replays. Repository events travel beside them: they are context for
-        // resolving recorded revisions, not part of this change's history.
+    /// Assemble a versioned bundle from a pre-computed `ExportClosure` so
+    /// export, object listing, and custody share one exact dependency closure.
+    pub(crate) fn from_export_closure(
+        store: &Store,
+        cwd: &Path,
+        closure: &crate::delivery_closure::ExportClosure,
+    ) -> Result<Self> {
         let replica = crate::replica::status(store)?;
+        let mut related_changes = Vec::with_capacity(closure.related_changes.len());
+        for related in &closure.related_changes {
+            let member_objects = exported_objects(
+                cwd,
+                &related.change_id,
+                &related.events,
+                &related.repository_events,
+            )?;
+            related_changes.push(Bundle {
+                schema: BUNDLE_SCHEMA.to_string(),
+                store_format: crate::model::STORE_FORMAT,
+                source_replica_id: Some(store.repository_id.clone()),
+                project_id: replica.project_id.clone(),
+                repository_id: related.repository_id.clone(),
+                change_id: related.change_id.clone(),
+                event_count: related.events.len(),
+                events_sha256: related.events_sha256.clone(),
+                since: None,
+                events: related.events.clone(),
+                objects: Some(member_objects),
+                repository_events: related.repository_events.clone(),
+                custody: None,
+                related_changes: Vec::new(),
+                delivery_scope: None,
+            });
+        }
+        let objects = crate::delivery_closure::closure_objects(cwd, closure)?;
         Ok(Bundle {
             schema: BUNDLE_SCHEMA.to_string(),
             store_format: crate::model::STORE_FORMAT,
             source_replica_id: Some(store.repository_id.clone()),
             project_id: replica.project_id,
-            repository_id,
-            change_id: change_id.to_string(),
-            event_count: events.len(),
-            events_sha256,
-            since,
-            events,
+            repository_id: closure.repository_id.clone(),
+            change_id: closure.root_change_id.clone(),
+            event_count: closure.root_exported_events.len(),
+            events_sha256: closure.events_sha256.clone(),
+            since: closure.since.clone(),
+            events: closure.root_exported_events.clone(),
             objects: Some(objects),
-            repository_events,
+            repository_events: closure.repository_events.clone(),
             custody: None,
-            related_changes: Vec::new(),
+            related_changes,
+            delivery_scope: Some(closure.scope),
         })
     }
 
@@ -597,8 +368,9 @@ impl Bundle {
             anyhow::ensure!(
                 related.related_changes.is_empty()
                     && related.since.is_none()
-                    && related.custody.is_none(),
-                "related change must be a flat full history sharing the root custody manifest"
+                    && related.custody.is_none()
+                    && related.delivery_scope.is_none(),
+                "related change must be a flat full history sharing the root custody manifest and delivery scope"
             );
             anyhow::ensure!(
                 related.source_replica_id == bundle.source_replica_id
@@ -622,200 +394,6 @@ impl Bundle {
 
 pub(crate) fn valid_object_id(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// Omit `history-rewritten` events (and withdrawals naming only omitted maps)
-/// that are strictly scoped to other changes and whose revisions are uncited
-/// by `change_id` or any other exported repository event.
-///
-/// Unscoped maps (for example manual `arc history rewrite --map` records with
-/// no refs or retained entries), target-branch rewrites, repository-scoped
-/// retention maps, and any rewrite transitively connected to a cited revision
-/// stay in the export so revision resolution never loses a needed link.
-fn filter_exported_rewrites(
-    store: &Store,
-    change_id: &str,
-    change_raw: &[(String, Value)],
-    repository_events: Vec<Value>,
-) -> Result<Vec<Value>> {
-    let parsed: Vec<Option<Event>> = repository_events
-        .iter()
-        .map(parse_typed_event)
-        .collect::<Result<_>>()?;
-    if !parsed
-        .iter()
-        .flatten()
-        .any(|event| matches!(event.payload, Payload::HistoryRewritten { .. }))
-    {
-        return Ok(repository_events);
-    }
-
-    let mut own_branches = BTreeSet::new();
-    let mut target_branches = BTreeSet::new();
-    let mut other_change_branches = BTreeSet::new();
-    for (_, value) in change_raw {
-        if let Some(branch) = value.get("branch").and_then(Value::as_str) {
-            own_branches.insert(branch.to_string());
-        }
-        if let Some(target) = value.get("target_branch").and_then(Value::as_str) {
-            target_branches.insert(target.to_string());
-        }
-    }
-    if let Ok(change_ids) = store.list_change_ids() {
-        for other_id in change_ids {
-            let Ok(events) = store.load_events(&other_id) else {
-                continue;
-            };
-            for event in &events {
-                if let Payload::ChangeOpened {
-                    branch,
-                    target_branch,
-                    ..
-                } = &event.payload
-                {
-                    target_branches.insert(target_branch.clone());
-                    if other_id != change_id {
-                        other_change_branches.insert(branch.clone());
-                    } else {
-                        own_branches.insert(branch.clone());
-                    }
-                }
-            }
-        }
-    }
-    other_change_branches
-        .retain(|branch| !target_branches.contains(branch) && !own_branches.contains(branch));
-
-    // Revisions cited by the exported change or any non-rewrite repository event.
-    let mut cited = BTreeSet::new();
-    for (_, value) in change_raw {
-        collect_cited_revisions(value, &mut cited);
-    }
-    for (value, typed) in repository_events.iter().zip(&parsed) {
-        if !matches!(
-            typed.as_ref().map(|event| &event.payload),
-            Some(Payload::HistoryRewritten { .. } | Payload::HistoryRewriteWithdrawn { .. })
-        ) {
-            collect_cited_revisions(value, &mut cited);
-        }
-    }
-
-    let mut rewrite_entries: Vec<(String, Vec<String>, bool)> = Vec::new();
-    for event in parsed.iter().flatten() {
-        let Payload::HistoryRewritten {
-            mapping,
-            refs,
-            retained,
-            ..
-        } = &event.payload
-        else {
-            continue;
-        };
-        // A rewrite is strictly scoped to other changes only when it names at
-        // least one ref/retained entry and every single entry belongs
-        // exclusively to another change. Any target branch, tag, untracked
-        // branch, repository-scoped retention ref, or own-change ref keeps the
-        // rewrite transportable.
-        let strictly_other_change = (!refs.is_empty() || !retained.is_empty())
-            && refs
-                .keys()
-                .all(|name| is_other_change_ref(name, change_id, &other_change_branches))
-            && retained
-                .keys()
-                .all(|name| is_other_change_ref(name, change_id, &other_change_branches));
-        let revisions: Vec<String> = mapping
-            .iter()
-            .flat_map(|(old, new)| {
-                std::iter::once(crate::rewrite::canonical_revision(old))
-                    .chain(new.as_deref().map(crate::rewrite::canonical_revision))
-            })
-            .collect();
-        let directly_cited = revisions.iter().any(|rev| {
-            cited
-                .iter()
-                .any(|c| crate::rewrite::names_one_commit(rev, c))
-        });
-        let included = !strictly_other_change || directly_cited;
-        rewrite_entries.push((event.event_id.clone(), revisions, included));
-    }
-
-    // Transitive closure: keep any rewrite chained with an included rewrite.
-    loop {
-        let included_revs: Vec<String> = rewrite_entries
-            .iter()
-            .filter(|(_, _, included)| *included)
-            .flat_map(|(_, revs, _)| revs.iter().cloned())
-            .collect();
-        let mut changed = false;
-        for (_, revs, included) in &mut rewrite_entries {
-            if *included {
-                continue;
-            }
-            if revs.iter().any(|rev| {
-                included_revs
-                    .iter()
-                    .any(|other| crate::rewrite::names_one_commit(rev, other))
-            }) {
-                *included = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let excluded_rewrites: BTreeSet<String> = rewrite_entries
-        .into_iter()
-        .filter(|(_, _, included)| !*included)
-        .map(|(event_id, _, _)| event_id)
-        .collect();
-    if excluded_rewrites.is_empty() {
-        return Ok(repository_events);
-    }
-    Ok(repository_events
-        .into_iter()
-        .zip(parsed)
-        .filter(
-            |(_, typed)| match typed.as_ref().map(|event| &event.payload) {
-                Some(Payload::HistoryRewritten { .. }) => {
-                    !excluded_rewrites.contains(&typed.as_ref().unwrap().event_id)
-                }
-                Some(Payload::HistoryRewriteWithdrawn {
-                    rewrite_event_id, ..
-                }) => !excluded_rewrites.contains(rewrite_event_id),
-                _ => true,
-            },
-        )
-        .map(|(value, _)| value)
-        .collect())
-}
-
-/// Whether a ref name belongs exclusively to another change (never a target
-/// branch, tag, repository-wide ref, untracked branch, or `change_id` itself).
-fn is_other_change_ref(
-    name: &str,
-    change_id: &str,
-    other_change_branches: &BTreeSet<String>,
-) -> bool {
-    if let Some(branch) = name.strip_prefix("refs/heads/") {
-        return other_change_branches.contains(branch);
-    }
-    for prefix in [
-        crate::gitio::KEEP_PREFIX,
-        crate::gitio::RETAINED_PREFIX,
-        "refs/arc/tree/",
-        "refs/arc/merge/",
-        "refs/arc/landing/",
-        "refs/arc/provisional/",
-    ] {
-        if let Some(rest) = name.strip_prefix(prefix) {
-            if let Some((owner, _)) = rest.split_once('/') {
-                return !owner.is_empty() && owner != change_id && owner != Store::REPOSITORY_SCOPE;
-            }
-        }
-    }
-    false
 }
 
 /// Collect hex revision tokens from commit-bearing fields of a JSON event.
@@ -878,7 +456,7 @@ pub(crate) fn collect_cited_revisions(value: &Value, out: &mut BTreeSet<String>)
 
 /// The closure covers the transported events, including repository facts,
 /// rather than the receiving state or the prefix of a delta.
-fn exported_objects(
+pub(crate) fn exported_objects(
     cwd: &Path,
     change_id: &str,
     events: &[Value],
@@ -1408,7 +986,10 @@ fn valid_checksum(value: &str) -> bool {
 /// Every export prints the checksum of the history it represents, so that
 /// checksum names a prefix of every later export of the same change. A
 /// checksum no prefix produces means the caller holds a different history.
-fn split_at_prefix(events: &[Value], prefix_sha256: &str) -> Result<(usize, Vec<Value>)> {
+pub(crate) fn split_at_prefix(
+    events: &[Value],
+    prefix_sha256: &str,
+) -> Result<(usize, Vec<Value>)> {
     if !valid_checksum(prefix_sha256) {
         bail!(
             "--since takes the 64-character events checksum an earlier export printed, \

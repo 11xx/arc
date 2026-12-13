@@ -842,13 +842,23 @@ fn full_and_delta_batches_and_repository_only_deltas_are_idempotent() {
     fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
     received(&receiver, &path, false).assert().success();
     received(&receiver, &path, false).assert().success();
+    let patchset_head = original["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["event_type"] == "patchset-added")
+        .unwrap()["head"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let mut rewrite = original["events"][0].clone();
     rewrite["event_id"] = serde_json::json!("ZZZZ-002-rewrite");
     rewrite["change_id"] = serde_json::json!("repository");
     rewrite["event_type"] = serde_json::json!("history-rewritten");
-    rewrite["mapping"] = serde_json::json!({"1111111111111111111111111111111111111111":"2222222222222222222222222222222222222222"});
+    rewrite["mapping"] =
+        serde_json::json!({ patchset_head.clone(): "2222222222222222222222222222222222222222" });
     rewrite["reason"] = serde_json::json!("signature maintenance");
-    rewrite["signature_only"] = serde_json::json!(["1111111111111111111111111111111111111111"]);
+    rewrite["signature_only"] = serde_json::json!([patchset_head]);
     bundle["events"] = serde_json::json!([]);
     bundle["event_count"] = serde_json::json!(0);
     bundle["since"] = serde_json::json!({"sha256":complete_digest, "event_count":original["event_count"].as_u64().unwrap()+1});
@@ -2911,4 +2921,109 @@ fn revision_and_approval_follow_only_independently_admitted_events() {
             .args(["events", "--repository"]),
     );
     assert_eq!(records.lines().count(), 4);
+}
+
+/// Claim: enrolled import keeps admission strictly atomic and diagnoses whether
+/// an unauthorized rewrite is inside or outside the delivered change's
+/// dependency closure, naming the blocking event ID, origin, missing
+/// capability, and exact bounded remedy while preserving legacy bundles and
+/// positive/negative permission controls.
+#[test]
+fn scoped_and_broad_authorization_refusals_report_exact_closure_remedies() {
+    let (source, path, base_bundle) = exported_review();
+    let change_id = base_bundle["change_id"].as_str().unwrap().to_string();
+    let origin = base_bundle["repository_id"].as_str().unwrap().to_string();
+    let head = base_bundle["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event_type"] == "patchset-added")
+        .unwrap()["head"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let receiver = Repo::new();
+    deliver_git_objects(&source, &receiver);
+    // Positive facts + review-input, negative rewrite capability.
+    enroll(
+        &receiver,
+        &base_bundle,
+        &["facts", "review-input"],
+        &[],
+        false,
+    );
+
+    // 1. Legacy broad bundle (arc-bundle/5 without delivery_scope) carrying an
+    // outside-closure unauthorized rewrite refuses atomically with scoped re-export remedy.
+    let mut outside_bundle = base_bundle.clone();
+    outside_bundle["schema"] = serde_json::json!("arc-bundle/5");
+    outside_bundle
+        .as_object_mut()
+        .unwrap()
+        .remove("delivery_scope");
+    let outside_rw_id = "01ZZZOUTSIDERW000000000000";
+    outside_bundle["repository_events"] = serde_json::json!([{
+        "schema_version": 7,
+        "event_id": outside_rw_id,
+        "repository_id": origin,
+        "change_id": "repository",
+        "actor": "tester",
+        "created_at": "2026-10-10T00:00:05Z",
+        "event_type": "history-rewritten",
+        "mapping": { "a".repeat(40): "b".repeat(40) },
+        "reason": "unrelated rewrite"
+    }]);
+    let outside_path = source.home.join("outside-broad.json");
+    fs::write(&outside_path, json_file_bytes(&outside_bundle)).unwrap();
+    let refused_outside = received(&receiver, &outside_path, false).output().unwrap();
+    assert_eq!(refused_outside.status.code(), Some(18));
+    let err_out = String::from_utf8_lossy(&refused_outside.stderr);
+    assert!(
+        err_out.contains(outside_rw_id)
+            && err_out.contains(&origin)
+            && err_out.contains("missing capability [Rewrite]")
+            && err_out.contains("outside")
+            && err_out.contains("arc export"),
+        "{err_out}"
+    );
+    assert!(!receiver.root.join(".git/arc/changes").exists());
+    assert!(!receiver.root.join(".git/arc/imports").exists());
+
+    // 2. Scoped bundle carrying a required inside-closure unauthorized rewrite
+    // refuses atomically with explicit grant / authority-native replacement remedy.
+    let mut inside_bundle = base_bundle.clone();
+    let inside_rw_id = "01ZZZINSIDERW0000000000000";
+    inside_bundle["repository_events"] = serde_json::json!([{
+        "schema_version": 7,
+        "event_id": inside_rw_id,
+        "repository_id": origin,
+        "change_id": "repository",
+        "actor": "tester",
+        "created_at": "2026-10-10T00:00:05Z",
+        "event_type": "history-rewritten",
+        "mapping": { head: "c".repeat(40) },
+        "reason": "required rewrite"
+    }]);
+    let inside_path = source.home.join("inside-required.json");
+    fs::write(&inside_path, json_file_bytes(&inside_bundle)).unwrap();
+    let refused_inside = received(&receiver, &inside_path, false).output().unwrap();
+    assert_eq!(refused_inside.status.code(), Some(18));
+    let err_in = String::from_utf8_lossy(&refused_inside.stderr);
+    assert!(
+        err_in.contains(inside_rw_id)
+            && err_in.contains(&origin)
+            && err_in.contains("missing capability [Rewrite]")
+            && err_in.contains("required by")
+            && err_in.contains("operator-policy.toml")
+            && err_in.contains("authority-native replacement"),
+        "{err_in}"
+    );
+    assert!(!receiver.root.join(".git/arc/changes").exists());
+    assert!(!receiver.root.join(".git/arc/imports").exists());
+
+    // 3. Clean scoped delivery (and repeat import) succeeds under facts + review-input.
+    received(&receiver, &path, false).assert().success();
+    received(&receiver, &path, false).assert().success();
+    assert_eq!(status(&receiver, &base_bundle)["change_id"], change_id);
 }

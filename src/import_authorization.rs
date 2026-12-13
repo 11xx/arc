@@ -322,6 +322,36 @@ pub fn policy_digest(policy: &ReplicaPolicy) -> Result<String> {
     Ok(digest(&serde_json::to_vec(policy)?))
 }
 
+/// Optional dependency-closure context used to explain whether an unauthorized
+/// incoming event is required by the selected change's history or falls outside
+/// it, and to name the bounded remedy.
+pub struct ClosureRemedyContext<'a> {
+    pub change_id: &'a str,
+    pub required_repository_event_ids: &'a BTreeSet<String>,
+}
+
+impl ClosureRemedyContext<'_> {
+    fn format_suffix(&self, scope: &str, event_id: &str) -> String {
+        let change = crate::context::shell_quote(self.change_id);
+        if scope == "repository" && !self.required_repository_event_ids.contains(event_id) {
+            format!(
+                "; outside {}'s dependency closure; remedy: re-export {} with a scoped bundle \
+                 (`arc export {change} --output <file>`) rather than broadening replica \
+                 capabilities or withdrawing published events",
+                self.change_id, self.change_id
+            )
+        } else {
+            format!(
+                "; required by {}'s dependency closure; remedy: obtain an explicit capability \
+                 grant from the authority holder in operator-policy.toml, or prepare an \
+                 authority-native replacement change with retained lineage (never withdraw or \
+                 delete published events to ship)",
+                self.change_id
+            )
+        }
+    }
+}
+
 /// The caller supplies only newly introduced events, after conflict detection.
 pub struct ImportRequest<'a> {
     pub bytes: &'a [u8],
@@ -332,6 +362,7 @@ pub struct ImportRequest<'a> {
     pub receiver_id: &'a str,
     pub receiver_project: Option<&'a str>,
     pub events: &'a [(String, Value)],
+    pub closure: Option<ClosureRemedyContext<'a>>,
 }
 pub fn plan_import(
     policy: &ReplicaPolicy,
@@ -404,8 +435,13 @@ pub fn plan_import(
             .iter()
             .find(|origin| origin.replica_id == origin_id)
             .ok_or_else(|| {
+                let remedy = request
+                    .closure
+                    .as_ref()
+                    .map(|ctx| ctx.format_suffix(scope, event_id))
+                    .unwrap_or_default();
                 refuse(format!(
-                    "project {:?}: event {event_id} has unenrolled origin {origin_id}",
+                    "project {:?}: event {event_id} has unenrolled origin {origin_id}{remedy}",
                     request.project_id
                 ))
             })?;
@@ -429,7 +465,15 @@ pub fn plan_import(
                 .copied()
                 .collect();
             if granted.is_empty() {
-                return Err(refuse(format!("event {event_id}, origin {origin_id}: missing capability {group:?}; claimed actor {}, subject {}", value["actor"], value["on_behalf_of"])));
+                let remedy = request
+                    .closure
+                    .as_ref()
+                    .map(|ctx| ctx.format_suffix(scope, event_id))
+                    .unwrap_or_default();
+                return Err(refuse(format!(
+                    "event {event_id}, origin {origin_id}: missing capability {group:?}; claimed actor {}, subject {}{remedy}",
+                    value["actor"], value["on_behalf_of"]
+                )));
             }
             for role in granted {
                 if role.privileged() {
@@ -445,7 +489,14 @@ pub fn plan_import(
                             !origin.actors.iter().any(|allowed| allowed == subject)
                         })
                     {
-                        return Err(refuse(format!("event {event_id}, origin {origin_id}, role {role:?}: forbidden privileged actor {actor:?}, subject {subject:?}")));
+                        let remedy = request
+                            .closure
+                            .as_ref()
+                            .map(|ctx| ctx.format_suffix(scope, event_id))
+                            .unwrap_or_default();
+                        return Err(refuse(format!(
+                            "event {event_id}, origin {origin_id}, role {role:?}: forbidden privileged actor {actor:?}, subject {subject:?}{remedy}"
+                        )));
                     }
                 }
                 if !authorized_roles.contains(&role) {

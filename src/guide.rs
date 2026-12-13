@@ -1423,14 +1423,30 @@ RUN A CHANGE
   already stands, and printing `retained: <ref> <commit>` for each. A
   rebase's retention refs, which no event names, are held again this way. A
   dry run creates none, and a bundle without an object list delivers
-  nothing to hold. Export omits `history-rewritten` events (and withdrawals
-  naming only omitted maps) that are strictly scoped to other changes and whose
-  revisions are uncited by the exported change or its repository events. On
-  import and `arc accept`, an incoming `history-rewritten` event contradicting
-  a locally held rewrite is skipped with a warning when unrelated to the
-  imported change; relevant or intra-bundle contradictions refuse, naming both
-  events and suggesting `arc history withdraw` for maps whose successors never
-  landed.
+  nothing to hold.
+
+  By default (`--scope change-closure`), `arc export` carries only the verified
+  transitive dependency closure of the selected change: its own events, required
+  related changes (`blocked_by` prerequisites, supersession, forge sources and
+  predecessors, candidate briefs), and only repository events referenced by that
+  closure (transitive rewrites and withdrawals including dropped outcomes and
+  parent-carry chains, candidate ancestry and reused evaluations/reads, cited
+  baselines, landings, dispatches, retained cost facts, disclosures, and matching
+  checkpoints/publication receipts). Unrelated repository events and unrelated
+  rewrites stay out of ordinary delivery. Cycles, missing dependencies, and
+  closure rewrite contradictions refuse before writing anything, naming the
+  blocking event ID and a remedy. Pass `--scope full-repository` for explicit
+  full-repository event replication beside the change; `arc replica export`
+  remains distinct for replica identity and authority exchange. `arc export
+  --json` (`arc-export/1`) reports `scope` and the deterministic read-only
+  `inventory` (`root_change_id`, `related_change_ids`, `repository_event_ids`);
+  object lists (`--objects-json`), custody sidecars (`--custody-dir`), and
+  import/acceptance preflight all consume this same dependency closure. On import
+  and `arc accept`, an incoming `history-rewritten` event contradicting a locally
+  held rewrite is skipped with a warning only when unrelated to the imported
+  closure on unauthenticated legacy import; required, unauthorized, incomplete,
+  cyclic, or intra-bundle contradictions refuse atomically before publication,
+  naming blocking events and actionable remedies.
 
   Retained forge content, and the receipt file each read ingested from one
   cites by digest and length, travel beside the bundle as an optional sidecar,
@@ -2502,8 +2518,11 @@ PREPARE A DELIVERED CHANGE
   The receiver must be paired, hold integration authority, and act as lead.
 
   Acceptance reads and digests the bundle once and uses import admission against
-  held history. It checks authority, objects, attribution, checkout identity,
-  and the delivered patchset's bound brief and resolved base before importing.
+  held history. It verifies the shared dependency closure (refusing cyclic,
+  incomplete, contradictory, or unauthorized dependencies atomically with an
+  event-specific remedy before any mutation), plus authority, objects,
+  attribution, checkout identity, and the delivered patchset's bound brief and
+  resolved base before importing.
   Admission revalidates under publication locks. If the authoritative target
   moved beyond that base, acceptance stops with explicit rebase, snapshot, and
   fresh review guidance; content replay requires the lead's own decision.
@@ -2633,9 +2652,16 @@ PAIR REPLICA STORES
   them. Unpaired receivers without enrollment retain legacy file imports.
   Each imported rewrite and each withdrawal requires its own admission
   for the rewrite role to affect resolution. Legacy file imports preserve
-  the events without granting that role. Enrolling a publisher later or
-  sending an identical held event again grants it nothing. See
-  `arc guide rewrites-evidence` for resolution and diagnostics.
+  the events without granting that role. Ordinary change delivery stays scoped
+  to its verified dependency closure (`--scope change-closure`) so unrelated
+  rewrites never enter delivery; `--scope full-repository` and `arc replica
+  export` remain explicit separate scopes. Admission stays strict and atomic
+  without partial admission: an authorization refusal names the blocking event,
+  origin, missing capability, whether the change's closure needs it, and the
+  remedy (re-export scoped when outside; explicit grant or authority-native
+  replacement when inside, never withdrawing published events to ship).
+  Enrolling a publisher later or sending an identical held event again grants
+  it nothing. See `arc guide rewrites-evidence` for resolution and diagnostics.
   Admission receipts bind each permission to its scope, recorded origin and
   full canonical event content digest. An event ID cannot transfer permission
   to another record. Conflicting event identities refuse the entire import.

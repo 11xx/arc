@@ -529,10 +529,10 @@ fn import_refuses_a_bundle_whose_adoption_drops_a_producer() {
             &original,
         ],
     );
-    let path = source.home.join("answer.json");
+    let path = source.home.join("later.json");
     source
         .arc(&source.root)
-        .args(["export", "answer", "--output", path.to_str().unwrap()])
+        .args(["export", "later", "--output", path.to_str().unwrap()])
         .assert()
         .success();
     let mut bundle: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

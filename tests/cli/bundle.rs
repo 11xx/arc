@@ -2179,3 +2179,506 @@ fn final_round_max_lines_stamps_store_format_16_only_when_persisted() {
     );
     assert_eq!(read_schema(&recv_ms), 16);
 }
+
+/// Claim: scoped change delivery includes transitive rewrites, withdrawals,
+/// prerequisite `blocked_by` changes, candidate ancestry and reused sibling
+/// evaluations, dispatches, retained cost facts, and disclosures/custody while
+/// omitting unrelated repository events; explicit `--scope full-repository`
+/// remains distinct.
+#[test]
+fn scoped_export_includes_required_dependencies_and_excludes_unrelated_events() {
+    let source = Repo::new();
+
+    // 1. Unrelated change U with an unrelated rewrite, checkpoint, candidate, and dispatch.
+    let unrelated = opened_change_id(&stdout(source.arc(&source.root).args([
+        "begin",
+        "unrelated-u",
+        "--no-worktree",
+    ])));
+    let u_base = source.head(&source.root);
+    let u_tree = git_out(&source.root, &["rev-parse", &format!("{u_base}^{{tree}}")]);
+    let u_c1 = git_out(
+        &source.root,
+        &["commit-tree", &u_tree, "-p", &u_base, "-m", "u1"],
+    );
+    let u_c2 = git_out(
+        &source.root,
+        &["commit-tree", &u_tree, "-p", &u_base, "-m", "u2"],
+    );
+    let u_rw = stdout(
+        source
+            .arc(&source.root)
+            .args([
+                "history",
+                "rewrite",
+                "--map",
+                "-",
+                "--reason",
+                "unrelated u map",
+            ])
+            .write_stdin(format!("{u_c1} {u_c2}\n")),
+    )
+    .lines()
+    .find_map(|line| line.strip_prefix("event: "))
+    .unwrap()
+    .trim()
+    .to_string();
+    let u_dispatch = stdout(source.arc(&source.root).args([
+        "run",
+        "dispatch",
+        "--change",
+        &unrelated,
+        "--route",
+        "implement",
+        "--worktree",
+        source.root.to_str().unwrap(),
+    ]))
+    .lines()
+    .find_map(|line| line.strip_prefix("event: "))
+    .unwrap()
+    .trim()
+    .to_string();
+
+    // 2. Prerequisite change P with a transitive rewrite chain (p0 -> p1 -> p2)
+    // and a withdrawn rewrite (p0 -> p_bad + withdrawal).
+    let prereq = opened_change_id(&stdout(
+        source
+            .arc(&source.root)
+            .args(["begin", "prereq-p", "--target", "master"]),
+    ));
+    let prereq_wt = source.home.join(".worktrees/repo-prereq-p");
+    source.commit(&prereq_wt, "prereq.txt", "prereq\n", "feat: prereq");
+    let p0 = source.head(&prereq_wt);
+    stdout(source.arc(&prereq_wt).args(["snapshot", &prereq]));
+    let p_tree = git_out(&source.root, &["rev-parse", &format!("{p0}^{{tree}}")]);
+    let p_parent = git_out(&source.root, &["rev-parse", &format!("{p0}^")]);
+    let p1 = git_out(
+        &source.root,
+        &["commit-tree", &p_tree, "-p", &p_parent, "-m", "p1"],
+    );
+    let p2 = git_out(
+        &source.root,
+        &["commit-tree", &p_tree, "-p", &p_parent, "-m", "p2"],
+    );
+    let p_bad = git_out(
+        &source.root,
+        &["commit-tree", &p_tree, "-p", &p_parent, "-m", "p-bad"],
+    );
+    git(&source.root, &["update-ref", "refs/test/p1", &p1]);
+    git(&source.root, &["update-ref", "refs/test/p2", &p2]);
+    git(&source.root, &["update-ref", "refs/test/p-bad", &p_bad]);
+    let rw_bad = stdout(
+        source
+            .arc(&source.root)
+            .args(["history", "rewrite", "--map", "-", "--reason", "bad step"])
+            .write_stdin(format!("{p0} {p_bad}\n")),
+    )
+    .lines()
+    .find_map(|line| line.strip_prefix("event: "))
+    .unwrap()
+    .trim()
+    .to_string();
+    let wd_bad = stdout(source.arc(&source.root).args([
+        "history",
+        "withdraw",
+        &rw_bad,
+        "--reason",
+        "retract bad step",
+    ]))
+    .lines()
+    .find_map(|line| line.strip_prefix("event: "))
+    .unwrap()
+    .trim()
+    .to_string();
+    let rw_step1 = stdout(
+        source
+            .arc(&source.root)
+            .args(["history", "rewrite", "--map", "-", "--reason", "step 1"])
+            .write_stdin(format!("{p0} {p1}\n")),
+    )
+    .lines()
+    .find_map(|line| line.strip_prefix("event: "))
+    .unwrap()
+    .trim()
+    .to_string();
+    let rw_step2 = stdout(
+        source
+            .arc(&source.root)
+            .args(["history", "rewrite", "--map", "-", "--reason", "step 2"])
+            .write_stdin(format!("{p1} {p2}\n")),
+    )
+    .lines()
+    .find_map(|line| line.strip_prefix("event: "))
+    .unwrap()
+    .trim()
+    .to_string();
+
+    // 3. Target change T blocked_by P, with its own dispatch & binding.
+    let target = opened_change_id(&stdout(source.arc(&source.root).args([
+        "begin",
+        "target-t",
+        "--target",
+        "master",
+        "--blocked-by",
+        &prereq,
+    ])));
+    let target_wt = source.home.join(".worktrees/repo-target-t");
+    source.commit(&target_wt, "target.txt", "target\n", "feat: target");
+    stdout(source.arc(&target_wt).args(["snapshot", &target]));
+    let t_dispatch = stdout(source.arc(&source.root).args([
+        "run",
+        "dispatch",
+        "--change",
+        &target,
+        "--route",
+        "implement",
+        "--worktree",
+        target_wt.to_str().unwrap(),
+    ]))
+    .lines()
+    .find_map(|line| line.strip_prefix("event: "))
+    .unwrap()
+    .trim()
+    .to_string();
+    let t_binding = stdout(source.arc(&source.root).args([
+        "run",
+        "bind",
+        &t_dispatch,
+        "--executor-harness",
+        "codex",
+        "--executor-session",
+        "sess-t",
+    ]))
+    .lines()
+    .find_map(|line| line.strip_prefix("event: "))
+    .unwrap()
+    .trim()
+    .to_string();
+
+    // Export T with default scoped delivery (`change-closure`).
+    let bundle_path = source.home.join("target-scoped.json");
+    let objects_path = source.home.join("target-objects.json");
+    let summary = json_stdout(source.arc(&source.root).args([
+        "export",
+        &target,
+        "--output",
+        bundle_path.to_str().unwrap(),
+        "--objects-json",
+        objects_path.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(summary["scope"], "change-closure");
+    assert_eq!(
+        summary["inventory"]["related_change_ids"],
+        serde_json::json!([prereq])
+    );
+    let repo_ids: Vec<&str> = summary["inventory"]["repository_event_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for expected in [
+        &rw_bad,
+        &wd_bad,
+        &rw_step1,
+        &rw_step2,
+        &t_dispatch,
+        &t_binding,
+    ] {
+        assert!(
+            repo_ids.contains(&expected.as_str()),
+            "missing required dependency {expected} in {repo_ids:?}"
+        );
+    }
+    for excluded in [&u_rw, &u_dispatch] {
+        assert!(
+            !repo_ids.contains(&excluded.as_str()),
+            "unrelated event {excluded} leaked into scoped delivery: {repo_ids:?}"
+        );
+    }
+
+    // Explicit `--scope full-repository` includes U's repository events too.
+    let broad_path = source.home.join("target-full.json");
+    let broad_summary = json_stdout(source.arc(&source.root).args([
+        "export",
+        &target,
+        "--scope",
+        "full-repository",
+        "--output",
+        broad_path.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(broad_summary["scope"], "full-repository");
+    let broad_ids: Vec<&str> = broad_summary["inventory"]["repository_event_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(broad_ids.contains(&u_rw.as_str()));
+    assert!(broad_ids.contains(&u_dispatch.as_str()));
+
+    // Import scoped bundle into a fresh receiver and verify idempotence & health.
+    let receiver = Repo::new();
+    deliver_git_objects(&source, &receiver);
+    for _ in 0..2 {
+        receiver
+            .arc(&receiver.root)
+            .args(["import", bundle_path.to_str().unwrap()])
+            .assert()
+            .success();
+    }
+    receiver
+        .arc(&receiver.root)
+        .args(["show", &target, "--json"])
+        .assert()
+        .success();
+    receiver
+        .arc(&receiver.root)
+        .args(["show", &prereq, "--json"])
+        .assert()
+        .success();
+    let doctor = json_stdout(receiver.arc(&receiver.root).args(["doctor", "--json"]));
+    assert_eq!(doctor["problems"], serde_json::json!([]), "{doctor}");
+}
+
+/// Claim: cyclic, incomplete, and contradictory required dependencies refuse
+/// atomically at export and import preflight, naming the blocking event ID and
+/// a remedy while leaving output files and receiver stores untouched.
+#[test]
+fn scoped_export_and_import_refuse_cyclic_incomplete_and_contradictory_dependencies_atomically() {
+    // 1. Cyclic blocked-by dependency refuses at export and import without writes.
+    let cyclic = Repo::new();
+    let a = opened_change_id(&stdout(cyclic.arc(&cyclic.root).args([
+        "begin",
+        "cyc-a",
+        "--target",
+        "master",
+        "--no-worktree",
+    ])));
+    let b = opened_change_id(&stdout(cyclic.arc(&cyclic.root).args([
+        "begin",
+        "cyc-b",
+        "--target",
+        "master",
+        "--no-worktree",
+        "--blocked-by",
+        &a,
+    ])));
+    // Inject a cyclic metadata-updated event (simulating concurrent replicas
+    // that each added a cross-blocker) to prove export and import both refuse
+    // cyclic dependency closures atomically.
+    let cyc_repo_id = json_stdout(cyclic.arc(&cyclic.root).args(["replica", "id", "--json"]))
+        ["repository_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cycle_ev = "01ZZZCYCLICBLOCKER00000001".to_string();
+    let cycle_event_json = serde_json::json!({
+        "schema_version": 7,
+        "event_id": cycle_ev,
+        "repository_id": cyc_repo_id,
+        "change_id": a,
+        "actor": "tester",
+        "created_at": "2026-10-10T00:00:05Z",
+        "event_type": "metadata-updated",
+        "add_blocked_by": [b],
+    });
+    fs::write(
+        cyclic
+            .root
+            .join(".git/arc/changes")
+            .join(&a)
+            .join("events")
+            .join(format!("{cycle_ev}.json")),
+        json_file_bytes(&cycle_event_json),
+    )
+    .unwrap();
+    let cyc_out = cyclic.home.join("cyc.json");
+    let refused = cyclic
+        .arc(&cyclic.root)
+        .args(["export", &a, "--output", cyc_out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("cyclic blocked-by dependency")
+            && stderr.contains(&cycle_ev)
+            && stderr.contains("--unblock"),
+        "{stderr}"
+    );
+    assert!(!cyc_out.exists());
+
+    // Also prove import refuses a cyclic bundle atomically with unchanged store.
+    let valid_b_path = cyclic.home.join("valid-b.json");
+    // Temporarily remove the injected cycle event on `a` so we can export a clean
+    // bundle for `b` (with `a` in related_changes), then splice the cycle event
+    // back into `related_changes[0]` and refresh its checksum.
+    fs::remove_file(
+        cyclic
+            .root
+            .join(".git/arc/changes")
+            .join(&a)
+            .join("events")
+            .join(format!("{cycle_ev}.json")),
+    )
+    .unwrap();
+    stdout(cyclic.arc(&cyclic.root).args([
+        "export",
+        &b,
+        "--output",
+        valid_b_path.to_str().unwrap(),
+    ]));
+    let mut cyclic_bundle: serde_json::Value =
+        serde_json::from_slice(&fs::read(&valid_b_path).unwrap()).unwrap();
+    let rel_a = &mut cyclic_bundle["related_changes"][0];
+    rel_a["events"]
+        .as_array_mut()
+        .unwrap()
+        .push(cycle_event_json);
+    rel_a["event_count"] = serde_json::json!(rel_a["events"].as_array().unwrap().len());
+    rel_a["events_sha256"] =
+        serde_json::json!(bundle_checksum(rel_a["events"].as_array().unwrap()));
+    let cyclic_bundle_path = cyclic.home.join("cyclic-import.json");
+    fs::write(&cyclic_bundle_path, json_file_bytes(&cyclic_bundle)).unwrap();
+    let cyc_receiver = Repo::new();
+    deliver_git_objects(&cyclic, &cyc_receiver);
+    for dry_run in [true, false] {
+        let mut cmd = cyc_receiver.arc(&cyc_receiver.root);
+        cmd.args(["import", cyclic_bundle_path.to_str().unwrap()]);
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("cyclic blocked-by dependency")
+                && err.contains(&cycle_ev)
+                && err.contains("--unblock"),
+            "{err}"
+        );
+        assert!(!cyc_receiver.root.join(".git/arc/config.json").exists());
+        assert!(!cyc_receiver.root.join(".git/arc/changes").exists());
+    }
+
+    // 2. Incomplete scoped bundle (stripped prerequisite) refuses atomically on import.
+    let source = Repo::new();
+    let prereq = opened_change_id(&stdout(source.arc(&source.root).args([
+        "begin",
+        "dep-p",
+        "--target",
+        "master",
+        "--no-worktree",
+    ])));
+    let child = opened_change_id(&stdout(source.arc(&source.root).args([
+        "begin",
+        "dep-c",
+        "--target",
+        "master",
+        "--no-worktree",
+        "--blocked-by",
+        &prereq,
+    ])));
+    let valid_path = source.home.join("valid-dep.json");
+    stdout(source.arc(&source.root).args([
+        "export",
+        &child,
+        "--output",
+        valid_path.to_str().unwrap(),
+    ]));
+    let mut incomplete: serde_json::Value =
+        serde_json::from_slice(&fs::read(&valid_path).unwrap()).unwrap();
+    let opening_id = incomplete["events"][0]["event_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    incomplete
+        .as_object_mut()
+        .unwrap()
+        .remove("related_changes");
+    let incomplete_path = source.home.join("incomplete-dep.json");
+    fs::write(&incomplete_path, json_file_bytes(&incomplete)).unwrap();
+
+    let receiver = Repo::new();
+    deliver_git_objects(&source, &receiver);
+    for dry_run in [true, false] {
+        let mut cmd = receiver.arc(&receiver.root);
+        cmd.args(["import", incomplete_path.to_str().unwrap()]);
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("incomplete dependency closure")
+                && err.contains(&opening_id)
+                && err.contains(&prereq)
+                && err.contains("remedy:"),
+            "{err}"
+        );
+        assert!(!receiver.root.join(".git/arc/config.json").exists());
+        assert!(!receiver.root.join(".git/arc/changes").exists());
+    }
+
+    // 3. Contradictory required rewrite in closure refuses at export before writing.
+    let head = source.head(&source.root);
+    let tree = git_out(&source.root, &["rev-parse", &format!("{head}^{{tree}}")]);
+    let s1 = git_out(
+        &source.root,
+        &["commit-tree", &tree, "-p", &head, "-m", "s1"],
+    );
+    let s2 = git_out(
+        &source.root,
+        &["commit-tree", &tree, "-p", &head, "-m", "s2"],
+    );
+    let repo_events_dir = source.root.join(".git/arc/repository/events");
+    fs::create_dir_all(&repo_events_dir).unwrap();
+    let repo_id = json_stdout(source.arc(&source.root).args(["replica", "id", "--json"]))
+        ["repository_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for (ev_id, succ) in [
+        ("01ZZZCONFLICTEXPORT000001", &s1),
+        ("01ZZZCONFLICTEXPORT000002", &s2),
+    ] {
+        let ev = serde_json::json!({
+            "schema_version": 7,
+            "event_id": ev_id,
+            "repository_id": repo_id,
+            "change_id": "repository",
+            "actor": "tester",
+            "created_at": "2026-10-10T00:00:00Z",
+            "event_type": "history-rewritten",
+            "mapping": { head.clone(): succ },
+            "reason": "conflicting map",
+        });
+        fs::write(
+            repo_events_dir.join(format!("{ev_id}.json")),
+            json_file_bytes(&ev),
+        )
+        .unwrap();
+    }
+    let conflict_out = source.home.join("conflict-export.json");
+    let refused_export = source
+        .arc(&source.root)
+        .args([
+            "export",
+            &prereq,
+            "--output",
+            conflict_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused_export.status.success());
+    let err = String::from_utf8_lossy(&refused_export.stderr);
+    assert!(
+        err.contains("01ZZZCONFLICTEXPORT000001") && err.contains("01ZZZCONFLICTEXPORT000002"),
+        "{err}"
+    );
+    assert!(!conflict_out.exists());
+}

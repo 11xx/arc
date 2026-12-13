@@ -42,6 +42,9 @@ paths = [
   "src/import_authorization.rs",
   "src/session_store.rs",
   "src/bundle.rs",
+  # Shared read-only dependency-closure planner for scoped delivery export,
+  # object/custody transfer, and import/acceptance authorization preflight.
+  "src/delivery_closure.rs",
   "src/rewrite.rs",
   # Verdict, gate, and check logic: a broken gate reports green.
   "src/policy.rs",

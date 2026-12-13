@@ -335,6 +335,7 @@ fn plan_acceptance(
                 }
             }
             events.sort_by(|a, b| a.event_id.cmp(&b.event_id));
+            crate::delivery_closure::analyze_bundle(&ctx.cwd, Some(&store), &bundle)?;
             let planned_repo = bundle_io::plan_repository_events(&ctx.cwd, Some(&store), &bundle)?;
             let mut repository = store.load_repository_events()?;
             let incoming_repo_ids: BTreeSet<String> = planned_repo.keys().cloned().collect();

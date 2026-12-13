@@ -9,6 +9,7 @@ pub fn export_bundle(
     since: Option<&str>,
     objects_json: Option<&str>,
     custody_dir: Option<&str>,
+    scope: crate::delivery_closure::DeliveryScope,
     json: bool,
 ) -> Result<()> {
     anyhow::ensure!(
@@ -25,22 +26,15 @@ pub fn export_bundle(
         files.push(("--objects-json", Path::new(path)));
     }
     bundle_output::check_destinations(&files, custody_dir.map(Path::new))?;
-    let mut bundle = Bundle::export(&store, &ctx.cwd, &change_id, since)?;
+    let closure = crate::delivery_closure::plan_export(&store, &ctx.cwd, &change_id, since, scope)?;
+    let mut bundle = Bundle::from_export_closure(&store, &ctx.cwd, &closure)?;
     // The sidecar is staged first because the bundle binds its manifest
     // digest. Nothing is published until every artifact is finished, and the
     // sidecar is published first: a failed export leaves each destination as
     // it was.
     let staged = custody_dir
         .map(|dir| {
-            let events = bundle
-                .events
-                .iter()
-                .chain(&bundle.repository_events)
-                .map(crate::bundle::parse_typed_event)
-                .collect::<Result<Vec<_>>>()?;
-            let mut events: Vec<_> = events.into_iter().flatten().collect();
-            events.extend(bundle.related_events()?);
-            let wanted = crate::custody::referenced(events.iter().map(|e| &e.payload));
+            let wanted = crate::delivery_closure::closure_custody(&closure)?;
             crate::custody::export_sidecar(
                 &crate::custody::Custody::at(&store.root),
                 &change_id,
@@ -137,6 +131,8 @@ pub fn export_bundle(
             serde_json::json!({
                 "schema": "arc-export/1",
                 "change_id": change_id,
+                "scope": scope.as_str(),
+                "inventory": closure.inventory,
                 "events": bundle.event_count,
                 "prefix": bundle.since,
                 "sha256": bundle.events_sha256,
@@ -175,27 +171,7 @@ pub(super) fn load_custody_sidecar(
 fn referenced_content(
     validated: &ValidatedBundle,
 ) -> std::collections::BTreeSet<crate::custody::Content> {
-    // Repository events were judged well-formed when the bundle parsed.
-    let mut repository: Vec<_> = validated
-        .bundle
-        .repository_events
-        .iter()
-        .filter_map(|value| crate::bundle::parse_typed_event(value).ok().flatten())
-        .collect();
-    repository.extend(
-        validated
-            .bundle
-            .related_events()
-            .expect("validated related histories"),
-    );
-    crate::custody::referenced(
-        validated
-            .events
-            .iter()
-            .filter_map(|event| event.typed.as_ref())
-            .chain(&repository)
-            .map(|event| &event.payload),
-    )
+    crate::delivery_closure::bundle_custody(validated)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -308,6 +284,7 @@ pub(super) fn import_validated_guarded(
         let mut primary = validated.bundle.clone();
         primary.related_changes.clear();
         primary.custody = None;
+        primary.delivery_scope = None;
         member.bundle.related_changes.push(primary);
         let (preflight, output) = crate::operation_output::capture(|| {
             import_events(
@@ -678,6 +655,11 @@ fn import_events(
         println!("aborted: no events or refs written");
         return Ok(crate::model::OperationResult::unpublished(1));
     }
+    // Verify the delivery's dependency closure before authorization or
+    // publication so cyclic or incomplete dependencies refuse atomically with
+    // an event-specific remedy.
+    let closure =
+        crate::delivery_closure::analyze_bundle(&ctx.cwd, local_store.as_ref(), validated)?;
     let repository = plan_repository_events(&ctx.cwd, local_store.as_ref(), validated)?;
     let initial_authorization = authorize_import(
         ctx,
@@ -687,6 +669,7 @@ fn import_events(
         validated,
         &preflight.new_events,
         &repository,
+        &closure,
         publisher,
         received_sha256,
     )?;
@@ -896,6 +879,8 @@ fn import_events(
     if let Some(guard) = before_publish {
         guard()?;
     }
+    let locked_closure =
+        crate::delivery_closure::analyze_bundle(&ctx.cwd, Some(&store), validated)?;
     let authorization = authorize_import(
         ctx,
         &current_policy.replica,
@@ -904,6 +889,7 @@ fn import_events(
         validated,
         &plan.new_events,
         &incoming,
+        &locked_closure,
         publisher,
         received_sha256,
     )?;
@@ -1073,6 +1059,7 @@ fn authorize_import(
     validated: &ValidatedBundle,
     new_events: &[String],
     repository: &BTreeMap<String, Vec<u8>>,
+    closure: &crate::delivery_closure::BundleClosureAnalysis,
     publisher: Option<&str>,
     received_sha256: Option<&str>,
 ) -> Result<Option<crate::import_authorization::ImportAuthorization>> {
@@ -1105,6 +1092,10 @@ fn authorize_import(
                 .as_ref()
                 .and_then(|replica| replica.project_id.as_deref()),
             events: &events,
+            closure: Some(crate::import_authorization::ClosureRemedyContext {
+                change_id: &closure.root_change_id,
+                required_repository_event_ids: &closure.required_repository_event_ids,
+            }),
         },
     )?;
     if let Some(replica) = replica
@@ -1680,62 +1671,13 @@ fn skip_unrelated_conflicting_rewrites(
         return Ok(None);
     }
 
-    // Gather every change ID, branch (including target and staging branches),
-    // and commit revision relevant to this bundle.
-    let mut bundle_changes = BTreeSet::from([validated.bundle.change_id.clone()]);
-    let mut bundle_branches = BTreeSet::new();
-    let mut cited_revisions = BTreeSet::new();
-    let collect_branches = |value: &serde_json::Value, out: &mut BTreeSet<String>| {
-        for key in ["branch", "target_branch", "staging_branch"] {
-            if let Some(branch) = value.get(key).and_then(serde_json::Value::as_str) {
-                let normalized = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-                if !normalized.is_empty() {
-                    out.insert(normalized.to_string());
-                }
-            }
-        }
-    };
-    for event in &validated.events {
-        crate::bundle::collect_cited_revisions(&event.value, &mut cited_revisions);
-        collect_branches(&event.value, &mut bundle_branches);
-    }
-    let held_change_ids: BTreeSet<String> = match store {
-        Some(store) => store.list_change_ids()?.into_iter().collect(),
-        None => BTreeSet::new(),
-    };
-    if let Some(store) = store {
-        if held_change_ids.contains(&validated.bundle.change_id) {
-            for (_, value) in store.raw_events(&validated.bundle.change_id)? {
-                crate::bundle::collect_cited_revisions(&value, &mut cited_revisions);
-                collect_branches(&value, &mut bundle_branches);
-            }
-        }
-    }
-    for related in &validated.bundle.related_changes {
-        bundle_changes.insert(related.change_id.clone());
-        for value in &related.events {
-            crate::bundle::collect_cited_revisions(value, &mut cited_revisions);
-            collect_branches(value, &mut bundle_branches);
-        }
-        if let Some(store) = store {
-            if held_change_ids.contains(&related.change_id) {
-                for (_, value) in store.raw_events(&related.change_id)? {
-                    crate::bundle::collect_cited_revisions(&value, &mut cited_revisions);
-                    collect_branches(&value, &mut bundle_branches);
-                }
-            }
-        }
-    }
-    for value in &validated.bundle.repository_events {
-        let kind = value.get("event_type").and_then(serde_json::Value::as_str);
-        if !matches!(
-            kind,
-            Some("history-rewritten" | "history-rewrite-withdrawn")
-        ) {
-            crate::bundle::collect_cited_revisions(value, &mut cited_revisions);
-            collect_branches(value, &mut bundle_branches);
-        }
-    }
+    // Reuse the shared read-only dependency closure analysis to identify every
+    // change, branch, target branch, and revision relevant to this bundle.
+    let analysis = crate::delivery_closure::analyze_bundle(cwd, store, validated)?;
+    let bundle_changes = &analysis.required_change_ids;
+    let mut bundle_branches = analysis.closure_branches.clone();
+    bundle_branches.extend(analysis.closure_target_branches.iter().cloned());
+    let cited_revisions = &analysis.cited_revisions;
 
     // Build the relevance graph across ALL active rewrites (both locally held
     // and novel incoming) so a chain through locally held mappings from a

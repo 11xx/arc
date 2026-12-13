@@ -580,6 +580,7 @@ pub fn import(
                 receiver_id: &store.repository_id,
                 receiver_project: before.as_ref().map(|state| state.project_id.as_str()),
                 events: &admission_events,
+                closure: None,
             },
         )
     };

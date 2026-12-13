@@ -22,6 +22,7 @@ mod coordinate;
 mod correspondence;
 mod custody;
 mod declarations;
+mod delivery_closure;
 mod exclusive;
 mod explain;
 mod extent;
@@ -310,6 +311,22 @@ impl ExecutorRoleArg {
         match self {
             ExecutorRoleArg::Implementer => "implementer",
             ExecutorRoleArg::Reviewer => "reviewer",
+        }
+    }
+}
+
+/// CLI spelling of delivery export scope (`arc export --scope`).
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum ExportScopeArg {
+    ChangeClosure,
+    FullRepository,
+}
+
+impl From<ExportScopeArg> for delivery_closure::DeliveryScope {
+    fn from(value: ExportScopeArg) -> Self {
+        match value {
+            ExportScopeArg::ChangeClosure => delivery_closure::DeliveryScope::ChangeClosure,
+            ExportScopeArg::FullRepository => delivery_closure::DeliveryScope::FullRepository,
         }
     }
 }
@@ -1660,6 +1677,19 @@ enum Cmd {
     },
     /// Export one change as a deterministic, versioned JSON bundle.
     ///
+    /// By default (`--scope change-closure`), exports the verified transitive
+    /// dependency closure of the selected change: its own events, required
+    /// related changes (active prerequisites, supersession, forge sources and
+    /// predecessors, candidate briefs), and only repository events referenced by
+    /// that closure (transitive rewrites and withdrawals, candidate ancestry and
+    /// reused evaluations/reads, baselines, landings, dispatches, retained cost
+    /// facts, and disclosures). Unrelated repository events and unrelated
+    /// rewrites stay out of ordinary delivery; cyclic, incomplete, or
+    /// contradictory dependencies refuse before anything is written. Pass
+    /// `--scope full-repository` for explicit full-repository event transport
+    /// beside the change; `arc replica export` remains the distinct command for
+    /// replica pairing and authority exchange.
+    ///
     /// History checksums hash compact JSON with recursively sorted object keys and a
     /// newline after each event, independent of stored field order. Exporter/project
     /// metadata is distinct from the preserved event origins. Includes a role-labelled Git
@@ -1694,12 +1724,17 @@ enum Cmd {
         #[arg(long)]
         output: String,
         /// Export only the events after this history checksum, which the
-        /// receiving store must already hold. Repository events travel in
-        /// every bundle, even when the change suffix is empty. An import that
-        /// changes this exact prefix requires a full export. Exports stop
-        /// below the oldest unresolved provisional reservation
+        /// receiving store must already hold. Repository events in the closure
+        /// travel in every bundle, even when the change suffix is empty. An
+        /// import that changes this exact prefix requires a full export.
+        /// Exports stop below the oldest unresolved provisional reservation
         #[arg(long, value_name = "SHA256")]
         since: Option<String>,
+        /// Delivery scope: `change-closure` (default verified dependency
+        /// closure) or `full-repository` (explicit full repository event
+        /// replication)
+        #[arg(long, value_enum, default_value_t = ExportScopeArg::ChangeClosure)]
+        scope: ExportScopeArg,
         /// Write an `arc-bundle-objects/1` JSON envelope with `schema` and
         /// `objects` fields for a transport
         #[arg(long, value_name = "FILE")]
@@ -1715,9 +1750,14 @@ enum Cmd {
     /// Import arc-bundle/6 or /5 into this repository's local store.
     ///
     /// Imported events retain their origin IDs, including IDs below a previously observed
-    /// cursor; subsequent local IDs follow the held floor. Received-byte digest, object
-    /// availability, and publishing authorization are checked before publication; either
-    /// refusal writes nothing. Unless --provenance-only is selected, every listed Git
+    /// cursor; subsequent local IDs follow the held floor. Received-byte digest,
+    /// dependency-closure completeness and acyclicity, object availability, and publishing
+    /// authorization are checked before publication; any refusal writes nothing. An
+    /// authorization refusal names the blocking event, its origin and missing capability,
+    /// whether it is required by or outside the change's dependency closure, and a bounded
+    /// remedy (re-export with a scoped bundle when outside; obtain an explicit grant or an
+    /// authority-native replacement when inside). Unless --provenance-only is selected,
+    /// every listed Git
     /// object must exist locally before any events or refs are written. Availability checks
     /// never fetch from a promisor remote. Bundles without an objects field retain advisory
     /// commit checks. Received source/tested/report heads that are held must be raw commits
@@ -8361,6 +8401,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             change,
             output,
             since,
+            scope,
             objects_json,
             custody_dir,
             json,
@@ -8372,6 +8413,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 since.as_deref(),
                 objects_json.as_deref(),
                 custody_dir.as_deref(),
+                scope.into(),
                 json,
             )?;
             Ok(0)
