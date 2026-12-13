@@ -4641,3 +4641,638 @@ exec '{real_git}' "$@"
     assert_eq!(read_arc_ledger_bytes(&repo), ledger_before);
     assert_eq!(history_rewrite_count(&repo), 0);
 }
+
+/// Separate original and repair phases (separate implementers and separate
+/// leads) scope `Implemented-by` and `Orchestrated-by` strictly to their own
+/// commits:
+/// - `arc check` advice, `arc integrate --dry-run --json`, and `arc integrate`
+///   agree line-for-line and commit-for-commit;
+/// - a repair contributor is never credited on earlier commits they did not
+///   author, and an original contributor is never credited on repair commits;
+/// - a later lead is never credited on earlier commits they did not coordinate,
+///   and the earlier lead is never credited on repair commits under the later
+///   lead;
+/// - the advisory omits any blanket `--from ... --append ...` rewrite.
+#[test]
+fn multi_phase_credit_scopes_to_each_phase_and_advice_matches_stamping() {
+    let repo = Repo::new();
+    repo.declare_gates_locally("[gates.smoke]\ncommand = \"true\"\n");
+
+    let (change, wt) = open(&repo, "scoped-phases");
+    stdout(repo.arc(&wt).args([
+        "roles",
+        &change,
+        "--planned-by",
+        "claude:opus#high",
+        "--orchestrated-by",
+        "claude:opus#high",
+    ]));
+
+    // Phase 1: original implementer commits two commits, snapshotted in ps-01.
+    commit_file(&wt, "orig1.txt", "feat: original part 1");
+    let orig1 = repo.head(&wt);
+    commit_file(&wt, "orig2.txt", "feat: original part 2");
+    let orig2 = repo.head(&wt);
+    stdout(
+        repo.arc(&wt)
+            .args(["snapshot", &change, "--contributors", "claude:sonnet#high"]),
+    );
+
+    // Phase 2: later Codex lead takes over for repairs, repair implementer Sol
+    // adds a repair commit, snapshotted in ps-02.
+    stdout(
+        repo.arc(&wt)
+            .args(["roles", &change, "--orchestrated-by", "codex:lead#high"]),
+    );
+    commit_file(&wt, "repair.txt", "fix: repair under codex lead");
+    let repair = repo.head(&wt);
+    stdout(repo.arc(&wt).args([
+        "snapshot",
+        &change,
+        "--contributors",
+        "codex:gpt-6.1-sol#xhigh",
+    ]));
+
+    repo.arc(&wt)
+        .args(["verify", &change, "--all"])
+        .assert()
+        .success();
+    repo.arc(&wt)
+        .args([
+            "review",
+            &change,
+            "--verdict",
+            "approved",
+            "--model",
+            "reviewer#high",
+        ])
+        .env("ARC_ACTOR", "reviewer")
+        .env("ARC_HARNESS", "claude")
+        .assert()
+        .success();
+
+    // `arc check` advisory scopes every line to its own commits and omits a
+    // blanket `--from ... --append ...` remedy.
+    let check = json_stdout(repo.arc(&wt).args(["check", &change, "--json"]));
+    let detail = advisory(&check, "missing-contribution-trailers")
+        .unwrap_or_else(|| panic!("expected missing-contribution-trailers advisory: {check}"));
+    assert!(
+        detail.contains(&format!(
+            "Implemented-by: claude:sonnet#high (missing on {orig1}, {orig2})"
+        )),
+        "original implementer must scope only to original commits: {detail}"
+    );
+    assert!(
+        detail.contains(&format!(
+            "Implemented-by: codex:gpt-6.1-sol#xhigh (missing on {repair})"
+        )),
+        "repair implementer must scope only to repair commit: {detail}"
+    );
+    assert!(
+        detail.contains(&format!(
+            "Orchestrated-by: claude:opus#high (missing on {orig1}, {orig2})"
+        )),
+        "original orchestrator must scope only to original commits: {detail}"
+    );
+    assert!(
+        detail.contains(&format!(
+            "Orchestrated-by: codex:lead#high (missing on {repair})"
+        )),
+        "later orchestrator must scope only to repair commit: {detail}"
+    );
+    assert!(
+        detail.contains(&format!(
+            "Planned-by: claude:opus#high (missing on {orig1}, {orig2}, {repair})"
+        )),
+        "original planner applies across change commits: {detail}"
+    );
+    assert!(
+        detail.contains(&format!(
+            "Reviewed-by: claude:reviewer#high (missing on {orig1}, {orig2}, {repair})"
+        )),
+        "qualifying pre-integration approval applies across change commits: {detail}"
+    );
+    assert!(detail.contains("arc rewrite trailers --sync"), "{detail}");
+    assert!(
+        !detail.contains("--from") && !detail.contains("--append"),
+        "mixed-phase advisory must never suggest a blanket --from/--append: {detail}"
+    );
+
+    // Dry-run JSON agrees with check advice on the exact set of stamped lines
+    // and commits.
+    let plan =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["integrate", &change, "--dry-run", "--json"]),
+        );
+    assert_eq!(plan["auto_trailers"]["target"], "fast-forward", "{plan}");
+    assert_eq!(
+        plan["auto_trailers"]["commits"],
+        serde_json::json!([orig1, orig2, repair])
+    );
+    assert_eq!(
+        plan["auto_trailers"]["trailers"],
+        serde_json::json!([
+            "Planned-by: claude:opus#high",
+            "Implemented-by: claude:sonnet#high",
+            "Implemented-by: codex:gpt-6.1-sol#xhigh",
+            "Reviewed-by: claude:reviewer#high",
+            "Orchestrated-by: claude:opus#high",
+            "Orchestrated-by: codex:lead#high",
+        ])
+    );
+
+    // Real integration stamps each commit with only its own phase's trailers.
+    repo.arc(&repo.root)
+        .args(["integrate", &change, "--no-cleanup"])
+        .assert()
+        .success();
+    let orig1_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master~2"]);
+    let orig2_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master~1"]);
+    let repair_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master"]);
+
+    for (label, msg) in [("orig1", &orig1_msg), ("orig2", &orig2_msg)] {
+        assert!(
+            msg.contains("Planned-by: claude:opus#high")
+                && msg.contains("Implemented-by: claude:sonnet#high")
+                && msg.contains("Reviewed-by: claude:reviewer#high")
+                && msg.contains("Orchestrated-by: claude:opus#high"),
+            "{label} missing expected phase-1 trailers:\n{msg}"
+        );
+        assert!(
+            !msg.contains("codex:gpt-6.1-sol#xhigh") && !msg.contains("codex:lead#high"),
+            "{label} must not inherit phase-2 repair or later-lead trailers:\n{msg}"
+        );
+        check_clean_trailers(&repo, &repo.root, msg);
+    }
+    assert!(
+        repair_msg.contains("Planned-by: claude:opus#high")
+            && repair_msg.contains("Implemented-by: codex:gpt-6.1-sol#xhigh")
+            && repair_msg.contains("Reviewed-by: claude:reviewer#high")
+            && repair_msg.contains("Orchestrated-by: codex:lead#high"),
+        "repair commit missing expected phase-2 trailers:\n{repair_msg}"
+    );
+    assert!(
+        !repair_msg.contains("claude:sonnet#high")
+            && !repair_msg.contains("Orchestrated-by: claude:opus#high"),
+        "repair commit must not inherit phase-1 implementer or earlier orchestrator:\n{repair_msg}"
+    );
+    check_clean_trailers(&repo, &repo.root, &repair_msg);
+
+    // Pre-tagged commits preserved across a rebase (single live patchset) keep
+    // their per-commit phase trailers without cross-phase contamination.
+    let (rebased, rebased_wt) = open(&repo, "rebased-phases");
+    stdout(repo.arc(&rebased_wt).args([
+        "roles",
+        &rebased,
+        "--planned-by",
+        "claude:opus#high",
+        "--orchestrated-by",
+        "claude:opus#high",
+    ]));
+    commit_file(
+        &rebased_wt,
+        "a.txt",
+        "feat: phase 1 work\n\nImplemented-by: claude:sonnet#high\nOrchestrated-by: claude:opus#high",
+    );
+    stdout(repo.arc(&rebased_wt).args([
+        "snapshot",
+        &rebased,
+        "--contributors",
+        "claude:sonnet#high",
+    ]));
+    stdout(
+        repo.arc(&rebased_wt)
+            .args(["roles", &rebased, "--orchestrated-by", "codex:lead#high"]),
+    );
+    commit_file(
+        &rebased_wt,
+        "b.txt",
+        "fix: phase 2 repair\n\nImplemented-by: codex:gpt-6.1-sol#xhigh\nOrchestrated-by: codex:lead#high",
+    );
+    stdout(repo.arc(&rebased_wt).args([
+        "snapshot",
+        &rebased,
+        "--contributors",
+        "codex:gpt-6.1-sol#xhigh",
+    ]));
+    // Advance master and rebase so ps-03 is the only live patchset on the branch.
+    commit_file(&repo.root, "unrelated.txt", "chore: advance master");
+    repo.arc(&rebased_wt)
+        .args(["rebase", &rebased])
+        .assert()
+        .success();
+    repo.arc(&rebased_wt)
+        .args(["verify", &rebased, "--all"])
+        .assert()
+        .success();
+    repo.arc(&rebased_wt)
+        .args([
+            "review",
+            &rebased,
+            "--verdict",
+            "approved",
+            "--model",
+            "reviewer#high",
+        ])
+        .env("ARC_ACTOR", "reviewer")
+        .env("ARC_HARNESS", "claude")
+        .assert()
+        .success();
+
+    let rebased_check = json_stdout(repo.arc(&rebased_wt).args(["check", &rebased, "--json"]));
+    let rebased_detail = advisory(&rebased_check, "missing-contribution-trailers")
+        .unwrap_or_else(|| panic!("expected Planned-by/Reviewed-by advisory: {rebased_check}"));
+    assert!(
+        !rebased_detail.contains("Implemented-by:") && !rebased_detail.contains("Orchestrated-by:"),
+        "pre-tagged commits must not be advised cross-phase Implemented-by or Orchestrated-by: {rebased_detail}"
+    );
+    repo.arc(&repo.root)
+        .args(["integrate", &rebased, "--no-cleanup"])
+        .assert()
+        .success();
+    let rebased_orig = git_out(&repo.root, &["show", "-s", "--format=%B", "master~1"]);
+    let rebased_fix = git_out(&repo.root, &["show", "-s", "--format=%B", "master"]);
+    assert!(
+        rebased_orig.contains("Implemented-by: claude:sonnet#high")
+            && rebased_orig.contains("Orchestrated-by: claude:opus#high")
+            && !rebased_orig.contains("codex:gpt-6.1-sol#xhigh")
+            && !rebased_orig.contains("codex:lead#high"),
+        "rebased original commit leaked phase-2 credit:\n{rebased_orig}"
+    );
+    assert!(
+        rebased_fix.contains("Implemented-by: codex:gpt-6.1-sol#xhigh")
+            && rebased_fix.contains("Orchestrated-by: codex:lead#high")
+            && !rebased_fix.contains("claude:sonnet#high")
+            && !rebased_fix.contains("Orchestrated-by: claude:opus#high"),
+        "rebased repair commit leaked phase-1 credit:\n{rebased_fix}"
+    );
+    check_clean_trailers(&repo, &repo.root, &rebased_orig);
+    check_clean_trailers(&repo, &repo.root, &rebased_fix);
+}
+
+/// Later lead boundary:
+/// - a later lead who merely integrates acquires no role credit;
+/// - a later lead who asserts `--orchestrated-by` after an earlier patchset
+///   with no subsequent work acquires no credit on those earlier commits (under
+///   FF, `--shape no-ff`, or even after an identical mechanical rebase).
+#[test]
+fn later_lead_never_acquires_credit_on_earlier_commits() {
+    let repo = Repo::new();
+    repo.declare_gates_locally("[gates.smoke]\ncommand = \"true\"\n");
+
+    // Case 1: Later lead integrates without asserting roles (FF).
+    let (plain, plain_wt) = open(&repo, "later-integrator");
+    commit_file(&plain_wt, "work.txt", "feat: original work");
+    stdout(
+        repo.arc(&plain_wt)
+            .args(["snapshot", &plain, "--contributors", "claude:sonnet#high"]),
+    );
+    repo.arc(&plain_wt)
+        .args(["verify", &plain, "--all"])
+        .assert()
+        .success();
+    repo.arc(&plain_wt)
+        .args([
+            "review",
+            &plain,
+            "--verdict",
+            "approved",
+            "--model",
+            "reviewer#high",
+        ])
+        .env("ARC_ACTOR", "reviewer")
+        .env("ARC_HARNESS", "claude")
+        .assert()
+        .success();
+
+    repo.arc(&repo.root)
+        .args([
+            "integrate",
+            &plain,
+            "--no-cleanup",
+            "--model",
+            "later-lead#high",
+        ])
+        .env("ARC_ACTOR", "later-lead")
+        .env("ARC_HARNESS", "codex")
+        .assert()
+        .success();
+    let plain_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master"]);
+    assert!(
+        plain_msg.contains("Implemented-by: claude:sonnet#high")
+            && !plain_msg.contains("later-lead"),
+        "integrating lead must not acquire credit on commits:\n{plain_msg}"
+    );
+    check_clean_trailers(&repo, &repo.root, &plain_msg);
+
+    // Case 2: Later lead asserts `--orchestrated-by` AFTER ps-01, then
+    // mechanically rebases (identical replay) and integrates (FF).
+    let (ff_late, ff_wt) = open(&repo, "later-assert-ff");
+    commit_file(&ff_wt, "ff.txt", "feat: earlier phase commit");
+    stdout(
+        repo.arc(&ff_wt)
+            .args(["snapshot", &ff_late, "--contributors", "claude:sonnet#high"]),
+    );
+    stdout(repo.arc(&ff_wt).args([
+        "roles",
+        &ff_late,
+        "--orchestrated-by",
+        "codex:later-lead#high",
+    ]));
+    commit_file(&repo.root, "bump.txt", "chore: bump master");
+    repo.arc(&ff_wt)
+        .args(["rebase", &ff_late])
+        .assert()
+        .success();
+    repo.arc(&ff_wt)
+        .args(["verify", &ff_late, "--all"])
+        .assert()
+        .success();
+    repo.arc(&ff_wt)
+        .args([
+            "review",
+            &ff_late,
+            "--verdict",
+            "approved",
+            "--model",
+            "reviewer#high",
+        ])
+        .env("ARC_ACTOR", "reviewer")
+        .env("ARC_HARNESS", "claude")
+        .assert()
+        .success();
+
+    let ff_check = json_stdout(repo.arc(&ff_wt).args(["check", &ff_late, "--json"]));
+    if let Some(detail) = advisory(&ff_check, "missing-contribution-trailers") {
+        assert!(
+            !detail.contains("codex:later-lead#high"),
+            "later lead assertion must not be advised on replayed earlier commit: {detail}"
+        );
+    }
+    repo.arc(&repo.root)
+        .args(["integrate", &ff_late, "--no-cleanup"])
+        .assert()
+        .success();
+    let ff_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master"]);
+    assert!(
+        ff_msg.contains("Implemented-by: claude:sonnet#high")
+            && !ff_msg.contains("codex:later-lead#high"),
+        "later lead must not be stamped on earlier/replayed commit:\n{ff_msg}"
+    );
+    check_clean_trailers(&repo, &repo.root, &ff_msg);
+
+    // Case 3: Later lead asserts `--orchestrated-by` AFTER ps-01 and integrates
+    // with `--shape no-ff` (no subsequent work): merge commit omits later lead.
+    let (merge_late, merge_wt) = open(&repo, "later-assert-merge");
+    commit_file(&merge_wt, "m.txt", "feat: earlier commit for merge");
+    stdout(repo.arc(&merge_wt).args([
+        "snapshot",
+        &merge_late,
+        "--contributors",
+        "claude:sonnet#high",
+    ]));
+    stdout(repo.arc(&merge_wt).args([
+        "roles",
+        &merge_late,
+        "--orchestrated-by",
+        "codex:later-lead#high",
+    ]));
+    repo.arc(&merge_wt)
+        .args(["verify", &merge_late, "--all"])
+        .assert()
+        .success();
+    repo.arc(&merge_wt)
+        .args([
+            "review",
+            &merge_late,
+            "--verdict",
+            "approved",
+            "--model",
+            "reviewer#high",
+        ])
+        .env("ARC_ACTOR", "reviewer")
+        .env("ARC_HARNESS", "claude")
+        .assert()
+        .success();
+
+    let merge_plan = json_stdout(repo.arc(&repo.root).args([
+        "integrate",
+        &merge_late,
+        "--shape",
+        "no-ff",
+        "--dry-run",
+        "--json",
+    ]));
+    let merge_planned_lines = merge_plan["auto_trailers"]["trailers"].as_array().unwrap();
+    assert!(
+        !merge_planned_lines
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("codex:later-lead#high")),
+        "no-ff dry-run must omit unsupported post-patchset orchestrator: {merge_plan}"
+    );
+    repo.arc(&repo.root)
+        .args(["integrate", &merge_late, "--shape", "no-ff", "--no-cleanup"])
+        .assert()
+        .success();
+    let merge_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master"]);
+    assert!(
+        merge_msg.contains("Implemented-by: claude:sonnet#high")
+            && !merge_msg.contains("codex:later-lead#high"),
+        "merge commit must not credit unsupported post-patchset orchestrator:\n{merge_msg}"
+    );
+    check_clean_trailers(&repo, &repo.root, &merge_msg);
+}
+
+/// Solo implementation never invents `Planned-by` or `Orchestrated-by`,
+/// `begin`/`roles` advise when `--orchestrated-by` has no dispatch or other
+/// participant's patchset (and go quiet once one exists), and existing commits
+/// carrying single-participant misuse surface `single-participant-contribution-trailers`
+/// in `arc check` and `arc integrate --dry-run` without blocking integration.
+#[test]
+fn role_assertion_advice_solo_guard_and_single_participant_advisory() {
+    let repo = Repo::new();
+    repo.declare_gates_locally("[gates.smoke]\ncommand = \"true\"\n");
+
+    // 1. `begin --orchestrated-by` advises because no dispatch or other
+    // participant's patchset exists yet, and solo integration stamps only
+    // `Implemented-by` (never inventing `Planned-by` or `Orchestrated-by`).
+    let begin_out = repo
+        .arc(&repo.root)
+        .args([
+            "begin",
+            "solo-no-invent",
+            "--planned-by=codex:solo#high",
+            "--orchestrated-by=codex:solo#high",
+        ])
+        .output()
+        .unwrap();
+    assert!(begin_out.status.success(), "{begin_out:?}");
+    let begin_stderr = String::from_utf8_lossy(&begin_out.stderr);
+    assert!(
+        begin_stderr.contains("advice: Orchestrated-by: codex:solo#high")
+            && begin_stderr.contains("no recorded dispatch or other participant's patchset"),
+        "begin --orchestrated-by must advise when no dispatch/other patchset exists:\n{begin_stderr}"
+    );
+    let solo_id = opened_change_id(&String::from_utf8_lossy(&begin_out.stdout));
+    let solo_wt = repo.home.join(".worktrees/repo-solo-no-invent");
+    commit_file(&solo_wt, "solo.txt", "feat: solo change");
+    stdout(
+        repo.arc(&solo_wt)
+            .args(["snapshot", &solo_id, "--solo", "--model", "solo#high"])
+            .env("ARC_HARNESS", "codex"),
+    );
+    repo.arc(&solo_wt)
+        .args(["verify", &solo_id, "--all"])
+        .assert()
+        .success();
+    repo.arc(&solo_wt)
+        .args(["review", &solo_id, "--verdict", "approved"])
+        .env("ARC_ACTOR", "reviewer")
+        .assert()
+        .success();
+
+    let solo_check = json_stdout(repo.arc(&solo_wt).args(["check", &solo_id, "--json"]));
+    let solo_detail = advisory(&solo_check, "missing-contribution-trailers")
+        .unwrap_or_else(|| panic!("expected Implemented-by advisory: {solo_check}"));
+    assert!(solo_detail.contains("Implemented-by: codex:solo#high"));
+    assert!(!solo_detail.contains("Planned-by:") && !solo_detail.contains("Orchestrated-by:"));
+
+    repo.arc(&repo.root)
+        .args(["integrate", &solo_id, "--no-cleanup"])
+        .assert()
+        .success();
+    let solo_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master"]);
+    assert!(solo_msg.contains("Implemented-by: codex:solo#high"));
+    assert!(
+        !solo_msg.contains("Planned-by:") && !solo_msg.contains("Orchestrated-by:"),
+        "solo integration must never stamp Planned-by or Orchestrated-by:\n{solo_msg}"
+    );
+    check_clean_trailers(&repo, &repo.root, &solo_msg);
+
+    // 2. `arc roles --orchestrated-by` advises when solo/empty, and stays quiet
+    // once another participant's patchset exists (and `--planned-by` advises
+    // when asserted against existing solo patchsets by the same participant).
+    let (adv, adv_wt) = open(&repo, "role-advice-controls");
+    let empty_orch = repo
+        .arc(&adv_wt)
+        .args(["roles", &adv, "--orchestrated-by", "claude:lead#high"])
+        .output()
+        .unwrap();
+    assert!(empty_orch.status.success());
+    assert!(
+        String::from_utf8_lossy(&empty_orch.stderr)
+            .contains("no recorded dispatch or other participant's patchset"),
+        "{}",
+        String::from_utf8_lossy(&empty_orch.stderr)
+    );
+    commit_file(&adv_wt, "w.txt", "feat: worker commit");
+    stdout(
+        repo.arc(&adv_wt)
+            .args(["snapshot", &adv, "--contributors", "codex:worker#medium"]),
+    );
+    // Re-asserting an orchestrator different from the worker's patchset emits no advice.
+    let backed_orch = repo
+        .arc(&adv_wt)
+        .args(["roles", &adv, "--orchestrated-by", "claude:lead-two#high"])
+        .output()
+        .unwrap();
+    assert!(backed_orch.status.success());
+    assert!(
+        !String::from_utf8_lossy(&backed_orch.stderr).contains("advice:"),
+        "other participant's patchset must silence unsupported-orchestrator advice:\n{}",
+        String::from_utf8_lossy(&backed_orch.stderr)
+    );
+    // Asserting Planned-by matching the sole implementer across existing patchsets advises.
+    let solo_plan = repo
+        .arc(&adv_wt)
+        .args(["roles", &adv, "--planned-by", "codex:worker#medium"])
+        .output()
+        .unwrap();
+    assert!(solo_plan.status.success());
+    assert!(
+        String::from_utf8_lossy(&solo_plan.stderr)
+            .contains("advice: Planned-by: codex:worker#medium"),
+        "solo Planned-by against matching sole implementer must advise:\n{}",
+        String::from_utf8_lossy(&solo_plan.stderr)
+    );
+
+    // 2b. A recorded dispatch (`arc run dispatch`) also silences the
+    // unsupported-orchestrator advice even before any patchset exists.
+    let (disp, disp_wt) = open(&repo, "dispatched-orch-advice");
+    stdout(repo.arc(&repo.root).args([
+        "run",
+        "dispatch",
+        "--route",
+        "codex:worker#medium",
+        "--worktree",
+        disp_wt.to_str().unwrap(),
+        "--change",
+        &disp,
+    ]));
+    let dispatched_orch = repo
+        .arc(&disp_wt)
+        .args(["roles", &disp, "--orchestrated-by", "claude:lead#high"])
+        .output()
+        .unwrap();
+    assert!(dispatched_orch.status.success());
+    assert!(
+        !String::from_utf8_lossy(&dispatched_orch.stderr).contains("advice:"),
+        "recorded dispatch must silence unsupported-orchestrator advice:\n{}",
+        String::from_utf8_lossy(&dispatched_orch.stderr)
+    );
+
+    // 2c. `arc instructions git` documents both single-participant and per-commit scoping.
+    let spec = stdout(repo.arc(&repo.root).args(["instructions", "git"]));
+    assert!(
+        spec.contains("A single-participant commit carries only `Implemented-by`")
+            && spec.contains("repair contributor")
+            && spec.contains("later orchestrator"),
+        "convention spec missing scoping language:\n{spec}"
+    );
+
+    // 3. Existing commit carrying single-participant misuse surfaces
+    // `single-participant-contribution-trailers` in `check` and `integrate --dry-run`
+    // without blocking integration.
+    let (sp, sp_wt) = open(&repo, "existing-single-participant");
+    commit_file(
+        &sp_wt,
+        "bad.txt",
+        "feat: solo misuse\n\nPlanned-by: codex:solo#high\nImplemented-by: codex:solo#high\nOrchestrated-by: codex:solo#high",
+    );
+    stdout(
+        repo.arc(&sp_wt)
+            .args(["snapshot", &sp, "--solo", "--model", "solo#high"])
+            .env("ARC_HARNESS", "codex"),
+    );
+    repo.arc(&sp_wt)
+        .args(["verify", &sp, "--all"])
+        .assert()
+        .success();
+    repo.arc(&sp_wt)
+        .args(["review", &sp, "--verdict", "approved"])
+        .env("ARC_ACTOR", "reviewer")
+        .assert()
+        .success();
+
+    let sp_check = json_stdout(repo.arc(&sp_wt).args(["check", &sp, "--json"]));
+    let sp_detail = advisory(&sp_check, "single-participant-contribution-trailers")
+        .unwrap_or_else(|| panic!("expected single-participant advisory: {sp_check}"));
+    assert!(
+        sp_detail.contains("Planned-by: codex:solo#high")
+            && sp_detail.contains("Orchestrated-by: codex:solo#high")
+            && sp_detail.contains("arc-trailer-edits/1"),
+        "{sp_detail}"
+    );
+    let sp_dry = repo
+        .arc(&repo.root)
+        .args(["integrate", &sp, "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(sp_dry.status.success(), "{sp_dry:?}");
+    let sp_stderr = String::from_utf8_lossy(&sp_dry.stderr);
+    assert!(
+        sp_stderr.contains("advice: commit role trailers credit planning or orchestration"),
+        "integrate --dry-run must surface single-participant advice:\n{sp_stderr}"
+    );
+}

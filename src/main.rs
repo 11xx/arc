@@ -388,19 +388,22 @@ enum Cmd {
     /// A target level with or ahead of its upstream, or tracking none, gets
     /// no warning.
     Begin {
-        /// Assert a planner: harness:model[#effort] or Name <email>; repeatable.
-        /// Without a value, the invoking identity: a declared Name <email>
-        /// actor's own form, else the resolved harness:model under a declared
-        /// or session-derived actor. Empty segments, unresolved coordinates, placeholders and
+        /// Assert a planner (credits a plan another participant implements):
+        /// harness:model[#effort] or Name <email>; repeatable. Without a value,
+        /// the invoking identity: a declared Name <email> actor's own form,
+        /// else the resolved harness:model under a declared or session-derived
+        /// actor. Empty segments, unresolved coordinates, placeholders and
         /// session ids refuse. Put the change first when omitting the value;
         /// values naming a repository change refuse. Use --planned-by=<value>
         /// for an explicit coordinate
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         planned_by: Vec<String>,
-        /// Assert an orchestrator in the same form; repeatable. Without a
-        /// value, the invoking identity, as for --planned-by. Put the change
-        /// first when omitting the value; values naming a repository change
-        /// refuse. Use --orchestrated-by=<value> for an explicit coordinate
+        /// Assert an orchestrator (credits coordinating another participant
+        /// whose work lands; advises when no dispatch or other participant's
+        /// patchset exists yet); repeatable. Without a value, the invoking
+        /// identity, as for --planned-by. Put the change first when omitting
+        /// the value; values naming a repository change refuse. Use
+        /// --orchestrated-by=<value> for an explicit coordinate
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         orchestrated_by: Vec<String>,
         /// Kebab-case slug naming the outcome (also the ID prefix)
@@ -496,6 +499,11 @@ enum Cmd {
     /// Record explicit planning and orchestration assertions on an open change.
     ///
     /// Values follow arc-contribution-trailers/2; ancestry grants no credit.
+    /// `Planned-by` and `Orchestrated-by` credit work done for another
+    /// participant (solo commits carry only `Implemented-by`), and assertions
+    /// recorded after an earlier patchset scope only to subsequent commits.
+    /// Asserting `--orchestrated-by` without a recorded dispatch or other
+    /// participant's patchset advises omitting or withdrawing it if solo.
     Roles {
         /// Open change whose contribution assertions to record
         change: String,
@@ -1029,12 +1037,13 @@ enum Cmd {
     /// brief's exclusion on import requires `Role::Waiver`. Forbidden planner
     /// coordinates grant no credit in text or JSON reads.
     Brief {
-        /// Assert a planner on the change when writing a brief (repeatable).
-        /// Value: harness:model[#effort] or Name <email>. Without a value,
-        /// the invoking identity, as for `arc roles --planned-by`.
-        /// Empty segments, unresolved coordinates, placeholders and session ids refuse.
-        /// Put the change first when omitting the value; values naming a
-        /// repository change refuse. Use --planned-by=<value> for an explicit coordinate
+        /// Assert a planner on the change when writing a brief (credits a plan
+        /// another participant implements; repeatable). Value:
+        /// harness:model[#effort] or Name <email>. Without a value, the
+        /// invoking identity, as for `arc roles --planned-by`. Empty segments,
+        /// unresolved coordinates, placeholders and session ids refuse. Put the
+        /// change first when omitting the value; values naming a repository
+        /// change refuse. Use --planned-by=<value> for an explicit coordinate
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         planned_by: Vec<String>,
         /// Change to act on. Omitted, it is inferred from the current branch,

@@ -217,13 +217,27 @@ pub(crate) fn preview_range_trailers(
         });
     }
     let revisions: Vec<&str> = own.iter().map(String::as_str).collect();
+    let raw_commits = gitio::read_commits(cwd, &revisions)?;
+    let range_commits: Vec<crate::trailers::RangeCommit<'_>> = own
+        .iter()
+        .zip(&raw_commits)
+        .map(|(sha, commit)| crate::trailers::RangeCommit {
+            sha: sha.as_str(),
+            message: commit.message.as_slice(),
+            parents: Some(commit.parents.as_slice()),
+        })
+        .collect();
+    let review = crate::trailers::ReviewProjection {
+        current_head: Some(head_rev),
+        policy,
+        danger,
+    };
+    let scoped = crate::trailers::scoped_for_commits(state, &review, &range_commits, &[]);
     let mut will_rewrite = BTreeSet::new();
     let mut commits = Vec::new();
     let mut added_lines = BTreeSet::new();
-    for (old, commit) in own.iter().zip(gitio::read_commits(cwd, &revisions)?) {
-        let per_commit =
-            crate::trailers::applicable_for_commit(&commit.message, &projected.trailers, &[]);
-        let message = crate::trailers::edit(&commit.message, &[], &per_commit);
+    for ((old, commit), per_commit) in own.iter().zip(&raw_commits).zip(&scoped.per_commit) {
+        let message = crate::trailers::edit(&commit.message, &[], per_commit);
         let message_changed = message != commit.message;
         let parent_changed = commit
             .parents
@@ -234,21 +248,22 @@ pub(crate) fn preview_range_trailers(
             commits.push(old.clone());
         }
         if message_changed {
-            for line in &per_commit {
+            for line in per_commit {
                 if !crate::trailers::contains(&commit.message, line) {
                     added_lines.insert(line.clone());
                 }
             }
         }
     }
-    let trailers = projected
+    let trailers = scoped
+        .projected
         .trailers
         .iter()
         .filter(|line| added_lines.contains(*line))
         .cloned()
         .collect();
     Ok(AutoTrailerPlan {
-        projected,
+        projected: scoped.projected,
         trailers,
         commits,
     })
@@ -525,12 +540,29 @@ pub(crate) fn prepare_auto_stamp_for_integrate(
     );
     let mut applied_lines = BTreeSet::new();
     let revisions: Vec<&str> = own.iter().map(String::as_str).collect();
-    for (old, mut commit) in own.iter().zip(gitio::read_commits(&cwd, &revisions)?) {
-        let per_commit = crate::trailers::applicable_for_commit(
-            &commit.message,
-            &preview.projected.trailers,
+    let raw_commits = gitio::read_commits(&cwd, &revisions)?;
+    let scoped = {
+        let range_commits: Vec<crate::trailers::RangeCommit<'_>> = own
+            .iter()
+            .zip(&raw_commits)
+            .map(|(sha, commit)| crate::trailers::RangeCommit {
+                sha: sha.as_str(),
+                message: commit.message.as_slice(),
+                parents: Some(commit.parents.as_slice()),
+            })
+            .collect();
+        crate::trailers::scoped_for_commits(
+            state,
+            &crate::trailers::ReviewProjection {
+                current_head: Some(approved_head),
+                policy,
+                danger,
+            },
+            &range_commits,
             &[],
-        );
+        )
+    };
+    for ((old, mut commit), per_commit) in own.iter().zip(raw_commits).zip(scoped.per_commit) {
         let message = crate::trailers::edit(&commit.message, &[], &per_commit);
         let parents = map_parents(&cwd, old, &commit.parents, &walked.mapping)?;
         if message == commit.message && parents == commit.parents {
@@ -859,7 +891,7 @@ pub(crate) fn sync_change_trailers(
     };
     let range = match options.from {
         Some(_) => gitio::commits_from(&cwd, &from, &head)?,
-        None => own,
+        None => own.clone(),
     };
     if range.is_empty() {
         bail!("{from} is not an ancestor of {branch}");
@@ -869,18 +901,48 @@ pub(crate) fn sync_change_trailers(
         &range,
         branch,
         from,
-        head,
+        head.clone(),
         "arc rewrite trailers",
         options.from.is_some(),
     );
     let mut applied_lines = BTreeSet::new();
-    let revisions: Vec<_> = range.iter().map(String::as_str).collect();
-    for (old, mut commit) in range.iter().zip(gitio::read_commits(&cwd, &revisions)?) {
-        let per_commit = crate::trailers::applicable_for_commit(
-            &commit.message,
-            &projected.trailers,
+    let own_revisions: Vec<&str> = own.iter().map(String::as_str).collect();
+    let own_raw = if own.is_empty() {
+        Vec::new()
+    } else {
+        gitio::read_commits(&cwd, &own_revisions)?
+    };
+    let scoped_by_sha: BTreeMap<String, Vec<String>> = {
+        let range_commits: Vec<crate::trailers::RangeCommit<'_>> = own
+            .iter()
+            .zip(&own_raw)
+            .map(|(sha, commit)| crate::trailers::RangeCommit {
+                sha: sha.as_str(),
+                message: commit.message.as_slice(),
+                parents: Some(commit.parents.as_slice()),
+            })
+            .collect();
+        let scoped = crate::trailers::scoped_for_commits(
+            &state,
+            &crate::trailers::ReviewProjection {
+                current_head: Some(&head),
+                policy: &declarations.policy,
+                danger: &danger,
+            },
+            &range_commits,
             options.extra_append,
         );
+        own.into_iter().zip(scoped.per_commit).collect()
+    };
+    let revisions: Vec<_> = range.iter().map(String::as_str).collect();
+    for (old, mut commit) in range.iter().zip(gitio::read_commits(&cwd, &revisions)?) {
+        let per_commit = scoped_by_sha.get(old).cloned().unwrap_or_else(|| {
+            crate::trailers::applicable_for_commit(
+                &commit.message,
+                &projected.trailers,
+                options.extra_append,
+            )
+        });
         let message = crate::trailers::edit(&commit.message, &[], &per_commit);
         let parents = map_parents(&cwd, old, &commit.parents, &walked.mapping)?;
         if message == commit.message && parents == commit.parents {

@@ -4740,7 +4740,12 @@ CONTRIBUTION TRAILERS
                        Values use the convention's agent or person form.
                        `Planned-by` and `Orchestrated-by` credit work done for
                        at least one other participant; a single-participant
-                       commit carries only `Implemented-by`.
+                       commit carries only `Implemented-by`. Asserting
+                       `--orchestrated-by` with no recorded dispatch or other
+                       participant's patchset (or `--planned-by` matching the
+                       sole recorded implementer across existing patchsets)
+                       prints advice to omit or withdraw it if the change stays
+                       solo.
                        A flag with no value stands for the invoking
                        identity: a declared Name <email> actor's own form,
                        else harness:model from the resolved harness and
@@ -4802,24 +4807,33 @@ CONTRIBUTION TRAILERS
                        --json emits arc-trailers/1 with trailers and notes.
     check and integrate advise when a commit in target..head lacks any
     projected contribution trailer (`Planned-by`, `Implemented-by`,
-    `Reviewed-by`, `Orchestrated-by`) applicable to that commit's resulting
-    block, under missing-contribution-trailers. By default (`[trailers] auto =
-    true`), `arc integrate` and `arc land` auto-stamp missing applicable
+    `Reviewed-by`, `Orchestrated-by`) applicable to that commit's phase and
+    resulting block, under missing-contribution-trailers. Per-commit scoping
+    binds `Implemented-by` to each commit's owning patchset (preserving commits
+    that already declare valid `Implemented-by`), never applies a `Planned-by`
+    or `Orchestrated-by` assertion retroactively to commits already in an
+    earlier patchset, lets a newer orchestration phase supersede earlier
+    orchestrators on subsequent commits (preserving commits that already
+    declare valid `Orchestrated-by`), and omits unsupported post-final-patchset
+    role assertions from `--shape no-ff` merge commits. By default (`[trailers]
+    auto = true`), `arc integrate` and `arc land` auto-stamp missing applicable
     trailers at integration time (on `target..head` via `role_additions` for
     fast-forward / `arc land`, or onto the merge commit message for `--shape
     no-ff`; `--no-trailers` or `[trailers] auto = false` opts out). For PRs,
     contribution repos, or manual pre-integration stamping, the advisory names
     `arc rewrite trailers --sync` (and `--from <rev> --append <line>` only
     when every advised line applies to every commit that bulk rewrite would
-    touch); only fresh coordinates are advised, and both auto-stamping and
-    `--sync` omit lines that would introduce a single-participant violation on
-    that commit. They advise when a commit's role line
-    carries a placeholder or a session id, or a person without an email, under
-    placeholder-contribution-trailers, naming each commit and line and arc
-    rewrite trailers --from <rev> --edits <file>, whose `arc-trailer-edits/1`
-    lines drop or replace exactly those lines and leave the valid lines under
-    the same key. Neither advice blocks
-    integration or changes ready or the exit code. Appending complete role
+    touch); only fresh coordinates are advised, and advice, auto-stamping, and
+    `--sync` share the same per-commit scoping and omit lines that would
+    introduce a single-participant violation on that commit. They advise when a
+    commit's role line carries a placeholder or a session id, or a person
+    without an email, under placeholder-contribution-trailers, and when a
+    commit's `Planned-by` or `Orchestrated-by` violates the single-participant
+    rule under single-participant-contribution-trailers, naming each commit and
+    line and arc rewrite trailers --from <rev> --edits <file>, whose
+    `arc-trailer-edits/1` lines drop or replace exactly those lines and leave
+    the valid lines under the same key. None of these advisories block
+    integration or change ready or the exit code. Appending complete role
     entries preserves approvals, debt waivers, commit-bound gates, and
     matching budget raises, and the appended text is a declaration, not a
     verdict; replacing or dropping trailers with `--edits` or any other
@@ -4834,7 +4848,12 @@ CONTRIBUTION TRAILERS
                        `harness:model[#effort]` or human `Name <email>` form.
                        `Planned-by` and `Orchestrated-by` credit work done for
                        at least one other participant; a single-participant
-                       commit carries only `Implemented-by`.
+                       commit carries only `Implemented-by`. Asserting
+                       `--orchestrated-by` with no recorded dispatch or other
+                       participant's patchset (or `--planned-by` matching the
+                       sole recorded implementer across existing patchsets)
+                       prints advice to omit or withdraw it if the change stays
+                       solo.
                        A placeholder or a session id is not a coordinate;
                        its line is omitted.
                        Agent harness, model and supplied effort segments

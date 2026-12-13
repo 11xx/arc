@@ -11050,11 +11050,11 @@ fn plan_merge_commit_trailers(
             .trailers
             .retain(|line| !line.starts_with("Reviewed-by:"));
     }
-    if projected.trailers.is_empty() {
+    let supported = crate::trailers::supported_for_merge_commit(state, &projected.trailers);
+    if supported.is_empty() {
         return Ok((base_msg.to_string(), None));
     }
-    let applicable =
-        crate::trailers::applicable_for_commit(base_msg.as_bytes(), &projected.trailers, &[]);
+    let applicable = crate::trailers::applicable_for_commit(base_msg.as_bytes(), &supported, &[]);
     let added: Vec<String> = applicable
         .iter()
         .filter(|line| !crate::trailers::contains(base_msg.as_bytes(), line))
@@ -11084,6 +11084,7 @@ fn advise_role_trailers(report: &StatusReport, auto_trailers_active: bool) {
             advisory.code,
             "missing-contribution-trailers"
                 | "placeholder-contribution-trailers"
+                | "single-participant-contribution-trailers"
                 | "contribution-trailers-unreadable"
         ) {
             eprintln!("advice: {}", advisory.detail);

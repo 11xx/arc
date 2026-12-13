@@ -116,12 +116,101 @@ pub(crate) fn append(
         return Ok(());
     }
     let payload = Payload::ChangeRolesAsserted {
-        asserted,
+        asserted: asserted.clone(),
         withdrawn,
     };
     ensure_append_allowed(state, &payload)?;
     store.append_local_event(&mut ctx.event(store, change_id, payload)?)?;
+    advise_unsupported_roles(ctx, store, change_id, state, &asserted);
     Ok(())
+}
+
+/// Advise when an asserted `Orchestrated-by` has no recorded dispatch or other
+/// participant's patchset yet, or when `Planned-by` matches the sole recorded
+/// implementer across existing patchsets.
+fn advise_unsupported_roles(
+    ctx: &Ctx,
+    store: &Store,
+    change_id: &str,
+    state: &ChangeState,
+    asserted: &BTreeMap<String, Vec<String>>,
+) {
+    let orchestrated = asserted
+        .get("Orchestrated-by")
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let planned = asserted.get("Planned-by").map(Vec::as_slice).unwrap_or(&[]);
+    if orchestrated.is_empty() && (planned.is_empty() || state.patchsets.is_empty()) {
+        return;
+    }
+    let has_dispatch = has_recorded_dispatch(store, change_id);
+    if !orchestrated.is_empty() && !has_dispatch {
+        for value in orchestrated {
+            let has_other_participant = state.patchsets.iter().any(|patchset| {
+                let impls = crate::trailers::patchset_implementers(state, patchset);
+                if !impls.is_empty() {
+                    impls
+                        .iter()
+                        .any(|coord| !crate::trailers::same_participant(coord, value))
+                } else {
+                    patchset.effective_author() != ctx.actor
+                }
+            });
+            if !has_other_participant {
+                let quoted = crate::context::shell_quote(&format!("Orchestrated-by={value}"));
+                eprintln!(
+                    "advice: Orchestrated-by: {value} asserted on {change_id} with no recorded \
+                     dispatch or other participant's patchset; Orchestrated-by credits \
+                     coordinating at least one other participant whose work landed (omit or \
+                     withdraw with `arc roles {change_id} --withdraw {quoted}` if this change \
+                     stays solo)"
+                );
+            }
+        }
+    }
+    if !planned.is_empty() && !state.patchsets.is_empty() && !has_dispatch {
+        let all_impls: Vec<String> = state
+            .patchsets
+            .iter()
+            .flat_map(|patchset| crate::trailers::patchset_implementers(state, patchset))
+            .collect();
+        if !all_impls.is_empty() {
+            for value in planned {
+                if all_impls
+                    .iter()
+                    .all(|coord| crate::trailers::same_participant(coord, value))
+                {
+                    let quoted = crate::context::shell_quote(&format!("Planned-by={value}"));
+                    eprintln!(
+                        "advice: Planned-by: {value} asserted on {change_id} whose recorded \
+                         patchsets are solely implemented by the same participant; Planned-by \
+                         credits a plan another participant implemented (omit or withdraw with \
+                         `arc roles {change_id} --withdraw {quoted}` if this change stays solo)"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn has_recorded_dispatch(store: &Store, change_id: &str) -> bool {
+    let Ok(read) = store.read() else {
+        return false;
+    };
+    let Ok(repository_events) = read.repository_events() else {
+        return false;
+    };
+    super::run::rounds(repository_events)
+        .into_iter()
+        .any(|round| match &round.subject {
+            Some(super::run::RunSubject::Change { id }) => {
+                id == change_id
+                    || store
+                        .resolve_change(id)
+                        .is_ok_and(|resolved| resolved == change_id)
+            }
+            _ => false,
+        })
 }
 
 pub(crate) fn print(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {

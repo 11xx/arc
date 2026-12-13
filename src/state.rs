@@ -41,6 +41,10 @@ pub struct Patchset {
     pub replayed_identical_from: Option<String>,
     #[serde(skip)]
     pub replay_origin: Option<(String, String)>,
+    /// True when this patchset was recorded by a mechanical `arc rebase`
+    /// rather than new authored work.
+    #[serde(skip)]
+    pub(crate) mechanical_rebase: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brief_ref: Option<BriefRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1942,6 +1946,15 @@ pub struct ReviewRoundsOverride {
     pub reason: Option<String>,
 }
 
+/// Timeline metadata for an active `(role, value)` contribution assertion,
+/// derived from event order relative to recorded patchsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoleAssertionMeta {
+    /// Index of the latest patchset recorded before this assertion first
+    /// entered force, or `None` when asserted before any patchset existed.
+    pub after_patchset: Option<usize>,
+}
+
 /// The current state of one change, derived by replaying its events in
 /// ULID order. The event ledger is authoritative; this is a view.
 #[derive(Debug, Clone, Serialize)]
@@ -1978,6 +1991,10 @@ pub struct ChangeState {
     pub change_id: String,
     /// Explicit contribution assertions in force, independent of event ancestry.
     pub contribution_roles: BTreeMap<String, Vec<String>>,
+    /// Event-order boundary for each active `(role, value)` assertion so
+    /// per-commit stamping scopes credit to work that followed the assertion.
+    #[serde(skip)]
+    pub(crate) contribution_role_meta: BTreeMap<(String, String), RoleAssertionMeta>,
     pub slug: String,
     pub title: String,
     pub profile: String,
@@ -2130,6 +2147,29 @@ pub struct ChangeState {
 }
 
 impl ChangeState {
+    /// The earliest patchset index from which `patchsets[idx]` was mechanically
+    /// replayed or rebased without introducing new work, or `idx` itself.
+    pub(crate) fn patchset_origin_index(&self, mut idx: usize) -> usize {
+        let mut seen = BTreeSet::new();
+        while seen.insert(idx) {
+            let Some(patchset) = self.patchsets.get(idx) else {
+                break;
+            };
+            if let Some(origin_id) = patchset.replayed_identical_from.as_deref() {
+                if let Some(origin_idx) = self.patchsets.iter().position(|p| p.id == origin_id) {
+                    idx = origin_idx;
+                    continue;
+                }
+            }
+            if patchset.mechanical_rebase && idx > 0 {
+                idx -= 1;
+                continue;
+            }
+            break;
+        }
+        idx
+    }
+
     /// Every commit this view names, each with what names it.
     ///
     /// The enumeration lives beside the projection it enumerates, so a field
@@ -2811,6 +2851,7 @@ pub fn reduce_with_repository(
                     schema: CHANGE_STATE_SCHEMA,
                     model_attributions: BTreeMap::new(),
                     contribution_roles: BTreeMap::new(),
+                    contribution_role_meta: BTreeMap::new(),
                     dangerous: *dangerous,
                     dirty_tree_waiver: None,
                     iterating: false,
@@ -3019,12 +3060,24 @@ pub fn reduce_with_repository(
                     if let Some(current) = state.contribution_roles.get_mut(role) {
                         current.retain(|value| !values.contains(value));
                     }
+                    for value in values {
+                        state
+                            .contribution_role_meta
+                            .remove(&(role.clone(), value.clone()));
+                    }
                 }
+                let latest_patchset_idx = state.patchsets.len().checked_sub(1);
                 for (role, values) in asserted {
                     let current = state.contribution_roles.entry(role.clone()).or_default();
                     for value in values {
                         if !current.contains(value) {
                             current.push(value.clone());
+                            state.contribution_role_meta.insert(
+                                (role.clone(), value.clone()),
+                                RoleAssertionMeta {
+                                    after_patchset: latest_patchset_idx,
+                                },
+                            );
                         }
                     }
                 }
@@ -3170,7 +3223,7 @@ pub fn reduce_with_repository(
                 thread,
                 candidate,
                 inherited_authors,
-                rebase_started_at: _,
+                rebase_started_at,
                 footprint,
             } => {
                 if let Some(claim_id) = claim_id {
@@ -3232,6 +3285,7 @@ pub fn reduce_with_repository(
                     replay_origin: replayed_identical_from
                         .as_ref()
                         .map(|_| (ev.event_id.clone(), ev.repository_id.clone())),
+                    mechanical_rebase: rebase_started_at.is_some(),
                     brief_ref: brief_ref.clone(),
                     brief_version,
                     author,
@@ -6916,6 +6970,7 @@ mod closed_cache_codec {
                 merge_base,
                 replayed_identical_from,
                 replay_origin,
+                mechanical_rebase: _,
                 brief_ref,
                 brief_version,
                 author,
@@ -6981,6 +7036,7 @@ mod closed_cache_codec {
                 merge_base: self.merge_base,
                 replayed_identical_from: self.replayed_identical_from,
                 replay_origin: self.replay_origin,
+                mechanical_rebase: false,
                 brief_ref: self.brief_ref,
                 brief_version: self.brief_version,
                 author: self.author,
@@ -7911,6 +7967,7 @@ mod closed_cache_codec {
                 model_attributions,
                 change_id,
                 contribution_roles,
+                contribution_role_meta: _,
                 slug,
                 title,
                 profile,
@@ -8127,6 +8184,7 @@ mod closed_cache_codec {
                 model_attributions: self.model_attributions,
                 change_id: self.change_id,
                 contribution_roles: self.contribution_roles,
+                contribution_role_meta: BTreeMap::new(),
                 slug: self.slug,
                 title: self.title,
                 profile: self.profile,
@@ -8435,6 +8493,7 @@ mod closed_cache_codec {
                 model_attributions: self.model_attributions,
                 change_id: self.change_id,
                 contribution_roles: self.contribution_roles,
+                contribution_role_meta: BTreeMap::new(),
                 slug: self.slug,
                 title: self.title,
                 profile: self.profile,

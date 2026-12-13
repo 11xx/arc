@@ -173,7 +173,7 @@ fn single_participant_line_issue(
 /// Agent coordinates match by exact trimmed coordinate, so two harness
 /// coordinates running the same model remain distinct participants. Human
 /// coordinates match by trimmed name and case-insensitive email address.
-fn same_participant(left: &str, right: &str) -> bool {
+pub(crate) fn same_participant(left: &str, right: &str) -> bool {
     let (left, right) = (left.trim(), right.trim());
     if crate::coordinate::is_person(left) && crate::coordinate::is_person(right) {
         if let (Some((left_name, left_addr)), Some((right_name, right_addr))) =
@@ -945,37 +945,371 @@ pub(crate) fn applicable_for_commit(
     kept
 }
 
-/// Projected trailer lines applicable to and absent from one or more commits
-/// in `messages`, in the order `projected` supplies them, each paired with the
-/// commits missing it.
-pub(crate) fn missing_in_range(
-    projected: &[String],
+/// One commit in a change's `target..head` range, with its message and
+/// optional parent list for DAG phase scoping.
+pub(crate) struct RangeCommit<'a> {
+    pub sha: &'a str,
+    pub message: &'a [u8],
+    /// Parent commit SHAs. `None` is valid only when every live patchset head
+    /// equals the range tip and every role assertion predates all patchsets,
+    /// in which case all commits in the range belong to the tip's phase.
+    pub parents: Option<&'a [String]>,
+}
+
+/// Change-level projection paired with per-commit applicable trailer lines
+/// scoped to each commit's patchset and orchestration phase.
+pub(crate) struct ScopedCommitTrailers {
+    pub projected: ChangeTrailers,
+    pub per_commit: Vec<Vec<String>>,
+}
+
+/// Whether per-commit scoping over `messages` needs commit parent links to
+/// separate patchset phases or post-patchset role assertions.
+pub(crate) fn needs_commit_graph(
+    state: &crate::state::ChangeState,
     messages: &[(String, Vec<u8>)],
-) -> Vec<(String, Vec<String>)> {
-    let per_commit: Vec<(&str, &[u8], Vec<String>)> = messages
+    head: &str,
+) -> bool {
+    if state
+        .contribution_role_meta
+        .values()
+        .any(|meta| meta.after_patchset.is_some())
+    {
+        return true;
+    }
+    let shas: std::collections::BTreeSet<&str> =
+        messages.iter().map(|(sha, _)| sha.as_str()).collect();
+    state
+        .patchsets
         .iter()
-        .map(|(commit, message)| {
-            (
-                commit.as_str(),
-                message.as_slice(),
-                applicable_for_commit(message, projected, &[]),
-            )
+        .any(|patchset| patchset.head != head && shas.contains(patchset.head.as_str()))
+}
+
+/// Valid `Implemented-by` coordinates projected from one patchset, in
+/// declaration order and without duplicates.
+pub(crate) fn patchset_implementers(
+    state: &crate::state::ChangeState,
+    patchset: &crate::state::Patchset,
+) -> Vec<String> {
+    let subjects = if patchset.contributors.is_empty() {
+        vec![patchset.effective_author()]
+    } else {
+        patchset.contributors.iter().map(String::as_str).collect()
+    };
+    let mut coords = Vec::new();
+    for subject in subjects {
+        if let Ok(value) = implementation_identity(state, patchset, subject) {
+            if !coords.contains(&value) {
+                coords.push(value);
+            }
+        }
+    }
+    coords
+}
+
+/// Valid (non-placeholder, readable) values under `key` in `message`'s final
+/// trailer block.
+fn valid_block_values(message: &[u8], key: &str) -> Vec<String> {
+    block_values(message, key)
+        .into_iter()
+        .filter(|value| crate::coordinate::coordinate_defect(value, None).is_none())
+        .collect()
+}
+
+/// Commits in `commits` reachable backwards from `start_sha` along parent
+/// links inside `commits`.
+fn ancestors_in_range(
+    commits: &[RangeCommit<'_>],
+    sha_to_idx: &std::collections::HashMap<&str, usize>,
+    start_sha: &str,
+    range_head: Option<&str>,
+) -> Vec<bool> {
+    let mut visited = vec![false; commits.len()];
+    let Some(&start_idx) = sha_to_idx.get(start_sha) else {
+        return visited;
+    };
+    if commits.iter().all(|commit| commit.parents.is_none()) && range_head == Some(start_sha) {
+        visited.fill(true);
+        return visited;
+    }
+    let mut stack = vec![start_idx];
+    visited[start_idx] = true;
+    while let Some(idx) = stack.pop() {
+        let Some(parents) = commits[idx].parents else {
+            continue;
+        };
+        for parent in parents {
+            if let Some(&parent_idx) = sha_to_idx.get(parent.as_str()) {
+                if !visited[parent_idx] {
+                    visited[parent_idx] = true;
+                    stack.push(parent_idx);
+                }
+            }
+        }
+    }
+    visited
+}
+
+/// Compute commit-scoped applicable trailer lines for every commit in
+/// `commits`, sharing one rule across advice, `--sync`, and auto-stamping.
+///
+/// Scoping rules:
+/// - `Implemented-by` comes only from the earliest live patchset covering a
+///   commit, and is never appended onto a commit that already carries valid
+///   `Implemented-by` trailer(s) or onto an un-snapshotted commit above the
+///   latest live patchset.
+/// - `Planned-by` and `Orchestrated-by` assertions recorded after an earlier
+///   patchset never apply retroactively to commits already in that patchset
+///   (nor to mechanical identical replays of it).
+/// - When a later orchestration phase enters force, its `Orchestrated-by`
+///   assertions supersede earlier orchestrators on subsequent commits, and a
+///   commit that already declares a valid `Orchestrated-by` keeps its own.
+/// - `Reviewed-by` from qualifying pre-integration approvals applies across
+///   the reviewed change range.
+/// - Every commit's resulting trailer block passes the `single-participant`
+///   guard via [`applicable_for_commit`].
+pub(crate) fn scoped_for_commits(
+    state: &crate::state::ChangeState,
+    review: &ReviewProjection<'_>,
+    commits: &[RangeCommit<'_>],
+    extra: &[String],
+) -> ScopedCommitTrailers {
+    let projected = for_change(state, review);
+    if commits.is_empty() {
+        return ScopedCommitTrailers {
+            projected,
+            per_commit: Vec::new(),
+        };
+    }
+
+    let sha_to_idx: std::collections::HashMap<&str, usize> = commits
+        .iter()
+        .enumerate()
+        .map(|(idx, commit)| (commit.sha, idx))
+        .collect();
+
+    // Latest patchset at each distinct live head in `commits`, ordered
+    // chronologically by patchset index.
+    let mut latest_by_head: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for (idx, patchset) in state.patchsets.iter().enumerate() {
+        if sha_to_idx.contains_key(patchset.head.as_str()) {
+            latest_by_head.insert(patchset.head.as_str(), idx);
+        }
+    }
+    let mut live_patchset_indices: Vec<usize> = latest_by_head.into_values().collect();
+    live_patchset_indices.sort_unstable();
+
+    let mut ancestor_cache: std::collections::BTreeMap<usize, Vec<bool>> =
+        std::collections::BTreeMap::new();
+    let live_patchsets: Vec<(usize, Vec<String>)> = live_patchset_indices
+        .into_iter()
+        .map(|ps_idx| {
+            let patchset = &state.patchsets[ps_idx];
+            let covered =
+                ancestors_in_range(commits, &sha_to_idx, &patchset.head, review.current_head);
+            ancestor_cache.insert(ps_idx, covered);
+            (ps_idx, patchset_implementers(state, patchset))
         })
         .collect();
-    let mut missing = Vec::new();
-    for line in projected {
-        let commits: Vec<String> = per_commit
+
+    // Ensure ancestor masks exist for any `after_patchset` whose head is live.
+    for meta in state.contribution_role_meta.values() {
+        if let Some(after_idx) = meta.after_patchset {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                ancestor_cache.entry(after_idx)
+            {
+                if let Some(patchset) = state.patchsets.get(after_idx) {
+                    if sha_to_idx.contains_key(patchset.head.as_str()) {
+                        let covered = ancestors_in_range(
+                            commits,
+                            &sha_to_idx,
+                            &patchset.head,
+                            review.current_head,
+                        );
+                        entry.insert(covered);
+                    }
+                }
+            }
+        }
+    }
+
+    let valid_role_assertions = |role: &str| -> Vec<(String, Option<usize>)> {
+        let mut out = Vec::new();
+        if let Some(values) = state.contribution_roles.get(role) {
+            for value in values {
+                if crate::coordinate::coordinate_defect(value, None).is_none() {
+                    let after_patchset = state
+                        .contribution_role_meta
+                        .get(&(role.to_string(), value.clone()))
+                        .and_then(|meta| meta.after_patchset);
+                    if !out.iter().any(|(existing, _)| existing == value) {
+                        out.push((value.clone(), after_patchset));
+                    }
+                }
+            }
+        }
+        out
+    };
+    let planned_assertions = valid_role_assertions("Planned-by");
+    let orchestrated_assertions = valid_role_assertions("Orchestrated-by");
+    let reviewed_by_lines: Vec<String> = projected
+        .trailers
+        .iter()
+        .filter(|line| line.starts_with("Reviewed-by:"))
+        .cloned()
+        .collect();
+
+    let mut per_commit = Vec::with_capacity(commits.len());
+    for (ci, commit) in commits.iter().enumerate() {
+        let owner_ps = live_patchsets
             .iter()
-            .filter(|(_, message, applicable)| {
-                applicable.contains(line) && !contains(message, line)
-            })
-            .map(|(commit, _, _)| (*commit).to_string())
+            .find(|(ps_idx, _)| ancestor_cache[ps_idx][ci]);
+        let owner_ps_idx = owner_ps.map(|(ps_idx, _)| *ps_idx);
+
+        let is_after = |after_ps: Option<usize>| -> bool {
+            let Some(after_idx) = after_ps else {
+                return true;
+            };
+            if let Some(mask) = ancestor_cache.get(&after_idx) {
+                !mask[ci]
+            } else {
+                owner_ps_idx.is_some_and(|m| state.patchset_origin_index(m) > after_idx)
+            }
+        };
+
+        let existing_valid_plans = valid_block_values(commit.message, "Planned-by");
+        let has_valid_impl = !valid_block_values(commit.message, "Implemented-by").is_empty();
+        let has_valid_orch = !valid_block_values(commit.message, "Orchestrated-by").is_empty();
+
+        let mut candidates = Vec::new();
+
+        // 1. Planned-by (canonical order first)
+        let eligible_plans: Vec<&str> = planned_assertions
+            .iter()
+            .filter(|(_, after_ps)| is_after(*after_ps))
+            .map(|(value, _)| value.as_str())
             .collect();
-        if !commits.is_empty() {
-            missing.push((line.clone(), commits));
+        let preserves_other_plan = !existing_valid_plans.is_empty()
+            && existing_valid_plans.iter().any(|existing| {
+                !eligible_plans
+                    .iter()
+                    .any(|eligible| same_participant(existing, eligible))
+            });
+        if !preserves_other_plan {
+            for value in eligible_plans {
+                let line = format!("Planned-by: {value}");
+                if !candidates.contains(&line) {
+                    candidates.push(line);
+                }
+            }
+        }
+
+        // 2. Implemented-by (owning patchset only, unless commit already declares valid Implemented-by)
+        if !has_valid_impl {
+            if let Some((_, impls)) = owner_ps {
+                for value in impls {
+                    let line = format!("Implemented-by: {value}");
+                    if !candidates.contains(&line) {
+                        candidates.push(line);
+                    }
+                }
+            }
+        }
+
+        // 3. Reviewed-by (pre-integration qualifying approval covering the change)
+        for line in &reviewed_by_lines {
+            if !candidates.contains(line) {
+                candidates.push(line.clone());
+            }
+        }
+
+        // 4. Orchestrated-by (latest eligible phase only, unless commit already declares valid Orchestrated-by)
+        if !has_valid_orch {
+            let eligible_orchs: Vec<(&str, Option<usize>)> = orchestrated_assertions
+                .iter()
+                .filter(|(_, after_ps)| is_after(*after_ps))
+                .map(|(value, after_ps)| (value.as_str(), *after_ps))
+                .collect();
+            if let Some(latest_phase) = eligible_orchs.iter().map(|(_, after_ps)| *after_ps).max() {
+                for (value, after_ps) in eligible_orchs {
+                    if after_ps == latest_phase {
+                        let line = format!("Orchestrated-by: {value}");
+                        if !candidates.contains(&line) {
+                            candidates.push(line);
+                        }
+                    }
+                }
+            }
+        }
+
+        per_commit.push(applicable_for_commit(commit.message, &candidates, extra));
+    }
+
+    ScopedCommitTrailers {
+        projected,
+        per_commit,
+    }
+}
+
+/// Projected trailer lines applicable to and absent from one or more commits
+/// in `commits`, in the canonical order `scoped.projected.trailers` supplies
+/// them, each paired with the commits missing it.
+pub(crate) fn missing_scoped_in_range(
+    scoped: &ScopedCommitTrailers,
+    commits: &[RangeCommit<'_>],
+) -> Vec<(String, Vec<String>)> {
+    let mut missing = Vec::new();
+    for line in &scoped.projected.trailers {
+        let missing_commits: Vec<String> = commits
+            .iter()
+            .zip(&scoped.per_commit)
+            .filter(|(commit, applicable)| {
+                applicable.contains(line) && !contains(commit.message, line)
+            })
+            .map(|(commit, _)| commit.sha.to_string())
+            .collect();
+        if !missing_commits.is_empty() {
+            missing.push((line.clone(), missing_commits));
         }
     }
     missing
+}
+
+/// Filter change-level projected trailers for a `--shape no-ff` merge commit:
+/// omits any `Planned-by` or `Orchestrated-by` assertion recorded after the
+/// final effective patchset (supported by no subsequent work in the change).
+pub(crate) fn supported_for_merge_commit(
+    state: &crate::state::ChangeState,
+    projected: &[String],
+) -> Vec<String> {
+    let latest_origin = state
+        .patchsets
+        .len()
+        .checked_sub(1)
+        .map(|idx| state.patchset_origin_index(idx));
+    projected
+        .iter()
+        .filter(|line| {
+            let Some((role, value)) = line.split_once(':') else {
+                return true;
+            };
+            let role = role.trim();
+            let value = value.trim();
+            if !matches!(role, "Planned-by" | "Orchestrated-by") {
+                return true;
+            }
+            let Some(after_idx) = state
+                .contribution_role_meta
+                .get(&(role.to_string(), value.to_string()))
+                .and_then(|meta| meta.after_patchset)
+            else {
+                return true;
+            };
+            latest_origin.is_some_and(|origin| origin > after_idx)
+        })
+        .cloned()
+        .collect()
 }
 
 /// The trailer block a change projects, and a note for every contribution it

@@ -1901,6 +1901,7 @@ mod tests {
             schema: crate::state::CHANGE_STATE_SCHEMA,
             model_attributions: BTreeMap::new(),
             contribution_roles: BTreeMap::new(),
+            contribution_role_meta: BTreeMap::new(),
             dirty_tree_waiver: None,
             dangerous: false,
             kept: Vec::new(),

@@ -626,6 +626,7 @@ mod tests {
         Patchset {
             replay_origin: None,
             replayed_identical_from: None,
+            mechanical_rebase: false,
             budget_raise_ids: Vec::new(),
             id: "ps-2".into(),
             actor: "author".into(),

@@ -5881,13 +5881,16 @@ pub(crate) fn role_trailer_advisories(
     missing_role_trailers_advisory(state, cwd, head, policy, danger, &messages)
         .into_iter()
         .chain(placeholder_role_trailers_advisory(&messages))
+        .chain(single_participant_role_trailers_advisory(&messages))
         .collect()
 }
 
 /// Projected contribution lines a commit lacks. Only fresh coordinates from
 /// `trailers::for_change` (`Planned-by`, `Implemented-by`, `Reviewed-by`,
-/// `Orchestrated-by`) are advised: unresolved or placeholder values are notes
-/// in `arc trailers`, and no remedy appends a line that names nobody.
+/// `Orchestrated-by`) scoped to each commit's patchset and orchestration phase
+/// are advised: unresolved or placeholder values are notes in `arc trailers`,
+/// and no remedy appends a line that names nobody or credits unrelated earlier
+/// commits.
 fn missing_role_trailers_advisory(
     state: &ChangeState,
     cwd: &Path,
@@ -5896,15 +5899,38 @@ fn missing_role_trailers_advisory(
     danger: &DangerScope,
     messages: &[(String, Vec<u8>)],
 ) -> Option<Advisory> {
-    let projected = crate::trailers::for_change(
-        state,
-        &crate::trailers::ReviewProjection {
-            current_head: Some(head),
-            policy,
-            danger,
-        },
-    );
-    let missing = crate::trailers::missing_in_range(&projected.trailers, messages);
+    let review = crate::trailers::ReviewProjection {
+        current_head: Some(head),
+        policy,
+        danger,
+    };
+    let raw_commits = if crate::trailers::needs_commit_graph(state, messages, head) {
+        let revisions: Vec<&str> = messages.iter().map(|(sha, _)| sha.as_str()).collect();
+        gitio::read_commits(cwd, &revisions).ok()
+    } else {
+        None
+    };
+    let range_commits: Vec<crate::trailers::RangeCommit<'_>> = match &raw_commits {
+        Some(raw) if raw.len() == messages.len() => messages
+            .iter()
+            .zip(raw)
+            .map(|((sha, msg), commit)| crate::trailers::RangeCommit {
+                sha: sha.as_str(),
+                message: msg.as_slice(),
+                parents: Some(commit.parents.as_slice()),
+            })
+            .collect(),
+        _ => messages
+            .iter()
+            .map(|(sha, msg)| crate::trailers::RangeCommit {
+                sha: sha.as_str(),
+                message: msg.as_slice(),
+                parents: None,
+            })
+            .collect(),
+    };
+    let scoped = crate::trailers::scoped_for_commits(state, &review, &range_commits, &[]);
+    let missing = crate::trailers::missing_scoped_in_range(&scoped, &range_commits);
     if missing.is_empty() {
         return None;
     }
@@ -5921,11 +5947,14 @@ fn missing_role_trailers_advisory(
     // commit returned by `gitio::commits_from(cwd, first, head)` — which on a
     // merge DAG can include sibling commits outside `first`'s ancestry. Offer
     // that alternative only when the exact rewrite set is readable, stays
-    // inside `target..head`, and accepts every missing line without violating
-    // the single-participant rule.
-    let by_commit: BTreeMap<&str, &[u8]> = messages
+    // inside `target..head`, and accepts every missing line under commit
+    // scoping without violating the single-participant rule.
+    let by_commit: BTreeMap<&str, (&[u8], &[String])> = messages
         .iter()
-        .map(|(commit, message)| (commit.as_str(), message.as_slice()))
+        .zip(&scoped.per_commit)
+        .map(|((commit, message), applicable)| {
+            (commit.as_str(), (message.as_slice(), applicable.as_slice()))
+        })
         .collect();
     let missing_lines: Vec<String> = missing.iter().map(|(line, _)| line.clone()).collect();
     let bulk_safe = gitio::commits_from(cwd, first, head)
@@ -5933,15 +5962,15 @@ fn missing_role_trailers_advisory(
         .filter(|range| !range.is_empty())
         .is_some_and(|range| {
             range.iter().all(|commit| {
-                by_commit.get(commit.as_str()).is_some_and(|message| {
-                    let applicable =
-                        crate::trailers::applicable_for_commit(message, &projected.trailers, &[]);
-                    let rewritten = crate::trailers::edit(message, &[], &missing_lines);
-                    missing_lines.iter().all(|line| applicable.contains(line))
-                        && !crate::trailers::introduces_single_participant_issue(
-                            message, &rewritten,
-                        )
-                })
+                by_commit
+                    .get(commit.as_str())
+                    .is_some_and(|(message, applicable)| {
+                        let rewritten = crate::trailers::edit(message, &[], &missing_lines);
+                        missing_lines.iter().all(|line| applicable.contains(line))
+                            && !crate::trailers::introduces_single_participant_issue(
+                                message, &rewritten,
+                            )
+                    })
             })
         });
     let remedy = if bulk_safe {
@@ -6004,6 +6033,39 @@ fn placeholder_role_trailers_advisory(messages: &[(String, Vec<u8>)]) -> Option<
              same key stay; JSON-quote a field to encode an internal tab as \\t; \
              replacing or dropping trailers with --edits requires a fresh snapshot and \
              approval or declared debt",
+            found.join("; ")
+        ),
+    })
+}
+
+/// Commit `Planned-by` or `Orchestrated-by` lines that violate the
+/// single-participant rule: what `arc instructions git --check` reports as
+/// `single-participant`.
+fn single_participant_role_trailers_advisory(messages: &[(String, Vec<u8>)]) -> Option<Advisory> {
+    let mut found = Vec::new();
+    let mut first = None;
+    for (commit, message) in messages {
+        for issue in crate::trailers::check_contribution(message) {
+            if issue.kind != "single-participant" {
+                continue;
+            }
+            first.get_or_insert(commit.as_str());
+            found.push(format!(
+                "{commit}: {}: {} ({})",
+                issue.key, issue.value, issue.detail
+            ));
+        }
+    }
+    let first = first?;
+    Some(Advisory {
+        code: "single-participant-contribution-trailers",
+        detail: format!(
+            "commit role trailers credit planning or orchestration without another implementer: \
+             {}; `Planned-by` and `Orchestrated-by` credit work done for another participant: \
+             before integration run `arc rewrite trailers --from {first} --edits <file>`, \
+             where <file> opens with `# arc-trailer-edits/1` and holds, for each line named \
+             above, `<commit>\\tdrop\\t<exact line>` to omit it; dropping trailers with \
+             --edits requires a fresh snapshot and approval or declared debt",
             found.join("; ")
         ),
     })
@@ -6142,6 +6204,40 @@ mod tests {
         assert!(!advisory.detail.contains("--drop"), "{}", advisory.detail);
         assert!(!advisory.detail.contains("c1"), "{}", advisory.detail);
         assert!(placeholder_role_trailers_advisory(&messages[..1]).is_none());
+    }
+
+    #[test]
+    fn single_participant_advice_names_each_commit_and_line() {
+        let messages = vec![
+            (
+                "c1".to_string(),
+                b"feat: multi\n\nPlanned-by: claude:lead#high\nImplemented-by: codex:worker#medium\nOrchestrated-by: claude:lead#high\n"
+                    .to_vec(),
+            ),
+            (
+                "c2".to_string(),
+                b"feat: solo\n\nPlanned-by: claude:lead#high\nImplemented-by: claude:lead#high\nOrchestrated-by: claude:lead#high\n"
+                    .to_vec(),
+            ),
+        ];
+        let advisory = single_participant_role_trailers_advisory(&messages).unwrap();
+        assert_eq!(advisory.code, "single-participant-contribution-trailers");
+        assert!(
+            advisory.detail.contains("c2: Planned-by: claude:lead#high"),
+            "{}",
+            advisory.detail
+        );
+        assert!(
+            advisory
+                .detail
+                .contains("c2: Orchestrated-by: claude:lead#high"),
+            "{}",
+            advisory.detail
+        );
+        assert!(advisory.detail.contains("--from c2 --edits <file>"));
+        assert!(advisory.detail.contains("arc-trailer-edits/1"));
+        assert!(!advisory.detail.contains("c1"), "{}", advisory.detail);
+        assert!(single_participant_role_trailers_advisory(&messages[..1]).is_none());
     }
 
     #[test]

@@ -28,6 +28,10 @@ do not repeat an identical line.
 
 `Planned-by` and `Orchestrated-by` credit work done for at least one other
 participant. A single-participant commit carries only `Implemented-by`.
+On a multi-commit or multi-phase change, role credit scopes to the commits a
+participant actually implemented, planned, or coordinated: a repair contributor
+is not credited on earlier commits they did not author, and a later orchestrator
+is not credited on earlier commits they did not coordinate.
 
 Contribution comes from an explicit participant or source assertion. Process
 ancestry, a worker merely being spawned, and a plan merely being read do not
