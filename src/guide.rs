@@ -407,7 +407,9 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     snapshot from the current head. The view lists up to 24 choices and
     12 references per section, dropping whole rows to meet the byte limit.
     Kept rejections and constraints come first. Only explicitly
-    linked journal sources appear. Text, paths and action operands stay local.
+    linked journal sources appear. Titles, bodies, paths and action operands
+    stay local; text omits default-zero/false noise and raw state on linked
+    items (JSON keeps full fields).
 
     Status reports the action class in status order, separately from both
     review guards. A rejection reason becomes approval-rejected. Inspect
@@ -432,8 +434,10 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     active series and open workbench pointers from recorded local journal
     events without walking workbench directories.
 
-    Full startup joins only recorded links. Opening, brief and snapshot
-    pointers retain the original source even after consumption or archive.
+    Full startup joins only recorded links. Local sources carry validated
+    bare filenames up to 96 bytes (null with source-name-omitted otherwise).
+    Opening, brief and snapshot pointers retain the original source even after
+    consumption or archive.
     Digest compares that file with its recorded bytes. A published kind
     transition adds lineage. Pending publication, missing bytes and a changed
     digest are separate gaps. Series note and question event indices count

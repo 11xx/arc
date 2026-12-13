@@ -1,5 +1,6 @@
-//! Private startup context. Only typed facts and local references cross the
-//! output boundary. Neither an assignment nor permission follows from a match.
+//! Private startup context. Only typed facts, validated bare local
+//! identifiers, and local references cross the output boundary. Neither an
+//! assignment nor permission follows from a match.
 
 use super::{commands, gitio, journal, ChangeState, Ctx, Store};
 use crate::{config, ids, slots, status, ExecutionRole};
@@ -35,6 +36,8 @@ struct View {
     evidence: delta::Evidence,
     #[serde(skip)]
     subject_only: bool,
+    #[serde(skip)]
+    read_target: Option<String>,
     schema: &'static str,
     selection: &'static str,
     role: &'static str,
@@ -54,6 +57,7 @@ impl View {
         Self {
             evidence: delta::Evidence::default(),
             subject_only,
+            read_target: None,
             schema: SCHEMA,
             selection: "ledger-inaccessible",
             role: role.as_str(),
@@ -105,19 +109,24 @@ impl View {
                 }),
             self.role
         );
-        let read = match self.safe_read {
-            "log" => "arc log",
-            "choose" => "choose an ID and read arc resume --startup",
-            "journal" => "arc journal dir --explain",
-            "artifact" => "arc journal show with the supplied filename",
-            "item" => "arc progress with the supplied series",
-            _ => "arc guide orient",
+        let read: Cow<'_, str> = match self.safe_read {
+            "log" => match self.change_id.as_deref() {
+                Some(id) => Cow::Owned(format!("arc log {id}")),
+                None => Cow::Borrowed("arc log <CHANGE>"),
+            },
+            "choose" => Cow::Borrowed("arc resume --startup <CHANGE>"),
+            "journal" => Cow::Borrowed("arc journal dir --explain"),
+            "artifact" => match self.read_target.as_deref() {
+                Some(file) => Cow::Owned(format!("arc journal show {file}")),
+                None => Cow::Borrowed("arc journal show <FILE>"),
+            },
+            "item" => match self.read_target.as_deref() {
+                Some(series) => Cow::Owned(format!("arc progress {series}")),
+                None => Cow::Borrowed("arc progress <SERIES>"),
+            },
+            _ => Cow::Borrowed("arc guide orient"),
         };
-        let _ = writeln!(
-            out,
-            "Inspect only: {read} {}",
-            self.change_id.as_deref().unwrap_or("")
-        );
+        let _ = writeln!(out, "Inspect only: {read}");
         if self.incomplete {
             let reason = if !self.gaps.is_empty() {
                 self.gaps.join(", ")
@@ -129,14 +138,22 @@ impl View {
             let _ = writeln!(out, "Context incomplete: {reason}");
         }
         for row in &self.choices {
-            let _ = writeln!(
-                out,
-                "  {}  branch={} worktree={} lease={}",
-                row["change_id"].as_str().unwrap_or_default(),
-                row["branch_matches"],
-                row["worktree_matches"],
-                row["lease_names_change"]
-            );
+            let id = row["change_id"].as_str().unwrap_or_default();
+            let mut flags = Vec::new();
+            if row["branch_matches"] == Value::Bool(true) {
+                flags.push("branch=true");
+            }
+            if row["worktree_matches"] == Value::Bool(true) {
+                flags.push("worktree=true");
+            }
+            if row["lease_names_change"] == Value::Bool(true) {
+                flags.push("lease=true");
+            }
+            if flags.is_empty() {
+                let _ = writeln!(out, "  {id}");
+            } else {
+                let _ = writeln!(out, "  {id}  {}", flags.join(" "));
+            }
         }
         for key in [
             "comparison",
@@ -165,7 +182,7 @@ impl View {
             "exits",
         ] {
             if let Some(value) = self.facts.get(key) {
-                let _ = writeln!(out, "{key}: {}", text(value));
+                let _ = writeln!(out, "{key}: {}", text_fact(key, value));
             }
         }
         let _ = write!(out, "Journal: {}", self.journal);
@@ -263,17 +280,123 @@ impl View {
     }
 }
 
-fn text(value: &Value) -> String {
+fn is_zero(value: &Value) -> bool {
+    value.as_u64() == Some(0) || value.as_i64() == Some(0)
+}
+
+fn is_false(value: &Value) -> bool {
+    value.as_bool() == Some(false)
+}
+
+fn omit_text_field(
+    section: &str,
+    key: &str,
+    value: &Value,
+    object: &serde_json::Map<String, Value>,
+) -> bool {
+    // Linked items complete via their change's closure (`stage`); omit
+    // redundant raw `state` in text output only while keeping JSON unchanged.
+    if section == "items" && key == "state" && object.get("change_id").is_some_and(|v| !v.is_null())
+    {
+        return true;
+    }
+    match (section, key) {
+        (
+            "sources",
+            "predecessors"
+            | "successors"
+            | "archived_in_lineage"
+            | "consumed_in_lineage"
+            | "active_claims",
+        )
+        | ("items", "live_lanes")
+        | ("items_summary", "inactive")
+        | ("questions" | "wait", "deliveries")
+        | ("runs", "open_deferrals")
+        | ("operator_corrections", "pending" | "stale" | "uncertain")
+        | (
+            "activity",
+            "open" | "ended" | "unbound" | "conflicts" | "open_deferrals" | "fork_provenance",
+        )
+        | ("exits", "active_claims")
+        | ("brief", "required_probes" | "required_reads")
+        | ("guards", "history_count")
+        | ("status", "holds" | "open_findings" | "blocking_findings" | "unproved_items")
+        | ("recovery", "holds" | "unproved_items")
+        | ("milestones", "tracks")
+        | ("counts", "satisfied" | "pending" | "unknown") => is_zero(value),
+
+        ("sources", "pending_transition" | "consumed" | "history")
+        | ("items", "retired" | "wave" | "proof_required")
+        | ("linked_changes", "closed" | "assigned" | "active_claim")
+        | ("probes", "undischargeable")
+        | ("findings", "contested")
+        | ("claim", "stale" | "expired")
+        | ("snapshot", "claim_changed")
+        | ("brief", "plan")
+        | ("guards", "round_limit" | "scope_growth")
+        | ("status", "landing_pending" | "provisional_pending" | "needs_rebase" | "contested")
+        | ("recovery", "landing_pending" | "provisional_pending" | "blocked_by_changes")
+        | ("comparison", "reader_changed" | "prior_incomplete") => is_false(value),
+
+        ("linked_changes", "stale") => value.is_null() || is_false(value),
+        ("sources", "file")
+        | ("items", "id" | "change_id" | "wait" | "earlier_wave" | "resolution")
+        | ("runs", "round" | "change_id" | "brief" | "digest" | "outcome" | "ending")
+        | ("claim", "stage")
+        | ("checkout", "lease_names_change")
+        | ("snapshot", "brief_version")
+        | ("brief", "slice")
+        | ("guards", "decision" | "round_decision" | "growth_decision" | "unavailable")
+        | ("status", "brief_drift" | "verdict") => value.is_null(),
+
+        ("status", "blockers") | ("comparison", "no_longer_observed" | "newly_observed") => {
+            value.as_array().is_some_and(Vec::is_empty)
+        }
+        _ => false,
+    }
+}
+
+fn child_section<'a>(section: &'a str, key: &str) -> &'a str {
+    match (section, key) {
+        ("items", "prerequisites" | "earlier_wave") => "counts",
+        ("items", "milestones") => "milestones",
+        ("items", "wait") => "wait",
+        ("milestones", "question_gates") => "counts",
+        _ => section,
+    }
+}
+
+fn text_object_opt(section: &str, map: &serde_json::Map<String, Value>) -> Option<String> {
+    let mut parts = Vec::new();
+    for (k, v) in map {
+        if omit_text_field(section, k, v, map) {
+            continue;
+        }
+        let child = child_section(section, k);
+        let rendered = match v {
+            Value::Object(inner) => match text_object_opt(child, inner) {
+                Some(s) => s,
+                None => continue,
+            },
+            _ => text_fact(child, v),
+        };
+        parts.push(format!("{}={rendered}", k.replace('_', " ")));
+    }
+    (!parts.is_empty()).then(|| parts.join("  "))
+}
+
+fn text_fact(section: &str, value: &Value) -> String {
     match value {
         Value::Null => "—".to_string(),
         Value::String(s) => s.clone(),
         Value::Array(a) if a.is_empty() => "none".to_string(),
-        Value::Array(a) => a.iter().map(text).collect::<Vec<_>>().join(", "),
-        Value::Object(map) => map
+        Value::Array(a) => a
             .iter()
-            .map(|(k, v)| format!("{}={}", k.replace('_', " "), text(v)))
+            .map(|v| text_fact(section, v))
             .collect::<Vec<_>>()
-            .join("  "),
+            .join(", "),
+        Value::Object(map) => text_object_opt(section, map).unwrap_or_else(|| "none".to_string()),
         _ => value.to_string(),
     }
 }
@@ -852,8 +975,9 @@ fn references(state: &ChangeState, view: &mut View) {
     if !view.subject_only {
         return;
     }
-    // The source slot identifies the exact file on local drill-down without
-    // putting an artifact filename, path or body into automatic context.
+    // Subject-only reads skip journal joins: the source slot identifies the
+    // exact record on local drill-down without putting filenames, paths,
+    // titles or bodies into automatic context.
     let source = |file: &str, at: &str, index: usize| {
         let kind = source_kind(file);
         json!({"kind":kind,"at":at,"index":index})

@@ -1,5 +1,6 @@
 //! Exact local links for the full startup read. Every index is relative to
-//! its recorded parent. Journal and repository payloads stay off the wire.
+//! its recorded parent. Local sources expose only validated bare artifact
+//! filenames (<= 96 B); titles, paths and bodies stay off the wire.
 
 use super::{event_id, Anchor, ChangeState, Ctx, Fact, States, Store, View};
 use crate::commands::progress::reader::{recorded_stage, ItemRow};
@@ -35,10 +36,8 @@ fn valid_slug(value: &str) -> bool {
     !prev_hyphen
 }
 
-fn valid_series_file(file: &str) -> Option<&str> {
-    if file.len() > MAX_IDENTIFIER_BYTES
-        || series::bare_artifact_kind(file).as_deref() != Some(series::KIND)
-    {
+fn valid_artifact_file(file: &str) -> Option<&str> {
+    if file.len() > MAX_IDENTIFIER_BYTES || series::bare_artifact_kind(file).is_none() {
         return None;
     }
     let (ts, topic, kind) = journal::parse_artifact_name(file)?;
@@ -47,7 +46,12 @@ fn valid_series_file(file: &str) -> Option<&str> {
         && ts
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'T' | b'Z'));
-    (kind == series::KIND && valid_ts && valid_slug(&topic)).then_some(file)
+    (valid_ts && valid_slug(&topic) && valid_slug(&kind)).then_some(file)
+}
+
+fn valid_series_file(file: &str) -> Option<&str> {
+    valid_artifact_file(file)
+        .filter(|f| series::bare_artifact_kind(f).as_deref() == Some(series::KIND))
 }
 
 fn active_series_rows(local: &Local, states: &States) -> (usize, Vec<Value>) {
@@ -354,6 +358,13 @@ pub(super) fn inspect(ctx: &Ctx, anchor: Anchor<'_>, view: &mut View) {
         "artifact"
     };
     view.safe_read = view.selection;
+    view.read_target = match (anchor, item) {
+        (Anchor::Artifact(file), _) => valid_artifact_file(file).map(str::to_owned),
+        (Anchor::Item(_), Some((name, _))) => {
+            (valid_slug(name) || valid_series_file(name).is_some()).then(|| name.to_owned())
+        }
+        _ => None,
+    };
     view.incomplete = false;
     let store = match store {
         Ok(store) => store,
@@ -717,6 +728,11 @@ impl Links {
         mut row: Value,
         view: &mut View,
     ) {
+        let valid_file = valid_artifact_file(file);
+        if valid_file.is_none() {
+            view.gap("source-name-omitted");
+        }
+        row["file"] = json!(valid_file);
         let (chain, pending) = lineage(local, file, view);
         let before = chain
             .iter()

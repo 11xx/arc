@@ -3250,7 +3250,7 @@ fn startup_activity_recovers_planning_through_archive_and_retraction() {
             && text.contains("retracted")
             && text.contains("archived")
             && !text.contains("CANARY")
-            && !text.contains(&todo),
+            && text.contains(&todo),
         "{text}"
     );
     assert!(
@@ -3897,7 +3897,7 @@ fn startup_delta_separates_active_guard_decisions_from_review_and_routing() {
 #[test]
 fn startup_delta_tracks_unpinned_local_source_bytes_and_rejects_other_subjects() {
     let repo = Repo::new();
-    let (dir, file) = journal_artifact(&repo, "private-canary", "todo", "first CANARY\n");
+    let (dir, file) = journal_artifact(&repo, "unpinned-source", "todo", "first CANARY\n");
     let (_, decoy) = journal_artifact(&repo, "decoy", "todo", "first CANARY\n");
     let log = dir.join("events.jsonl");
     let events = fs::read(&log).unwrap();
@@ -4657,5 +4657,393 @@ fn startup_activity_orders_linked_changes_by_recency_and_groups_item_tiers() {
             "total": 1,
         }),
         "{change_view}"
+    );
+}
+
+#[test]
+fn startup_sources_emit_validated_bare_filenames_and_omit_invalid_or_oversize_names() {
+    let repo = Repo::new();
+    let (dir, valid_todo) = journal_artifact(
+        &repo,
+        "valid-task",
+        "todo",
+        "# CANARY valid title\nCANARY body text\n",
+    );
+    let (_, valid_plan) = journal_artifact(
+        &repo,
+        "valid-plan",
+        "plan",
+        "# CANARY plan title\nCANARY plan body\n",
+    );
+    let (_, oversize_todo) = journal_artifact(
+        &repo,
+        &format!("over-{}", "x".repeat(80)),
+        "todo",
+        "# CANARY oversize title\nCANARY oversize body\n",
+    );
+    assert!(valid_todo.len() <= 96);
+    assert!(oversize_todo.len() > 96);
+
+    // Valid bare local filename is emitted on local `sources`, while titles/bodies stay redacted.
+    let valid_view = startup(&repo, &repo.root, &["--journal", &valid_todo]);
+    assert_eq!(valid_view["schema"], "arc-startup/1");
+    assert_eq!(valid_view["sources"][0]["file"], valid_todo, "{valid_view}");
+    assert!(
+        !valid_view["gaps"]
+            .to_string()
+            .contains("source-name-omitted"),
+        "{valid_view}"
+    );
+    let valid_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["resume", "--startup", "--journal", &valid_todo]),
+        );
+    assert!(
+        valid_text.len() <= 8192
+            && !valid_text.contains("CANARY")
+            && valid_text.contains(&format!("file={valid_todo}"))
+            && valid_text.contains(&format!("Inspect only: arc journal show {valid_todo}")),
+        "{valid_text}"
+    );
+
+    // Oversize (>96 B) local filename emits `file: null` + `source-name-omitted` gap and fallback hint.
+    let over_view = startup(&repo, &repo.root, &["--journal", &oversize_todo]);
+    assert!(over_view["sources"][0]["file"].is_null(), "{over_view}");
+    assert_eq!(over_view["incomplete"], true, "{over_view}");
+    assert!(
+        over_view["gaps"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("source-name-omitted")),
+        "{over_view}"
+    );
+    assert!(
+        !over_view.to_string().contains(&oversize_todo),
+        "{over_view}"
+    );
+    let over_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["resume", "--startup", "--journal", &oversize_todo]),
+        );
+    assert!(
+        over_text.len() <= 8192
+            && !over_text.contains("CANARY")
+            && !over_text.contains(&oversize_todo)
+            && over_text.contains("source-name-omitted")
+            && over_text.contains("Inspect only: arc journal show <FILE>"),
+        "{over_text}"
+    );
+
+    // Non-slug (uppercase) local artifact filename passes `bare_artifact_kind` but is omitted by strict validation.
+    let bad_name = "20261213T010203Z-CANARY-todo.md";
+    fs::write(dir.join(bad_name), "# CANARY bad title\n").unwrap();
+    let bad_view = startup(&repo, &repo.root, &["--journal", bad_name]);
+    assert_eq!(bad_view["selection"], "artifact", "{bad_view}");
+    assert!(bad_view["sources"][0]["file"].is_null(), "{bad_view}");
+    assert!(
+        bad_view["gaps"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("source-name-omitted")),
+        "{bad_view}"
+    );
+    let bad_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["resume", "--startup", "--journal", bad_name]),
+        );
+    assert!(
+        bad_text.len() <= 8192
+            && !bad_text.contains("CANARY")
+            && bad_text.contains("source-name-omitted")
+            && bad_text.contains("Inspect only: arc journal show <FILE>"),
+        "{bad_text}"
+    );
+
+    // Change-mode local sources emit validated `file`; subject-only stays slot-only without `file`.
+    let id = begin_change(&repo, "with-plan", None);
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "brief",
+                &id,
+                "--body-file",
+                "-",
+                "--plan-ref",
+                &valid_plan,
+                "--plan-slice",
+                "s1",
+            ])
+            .write_stdin("CANARY brief body\n"),
+    );
+    let change_view = startup(&repo, &repo.root, &[&id]);
+    assert_eq!(change_view["sources"][0]["at"], "brief", "{change_view}");
+    assert_eq!(
+        change_view["sources"][0]["file"], valid_plan,
+        "{change_view}"
+    );
+    let subject_only = startup(&repo, &repo.root, &["--subject-only", &id]);
+    assert!(
+        subject_only["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row.get("file").is_none()),
+        "{subject_only}"
+    );
+}
+
+#[test]
+fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolates_hints() {
+    let repo = Repo::new();
+    let assert_no_trailing_ws = |text: &str| {
+        assert!(text.len() <= 8192, "exceeded 8 KiB: {}", text.len());
+        assert!(!text.contains("CANARY"), "leaked canary:\n{text}");
+        for (i, line) in text.lines().enumerate() {
+            assert_eq!(
+                line,
+                line.trim_end(),
+                "trailing whitespace on line {}:\n{text}",
+                i + 1
+            );
+        }
+    };
+
+    // Orient mode (no-ledger) and journal mode (unbound) hints have no trailing spaces.
+    let no_ledger_text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    assert_no_trailing_ws(&no_ledger_text);
+    assert!(
+        no_ledger_text.contains("Inspect only: arc guide orient"),
+        "{no_ledger_text}"
+    );
+    assert!(
+        !no_ledger_text.contains("active claims=0"),
+        "{no_ledger_text}"
+    );
+
+    let plain = repo.home.join("unbound-dir");
+    fs::create_dir(&plain).unwrap();
+    let unbound_text = stdout(repo.arc(&plain).args(["resume", "--startup"]));
+    assert_no_trailing_ws(&unbound_text);
+    assert!(
+        unbound_text.contains("Inspect only: arc journal dir --explain"),
+        "{unbound_text}"
+    );
+
+    // Build an integrated change, an open change, a local todo source, and a progress series.
+    let (_, todo) = journal_artifact(&repo, "compact-src", "todo", "# CANARY todo title\n");
+    let (done_id, done_work, _) = change_with_patchset(&repo, "done-linked");
+    stdout(
+        repo.arc(&done_work)
+            .args(["review", "--verdict", "approved"]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["integrate", "--cleanup", &done_id]),
+    );
+    let open_id = begin_change(&repo, "open-linked", None);
+
+    let series_file = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "ergo",
+        "--title",
+        "CANARY series title",
+        "--item",
+        "CANARY integrated item",
+        "--item",
+        "CANARY open linked item",
+        "--item",
+        "CANARY unlinked item",
+        "--from",
+        &format!("i3={todo}"),
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_owned();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "ergo", "i1", &done_id]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "ergo", "i2", &open_id]),
+    );
+
+    // Choose mode (repo root with open change): crisp placeholder hint, no default-false choice noise,
+    // and exits omits active_claims=0 in text while retaining it in JSON.
+    let choose_json = startup(&repo, &repo.root, &[]);
+    assert_eq!(choose_json["safe_read"], "choose", "{choose_json}");
+    assert_eq!(choose_json["exits"]["active_claims"], 0, "{choose_json}");
+    let choose_text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    assert_no_trailing_ws(&choose_text);
+    assert!(
+        choose_text.contains("Inspect only: arc resume --startup <CHANGE>")
+            && choose_text.contains(&open_id)
+            && !choose_text.contains("branch=false")
+            && !choose_text.contains("worktree=false")
+            && !choose_text.contains("lease=null")
+            && !choose_text.contains("active claims=0"),
+        "{choose_text}"
+    );
+
+    // Change mode: interpolated `arc log <id>` hint.
+    let change_text = stdout(repo.arc(&repo.root).args(["resume", "--startup", &open_id]));
+    assert_no_trailing_ws(&change_text);
+    assert!(
+        change_text.contains(&format!("Inspect only: arc log {open_id}")),
+        "{change_text}"
+    );
+
+    // Artifact mode on series: JSON retains all zero/false fields and raw `state: "open"` on linked items;
+    // text omits default-zero/false noise and omits raw `state` on linked items.
+    let series_json = startup(&repo, &repo.root, &["--journal", &series_file]);
+    assert_eq!(series_json["schema"], "arc-startup/1");
+    let json_items = series_json["items"].as_array().unwrap();
+    let i1_json = json_items.iter().find(|r| r["id"] == "i1").unwrap();
+    assert_eq!(i1_json["stage"], "integrated", "{i1_json}");
+    assert_eq!(i1_json["state"], "open", "{i1_json}");
+    assert_eq!(i1_json["change_id"], done_id, "{i1_json}");
+    assert_eq!(i1_json["live_lanes"], 0);
+    assert_eq!(i1_json["retired"], false);
+    assert_eq!(series_json["sources"][0]["predecessors"], 0);
+    assert_eq!(series_json["sources"][0]["successors"], 0);
+    assert_eq!(series_json["sources"][0]["pending_transition"], false);
+    assert_eq!(series_json["sources"][0]["archived_in_lineage"], 0);
+    assert_eq!(series_json["sources"][0]["consumed_in_lineage"], 0);
+    assert_eq!(series_json["sources"][0]["active_claims"], 0);
+
+    let series_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["resume", "--startup", "--journal", &series_file]),
+        );
+    assert_no_trailing_ws(&series_text);
+    assert!(
+        series_text.contains(&format!("Inspect only: arc journal show {series_file}")),
+        "{series_text}"
+    );
+    for noise in [
+        "predecessors=0",
+        "successors=0",
+        "pending transition=false",
+        "archived in lineage=0",
+        "consumed in lineage=0",
+        "active claims=0",
+        "live lanes=0",
+        "retired=false",
+        "proof required=false",
+        "wave=false",
+        "prerequisites=",
+        "milestones=",
+    ] {
+        assert!(
+            !series_text.contains(noise),
+            "default noise `{noise}` should be omitted in text:\n{series_text}"
+        );
+    }
+
+    // Linked integrated item (`--item ergo:i1`): omits raw `state=open` in text, keeps `state: "open"` in JSON,
+    // and interpolates `arc progress ergo` (and `arc progress <series_file>` when addressed by filename).
+    let i1_view = startup(&repo, &repo.root, &["--item", "ergo:i1"]);
+    assert_eq!(i1_view["items"][0]["stage"], "integrated");
+    assert_eq!(i1_view["items"][0]["state"], "open");
+    assert_eq!(i1_view["items"][0]["change_id"], done_id);
+    let i1_text = stdout(
+        repo.arc(&repo.root)
+            .args(["resume", "--startup", "--item", "ergo:i1"]),
+    );
+    assert_no_trailing_ws(&i1_text);
+    assert!(
+        i1_text.contains("Inspect only: arc progress ergo")
+            && i1_text.contains("stage=integrated")
+            && i1_text.contains(&format!("change id={done_id}"))
+            && !i1_text.contains("state="),
+        "{i1_text}"
+    );
+    let i1_by_file_text = stdout(repo.arc(&repo.root).args([
+        "resume",
+        "--startup",
+        "--item",
+        &format!("{series_file}:i1"),
+    ]));
+    assert_no_trailing_ws(&i1_by_file_text);
+    assert!(
+        i1_by_file_text.contains(&format!("Inspect only: arc progress {series_file}")),
+        "{i1_by_file_text}"
+    );
+
+    // Unlinked item (`--item ergo:i3`): keeps `state=open` in text and shows bare source filename.
+    let i3_text = stdout(
+        repo.arc(&repo.root)
+            .args(["resume", "--startup", "--item", "ergo:i3"]),
+    );
+    assert_no_trailing_ws(&i3_text);
+    assert!(
+        i3_text.contains("stage=open")
+            && i3_text.contains("state=open")
+            && i3_text.contains(&format!("file={todo}")),
+        "{i3_text}"
+    );
+
+    // Non-zero / true signals STILL render in compacted text while zero sub-fields stay omitted.
+    stdout(repo.arc(&repo.root).args([
+        "claim",
+        &todo,
+        "--session",
+        "CANARY",
+        "--harness",
+        "codex",
+    ]));
+    stdout(repo.arc(&repo.root).args([
+        "journal",
+        "lane",
+        "open",
+        "lane-1",
+        "--item",
+        "ergo:i3",
+        "--session",
+        "CANARY",
+        "--harness",
+        "codex",
+        "--status",
+        "CANARY",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "depend", "ergo", "i3", "--on", "i1"]),
+    );
+    let active_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["resume", "--startup", "--item", "ergo:i3"]),
+        );
+    assert_no_trailing_ws(&active_text);
+    assert!(
+        active_text.contains("active claims=1")
+            && active_text.contains("live lanes=1")
+            && active_text.contains("prerequisites=satisfied=1")
+            && !active_text.contains("pending=0")
+            && !active_text.contains("unknown=0"),
+        "{active_text}"
+    );
+
+    // Observation digests remain unaffected and round-trip cleanly with zero invalidations.
+    let obs1 = compared(&repo, &repo.root, &["--item", "ergo:i3"], "session-a", None);
+    let obs2 = compared(
+        &repo,
+        &repo.root,
+        &["--item", "ergo:i3"],
+        "session-a",
+        Some(&obs1),
+    );
+    assert_eq!(obs2["comparison"]["state"], "observed-only", "{obs2}");
+    assert_eq!(
+        obs2["comparison"]["invalidated"],
+        serde_json::json!([]),
+        "{obs2}"
     );
 }
