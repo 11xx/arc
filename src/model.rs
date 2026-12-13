@@ -4917,11 +4917,17 @@ pub(crate) fn portable_quantity_reason(reason: &str) -> bool {
     )
 }
 
+/// Why a Claude family reconciliation is withheld when its parent recording's
+/// length or SHA-256 digest is absent or does not match the primary measurement.
+pub(crate) const RECONCILIATION_SOURCE_MISMATCH: &str =
+    "reconciliation source does not match the measurement";
+
 pub(crate) fn portable_residual_reason(reason: &str) -> bool {
     matches!(
         reason,
         "reconciliation read failed"
             | "reconciliation frontier differs from the measurement"
+            | RECONCILIATION_SOURCE_MISMATCH
             | "retained reconciliation gap"
     )
 }
@@ -5674,6 +5680,17 @@ mod tests {
         assert!(residual(
             &|r| r.unavailable = Some("No such file: /home/user".into())
         ));
+        for reason in [
+            "reconciliation read failed",
+            "reconciliation frontier differs from the measurement",
+            RECONCILIATION_SOURCE_MISMATCH,
+            "retained reconciliation gap",
+        ] {
+            assert!(
+                !residual(&|r| r.unavailable = Some(reason.into())),
+                "portable residual reason rejected: {reason}"
+            );
+        }
     }
 
     /// Claim: an event written before arc stamped invocations loads with no

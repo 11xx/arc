@@ -6052,11 +6052,13 @@ RULES THAT CHANGE WHAT YOU DO
     kind is named outside assignment coverage with its event count, never
     zero. A Claude session's recorded total is
     reconciled per counter with the requests its recording family
-    identifies. The residual is the signed difference, never clamped, with
+    identifies against the measured recording's frontier and SHA-256 digest.
+    The residual is the signed difference, never clamped, with
     tapes' status (`reconciled`, `conflict`, `discrepancy` or `withheld`) and
     fixed reasons; a conflict, a recorded total below its requests, qualifies
     the counter it understates, a withheld counter has no residual, and a
-    family that cannot be read leaves only the residual unavailable.
+    family that cannot be read or whose parent recording does not match both
+    the measured frontier and digest leaves only the residual unavailable.
     A native child a binding names is an executor row measured from its own
     recording by its own requests, with `parent` naming the session that
     spawned it, roles from its bindings' `--executor-role`, and its agent

@@ -2041,6 +2041,115 @@ fn an_unenumerable_claude_family_is_never_reconciled_and_leaves_the_measurement_
 }
 
 #[test]
+fn retained_source_mismatch_residual_replays_and_exports_preserving_primary_totals() {
+    for reason in [
+        "reconciliation source does not match the measurement",
+        "reconciliation frontier differs from the measurement",
+    ] {
+        let repo = Repo::new();
+        let change = begin_without_checkout(&repo, "residual-mismatch", &[]);
+        let id = "99999999-9999-4999-8999-999999999999";
+        let path = claude_with_total(&repo, id, 100, 0.03);
+        bind(&repo, &dispatch(&repo, "--change", &change), "claude", id);
+        let fresh = report(&repo, &change);
+        let fresh_row = session(&fresh, &format!("claude:{id}"));
+        let expected_digest = fresh_row["measurement"]["digest"].clone();
+        let expected_frontier = fresh_row["measurement"]["frontier"].clone();
+        stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
+
+        let mut rewrote = false;
+        for entry in fs::read_dir(repo.root.join(".git/arc/repository/events")).unwrap() {
+            let event_path = entry.unwrap().path();
+            let mut event: Value = serde_json::from_slice(&fs::read(&event_path).unwrap()).unwrap();
+            if event["event_type"] == "cost-facts-retained" && event["executor_harness"] == "claude"
+            {
+                event["facts"]["residual"] = json!({
+                    "unavailable": reason,
+                    "scope_established": false,
+                });
+                fs::write(event_path, serde_json::to_vec(&event).unwrap()).unwrap();
+                rewrote = true;
+            }
+        }
+        assert!(rewrote, "expected retained claude cost facts event");
+        fs::remove_file(&path).unwrap();
+
+        let replayed = report(&repo, &change);
+        let row = session(&replayed, &format!("claude:{id}"));
+        assert_eq!(row["measurement"]["source"], "retained", "{replayed}");
+        assert_eq!(row["measurement"]["digest"], expected_digest, "{replayed}");
+        assert_eq!(
+            row["measurement"]["frontier"], expected_frontier,
+            "{replayed}"
+        );
+        assert_eq!(usd(&row["totals"]), Some(0.03), "{replayed}");
+        assert_eq!(
+            quantity(&row["totals"], "resource-quantity", Some("input"))["amount"],
+            100,
+            "{replayed}"
+        );
+        assert_eq!(
+            quantity(&row["totals"], "resource-quantity", Some("input"))["status"],
+            "complete",
+            "{replayed}"
+        );
+        assert_eq!(
+            row["measurement"]["residual"],
+            json!({"unavailable": reason, "scope_established": false}),
+            "{replayed}"
+        );
+        assert_eq!(
+            replayed["coverage"]["measurement"]["residual"]["status"], "incomplete",
+            "{replayed}"
+        );
+        assert_eq!(
+            replayed["coverage"]["measurement"]["residual"]["sessions"][format!("claude:{id}")],
+            json!({"status": "unavailable", "unavailable": reason, "counters": {}}),
+            "{replayed}"
+        );
+        assert!(!replayed.to_string().contains(repo.home.to_str().unwrap()));
+
+        let detail = stdout(
+            repo.arc(&repo.root)
+                .args(["cost", "show", "--detail", &change]),
+        );
+        assert!(detail.contains(reason), "{detail}");
+        assert!(!detail.contains(repo.home.to_str().unwrap()), "{detail}");
+
+        // Bundle export and import preserve the portable mismatch reason and primary totals.
+        let bundle = repo.home.join("residual-mismatch-bundle.json");
+        stdout(repo.arc(&repo.root).args([
+            "export",
+            &change,
+            "--output",
+            bundle.to_str().unwrap(),
+        ]));
+        let peer = Repo::new();
+        stdout(
+            peer.arc(&peer.root)
+                .args(["import", bundle.to_str().unwrap()]),
+        );
+        let imported = report(&peer, &change);
+        let imported_row = session(&imported, &format!("claude:{id}"));
+        assert_eq!(
+            imported_row["measurement"]["residual"],
+            json!({"unavailable": reason, "scope_established": false}),
+            "{imported}"
+        );
+        assert_eq!(
+            imported_row["measurement"]["digest"], expected_digest,
+            "{imported}"
+        );
+        assert_eq!(usd(&imported_row["totals"]), Some(0.03), "{imported}");
+        assert_eq!(
+            quantity(&imported_row["totals"], "resource-quantity", Some("input"))["amount"],
+            100,
+            "{imported}"
+        );
+    }
+}
+
+#[test]
 fn a_written_zero_cost_beside_usage_stays_unpriced() {
     let repo = Repo::new();
     let id = "99999999-9999-4999-8999-999999999999";

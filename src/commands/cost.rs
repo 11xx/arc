@@ -29,6 +29,7 @@ use crate::model::{
     CostFacts, CostLineage, CostListPrice, CostNativeChild, CostPricing, CostRelative,
     CostRequestTerms, CostResidual, CostResidualSource, CostSegment, CostSpans, Event, Payload,
     COUNTERS_READ_WINDOW, COUNTERS_SINCE_RESET, DISJOINT_CATEGORIES,
+    RECONCILIATION_SOURCE_MISMATCH,
 };
 use agent_tapes_core::attribution::{Basis, Owner, Take, Tier};
 use agent_tapes_core::measurement::{MeasurementCompleteness, MeasurementReason};
@@ -2487,7 +2488,9 @@ fn read_fresh(
         facts.residual = Some(residual(
             backend.as_ref(),
             &resolved.session,
+            &read,
             facts.frontier,
+            facts.digest.as_deref(),
         ));
         qualify_residual(&mut facts, harness);
     }
@@ -3581,22 +3584,45 @@ fn unavailable_residual(reason: &str) -> CostResidual {
 }
 
 /// The recording family's reconciliation, as tapes answers it. A failed read
-/// leaves only the residual unavailable; the session's measurement stands.
-/// Recording locators, notes and errors are not kept.
+/// or a parent source whose length and SHA-256 digest do not match the primary
+/// measurement leaves only the residual unavailable; the session's measurement
+/// stands. Recording locators, notes and errors are not kept.
 fn residual(
     backend: &dyn agent_tapes_core::backend::Backend,
     session: &agent_tapes_core::model::Session,
+    read: &agent_tapes_core::backend::StreamedTranscript,
     frontier: u64,
+    digest: Option<&str>,
 ) -> CostResidual {
-    let Ok(answer) = backend.usage_reconciliation(session) else {
-        return unavailable_residual("reconciliation read failed");
+    let answer = match backend.usage_reconciliation_after(session, read) {
+        Ok(answer) => answer,
+        Err(error)
+            if error
+                .chain()
+                .any(|cause| cause.is::<agent_tapes_core::backend::SourceChanged>()) =>
+        {
+            return unavailable_residual(RECONCILIATION_SOURCE_MISMATCH);
+        }
+        Err(_) => return unavailable_residual("reconciliation read failed"),
     };
-    let parent = answer
+    let mut parents = answer
         .sources
         .iter()
-        .find(|source| source.role == agent_tapes_core::reconcile::SourceRole::Parent);
-    if parent.and_then(|source| source.length) != Some(frontier) {
-        return unavailable_residual("reconciliation frontier differs from the measurement");
+        .filter(|source| source.role == agent_tapes_core::reconcile::SourceRole::Parent);
+    let parent = match (parents.next(), parents.next()) {
+        (Some(parent), None) => Some(parent),
+        _ => None,
+    };
+    let matches_parent = parent.is_some_and(|source| {
+        source.length == Some(frontier)
+            && digest
+                .and_then(|expected| expected.strip_prefix("sha256:"))
+                .filter(|expected| !expected.is_empty())
+                .zip(source.sha256.as_deref())
+                .is_some_and(|(expected, actual)| expected == actual)
+    });
+    if !matches_parent {
+        return unavailable_residual(RECONCILIATION_SOURCE_MISMATCH);
     }
     let mut residual = CostResidual {
         unavailable: None,
@@ -8150,5 +8176,666 @@ per_million = { uncached_input = 2.0, cache_read = 0.2, cache_write_5m = 2.5, ou
         assert!(est_pi.at_most.is_none(), "{est_pi:?}");
         assert!((est_pi.amount.unwrap() - 3.0).abs() < 1e-9, "{est_pi:?}");
         assert_eq!(est_pi.models, vec!["fixture-model", "fixture-model-max"]);
+    }
+
+    #[test]
+    fn equal_length_different_digest_reconciliation_withholds_residual_without_leaking_conflict() {
+        use agent_tapes_core::backend::Query;
+        use agent_tapes_core::backend::{
+            Backend, Listing, SourceChanged, StreamOptions, StreamedTranscript,
+        };
+        use agent_tapes_core::model::{
+            Accounting, AccountingBasis, AccountingCoverage, Cost, KindDeclaration, Session,
+            SourceDescriptor, Tokens, Transcript, Truncation, Turn, TurnSelection,
+        };
+        use agent_tapes_core::reconcile::{
+            CounterReconciliation, CounterStatus, IdentifiedRequests, ReconciledSource,
+            Reconciliation, SourceRole, RECONCILIATION_RULES,
+        };
+        use agent_tapes_core::usage::UsageDetail;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        const SESSION_ID: &str = "11111111-1111-4111-8111-111111111111";
+        const LENGTH: u64 = 512;
+        const SHA_A: [u8; 32] = [0xaa; 32];
+        const SHA_B: [u8; 32] = [0xbb; 32];
+
+        enum ReconcileMode {
+            /// Do not override `usage_reconciliation_after`; let the trait
+            /// default delegate to `usage_reconciliation`.
+            DefaultAfter(Reconciliation),
+            /// Override `usage_reconciliation_after`, recording that it was
+            /// called with the primary `StreamedTranscript`.
+            PinnedAfter(Reconciliation),
+            SourceChanged,
+            ReadError,
+        }
+
+        struct TwoReadClaudeBackend {
+            session: Session,
+            primary_length: u64,
+            primary_sha: [u8; 32],
+            mode: ReconcileMode,
+            after_called: Arc<AtomicBool>,
+            after_saw_primary_length: Arc<AtomicBool>,
+        }
+
+        impl Backend for TwoReadClaudeBackend {
+            fn harness(&self) -> &'static str {
+                "claude"
+            }
+
+            fn available(&self) -> bool {
+                true
+            }
+
+            fn list(&self, _query: &Query) -> anyhow::Result<Listing> {
+                Ok(Listing {
+                    sessions: vec![self.session.clone()],
+                    ..Listing::default()
+                })
+            }
+
+            fn locate(&self, id: &str) -> anyhow::Result<Option<Session>> {
+                Ok((id == self.session.id).then(|| self.session.clone()))
+            }
+
+            fn transcript(&self, _session: &Session, _tail: usize) -> anyhow::Result<Transcript> {
+                Ok(Transcript::new(
+                    self.session.clone(),
+                    Vec::new(),
+                    Truncation::default(),
+                    None,
+                    Vec::new(),
+                ))
+            }
+
+            fn kinds(&self) -> KindDeclaration {
+                KindDeclaration {
+                    recordable: TurnSelection::omit([]),
+                    user_default: None,
+                }
+            }
+
+            fn stream_transcript_with(
+                &self,
+                _session: &Session,
+                _replay: Option<&StreamedTranscript>,
+                _options: StreamOptions,
+                _turn: &mut dyn FnMut(Turn) -> anyhow::Result<()>,
+            ) -> anyhow::Result<StreamedTranscript> {
+                Ok(StreamedTranscript::frozen(
+                    self.primary_length,
+                    "stat:1:1:512:0:0:0:0".to_string(),
+                    self.primary_sha,
+                ))
+            }
+
+            fn stream_session(
+                &self,
+                _session: &Session,
+                _read: &StreamedTranscript,
+            ) -> anyhow::Result<Session> {
+                Ok(self.session.clone())
+            }
+
+            fn usage_reconciliation(&self, _session: &Session) -> anyhow::Result<Reconciliation> {
+                match &self.mode {
+                    ReconcileMode::DefaultAfter(answer) | ReconcileMode::PinnedAfter(answer) => {
+                        Ok(answer.clone())
+                    }
+                    ReconcileMode::SourceChanged => {
+                        Err(SourceChanged("recording source changed between pinned reads").into())
+                    }
+                    ReconcileMode::ReadError => anyhow::bail!("reconciliation backend i/o error"),
+                }
+            }
+
+            fn usage_reconciliation_after(
+                &self,
+                session: &Session,
+                read: &StreamedTranscript,
+            ) -> anyhow::Result<Reconciliation> {
+                self.after_called.store(true, Ordering::SeqCst);
+                self.after_saw_primary_length
+                    .store(read.source_length == self.primary_length, Ordering::SeqCst);
+                match &self.mode {
+                    ReconcileMode::DefaultAfter(_) => self.usage_reconciliation(session),
+                    ReconcileMode::PinnedAfter(answer) => Ok(answer.clone()),
+                    ReconcileMode::SourceChanged => {
+                        Err(SourceChanged("recording source changed between pinned reads").into())
+                    }
+                    ReconcileMode::ReadError => anyhow::bail!("reconciliation backend i/o error"),
+                }
+            }
+        }
+
+        let hex_a = hex::encode(SHA_A);
+        let hex_b = hex::encode(SHA_B);
+        let tokens_a = Tokens {
+            input: Some(100),
+            output: Some(25),
+            reasoning: None,
+            cache_read: Some(0),
+            cache_write: Some(0),
+        };
+        let mut completeness_a = MeasurementCompleteness::default();
+        // Attach one unrelated gap on `output` to verify unrelated gaps survive.
+        completeness_a.qualify("output", MeasurementReason::StoppedAttempt);
+        let session = Session {
+            id: SESSION_ID.to_string(),
+            source: SourceDescriptor::installed("claude", "/dev/null"),
+            metadata: None,
+            model: None,
+            model_observation: None,
+            model_selections: Vec::new(),
+            launch: None,
+            title: None,
+            derived_title: None,
+            derived_title_truncated: None,
+            directory: None,
+            started_at: None,
+            last_activity_at: None,
+            live: None,
+            cost: Cost::from_written(0.03, Some(&tokens_a)),
+            tokens: Some(tokens_a.clone()),
+            accounting: Some(Accounting {
+                basis: AccountingBasis::RecordedTotal,
+                coverage: AccountingCoverage::Session,
+                selection: None,
+            }),
+            start_uncertain: false,
+            occurrence: None,
+            usage_detail: Some(UsageDetail {
+                measurement_completeness: completeness_a,
+                ..UsageDetail::default()
+            }),
+            list_price_estimate: None,
+            t3: None,
+        };
+
+        let make_source =
+            |role: SourceRole, length: Option<u64>, sha256: Option<String>| ReconciledSource {
+                role,
+                agent_id: (role == SourceRole::Child).then(|| "agent-1".to_string()),
+                locator: "file:/dev/null".to_string(),
+                revision: Some("stat:1:1:512:0:0:0:1".to_string()),
+                length,
+                sha256,
+                complete: true,
+                records: 1,
+                requests: 1,
+                unkeyed: 0,
+                unkeyed_tokens: None,
+                unrequested: 0,
+                failed: 0,
+                unrecognized_usage: 0,
+                skipped: 0,
+                identified: Some(tokens_a.clone()),
+                error: None,
+            };
+        let make_reconciliation = |sources: Vec<ReconciledSource>, conflict: bool| Reconciliation {
+            rules: RECONCILIATION_RULES,
+            sources,
+            recorded: None,
+            identified: IdentifiedRequests {
+                identity_coverage: "validated-family",
+                requests: Some(1),
+                cross_recording: Some(0),
+                revised: 0,
+                conflicts: 0,
+                conflicting: Vec::new(),
+                tokens: Some(tokens_a.clone()),
+                unkeyed: None,
+                complete: true,
+            },
+            counters: vec![CounterReconciliation {
+                counter: "input",
+                recorded: Some(if conflict { 60 } else { 100 }),
+                identified: Some(100),
+                difference: Some(if conflict { -40 } else { 0 }),
+                status: if conflict {
+                    CounterStatus::Conflict
+                } else {
+                    CounterStatus::Reconciled
+                },
+                reasons: if conflict {
+                    vec!["recorded-below-identified"]
+                } else {
+                    Vec::new()
+                },
+            }],
+            by_model: Vec::new(),
+            scope_established: !conflict,
+            missing: if conflict {
+                vec!["recorded-total-membership"]
+            } else {
+                Vec::new()
+            },
+            notes: Vec::new(),
+        };
+
+        let run_case = |mode: ReconcileMode| {
+            let after_called = Arc::new(AtomicBool::new(false));
+            let after_saw_primary_length = Arc::new(AtomicBool::new(false));
+            let mut stores = BTreeMap::new();
+            stores.insert(
+                "claude".to_string(),
+                vec![Box::new(TwoReadClaudeBackend {
+                    session: session.clone(),
+                    primary_length: LENGTH,
+                    primary_sha: SHA_A,
+                    mode,
+                    after_called: after_called.clone(),
+                    after_saw_primary_length: after_saw_primary_length.clone(),
+                }) as Box<dyn Backend>],
+            );
+            let backends = Backends {
+                stores: std::sync::OnceLock::from(stores),
+                notes: None,
+            };
+            let facts = read_fresh(&backends, "claude", SESSION_ID, &Plan::default(), 0).unwrap();
+            assert!(
+                after_called.load(Ordering::SeqCst),
+                "residual() must prefer usage_reconciliation_after"
+            );
+            assert!(
+                after_saw_primary_length.load(Ordering::SeqCst),
+                "usage_reconciliation_after must receive the primary read"
+            );
+            facts
+        };
+
+        let expected_digest = format!("sha256:{hex_a}");
+        let assert_primary_intact = |facts: &CostFacts| {
+            assert_eq!(facts.frontier, LENGTH);
+            assert_eq!(facts.digest.as_deref(), Some(expected_digest.as_str()));
+            assert_eq!(facts.counters.input, Some(100));
+            assert_eq!(facts.counters.output, Some(25));
+            assert_eq!(facts.harness_estimate_usd, Some(0.03));
+            assert!(facts.incomplete.is_empty(), "{:?}", facts.incomplete);
+            // Unrelated gap on `output` from A stays intact.
+            assert!(
+                facts
+                    .quantity_gaps
+                    .as_ref()
+                    .and_then(|gaps| gaps.get("output"))
+                    .is_some_and(|reasons| !reasons.is_empty()),
+                "unrelated gap on output was lost: {:?}",
+                facts.quantity_gaps
+            );
+            assert!(facts.portable(), "facts must stay portable: {facts:?}");
+        };
+        let assert_withheld = |facts: &CostFacts, expected_reason: &str| {
+            assert_primary_intact(facts);
+            let residual = facts
+                .residual
+                .as_ref()
+                .expect("claude facts carry residual");
+            assert_eq!(residual.unavailable.as_deref(), Some(expected_reason));
+            assert!(!residual.scope_established);
+            assert!(residual.counters.is_empty(), "{residual:?}");
+            assert!(residual.sources.is_empty(), "{residual:?}");
+            assert!(residual.missing.is_empty(), "{residual:?}");
+            assert!(
+                facts
+                    .quantity_gaps
+                    .as_ref()
+                    .and_then(|gaps| gaps.get("input"))
+                    .is_none_or(|reasons| !reasons.iter().any(|r| r == RESIDUAL_CONFLICT)),
+                "conflict from mismatched reconciliation leaked into quantity_gaps: {:?}",
+                facts.quantity_gaps
+            );
+            assert!(
+                facts
+                    .disjoint
+                    .as_ref()
+                    .and_then(|d| d.gaps.as_ref())
+                    .and_then(|gaps| gaps.get("uncached_input"))
+                    .is_none_or(|reasons| !reasons.iter().any(|r| r == RESIDUAL_CONFLICT)),
+                "conflict from mismatched reconciliation leaked into disjoint gaps: {:?}",
+                facts.disjoint
+            );
+        };
+
+        // 1. Exact match (length + sha256) is accepted.
+        let matched = run_case(ReconcileMode::PinnedAfter(make_reconciliation(
+            vec![make_source(
+                SourceRole::Parent,
+                Some(LENGTH),
+                Some(hex_a.clone()),
+            )],
+            false,
+        )));
+        assert_primary_intact(&matched);
+        let matched_residual = matched.residual.as_ref().unwrap();
+        assert!(
+            matched_residual.unavailable.is_none(),
+            "{matched_residual:?}"
+        );
+        assert_eq!(matched_residual.counters.len(), 1);
+        assert_eq!(matched_residual.counters[0].status, "reconciled");
+        assert_eq!(
+            matched_residual.sources[0].digest.as_deref(),
+            Some(expected_digest.as_str())
+        );
+
+        // 1b. Exact match carrying a genuine conflict still qualifies A.
+        let matched_conflict = run_case(ReconcileMode::PinnedAfter(make_reconciliation(
+            vec![make_source(
+                SourceRole::Parent,
+                Some(LENGTH),
+                Some(hex_a.clone()),
+            )],
+            true,
+        )));
+        assert_primary_intact(&matched_conflict);
+        assert!(matched_conflict
+            .residual
+            .as_ref()
+            .unwrap()
+            .unavailable
+            .is_none());
+        assert!(
+            matched_conflict
+                .quantity_gaps
+                .as_ref()
+                .and_then(|gaps| gaps.get("input"))
+                .is_some_and(|reasons| reasons.iter().any(|r| r == RESIDUAL_CONFLICT)),
+            "matching conflict must still qualify native input counter"
+        );
+        assert!(
+            matched_conflict
+                .disjoint
+                .as_ref()
+                .and_then(|d| d.gaps.as_ref())
+                .and_then(|gaps| gaps.get("uncached_input"))
+                .is_some_and(|reasons| reasons.iter().any(|r| r == RESIDUAL_CONFLICT)),
+            "matching conflict must still qualify restated disjoint uncached_input"
+        );
+
+        // 2. Equal-length different-digest substitution (with conflict ONLY in B)
+        //    is withheld under both default and pinned reconciliation paths.
+        for mode in [
+            ReconcileMode::DefaultAfter(make_reconciliation(
+                vec![make_source(
+                    SourceRole::Parent,
+                    Some(LENGTH),
+                    Some(hex_b.clone()),
+                )],
+                true,
+            )),
+            ReconcileMode::PinnedAfter(make_reconciliation(
+                vec![make_source(
+                    SourceRole::Parent,
+                    Some(LENGTH),
+                    Some(hex_b.clone()),
+                )],
+                true,
+            )),
+        ] {
+            let substituted = run_case(mode);
+            assert_withheld(&substituted, RECONCILIATION_SOURCE_MISMATCH);
+        }
+
+        // 3. Missing parent source (empty or child-only) is withheld.
+        assert_withheld(
+            &run_case(ReconcileMode::PinnedAfter(make_reconciliation(
+                Vec::new(),
+                true,
+            ))),
+            RECONCILIATION_SOURCE_MISMATCH,
+        );
+        assert_withheld(
+            &run_case(ReconcileMode::PinnedAfter(make_reconciliation(
+                vec![make_source(
+                    SourceRole::Child,
+                    Some(LENGTH),
+                    Some(hex_a.clone()),
+                )],
+                true,
+            ))),
+            RECONCILIATION_SOURCE_MISMATCH,
+        );
+
+        // 4. Duplicate parent sources are withheld.
+        assert_withheld(
+            &run_case(ReconcileMode::PinnedAfter(make_reconciliation(
+                vec![
+                    make_source(SourceRole::Parent, Some(LENGTH), Some(hex_a.clone())),
+                    make_source(SourceRole::Parent, Some(LENGTH), Some(hex_b.clone())),
+                ],
+                true,
+            ))),
+            RECONCILIATION_SOURCE_MISMATCH,
+        );
+
+        // 5. Missing hash on parent is withheld.
+        assert_withheld(
+            &run_case(ReconcileMode::PinnedAfter(make_reconciliation(
+                vec![make_source(SourceRole::Parent, Some(LENGTH), None)],
+                true,
+            ))),
+            RECONCILIATION_SOURCE_MISMATCH,
+        );
+
+        // 6. Missing length on parent is withheld.
+        assert_withheld(
+            &run_case(ReconcileMode::PinnedAfter(make_reconciliation(
+                vec![make_source(SourceRole::Parent, None, Some(hex_a.clone()))],
+                true,
+            ))),
+            RECONCILIATION_SOURCE_MISMATCH,
+        );
+
+        // 7. Unequal length (even with matching hash, and with differing hash) is withheld.
+        assert_withheld(
+            &run_case(ReconcileMode::PinnedAfter(make_reconciliation(
+                vec![make_source(
+                    SourceRole::Parent,
+                    Some(LENGTH + 1),
+                    Some(hex_a.clone()),
+                )],
+                true,
+            ))),
+            RECONCILIATION_SOURCE_MISMATCH,
+        );
+        assert_withheld(
+            &run_case(ReconcileMode::PinnedAfter(make_reconciliation(
+                vec![make_source(
+                    SourceRole::Parent,
+                    Some(LENGTH - 1),
+                    Some(hex_b.clone()),
+                )],
+                true,
+            ))),
+            RECONCILIATION_SOURCE_MISMATCH,
+        );
+
+        // 8. SourceChanged error from pinned reconciliation maps to source mismatch;
+        //    generic I/O error maps to read failure.
+        assert_withheld(
+            &run_case(ReconcileMode::SourceChanged),
+            RECONCILIATION_SOURCE_MISMATCH,
+        );
+        assert_withheld(
+            &run_case(ReconcileMode::ReadError),
+            "reconciliation read failed",
+        );
+
+        // 9. Missing primary digest (digest: None) withholds residual even when
+        //    parent reports matching length and a hash.
+        let matching_backend = TwoReadClaudeBackend {
+            session: session.clone(),
+            primary_length: LENGTH,
+            primary_sha: SHA_A,
+            mode: ReconcileMode::PinnedAfter(make_reconciliation(
+                vec![make_source(SourceRole::Parent, Some(LENGTH), Some(hex_a))],
+                true,
+            )),
+            after_called: Arc::new(AtomicBool::new(false)),
+            after_saw_primary_length: Arc::new(AtomicBool::new(false)),
+        };
+        let frozen_read = StreamedTranscript::frozen(LENGTH, "stat:1:1:512:0:0:0:0".into(), SHA_A);
+        let no_primary_digest = residual(&matching_backend, &session, &frozen_read, LENGTH, None);
+        assert_eq!(
+            no_primary_digest.unavailable.as_deref(),
+            Some(RECONCILIATION_SOURCE_MISMATCH)
+        );
+        assert!(no_primary_digest.counters.is_empty());
+        assert!(no_primary_digest.sources.is_empty());
+    }
+
+    #[test]
+    fn claude_backend_pinned_reconciliation_accepts_unchanged_or_appended_and_rejects_equal_length_rewrite(
+    ) {
+        use agent_tapes_core::backend::claude::ClaudeBackend;
+        use agent_tapes_core::backend::{Backend, StreamOptions};
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let id = "22222222-2222-4222-8222-222222222222";
+        let project_dir = dir.path().join("projects").join("-fixture-project");
+        fs::create_dir_all(&project_dir).unwrap();
+        let path = project_dir.join(format!("{id}.jsonl"));
+
+        let line_user = serde_json::json!({
+            "type": "user",
+            "sessionId": id,
+            "uuid": "prompt-1",
+            "timestamp": "2026-01-01T10:00:00Z",
+            "cwd": "/fixture/project",
+            "message": {"role": "user", "content": "Work."}
+        })
+        .to_string();
+        let line_assistant = serde_json::json!({
+            "type": "assistant",
+            "sessionId": id,
+            "uuid": "assistant-1",
+            "requestId": "request-1",
+            "timestamp": "2026-01-01T10:00:01Z",
+            "cwd": "/fixture/project",
+            "message": {
+                "role": "assistant",
+                "model": "fixture-model",
+                "content": [{"type": "text", "text": "Done."}],
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 30,
+                    "cache_read_input_tokens": 200,
+                    "cache_creation_input_tokens": 40
+                }
+            }
+        })
+        .to_string();
+        // Construct A and B cost-state lines with identical byte length:
+        // A reconciles cleanly (inputTokens: 100); B conflicts (inputTokens:  60).
+        let cost_a = format!(
+            r#"{{"type":"cost-state","timestamp":"2026-01-01T10:00:02Z","sessionId":"{id}","totalCostUSD":0.03,"modelUsage":{{"fixture-model":{{"inputTokens":100,"outputTokens":30,"cacheReadInputTokens":200,"cacheCreationInputTokens":40,"costUSD":0.03}}}}}}"#
+        );
+        let cost_b = format!(
+            r#"{{"type":"cost-state","timestamp":"2026-01-01T10:00:02Z","sessionId":"{id}","totalCostUSD":0.03,"modelUsage":{{"fixture-model":{{"inputTokens": 60,"outputTokens":30,"cacheReadInputTokens":200,"cacheCreationInputTokens":40,"costUSD":0.03}}}}}}"#
+        );
+        assert_eq!(cost_a.len(), cost_b.len());
+
+        let bytes_a = format!("{line_user}\n{line_assistant}\n{cost_a}\n");
+        let bytes_b = format!("{line_user}\n{line_assistant}\n{cost_b}\n");
+        assert_eq!(bytes_a.len(), bytes_b.len());
+        fs::write(&path, &bytes_a).unwrap();
+
+        let backend = ClaudeBackend::new(dir.path().join("projects"));
+        let session = backend.locate(id).unwrap().expect("claude session");
+        let mut tally = agent_tapes_core::usage::TurnTally::default();
+        let read = backend
+            .stream_transcript_with(&session, None, StreamOptions::default(), &mut |turn| {
+                tally.add(&turn);
+                Ok(())
+            })
+            .unwrap();
+        let whole = backend.stream_session(&session, &read).unwrap();
+        let view = agent_tapes_core::usage::streamed(&whole, tally, &read);
+        let facts_a = normalize(&view, 0, "claude");
+        assert_eq!(facts_a.frontier, bytes_a.len() as u64);
+        assert!(facts_a.digest.is_some());
+
+        // 1. Unchanged recording: accepted.
+        let ok_res = residual(
+            &backend,
+            &session,
+            &read,
+            facts_a.frontier,
+            facts_a.digest.as_deref(),
+        );
+        assert!(ok_res.unavailable.is_none(), "{ok_res:?}");
+        assert_eq!(
+            ok_res.sources[0].digest.as_deref(),
+            facts_a.digest.as_deref()
+        );
+        assert_eq!(ok_res.counters[0].status, "reconciled");
+
+        // 2. Appended after primary read: pinned replay still reads the exact
+        //    measured prefix and accepts the residual.
+        let appended_line = serde_json::json!({
+            "type": "assistant",
+            "sessionId": id,
+            "uuid": "assistant-2",
+            "requestId": "request-2",
+            "timestamp": "2026-01-01T10:00:05Z",
+            "cwd": "/fixture/project",
+            "message": {
+                "role": "assistant",
+                "model": "fixture-model",
+                "content": [{"type": "text", "text": "More."}],
+                "usage": {
+                    "input_tokens": 50,
+                    "output_tokens": 10,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0
+                }
+            }
+        })
+        .to_string();
+        {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "{appended_line}").unwrap();
+        }
+        let appended_res = residual(
+            &backend,
+            &session,
+            &read,
+            facts_a.frontier,
+            facts_a.digest.as_deref(),
+        );
+        assert!(appended_res.unavailable.is_none(), "{appended_res:?}");
+        assert_eq!(appended_res.sources[0].frontier, Some(facts_a.frontier));
+        assert_eq!(
+            appended_res.sources[0].digest.as_deref(),
+            facts_a.digest.as_deref()
+        );
+
+        // 3. Equal-length in-place rewrite to B (different digest, conflict in B):
+        //    withholds only the residual and leaves A's qualification untouched.
+        fs::write(&path, &bytes_b).unwrap();
+        let mut facts_rewritten = facts_a.clone();
+        facts_rewritten.residual = Some(residual(
+            &backend,
+            &session,
+            &read,
+            facts_rewritten.frontier,
+            facts_rewritten.digest.as_deref(),
+        ));
+        qualify_residual(&mut facts_rewritten, "claude");
+        let rewritten_res = facts_rewritten.residual.as_ref().unwrap();
+        assert_eq!(
+            rewritten_res.unavailable.as_deref(),
+            Some(RECONCILIATION_SOURCE_MISMATCH)
+        );
+        assert!(rewritten_res.counters.is_empty(), "{rewritten_res:?}");
+        assert_eq!(facts_rewritten.counters, facts_a.counters);
+        assert_eq!(facts_rewritten.digest, facts_a.digest);
+        assert_eq!(facts_rewritten.quantity_gaps, facts_a.quantity_gaps);
+        assert_eq!(facts_rewritten.disjoint, facts_a.disjoint);
     }
 }

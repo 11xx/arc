@@ -6228,9 +6228,12 @@ enum CostCmd {
     /// session, counts each consumption event once across every retained
     /// branch and reports the events, their per-counter coverage and their
     /// identity. A Claude session's recorded total is reconciled per counter
-    /// with the requests its family identifies: the residual is the signed
-    /// difference, never clamped, with tapes' status and reasons, and a
-    /// recorded total below its requests qualifies that counter. A recorded
+    /// with the requests its family identifies against the measured recording's
+    /// frontier and SHA-256 digest: the residual is the signed
+    /// difference, never clamped, with tapes' status and reasons, a
+    /// recorded total below its requests qualifies that counter, and a missing
+    /// or mismatched parent frontier or digest leaves only the residual
+    /// unavailable. A recorded
     /// zero price beside nonzero or unknown usage is unpriced, never a
     /// measured zero. Token arithmetic preserves integers and refuses overflow.
     /// A native child a binding names is an executor row measured from its
