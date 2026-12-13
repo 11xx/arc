@@ -619,12 +619,14 @@ enum Cmd {
         #[arg(long)]
         provisional: bool,
         /// One row per integrated change: the reads it received (model,
-        /// effort, verdict or audit, time, route version) and where its debt
-        /// stands. Reads are derived from recorded verdict and audit events;
-        /// nothing is written and no tier, price or score is ever stored.
-        /// A replayed landing's verdicts cover only the original edit and
-        /// never count, regardless of later debt declarations; audits read
-        /// the landed range.
+        /// effort, observed model when contested, verdict or audit, time, route
+        /// version) and where its debt stands. Reads are derived from recorded
+        /// verdict and audit events; nothing is written and no tier, price or
+        /// score is ever stored. A read whose recorded model disagrees with the
+        /// coordinate its session store observed carries both coordinates and
+        /// `model-contested`. A replayed landing's verdicts cover only the
+        /// original edit and never count, regardless of later debt
+        /// declarations; audits read the landed range.
         /// Narrow with --target, --tag, --actor or --harness
         #[arg(
             long,
@@ -635,10 +637,12 @@ enum Cmd {
         /// reviewer than every read a change holds can be seated, and list
         /// each change that is not known fresh, stale work first. A read
         /// counts only when routing assesses it eligible; a change with no
-        /// eligible read is owed, and one routing cannot place is unknown with
-        /// a reason, never fresh. Each row shows the frontier gap, the share
-        /// of its added lines still live at HEAD (git blame, cached once per
-        /// change and reused until a commit touches a path it read), exposure to the policy's dangerous paths, and the age
+        /// eligible read is owed, and one routing cannot place — including a
+        /// read whose recorded and observed models disagree (`model-contested`)
+        /// — is unknown with a reason, never fresh. Each row shows the
+        /// frontier gap, the share of its added lines still live at HEAD (git
+        /// blame, cached once per change and reused until a commit touches a
+        /// path it read), exposure to the policy's dangerous paths, and the age
         /// of its newest read; stale rows order by those, in that order. A
         /// change with no live lines is listed as no-live-lines, never stale.
         /// Staleness gates nothing

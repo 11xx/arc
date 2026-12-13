@@ -25,6 +25,7 @@ pub const SCHEMA: &str = "arc-assurance/1";
 const AUTHOR_UNRECORDED: &str = "author-unrecorded";
 const READ_MODEL_UNRECORDED: &str = "read-model-unrecorded";
 const READ_EFFORT_UNRECORDED: &str = "read-effort-unrecorded";
+const MODEL_CONTESTED: &str = "model-contested";
 const READ_UNASSESSED: &str = "read-unassessed";
 const READ_UNRANKED: &str = "read-unranked";
 const FLOOR_UNKNOWN: &str = "floor-unknown";
@@ -51,6 +52,16 @@ struct ReadView {
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<String>,
+    /// The model string the session store observed where it differed from `model`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_model: Option<String>,
+    /// The effort carried by `observed_model`, when it carries one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_effort: Option<String>,
+    /// Why this read's model coordinate cannot be assessed by routing, when
+    /// established from the recorded read itself (for example `model-contested`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unassessed_reason: Option<&'static str>,
     at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     route_version: Option<String>,
@@ -259,6 +270,8 @@ fn reads_of(state: &ChangeState, shipped: Option<&Patchset>) -> Vec<ReadView> {
         } else {
             coverage_of(state, None)
         };
+        let (observed_model, observed_effort, unassessed_reason) =
+            observation_fields(verdict.model.as_deref(), verdict.observed_model.as_deref());
         reads.push(ReadView {
             event: verdict.event_id.clone(),
             kind: ReadKind::Verdict,
@@ -269,6 +282,9 @@ fn reads_of(state: &ChangeState, shipped: Option<&Patchset>) -> Vec<ReadView> {
                 .and_then(model_effort)
                 .map(str::to_string),
             model: verdict.model.clone(),
+            observed_model,
+            observed_effort,
+            unassessed_reason,
             at: verdict.created_at,
             route_version: verdict.route_version.clone(),
             counts: verdict.verdict == Verdict::Approved
@@ -286,6 +302,8 @@ fn reads_of(state: &ChangeState, shipped: Option<&Patchset>) -> Vec<ReadView> {
             state.audit_clearance_gap(audit),
         );
         let (coverage, covers_whole) = coverage_of(state, audit.extent.as_ref());
+        let (observed_model, observed_effort, unassessed_reason) =
+            observation_fields(audit.model.as_deref(), audit.observed_model.as_deref());
         reads.push(ReadView {
             event: audit.event_id.clone(),
             kind: ReadKind::Audit,
@@ -296,6 +314,9 @@ fn reads_of(state: &ChangeState, shipped: Option<&Patchset>) -> Vec<ReadView> {
                 .and_then(model_effort)
                 .map(str::to_string),
             model: audit.model.clone(),
+            observed_model,
+            observed_effort,
+            unassessed_reason,
             at: audit.created_at,
             route_version: audit.route_version.clone(),
             counts: audit.verdict == Verdict::Approved && findings_reason.is_none() && covers_whole,
@@ -316,8 +337,40 @@ fn routing_model(recorded: &str) -> Option<String> {
     (!model.is_empty() && !model.contains(char::is_whitespace)).then(|| model.to_string())
 }
 
+/// The observed model string when a recorded disagreement names a coordinate
+/// different from the recorded model. Identical coordinates (including a
+/// harness-prefixed declaration matching the bare observed coordinate) do not
+/// contest the read.
+fn contested_observed(recorded: Option<&str>, observed: Option<&str>) -> Option<String> {
+    let recorded = recorded.and_then(routing_model)?;
+    let observed_raw = observed?.trim();
+    if observed_raw.is_empty() {
+        return None;
+    }
+    if routing_model(observed_raw).as_deref() == Some(recorded.as_str()) {
+        return None;
+    }
+    Some(observed_raw.to_string())
+}
+
+fn observation_fields(
+    recorded: Option<&str>,
+    observed: Option<&str>,
+) -> (Option<String>, Option<String>, Option<&'static str>) {
+    match contested_observed(recorded, observed) {
+        Some(observed) => {
+            let observed_effort = model_effort(&observed).map(str::to_string);
+            (Some(observed), observed_effort, Some(MODEL_CONTESTED))
+        }
+        None => (None, None, None),
+    }
+}
+
 /// The coordinate routing places a read by, or why it has none.
 fn read_coordinate(read: &ReadView) -> Result<String, &'static str> {
+    if let Some(reason) = read.unassessed_reason {
+        return Err(reason);
+    }
     let model = read
         .model
         .as_deref()
@@ -515,7 +568,11 @@ impl View<'_> {
                         coordinates.push(coordinate);
                     }
                 }
-                Err(reason) => unassessed = unassessed.or(Some(reason)),
+                Err(reason) => {
+                    if reason == MODEL_CONTESTED || unassessed.is_none() {
+                        unassessed = Some(reason);
+                    }
+                }
             }
         }
         if coordinates.is_empty() {
@@ -736,7 +793,7 @@ fn print_text(rows: &[Row], stale: bool) {
                     Verdict::ChangesRequested => "changes-requested",
                     Verdict::CommentOnly => "comment-only",
                 },
-                read.model.as_deref().unwrap_or("model not recorded"),
+                format_read_model(read),
                 read.at.format("%Y-%m-%dT%H:%M:%SZ"),
                 read.route_version
                     .as_deref()
@@ -795,4 +852,338 @@ fn print_judgement(judged: &Judgement) {
             format!("{}d", seconds / 86_400)
         });
     println!("  frontier gap: {gap}  live: {live}  exposure: {exposure}  age: {age}");
+}
+
+fn format_read_model(read: &ReadView) -> String {
+    let recorded = read.model.as_deref().unwrap_or("model not recorded");
+    match &read.observed_model {
+        Some(observed) => format!(
+            "{recorded} (observed: {observed}; {})",
+            read.unassessed_reason.unwrap_or(MODEL_CONTESTED)
+        ),
+        None => recorded.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assurance_routing::RoutedRead;
+    use crate::model::{
+        ActorSource, Event, ModelDisagreement, ModelProvenance, ModelSource, Payload,
+        SCHEMA_VERSION,
+    };
+
+    fn sample_read(model: Option<&str>, observed: Option<&str>, counts: bool) -> ReadView {
+        let (observed_model, observed_effort, unassessed_reason) =
+            observation_fields(model, observed);
+        ReadView {
+            event: "ev-1".to_string(),
+            kind: ReadKind::Verdict,
+            verdict: Verdict::Approved,
+            effort: model.and_then(model_effort).map(str::to_string),
+            model: model.map(str::to_string),
+            observed_model,
+            observed_effort,
+            unassessed_reason,
+            at: DateTime::parse_from_rfc3339("2026-11-04T03:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            route_version: None,
+            counts,
+            read_kind: None,
+            findings_reason: None,
+            coverage: "not-established",
+        }
+    }
+
+    #[test]
+    fn contested_reads_are_unassessed_regardless_of_direction_while_agreement_and_missing_effort_stay_unchanged(
+    ) {
+        // High declaration + lower observation -> model-contested, both facts preserved.
+        let high_decl = sample_read(Some("gpt-6-astra#xhigh"), Some("gpt-5-5#high"), true);
+        assert_eq!(high_decl.model.as_deref(), Some("gpt-6-astra#xhigh"));
+        assert_eq!(high_decl.effort.as_deref(), Some("xhigh"));
+        assert_eq!(high_decl.observed_model.as_deref(), Some("gpt-5-5#high"));
+        assert_eq!(high_decl.observed_effort.as_deref(), Some("high"));
+        assert_eq!(high_decl.unassessed_reason, Some(MODEL_CONTESTED));
+        assert_eq!(read_coordinate(&high_decl), Err(MODEL_CONTESTED));
+
+        // Lower declaration + higher observation -> model-contested, both facts preserved.
+        let low_decl = sample_read(Some("gpt-5-5#high"), Some("gpt-6-astra#xhigh"), true);
+        assert_eq!(low_decl.model.as_deref(), Some("gpt-5-5#high"));
+        assert_eq!(low_decl.effort.as_deref(), Some("high"));
+        assert_eq!(
+            low_decl.observed_model.as_deref(),
+            Some("gpt-6-astra#xhigh")
+        );
+        assert_eq!(low_decl.observed_effort.as_deref(), Some("xhigh"));
+        assert_eq!(low_decl.unassessed_reason, Some(MODEL_CONTESTED));
+        assert_eq!(read_coordinate(&low_decl), Err(MODEL_CONTESTED));
+
+        // Effort-only disagreement is also contested.
+        let effort_diff = sample_read(Some("gpt-6-astra#xhigh"), Some("gpt-6-astra#low"), true);
+        assert_eq!(
+            effort_diff.observed_model.as_deref(),
+            Some("gpt-6-astra#low")
+        );
+        assert_eq!(effort_diff.observed_effort.as_deref(), Some("low"));
+        assert_eq!(effort_diff.unassessed_reason, Some(MODEL_CONTESTED));
+        assert_eq!(read_coordinate(&effort_diff), Err(MODEL_CONTESTED));
+
+        // Declared missing effort vs observed with effort is contested.
+        let missing_vs_observed = sample_read(Some("gpt-6-astra"), Some("gpt-6-astra#low"), true);
+        assert_eq!(read_coordinate(&missing_vs_observed), Err(MODEL_CONTESTED));
+
+        // Identical declared and observed coordinates -> normal assessed placement.
+        for recorded in ["gpt-6-astra#xhigh", "codex:gpt-6-astra#xhigh"] {
+            let identical = sample_read(Some(recorded), Some("gpt-6-astra#xhigh"), true);
+            assert!(identical.observed_model.is_none());
+            assert!(identical.observed_effort.is_none());
+            assert!(identical.unassessed_reason.is_none());
+            assert_eq!(
+                read_coordinate(&identical),
+                Ok("gpt-6-astra#xhigh".to_string())
+            );
+        }
+
+        // Ordinary missing effort without disagreement -> read-effort-unrecorded.
+        let missing_effort = sample_read(Some("gpt-5-5"), None, true);
+        assert!(missing_effort.observed_model.is_none());
+        assert!(missing_effort.unassessed_reason.is_none());
+        assert_eq!(
+            read_coordinate(&missing_effort),
+            Err(READ_EFFORT_UNRECORDED)
+        );
+
+        // Missing model -> read-model-unrecorded.
+        let missing_model = sample_read(None, None, true);
+        assert_eq!(read_coordinate(&missing_model), Err(READ_MODEL_UNRECORDED));
+    }
+
+    #[test]
+    fn contested_reads_are_excluded_from_established_strength_and_gap_claims() {
+        let answer_below = Answer {
+            status: "frontier".to_string(),
+            route_version: Some("r1".to_string()),
+            frontier_tier: Some(3),
+            reads: vec![Some(RoutedRead {
+                eligible: true,
+                placement: Placement::Below,
+                tier: Some(1),
+            })],
+        };
+        let judged_below = judge_author(Ok(answer_below), Some(MODEL_CONTESTED));
+        assert_eq!(judged_below.standing, Standing::Unknown);
+        assert_eq!(judged_below.reason, Some(MODEL_CONTESTED));
+        let combined = combine(vec![judged_below]);
+        assert_eq!(combined.standing, Standing::Unknown);
+        assert_eq!(combined.reason, Some(MODEL_CONTESTED));
+        assert_eq!(combined.gap, None);
+
+        let answer_ineligible = Answer {
+            status: "frontier".to_string(),
+            route_version: Some("r1".to_string()),
+            frontier_tier: Some(3),
+            reads: vec![Some(RoutedRead {
+                eligible: false,
+                placement: Placement::At,
+                tier: Some(3),
+            })],
+        };
+        let judged_ineligible = judge_author(Ok(answer_ineligible), Some(MODEL_CONTESTED));
+        assert_eq!(judged_ineligible.standing, Standing::Unknown);
+        assert_eq!(judged_ineligible.reason, Some(MODEL_CONTESTED));
+
+        // An uncontested eligible read at the frontier still establishes Fresh.
+        let answer_fresh = Answer {
+            status: "frontier".to_string(),
+            route_version: Some("r1".to_string()),
+            frontier_tier: Some(3),
+            reads: vec![Some(RoutedRead {
+                eligible: true,
+                placement: Placement::At,
+                tier: Some(3),
+            })],
+        };
+        let judged_fresh = judge_author(Ok(answer_fresh), Some(MODEL_CONTESTED));
+        assert_eq!(judged_fresh.standing, Standing::Fresh);
+        assert_eq!(judged_fresh.reason, None);
+    }
+
+    #[test]
+    fn read_view_text_and_json_preserve_both_coordinates_only_when_contested() {
+        let clean = sample_read(Some("gpt-6-astra#xhigh"), None, true);
+        assert_eq!(format_read_model(&clean), "gpt-6-astra#xhigh");
+        let clean_json = serde_json::to_value(&clean).unwrap();
+        assert!(clean_json.get("observed_model").is_none());
+        assert!(clean_json.get("observed_effort").is_none());
+        assert!(clean_json.get("unassessed_reason").is_none());
+
+        let contested = sample_read(Some("gpt-6-astra#xhigh"), Some("gpt-5-5#high"), true);
+        assert_eq!(
+            format_read_model(&contested),
+            "gpt-6-astra#xhigh (observed: gpt-5-5#high; model-contested)"
+        );
+        let contested_json = serde_json::to_value(&contested).unwrap();
+        assert_eq!(contested_json["model"], "gpt-6-astra#xhigh");
+        assert_eq!(contested_json["effort"], "xhigh");
+        assert_eq!(contested_json["observed_model"], "gpt-5-5#high");
+        assert_eq!(contested_json["observed_effort"], "high");
+        assert_eq!(contested_json["unassessed_reason"], MODEL_CONTESTED);
+    }
+
+    #[test]
+    fn reads_of_carries_disagreements_from_synthetic_verdict_and_audit_events() {
+        let at =
+            |secs: i64| DateTime::from_timestamp(1_762_225_200 + secs, 0).expect("valid timestamp");
+        let make_event =
+            |id: &str, secs: i64, model: Option<&str>, observed: Option<&str>, payload: Payload| {
+                let model_disagreement = match (model, observed) {
+                    (Some(declared), Some(observed)) => Some(ModelDisagreement {
+                        declared: declared.to_string(),
+                        observed: observed.to_string(),
+                    }),
+                    _ => None,
+                };
+                Event {
+                    schema_version: SCHEMA_VERSION,
+                    event_id: id.to_string(),
+                    repository_id: "repo".to_string(),
+                    change_id: "chg-1".to_string(),
+                    actor: "reviewer".to_string(),
+                    actor_source: Some(ActorSource::Flag),
+                    operator: None,
+                    on_behalf_of: None,
+                    model: model.map(str::to_string),
+                    model_provenance: ModelProvenance {
+                        recorder_model: None,
+                        model_source: model.map(|_| ModelSource::Flag),
+                        model_observation: None,
+                        model_disagreement,
+                    },
+                    harness: Some("codex".to_string()),
+                    session: None,
+                    session_link: None,
+                    session_resolution: None,
+                    session_resolution_reason: None,
+                    invocation_id: None,
+                    invocation_elapsed_ms: None,
+                    invocation_gated_ms: None,
+                    created_at: at(secs),
+                    payload,
+                }
+            };
+
+        let opened: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "synth",
+            "title": "Synthetic reads",
+            "profile": "local",
+            "target_branch": "master",
+            "branch": "arc/synth",
+            "base": "b0"
+        }))
+        .unwrap();
+        let patchset: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "patchset-added",
+            "patchset_id": "ps-01",
+            "base": "b0",
+            "head": "h1"
+        }))
+        .unwrap();
+        let verdict_contested: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "verdict-recorded",
+            "patchset_id": "ps-01",
+            "verdict": "approved"
+        }))
+        .unwrap();
+        let verdict_identical: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "verdict-recorded",
+            "patchset_id": "ps-01",
+            "verdict": "approved"
+        }))
+        .unwrap();
+        let integrated: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "change-integrated",
+            "integrated_commit": "h1",
+            "source_patchset_id": "ps-01",
+            "source_head": "h1",
+            "target_branch": "master",
+            "target_before": "b0"
+        }))
+        .unwrap();
+        let audit_contested: Payload = serde_json::from_value(serde_json::json!({
+            "event_type": "audit-verdict-recorded",
+            "revision": "h1",
+            "verdict": "approved"
+        }))
+        .unwrap();
+
+        let state = crate::state::reduce(&[
+            make_event("ev-1", 1, Some("claude-sonnet-5-5#high"), None, opened),
+            make_event("ev-2", 2, Some("claude-sonnet-5-5#high"), None, patchset),
+            make_event(
+                "ev-3",
+                3,
+                Some("gpt-6-astra#xhigh"),
+                Some("gpt-5-5#high"),
+                verdict_contested,
+            ),
+            make_event(
+                "ev-4",
+                4,
+                Some("gpt-6-astra#xhigh"),
+                Some("gpt-6-astra#xhigh"),
+                verdict_identical,
+            ),
+            make_event("ev-5", 5, None, None, integrated),
+            make_event(
+                "ev-6",
+                6,
+                Some("gpt-5-5#high"),
+                Some("gpt-6-astra#xhigh"),
+                audit_contested,
+            ),
+        ])
+        .unwrap();
+
+        // VerdictEntry::judged_models and AuditVerdictEntry::judged_models stay untouched.
+        assert_eq!(state.verdicts[0].judged_models().len(), 2);
+        assert_eq!(state.verdicts[1].judged_models().len(), 1);
+        assert_eq!(state.audit_verdicts[0].judged_models().len(), 2);
+
+        let reads = reads_of(&state, shipped(&state));
+        assert_eq!(reads.len(), 3);
+
+        // 1. Contested verdict (high declared, lower observed)
+        assert_eq!(reads[0].kind, ReadKind::Verdict);
+        assert!(reads[0].counts);
+        assert_eq!(reads[0].model.as_deref(), Some("gpt-6-astra#xhigh"));
+        assert_eq!(reads[0].observed_model.as_deref(), Some("gpt-5-5#high"));
+        assert_eq!(reads[0].unassessed_reason, Some(MODEL_CONTESTED));
+        assert_eq!(read_coordinate(&reads[0]), Err(MODEL_CONTESTED));
+
+        // 2. Synthetic identical coordinates -> not contested
+        assert_eq!(reads[1].kind, ReadKind::Verdict);
+        assert!(reads[1].counts);
+        assert_eq!(reads[1].model.as_deref(), Some("gpt-6-astra#xhigh"));
+        assert!(reads[1].observed_model.is_none());
+        assert!(reads[1].unassessed_reason.is_none());
+        assert_eq!(
+            read_coordinate(&reads[1]),
+            Ok("gpt-6-astra#xhigh".to_string())
+        );
+
+        // 3. Contested audit (lower declared, higher observed)
+        assert_eq!(reads[2].kind, ReadKind::Audit);
+        assert!(reads[2].counts);
+        assert_eq!(reads[2].model.as_deref(), Some("gpt-5-5#high"));
+        assert_eq!(
+            reads[2].observed_model.as_deref(),
+            Some("gpt-6-astra#xhigh")
+        );
+        assert_eq!(reads[2].unassessed_reason, Some(MODEL_CONTESTED));
+        assert_eq!(read_coordinate(&reads[2]), Err(MODEL_CONTESTED));
+    }
 }

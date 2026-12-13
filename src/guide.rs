@@ -4329,14 +4329,22 @@ REVIEW ASSURANCE
     frontier, `stale` when every eligible read stands below it, `owed` with no
     eligible read, and `unknown` when an answer is missing. `no-live-lines`
     is a stale change none of whose lines remain.
-  - Absent is not zero. A read with no recorded model or effort, an author
-    nobody recorded, a read routing refuses, a routing that is missing,
-    failing or malformed, a floor routing has not established, an
-    unreadable range and an unreadable policy each leave that standing or
-    component `unknown` with a fixed reason. None is ever `fresh`, and one
-    failure never hides another row. A change is stale only when every
-    counting read was assessed, since one routing never saw may stand at the
-    frontier.
+  - Absent or contested is not zero. A read with no recorded model or effort,
+    a read whose recorded model disagrees with the coordinate its session store
+    observed (`model-contested`), an author nobody recorded, a read routing
+    refuses, a routing that is missing, failing or malformed, a floor routing
+    has not established, an unreadable range and an unreadable policy each
+    leave that standing or component `unknown` with a fixed reason. A contested
+    read preserves both its recorded `model` and `observed_model` (with
+    `observed_effort` where carried) and marks
+    `unassessed_reason: "model-contested"` in `arc-assurance/1` (and prints
+    both coordinates in text); it is never sent to routing and never
+    establishes a tier or `fresh` standing, regardless of which coordinate
+    routing would rank higher. Identical declared and observed coordinates and
+    a distinct recorder model on a delegated subject do not contest a read.
+    None is ever `fresh`, and one failure never hides another row. A change is
+    stale only when every counting read was assessed, since one routing never
+    saw may stand at the frontier.
   - Routing is asked once per distinct author and set of reads, not once per
     change. Arc reads its answer as `agent-routing-frontier/1`, and a refusal
     as `agent-routing-refusal/1`; a refused reviewer coordinate costs only

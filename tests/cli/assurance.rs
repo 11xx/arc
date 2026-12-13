@@ -934,3 +934,599 @@ fn under_the_clearance_policy_only_a_whole_clearing_audit_refreshes_assurance() 
     assert_eq!(reads[1]["coverage"], "whole", "{report}");
     assert_eq!(reads[1]["counts"], true, "{report}");
 }
+
+fn claude_recording(repo: &Repo, session: &str, model: &str, effort: &str) -> PathBuf {
+    let project = repo.home.join(".claude/projects/-fixture");
+    fs::create_dir_all(&project).unwrap();
+    let path = project.join(format!("{session}.jsonl"));
+    let rows = [
+        serde_json::json!({
+            "type": "user",
+            "promptSource": "typed",
+            "uuid": "u1",
+            "timestamp": "2026-01-01T10:00:00Z",
+            "message": {"role": "user", "content": "review prompt"}
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "timestamp": "2026-01-01T10:00:01Z",
+            "perTurnEffort": effort,
+            "message": {"role": "assistant", "model": model, "content": "review answer"}
+        }),
+    ];
+    fs::write(&path, rows.map(|row| row.to_string() + "\n").concat()).unwrap();
+    path
+}
+
+fn codex_recording_with_effort(repo: &Repo, session: &str, model: &str, effort: &str) -> PathBuf {
+    let day = repo.home.join("codex-state/sessions/2026/07/24");
+    fs::create_dir_all(&day).unwrap();
+    let path = day.join(format!("rollout-2026-07-24T00-00-00-{session}.jsonl"));
+    let rows = [
+        serde_json::json!({"type":"session_meta","timestamp":"2026-07-24T00:00:00Z","payload":{"id":session}}),
+        serde_json::json!({"type":"turn_context","timestamp":"2026-07-24T00:00:01Z","payload":{"model":model,"effort":effort}}),
+        serde_json::json!({"type":"response_item","timestamp":"2026-07-24T00:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"review"}]}}),
+        serde_json::json!({"type":"response_item","timestamp":"2026-07-24T00:00:03Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"approved"}]}}),
+    ];
+    fs::write(&path, rows.map(|row| row.to_string() + "\n").concat()).unwrap();
+    path
+}
+
+fn snapshot_change(repo: &Repo, slug: &str) -> String {
+    let id = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", slug])));
+    let worktree = repo.home.join(".worktrees").join(format!("repo-{slug}"));
+    let path = worktree.join(format!("{slug}.txt"));
+    fs::write(&path, "one\ntwo\nthree\n").unwrap();
+    git(&worktree, &["add", "."]);
+    git(
+        &worktree,
+        &[
+            "commit",
+            "-m",
+            &format!("feat: {slug}\n\nImplemented-by: {SONNET_AUTHOR}"),
+        ],
+    );
+    stdout(repo.arc(&worktree).args(["snapshot", slug]));
+    id
+}
+
+fn claude_reviewer(repo: &Repo, actor: &str, session: &str) -> AssertCommand {
+    let mut cmd = repo.arc(&repo.root);
+    cmd.env("ARC_ACTOR", actor)
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", session)
+        .env("CLAUDE_SESSION_ID", session)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"));
+    cmd
+}
+
+/// Claim: a counting read whose declared model disagrees with the coordinate
+/// its session store observed is marked `model-contested`, preserves both
+/// coordinates in JSON and text, is excluded from routing and established
+/// strength regardless of which coordinate ranks higher, and leaves verdict
+/// eligibility, clearance and debt untouched. Rejects placing a contested read
+/// at its declared model (claiming fresh for a lower observation) or at its
+/// observed model (claiming fresh for a higher observation).
+#[test]
+fn contested_reads_are_unassessed_in_both_directions_and_preserve_both_coordinates() {
+    let repo = Repo::new();
+    let fake = FakeRouting::new(&repo);
+    fake.author("claude-sonnet-5-5#high", FRONTIER_TIER)
+        .read(ASTRA_READ, true, 3, "at")
+        .read("gpt-5-5#high", true, 1, "below")
+        .read("gpt-6-astra#low", true, 1, "below");
+
+    // 1. High declaration + lower observation (verdict).
+    let high_decl_session = "11111111-2222-3333-4444-555555555501";
+    claude_recording(&repo, high_decl_session, "gpt-5-5", "high");
+    let high_decl = snapshot_change(&repo, "high-decl");
+    stdout(
+        claude_reviewer(&repo, "reviewer-high", high_decl_session).args([
+            "--model",
+            ASTRA_READ,
+            "review",
+            "high-decl",
+            "--verdict",
+            "approved",
+        ]),
+    );
+    // Negative control: verdict eligibility and integration are unaffected by
+    // assurance's contested-model view.
+    stdout(repo.arc(&repo.root).args(["integrate", "high-decl"]));
+
+    // 2. Lower declaration + higher observation (verdict).
+    let low_decl_session = "11111111-2222-3333-4444-555555555502";
+    claude_recording(&repo, low_decl_session, "gpt-6-astra", "xhigh");
+    let low_decl = snapshot_change(&repo, "low-decl");
+    stdout(
+        claude_reviewer(&repo, "reviewer-low", low_decl_session).args([
+            "--model",
+            "gpt-5-5#high",
+            "review",
+            "low-decl",
+            "--verdict",
+            "approved",
+        ]),
+    );
+    stdout(repo.arc(&repo.root).args(["integrate", "low-decl"]));
+
+    // 3. Lower declaration + higher observation (audit).
+    let audit_session = "11111111-2222-3333-4444-555555555503";
+    claude_recording(&repo, audit_session, "gpt-6-astra", "xhigh");
+    let audited = integrate(&repo, &change("contested-audit", &[]));
+    stdout(claude_reviewer(&repo, "auditor-low", audit_session).args([
+        "--model",
+        "gpt-5-5#high",
+        "audit",
+        "contested-audit",
+        "--verdict",
+        "approved",
+    ]));
+
+    // 4. Same model, differing effort (verdict).
+    let effort_session = "11111111-2222-3333-4444-555555555504";
+    claude_recording(&repo, effort_session, "gpt-6-astra", "low");
+    let effort_diff = snapshot_change(&repo, "effort-diff");
+    stdout(
+        claude_reviewer(&repo, "reviewer-effort", effort_session).args([
+            "--model",
+            ASTRA_READ,
+            "review",
+            "effort-diff",
+            "--verdict",
+            "approved",
+        ]),
+    );
+    stdout(repo.arc(&repo.root).args(["integrate", "effort-diff"]));
+
+    // Non-stale assurance view preserves both coordinates and `model-contested`.
+    let plain = assurance(&fake, &repo, &[]);
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    for (id, kind, declared, declared_effort, observed, observed_effort, expected_debt) in [
+        (
+            &high_decl,
+            "verdict",
+            ASTRA_READ,
+            "xhigh",
+            "gpt-5-5#high",
+            "high",
+            None,
+        ),
+        (
+            &low_decl,
+            "verdict",
+            "gpt-5-5#high",
+            "high",
+            ASTRA_READ,
+            "xhigh",
+            None,
+        ),
+        (
+            &audited,
+            "audit",
+            "gpt-5-5#high",
+            "high",
+            ASTRA_READ,
+            "xhigh",
+            Some("discharged"),
+        ),
+        (
+            &effort_diff,
+            "verdict",
+            ASTRA_READ,
+            "xhigh",
+            "gpt-6-astra#low",
+            "low",
+            None,
+        ),
+    ] {
+        let entry = row(&plain, id);
+        assert_eq!(
+            entry.get("debt").and_then(|v| v.as_str()),
+            expected_debt,
+            "{entry}"
+        );
+        let read = &entry["reads"][0];
+        assert_eq!(read["kind"], kind, "{entry}");
+        assert_eq!(read["counts"], true, "{entry}");
+        assert_eq!(read["model"], declared, "{entry}");
+        assert_eq!(read["effort"], declared_effort, "{entry}");
+        assert_eq!(read["observed_model"], observed, "{entry}");
+        assert_eq!(read["observed_effort"], observed_effort, "{entry}");
+        assert_eq!(read["unassessed_reason"], "model-contested", "{entry}");
+    }
+
+    // Stale assurance view marks every contested change unknown with
+    // `model-contested`, leaves `frontier_gap` absent, and never asks routing
+    // to place any contested coordinate.
+    let stale = assurance(&fake, &repo, &["--stale"]);
+    assert!(
+        fake.calls().is_empty(),
+        "contested reads must not be sent to routing: {:?}",
+        fake.calls()
+    );
+    assert_eq!(ids(&stale).len(), 4, "{stale}");
+    for id in [&high_decl, &low_decl, &audited, &effort_diff] {
+        assert_eq!(standing(&stale, id), "unknown", "{stale}");
+        let judged = &row(&stale, id)["assurance"];
+        assert_eq!(judged["reason"], "model-contested", "{stale}");
+        assert!(
+            judged["components"].get("frontier_gap").is_none(),
+            "contested read must not claim a tier gap: {stale}"
+        );
+    }
+
+    // Text views show both coordinates and `model-contested`.
+    let text_plain = stdout(fake.arc(&repo, &repo.root).args(["query", "--assurance"]));
+    assert!(
+        text_plain.contains("gpt-6-astra#xhigh (observed: gpt-5-5#high; model-contested)"),
+        "{text_plain}"
+    );
+    assert!(
+        text_plain.contains("gpt-5-5#high (observed: gpt-6-astra#xhigh; model-contested)"),
+        "{text_plain}"
+    );
+    assert!(
+        text_plain.contains("gpt-6-astra#xhigh (observed: gpt-6-astra#low; model-contested)"),
+        "{text_plain}"
+    );
+    let text_stale = stdout(
+        fake.arc(&repo, &repo.root)
+            .args(["query", "--assurance", "--stale"]),
+    );
+    assert!(
+        text_stale.contains("standing: unknown (model-contested)"),
+        "{text_stale}"
+    );
+    assert!(text_stale.contains("frontier gap: unknown"), "{text_stale}");
+}
+
+/// Claim: identical declared and observed coordinates receive normal assessed
+/// placement, and ordinary missing effort remains `read-effort-unrecorded` with
+/// no contested-model markers.
+#[test]
+fn identical_coordinates_and_ordinary_missing_effort_stay_unchanged() {
+    let repo = Repo::new();
+    let fake = FakeRouting::new(&repo);
+    fake.author("claude-sonnet-5-5#high", FRONTIER_TIER)
+        .read(ASTRA_READ, true, 3, "at");
+
+    let agree_session = "11111111-2222-3333-4444-555555555510";
+    claude_recording(&repo, agree_session, "gpt-6-astra", "xhigh");
+    let agreed = snapshot_change(&repo, "agreed");
+    stdout(
+        claude_reviewer(&repo, "reviewer-agree", agree_session).args([
+            "--model",
+            ASTRA_READ,
+            "review",
+            "agreed",
+            "--verdict",
+            "approved",
+        ]),
+    );
+    stdout(repo.arc(&repo.root).args(["integrate", "agreed"]));
+
+    let missing_effort = integrate(&repo, &change("no-effort", &["gpt-5-5"]));
+
+    let plain = assurance(&fake, &repo, &[]);
+    let agreed_read = &row(&plain, &agreed)["reads"][0];
+    assert_eq!(agreed_read["model"], ASTRA_READ, "{plain}");
+    assert!(agreed_read.get("observed_model").is_none(), "{plain}");
+    assert!(agreed_read.get("observed_effort").is_none(), "{plain}");
+    assert!(agreed_read.get("unassessed_reason").is_none(), "{plain}");
+
+    let missing_read = &row(&plain, &missing_effort)["reads"][0];
+    assert_eq!(missing_read["model"], "gpt-5-5", "{plain}");
+    assert!(missing_read.get("effort").is_none(), "{plain}");
+    assert!(missing_read.get("observed_model").is_none(), "{plain}");
+    assert!(missing_read.get("unassessed_reason").is_none(), "{plain}");
+
+    let stale = assurance(&fake, &repo, &["--stale"]);
+    // `agreed` is fresh (not listed); `missing_effort` is unknown with
+    // `read-effort-unrecorded`.
+    assert_eq!(ids(&stale), vec![missing_effort.clone()], "{stale}");
+    assert_eq!(standing(&stale, &missing_effort), "unknown", "{stale}");
+    assert_eq!(
+        row(&stale, &missing_effort)["assurance"]["reason"],
+        "read-effort-unrecorded",
+        "{stale}"
+    );
+    assert_eq!(
+        fake.calls(),
+        vec![format!("claude-sonnet-5-5#high {ASTRA_READ}")]
+    );
+}
+
+/// Claim: on delegated `--on-behalf-of` reads, a recorder model differing from
+/// the represented subject never contests the subject's read; only a
+/// disagreement in the subject's own session store contests it, carrying the
+/// subject's observed model rather than the recorder's.
+#[test]
+fn delegated_subject_disagreement_stays_separate_from_recorder_model() {
+    let repo = Repo::new();
+    let fake = FakeRouting::new(&repo);
+    fake.author("claude-sonnet-5-5#high", FRONTIER_TIER)
+        .read(ASTRA_READ, true, 3, "at");
+
+    let recorder_session = "22222222-3333-4444-5555-666666666600";
+    claude_recording(&repo, recorder_session, "recorder-model", "low");
+    let codex_home = repo.home.join("codex-state");
+
+    // 1. Sessionless subject: recorder observed a different model, subject is uncontested.
+    let sessionless = snapshot_change(&repo, "delegated-sessionless");
+    stdout(
+        claude_reviewer(&repo, "lead-recorder", recorder_session)
+            .env("CODEX_HOME", &codex_home)
+            .args([
+                "review",
+                "delegated-sessionless",
+                "--verdict",
+                "approved",
+                "--on-behalf-of",
+                &format!("codex:{ASTRA_READ}"),
+            ]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["integrate", "delegated-sessionless"]),
+    );
+
+    // 2. Session-bearing subject whose own store agrees with declaration,
+    //    while recorder has a completely different model -> uncontested.
+    let subject_agree_session = "01a12b77-6c25-7c01-b325-6e5e44523c01";
+    codex_recording_with_effort(&repo, subject_agree_session, "gpt-6-astra", "xhigh");
+    let subject_agree = snapshot_change(&repo, "delegated-agree");
+    stdout(
+        claude_reviewer(&repo, "lead-recorder", recorder_session)
+            .env("CODEX_HOME", &codex_home)
+            .args([
+                "review",
+                "delegated-agree",
+                "--verdict",
+                "approved",
+                "--on-behalf-of",
+                &format!("codex:{subject_agree_session}:{ASTRA_READ}"),
+            ]),
+    );
+    stdout(repo.arc(&repo.root).args(["integrate", "delegated-agree"]));
+
+    // 3. Session-bearing subject whose own store observed a lower model,
+    //    while recorder observed a third model -> contested with subject's
+    //    observed model (never the recorder's).
+    let subject_disagree_session = "01a12b77-6c25-7c01-b325-6e5e44523c02";
+    codex_recording_with_effort(&repo, subject_disagree_session, "gpt-5-5", "high");
+    let subject_disagree = snapshot_change(&repo, "delegated-disagree");
+    stdout(
+        claude_reviewer(&repo, "lead-recorder", recorder_session)
+            .env("CODEX_HOME", &codex_home)
+            .args([
+                "review",
+                "delegated-disagree",
+                "--verdict",
+                "approved",
+                "--on-behalf-of",
+                &format!("codex:{subject_disagree_session}:{ASTRA_READ}"),
+            ]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["integrate", "delegated-disagree"]),
+    );
+
+    let plain = assurance(&fake, &repo, &[]);
+    for id in [&sessionless, &subject_agree] {
+        let read = &row(&plain, id)["reads"][0];
+        assert_eq!(read["model"], ASTRA_READ, "{plain}");
+        assert!(read.get("observed_model").is_none(), "{plain}");
+        assert!(read.get("unassessed_reason").is_none(), "{plain}");
+    }
+
+    let stale = assurance(&fake, &repo, &["--stale"]);
+    // Only the genuinely contested subject appears in `--stale`; the two
+    // uncontested delegated reads are fresh.
+    assert_eq!(ids(&stale), vec![subject_disagree.clone()], "{stale}");
+    assert_eq!(standing(&stale, &subject_disagree), "unknown", "{stale}");
+    assert_eq!(
+        row(&stale, &subject_disagree)["assurance"]["reason"],
+        "model-contested",
+        "{stale}"
+    );
+    let read = &row(&stale, &subject_disagree)["reads"][0];
+    assert_eq!(read["model"], ASTRA_READ, "{stale}");
+    assert_eq!(read["observed_model"], "gpt-5-5#high", "{stale}");
+    assert_eq!(read["unassessed_reason"], "model-contested", "{stale}");
+    assert!(
+        !stale.to_string().contains("recorder-model"),
+        "recorder model must not leak into subject disagreement: {stale}"
+    );
+}
+
+/// Claim: contested reads group under `unknown` in `--stale` ordering (after
+/// `stale` and before `owed`), are excluded from routing queries even beside
+/// another clean read, yield to a subsequent clean frontier read while
+/// preserving the contested read's coordinates, and never alter assessed
+/// review-debt clearance.
+#[test]
+fn contested_grouping_counts_refresh_and_clearance_negative_control() {
+    let repo = Repo::new();
+    let fake = FakeRouting::new(&repo);
+    fake.author("claude-sonnet-5-5#high", FRONTIER_TIER)
+        .read(ASTRA_READ, true, 3, "at")
+        .read("gpt-5-5#high", true, 1, "below");
+
+    let stale_id = integrate(&repo, &change("a-stale", &["gpt-5-5#high"]));
+    let owed_id = integrate(&repo, &change("b-owed", &[]));
+    let fresh_id = integrate(&repo, &change("c-fresh", &[ASTRA_READ]));
+
+    // Contested verdict + clean below-frontier audit on one change: routing
+    // must be asked only for the clean audit's coordinate, and standing stays
+    // `unknown (model-contested)` with no `frontier_gap`.
+    let session = "11111111-2222-3333-4444-555555555520";
+    claude_recording(&repo, session, "gpt-5-5", "high");
+    let mixed_id = snapshot_change(&repo, "d-mixed");
+    stdout(claude_reviewer(&repo, "reviewer-mixed", session).args([
+        "--model",
+        ASTRA_READ,
+        "review",
+        "d-mixed",
+        "--verdict",
+        "approved",
+    ]));
+    stdout(repo.arc(&repo.root).args(["integrate", "d-mixed"]));
+    stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "auditor-below")
+            .args([
+                "--model",
+                "gpt-5-5#high",
+                "audit",
+                "d-mixed",
+                "--verdict",
+                "approved",
+            ]),
+    );
+
+    let report = assurance(&fake, &repo, &["--stale"]);
+    // Grouping and queue rank: stale (0), unknown/model-contested (1), owed (2);
+    // fresh (4) is excluded.
+    assert_eq!(
+        ids(&report),
+        vec![stale_id.clone(), mixed_id.clone(), owed_id.clone()],
+        "{report}"
+    );
+    assert_eq!(standing(&report, &stale_id), "stale", "{report}");
+    assert_eq!(standing(&report, &mixed_id), "unknown", "{report}");
+    assert_eq!(
+        row(&report, &mixed_id)["assurance"]["reason"],
+        "model-contested",
+        "{report}"
+    );
+    assert!(
+        row(&report, &mixed_id)["assurance"]["components"]
+            .get("frontier_gap")
+            .is_none(),
+        "{report}"
+    );
+    assert_eq!(standing(&report, &owed_id), "owed", "{report}");
+    assert_eq!(
+        row(&report, &mixed_id)["reads"].as_array().unwrap().len(),
+        2
+    );
+    // Routing was called once for `gpt-5-5#high` (shared by `a-stale` and
+    // `d-mixed`'s clean audit) and once for `ASTRA_READ` (`c-fresh`); never
+    // with `d-mixed`'s contested coordinate combined with `gpt-5-5#high`.
+    assert_eq!(
+        fake.calls(),
+        vec![
+            "claude-sonnet-5-5#high gpt-5-5#high".to_string(),
+            format!("claude-sonnet-5-5#high {ASTRA_READ}"),
+        ]
+    );
+    let _ = fresh_id;
+
+    // Adding a clean uncontested frontier audit refreshes `d-mixed` to fresh
+    // while keeping the earlier contested read intact in `query --assurance`.
+    stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "auditor-fresh")
+            .args([
+                "--model",
+                ASTRA_READ,
+                "audit",
+                "d-mixed",
+                "--verdict",
+                "approved",
+            ]),
+    );
+    let after = assurance(&fake, &repo, &["--stale"]);
+    assert_eq!(ids(&after), vec![stale_id, owed_id], "{after}");
+    let plain_after = assurance(&fake, &repo, &[]);
+    let reads = row(&plain_after, &mixed_id)["reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 3, "{plain_after}");
+    assert_eq!(
+        reads[0]["unassessed_reason"], "model-contested",
+        "{plain_after}"
+    );
+    assert_eq!(reads[0]["observed_model"], "gpt-5-5#high", "{plain_after}");
+    assert!(reads[2].get("unassessed_reason").is_none(), "{plain_after}");
+
+    // Negative control under `review_clearance = "assessed"`: a bound clearing
+    // audit carrying a model disagreement still discharges review debt, while
+    // assurance refuses to treat it as established strength.
+    let assessed_repo = Repo::new();
+    fs::create_dir_all(assessed_repo.root.join(".arc")).unwrap();
+    fs::write(
+        assessed_repo.root.join(".arc/policy.toml"),
+        "[policy]\nreview_clearance = \"assessed\"\n",
+    )
+    .unwrap();
+    git(&assessed_repo.root, &["add", ".arc/policy.toml"]);
+    git(&assessed_repo.root, &["commit", "-m", "policy"]);
+    let assessed_fake = FakeRouting::new(&assessed_repo);
+    assessed_fake
+        .author("claude-sonnet-5-5#high", FRONTIER_TIER)
+        .read(ASTRA_READ, true, 3, "at")
+        .read("gpt-5-5#high", true, 1, "below");
+    let debt_id = integrate(&assessed_repo, &change("assessed-contested", &[]));
+    let audit_session = "11111111-2222-3333-4444-555555555530";
+    claude_recording(&assessed_repo, audit_session, "gpt-5-5", "high");
+    let assessment = assessed_repo.home.join("clears-observed.json");
+    fs::write(
+        &assessment,
+        serde_json::json!({
+            "schema": "agent-routing-assessment/2",
+            "independence": "eligible",
+            "findings": "eligible",
+            "clears": true,
+            "qualifiers": [],
+            "route_version": "2026.11.3",
+            "reviewer": {"identities": ["gpt-5-5"], "effort": "high"},
+            "authors": [{"identities": ["claude-sonnet-5-5"], "effort": "high"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    stdout(
+        claude_reviewer(&assessed_repo, "auditor-assessed", audit_session)
+            .args(["--model", ASTRA_READ, "audit", "assessed-contested"])
+            .args(["--verdict", "approved", "--extent", "whole", "--assessment"])
+            .arg(&assessment),
+    );
+    // Debt is discharged by the bound clearing audit (clearance untouched).
+    let debt_list = json_stdout(
+        assessed_repo
+            .arc(&assessed_repo.root)
+            .args(["debt-list", "--json"]),
+    );
+    assert!(
+        debt_list["items"].as_array().unwrap().is_empty(),
+        "assessed clearance must remain unchanged: {debt_list}"
+    );
+    // Assurance still reports the read as `model-contested` / `unknown`.
+    let assessed_report = assurance(&assessed_fake, &assessed_repo, &["--stale"]);
+    assert_eq!(
+        standing(&assessed_report, &debt_id),
+        "unknown",
+        "{assessed_report}"
+    );
+    let assessed_row = row(&assessed_report, &debt_id);
+    assert_eq!(assessed_row["debt"], "discharged", "{assessed_report}");
+    assert_eq!(
+        assessed_row["assurance"]["reason"], "model-contested",
+        "{assessed_report}"
+    );
+    assert_eq!(
+        assessed_row["reads"][0]["read_kind"], "clearing",
+        "{assessed_report}"
+    );
+    assert_eq!(
+        assessed_row["reads"][0]["unassessed_reason"], "model-contested",
+        "{assessed_report}"
+    );
+    assert!(
+        assessed_fake.calls().is_empty(),
+        "{:?}",
+        assessed_fake.calls()
+    );
+}
