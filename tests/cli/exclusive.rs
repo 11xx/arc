@@ -874,11 +874,17 @@ if sys.argv[1] == 'holder':
     let (rx3, handle3) = spawn_stderr_channel(&mut three);
     let wait_line_3 = recv_line_matching(
         &rx3,
-        |line| line.contains("waiting for exclusive") && line.contains("position 2"),
-        "waiter2 position 2 announcement",
+        |line| line.contains("waiting for exclusive") && line.contains("position 1"),
+        "waiter2 (landing) priority position 1 announcement",
     );
     assert!(wait_line_3.contains("role landing"), "{wait_line_3}");
     assert!(wait_line_3.contains("deadline "), "{wait_line_3}");
+    // Waiter1 (implementation) wakes via inotify and observes demotion to position 2.
+    recv_line_matching(
+        &rx2,
+        |line| line.contains("position 2, deadline "),
+        "waiter1 demotion to position 2 after landing arrival",
+    );
 
     // Inspect from a second, independent process (JSON + human + unfiltered).
     let view = json_stdout(holder_repo.arc(&holder_repo.root).args([
@@ -894,6 +900,12 @@ if sys.argv[1] == 'holder':
     assert_eq!(lock["name"], name, "{lock}");
     assert_eq!(lock["held"], true, "{lock}");
     assert!(lock["held_ms"].as_u64().is_some(), "{lock}");
+    assert_eq!(
+        lock["fairness"]["consecutive_priority_bypasses"], 0,
+        "{lock}"
+    );
+    assert_eq!(lock["fairness"]["max_priority_bypasses"], 2, "{lock}");
+    assert_eq!(lock["fairness"]["anti_starvation_due"], false, "{lock}");
 
     let holder = &lock["holder"];
     assert_eq!(holder["state"], "admitted", "{holder}");
@@ -923,15 +935,9 @@ if sys.argv[1] == 'holder':
     assert_eq!(waiters.len(), 2, "{lock}");
     assert_eq!(waiters[0]["state"], "waiting", "{waiters:?}");
     assert_eq!(waiters[0]["position"], 1, "{waiters:?}");
-    assert_eq!(waiters[0]["arrival_seq"], 2, "{waiters:?}");
-    assert_eq!(waiters[0]["role"], "implementation", "{waiters:?}");
-    assert!(
-        waiters[0]["owner"]["change"]
-            .as_str()
-            .unwrap()
-            .starts_with("waiter1-"),
-        "{waiters:?}"
-    );
+    assert_eq!(waiters[0]["arrival_seq"], 3, "{waiters:?}");
+    assert_eq!(waiters[0]["role"], "landing", "{waiters:?}");
+    assert_eq!(waiters[0]["owner"]["change"], "publication", "{waiters:?}");
     assert!(
         !waiters[0]["deadline_at"].as_str().unwrap().is_empty(),
         "{waiters:?}"
@@ -939,9 +945,15 @@ if sys.argv[1] == 'holder':
 
     assert_eq!(waiters[1]["state"], "waiting", "{waiters:?}");
     assert_eq!(waiters[1]["position"], 2, "{waiters:?}");
-    assert_eq!(waiters[1]["arrival_seq"], 3, "{waiters:?}");
-    assert_eq!(waiters[1]["role"], "landing", "{waiters:?}");
-    assert_eq!(waiters[1]["owner"]["change"], "publication", "{waiters:?}");
+    assert_eq!(waiters[1]["arrival_seq"], 2, "{waiters:?}");
+    assert_eq!(waiters[1]["role"], "implementation", "{waiters:?}");
+    assert!(
+        waiters[1]["owner"]["change"]
+            .as_str()
+            .unwrap()
+            .starts_with("waiter1-"),
+        "{waiters:?}"
+    );
     assert!(
         !waiters[1]["deadline_at"].as_str().unwrap().is_empty(),
         "{waiters:?}"
@@ -974,7 +986,7 @@ if sys.argv[1] == 'holder':
         "{all_view}"
     );
 
-    // Release the holder and confirm all three complete cleanly in order.
+    // Release the holder and confirm landing runs ahead of implementation, then both finish.
     release.send();
     let one_out = one.wait_with_output().unwrap();
     let two_out = two.wait_with_output().unwrap();
@@ -988,8 +1000,8 @@ if sys.argv[1] == 'holder':
     );
     assert!(two_out.status.success(), "{stderr2}");
     assert!(three_out.status.success(), "{stderr3}");
+    assert!(stderr2.contains("position 1, deadline "), "{stderr2}");
     assert!(stderr2.contains("admitted after "), "{stderr2}");
-    assert!(stderr3.contains("position 1, deadline "), "{stderr3}");
     assert!(stderr3.contains("admitted after "), "{stderr3}");
 
     let after = json_stdout(holder_repo.arc(&holder_repo.root).args([
@@ -1005,6 +1017,14 @@ if sys.argv[1] == 'holder':
         after_lock["waiters"].as_array().unwrap().is_empty(),
         "{after_lock}"
     );
+    assert_eq!(
+        after_lock["fairness"]["consecutive_priority_bypasses"], 0,
+        "{after_lock}"
+    );
+    assert_eq!(
+        after_lock["fairness"]["total_priority_bypasses"], 1,
+        "{after_lock}"
+    );
     let recent = after_lock["recent"].as_array().unwrap();
     assert_eq!(recent.len(), 3, "{after_lock}");
     for item in recent {
@@ -1012,6 +1032,13 @@ if sys.argv[1] == 'holder':
         assert!(item["admitted_at"].as_str().is_some(), "{item}");
         assert!(item["finished_at"].as_str().is_some(), "{item}");
     }
+    let landing_item = recent
+        .iter()
+        .find(|item| item["role"] == "landing")
+        .unwrap();
+    assert_eq!(landing_item["priority_bypass"], true, "{landing_item}");
+    let impl_waiter = recent.iter().find(|item| item["arrival_seq"] == 2).unwrap();
+    assert_eq!(impl_waiter["bypass_count"], 1, "{impl_waiter}");
 }
 
 /// Claim: waiting processes wake up promptly via OS events when the holder
@@ -1428,4 +1455,489 @@ os.unlink(marker)
         .map(|item| item["request_id"].as_str().unwrap())
         .collect();
     assert_eq!(unique_ids.len(), 4, "{recent:?}");
+}
+
+fn register_acceptance_candidate(repo: &Repo, change_name: &str, candidate_id: &str) {
+    begin(repo, change_name);
+    repo.arc(&repo.root)
+        .args(["brief", change_name, "--body-file", "-"])
+        .write_stdin("Exercise exclusive acceptance admission.")
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "candidate",
+            "register",
+            "--tree",
+            "HEAD",
+            "--brief",
+            change_name,
+            "--producer",
+            "fixture",
+            "--id",
+            candidate_id,
+        ])
+        .assert()
+        .success();
+}
+
+/// Claim: across projects sharing one exclusive lock, admission prefers
+/// `landing > acceptance > implementation` (FIFO within each role) and enforces
+/// the two-turn anti-starvation bound so a stream of landing requests cannot
+/// starve an older implementation waiter, while preserving airtight mutual
+/// exclusion and projected scheduled positions.
+#[test]
+fn priority_ordering_and_two_turn_anti_starvation_across_projects() {
+    let name = lock_name();
+    let holder_repo = Repo::new();
+    let i1_repo = Repo::new();
+    let a1_repo = Repo::new();
+    let l1_repo = Repo::new();
+    let l2_repo = Repo::new();
+    let l3_repo = Repo::new();
+    let shared_home = holder_repo.home.clone();
+
+    let ready_path = shared_home.join("ready");
+    let release_path = shared_home.join("release");
+    let marker = shared_home.join("active-marker");
+    let order_log = shared_home.join("order.log");
+    let mut ready = Signal::new(&ready_path);
+    let mut release = Signal::new(&release_path);
+
+    let script = shared_home.join("fair-gate.py");
+    fs::write(
+        &script,
+        format!(
+            r#"import os, sys, time
+marker = {marker:?}
+fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+os.close(fd)
+tag = sys.argv[1]
+with open({order_log:?}, 'a') as f:
+    f.write(tag + '\n')
+    f.flush()
+if tag == 'holder':
+    with open({ready_path:?}, 'wb', buffering=0) as f:
+        f.write(b'x')
+    with open({release_path:?}, 'rb', buffering=0) as f:
+        f.read(1)
+else:
+    time.sleep(0.03)
+os.unlink(marker)
+"#
+        ),
+    )
+    .unwrap();
+
+    let extra = format!("exclusive={name:?}\nadmission='30s'\n");
+    for (repo, tag) in [
+        (&holder_repo, "holder"),
+        (&i1_repo, "i1"),
+        (&a1_repo, "a1"),
+        (&l1_repo, "l1"),
+        (&l2_repo, "l2"),
+        (&l3_repo, "l3"),
+    ] {
+        declare(repo, &format!("python3 {} {tag}", script.display()), &extra);
+    }
+    begin(&holder_repo, "holder");
+    begin(&i1_repo, "i1");
+    register_acceptance_candidate(&a1_repo, "a1", "cand-a1");
+
+    let one = holder_repo.spawn_arc_piped(&holder_repo.root, &["verify", "--gate", "unit"]);
+    ready.wait();
+
+    // Enqueue i1 (implementation, seq 2), then a1 (acceptance, seq 3), then
+    // l1, l2, l3 (landing, seq 4, 5, 6). Wait for each initial queue line so
+    // arrival_seq ordering is deterministic before releasing the holder.
+    let mut w_i1 = shared_spawn(&i1_repo, &shared_home, &["verify", "--gate", "unit"]);
+    let (rx_i1, h_i1) = spawn_stderr_channel(&mut w_i1);
+    recv_line_matching(
+        &rx_i1,
+        |line| line.contains("waiting for exclusive") && line.contains("position 1"),
+        "i1 initial position 1",
+    );
+
+    let mut w_a1 = shared_spawn(&a1_repo, &shared_home, &["candidate", "verify", "cand-a1"]);
+    let (rx_a1, h_a1) = spawn_stderr_channel(&mut w_a1);
+    recv_line_matching(
+        &rx_a1,
+        |line| line.contains("waiting for exclusive") && line.contains("role acceptance"),
+        "a1 initial queue entry",
+    );
+
+    let mut w_l1 = shared_spawn(
+        &l1_repo,
+        &shared_home,
+        &["publication", "--target", "master"],
+    );
+    let (rx_l1, h_l1) = spawn_stderr_channel(&mut w_l1);
+    recv_line_matching(
+        &rx_l1,
+        |line| line.contains("waiting for exclusive") && line.contains("position 1"),
+        "l1 jumps to position 1",
+    );
+
+    let mut w_l2 = shared_spawn(
+        &l2_repo,
+        &shared_home,
+        &["publication", "--target", "master"],
+    );
+    let (rx_l2, h_l2) = spawn_stderr_channel(&mut w_l2);
+    recv_line_matching(
+        &rx_l2,
+        |line| line.contains("waiting for exclusive") && line.contains("position 2"),
+        "l2 takes position 2",
+    );
+
+    let mut w_l3 = shared_spawn(
+        &l3_repo,
+        &shared_home,
+        &["publication", "--target", "master"],
+    );
+    let (rx_l3, h_l3) = spawn_stderr_channel(&mut w_l3);
+    recv_line_matching(
+        &rx_l3,
+        |line| line.contains("waiting for exclusive") && line.contains("position 4"),
+        "l3 scheduled behind i1 anti-starvation turn at position 4",
+    );
+
+    // Inspect projected queue order before releasing holder:
+    // #1 l1 (landing, seq 4) -> bypass 1
+    // #2 l2 (landing, seq 5) -> bypass 2
+    // #3 i1 (implementation, seq 2) -> anti-starvation turn (resets bypass to 0)
+    // #4 l3 (landing, seq 6) -> bypass 1 over a1
+    // #5 a1 (acceptance, seq 3) -> oldest remaining
+    let pre = json_stdout(holder_repo.arc(&holder_repo.root).args([
+        "gates",
+        "admission",
+        &name,
+        "--json",
+    ]));
+    let pre_waiters = pre["locks"][0]["waiters"].as_array().unwrap();
+    assert_eq!(pre_waiters.len(), 5, "{pre}");
+    let pre_plan: Vec<(u64, &str, u64)> = pre_waiters
+        .iter()
+        .map(|w| {
+            (
+                w["position"].as_u64().unwrap(),
+                w["role"].as_str().unwrap(),
+                w["arrival_seq"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pre_plan,
+        vec![
+            (1, "landing", 4),
+            (2, "landing", 5),
+            (3, "implementation", 2),
+            (4, "landing", 6),
+            (5, "acceptance", 3),
+        ],
+        "projected schedule must honor priority + two-turn anti-starvation: {pre}"
+    );
+
+    // Release holder and let all 5 waiters drain across simultaneous wakeups.
+    release.send();
+    let one_out = one.wait_with_output().unwrap();
+    let i1_out = w_i1.wait_with_output().unwrap();
+    let a1_out = w_a1.wait_with_output().unwrap();
+    let l1_out = w_l1.wait_with_output().unwrap();
+    let l2_out = w_l2.wait_with_output().unwrap();
+    let l3_out = w_l3.wait_with_output().unwrap();
+    let s_i1 = h_i1.join().unwrap();
+    let s_a1 = h_a1.join().unwrap();
+    let s_l1 = h_l1.join().unwrap();
+    let s_l2 = h_l2.join().unwrap();
+    let s_l3 = h_l3.join().unwrap();
+
+    assert!(one_out.status.success());
+    assert!(i1_out.status.success(), "{s_i1}");
+    assert!(a1_out.status.success(), "{s_a1}");
+    assert!(l1_out.status.success(), "{s_l1}");
+    assert!(l2_out.status.success(), "{s_l2}");
+    assert!(l3_out.status.success(), "{s_l3}");
+    assert!(!marker.exists(), "exclusion marker leaked");
+
+    let actual_order: Vec<String> = fs::read_to_string(&order_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        actual_order,
+        vec!["holder", "l1", "l2", "i1", "l3", "a1"],
+        "actual admission order must match priority + two-turn anti-starvation"
+    );
+
+    let post = json_stdout(holder_repo.arc(&holder_repo.root).args([
+        "gates",
+        "admission",
+        &name,
+        "--json",
+    ]));
+    let post_lock = &post["locks"][0];
+    assert_eq!(post_lock["held"], false, "{post_lock}");
+    assert_eq!(
+        post_lock["fairness"]["consecutive_priority_bypasses"], 0,
+        "{post_lock}"
+    );
+    assert_eq!(
+        post_lock["fairness"]["max_priority_bypasses"], 2,
+        "{post_lock}"
+    );
+    assert_eq!(
+        post_lock["fairness"]["total_priority_bypasses"], 3,
+        "{post_lock}"
+    );
+    assert_eq!(
+        post_lock["fairness"]["total_anti_starvation_grants"], 1,
+        "{post_lock}"
+    );
+
+    let recent = post_lock["recent"].as_array().unwrap();
+    assert_eq!(recent.len(), 6, "{post_lock}");
+    let i1_receipt = recent.iter().find(|r| r["arrival_seq"] == 2).unwrap();
+    assert_eq!(i1_receipt["bypass_count"], 2, "{i1_receipt}");
+    assert_eq!(i1_receipt["anti_starvation"], true, "{i1_receipt}");
+    let a1_receipt = recent.iter().find(|r| r["arrival_seq"] == 3).unwrap();
+    assert_eq!(a1_receipt["bypass_count"], 3, "{a1_receipt}");
+    for seq in [4u64, 5, 6] {
+        let land_receipt = recent.iter().find(|r| r["arrival_seq"] == seq).unwrap();
+        assert_eq!(land_receipt["priority_bypass"], true, "{land_receipt}");
+    }
+}
+
+/// Claim: killing a higher-priority waiter advances remaining waiters without
+/// stalling or corrupting fairness state, and a stale `admitted` receipt plus
+/// simultaneous mixed-role contention on one slot preserves exclusion and clean
+/// recovery.
+#[test]
+fn disappearing_priority_waiter_and_stale_owner_preserve_fairness_and_exclusion() {
+    // Part 1: hard-killing a position-1 landing waiter promotes the next landing
+    // waiter and keeps the older implementation waiter's schedule intact.
+    let name = lock_name();
+    let holder_repo = Repo::new();
+    let i1_repo = Repo::new();
+    let l1_repo = Repo::new();
+    let l2_repo = Repo::new();
+    let shared_home = holder_repo.home.clone();
+    let ready_path = shared_home.join("ready-p1");
+    let release_path = shared_home.join("release-p1");
+    let order_log = shared_home.join("order-p1.log");
+    let mut ready = Signal::new(&ready_path);
+    let mut release = Signal::new(&release_path);
+
+    let script = shared_home.join("p1.py");
+    fs::write(
+        &script,
+        format!(
+            r#"import sys
+tag = sys.argv[1]
+with open({order_log:?}, 'a') as f:
+    f.write(tag + '\n')
+    f.flush()
+if tag == 'holder':
+    with open({ready_path:?}, 'wb', buffering=0) as f: f.write(b'x')
+    with open({release_path:?}, 'rb', buffering=0) as f: f.read(1)
+"#
+        ),
+    )
+    .unwrap();
+    let extra = format!("exclusive={name:?}\nadmission='30s'\n");
+    for (repo, tag) in [
+        (&holder_repo, "holder"),
+        (&i1_repo, "i1"),
+        (&l1_repo, "l1"),
+        (&l2_repo, "l2"),
+    ] {
+        declare(repo, &format!("python3 {} {tag}", script.display()), &extra);
+    }
+    begin(&holder_repo, "holder");
+    begin(&i1_repo, "i1");
+
+    let one = holder_repo.spawn_arc_piped(&holder_repo.root, &["verify", "--gate", "unit"]);
+    ready.wait();
+
+    let mut w_i1 = shared_spawn(&i1_repo, &shared_home, &["verify", "--gate", "unit"]);
+    let (rx_i1, h_i1) = spawn_stderr_channel(&mut w_i1);
+    recv_line_matching(
+        &rx_i1,
+        |line| line.contains("waiting for exclusive") && line.contains("position 1"),
+        "i1 initial pos 1",
+    );
+
+    let mut w_l1 = shared_spawn(
+        &l1_repo,
+        &shared_home,
+        &["publication", "--target", "master"],
+    );
+    let (rx_l1, h_l1) = spawn_stderr_channel(&mut w_l1);
+    recv_line_matching(
+        &rx_l1,
+        |line| line.contains("waiting for exclusive") && line.contains("position 1"),
+        "l1 jumps to pos 1",
+    );
+
+    let mut w_l2 = shared_spawn(
+        &l2_repo,
+        &shared_home,
+        &["publication", "--target", "master"],
+    );
+    let (rx_l2, h_l2) = spawn_stderr_channel(&mut w_l2);
+    recv_line_matching(
+        &rx_l2,
+        |line| line.contains("waiting for exclusive") && line.contains("position 2"),
+        "l2 takes pos 2",
+    );
+
+    // Hard-kill position-1 landing waiter l1 while holder still holds the lock.
+    w_l1.kill().unwrap();
+    w_l1.wait().unwrap();
+    let _ = h_l1.join().unwrap();
+
+    recv_line_matching(
+        &rx_l2,
+        |line| line.contains("position 1, deadline "),
+        "l2 promoted to pos 1 after l1 killed",
+    );
+
+    release.send();
+    assert!(one.wait_with_output().unwrap().status.success());
+    let l2_out = w_l2.wait_with_output().unwrap();
+    let i1_out = w_i1.wait_with_output().unwrap();
+    let s_l2 = h_l2.join().unwrap();
+    let s_i1 = h_i1.join().unwrap();
+    assert!(l2_out.status.success(), "{s_l2}");
+    assert!(i1_out.status.success(), "{s_i1}");
+
+    let order: Vec<String> = fs::read_to_string(&order_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(order, vec!["holder", "l2", "i1"]);
+
+    // Part 2: stale admitted owner + stale fairness file + simultaneous mixed-role launch.
+    let name2 = lock_name();
+    let r_land = Repo::new();
+    let r_acc = Repo::new();
+    let r_imp1 = Repo::new();
+    let r_imp2 = Repo::new();
+    let home2 = r_land.home.clone();
+    let key2 = hex::encode(Sha256::digest(name2.as_bytes()));
+    let state_dir2 = home2.join(format!(".local/ai/arc/exclusive/{key2}.d"));
+    fs::create_dir_all(state_dir2.join("receipts")).unwrap();
+    fs::create_dir_all(state_dir2.join("waiters")).unwrap();
+    fs::write(state_dir2.join("name"), name2.as_bytes()).unwrap();
+    fs::write(state_dir2.join("seq"), b"1").unwrap();
+    fs::write(
+        state_dir2.join("fairness.json"),
+        r#"{"consecutive_priority_bypasses":2,"max_priority_bypasses":2,"last_bypass_arrival_seq":1,"total_priority_bypasses":2,"total_anti_starvation_grants":0}"#,
+    )
+    .unwrap();
+    fs::write(
+        state_dir2.join("receipts/adm-stale-owner.json"),
+        serde_json::json!({
+            "schema": "arc-exclusive-admission/1",
+            "request_id": "adm-stale-owner",
+            "name": name2,
+            "role": "landing",
+            "arrival_seq": 1,
+            "arrival_ns": 1,
+            "arrived_at": "2026-01-01T00:00:00.000Z",
+            "owner": {
+                "pid": 999999,
+                "project": "/tmp/stale",
+                "change": "stale",
+                "gate": "unit"
+            },
+            "state": "admitted",
+            "position": 0,
+            "admission_ms": 5000,
+            "deadline_at": "2026-01-01T00:00:05.000Z",
+            "waited_ms": 0,
+            "admitted_at": "2026-01-01T00:00:00.000Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let marker2 = home2.join("active-p2");
+    let log2 = home2.join("done-p2.log");
+    let script2 = home2.join("p2.py");
+    fs::write(
+        &script2,
+        format!(
+            r#"import os, sys, time
+marker = {marker2:?}
+fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+os.close(fd)
+time.sleep(0.03)
+with open({log2:?}, 'a') as f:
+    f.write(sys.argv[1] + '\n')
+os.unlink(marker)
+"#
+        ),
+    )
+    .unwrap();
+    let extra2 = format!("exclusive={name2:?}\nadmission='30s'\n");
+    for (repo, tag) in [
+        (&r_land, "land"),
+        (&r_acc, "acc"),
+        (&r_imp1, "imp1"),
+        (&r_imp2, "imp2"),
+    ] {
+        declare(
+            repo,
+            &format!("python3 {} {tag}", script2.display()),
+            &extra2,
+        );
+    }
+    register_acceptance_candidate(&r_acc, "acc", "cand-acc");
+    begin(&r_imp1, "imp1");
+    begin(&r_imp2, "imp2");
+
+    // Launch all four mixed-role processes simultaneously against the stale-owner lock.
+    let c_land = shared_spawn(&r_land, &home2, &["publication", "--target", "master"]);
+    let c_acc = shared_spawn(&r_acc, &home2, &["candidate", "verify", "cand-acc"]);
+    let c_imp1 = shared_spawn(&r_imp1, &home2, &["verify", "--gate", "unit"]);
+    let c_imp2 = shared_spawn(&r_imp2, &home2, &["verify", "--gate", "unit"]);
+
+    for (label, child) in [
+        ("land", c_land),
+        ("acc", c_acc),
+        ("imp1", c_imp1),
+        ("imp2", c_imp2),
+    ] {
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{label} failed under simultaneous mixed-role contention: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!marker2.exists(), "marker leaked");
+    assert_eq!(fs::read_to_string(&log2).unwrap().lines().count(), 4);
+
+    let after2 =
+        json_stdout(
+            r_land
+                .arc(&r_land.root)
+                .args(["gates", "admission", &name2, "--json"]),
+        );
+    let lock2 = &after2["locks"][0];
+    assert_eq!(lock2["held"], false, "{lock2}");
+    assert_eq!(
+        lock2["fairness"]["consecutive_priority_bypasses"], 0,
+        "{lock2}"
+    );
+    let stale_after = lock2["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["request_id"] == "adm-stale-owner")
+        .expect("stale owner should be finalized in recent");
+    assert_eq!(stale_after["state"], "finished", "{stale_after}");
 }

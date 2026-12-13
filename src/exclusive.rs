@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 pub const WAITER: &str = "--arc-exclusive-wait";
 pub const RECEIPT_SCHEMA: &str = "arc-exclusive-admission/1";
+pub const MAX_PRIORITY_BYPASSES: u32 = 2;
 const RECENT_RECEIPT_LIMIT: usize = 64;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +34,14 @@ impl Role {
             Self::Landing => "landing",
             Self::Acceptance => "acceptance",
             Self::Implementation => "implementation",
+        }
+    }
+
+    pub fn priority_rank(self) -> u8 {
+        match self {
+            Self::Landing => 0,
+            Self::Acceptance => 1,
+            Self::Implementation => 2,
         }
     }
 }
@@ -103,6 +112,21 @@ pub struct Receipt {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_bypass: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anti_starvation: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FairnessStatus {
+    pub consecutive_priority_bypasses: u32,
+    pub max_priority_bypasses: u32,
+    pub anti_starvation_due: bool,
+    pub total_priority_bypasses: u64,
+    pub total_anti_starvation_grants: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +140,8 @@ pub struct LockStatus {
     pub holder: Option<Receipt>,
     pub waiters: Vec<Receipt>,
     pub recent: Vec<Receipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fairness: Option<FairnessStatus>,
 }
 
 #[derive(Clone)]
@@ -441,6 +467,10 @@ fn wake_path(state_dir: &Path) -> PathBuf {
     state_dir.join("wake")
 }
 
+fn fairness_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("fairness.json")
+}
+
 fn waiter_lock_path(state_dir: &Path, request_id: &str) -> PathBuf {
     waiters_dir(state_dir).join(format!("{request_id}.lock"))
 }
@@ -617,6 +647,247 @@ fn next_arrival_seq(state_dir: &Path) -> Result<u64> {
     Ok(next)
 }
 
+fn default_max_priority_bypasses() -> u32 {
+    MAX_PRIORITY_BYPASSES
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FairnessState {
+    #[serde(default)]
+    consecutive_priority_bypasses: u32,
+    #[serde(default = "default_max_priority_bypasses")]
+    max_priority_bypasses: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_bypass_arrival_seq: Option<u64>,
+    #[serde(default)]
+    total_priority_bypasses: u64,
+    #[serde(default)]
+    total_anti_starvation_grants: u64,
+}
+
+impl Default for FairnessState {
+    fn default() -> Self {
+        Self {
+            consecutive_priority_bypasses: 0,
+            max_priority_bypasses: MAX_PRIORITY_BYPASSES,
+            last_bypass_arrival_seq: None,
+            total_priority_bypasses: 0,
+            total_anti_starvation_grants: 0,
+        }
+    }
+}
+
+impl FairnessState {
+    fn status(&self) -> FairnessStatus {
+        let bound = self.max_priority_bypasses.max(1);
+        FairnessStatus {
+            consecutive_priority_bypasses: self.consecutive_priority_bypasses,
+            max_priority_bypasses: bound,
+            anti_starvation_due: self.consecutive_priority_bypasses >= bound,
+            total_priority_bypasses: self.total_priority_bypasses,
+            total_anti_starvation_grants: self.total_anti_starvation_grants,
+        }
+    }
+}
+
+fn read_fairness_state(state_dir: &Path) -> FairnessState {
+    let Ok(Some(file)) = open_existing_regular_ro(&fairness_path(state_dir)) else {
+        return FairnessState::default();
+    };
+    let mut bytes = Vec::new();
+    if file.take(16384).read_to_end(&mut bytes).is_err() {
+        return FairnessState::default();
+    }
+    let mut state = serde_json::from_slice::<FairnessState>(&bytes).unwrap_or_default();
+    if state.max_priority_bypasses == 0 {
+        state.max_priority_bypasses = MAX_PRIORITY_BYPASSES;
+    }
+    state
+}
+
+fn write_fairness_state(state_dir: &Path, fairness: &FairnessState) -> Result<()> {
+    let bytes = serde_json::to_vec(fairness)?;
+    write_atomic_file(&fairness_path(state_dir), &bytes)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScheduleEntry {
+    index: usize,
+    role: Role,
+    arrival_seq: u64,
+    request_id: String,
+}
+
+impl ScheduleEntry {
+    fn from_receipt(index: usize, receipt: &Receipt) -> Self {
+        Self {
+            index,
+            role: receipt.role,
+            arrival_seq: receipt.arrival_seq,
+            request_id: receipt.request_id.clone(),
+        }
+    }
+}
+
+fn arrival_order(a: &ScheduleEntry, b: &ScheduleEntry) -> std::cmp::Ordering {
+    a.arrival_seq
+        .cmp(&b.arrival_seq)
+        .then_with(|| a.request_id.cmp(&b.request_id))
+}
+
+fn priority_order(a: &ScheduleEntry, b: &ScheduleEntry) -> std::cmp::Ordering {
+    a.role
+        .priority_rank()
+        .cmp(&b.role.priority_rank())
+        .then_with(|| arrival_order(a, b))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SelectedTurn {
+    index: usize,
+    priority_bypass: bool,
+    anti_starvation: bool,
+}
+
+/// Select the next eligible waiter under role priority (`landing > acceptance >
+/// implementation`, FIFO within class) with the two-turn anti-starvation bound.
+fn select_next_turn(
+    remaining: &[ScheduleEntry],
+    consecutive_priority_bypasses: u32,
+    max_priority_bypasses: u32,
+) -> Option<(usize, SelectedTurn)> {
+    if remaining.is_empty() {
+        return None;
+    }
+    let (oldest_pos, oldest) = remaining
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| arrival_order(a, b))?;
+    let (highest_pos, highest) = remaining
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| priority_order(a, b))?;
+
+    let bound = max_priority_bypasses.max(1);
+    if consecutive_priority_bypasses >= bound {
+        let anti_starvation = highest.role.priority_rank() < oldest.role.priority_rank();
+        Some((
+            oldest_pos,
+            SelectedTurn {
+                index: oldest.index,
+                priority_bypass: false,
+                anti_starvation,
+            },
+        ))
+    } else {
+        let priority_bypass = arrival_order(highest, oldest) == std::cmp::Ordering::Greater;
+        Some((
+            highest_pos,
+            SelectedTurn {
+                index: highest.index,
+                priority_bypass,
+                anti_starvation: false,
+            },
+        ))
+    }
+}
+
+/// Project the full next-to-admit schedule for all live waiters from the
+/// current consecutive bypass counter.
+fn compute_schedule(
+    entries: &[ScheduleEntry],
+    initial_bypasses: u32,
+    max_priority_bypasses: u32,
+) -> Vec<SelectedTurn> {
+    let mut remaining: Vec<ScheduleEntry> = entries.to_vec();
+    let mut bypasses = initial_bypasses;
+    let mut ordered = Vec::with_capacity(entries.len());
+
+    while let Some((vec_pos, turn)) = select_next_turn(&remaining, bypasses, max_priority_bypasses)
+    {
+        remaining.remove(vec_pos);
+        if remaining.is_empty() {
+            bypasses = 0;
+        } else if turn.priority_bypass {
+            bypasses = bypasses.saturating_add(1);
+        } else {
+            bypasses = 0;
+        }
+        ordered.push(turn);
+    }
+
+    ordered
+}
+
+/// Reset consecutive priority bypass state if no live waiter was bypassed by
+/// the most recent priority admission (for example after the queue empties or a
+/// bypassed waiter exits).
+fn normalize_fairness(fairness: &mut FairnessState, live_waiters: &[&Receipt]) -> bool {
+    let mut changed = false;
+    if fairness.max_priority_bypasses == 0 {
+        fairness.max_priority_bypasses = MAX_PRIORITY_BYPASSES;
+        changed = true;
+    }
+    if fairness.consecutive_priority_bypasses > 0 {
+        let oldest_seq = live_waiters.iter().map(|r| r.arrival_seq).min();
+        let still_has_bypassed_waiter = match (oldest_seq, fairness.last_bypass_arrival_seq) {
+            (Some(oldest), Some(last_bypass)) => oldest <= last_bypass,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if !still_has_bypassed_waiter {
+            fairness.consecutive_priority_bypasses = 0;
+            fairness.last_bypass_arrival_seq = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn apply_admission_fairness(
+    fairness: &mut FairnessState,
+    admitted: &mut Receipt,
+    other_waiters: &mut [&mut Receipt],
+) {
+    let bound = fairness.max_priority_bypasses.max(1);
+    let admitted_entry = ScheduleEntry::from_receipt(0, admitted);
+    let mut bypassed_any_older = false;
+    let mut higher_priority_waited = false;
+
+    for other in other_waiters.iter_mut() {
+        let other_entry = ScheduleEntry::from_receipt(0, other);
+        if arrival_order(&admitted_entry, &other_entry) == std::cmp::Ordering::Greater {
+            bypassed_any_older = true;
+            other.bypass_count = Some(other.bypass_count.unwrap_or(0).saturating_add(1));
+        }
+        if other.role.priority_rank() < admitted.role.priority_rank() {
+            higher_priority_waited = true;
+        }
+    }
+
+    if bypassed_any_older {
+        fairness.consecutive_priority_bypasses =
+            fairness.consecutive_priority_bypasses.saturating_add(1);
+        fairness.last_bypass_arrival_seq = Some(admitted.arrival_seq);
+        fairness.total_priority_bypasses = fairness.total_priority_bypasses.saturating_add(1);
+        admitted.priority_bypass = Some(true);
+        admitted.anti_starvation = None;
+    } else {
+        let was_anti_starvation =
+            fairness.consecutive_priority_bypasses >= bound && higher_priority_waited;
+        if was_anti_starvation {
+            fairness.total_anti_starvation_grants =
+                fairness.total_anti_starvation_grants.saturating_add(1);
+            admitted.anti_starvation = Some(true);
+        } else {
+            admitted.anti_starvation = None;
+        }
+        admitted.priority_bypass = None;
+        fairness.consecutive_priority_bypasses = 0;
+        fairness.last_bypass_arrival_seq = None;
+    }
+}
+
 fn write_receipt(state_dir: &Path, receipt: &Receipt) -> Result<()> {
     let bytes = serde_json::to_vec(receipt)?;
     write_atomic_file(&receipt_path(state_dir, &receipt.request_id), &bytes)
@@ -650,7 +921,11 @@ fn read_all_receipts(state_dir: &Path) -> Result<Vec<Receipt>> {
             receipts.push(receipt);
         }
     }
-    receipts.sort_by_key(|receipt| (receipt.arrival_seq, receipt.arrival_ns));
+    receipts.sort_by(|a, b| {
+        a.arrival_seq
+            .cmp(&b.arrival_seq)
+            .then_with(|| a.request_id.cmp(&b.request_id))
+    });
     Ok(receipts)
 }
 
@@ -746,23 +1021,27 @@ fn waited_ms_since(arrival_ns: u64, now_ns: Option<u64>) -> u64 {
 
 enum LockHolderProbe<'a> {
     AcquiredBy(&'a str),
+    Unclaimed,
     ProbeFile,
 }
 
 /// Reconcile dead/interrupted waiters and stale `admitted` receipts on disk
-/// under `meta.lock`, recomputing 1-based queue positions for all live waiters.
+/// under `meta.lock`, recomputing 1-based scheduled queue positions for all
+/// live waiters under priority and two-turn anti-starvation fairness.
 fn reconcile_on_disk(
     state_dir: &Path,
     lock_path: &Path,
     probe: LockHolderProbe<'_>,
-) -> Result<(Vec<Receipt>, bool)> {
+) -> Result<(Vec<Receipt>, bool, FairnessState)> {
     let mut receipts = read_all_receipts(state_dir)?;
+    let mut fairness = read_fairness_state(state_dir);
     let now_ns = crate::verification_timing::monotonic_ns();
     let now_wall = rfc3339_now();
     let mut mutated = false;
 
     let active_holder_id: Option<String> = match probe {
         LockHolderProbe::AcquiredBy(id) => Some(id.to_string()),
+        LockHolderProbe::Unclaimed => None,
         LockHolderProbe::ProbeFile => {
             if probe_lock_held(lock_path) {
                 read_lock_owner(lock_path).and_then(|owner| owner.request_id)
@@ -801,16 +1080,34 @@ fn reconcile_on_disk(
         }
     }
 
-    // Recompute 1-based FIFO queue positions for remaining live waiters.
-    let mut position = 1usize;
-    for receipt in &mut receipts {
-        if receipt.state == State::Waiting {
-            if receipt.position != Some(position) {
-                receipt.position = Some(position);
-                write_receipt(state_dir, receipt)?;
-                mutated = true;
-            }
-            position += 1;
+    let live_waiter_refs: Vec<&Receipt> = receipts
+        .iter()
+        .filter(|receipt| receipt.state == State::Waiting)
+        .collect();
+    if normalize_fairness(&mut fairness, &live_waiter_refs) {
+        write_fairness_state(state_dir, &fairness)?;
+        mutated = true;
+    }
+
+    // Recompute 1-based scheduled positions for all live waiters.
+    let entries: Vec<ScheduleEntry> = receipts
+        .iter()
+        .enumerate()
+        .filter(|(_, receipt)| receipt.state == State::Waiting)
+        .map(|(index, receipt)| ScheduleEntry::from_receipt(index, receipt))
+        .collect();
+    let schedule = compute_schedule(
+        &entries,
+        fairness.consecutive_priority_bypasses,
+        fairness.max_priority_bypasses,
+    );
+    for (offset, turn) in schedule.iter().enumerate() {
+        let position = offset + 1;
+        let receipt = &mut receipts[turn.index];
+        if receipt.position != Some(position) {
+            receipt.position = Some(position);
+            write_receipt(state_dir, receipt)?;
+            mutated = true;
         }
     }
 
@@ -819,7 +1116,56 @@ fn reconcile_on_disk(
         touch_wake(state_dir);
     }
 
-    Ok((receipts, mutated))
+    Ok((receipts, mutated, fairness))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_admission_under_meta(
+    state_dir: &Path,
+    lock_path: &Path,
+    lock_file: &mut File,
+    receipt: &mut Receipt,
+    started: Instant,
+    all_receipts: &mut [Receipt],
+    fairness: &mut FairnessState,
+    cleanup: Option<&mut WaitingCleanup>,
+) -> Result<u64> {
+    if let Some(disk_bypass) = all_receipts
+        .iter()
+        .find(|other| other.request_id == receipt.request_id)
+        .and_then(|other| other.bypass_count)
+    {
+        receipt.bypass_count = Some(disk_bypass);
+    }
+    let waited_ms = started.elapsed().as_millis() as u64;
+    let admitted_ns = crate::verification_timing::monotonic_ns();
+    receipt.state = State::Admitted;
+    receipt.position = Some(0);
+    receipt.waited_ms = waited_ms;
+    receipt.admitted_at = Some(rfc3339_now());
+    receipt.admitted_ns = admitted_ns;
+
+    let mut other_waiters: Vec<&mut Receipt> = all_receipts
+        .iter_mut()
+        .filter(|other| other.state == State::Waiting && other.request_id != receipt.request_id)
+        .collect();
+    apply_admission_fairness(fairness, receipt, &mut other_waiters);
+    for other in &other_waiters {
+        write_receipt(state_dir, other)?;
+    }
+    write_fairness_state(state_dir, fairness)?;
+    write_lock_owner(lock_file, receipt)?;
+    write_receipt(state_dir, receipt)?;
+    if let Some(cleanup) = cleanup {
+        cleanup.disarm();
+    }
+    let _ = reconcile_on_disk(
+        state_dir,
+        lock_path,
+        LockHolderProbe::AcquiredBy(&receipt.request_id),
+    )?;
+    touch_wake(state_dir);
+    Ok(waited_ms)
 }
 
 fn mark_finished(state_dir: &Path, lock_path: &Path, request_id: &str) -> Result<()> {
@@ -1002,19 +1348,38 @@ pub fn acquire(
         finished_ns: None,
         exit_code: None,
         reason: None,
+        bypass_count: None,
+        priority_bypass: None,
+        anti_starvation: None,
     };
 
     // Fast path and atomic queue registration under `meta.lock`.
     let (admitted_immediately, initial_position, waiter_lock) = {
         let _meta = lock_meta_exclusive(&state_dir)?;
-        let (existing, _) = reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile)?;
+        let (mut existing, _, mut fairness) =
+            reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile)?;
         receipt.arrival_seq = next_arrival_seq(&state_dir)?;
-        let ahead = existing
-            .iter()
-            .filter(|other| other.state == State::Waiting)
-            .count();
 
-        let try_immediate = if ahead == 0 {
+        let mut candidate_entries: Vec<ScheduleEntry> = existing
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| other.state == State::Waiting)
+            .map(|(index, other)| ScheduleEntry::from_receipt(index, other))
+            .collect();
+        let self_index = existing.len();
+        candidate_entries.push(ScheduleEntry::from_receipt(self_index, &receipt));
+        let schedule = compute_schedule(
+            &candidate_entries,
+            fairness.consecutive_priority_bypasses,
+            fairness.max_priority_bypasses,
+        );
+        let scheduled_position = schedule
+            .iter()
+            .position(|turn| turn.index == self_index)
+            .map(|offset| offset + 1)
+            .unwrap_or(candidate_entries.len());
+
+        let try_immediate = if scheduled_position == 1 {
             // SAFETY: non-blocking flock borrows a descriptor `lock_file` owns.
             if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 true
@@ -1030,20 +1395,16 @@ pub fn acquire(
         };
 
         if try_immediate {
-            let admitted_ns = crate::verification_timing::monotonic_ns();
-            receipt.state = State::Admitted;
-            receipt.position = Some(0);
-            receipt.waited_ms = started.elapsed().as_millis() as u64;
-            receipt.admitted_at = Some(rfc3339_now());
-            receipt.admitted_ns = admitted_ns;
-            write_lock_owner(&mut lock_file, &receipt)?;
-            write_receipt(&state_dir, &receipt)?;
-            let _ = reconcile_on_disk(
+            complete_admission_under_meta(
                 &state_dir,
                 &lock_path,
-                LockHolderProbe::AcquiredBy(&receipt.request_id),
+                &mut lock_file,
+                &mut receipt,
+                started,
+                &mut existing,
+                &mut fairness,
+                None,
             )?;
-            touch_wake(&state_dir);
             (true, 0usize, None)
         } else {
             let waiter_file = open_regular_rw(&waiter_lock_path(&state_dir, &receipt.request_id))?;
@@ -1052,10 +1413,16 @@ pub fn acquire(
                 return Err(std::io::Error::last_os_error())
                     .context("cannot acquire exclusive waiter liveness lock");
             }
-            let pos = ahead + 1;
             receipt.state = State::Waiting;
-            receipt.position = Some(pos);
+            receipt.position = Some(scheduled_position);
             write_receipt(&state_dir, &receipt)?;
+            let (reconciled, _, _) =
+                reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile)?;
+            let pos = reconciled
+                .iter()
+                .find(|r| r.request_id == receipt.request_id)
+                .and_then(|r| r.position)
+                .unwrap_or(scheduled_position);
             touch_wake(&state_dir);
             (false, pos, Some(waiter_file))
         }
@@ -1111,7 +1478,8 @@ pub fn acquire(
 
         let (position, acquired_now) = {
             let _meta = lock_meta_exclusive(&state_dir)?;
-            let (all, _) = reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile)?;
+            let (mut all, _, mut fairness) =
+                reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile)?;
             let pos = all
                 .iter()
                 .find(|r| r.request_id == receipt.request_id)
@@ -1135,22 +1503,16 @@ pub fn acquire(
             };
 
             if acquired {
-                let waited_ms = started.elapsed().as_millis() as u64;
-                let admitted_ns = crate::verification_timing::monotonic_ns();
-                receipt.state = State::Admitted;
-                receipt.position = Some(0);
-                receipt.waited_ms = waited_ms;
-                receipt.admitted_at = Some(rfc3339_now());
-                receipt.admitted_ns = admitted_ns;
-                write_lock_owner(&mut lock_file, &receipt)?;
-                write_receipt(&state_dir, &receipt)?;
-                cleanup.disarm();
-                let _ = reconcile_on_disk(
+                complete_admission_under_meta(
                     &state_dir,
                     &lock_path,
-                    LockHolderProbe::AcquiredBy(&receipt.request_id),
+                    &mut lock_file,
+                    &mut receipt,
+                    started,
+                    &mut all,
+                    &mut fairness,
+                    Some(&mut cleanup),
                 )?;
-                touch_wake(&state_dir);
                 (0usize, true)
             } else {
                 (pos, false)
@@ -1204,6 +1566,16 @@ pub fn acquire(
             drop(lock_file);
             let waited_ms = started.elapsed().as_millis() as u64;
             let _meta = lock_meta_exclusive(&state_dir)?;
+            if let Ok(Some(file)) =
+                open_existing_regular_ro(&receipt_path(&state_dir, &receipt.request_id))
+            {
+                let mut bytes = Vec::new();
+                if file.take(65536).read_to_end(&mut bytes).is_ok() {
+                    if let Ok(disk) = serde_json::from_slice::<Receipt>(&bytes) {
+                        receipt.bypass_count = disk.bypass_count;
+                    }
+                }
+            }
             receipt.state = State::Expired;
             receipt.position = None;
             receipt.waited_ms = waited_ms;
@@ -1225,11 +1597,19 @@ pub fn acquire(
             return Ok((None, waited_ms));
         }
 
-        // Only position 1 arms the blocking kernel flock waiter so FIFO order holds.
+        // Only the scheduled position-1 waiter arms the blocking kernel flock
+        // helper. If a higher-priority waiter demotes us past position 1, stop
+        // the helper and release any flock it may have raced into acquiring.
         if position == 1 && lock_waiter.is_none() {
             lock_waiter = Some(WaiterChild::spawn(lock_file.as_raw_fd())?);
         } else if position > 1 && lock_waiter.is_some() {
-            lock_waiter = None;
+            drop(lock_waiter.take());
+            // SAFETY: unlocks only our own open file description after the
+            // helper child has been killed and reaped.
+            unsafe {
+                libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+            }
+            touch_wake(&state_dir);
         }
 
         let lock_pipe_fd = match &lock_waiter {
@@ -1243,40 +1623,58 @@ pub fn acquire(
                     waiter.wait_success()?;
                 }
                 // Our open file description now holds the exclusive flock.
-                let waited_ms = started.elapsed().as_millis() as u64;
-                let admitted_ns = crate::verification_timing::monotonic_ns();
-                let _meta = lock_meta_exclusive(&state_dir)?;
-                receipt.state = State::Admitted;
-                receipt.position = Some(0);
-                receipt.waited_ms = waited_ms;
-                receipt.admitted_at = Some(rfc3339_now());
-                receipt.admitted_ns = admitted_ns;
-                write_lock_owner(&mut lock_file, &receipt)?;
-                write_receipt(&state_dir, &receipt)?;
-                cleanup.disarm();
-                let _ = reconcile_on_disk(
-                    &state_dir,
-                    &lock_path,
-                    LockHolderProbe::AcquiredBy(&receipt.request_id),
-                )?;
-                touch_wake(&state_dir);
-                crate::gitio::forget_answers();
-                emit_stderr_line(&format!(
-                    "exclusive {:?} (request {}): admitted after {:.3}s",
-                    request.name,
-                    receipt.request_id,
-                    waited_ms as f64 / 1000.0
-                ));
-                return Ok((
-                    Some(Lease {
-                        file: Some(lock_file),
-                        state_dir,
-                        lock_path,
-                        request_id,
-                        finished: false,
-                    }),
-                    waited_ms,
-                ));
+                // Confirm under `meta.lock` that we are still scheduled at
+                // position 1; if a higher-priority waiter arrived concurrently,
+                // yield the lock cleanly so it takes the turn.
+                let admitted_waited_ms = {
+                    let _meta = lock_meta_exclusive(&state_dir)?;
+                    let (mut all, _, mut fairness) =
+                        reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::Unclaimed)?;
+                    let pos = all
+                        .iter()
+                        .find(|r| r.request_id == receipt.request_id)
+                        .and_then(|r| r.position)
+                        .unwrap_or(1);
+                    if pos == 1 {
+                        Some(complete_admission_under_meta(
+                            &state_dir,
+                            &lock_path,
+                            &mut lock_file,
+                            &mut receipt,
+                            started,
+                            &mut all,
+                            &mut fairness,
+                            Some(&mut cleanup),
+                        )?)
+                    } else {
+                        // SAFETY: releases our transient exclusive flock so the
+                        // newly scheduled position-1 waiter can take it.
+                        unsafe {
+                            libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+                        }
+                        touch_wake(&state_dir);
+                        None
+                    }
+                };
+                if let Some(waited_ms) = admitted_waited_ms {
+                    crate::gitio::forget_answers();
+                    emit_stderr_line(&format!(
+                        "exclusive {:?} (request {}): admitted after {:.3}s",
+                        request.name,
+                        receipt.request_id,
+                        waited_ms as f64 / 1000.0
+                    ));
+                    return Ok((
+                        Some(Lease {
+                            file: Some(lock_file),
+                            state_dir,
+                            lock_path,
+                            request_id,
+                            finished: false,
+                        }),
+                        waited_ms,
+                    ));
+                }
             }
             PollOutcome::StateChanged | PollOutcome::Timeout => {}
         }
@@ -1359,6 +1757,11 @@ fn inspect_key(root: &Path, key: &str, known_name: Option<&str>) -> Result<LockS
     } else {
         Vec::new()
     };
+    let mut fairness = if state_dir.is_dir() {
+        read_fairness_state(&state_dir)
+    } else {
+        FairnessState::default()
+    };
 
     let name = known_name
         .map(str::to_owned)
@@ -1422,10 +1825,27 @@ fn inspect_key(root: &Path, key: &str, known_name: Option<&str>) -> Result<LockS
         }
     }
 
-    waiters.sort_by_key(|receipt| (receipt.arrival_seq, receipt.arrival_ns));
-    for (idx, waiter) in waiters.iter_mut().enumerate() {
-        waiter.position = Some(idx + 1);
+    let live_waiter_refs: Vec<&Receipt> = waiters.iter().collect();
+    normalize_fairness(&mut fairness, &live_waiter_refs);
+    let entries: Vec<ScheduleEntry> = waiters
+        .iter()
+        .enumerate()
+        .map(|(index, receipt)| ScheduleEntry::from_receipt(index, receipt))
+        .collect();
+    let schedule = compute_schedule(
+        &entries,
+        fairness.consecutive_priority_bypasses,
+        fairness.max_priority_bypasses,
+    );
+    let mut ordered_waiters = Vec::with_capacity(waiters.len());
+    let mut slots: Vec<Option<Receipt>> = waiters.into_iter().map(Some).collect();
+    for (offset, turn) in schedule.iter().enumerate() {
+        if let Some(mut waiter) = slots[turn.index].take() {
+            waiter.position = Some(offset + 1);
+            ordered_waiters.push(waiter);
+        }
     }
+    let waiters = ordered_waiters;
 
     // If held by an external or legacy holder with owner JSON but no receipt, synthesize a holder view.
     if held && holder.is_none() {
@@ -1460,6 +1880,9 @@ fn inspect_key(root: &Path, key: &str, known_name: Option<&str>) -> Result<LockS
                 finished_ns: None,
                 exit_code: None,
                 reason: None,
+                bypass_count: None,
+                priority_bypass: None,
+                anti_starvation: None,
             });
         }
     }
@@ -1475,7 +1898,11 @@ fn inspect_key(root: &Path, key: &str, known_name: Option<&str>) -> Result<LockS
         None
     };
 
-    recent.sort_by_key(|receipt| std::cmp::Reverse((receipt.arrival_seq, receipt.arrival_ns)));
+    recent.sort_by(|a, b| {
+        b.arrival_seq
+            .cmp(&a.arrival_seq)
+            .then_with(|| b.request_id.cmp(&a.request_id))
+    });
 
     Ok(LockStatus {
         name,
@@ -1485,6 +1912,7 @@ fn inspect_key(root: &Path, key: &str, known_name: Option<&str>) -> Result<LockS
         holder,
         waiters,
         recent,
+        fairness: Some(fairness.status()),
     })
 }
 
@@ -1624,6 +2052,9 @@ mod tests {
             finished_ns: None,
             exit_code: None,
             reason: None,
+            bypass_count: None,
+            priority_bypass: None,
+            anti_starvation: None,
         };
         write_receipt(&state_dir, &dead_receipt).unwrap();
 
@@ -1642,7 +2073,7 @@ mod tests {
         };
         write_receipt(&state_dir, &live_receipt).unwrap();
 
-        let (reconciled, mutated) =
+        let (reconciled, mutated, _fairness) =
             reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile).unwrap();
         assert!(mutated);
         let dead = reconciled.iter().find(|r| r.request_id == dead_id).unwrap();
@@ -1670,6 +2101,817 @@ mod tests {
         assert!(
             err.to_string().contains("must be a real directory"),
             "{err:#}"
+        );
+    }
+
+    fn synthetic_receipt(name: &str, request_id: &str, role: Role, arrival_seq: u64) -> Receipt {
+        Receipt {
+            schema: RECEIPT_SCHEMA.to_string(),
+            request_id: request_id.to_string(),
+            name: name.to_string(),
+            role,
+            arrival_seq,
+            arrival_ns: arrival_seq * 1_000_000,
+            arrived_at: rfc3339_now(),
+            owner: OwnerIdentity {
+                pid: std::process::id(),
+                pid_start_ticks: proc_start_ticks(std::process::id()),
+                project: "/tmp/proj".to_string(),
+                change: request_id.to_string(),
+                gate: "unit".to_string(),
+            },
+            state: State::Waiting,
+            position: None,
+            admission_ms: 5000,
+            deadline_ns: None,
+            deadline_at: rfc3339_after(Duration::from_secs(5)),
+            waited_ms: 0,
+            admitted_at: None,
+            admitted_ns: None,
+            finished_at: None,
+            finished_ns: None,
+            exit_code: None,
+            reason: None,
+            bypass_count: None,
+            priority_bypass: None,
+            anti_starvation: None,
+        }
+    }
+
+    fn hold_waiter_lock(state_dir: &Path, request_id: &str) -> File {
+        let file = open_regular_rw(&waiter_lock_path(state_dir, request_id)).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        file
+    }
+
+    #[test]
+    fn priority_ordering_prefers_landing_acceptance_implementation_with_fifo_within_class() {
+        let entries = vec![
+            ScheduleEntry {
+                index: 0,
+                role: Role::Implementation,
+                arrival_seq: 1,
+                request_id: "i1".into(),
+            },
+            ScheduleEntry {
+                index: 1,
+                role: Role::Implementation,
+                arrival_seq: 2,
+                request_id: "i2".into(),
+            },
+            ScheduleEntry {
+                index: 2,
+                role: Role::Acceptance,
+                arrival_seq: 3,
+                request_id: "a1".into(),
+            },
+            ScheduleEntry {
+                index: 3,
+                role: Role::Acceptance,
+                arrival_seq: 4,
+                request_id: "a2".into(),
+            },
+            ScheduleEntry {
+                index: 4,
+                role: Role::Landing,
+                arrival_seq: 5,
+                request_id: "l1".into(),
+            },
+            ScheduleEntry {
+                index: 5,
+                role: Role::Landing,
+                arrival_seq: 6,
+                request_id: "l2".into(),
+            },
+        ];
+
+        // With 2-turn anti-starvation bound:
+        // 1: l1 (bypass 1), 2: l2 (bypass 2), 3: i1 (anti-starvation, resets to 0),
+        // 4: a1 (bypass 1 over i2), 5: a2 (bypass 2 over i2), 6: i2 (oldest).
+        let schedule = compute_schedule(&entries, 0, MAX_PRIORITY_BYPASSES);
+        let ids: Vec<&str> = schedule
+            .iter()
+            .map(|t| entries[t.index].request_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["l1", "l2", "i1", "a1", "a2", "i2"]);
+        assert!(schedule[0].priority_bypass);
+        assert!(schedule[1].priority_bypass);
+        assert!(schedule[2].anti_starvation);
+        assert!(schedule[3].priority_bypass);
+        assert!(schedule[4].priority_bypass);
+        assert!(!schedule[5].priority_bypass);
+
+        // Within a single class (or landing + acceptance with no older lower role),
+        // FIFO order holds strictly within each role class.
+        let no_bypass = vec![
+            ScheduleEntry {
+                index: 0,
+                role: Role::Landing,
+                arrival_seq: 1,
+                request_id: "l1".into(),
+            },
+            ScheduleEntry {
+                index: 1,
+                role: Role::Landing,
+                arrival_seq: 2,
+                request_id: "l2".into(),
+            },
+            ScheduleEntry {
+                index: 2,
+                role: Role::Acceptance,
+                arrival_seq: 3,
+                request_id: "a1".into(),
+            },
+            ScheduleEntry {
+                index: 3,
+                role: Role::Implementation,
+                arrival_seq: 4,
+                request_id: "i1".into(),
+            },
+        ];
+        let ordered = compute_schedule(&no_bypass, 0, MAX_PRIORITY_BYPASSES);
+        let ordered_ids: Vec<&str> = ordered
+            .iter()
+            .map(|t| no_bypass[t.index].request_id.as_str())
+            .collect();
+        assert_eq!(ordered_ids, vec!["l1", "l2", "a1", "i1"]);
+        assert!(ordered
+            .iter()
+            .all(|t| !t.priority_bypass && !t.anti_starvation));
+    }
+
+    #[test]
+    fn two_turn_anti_starvation_bounds_consecutive_bypasses_under_continuous_landing_stream() {
+        let mut queue: Vec<Receipt> = vec![
+            synthetic_receipt("s", "impl-1", Role::Implementation, 1),
+            synthetic_receipt("s", "impl-2", Role::Implementation, 2),
+            synthetic_receipt("s", "accept-1", Role::Acceptance, 3),
+        ];
+        let mut fairness = FairnessState::default();
+        let mut admitted_order = Vec::new();
+        let mut max_consecutive = 0u32;
+
+        // Continuously inject a new landing request before each turn for 8 turns.
+        for turn in 0..8u64 {
+            queue.push(synthetic_receipt(
+                "s",
+                &format!("land-{}", turn + 1),
+                Role::Landing,
+                4 + turn,
+            ));
+
+            let entries: Vec<ScheduleEntry> = queue
+                .iter()
+                .enumerate()
+                .map(|(i, r)| ScheduleEntry::from_receipt(i, r))
+                .collect();
+            let (vec_pos, _) = select_next_turn(
+                &entries,
+                fairness.consecutive_priority_bypasses,
+                fairness.max_priority_bypasses,
+            )
+            .unwrap();
+            let mut chosen = queue.remove(vec_pos);
+            let mut others: Vec<&mut Receipt> = queue.iter_mut().collect();
+            apply_admission_fairness(&mut fairness, &mut chosen, &mut others);
+            max_consecutive = max_consecutive.max(fairness.consecutive_priority_bypasses);
+            admitted_order.push((
+                chosen.request_id.clone(),
+                chosen.bypass_count.unwrap_or(0),
+                chosen.priority_bypass.unwrap_or(false),
+                chosen.anti_starvation.unwrap_or(false),
+            ));
+        }
+
+        assert!(
+            max_consecutive <= MAX_PRIORITY_BYPASSES,
+            "consecutive priority bypasses exceeded bound: {max_consecutive}"
+        );
+        let ids: Vec<&str> = admitted_order.iter().map(|t| t.0.as_str()).collect();
+        // Exact 2:1 cadence: 2 landings, then oldest waiter (impl-1), then 2 landings,
+        // then oldest waiter (impl-2), then 2 landings.
+        assert_eq!(
+            ids,
+            vec!["land-1", "land-2", "impl-1", "land-3", "land-4", "impl-2", "land-5", "land-6"]
+        );
+        // impl-1 was bypassed exactly twice and granted via anti-starvation.
+        assert_eq!(admitted_order[2].1, 2);
+        assert!(admitted_order[2].3);
+        // impl-2 also received an anti-starvation grant without starving.
+        assert!(admitted_order[5].3);
+        assert_eq!(fairness.total_anti_starvation_grants, 2);
+        assert_eq!(fairness.total_priority_bypasses, 6);
+    }
+
+    #[test]
+    fn equal_arrival_seq_breaks_ties_deterministically_by_request_id() {
+        let tied_same_role = vec![
+            ScheduleEntry {
+                index: 0,
+                role: Role::Landing,
+                arrival_seq: 5,
+                request_id: "adm-b".into(),
+            },
+            ScheduleEntry {
+                index: 1,
+                role: Role::Landing,
+                arrival_seq: 5,
+                request_id: "adm-a".into(),
+            },
+            ScheduleEntry {
+                index: 2,
+                role: Role::Landing,
+                arrival_seq: 5,
+                request_id: "adm-c".into(),
+            },
+        ];
+        let schedule = compute_schedule(&tied_same_role, 0, MAX_PRIORITY_BYPASSES);
+        let ids: Vec<&str> = schedule
+            .iter()
+            .map(|t| tied_same_role[t.index].request_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["adm-a", "adm-b", "adm-c"]);
+
+        // Equal arrival_seq across different roles: priority wins below bound,
+        // request_id oldest wins at the anti-starvation bound.
+        let tied_mixed = vec![
+            ScheduleEntry {
+                index: 0,
+                role: Role::Implementation,
+                arrival_seq: 5,
+                request_id: "adm-a".into(),
+            },
+            ScheduleEntry {
+                index: 1,
+                role: Role::Landing,
+                arrival_seq: 5,
+                request_id: "adm-b".into(),
+            },
+        ];
+        let below = compute_schedule(&tied_mixed, 0, MAX_PRIORITY_BYPASSES);
+        assert_eq!(tied_mixed[below[0].index].request_id, "adm-b");
+        assert!(below[0].priority_bypass);
+
+        let at_bound = compute_schedule(&tied_mixed, MAX_PRIORITY_BYPASSES, MAX_PRIORITY_BYPASSES);
+        assert_eq!(tied_mixed[at_bound[0].index].request_id, "adm-a");
+        assert!(at_bound[0].anti_starvation);
+    }
+
+    #[test]
+    fn disappearing_waiter_recovers_without_stalling_or_corrupting_fairness_counter() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("exclusive");
+        let name = "unit-disappear-fairness";
+        let key = lock_key(name);
+        let (lock_path, state_dir) = ensure_state_layout(&root, &key, name).unwrap();
+        let _lock = open_regular_rw(&lock_path).unwrap();
+
+        // Case 1: bypassed oldest waiter (seq 1) dies while a second waiter (seq 2)
+        // that was ALSO bypassed by seq 4 remains alive -> fairness counter stays 2
+        // and seq 2 takes scheduled position 1 ahead of a newer landing (seq 5).
+        let dead_impl = synthetic_receipt(name, "adm-i1", Role::Implementation, 1);
+        let _unlocked = open_regular_rw(&waiter_lock_path(&state_dir, "adm-i1")).unwrap();
+        drop(_unlocked);
+        write_receipt(&state_dir, &dead_impl).unwrap();
+
+        let live_impl = synthetic_receipt(name, "adm-i2", Role::Implementation, 2);
+        let live_impl_lock = hold_waiter_lock(&state_dir, "adm-i2");
+        write_receipt(&state_dir, &live_impl).unwrap();
+
+        let live_land = synthetic_receipt(name, "adm-l3", Role::Landing, 5);
+        let live_land_lock = hold_waiter_lock(&state_dir, "adm-l3");
+        write_receipt(&state_dir, &live_land).unwrap();
+
+        write_fairness_state(
+            &state_dir,
+            &FairnessState {
+                consecutive_priority_bypasses: 2,
+                max_priority_bypasses: MAX_PRIORITY_BYPASSES,
+                last_bypass_arrival_seq: Some(4),
+                total_priority_bypasses: 2,
+                total_anti_starvation_grants: 0,
+            },
+        )
+        .unwrap();
+
+        let (reconciled, mutated, fairness) =
+            reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile).unwrap();
+        assert!(mutated);
+        assert_eq!(fairness.consecutive_priority_bypasses, 2);
+        let i1 = reconciled
+            .iter()
+            .find(|r| r.request_id == "adm-i1")
+            .unwrap();
+        assert_eq!(i1.state, State::Cancelled);
+        let i2 = reconciled
+            .iter()
+            .find(|r| r.request_id == "adm-i2")
+            .unwrap();
+        let l3 = reconciled
+            .iter()
+            .find(|r| r.request_id == "adm-l3")
+            .unwrap();
+        assert_eq!(
+            i2.position,
+            Some(1),
+            "surviving bypassed waiter must take anti-starvation turn"
+        );
+        assert_eq!(l3.position, Some(2));
+
+        // Case 2: now adm-i2 also dies, leaving only adm-l3 (seq 5 > last_bypass 4).
+        // No bypassed waiter remains, so consecutive_priority_bypasses must reset to 0.
+        drop(live_impl_lock);
+        let (reconciled2, mutated2, fairness2) =
+            reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile).unwrap();
+        assert!(mutated2);
+        assert_eq!(fairness2.consecutive_priority_bypasses, 0);
+        assert_eq!(fairness2.last_bypass_arrival_seq, None);
+        let l3_after = reconciled2
+            .iter()
+            .find(|r| r.request_id == "adm-l3")
+            .unwrap();
+        assert_eq!(l3_after.position, Some(1));
+        drop(live_land_lock);
+    }
+
+    #[test]
+    fn stale_admitted_owner_recovers_cleanly_on_inspect_and_reconcile() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("exclusive");
+        let name = "unit-stale-owner";
+        let key = lock_key(name);
+        let (lock_path, state_dir) = ensure_state_layout(&root, &key, name).unwrap();
+        let _lock = open_regular_rw(&lock_path).unwrap();
+
+        // Persist a stale `Admitted` receipt even though nobody holds `<key>.lock`.
+        let mut stale = synthetic_receipt(name, "adm-stale", Role::Landing, 1);
+        stale.state = State::Admitted;
+        stale.position = Some(0);
+        stale.admitted_at = Some(rfc3339_now());
+        write_receipt(&state_dir, &stale).unwrap();
+
+        let waiter_impl = synthetic_receipt(name, "adm-w-impl", Role::Implementation, 2);
+        let lock_impl = hold_waiter_lock(&state_dir, "adm-w-impl");
+        write_receipt(&state_dir, &waiter_impl).unwrap();
+
+        let waiter_land = synthetic_receipt(name, "adm-w-land", Role::Landing, 3);
+        let lock_land = hold_waiter_lock(&state_dir, "adm-w-land");
+        write_receipt(&state_dir, &waiter_land).unwrap();
+
+        // Read-only inspection reports stale holder as Finished without mutating disk,
+        // and projects priority-scheduled waiter order.
+        let status = inspect_key(&root, &key, Some(name)).unwrap();
+        assert!(!status.held);
+        assert!(status.holder.is_none());
+        assert_eq!(status.waiters.len(), 2);
+        assert_eq!(status.waiters[0].request_id, "adm-w-land");
+        assert_eq!(status.waiters[0].position, Some(1));
+        assert_eq!(status.waiters[1].request_id, "adm-w-impl");
+        assert_eq!(status.waiters[1].position, Some(2));
+        assert_eq!(status.recent.len(), 1);
+        assert_eq!(status.recent[0].request_id, "adm-stale");
+        assert_eq!(status.recent[0].state, State::Finished);
+        assert!(status.fairness.is_some());
+
+        // Disk reconciliation finalizes stale owner and writes scheduled positions.
+        let (reconciled, mutated, _) =
+            reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile).unwrap();
+        assert!(mutated);
+        let stale_after = reconciled
+            .iter()
+            .find(|r| r.request_id == "adm-stale")
+            .unwrap();
+        assert_eq!(stale_after.state, State::Finished);
+        assert!(stale_after.finished_at.is_some());
+        let w_land = reconciled
+            .iter()
+            .find(|r| r.request_id == "adm-w-land")
+            .unwrap();
+        let w_impl = reconciled
+            .iter()
+            .find(|r| r.request_id == "adm-w-impl")
+            .unwrap();
+        assert_eq!(w_land.position, Some(1));
+        assert_eq!(w_impl.position, Some(2));
+        drop(lock_impl);
+        drop(lock_land);
+    }
+
+    #[derive(Clone, Copy)]
+    struct SimJob {
+        id: usize,
+        role: Role,
+        arrive_ms: u64,
+        run_ms: u64,
+        admission_ms: u64,
+    }
+
+    #[derive(Debug, Default)]
+    struct RoleWaitStats {
+        completed: usize,
+        expired: usize,
+        waits_ms: Vec<u64>,
+    }
+
+    impl RoleWaitStats {
+        fn summary(&self) -> (u64, u64, u64, u64, u64) {
+            if self.waits_ms.is_empty() {
+                return (0, 0, 0, 0, 0);
+            }
+            let mut sorted = self.waits_ms.clone();
+            sorted.sort_unstable();
+            let n = sorted.len();
+            let min = sorted[0];
+            let max = sorted[n - 1];
+            let p50 = sorted[(n - 1) / 2];
+            let p90_idx = ((9 * n).div_ceil(10)).saturating_sub(1).min(n - 1);
+            let p90 = sorted[p90_idx];
+            let mean = sorted.iter().sum::<u64>() / n as u64;
+            (min, p50, p90, max, mean)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SimReport {
+        landing: RoleWaitStats,
+        acceptance: RoleWaitStats,
+        implementation: RoleWaitStats,
+        all_waits_ms: Vec<u64>,
+        completed: usize,
+        expired: usize,
+        max_consecutive_bypass: u32,
+        max_waiter_bypass: u32,
+        anti_starvation_grants: u64,
+        busy_ms: u64,
+        idle_ms: u64,
+        makespan_ms: u64,
+    }
+
+    impl SimReport {
+        fn role_mut(&mut self, role: Role) -> &mut RoleWaitStats {
+            match role {
+                Role::Landing => &mut self.landing,
+                Role::Acceptance => &mut self.acceptance,
+                Role::Implementation => &mut self.implementation,
+            }
+        }
+    }
+
+    fn simulate_workload(jobs: &[SimJob], priority_fair: bool) -> SimReport {
+        #[derive(Clone)]
+        struct Queued {
+            job: SimJob,
+            seq: u64,
+            bypasses: u32,
+        }
+
+        let mut next_arrival = 0usize;
+        let mut now_ms = 0u64;
+        let mut busy_until_ms = 0u64;
+        let mut idle_ms = 0u64;
+        let mut busy_ms = 0u64;
+        let mut seq = 0u64;
+        let mut fairness = FairnessState::default();
+        let mut queue: Vec<Queued> = Vec::new();
+        let mut max_consecutive_bypass = 0u32;
+        let mut max_waiter_bypass = 0u32;
+        let mut report = SimReport {
+            landing: RoleWaitStats::default(),
+            acceptance: RoleWaitStats::default(),
+            implementation: RoleWaitStats::default(),
+            all_waits_ms: Vec::new(),
+            completed: 0,
+            expired: 0,
+            max_consecutive_bypass: 0,
+            max_waiter_bypass: 0,
+            anti_starvation_grants: 0,
+            busy_ms: 0,
+            idle_ms: 0,
+            makespan_ms: 0,
+        };
+
+        while next_arrival < jobs.len() || !queue.is_empty() {
+            // Enqueue all jobs arriving at or before `now_ms`.
+            while next_arrival < jobs.len() && jobs[next_arrival].arrive_ms <= now_ms {
+                seq += 1;
+                queue.push(Queued {
+                    job: jobs[next_arrival],
+                    seq,
+                    bypasses: 0,
+                });
+                next_arrival += 1;
+            }
+
+            // Expire any queued jobs whose admission deadline has elapsed.
+            let mut idx = 0;
+            while idx < queue.len() {
+                if now_ms >= queue[idx].job.arrive_ms + queue[idx].job.admission_ms {
+                    let expired = queue.remove(idx);
+                    report.expired += 1;
+                    report.role_mut(expired.job.role).expired += 1;
+                } else {
+                    idx += 1;
+                }
+            }
+
+            if queue.is_empty() {
+                if fairness.consecutive_priority_bypasses > 0 {
+                    fairness.consecutive_priority_bypasses = 0;
+                    fairness.last_bypass_arrival_seq = None;
+                }
+                if next_arrival < jobs.len() {
+                    let jump_to = jobs[next_arrival].arrive_ms;
+                    if jump_to > busy_until_ms {
+                        idle_ms += jump_to - busy_until_ms.max(now_ms);
+                    }
+                    now_ms = jump_to;
+                    continue;
+                }
+                break;
+            }
+
+            if now_ms < busy_until_ms {
+                now_ms = busy_until_ms;
+                continue;
+            }
+
+            // Normalize fairness if no remaining queued waiter was bypassed by last bypass.
+            if priority_fair && fairness.consecutive_priority_bypasses > 0 {
+                let oldest_seq = queue.iter().map(|q| q.seq).min();
+                let still_bypassed = match (oldest_seq, fairness.last_bypass_arrival_seq) {
+                    (Some(oldest), Some(last)) => oldest <= last,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if !still_bypassed {
+                    fairness.consecutive_priority_bypasses = 0;
+                    fairness.last_bypass_arrival_seq = None;
+                }
+            }
+
+            let chosen_pos = if priority_fair {
+                let entries: Vec<ScheduleEntry> = queue
+                    .iter()
+                    .enumerate()
+                    .map(|(i, q)| ScheduleEntry {
+                        index: i,
+                        role: q.job.role,
+                        arrival_seq: q.seq,
+                        request_id: format!("sim-{:04}", q.job.id),
+                    })
+                    .collect();
+                select_next_turn(
+                    &entries,
+                    fairness.consecutive_priority_bypasses,
+                    fairness.max_priority_bypasses,
+                )
+                .unwrap()
+                .0
+            } else {
+                queue
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, q)| q.seq)
+                    .unwrap()
+                    .0
+            };
+
+            let chosen = queue.remove(chosen_pos);
+            let wait_ms = now_ms.saturating_sub(chosen.job.arrive_ms);
+            max_waiter_bypass = max_waiter_bypass.max(chosen.bypasses);
+
+            if priority_fair {
+                let mut bypassed_older = false;
+                let mut higher_waited = false;
+                for other in &mut queue {
+                    if chosen.seq > other.seq {
+                        bypassed_older = true;
+                        other.bypasses = other.bypasses.saturating_add(1);
+                    }
+                    if other.job.role.priority_rank() < chosen.job.role.priority_rank() {
+                        higher_waited = true;
+                    }
+                }
+                if bypassed_older {
+                    fairness.consecutive_priority_bypasses += 1;
+                    fairness.last_bypass_arrival_seq = Some(chosen.seq);
+                    fairness.total_priority_bypasses += 1;
+                    max_consecutive_bypass =
+                        max_consecutive_bypass.max(fairness.consecutive_priority_bypasses);
+                } else {
+                    if fairness.consecutive_priority_bypasses >= fairness.max_priority_bypasses
+                        && higher_waited
+                    {
+                        fairness.total_anti_starvation_grants += 1;
+                    }
+                    fairness.consecutive_priority_bypasses = 0;
+                    fairness.last_bypass_arrival_seq = None;
+                }
+            }
+
+            report.completed += 1;
+            report.all_waits_ms.push(wait_ms);
+            let role_stats = report.role_mut(chosen.job.role);
+            role_stats.completed += 1;
+            role_stats.waits_ms.push(wait_ms);
+
+            busy_ms += chosen.job.run_ms;
+            busy_until_ms = now_ms + chosen.job.run_ms;
+            now_ms = busy_until_ms;
+        }
+
+        report.max_consecutive_bypass = max_consecutive_bypass;
+        report.max_waiter_bypass = max_waiter_bypass;
+        report.anti_starvation_grants = fairness.total_anti_starvation_grants;
+        report.busy_ms = busy_ms;
+        report.idle_ms = idle_ms;
+        report.makespan_ms = busy_until_ms;
+        report
+    }
+
+    #[test]
+    fn fifo_vs_priority_two_turn_fairness_mixed_workload_comparison() {
+        // Deterministic mixed short/long workload on one exclusive slot:
+        // - Long implementation jobs (500ms run, 4500ms admission bound)
+        // - Short acceptance jobs (180ms run, 2200ms admission bound)
+        // - Short landing jobs (120ms run, 1600ms admission bound)
+        // Starts with a backlog of long implementation jobs, followed by
+        // continuous staggered mixed arrivals and a sustained landing burst
+        // while implementation jobs wait.
+        let mut jobs = Vec::new();
+        let mut id = 0usize;
+        let mut push = |role: Role, arrive_ms: u64, run_ms: u64, admission_ms: u64| {
+            id += 1;
+            jobs.push(SimJob {
+                id,
+                role,
+                arrive_ms,
+                run_ms,
+                admission_ms,
+            });
+        };
+
+        // Initial backlog: 3 long implementation jobs arrive first.
+        push(Role::Implementation, 0, 500, 4500);
+        push(Role::Implementation, 20, 500, 4500);
+        push(Role::Implementation, 40, 500, 4500);
+        // Short landing & acceptance jobs arrive behind that initial backlog.
+        push(Role::Landing, 80, 120, 1600);
+        push(Role::Acceptance, 120, 180, 2200);
+        push(Role::Landing, 180, 120, 1600);
+        push(Role::Landing, 260, 120, 1600);
+        push(Role::Acceptance, 320, 180, 2200);
+        push(Role::Landing, 400, 120, 1600);
+
+        // Sustained mixed contention waves across the middle of the window.
+        for wave in 0..4u64 {
+            let base = 1000 + wave * 1100;
+            push(Role::Implementation, base, 500, 4500);
+            push(Role::Implementation, base + 40, 500, 4500);
+            push(Role::Landing, base + 90, 120, 1600);
+            push(Role::Acceptance, base + 140, 180, 2200);
+            push(Role::Landing, base + 200, 120, 1600);
+            push(Role::Landing, base + 260, 120, 1600);
+        }
+
+        // Tail burst: continuous landing arrivals while an implementation job waits.
+        push(Role::Implementation, 5400, 500, 4500);
+        push(Role::Landing, 5440, 120, 1600);
+        push(Role::Landing, 5480, 120, 1600);
+        push(Role::Landing, 5520, 120, 1600);
+        push(Role::Landing, 5560, 120, 1600);
+        push(Role::Acceptance, 5600, 180, 2200);
+
+        jobs.sort_by_key(|j| (j.arrive_ms, j.id));
+
+        let fifo = simulate_workload(&jobs, false);
+        let fair = simulate_workload(&jobs, true);
+
+        let (f_l_min, f_l_p50, f_l_p90, f_l_max, f_l_mean) = fifo.landing.summary();
+        let (p_l_min, p_l_p50, p_l_p90, p_l_max, p_l_mean) = fair.landing.summary();
+        let (f_a_min, f_a_p50, f_a_p90, f_a_max, f_a_mean) = fifo.acceptance.summary();
+        let (p_a_min, p_a_p50, p_a_p90, p_a_max, p_a_mean) = fair.acceptance.summary();
+        let (f_i_min, f_i_p50, f_i_p90, f_i_max, f_i_mean) = fifo.implementation.summary();
+        let (p_i_min, p_i_p50, p_i_p90, p_i_max, p_i_mean) = fair.implementation.summary();
+
+        let fifo_util = (fifo.busy_ms as f64 / fifo.makespan_ms.max(1) as f64) * 100.0;
+        let fair_util = (fair.busy_ms as f64 / fair.makespan_ms.max(1) as f64) * 100.0;
+
+        eprintln!(
+            "WORKLOAD_COMPARISON total_jobs={}\n\
+             FIFO: completed={} (L:{} A:{} I:{}) expired={} (L:{} A:{} I:{}) max_consec_bypass={} max_waiter_bypass={} anti_starvation_grants={} busy_ms={} idle_ms={} makespan_ms={} util={:.1}%\n\
+               landing(ms):        min={} p50={} p90={} max={} mean={}\n\
+               acceptance(ms):     min={} p50={} p90={} max={} mean={}\n\
+               implementation(ms): min={} p50={} p90={} max={} mean={}\n\
+             FAIR: completed={} (L:{} A:{} I:{}) expired={} (L:{} A:{} I:{}) max_consec_bypass={} max_waiter_bypass={} anti_starvation_grants={} busy_ms={} idle_ms={} makespan_ms={} util={:.1}%\n\
+               landing(ms):        min={} p50={} p90={} max={} mean={}\n\
+               acceptance(ms):     min={} p50={} p90={} max={} mean={}\n\
+               implementation(ms): min={} p50={} p90={} max={} mean={}",
+            jobs.len(),
+            fifo.completed,
+            fifo.landing.completed,
+            fifo.acceptance.completed,
+            fifo.implementation.completed,
+            fifo.expired,
+            fifo.landing.expired,
+            fifo.acceptance.expired,
+            fifo.implementation.expired,
+            fifo.max_consecutive_bypass,
+            fifo.max_waiter_bypass,
+            fifo.anti_starvation_grants,
+            fifo.busy_ms,
+            fifo.idle_ms,
+            fifo.makespan_ms,
+            fifo_util,
+            f_l_min,
+            f_l_p50,
+            f_l_p90,
+            f_l_max,
+            f_l_mean,
+            f_a_min,
+            f_a_p50,
+            f_a_p90,
+            f_a_max,
+            f_a_mean,
+            f_i_min,
+            f_i_p50,
+            f_i_p90,
+            f_i_max,
+            f_i_mean,
+            fair.completed,
+            fair.landing.completed,
+            fair.acceptance.completed,
+            fair.implementation.completed,
+            fair.expired,
+            fair.landing.expired,
+            fair.acceptance.expired,
+            fair.implementation.expired,
+            fair.max_consecutive_bypass,
+            fair.max_waiter_bypass,
+            fair.anti_starvation_grants,
+            fair.busy_ms,
+            fair.idle_ms,
+            fair.makespan_ms,
+            fair_util,
+            p_l_min,
+            p_l_p50,
+            p_l_p90,
+            p_l_max,
+            p_l_mean,
+            p_a_min,
+            p_a_p50,
+            p_a_p90,
+            p_a_max,
+            p_a_mean,
+            p_i_min,
+            p_i_p50,
+            p_i_p90,
+            p_i_max,
+            p_i_mean,
+        );
+
+        // Priority + two-turn anti-starvation strictly improves landing latency
+        // and landing completion while bounding consecutive bypasses <= 2 and
+        // preventing implementation starvation.
+        assert!(
+            fair.max_consecutive_bypass <= MAX_PRIORITY_BYPASSES,
+            "consecutive priority bypasses exceeded bound: {}",
+            fair.max_consecutive_bypass
+        );
+        assert!(
+            fair.anti_starvation_grants > 0,
+            "expected anti-starvation grants under sustained mixed contention"
+        );
+        assert!(
+            fair.landing.completed > 0 && fifo.landing.completed > 0,
+            "both schedulers should complete landings for direct wait comparison"
+        );
+        assert!(
+            p_l_p50 < f_l_p50 && p_l_p90 < f_l_p90,
+            "fair scheduler should reduce landing p50/p90 wait over FIFO (fair {p_l_p50}/{p_l_p90} vs fifo {f_l_p50}/{f_l_p90})"
+        );
+        assert!(
+            fair.landing.expired <= fifo.landing.expired,
+            "fair scheduler must not increase landing expiries"
+        );
+        assert!(
+            fair.completed >= fifo.completed,
+            "fair scheduler should match or exceed FIFO completed throughput ({} vs {})",
+            fair.completed,
+            fifo.completed
+        );
+        assert!(
+            fair.implementation.completed > 0 && fair.implementation.expired == 0,
+            "two-turn bound must prevent implementation starvation (completed={}, expired={})",
+            fair.implementation.completed,
+            fair.implementation.expired
+        );
+        assert_eq!(
+            fair.idle_ms, 0,
+            "backlogged single-slot resource must not waste idle capacity"
         );
     }
 }

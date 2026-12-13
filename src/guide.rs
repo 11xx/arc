@@ -6888,14 +6888,17 @@ GATES
   integration queue and slot leasing; a sandbox prefix supplies that home
   when sandboxing. A holder retains the lock until the command's last
   descendant exits, including detached children and after the launching arc
-  exits. Each request gets a stable `request_id`, role (`landing`,
-  `acceptance`, `implementation`), monotonic arrival sequence, owner identity
-  (PID, start ticks, project, change, gate), queue position, deadline and
-  durable `waiting`/`admitted`/`expired`/`cancelled`/`finished` receipt.
-  Waiters follow queue changes through OS events without polling, recover
-  interrupted waiters, and print flushed progress lines with holder, position
-  and deadline. `arc gates admission [NAME] [--json]` inspects live holders,
-  waiters and recent receipts read-only (`arc-gate-admission/1`).
+  exits. Each request gets a `request_id`, role (`landing`, `acceptance`,
+  `implementation`), monotonic arrival sequence, owner identity (PID, start
+  ticks, project, change, gate), scheduled position, deadline and durable
+  `waiting`/`admitted`/`expired`/`cancelled`/`finished` receipt. Scheduling
+  prefers `landing`, then `acceptance`, then `implementation` (FIFO within
+  each class); after two consecutive priority bypasses while an older waiter
+  remains, the next turn admits the oldest eligible waiter and resets the
+  counter. Waiters follow queue changes via OS events without polling, recover
+  interrupted waiters, and emit flushed progress lines. `arc gates admission
+  [NAME] [--json]` inspects holders, waiters, fairness state and recent
+  receipts read-only (`arc-gate-admission/1`).
   Admission expiry starts no command, leaves execution timeout untouched,
   records `not-admitted` (exit 75 on the admission receipt), not a gate
   failure. `wait_ms` includes exclusive admission and is separate from `run_ms`.
