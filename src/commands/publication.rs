@@ -214,10 +214,11 @@ pub fn publication(
             )?;
             timing.execution_limit_ms = limit;
             timing.execution_limit_origin = origin;
-            timing.budget_at_run = gate
-                .effective_budget()
-                .map(|_| Box::new(gate.budget_judgement(&timing)));
-            match VerifyResult::observed(run.status.success(), run.status.code(), run.timed_out) {
+            let result = match VerifyResult::observed(
+                run.status.success(),
+                run.status.code(),
+                run.timed_out,
+            ) {
                 VerifyResult::Pass
                     if !(clean_before
                         && clean_after
@@ -227,9 +228,22 @@ pub fn publication(
                     VerifyResult::Fail
                 }
                 observed => observed,
-            }
+            };
+            timing.budget_at_run = gate.effective_budget().map(|_| {
+                Box::new(gate.destination_budget_judgement(
+                    crate::gate_budget::ExecutionOutcome::from_receipt(result, run.timed_out),
+                    crate::gate_budget::BudgetSurface::Publication,
+                    &timing,
+                ))
+            });
+            result
         };
-        let judgement = gate.budget_judgement(&timing);
+        let decision = gate.destination_budget_decision(
+            crate::gate_budget::ExecutionOutcome::from_receipt(result, false),
+            crate::gate_budget::BudgetSurface::Publication,
+            &timing,
+        );
+        let judgement = decision.to_judgement();
         if let Some(reason) = judgement.reason(&timing, hostname.as_deref().unwrap_or("unrecorded"))
         {
             eprintln!("publication gate {name}: {reason}");
@@ -499,6 +513,8 @@ fn configuration_identity(
                     &gate.interface_budget_sources,
                     gate.effective_budget(),
                     gate.effective_budget_sources(),
+                    gate.effective_budget_mode_for(crate::gate_budget::BudgetSurface::Publication),
+                    gate.effective_budget_mode_sources(),
                 ),
             )
         })

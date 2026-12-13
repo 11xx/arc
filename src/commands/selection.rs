@@ -313,24 +313,38 @@ pub fn verify(ctx: &Ctx, candidate_id: &str, only: Option<&str>) -> Result<i32> 
         )?;
         run.timing.execution_limit_ms = limit;
         run.timing.execution_limit_origin = origin;
-        run.timing.budget_at_run = gate
-            .effective_budget()
-            .map(|_| Box::new(gate.budget_judgement(&run.timing)));
+        let result = VerifyResult::observed(run.status.success(), run.status.code(), run.timed_out);
+        let outcome = crate::gate_budget::ExecutionOutcome::from_receipt(result, run.timed_out);
+        run.timing.budget_at_run = gate.effective_budget().map(|_| {
+            Box::new(gate.destination_budget_judgement(
+                outcome,
+                crate::gate_budget::BudgetSurface::Integration,
+                &run.timing,
+            ))
+        });
         let current = candidate_declarations(ctx, &st, &tree)?;
         if current.gates.has_budgets() {
             store.adopt_budgets()?;
         }
-        let judgement = current
+        let decision = current
             .gates
             .gates
             .get(name)
             .context("candidate gate declaration disappeared while checks ran")?
-            .budget_judgement(&run.timing);
+            .destination_budget_decision(
+                outcome,
+                crate::gate_budget::BudgetSurface::Integration,
+                &run.timing,
+            );
+        let judgement = decision.to_judgement();
         if let Some(reason) = judgement.reason(&run.timing, &hostname) {
             eprintln!("gate {name}: {reason}");
+        } else if let Some(warning) =
+            crate::gate_budget::advisory_overrun_warning(&format!("gate {name}"), &judgement)
+        {
+            eprintln!("{warning}");
         }
-        let accepted = judgement.accepted();
-        let result = VerifyResult::observed(run.status.success(), run.status.code(), run.timed_out);
+        let accepted = decision.accepted();
         let payload = Payload::CandidateVerified {
             candidate_id: candidate_id.to_string(),
             tree: tree.clone(),
@@ -480,6 +494,8 @@ pub fn select(ctx: &Ctx, args: SelectArgs) -> Result<i32> {
             timeout: gate.timeout,
             budget: gate.effective_budget(),
             budget_sources: gate.effective_budget_sources().to_vec(),
+            budget_mode: gate.effective_budget_mode(),
+            budget_mode_sources: gate.effective_budget_mode_sources().to_vec(),
             budget_suspension: gate.budget_suspension.clone(),
             environment_probe: gate.environment.clone(),
             environment: declared_environment(&environments, gate).map(str::to_string),
@@ -705,17 +721,29 @@ fn promote_selection(ctx: &Ctx, store: &Store, selection_id: &str, recover: bool
             .iter()
             .find(|selected| &selected.gate == name)
             .and_then(|selected| ledger.evaluation(&selected.event_id));
-        let judgement =
-            gate.budget_judgement(evaluation.map(|e| &e.timing).unwrap_or(&Default::default()));
-        if !judgement.accepted() {
+        let outcome = evaluation.map_or(
+            crate::gate_budget::ExecutionOutcome {
+                result: VerifyResult::Fail,
+                timed_out: false,
+                interrupted: false,
+            },
+            |e| crate::gate_budget::ExecutionOutcome::from_receipt(e.result, false),
+        );
+        let decision = gate.destination_budget_decision(
+            outcome,
+            crate::gate_budget::BudgetSurface::Integration,
+            evaluation.map(|e| &e.timing).unwrap_or(&Default::default()),
+        );
+        let judgement = decision.to_judgement();
+        if !decision.accepted() {
             let timing = evaluation.map(|e| e.timing.clone()).unwrap_or_default();
             let host = evaluation
                 .map(|e| e.hostname.as_str())
                 .unwrap_or("unrecorded");
-            eprintln!(
-                "promotion refused: gate {name}: {}",
-                judgement.reason(&timing, host).unwrap()
-            );
+            let reason = judgement.reason(&timing, host).unwrap_or_else(|| {
+                format!("budget decision refused ({})", decision.basis.as_str())
+            });
+            eprintln!("promotion refused: gate {name}: {reason}");
             return Ok(1);
         }
     }

@@ -6767,6 +6767,7 @@ GATES
     events = ["integration"]           omitted: integration and publication
     timeout = "10m"                     s, m, or h; omitted: no declared timeout
     budget = "2.5s"                     command wall limit for acceptance
+    budget_mode = "advisory"            advisory | legacy | hard (default legacy)
     interface_budget = "10s"            limit for Change-size: interface
     invariants = "<path>"               target-branch list; ARC_INVARIANTS
     timings = "checks.tsv"             optional observations; guide gate-costs
@@ -6789,63 +6790,52 @@ GATES
   `invariants` reads target's list and binds reuse (`arc guide contributions`).
   `[probes]` sets default bounds and `test_paths` (`arc guide probes`).
 
-  Budget durations accept positive whole milliseconds with ms, s, m or h
-  units, including decimal forms such as 2.5s and 0.001s. Overflow and precision
-  below a millisecond are refused. A [budget] table may declare total = "15s".
-  Which integration gates need a budget is defined in `arc guide gate-costs`.
-  `arc guide gates-together` defines the total's profile and batch accounting.
-  The effective suite is validated after layering for every declared
-  profile and the unqualified case. A missing budget or excessive sum is a
-  doctor finding and independently blocks check, accept, integrate and land, even
-  when every gate row is green or the active profile requires no gate.
+  Budget durations accept positive whole ms (`ms`/`s`/`m`/`h`, e.g. `2.5s`,
+  `0.001s`); overflow or sub-ms refuses. `[budget]` may declare `total` and
+  `mode` (`advisory` | `legacy` | `hard`). Which integration gates need budgets
+  is in `arc guide gate-costs`; `arc guide gates-together` covers profile/batch
+  totals. Effective suites validate every profile and the unqualified case;
+  missing budgets or excessive sums fail doctor and block check, accept,
+  integrate and land even when gate rows are green.
 
-  The budget in force is the minimum of every applicable selected destination,
-  committed change-head, operator and provisional staging declaration. Absence
-  never loosens a budget or total. Every higher repository declaration needs an
-  applicable raise record even when execution fits the old budget. An accepted
-  raise substitutes only its named destination constraint; independent operator,
-  staging and other-member minima remain binding. These constraints, raise IDs
-  and basis digests are confirmed before integration. See `arc guide gate-raises`.
-  Budgets are outside execution identity. Reuse selects the same structurally
-  eligible receipt and then judges its command time, with no search for an
-  older faster receipt and no implicit rerun. A selected receipt refused by
-  the budget judge needs explicit verify --rerun. The integration queue stops on a
-  recorded budget refusal. Reduction and replay read structural facts only.
+  Effective budgets take the minimum of applicable destination, change-head,
+  operator and staging declarations; effective `budget_mode` takes the strictest
+  (`hard > legacy > advisory`), including across mixed-landing members, so a
+  proposing branch cannot weaken its destination. Unmarked budgeted gates stay
+  `legacy`. Absence never loosens a budget or total. Higher repo declarations
+  need an accepted raise record (`arc guide gate-raises`); independent operator,
+  staging and member minima still bind. Budgets and modes are outside execution
+  identity: reuse selects the structurally eligible receipt, then re-evaluates
+  current destination budget and mode without searching older runs or retrying;
+  a refusal needs `arc verify --rerun`.
 
-  A command outcome remains pass in the ledger even when its run_ms exceeds
-  the budget in force. Clock equality passes. An overrun passes only under
-  the busy-host rule of `arc guide gate-costs` or a budget suspension, below. Ordinary
-  verify exits 1 for a budget refusal, including --parallel runs. Status, check and show project current
-  budget applicability beside the raw result. Show JSON adds gate_status beside
-  raw verifications; status gate rows carry budget.verdict, budget_ms, run_ms,
-  excess_ms, sources and any busy-host excuse or suspension. budget_rules.total is milliseconds in JSON.
-  Missing run_ms is unmeasured
-  and cannot satisfy a budget, including legacy local, imported and attested
-  evidence. duration_ms never substitutes for run_ms. Explain labels historical
-  authorization apart from applicability under the current destination and operator declarations;
-  a later reduction does not rewrite closure or the recorded authorization.
+  Raw pass stays `pass` in the ledger even over budget; clock equality fits.
+  Overruns depend on effective mode: `hard` refuses even on busy hosts or under
+  suspensions; `legacy` accepts only via busy-host proof (`arc guide gate-costs`)
+  or an active suspension; `advisory` accepts completed measured integration
+  passes as `advisory-overrun` (warning on first slow pass, never on publication,
+  which resolves `advisory` to `legacy`). Failures, timeouts, missing timing,
+  stale trees and other blockers still refuse. Advisory overruns never set
+  targets, seed work references or base passes, or earn raises. Guarded
+  integrations and landings persist per-gate `gate_budget_authorizations` beside
+  `gate_evidence`. Non-legacy modes and advisory overruns adopt store format 17
+  (refused through format 16); unmarked legacy stores keep prior formats.
 
-  Without a declared timeout, a budgeted command has an execution limit of
-  ten times its effective budget, computed in checked milliseconds. The clock
-  starts with the command and includes output drain and process-group cleanup,
-  excluding admission and preparation. Evidence keeps timeout_seconds exactly as declared, including
-  absence, and separately records execution_limit_ms and its origin, timeout
-  or budget-times-ten. A receipt's recorded budget is provenance; current
-  judgement uses the budget in force when the receipt is read. Timed evidence
-  without work references needs no recorded budget judgement to count. See
-  `arc guide gate-costs` for cost warnings.
+  Verify exits 1 on budget refusal (incl. `--parallel`). Status, check and show
+  project current budget judgements (`verdict`, `budget_mode`,
+  `budget_acceptance_basis`, `budget_ms`, `run_ms`, `excess_ms`, `sources`,
+  excuse/suspension) and `gate-advisory-overrun` advisories. Missing `run_ms` is
+  unmeasured (`duration_ms` never substitutes). Explain separates historical
+  authorization from current applicability without rewriting closure.
 
-  `arc gates` counts excused runs and names the last. Work references,
-  excuses and copied work adopt store format 12 before publication or
-  import; readers through format 11 refuse it.
-
-  A ledger adopts store format 9 (refused through format 8) before gate
-  verification, reuse, writes or imports involving budgets (including a total
-  with missing individual budgets); reads alone and budget-free writes keep the
-  prior format. Every path accepting gate evidence judges budgets in force:
-  verify, status, integrate, accept, land, candidate verify/selection/promotion
-  and publication. Passing verify lines name busy-host reference/work/other
-  share, or `Pass (over budget, ran ... of ...)`; raw outcome stays pass.
+  Without `timeout`, budgeted commands get `10x` effective budget (checked ms),
+  including drain/cleanup and excluding admission/preparation. Evidence keeps
+  `timeout_seconds` as declared and records `execution_limit_ms`/`origin`.
+  `arc gates` counts excused, suspended and advisory-overrun runs. Work
+  references/excuses adopt store format 12 (refused <=11); budgets adopt store
+  format 9 (refused <=8) on budget writes/imports. Every evidence consumer
+  judges budgets and modes in force: verify, status, integrate, accept, land,
+  candidate verify/select/promote and publication.
 
   `arc gates suspend --for DURATION | --until RFC3339 --reason TEXT [GATE]...`
   records a ledger-local budget suspension (actor, reason, start, end, gates;
@@ -7221,34 +7211,35 @@ GATE COSTS
   names this route.
 
   `arc gates init [--runs N] [--publication]` measures six serial rounds of
-  every gate that runs at integration, in any profile, by default. A
-  publication-only gate is skipped and named unless `--publication` asks for
-  it. A budget is worst run_ms plus spread (max minus min), at least 105% of
-  worst, rounded up to two significant digits (minimum 1ms). Total is the
-  sum of the integration gates' budgets, with no batch discount, and leaves
-  publication-only budgets out. With no integration gate it refuses. Every other byte of .arc/gates.toml is kept. Operator-only
-  gates are copied into the project. Existing budgets, failed or unmeasured
-  rounds, or declaration edits during measurement refuse without writing.
-  `arc gates over [CHANGE] [--gate G]` shows the newest measured run exceeding
-  the applicable budget, its history sources, host observations and output
-  artifact, cost kinds and slowest recorded checks, followed by the order of
-  work in `arc guide gate-rounds`.
+  integration gates (skipping publication-only unless `--publication`). Budgets
+  are `max(worst + spread, ceil(1.05 * worst))` rounded up to 2 sig digits
+  (min 1ms); `[budget]` gets `mode = "advisory"` and integration `total`
+  (leaving publication-only outside total). Existing bytes are preserved;
+  existing budgets, failures or mid-run edits refuse without writing.
+  `arc gates over [CHANGE] [--gate G]` shows the newest over-budget or
+  advisory-overrun run, sources, host observations, artifacts, cost kinds,
+  slowest checks and `arc guide gate-rounds` order of work.
 
-  `arc gates measure --concurrent` accepts a batch under `arc guide gates-together`.
-  `arc gates measure [--runs N] [--gate G]` runs declarations sequentially on
-  this tree, five times by default, honoring timeouts. Each round follows the
-  `exclusive` and `admission` contract in `arc guide gates`. It prints command
-  wall and tree CPU time, instructions and other processes' CPU share, with
-  admission wait separately, the wall min, max and spread, and physical and
-  logical host cores. Missing topology is unmeasured.
-  Wall far above CPU indicates waiting inside the command; a wide spread
-  indicates load sensitivity. A round not admitted prints
-  `not measured (not-admitted)` and contributes no timing sample. Summaries
-  count measured and unmeasured rounds. It records no evidence and writes no
-  ledger or output artifacts; the gate commands may write their own build
-  outputs. A failed, timed-out or unmeasured round makes the command exit 1.
-  Unknown gates and zero runs are refused. Every declared gate runs unless
-  `--gate` selects one.
+  Overrun observation and performance items (`arc gates`, `arc workspace gates`):
+  executions deduplicate by `(origin, gate, run_id)` (never multiplied by reuse,
+  imports, retries or shared landings) and group by `(target, gate, declaration,
+  budget, policy_mode)` with replaced declarations labelled. Slow runs warn
+  immediately; the first completed landing relying on `advisory-overrun` opens
+  one typed active performance item per group (unlanded runs do not; no journal
+  or review-debt writes). Visibility-only priority warns on `>=3` of the last
+  `10` distinct landed trees using unexplained advisory overruns (1 slot/tree
+  fixed by first qualifying landing) or a `>=2x` target active-spell run; it
+  never blocks. Five successive within-target distinct landed trees recover the
+  item (missing/incomparable evidence cannot); a new advisory overrun landing
+  reopens the same group, preserving counts, peak excess, changes, receipts,
+  host evidence and join gaps.
+
+  `arc gates measure [--runs N] [--gate G]` (`--concurrent`: `arc guide
+  gates-together`) runs declarations sequentially five times by default,
+  honoring timeouts and `exclusive`/`admission` (`arc guide gates`), printing
+  wall/CPU, instructions, other-CPU share, admission wait, spread and cores.
+  Not-admitted rounds contribute no sample. Writes no ledger events; failed,
+  timed-out, unmeasured, unknown or zero-run invocations exit 1.
 
   Five cost kinds:
   - waiting: paired wall/CPU medians have wall >= 100ms and wall >= twice CPU.
@@ -8752,22 +8743,22 @@ SCHEMAS
   splits appear on `arc-inbox/11`, `arc-catchup/12`, `arc-workspace-backlog/19`,
   `arc-workspace-report/3`, and `arc-integration-plan/1` (`debt.importance`).
 
-  Each `debt-owed` row of `arc-inbox/11` carries the `arc-status/27` debt
-  object under `debt`, including `debt.importance` and optional
-  `debt.production`. The same rows appear in the ledger of `arc-catchup/12`
-  and project inboxes of `arc-workspace/2` and `arc-workspace-backlog/19`.
-  Flat `debt_*` fields retain their values and omission rules.
+  Each `debt-owed` row of `arc-inbox/11` carries the `arc-status/27` `debt`
+  object (`importance`, optional `production`); same in `arc-catchup/12`,
+  `arc-workspace/2` and `arc-workspace-backlog/19`. Flat `debt_*` fields stay.
 
   Internal:
-    store format 9                   .git/arc/config.json and the change ledger
+    store format 9                   .git/arc/config.json and change ledger
     store format 10                  base-pass baselines and reuse evidence
-    store format 11                  measured batches and their authorization
+    store format 11                  measured batches and authorization
     store format 12                  busy-host work references and excuses
-    store format 13                  budget suspensions and runs recorded under them
-    store format 14                  recorded finding deferrals and final-round or replay authority
-    store format 15                  cross-repository lands-with declarations and withdrawals
-    store format 16                  `final_round_max_lines`, `review_rounds_unlimited` at opening
-                                     and `review-rounds-set` events, including imports
+    store format 13                  budget suspensions and suspended runs
+    store format 14                  finding deferrals and final-round/replay
+    store format 15                  cross-repo lands-with declarations/withdrawals
+    store format 16                  `final_round_max_lines`, `review_rounds_unlimited`,
+                                     `review-rounds-set` (incl. imports)
+    store format 17                  `advisory`/`hard` budget modes, `advisory-overrun`
+                                     receipts and `gate_budget_authorizations`
     `arc-accept-checkout/1`           local administrative allocation recovery
     `arc-landing-intent/1`            landing-intents/<attempt>.json recovery
     `arc-import-batch/1`             local atomic change import and authorization

@@ -376,3 +376,55 @@ fn publication_budget_baseline_uses_the_recorded_integration_destination() {
             "requires an applicable accepted raise record",
         ));
 }
+
+/// Claim: publication always evaluates on `BudgetSurface::Publication`
+/// (`advisory` resolves strictly to `legacy`), so a 12s pass against a 10s
+/// advisory gate succeeds on ordinary integration yet is strictly refused on
+/// `arc publication` leaving the destination unchanged (D2).
+#[test]
+fn publication_strictly_refuses_advisory_budget_overrun_and_keeps_destination_unchanged() {
+    let repo = Repo::new();
+    repo.redeclare_gates(
+        "[budget]\nmode = 'advisory'\ntotal = '10s'\n[gates.unit]\ncommand = 'true'\nbudget = '10s'\nbudget_mode = 'advisory'\n",
+    );
+    let (id, wt, _) = change_with_patchset(&repo, "pub-strict");
+    repo.arc(&wt)
+        .env("ARC_TEST_COMMAND_RUN_MS", "12000")
+        .args(["verify", "--all"])
+        .assert()
+        .success();
+    repo.arc(&wt)
+        .args(["review", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &id])
+        .assert()
+        .success();
+
+    let head_before = repo.head(&repo.root);
+    let out = repo
+        .arc(&repo.root)
+        .env("ARC_TEST_COMMAND_RUN_MS", "12000")
+        .args(["publication", "--target", "master"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "publication must refuse advisory overrun: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(repo.head(&repo.root), head_before);
+    let pub_receipt = receipt(&repo);
+    assert_eq!(pub_receipt["budget_accepted"], false, "{pub_receipt}");
+    assert_eq!(
+        pub_receipt["gates"]["unit"]["budget_at_run"]["verdict"], "over-budget",
+        "{pub_receipt}"
+    );
+    assert_eq!(
+        pub_receipt["gates"]["unit"]["budget_at_run"]["budget_mode"], "legacy",
+        "{pub_receipt}"
+    );
+}

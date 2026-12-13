@@ -1060,11 +1060,19 @@ struct PrerequisitePin {
     satisfied_by: String,
 }
 
+fn is_legacy_mode(mode: &crate::gate_budget::BudgetMode) -> bool {
+    mode.is_legacy()
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct BudgetConstraint {
     concurrent_acceptance: Option<crate::gate_concurrency::AcceptanceRef>,
     budget_ms: Option<u64>,
     sources: Vec<crate::gate_budget::BudgetSource>,
+    #[serde(default, skip_serializing_if = "is_legacy_mode")]
+    budget_mode: crate::gate_budget::BudgetMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    budget_mode_sources: Vec<crate::gate_budget::BudgetModeSource>,
     /// A condition of the moment of judgement, outside the pinned basis.
     #[serde(skip)]
     suspension: Option<std::sync::Arc<crate::gate_suspension::Suspension>>,
@@ -1765,6 +1773,10 @@ fn plan(
                             concurrent_acceptance: gate.concurrent_acceptance.clone(),
                             budget_ms: gate.budget_ms,
                             sources: gate.budget_sources.clone(),
+                            budget_mode: gate
+                                .budget_mode
+                                .unwrap_or(crate::gate_budget::BudgetMode::Legacy),
+                            budget_mode_sources: gate.budget_mode_sources.clone(),
                             suspension: gate_declarations
                                 .get(name)
                                 .and_then(|declared| declared.budget_suspension.clone()),
@@ -1781,6 +1793,43 @@ fn plan(
         reports.push(report);
         projected_states.push(selected);
         declarations_used.push(normalized);
+    }
+    // Mixed-policy landings resolve strictest-wins across all members sharing a gate.
+    for pin in &mut pins {
+        for (name, constraint) in &mut pin.gate_budgets {
+            if let Some(union_gate) = gate_declarations.get(name) {
+                let union_mode = union_gate.effective_budget_mode();
+                let resolved = constraint.budget_mode.strictest(union_mode);
+                constraint.budget_mode = resolved;
+                if !resolved.is_legacy() {
+                    constraint
+                        .budget_mode_sources
+                        .extend(union_gate.effective_budget_mode_sources().iter().cloned());
+                    constraint
+                        .budget_mode_sources
+                        .sort_by(|a, b| (&a.source, a.mode).cmp(&(&b.source, b.mode)));
+                    constraint.budget_mode_sources.dedup();
+                } else {
+                    constraint.budget_mode_sources.clear();
+                }
+                if constraint.suspension.is_none() {
+                    constraint.suspension = union_gate.budget_suspension.clone();
+                }
+            }
+        }
+    }
+    for ((name, _), gate) in &mut composed_by_key {
+        if let Some(union_gate) = gate_declarations.get(name) {
+            gate.budget_mode = crate::gate_budget::BudgetMode::strictest_opt(
+                gate.budget_mode,
+                union_gate.budget_mode,
+            );
+            gate.budget_mode_sources
+                .extend(union_gate.effective_budget_mode_sources().iter().cloned());
+            gate.budget_mode_sources
+                .sort_by(|a, b| (&a.source, a.mode).cmp(&(&b.source, b.mode)));
+            gate.budget_mode_sources.dedup();
+        }
     }
     let composed_obligations: Vec<(String, crate::gates::Gate)> = composed_order
         .into_iter()
@@ -2135,13 +2184,28 @@ fn budget_refusal(
             });
             match receipt {
                 Some(receipt) => {
-                    let judgement = crate::gate_budget::judge(
-                        Some(budget),
-                        &gate.sources,
-                        crate::gate_suspension::current(gate.suspension.as_deref()),
+                    let decision = crate::gate_budget::decide_destination(
+                        crate::gate_budget::ExecutionOutcome::from_receipt(
+                            receipt.result,
+                            receipt.timed_out,
+                        ),
+                        &crate::gate_budget::DestinationBudgetPolicy {
+                            budget_ms: Some(budget),
+                            budget_sources: &gate.sources,
+                            mode: gate.budget_mode,
+                            mode_sources: &gate.budget_mode_sources,
+                            surface: crate::gate_budget::BudgetSurface::Integration,
+                            suspension: crate::gate_suspension::current(gate.suspension.as_deref()),
+                        },
                         &receipt.timing,
                     );
-                    if let Some(reason) = judgement.reason(&receipt.timing, &receipt.hostname) {
+                    if decision.raw_passed && !decision.accepted() {
+                        let reason = decision
+                            .to_judgement()
+                            .reason(&receipt.timing, &receipt.hostname)
+                            .unwrap_or_else(|| {
+                                format!("budget decision refused ({})", decision.basis.as_str())
+                            });
                         return Some(BudgetRefusal::Observed(format!(
                             "{}: gate {name}: {reason}",
                             member.change_id
@@ -4271,6 +4335,81 @@ fn commit(
                         approval.verdict_event_id.is_some() && !report.approval_waived_by_debt
                     })
                 };
+            let member_gate_evidence: BTreeMap<String, String> = member
+                .gates
+                .iter()
+                .filter_map(|(name, identity)| {
+                    composed_evidence
+                        .as_ref()
+                        .and_then(|composed| composed.get(&(name.clone(), identity.clone())))
+                        .or_else(|| gate_evidence.get(name))
+                        .map(|evidence| (name.clone(), evidence.clone()))
+                })
+                .collect();
+            let mut member_gate_budget_authorizations = BTreeMap::new();
+            for (name, constraint) in &member.gate_budgets {
+                if constraint.budget_ms.is_none() && constraint.budget_mode.is_legacy() {
+                    continue;
+                }
+                let Some(evidence_id) = member_gate_evidence.get(name) else {
+                    continue;
+                };
+                let (outcome, timing) = top_state
+                    .verifications
+                    .iter()
+                    .find(|receipt| &receipt.event_id == evidence_id)
+                    .map(|receipt| {
+                        (
+                            crate::gate_budget::ExecutionOutcome::from_receipt(
+                                receipt.result,
+                                receipt.timed_out,
+                            ),
+                            &receipt.timing,
+                        )
+                    })
+                    .or_else(|| {
+                        top_report
+                            .gates
+                            .iter()
+                            .find(|gate| &gate.name == name)
+                            .map(|gate| {
+                                (
+                                    crate::gate_budget::ExecutionOutcome::completed_pass(),
+                                    &gate.timing,
+                                )
+                            })
+                    })
+                    .with_context(|| {
+                        format!(
+                            "{}: gate {name}: selected receipt {evidence_id} missing when recording landing authorization",
+                            member.change_id
+                        )
+                    })?;
+                let decision = crate::gate_budget::decide_destination(
+                    outcome,
+                    &crate::gate_budget::DestinationBudgetPolicy {
+                        budget_ms: constraint.budget_ms,
+                        budget_sources: &constraint.sources,
+                        mode: constraint.budget_mode,
+                        mode_sources: &constraint.budget_mode_sources,
+                        surface: crate::gate_budget::BudgetSurface::Integration,
+                        suspension: crate::gate_suspension::current(
+                            constraint.suspension.as_deref(),
+                        ),
+                    },
+                    timing,
+                );
+                anyhow::ensure!(
+                    decision.accepted(),
+                    "{}: gate {name}: budget decision refused when recording landing authorization ({})",
+                    member.change_id,
+                    decision.basis.as_str()
+                );
+                member_gate_budget_authorizations.insert(
+                    name.clone(),
+                    crate::model::GateBudgetAuthorization::from_decision(&decision),
+                );
+            }
             landed.push(crate::model::LandedMember {
                 change_id: member.change_id.clone(),
                 closure_event_id: closure_ids[index].clone(),
@@ -4286,19 +4425,8 @@ fn commit(
                     verdict_event_id: approval.verdict_event_id,
                     external_verdict: approval.external_verdict,
                     verdict_provisional: approval.verdict_provisional,
-                    gate_evidence: member
-                        .gates
-                        .iter()
-                        .filter_map(|(name, identity)| {
-                            composed_evidence
-                                .as_ref()
-                                .and_then(|composed| {
-                                    composed.get(&(name.clone(), identity.clone()))
-                                })
-                                .or_else(|| gate_evidence.get(name))
-                                .map(|evidence| (name.clone(), evidence.clone()))
-                        })
-                        .collect(),
+                    gate_evidence: member_gate_evidence,
+                    gate_budget_authorizations: member_gate_budget_authorizations,
                     prerequisites,
                     provisional_prerequisites: Vec::new(),
                     blocking_findings: report.open_blocking_findings.clone(),

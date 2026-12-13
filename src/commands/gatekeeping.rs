@@ -636,6 +636,9 @@ fn verify_with_landing(
             .map(|budget_ms| crate::gate_budget::Declared {
                 budget_ms: Some(budget_ms),
                 sources: probe_bounds.budget_sources.clone(),
+                mode: crate::gate_budget::BudgetMode::Legacy,
+                mode_sources: Vec::new(),
+                surface: crate::gate_budget::BudgetSurface::Integration,
                 suspension: None,
             });
         let probe_ref = ProbeEvidenceRef {
@@ -1157,9 +1160,19 @@ fn reuse_named_gate(
                 let source_execution = crate::base_pass::execution(&witness);
                 let timing = &source_execution.timing;
                 let hostname = &source_execution.hostname;
-                let judgement = gate.budget_judgement(timing);
+                let decision = gate.destination_budget_decision(
+                    crate::gate_budget::ExecutionOutcome::completed_pass(),
+                    crate::gate_budget::BudgetSurface::Integration,
+                    timing,
+                );
+                let judgement = decision.to_judgement();
                 if let Some(reason) = judgement.reason(timing, hostname) {
                     println!("gate {name}: {reason}; rerun explicitly with --rerun");
+                } else if let Some(warning) = crate::gate_budget::advisory_overrun_warning(
+                    &format!("gate {name}"),
+                    &judgement,
+                ) {
+                    eprintln!("{warning}");
                 }
                 let run_id = start_verification_run(
                     run_ctx,
@@ -1183,7 +1196,7 @@ fn reuse_named_gate(
                     &tree,
                     &[(name.clone(), witness)],
                 )?;
-                return Ok(Some(if judgement.accepted() { 0 } else { 1 }));
+                return Ok(Some(if decision.accepted() { 0 } else { 1 }));
             }
         }
     }
@@ -1228,7 +1241,15 @@ fn reuse_named_gate(
             .iter()
             .find(|e| e.event_id == source)
             .context("selected reuse source is missing")?;
-        let judgement = gate.budget_judgement(&source_evidence.timing);
+        let decision = gate.destination_budget_decision(
+            crate::gate_budget::ExecutionOutcome::from_receipt(
+                source_evidence.result,
+                source_evidence.timed_out,
+            ),
+            crate::gate_budget::BudgetSurface::Integration,
+            &source_evidence.timing,
+        );
+        let judgement = decision.to_judgement();
         let run_id = start_verification_run(
             run_ctx,
             store,
@@ -1258,11 +1279,20 @@ fn reuse_named_gate(
         )?;
         if let Some(reason) = judgement.reason(&source_evidence.timing, &source_evidence.hostname) {
             println!("gate {name}: {reason}; rerun explicitly with --rerun");
+        } else if let Some(warning) =
+            crate::gate_budget::advisory_overrun_warning(&format!("gate {name}"), &judgement)
+        {
+            eprintln!("{warning}");
         }
-        return Ok(Some(if judgement.accepted() { 0 } else { 1 }));
+        return Ok(Some(if decision.accepted() { 0 } else { 1 }));
     };
-    let judgement = gate.budget_judgement(&evidence.timing);
-    let label = if judgement.accepted() {
+    let decision = gate.destination_budget_decision(
+        crate::gate_budget::ExecutionOutcome::from_receipt(evidence.result, evidence.timed_out),
+        crate::gate_budget::BudgetSurface::Integration,
+        &evidence.timing,
+    );
+    let judgement = decision.to_judgement();
+    let label = if decision.accepted() {
         label
     } else {
         "structurally eligible receipt"
@@ -1284,8 +1314,12 @@ fn reuse_named_gate(
     append_reuses(run_ctx, store, change_id, &run_id, &head, &tree, &reused)?;
     if let Some(reason) = judgement.reason(&evidence.timing, &evidence.hostname) {
         println!("gate {name}: {reason}; rerun explicitly with --rerun");
+    } else if let Some(warning) =
+        crate::gate_budget::advisory_overrun_warning(&format!("gate {name}"), &judgement)
+    {
+        eprintln!("{warning}");
     }
-    Ok(Some(if judgement.accepted() { 0 } else { 1 }))
+    Ok(Some(if decision.accepted() { 0 } else { 1 }))
 }
 
 /// A detached checkout that lives only as long as one evaluation.
@@ -1638,8 +1672,16 @@ fn verify_dry_run(
                 None,
                 event,
             ) {
-                let judgement = gate.budget_judgement(&evidence.timing);
-                let accepted = judgement.accepted();
+                let accepted = gate
+                    .destination_budget_decision(
+                        crate::gate_budget::ExecutionOutcome::from_receipt(
+                            evidence.result,
+                            evidence.timed_out,
+                        ),
+                        crate::gate_budget::BudgetSurface::Integration,
+                        &evidence.timing,
+                    )
+                    .accepted();
                 if !reuse {
                     (
                         "forced-rerun",
@@ -1702,7 +1744,14 @@ fn verify_dry_run(
             {
                 let source_ev = st.verifications.iter().find(|e| e.event_id == source_id);
                 let source_rev = source_ev.map(|e| e.revision.clone());
-                let accepted = source_ev.map(|e| gate.budget_judgement(&e.timing).accepted());
+                let accepted = source_ev.map(|e| {
+                    gate.destination_budget_decision(
+                        crate::gate_budget::ExecutionOutcome::from_receipt(e.result, e.timed_out),
+                        crate::gate_budget::BudgetSurface::Integration,
+                        &e.timing,
+                    )
+                    .accepted()
+                });
                 if !reuse {
                     (
                         "forced-rerun",
@@ -1764,7 +1813,13 @@ fn verify_dry_run(
                 })
             {
                 let source_execution = crate::base_pass::execution(&witness);
-                let accepted = gate.budget_judgement(&source_execution.timing).accepted();
+                let accepted = gate
+                    .destination_budget_decision(
+                        crate::gate_budget::ExecutionOutcome::completed_pass(),
+                        crate::gate_budget::BudgetSurface::Integration,
+                        &source_execution.timing,
+                    )
+                    .accepted();
                 if !reuse {
                     (
                         "forced-rerun",
@@ -2637,10 +2692,18 @@ fn partition<'a>(
             environment,
             event,
         ) {
-            let judgement = gate.budget_judgement(&evidence.timing);
+            let decision = gate.destination_budget_decision(
+                crate::gate_budget::ExecutionOutcome::from_receipt(
+                    evidence.result,
+                    evidence.timed_out,
+                ),
+                crate::gate_budget::BudgetSurface::Integration,
+                &evidence.timing,
+            );
+            let judgement = decision.to_judgement();
             println!(
                 "gate {name}: skipped ({}; declared by {})",
-                if judgement.accepted() {
+                if decision.accepted() {
                     answering.label
                 } else {
                     "structurally eligible receipt"
@@ -2650,6 +2713,10 @@ fn partition<'a>(
             if let Some(reason) = judgement.reason(&evidence.timing, &evidence.hostname) {
                 println!("gate {name}: {reason}; rerun explicitly with --rerun");
                 partition.budget_refused += 1;
+            } else if let Some(warning) =
+                crate::gate_budget::advisory_overrun_warning(&format!("gate {name}"), &judgement)
+            {
+                eprintln!("{warning}");
             }
             partition
                 .reused
@@ -2676,12 +2743,22 @@ fn partition<'a>(
                 delta.source_tree
             );
             if let Some(evidence) = st.verifications.iter().find(|e| e.event_id == source) {
-                if let Some(reason) = gate
-                    .budget_judgement(&evidence.timing)
-                    .reason(&evidence.timing, &evidence.hostname)
-                {
+                let judgement = gate.destination_budget_judgement(
+                    crate::gate_budget::ExecutionOutcome::from_receipt(
+                        evidence.result,
+                        evidence.timed_out,
+                    ),
+                    crate::gate_budget::BudgetSurface::Integration,
+                    &evidence.timing,
+                );
+                if let Some(reason) = judgement.reason(&evidence.timing, &evidence.hostname) {
                     println!("gate {name}: {reason}; rerun explicitly with --rerun");
                     partition.budget_refused += 1;
+                } else if let Some(warning) = crate::gate_budget::advisory_overrun_warning(
+                    &format!("gate {name}"),
+                    &judgement,
+                ) {
+                    eprintln!("{warning}");
                 }
             }
             partition.delta_reuses.push((name.clone(), source, delta));
@@ -2713,9 +2790,18 @@ fn partition<'a>(
             let source_execution = crate::base_pass::execution(&witness);
             let timing = &source_execution.timing;
             let hostname = &source_execution.hostname;
-            if let Some(reason) = gate.budget_judgement(timing).reason(timing, hostname) {
+            let judgement = gate.destination_budget_judgement(
+                crate::gate_budget::ExecutionOutcome::completed_pass(),
+                crate::gate_budget::BudgetSurface::Integration,
+                timing,
+            );
+            if let Some(reason) = judgement.reason(timing, hostname) {
                 println!("gate {name}: {reason}; rerun explicitly with --rerun");
                 partition.budget_refused += 1;
+            } else if let Some(warning) =
+                crate::gate_budget::advisory_overrun_warning(&format!("gate {name}"), &judgement)
+            {
+                eprintln!("{warning}");
             }
             println!(
                 "gate {name}: base pass from {} at {} (executed {})",
@@ -4983,7 +5069,15 @@ fn verify_all_parallel(
                 .as_ref()
                 .and_then(|name| current.gates.gates.get(name))
                 .map(|g| {
-                    let mut judgement = g.budget_judgement(&item.timing);
+                    let mut judgement = g.destination_budget_judgement(
+                        verification_execution_outcome(
+                            item.probe.as_ref(),
+                            item.result,
+                            item.timed_out,
+                        ),
+                        crate::gate_budget::BudgetSurface::Integration,
+                        &item.timing,
+                    );
                     let _ = crate::gate_raise::fill_advice(
                         &ctx.cwd,
                         &current_state,
@@ -4996,13 +5090,19 @@ fn verify_all_parallel(
                 .map(Box::new)
                 .or_else(|| item.timing.budget_at_run.clone());
             let budget = item.display_budget.as_deref();
+            let subject = format!("gate {}", item.gate.as_deref().unwrap_or("command"));
             if let Some(reason) = budget.and_then(|b| b.reason(&item.timing, &item.hostname)) {
-                println!(
-                    "gate {}: {reason}",
-                    item.gate.as_deref().unwrap_or("command")
-                );
+                println!("{subject}: {reason}");
+            } else if let Some(warning) =
+                budget.and_then(|b| crate::gate_budget::advisory_overrun_warning(&subject, b))
+            {
+                eprintln!("{warning}");
             }
-            usize::from(item.result == VerifyResult::Pass && budget.is_none_or(|b| b.accepted()))
+            usize::from(
+                item.result == VerifyResult::Pass
+                    && !item.timed_out
+                    && budget.is_none_or(|b| b.accepted()),
+            )
         })
         .sum();
     append_verifications(ctx, store, change_id, completed)?;
@@ -5582,12 +5682,26 @@ fn attach_work_reference(
             &mut item.timing,
         )?;
         if let Some(budget) = &item.timing.budget_at_run {
-            item.timing.budget_at_run = Some(Box::new(crate::gate_budget::judge(
-                budget.budget_ms,
-                &budget.sources,
-                budget.suspension.as_deref(),
-                &item.timing,
-            )));
+            let outcome =
+                verification_execution_outcome(item.probe.as_ref(), item.result, item.timed_out);
+            let mode = budget
+                .budget_mode
+                .unwrap_or(crate::gate_budget::BudgetMode::Legacy);
+            item.timing.budget_at_run = Some(Box::new(
+                crate::gate_budget::decide_destination(
+                    outcome,
+                    &crate::gate_budget::DestinationBudgetPolicy {
+                        budget_ms: budget.budget_ms,
+                        budget_sources: &budget.sources,
+                        mode,
+                        mode_sources: &[],
+                        surface: crate::gate_budget::BudgetSurface::Integration,
+                        suspension: budget.suspension.as_deref(),
+                    },
+                    &item.timing,
+                )
+                .to_judgement(),
+            ));
         }
     }
     Ok(())
@@ -5695,7 +5809,15 @@ fn record_verification_outcome_at(
                 store.adopt_budgets()?;
             }
             if let Some(gate) = current.gates.gates.get(name) {
-                let mut judgement = gate.budget_judgement(&completed.timing);
+                let mut judgement = gate.destination_budget_judgement(
+                    verification_execution_outcome(
+                        completed.probe.as_ref(),
+                        completed.result,
+                        completed.timed_out,
+                    ),
+                    crate::gate_budget::BudgetSurface::Integration,
+                    &completed.timing,
+                );
                 let _ =
                     crate::gate_raise::fill_advice(&ctx.cwd, &current_state, name, &mut judgement);
                 budget = Some(Box::new(judgement));
@@ -5704,13 +5826,21 @@ fn record_verification_outcome_at(
     }
     completed.display_budget = budget.clone();
     let accepted = budget.as_ref().is_none_or(|b| b.accepted());
-    if let Some(reason) = budget.and_then(|b| b.reason(&completed.timing, &completed.hostname)) {
-        let subject = match (&completed.gate, &completed.probe) {
-            (Some(gate), _) => format!("gate {gate}"),
-            (None, Some(probe)) => format!("probe {}", probe.name),
-            (None, None) => "gate command".to_string(),
-        };
+    let subject = match (&completed.gate, &completed.probe) {
+        (Some(gate), _) => format!("gate {gate}"),
+        (None, Some(probe)) => format!("probe {}", probe.name),
+        (None, None) => "gate command".to_string(),
+    };
+    if let Some(reason) = budget
+        .as_deref()
+        .and_then(|b| b.reason(&completed.timing, &completed.hostname))
+    {
         println!("{subject}: {reason}");
+    } else if let Some(warning) = budget
+        .as_deref()
+        .and_then(|b| crate::gate_budget::advisory_overrun_warning(&subject, b))
+    {
+        eprintln!("{warning}");
     }
     let result = completed.result;
     let timed_out = completed.timed_out;
@@ -5871,9 +6001,10 @@ fn execute_verification(
             )));
         }
     }
+    let outcome = verification_execution_outcome(probe.as_ref(), result, timed_out);
     timing.budget_at_run = budget
         .filter(|b| b.budget_ms.is_some())
-        .map(|b| Box::new(b.judge(&timing)));
+        .map(|b| Box::new(b.decide(outcome, &timing).to_judgement()));
     Ok(CompletedVerification {
         display_budget: None,
         declaration,
@@ -8500,6 +8631,8 @@ fn authorization_basis(
         &declarations.policy,
     )
     .map_err(|_| Refusal::ConfigurationMoved.into_error())?;
+    let gate_budget_authorizations =
+        collect_gate_budget_authorizations(&declarations.gates, &st.profile, &report.gates)?;
     let declarations = normalized_declarations(declarations, st);
 
     let selected_verdict_provenance = approval
@@ -8534,6 +8667,7 @@ fn authorization_basis(
         external_verdict: approval.external_verdict,
         verdict_provisional: approval.verdict_provisional,
         gate_evidence,
+        gate_budget_authorizations,
         prerequisites,
         provisional_prerequisites: Vec::new(),
         // Empty by construction: `integrate_ready` is false while either is
@@ -8562,6 +8696,76 @@ fn consumed_declarations(
     let declarations = crate::declarations::for_change_at(&ctx.cwd, st, Some(target_revision))?;
     ensure_destination_actor(ctx, &declarations.policy)?;
     Ok(normalized_declarations(declarations, st))
+}
+
+/// Map raw verification execution results onto `ExecutionOutcome` for budget
+/// decisions. Baseline probes succeed on `VerifyResult::Fail`; every other
+/// check requires `VerifyResult::Pass`.
+pub(super) fn verification_execution_outcome(
+    probe: Option<&ProbeEvidenceRef>,
+    result: VerifyResult,
+    timed_out: bool,
+) -> crate::gate_budget::ExecutionOutcome {
+    let effective_result = match probe {
+        Some(probe) if probe.phase == ProbePhase::Baseline && result == VerifyResult::Fail => {
+            VerifyResult::Pass
+        }
+        Some(probe) if probe.phase == ProbePhase::Baseline && result == VerifyResult::Pass => {
+            VerifyResult::Fail
+        }
+        _ => result,
+    };
+    crate::gate_budget::ExecutionOutcome::from_receipt(effective_result, timed_out)
+}
+
+/// Evaluate and capture the exact destination budget authorization for every
+/// required budgeted or mode-declared gate in `gates`.
+pub(super) fn collect_gate_budget_authorizations(
+    gates: &gates::GatesFile,
+    profile: &str,
+    reported: &[crate::status::GateStatus],
+) -> Result<BTreeMap<String, crate::model::GateBudgetAuthorization>> {
+    let by_name: BTreeMap<&str, &crate::status::GateStatus> = reported
+        .iter()
+        .map(|gate| (gate.name.as_str(), gate))
+        .collect();
+    let mut authorizations = BTreeMap::new();
+    for (name, gate) in gates.required_for(profile) {
+        if gate.effective_budget().is_none()
+            && !gate.budget_mode.is_some_and(|mode| !mode.is_legacy())
+        {
+            continue;
+        }
+        let status = by_name.get(name.as_str()).with_context(|| {
+            format!("gate {name} is required for integration but absent from readiness report")
+        })?;
+        let outcome = crate::gate_budget::ExecutionOutcome {
+            result: if status.result == "pass" {
+                VerifyResult::Pass
+            } else if status.result == "not-admitted" {
+                VerifyResult::NotAdmitted
+            } else {
+                VerifyResult::Fail
+            },
+            timed_out: status.timed_out,
+            interrupted: false,
+        };
+        let decision = gate.destination_budget_decision(
+            outcome,
+            crate::gate_budget::BudgetSurface::Integration,
+            &status.timing,
+        );
+        anyhow::ensure!(
+            decision.accepted(),
+            "gate {name} budget decision is not accepted ({})",
+            decision.basis.as_str()
+        );
+        authorizations.insert(
+            name.clone(),
+            crate::model::GateBudgetAuthorization::from_decision(&decision),
+        );
+    }
+    Ok(authorizations)
 }
 
 pub(super) fn ensure_destination_actor(
@@ -8603,6 +8807,12 @@ pub(super) fn normalized_declarations(
                     inert: gate.coverage.inert.clone(),
                     budget_ms: gate.effective_budget(),
                     budget_sources: gate.effective_budget_sources().to_vec(),
+                    budget_mode: gate.budget_mode.filter(|mode| !mode.is_legacy()),
+                    budget_mode_sources: if gate.budget_mode.is_some_and(|mode| !mode.is_legacy()) {
+                        gate.effective_budget_mode_sources().to_vec()
+                    } else {
+                        Vec::new()
+                    },
                     command: gate.command.clone(),
                     events: gate.events.clone(),
                     selector: gate.selector.clone(),

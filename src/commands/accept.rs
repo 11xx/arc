@@ -801,12 +801,21 @@ fn check_execution(
     change: &str,
     before: &BTreeSet<String>,
     gate: &str,
+    declared: &crate::gates::Gate,
 ) -> Result<()> {
     let events = store.load_events(change)?;
     let evidence = events
         .iter()
         .filter(|event| !before.contains(&event.event_id))
-        .find(|event| matches!(event.payload, Payload::VerificationRecorded { .. }))
+        .find(|event| {
+            matches!(
+                &event.payload,
+                Payload::VerificationRecorded {
+                    gate: Some(recorded),
+                    ..
+                } if recorded == gate
+            )
+        })
         .context("local gate produced no observed verification evidence")?;
     if let Payload::VerificationRecorded {
         exit_code,
@@ -814,6 +823,8 @@ fn check_execution(
         tree_moved,
         revision,
         result,
+        timing,
+        hostname,
         ..
     } = &evidence.payload
     {
@@ -824,6 +835,28 @@ fn check_execution(
             || *tree_moved
         {
             return refuse(1, format!("gate {gate} at {revision} could not execute or be observed; evidence {} remains recorded; inspect it before retrying", evidence.event_id));
+        }
+        if *result == VerifyResult::Pass {
+            let decision = declared.destination_budget_decision(
+                crate::gate_budget::ExecutionOutcome::from_receipt(*result, *timed_out),
+                crate::gate_budget::BudgetSurface::Integration,
+                timing,
+            );
+            if !decision.accepted() {
+                let reason = decision
+                    .to_judgement()
+                    .reason(timing, hostname)
+                    .unwrap_or_else(|| {
+                        format!("budget decision refused ({})", decision.basis.as_str())
+                    });
+                return refuse(
+                    5,
+                    format!(
+                        "required local gate {gate} budget refused: {reason}; evidence {} remains recorded",
+                        evidence.event_id
+                    ),
+                );
+            }
         }
     }
     Ok(())
@@ -1328,8 +1361,8 @@ fn execute_acceptance(
                 verify.all = true;
                 verify.rerun = true;
                 let code = gatekeeping::verify(&run, &plan.state.change_id, verify)?;
-                for (name, _) in gates.required_for(&plan.state.profile) {
-                    check_execution(&plan.store, &plan.state.change_id, &before, name)?;
+                for (name, gate) in gates.required_for(&plan.state.profile) {
+                    check_execution(&plan.store, &plan.state.change_id, &before, name, gate)?;
                 }
                 revalidate(&run, plan, &prepared)?;
                 if code != 0 {
@@ -1339,7 +1372,7 @@ fn execute_acceptance(
             },
         )?;
     } else {
-        for (name, _) in gates.required_for(&plan.state.profile) {
+        for (name, gate) in gates.required_for(&plan.state.profile) {
             step(
                 result,
                 &run,
@@ -1354,7 +1387,7 @@ fn execute_acceptance(
                     verify.rerun = true;
                     let before = event_ids(&plan.store, Some(&plan.state.change_id))?;
                     let code = gatekeeping::verify(&run, &plan.state.change_id, verify)?;
-                    check_execution(&plan.store, &plan.state.change_id, &before, name)?;
+                    check_execution(&plan.store, &plan.state.change_id, &before, name, gate)?;
                     revalidate(&run, plan, &prepared)?;
                     if code != 0 {
                         return refuse(5, format!("required local gate {name} failed; recorded evidence remains; run arc verify {} --gate {}", crate::context::shell_quote(&plan.state.change_id), crate::context::shell_quote(name)));

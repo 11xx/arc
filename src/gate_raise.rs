@@ -880,9 +880,16 @@ pub fn advise(
             .verifications
             .iter()
             .rev()
-            .find(|e| e.gate.as_ref() == Some(name))
-            .map(|e| &e.timing);
-        let mut judgement = gate.budget_judgement(run.unwrap_or(&Default::default()));
+            .find(|e| e.gate.as_ref() == Some(name));
+        let outcome = run.map_or(
+            crate::gate_budget::ExecutionOutcome::completed_pass(),
+            |e| crate::gate_budget::ExecutionOutcome::from_receipt(e.result, e.timed_out),
+        );
+        let mut judgement = gate.destination_budget_judgement(
+            outcome,
+            crate::gate_budget::BudgetSurface::Integration,
+            run.map(|e| &e.timing).unwrap_or(&Default::default()),
+        );
         if !judgement.accepted() && judgement.run_ms.is_some() {
             if let Some((increment, maximum)) = advice(cwd, st, name, target_revision, head)? {
                 judgement.raise_allowance_ms = Some(increment);

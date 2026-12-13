@@ -269,9 +269,20 @@ pub fn authorization_basis(basis: &crate::model::AuthorizationBasis) -> String {
             .get(gate)
             .map(|declaration| declaration.declared_by.as_slice())
             .unwrap_or_default();
+        let budget_note = basis
+            .gate_budget_authorizations
+            .get(gate)
+            .map(|auth| {
+                format!(
+                    "; budget {} [{}]",
+                    auth.budget_acceptance_basis.as_str(),
+                    auth.effective_mode.as_str()
+                )
+            })
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "    gate {gate}: {evidence} (declared by {})",
+            "    gate {gate}: {evidence} (declared by {}{budget_note})",
             source_list(sources)
         );
     }

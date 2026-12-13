@@ -735,12 +735,32 @@ pub fn validate_timing(
             .budget_at_run
             .as_ref()
             .context("work reference has no recorded budget")?;
-        let expected = crate::gate_budget::judge(
-            judgement.budget_ms,
-            &judgement.sources,
-            judgement.suspension.as_deref(),
+        let outcome = if judgement.budget_acceptance_basis
+            == Some(crate::gate_budget::BudgetAcceptanceBasis::RefusedNotPassed)
+        {
+            crate::gate_budget::ExecutionOutcome {
+                result: crate::model::VerifyResult::Fail,
+                timed_out: false,
+                interrupted: false,
+            }
+        } else {
+            crate::gate_budget::ExecutionOutcome::completed_pass()
+        };
+        let expected = crate::gate_budget::decide_destination(
+            outcome,
+            &crate::gate_budget::DestinationBudgetPolicy {
+                budget_ms: judgement.budget_ms,
+                budget_sources: &judgement.sources,
+                mode: judgement
+                    .budget_mode
+                    .unwrap_or(crate::gate_budget::BudgetMode::Legacy),
+                mode_sources: &[],
+                surface: crate::gate_budget::BudgetSurface::Integration,
+                suspension: judgement.suspension.as_deref(),
+            },
             timing,
-        );
+        )
+        .to_judgement();
         ensure!(
             judgement.run_ms == timing.run_ms
                 && judgement.verdict == expected.verdict

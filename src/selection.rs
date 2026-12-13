@@ -27,6 +27,8 @@ pub struct RequiredGate {
     pub timeout: Option<u64>,
     pub budget: Option<u64>,
     pub budget_sources: Vec<crate::gate_budget::BudgetSource>,
+    pub budget_mode: crate::gate_budget::BudgetMode,
+    pub budget_mode_sources: Vec<crate::gate_budget::BudgetModeSource>,
     pub budget_suspension: Option<std::sync::Arc<crate::gate_suspension::Suspension>>,
     pub environment_probe: Option<String>,
     /// What the probe yielded. `None` for a gate declaring no probe, and for
@@ -440,12 +442,19 @@ pub fn evidence_shortfall(
     if evaluation.result != VerifyResult::Pass {
         return Some(EvidenceShortfall::Failed);
     }
-    let judgement = crate::gate_budget::judge(
-        gate.budget,
-        &gate.budget_sources,
-        crate::gate_suspension::current(gate.budget_suspension.as_deref()),
+    let judgement = crate::gate_budget::decide_destination(
+        crate::gate_budget::ExecutionOutcome::from_receipt(evaluation.result, false),
+        &crate::gate_budget::DestinationBudgetPolicy {
+            budget_ms: gate.budget,
+            budget_sources: &gate.budget_sources,
+            mode: gate.budget_mode,
+            mode_sources: &gate.budget_mode_sources,
+            surface: crate::gate_budget::BudgetSurface::Integration,
+            suspension: crate::gate_suspension::current(gate.budget_suspension.as_deref()),
+        },
         &evaluation.timing,
-    );
+    )
+    .to_judgement();
     judgement
         .reason(&evaluation.timing, &evaluation.hostname)
         .map(|detail| EvidenceShortfall::Budget {

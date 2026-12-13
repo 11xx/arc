@@ -10259,3 +10259,282 @@ done
     assert_eq!(git_out(&repo.root, &["cat-file", "-t", &target]), "commit");
     assert_eq!(stdout_lines(&repo.root, "refs/arc/tree/").len(), 2);
 }
+
+/// Claim: an advisory-mode 12s pass against a 10s target warns immediately,
+/// lands with persisted `gate_budget_authorizations`, stamps store format 17,
+/// and opens one active performance item; every refused route (failing 8s
+/// check, actual timeout, stale tree, missing witness, newer failure after a
+/// slow pass, and `hard` mode even with a valid busy-host proof) refuses
+/// integration and leaves the destination branch head unchanged (D1, D2, D4, D5, D7).
+#[test]
+fn advisory_overrun_end_to_end_and_refused_routes_leave_destination_unchanged() {
+    // 1. 12s pass against 10s advisory target -> warns immediately, lands, opens 1 active item.
+    let repo = Repo::new();
+    repo.redeclare_gates(
+        "[gates.unit]\ncommand = 'true'\nbudget = '10s'\nbudget_mode = 'advisory'\n",
+    );
+    let (id, wt, _) = change_with_patchset(&repo, "adv-12s");
+    let verify_out = repo
+        .arc(&wt)
+        .env("ARC_TEST_COMMAND_RUN_MS", "12000")
+        .args(["verify", "--all"])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "advisory overrun verify must exit 0: {}{}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_err = String::from_utf8_lossy(&verify_out.stderr);
+    assert!(
+        verify_err.contains(
+            "warning: gate unit: accepted over advisory budget, ran 12s of 10s (excess 2s)"
+        ),
+        "expected immediate slow-pass warning, got: {verify_err}"
+    );
+    let status = json_stdout(repo.arc(&wt).args(["status", &id]));
+    assert_eq!(status["gates"][0]["green_at_head"], true, "{status}");
+    assert_eq!(
+        status["gates"][0]["budget"]["verdict"], "advisory-overrun",
+        "{status}"
+    );
+    assert!(
+        status["advisories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["code"] == "gate-advisory-overrun"),
+        "expected gate-advisory-overrun advisory: {status}"
+    );
+    // Before landing, late run alone opens ZERO performance items (D5).
+    let before_gates = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    assert!(
+        before_gates["overruns"]["performance_items"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "unlanded slow run must not open performance item: {before_gates}"
+    );
+    repo.arc(&wt)
+        .args(["review", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &id])
+        .assert()
+        .success();
+    let cfg: serde_json::Value =
+        serde_json::from_slice(&fs::read(repo.root.join(".git/arc/config.json")).unwrap()).unwrap();
+    assert_eq!(cfg["schema_version"], 17, "expected store format 17: {cfg}");
+    let integrated_events: Vec<serde_json::Value> = stdout(repo.arc(&repo.root).args([
+        "events",
+        "--change",
+        &id,
+        "--type",
+        "change-integrated",
+    ]))
+    .lines()
+    .map(|line| serde_json::from_str(line).unwrap())
+    .collect();
+    assert_eq!(integrated_events.len(), 1);
+    let gba = &integrated_events[0]["authorization"]["gate_budget_authorizations"]["unit"];
+    assert_eq!(gba["budget_mode"], "advisory", "{gba}");
+    assert_eq!(gba["effective_mode"], "advisory", "{gba}");
+    assert_eq!(gba["surface"], "integration", "{gba}");
+    assert_eq!(gba["budget_acceptance_basis"], "advisory-overrun", "{gba}");
+    assert_eq!(gba["effective_budget_ms"], 10000, "{gba}");
+    assert_eq!(gba["run_ms"], 12000, "{gba}");
+    assert_eq!(gba["excess_ms"], 2000, "{gba}");
+    let after_gates = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    let items = after_gates["overruns"]["performance_items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 1, "{after_gates}");
+    assert_eq!(items[0]["state"], "active");
+    assert_eq!(items[0]["priority"], false);
+    assert_eq!(items[0]["lifetime_advisory_overrun_trees"], 1);
+
+    // 2. Failing 8s check under 10s advisory target -> refused, destination unchanged.
+    let before = repo.head(&repo.root);
+    repo.redeclare_gates(
+        "[gates.unit]\ncommand = 'false'\nbudget = '10s'\nbudget_mode = 'advisory'\n",
+    );
+    let before_fail = repo.head(&repo.root);
+    let (id_fail, wt_fail, _) = change_with_patchset(&repo, "fail-8s");
+    repo.arc(&wt_fail)
+        .env("ARC_TEST_COMMAND_RUN_MS", "8000")
+        .args(["verify", "--all"])
+        .assert()
+        .code(1);
+    repo.arc(&wt_fail)
+        .args(["review", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &id_fail])
+        .assert()
+        .code(5);
+    assert_eq!(repo.head(&repo.root), before_fail);
+    assert_ne!(before_fail, before);
+
+    // 3. Actual execution timeout under advisory target -> refused, destination unchanged.
+    repo.redeclare_gates(
+        "[gates.unit]\ncommand = 'sleep 5'\ntimeout = '1s'\nbudget = '10s'\nbudget_mode = 'advisory'\n",
+    );
+    let before_to = repo.head(&repo.root);
+    let (id_to, wt_to, _) = change_with_patchset(&repo, "timeout-adv");
+    repo.arc(&wt_to).args(["verify", "--all"]).assert().code(1);
+    repo.arc(&wt_to)
+        .args(["review", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &id_to])
+        .assert()
+        .code(5);
+    assert_eq!(repo.head(&repo.root), before_to);
+
+    // 4. Stale tree under advisory target -> refused, destination unchanged.
+    repo.redeclare_gates(
+        "[gates.unit]\ncommand = 'true'\nbudget = '10s'\nbudget_mode = 'advisory'\n",
+    );
+    let before_stale = repo.head(&repo.root);
+    let (id_stale, wt_stale, _) = change_with_patchset(&repo, "stale-adv");
+    repo.arc(&wt_stale)
+        .env("ARC_TEST_COMMAND_RUN_MS", "12000")
+        .args(["verify", "--all"])
+        .assert()
+        .success();
+    // Advance branch head to a new tree without re-verifying!
+    repo.commit(&wt_stale, "stale.txt", "moved tree", "test: move tree");
+    repo.arc(&wt_stale)
+        .args(["snapshot", &id_stale])
+        .assert()
+        .success();
+    repo.arc(&wt_stale)
+        .args(["review", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &id_stale])
+        .assert()
+        .code(5);
+    assert_eq!(repo.head(&repo.root), before_stale);
+
+    // 5. Missing required witness under advisory target -> refused, destination unchanged.
+    repo.commit(
+        &repo.root,
+        ".arc/invariants.tsv",
+        "invariant\ttarget\ttest\tclaim\tboundary\nI1\tunit\talpha\tclaim\tbound\n",
+        "test: add invariants manifest",
+    );
+    repo.redeclare_gates(
+        "[gates.unit]\ncommand = 'test -n \"$ARC_WITNESSES\" && grep -q \"$ARC_WITNESSES\" .arc/invariants.tsv'\nbudget = '10s'\nbudget_mode = 'advisory'\ninvariants = '.arc/invariants.tsv'\n",
+    );
+    let before_wit = repo.head(&repo.root);
+    let (id_wit, wt_wit, _) = change_with_patchset(&repo, "missing-witness");
+    repo.arc(&wt_wit)
+        .env("ARC_TEST_COMMAND_RUN_MS", "12000")
+        .args(["verify", "--all"])
+        .assert()
+        .code(1);
+    repo.arc(&wt_wit)
+        .args(["review", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &id_wit])
+        .assert()
+        .code(5);
+    assert_eq!(repo.head(&repo.root), before_wit);
+
+    // 6. Newer failure is NEVER hidden by an earlier slow pass -> refused, destination unchanged.
+    let flag = repo.home.join("fail-now");
+    repo.redeclare_gates(&format!(
+        "[gates.unit]\ncommand = 'test ! -e \"{}\"' \nbudget = '10s'\nbudget_mode = 'advisory'\n",
+        flag.display()
+    ));
+    let before_newer = repo.head(&repo.root);
+    let (id_newer, wt_newer, _) = change_with_patchset(&repo, "newer-failure");
+    repo.arc(&wt_newer)
+        .env("ARC_TEST_COMMAND_RUN_MS", "12000")
+        .args(["verify", "--all"])
+        .assert()
+        .success();
+    fs::write(&flag, "fail").unwrap();
+    repo.arc(&wt_newer)
+        .env("ARC_TEST_COMMAND_RUN_MS", "8000")
+        .args(["verify", "--all", "--rerun"])
+        .assert()
+        .code(1);
+    repo.arc(&wt_newer)
+        .args(["review", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &id_newer])
+        .assert()
+        .code(5);
+    assert_eq!(repo.head(&repo.root), before_newer);
+
+    // 7. `hard` mode refused EVEN on a busy host with valid work proof -> destination unchanged.
+    let hard_repo = Repo::new();
+    hard_repo.redeclare_gates(
+        "[gates.unit]\ncommand = 'true'\nbudget = '1000ms'\nbudget_mode = 'hard'\n",
+    );
+    // Seed a valid in-budget work reference first on a clean change.
+    let (ref_id, ref_wt, _) = change_with_patchset(&hard_repo, "hard-ref");
+    hard_repo
+        .arc(&ref_wt)
+        .env("ARC_TEST_COMMAND_RUN_MS", "800")
+        .env(
+            "ARC_TEST_GATE_WORK",
+            crate::gate_work::readings(Some(1000), 100),
+        )
+        .args(["verify", "--all"])
+        .assert()
+        .success();
+    hard_repo
+        .arc(&ref_wt)
+        .args(["review", "--verdict", "approved"])
+        .assert()
+        .success();
+    hard_repo
+        .arc(&hard_repo.root)
+        .args(["integrate", &ref_id])
+        .assert()
+        .success();
+    let before_hard = hard_repo.head(&hard_repo.root);
+    let (hard_id, hard_wt, _) = change_with_patchset(&hard_repo, "hard-busy");
+    let hard_out = hard_repo
+        .arc(&hard_wt)
+        .env("ARC_TEST_COMMAND_RUN_MS", "1200")
+        .env(
+            "ARC_TEST_GATE_WORK",
+            crate::gate_work::readings(Some(1000), 5000),
+        )
+        .args(["verify", "--all"])
+        .output()
+        .unwrap();
+    assert_eq!(hard_out.status.code(), Some(1));
+    let hard_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&hard_out.stdout),
+        String::from_utf8_lossy(&hard_out.stderr)
+    );
+    assert!(
+        hard_text.contains("budget mode hard"),
+        "expected hard-mode refusal message: {hard_text}"
+    );
+    hard_repo
+        .arc(&hard_wt)
+        .args(["review", "--verdict", "approved"])
+        .assert()
+        .success();
+    hard_repo
+        .arc(&hard_repo.root)
+        .args(["integrate", &hard_id])
+        .assert()
+        .code(5);
+    assert_eq!(hard_repo.head(&hard_repo.root), before_hard);
+}

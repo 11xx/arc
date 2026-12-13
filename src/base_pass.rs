@@ -545,7 +545,13 @@ pub fn select(
         entry.execution.timing.concurrent_batch.as_ref(),
     ) || entry.identity != gates::declaration_identity(gate)
         || crate::gate_budget::was_advisory_overrun(&entry.execution.timing)
-        || !gate.budget_judgement(&entry.execution.timing).accepted()
+        || !gate
+            .destination_budget_decision(
+                crate::gate_budget::ExecutionOutcome::completed_pass(),
+                crate::gate_budget::BudgetSurface::Integration,
+                &entry.execution.timing,
+            )
+            .accepted()
     {
         return None;
     }

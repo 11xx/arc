@@ -869,3 +869,134 @@ fn a_direct_verification_target_revision_survives_gc_and_imports_cleanly() {
         "receiver import must retain target_revision against git gc"
     );
 }
+
+/// Claim: reusing an advisory overrun receipt counts as one execution and
+/// re-evaluates the current destination mode on every use (refusing when the
+/// destination switches to `legacy` or `hard`), and D7 negative controls ensure
+/// an advisory overrun never seeds a work reference, base pass, or budget raise.
+#[test]
+fn reuse_counts_once_reevaluates_destination_mode_and_preserves_d7_guards() {
+    let repo = Repo::new();
+    let cmd = command(&repo, "unit", "true");
+    declare(
+        &repo,
+        &[(
+            "unit",
+            format!("{cmd}\nbudget = '10s'\nbudget_mode = 'advisory'"),
+        )],
+    );
+    let (id, wt, _) = change_with_patchset(&repo, "adv-reuse");
+    repo.arc(&wt)
+        .env("ARC_TEST_COMMAND_RUN_MS", "12000")
+        .env(
+            "ARC_TEST_GATE_WORK",
+            crate::gate_work::readings(Some(1000), 100),
+        )
+        .args(["verify", "--all"])
+        .assert()
+        .success();
+    assert_eq!(runs(&repo, "unit"), 1);
+
+    // Reusing on the same tree runs nothing and counts as 1 execution observation.
+    repo.arc(&wt)
+        .args(["verify", "--all"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains(
+            "warning: gate unit: accepted over advisory budget",
+        ));
+    assert_eq!(runs(&repo, "unit"), 1);
+    let report = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    assert_eq!(report["overruns"]["groups"][0]["distinct_executions"], 1);
+
+    // D7: an advisory overrun NEVER earns a budget raise!
+    repo.arc(&wt)
+        .args([
+            "gates",
+            "raise",
+            "unit",
+            "--to",
+            "15s",
+            "--reason",
+            "attempt raise from advisory overrun",
+        ])
+        .assert()
+        .failure();
+
+    // Switching destination mode advisory -> legacy refuses the reused slow receipt!
+    declare(
+        &repo,
+        &[(
+            "unit",
+            format!("{cmd}\nbudget = '10s'\nbudget_mode = 'legacy'"),
+        )],
+    );
+    let before = repo.head(&repo.root);
+    repo.arc(&wt).args(["verify", "--all"]).assert().code(1);
+    assert_eq!(
+        runs(&repo, "unit"),
+        1,
+        "reuse must re-evaluate without rerunning"
+    );
+    assert!(!gate_green(&repo, &wt, &id, "unit"));
+    repo.arc(&wt)
+        .args(["review", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &id])
+        .assert()
+        .code(5);
+    assert_eq!(repo.head(&repo.root), before);
+
+    // Switching to hard also refuses the reused slow receipt!
+    declare(
+        &repo,
+        &[(
+            "unit",
+            format!("{cmd}\nbudget = '10s'\nbudget_mode = 'hard'"),
+        )],
+    );
+    repo.arc(&wt).args(["verify", "--all"]).assert().code(1);
+    assert!(!gate_green(&repo, &wt, &id, "unit"));
+
+    // Switching back to advisory accepts the same receipt without rewriting history and integrates!
+    declare(
+        &repo,
+        &[(
+            "unit",
+            format!("{cmd}\nbudget = '10s'\nbudget_mode = 'advisory'"),
+        )],
+    );
+    assert!(gate_green(&repo, &wt, &id, "unit"));
+    repo.arc(&repo.root)
+        .args(["integrate", &id])
+        .assert()
+        .success();
+
+    // D7 negative control: after integrating on an advisory overrun, a later change under
+    // legacy mode on a busy host CANNOT borrow a work reference from that advisory overrun!
+    declare(
+        &repo,
+        &[(
+            "unit",
+            format!("{cmd}\nbudget = '10s'\nbudget_mode = 'legacy'"),
+        )],
+    );
+    let (id2, wt2, _) = change_with_patchset(&repo, "no-work-ref");
+    repo.arc(&wt2)
+        .env("ARC_TEST_COMMAND_RUN_MS", "12000")
+        .env(
+            "ARC_TEST_GATE_WORK",
+            crate::gate_work::readings(Some(1000), 5000),
+        )
+        .args(["verify", "--all"])
+        .assert()
+        .code(1);
+    let show2 = json_stdout(repo.arc(&wt2).args(["show", &id2, "--json"]));
+    let v2 = show2["verifications"].as_array().unwrap().last().unwrap();
+    assert!(
+        v2["work_reference"].is_null(),
+        "advisory overrun must never seed a work reference: {v2}"
+    );
+}

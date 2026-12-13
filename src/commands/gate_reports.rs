@@ -54,6 +54,8 @@ pub(super) struct GateRow {
     budget_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     interface_budget_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_mode: Option<crate::gate_budget::BudgetMode>,
     budget_sources: Vec<crate::gate_budget::BudgetSource>,
     budget_share_percent: Option<f64>,
     budget_timing: Distribution,
@@ -62,6 +64,10 @@ pub(super) struct GateRow {
     last_excused: Option<OverRun>,
     suspended_runs: usize,
     last_suspended: Option<OverRun>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    advisory_overrun_runs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_advisory_overrun: Option<OverRun>,
     history: History,
     diagnosis: crate::gate_diagnostics::Diagnosis,
     checks: crate::gate_diagnostics::Checks,
@@ -211,6 +217,17 @@ fn collect_declarations(
     let mut observations: BTreeMap<String, crate::gate_diagnostics::Observations> = BTreeMap::new();
     let mut budget_samples: BTreeMap<String, Vec<BudgetSample>> = BTreeMap::new();
     let mut preparation_samples: BTreeMap<String, (Vec<u64>, usize)> = BTreeMap::new();
+    let current_overrun_declarations: BTreeMap<String, crate::gate_overruns::CurrentDeclaration> =
+        declared
+            .gates
+            .iter()
+            .map(|(name, gate)| {
+                (
+                    name.clone(),
+                    crate::gate_overruns::CurrentDeclaration::from_gate(gate),
+                )
+            })
+            .collect();
     let mut rows: BTreeMap<_, _> = declared
         .gates
         .into_iter()
@@ -249,6 +266,7 @@ fn collect_declarations(
                 },
                 budget_ms: gate.budget,
                 interface_budget_ms: gate.interface_budget,
+                budget_mode: gate.budget_mode,
                 budget_sources: gate.budget_sources,
                 budget_share_percent: None,
                 budget_timing: Distribution::default(),
@@ -257,6 +275,8 @@ fn collect_declarations(
                 last_excused: None,
                 suspended_runs: 0,
                 last_suspended: None,
+                advisory_overrun_runs: 0,
+                last_advisory_overrun: None,
                 history: History::default(),
                 diagnosis: Default::default(),
                 checks: Default::default(),
@@ -363,6 +383,11 @@ fn collect_declarations(
                             );
                             let accepted_over = if *result != VerifyResult::Pass {
                                 None
+                            } else if crate::gate_budget::was_advisory_overrun(timing) {
+                                Some((
+                                    &mut row.advisory_overrun_runs,
+                                    &mut row.last_advisory_overrun,
+                                ))
                             } else if crate::gate_work::was_excused(timing) {
                                 Some((&mut row.excused_runs, &mut row.last_excused))
                             } else if crate::gate_suspension::was_suspended(timing) {
@@ -483,7 +508,9 @@ fn collect_declarations(
         budget_declared,
         budget_warning,
         budget_suspensions,
-        overruns: overrun_collector.finish().report,
+        overruns: overrun_collector
+            .finish_with_current(&current_overrun_declarations)
+            .report,
         budget_rules,
         budget_errors,
         integration_budget_sum_ms,
@@ -509,6 +536,10 @@ pub fn gate_report(ctx: &Ctx, json: bool) -> Result<i32> {
         );
     }
     Ok(if report.failures.is_empty() { 0 } else { 16 })
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 fn ms(value: Option<u64>) -> String {
@@ -571,8 +602,12 @@ pub(super) fn render(report: &GateReport) {
         }
         let h = &gate.history;
         if let Some(budget) = gate.budget_ms {
+            let mode_suffix = gate
+                .budget_mode
+                .map(|mode| format!(" ({})", mode.as_str()))
+                .unwrap_or_default();
             println!(
-                "{} budget {}; median share {}; sources {}",
+                "{} budget {}{mode_suffix}; median share {}; sources {}",
                 gate.name,
                 crate::gate_budget::duration(budget),
                 gate.budget_share_percent.map_or_else(
@@ -584,6 +619,18 @@ pub(super) fn render(report: &GateReport) {
             if let Some(run) = &gate.last_over_budget {
                 println!(
                     "  last over-budget: {} {} ran {} on {}",
+                    run.change_id,
+                    run.event_id,
+                    ms(Some(run.run_ms)),
+                    run.hostname
+                );
+            }
+        }
+        if gate.advisory_overrun_runs > 0 {
+            println!("  advisory-overrun runs: {}", gate.advisory_overrun_runs);
+            if let Some(run) = &gate.last_advisory_overrun {
+                println!(
+                    "  last advisory-overrun: {} {} ran {} on {}",
                     run.change_id,
                     run.event_id,
                     ms(Some(run.run_ms)),
@@ -1116,7 +1163,9 @@ pub fn init_budgets(ctx: &Ctx, runs: u32, publication: bool) -> Result<i32> {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push_str(newline);
     }
-    text.push_str(&format!("[budget]{newline}total = \"{total}ms\"{newline}"));
+    text.push_str(&format!(
+        "[budget]{newline}mode = \"advisory\"{newline}total = \"{total}ms\"{newline}"
+    ));
     let _: gates::GatesFile = toml::from_str(&text)
         .context("invalid initialized gate declarations; no budgets written")?;
     anyhow::ensure!(
@@ -1181,8 +1230,16 @@ pub fn over_budgets(ctx: &Ctx, reference: Option<&str>, selected: Option<&str>) 
             if !status::matches_declaration(entry, gate) {
                 continue;
             }
-            let judgement = gate.budget_judgement(&entry.timing);
-            if judgement.verdict == crate::gate_budget::BudgetVerdict::OverBudget {
+            let judgement = gate.destination_budget_judgement(
+                crate::gate_budget::ExecutionOutcome::from_receipt(entry.result, entry.timed_out),
+                crate::gate_budget::BudgetSurface::Integration,
+                &entry.timing,
+            );
+            if matches!(
+                judgement.verdict,
+                crate::gate_budget::BudgetVerdict::OverBudget
+                    | crate::gate_budget::BudgetVerdict::AdvisoryOverrun
+            ) {
                 runs.push((
                     entry.created_at,
                     state.change_id.clone(),
@@ -1201,12 +1258,11 @@ pub fn over_budgets(ctx: &Ctx, reference: Option<&str>, selected: Option<&str>) 
     }
     runs.sort_by_key(|r| r.0);
     if let Some((_, change, gate, entry, judgement)) = runs.last() {
-        println!(
-            "{change}: gate {gate}: {}",
-            judgement
-                .reason(&entry.timing, &entry.hostname)
-                .unwrap_or_default()
-        );
+        let detail = judgement
+            .reason(&entry.timing, &entry.hostname)
+            .or_else(|| crate::gate_budget::acceptance_line(judgement))
+            .unwrap_or_default();
+        println!("{change}: gate {gate}: {detail}");
         println!(
             "evidence {}; output {:?}; declared budget history {:?}",
             entry.event_id, entry.output_artifact, judgement.sources

@@ -155,17 +155,30 @@ fn batch(
         let judgement = if item.landing.is_some() {
             item.timing.budget_at_run.clone()
         } else {
-            gate.map(|gate| Box::new(gate.budget_judgement(&item.timing)))
+            gate.map(|gate| {
+                Box::new(gate.destination_budget_judgement(
+                    verification_execution_outcome(
+                        item.probe.as_ref(),
+                        item.result,
+                        item.timed_out,
+                    ),
+                    crate::gate_budget::BudgetSurface::Integration,
+                    &item.timing,
+                ))
+            })
         };
         item.display_budget = judgement.clone();
+        let subject = format!("gate {}", item.gate.as_deref().unwrap_or("command"));
         if let Some(reason) = judgement
             .as_ref()
             .and_then(|budget| budget.reason(&item.timing, &item.hostname))
         {
-            println!(
-                "gate {}: {reason}",
-                item.gate.as_deref().unwrap_or("command")
-            );
+            println!("{subject}: {reason}");
+        } else if let Some(warning) = judgement
+            .as_deref()
+            .and_then(|budget| crate::gate_budget::advisory_overrun_warning(&subject, budget))
+        {
+            eprintln!("{warning}");
         }
         let declaration_ok = item.landing.is_some()
             || gate.is_some_and(|gate| {
@@ -173,6 +186,7 @@ fn batch(
             });
         passed += usize::from(
             item.result == VerifyResult::Pass
+                && !item.timed_out
                 && !dirty
                 && !moved
                 && accepted

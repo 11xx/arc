@@ -6847,4 +6847,121 @@ mod budget_format_tests {
             Some(BudgetAcceptanceBasis::AdvisoryOverrun)
         );
     }
+
+    #[test]
+    fn closed_cache_round_trips_gate_budget_authorizations_and_normalized_mode() {
+        use crate::gate_budget::{BudgetAcceptanceBasis, BudgetMode, BudgetSurface};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::for_tests(dir.path());
+        let change_id = "chg-cache-auth";
+        let repo_id = store.repository_id.clone();
+        let dir_ev = store.root.join("changes").join(change_id).join("events");
+        std::fs::create_dir_all(&dir_ev).unwrap();
+        let mut seq = 1_u32;
+        let mut write_ev = |payload: serde_json::Value| {
+            let id = format!("01ARZ3NDEKTSV4RRFFQ69G5F{seq:02}");
+            seq += 1;
+            let mut obj = serde_json::json!({
+                "schema_version": 17,
+                "event_id": id,
+                "repository_id": repo_id,
+                "change_id": change_id,
+                "actor": "tester",
+                "created_at": format!("2026-12-13T00:00:{seq:02}Z"),
+            });
+            for (k, v) in payload.as_object().unwrap() {
+                obj.as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+            std::fs::write(
+                dir_ev.join(format!("{id}.json")),
+                serde_json::to_vec(&obj).unwrap(),
+            )
+            .unwrap();
+        };
+        write_ev(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "cache-auth",
+            "title": "cache auth",
+            "profile": "local",
+            "branch": "arc/cache-auth",
+            "target_branch": "master",
+            "base": "a".repeat(40),
+            "blocked_by": [],
+            "tags": []
+        }));
+        write_ev(serde_json::json!({
+            "event_type": "change-integrated",
+            "integrated_commit": "a".repeat(40),
+            "source_patchset_id": "ps-1",
+            "source_head": "a".repeat(40),
+            "target_branch": "master",
+            "target_before": "a".repeat(40),
+            "authorization": {
+                "verdict_event_id": "v1",
+                "gate_evidence": { "unit": "ev1" },
+                "gate_budget_authorizations": {
+                    "unit": {
+                        "budget_mode": "advisory",
+                        "effective_mode": "advisory",
+                        "surface": "integration",
+                        "budget_mode_sources": [{ "mode": "advisory", "source": "target" }],
+                        "budget_acceptance_basis": "advisory-overrun",
+                        "effective_budget_ms": 10000,
+                        "run_ms": 12000,
+                        "excess_ms": 2000,
+                        "busy_host_explained": false
+                    }
+                },
+                "prerequisites": [],
+                "blocking_findings": [],
+                "holds": [],
+                "gates": {
+                    "unit": {
+                        "budget_ms": 10000,
+                        "budget_mode": "advisory",
+                        "budget_mode_sources": [{ "mode": "advisory", "source": "target" }],
+                        "command": "true",
+                        "declared_by": ["target"]
+                    }
+                },
+                "policy": {
+                    "forbid_self_approval": false,
+                    "require_declared_actor": false,
+                    "provenance_git_identity": "tester"
+                }
+            }
+        }));
+        let cold = store.state(change_id).unwrap();
+        let warm = store.state(change_id).unwrap();
+        let cold_auth = cold
+            .closure
+            .as_ref()
+            .unwrap()
+            .authorization
+            .as_ref()
+            .unwrap();
+        let warm_auth = warm
+            .closure
+            .as_ref()
+            .unwrap()
+            .authorization
+            .as_ref()
+            .unwrap();
+        assert_eq!(cold_auth, warm_auth);
+        let unit = &warm_auth.gate_budget_authorizations["unit"];
+        assert_eq!(unit.budget_mode, BudgetMode::Advisory);
+        assert_eq!(unit.effective_mode, BudgetMode::Advisory);
+        assert_eq!(unit.surface, BudgetSurface::Integration);
+        assert_eq!(
+            unit.budget_acceptance_basis,
+            BudgetAcceptanceBasis::AdvisoryOverrun
+        );
+        assert_eq!(unit.effective_budget_ms, Some(10_000));
+        assert_eq!(unit.run_ms, Some(12_000));
+        assert_eq!(unit.excess_ms, Some(2_000));
+        assert_eq!(
+            warm_auth.gates["unit"].budget_mode,
+            Some(BudgetMode::Advisory)
+        );
+    }
 }

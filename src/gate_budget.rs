@@ -33,7 +33,6 @@ pub enum BudgetMode {
     Hard,
 }
 
-#[allow(dead_code)]
 impl BudgetMode {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -61,6 +60,7 @@ impl BudgetMode {
 
     /// Resolve the strictest mode across multiple applicable declarations,
     /// such as members of a mixed landing.
+    #[cfg(test)]
     pub fn strictest_of(modes: impl IntoIterator<Item = Self>) -> Option<Self> {
         modes.into_iter().reduce(Self::strictest)
     }
@@ -76,15 +76,14 @@ impl BudgetMode {
 }
 
 /// Provenance naming which declaration contributed a budget mode.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BudgetModeSource {
     pub mode: BudgetMode,
     pub source: String,
 }
 
 /// The workflow surface judging a verification receipt's time budget.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BudgetSurface {
     /// Ordinary integration surfaces (verification, reuse, status, queue,
@@ -96,7 +95,6 @@ pub enum BudgetSurface {
 }
 
 /// Raw execution correctness and completion status, independent of time target.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionOutcome {
     pub result: crate::model::VerifyResult,
@@ -104,7 +102,6 @@ pub struct ExecutionOutcome {
     pub interrupted: bool,
 }
 
-#[allow(dead_code)]
 impl ExecutionOutcome {
     pub fn completed_pass() -> Self {
         Self {
@@ -161,7 +158,6 @@ pub enum BudgetAcceptanceBasis {
     RefusedNotPassed,
 }
 
-#[allow(dead_code)]
 impl BudgetAcceptanceBasis {
     pub fn accepted(self) -> bool {
         matches!(
@@ -176,6 +172,7 @@ impl BudgetAcceptanceBasis {
 
     /// No budget, or a completed pass within budget: the only receipts that may
     /// seed work references, base passes, or targets.
+    #[cfg(test)]
     pub fn fits(self) -> bool {
         matches!(self, Self::Unbudgeted | Self::WithinBudget)
     }
@@ -199,7 +196,6 @@ impl BudgetAcceptanceBasis {
 }
 
 /// Destination policy inputs for judging a verification receipt's time budget.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DestinationBudgetPolicy<'a> {
     pub budget_ms: Option<u64>,
@@ -213,7 +209,6 @@ pub struct DestinationBudgetPolicy<'a> {
 /// Canonical destination decision separating raw outcome, fit (`run_ms <=
 /// budget_ms`), execution timeout/interruption, busy-host/suspension, and
 /// destination budget mode.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DestinationBudgetDecision {
     pub raw_passed: bool,
@@ -239,16 +234,17 @@ pub struct DestinationBudgetDecision {
     pub raise_budget_max_ms: Option<u64>,
 }
 
-#[allow(dead_code)]
 impl DestinationBudgetDecision {
     pub fn accepted(&self) -> bool {
         self.basis.accepted()
     }
 
+    #[cfg(test)]
     pub fn fits(&self) -> bool {
         self.basis.fits()
     }
 
+    #[cfg(test)]
     pub fn is_advisory_overrun(&self) -> bool {
         self.basis.is_advisory_overrun()
     }
@@ -294,7 +290,6 @@ impl DestinationBudgetDecision {
 /// Canonical destination decision function evaluating raw outcome, time target
 /// fit, execution timeout/interruption, busy-host/suspension, surface
 /// strictness, and effective budget mode.
-#[allow(dead_code)]
 pub fn decide_destination(
     outcome: ExecutionOutcome,
     policy: &DestinationBudgetPolicy<'_>,
@@ -404,12 +399,37 @@ pub fn payload_uses_budget_mode(payload: &crate::model::Payload) -> bool {
                 .as_ref()
                 .is_some_and(|judgement| judgement.uses_budget_mode())
     };
+    let basis_uses = |basis: &crate::model::AuthorizationBasis| {
+        basis
+            .gate_budget_authorizations
+            .values()
+            .any(crate::model::GateBudgetAuthorization::uses_budget_mode_format)
+            || basis
+                .gates
+                .values()
+                .any(|gate| gate.budget_mode.is_some_and(|mode| !mode.is_legacy()))
+    };
     match payload {
         Payload::VerificationRecorded { timing, .. }
         | Payload::CandidateVerified { timing, .. } => uses(timing),
         Payload::PublicationVerified { gates, .. } => {
             gates.values().any(|receipt| uses(&receipt.timing))
         }
+        Payload::ChangeIntegrated {
+            authorization: Some(basis),
+            ..
+        }
+        | Payload::ChangeProvisionallyIntegrated {
+            authorization: basis,
+            ..
+        }
+        | Payload::ReadyToSend {
+            authorization: basis,
+            ..
+        } => basis_uses(basis),
+        Payload::LandingCompleted { members, .. } => members
+            .iter()
+            .any(|member| basis_uses(&member.authorization)),
         _ => false,
     }
 }
@@ -574,18 +594,15 @@ impl Gate {
 
     /// Effective budget mode for `surface`: publication always strips advisory
     /// acceptance while preserving `Hard`.
-    #[allow(dead_code)]
     pub fn effective_budget_mode_for(&self, surface: BudgetSurface) -> BudgetMode {
         self.effective_budget_mode().effective_for_surface(surface)
     }
 
-    #[allow(dead_code)]
     pub fn effective_budget_mode_sources(&self) -> &[BudgetModeSource] {
         &self.budget_mode_sources
     }
 
     /// Canonical destination budget decision for this gate on `surface`.
-    #[allow(dead_code)]
     pub fn destination_budget_decision(
         &self,
         outcome: ExecutionOutcome,
@@ -600,13 +617,24 @@ impl Gate {
                 mode: self.effective_budget_mode(),
                 mode_sources: self.effective_budget_mode_sources(),
                 surface,
-                suspension: self.budget_suspension.as_deref(),
+                suspension: crate::gate_suspension::current(self.budget_suspension.as_deref()),
             },
             timing,
         );
         decision.raise_allowance_ms = self.raise_allowance_ms;
         decision.raise_budget_max_ms = self.raise_budget_max_ms;
         decision
+    }
+
+    /// Project the canonical destination budget decision onto a `BudgetJudgement`.
+    pub fn destination_budget_judgement(
+        &self,
+        outcome: ExecutionOutcome,
+        surface: BudgetSurface,
+        timing: &crate::verification_timing::VerificationTiming,
+    ) -> BudgetJudgement {
+        self.destination_budget_decision(outcome, surface, timing)
+            .to_judgement()
     }
 
     pub fn absorb_budget(&mut self, other: &Gate) {
@@ -666,6 +694,9 @@ impl Gate {
         Declared {
             budget_ms: self.effective_budget(),
             sources: self.effective_budget_sources().to_vec(),
+            mode: self.effective_budget_mode(),
+            mode_sources: self.effective_budget_mode_sources().to_vec(),
+            surface: BudgetSurface::Integration,
             suspension: self.budget_suspension.clone(),
         }
     }
@@ -934,25 +965,44 @@ pub enum BudgetVerdict {
     Unmeasured,
 }
 
-/// The budget, its provenance and any covering suspension, taken before a run.
+/// The budget, its provenance, mode, surface and any covering suspension, taken before a run.
 #[derive(Debug, Clone)]
 pub struct Declared {
     pub budget_ms: Option<u64>,
     pub sources: Vec<BudgetSource>,
+    pub mode: BudgetMode,
+    pub mode_sources: Vec<BudgetModeSource>,
+    pub surface: BudgetSurface,
     pub suspension: Option<std::sync::Arc<Suspension>>,
 }
 
 impl Declared {
+    pub fn decide(
+        &self,
+        outcome: ExecutionOutcome,
+        timing: &crate::verification_timing::VerificationTiming,
+    ) -> DestinationBudgetDecision {
+        decide_destination(
+            outcome,
+            &DestinationBudgetPolicy {
+                budget_ms: self.budget_ms,
+                budget_sources: &self.sources,
+                mode: self.mode,
+                mode_sources: &self.mode_sources,
+                surface: self.surface,
+                suspension: crate::gate_suspension::current(self.suspension.as_deref()),
+            },
+            timing,
+        )
+    }
+
+    #[cfg(test)]
     pub fn judge(
         &self,
         timing: &crate::verification_timing::VerificationTiming,
     ) -> BudgetJudgement {
-        judge(
-            self.budget_ms,
-            &self.sources,
-            crate::gate_suspension::current(self.suspension.as_deref()),
-            timing,
-        )
+        self.decide(ExecutionOutcome::completed_pass(), timing)
+            .to_judgement()
     }
 }
 
@@ -1043,10 +1093,17 @@ impl BudgetJudgement {
     /// No budget, or a command time inside it: the only runs later work may
     /// be measured against or inherit.
     pub fn fits(&self) -> bool {
-        matches!(
-            self.verdict,
-            BudgetVerdict::Undeclared | BudgetVerdict::WithinBudget
-        )
+        self.budget_acceptance_basis != Some(BudgetAcceptanceBasis::RefusedNotPassed)
+            && matches!(
+                self.verdict,
+                BudgetVerdict::Undeclared | BudgetVerdict::WithinBudget
+            )
+    }
+
+    pub fn reaches_double_target(&self) -> bool {
+        self.run_ms
+            .zip(self.budget_ms)
+            .is_some_and(|(run, budget)| budget > 0 && u128::from(run) >= u128::from(budget) * 2)
     }
 
     pub fn reason(
@@ -1054,7 +1111,9 @@ impl BudgetJudgement {
         timing: &crate::verification_timing::VerificationTiming,
         host: &str,
     ) -> Option<String> {
-        if self.accepted() {
+        if self.accepted()
+            || self.budget_acceptance_basis == Some(BudgetAcceptanceBasis::RefusedNotPassed)
+        {
             return None;
         }
         let budget = duration(self.budget_ms.expect("declared budget"));
@@ -1067,6 +1126,11 @@ impl BudgetJudgement {
             None => format!("unmeasured: run_ms is missing for budget {budget}"),
         };
         let mut reason = format!("{reason}; budget source {}; host {host}; load {:?}; cores {:?}; CPU user {:?}ms system {:?}ms; excluded wait {:?}ms preparation {:?}ms", sources(&self.sources), timing.load_average, timing.core_count, timing.cpu_user_ms, timing.cpu_system_ms, timing.wait_ms, timing.prepare_ms);
+        if self.budget_mode == Some(BudgetMode::Hard) {
+            reason.push_str(
+                "; budget mode hard (hard performance limit; busy-host excuses and suspensions do not apply)",
+            );
+        }
         if timing
             .load_average
             .zip(timing.core_count)
@@ -1086,6 +1150,22 @@ impl BudgetJudgement {
         }
         Some(reason)
     }
+}
+
+/// Immediate visibility warning for a completed slow pass accepted under
+/// advisory budget mode, highlighting single runs that reach at least twice
+/// the declared target.
+pub fn advisory_overrun_warning(subject: &str, judgement: &BudgetJudgement) -> Option<String> {
+    if judgement.verdict != BudgetVerdict::AdvisoryOverrun {
+        return None;
+    }
+    let line = acceptance_line(judgement)?;
+    let prefix = if judgement.reaches_double_target() {
+        "warning (priority: >=2x target)"
+    } else {
+        "warning"
+    };
+    Some(format!("{prefix}: {subject}: {line}"))
 }
 
 /// Why an over-budget pass was accepted: the advisory mode, suspension, or busy host.
@@ -1220,6 +1300,9 @@ mod tests {
         let declared = |until| Declared {
             budget_ms: Some(1000),
             sources: Vec::new(),
+            mode: BudgetMode::Legacy,
+            mode_sources: Vec::new(),
+            surface: BudgetSurface::Integration,
             suspension: Some(std::sync::Arc::new(Suspension {
                 event_id: "01".into(),
                 actor: "operator".into(),

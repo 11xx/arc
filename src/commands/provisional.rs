@@ -205,6 +205,8 @@ fn select(
     }))
 }
 
+type GateBudgetAuthorizations = BTreeMap<String, crate::model::GateBudgetAuthorization>;
+
 fn report(
     ctx: &Ctx,
     store: &Store,
@@ -214,6 +216,7 @@ fn report(
     StatusReport,
     integration::Declarations,
     Vec<ProvisionalPrerequisite>,
+    Option<GateBudgetAuthorizations>,
 )> {
     gitio::forget_mutable_answers();
     let mut declarations = ctx.declarations(state)?;
@@ -287,8 +290,14 @@ fn report(
     report.select_mode(Mode::Provisional, None);
     report.provisional_prerequisites = provisional.clone();
     report.provisional_staging_destination = Some(selection.branch.clone());
+    let gate_budget_authorizations = super::gatekeeping::collect_gate_budget_authorizations(
+        &declarations.gates,
+        &state.profile,
+        &report.gates,
+    )
+    .ok();
     let normalized = super::gatekeeping::normalized_declarations(declarations, state);
-    Ok((report, normalized, provisional))
+    Ok((report, normalized, provisional, gate_budget_authorizations))
 }
 
 fn basis(
@@ -298,6 +307,7 @@ fn basis(
     report: &StatusReport,
     declarations: integration::Declarations,
     provisional: Vec<ProvisionalPrerequisite>,
+    gate_budget_authorizations: Option<BTreeMap<String, crate::model::GateBudgetAuthorization>>,
 ) -> Result<AuthorizationBasis> {
     let patchset = state.latest_patchset().context("no patchset recorded")?;
     let approval = integration::approval(state, report, &patchset.id);
@@ -380,6 +390,7 @@ fn basis(
                 ))
             })
             .collect::<Result<_>>()?,
+        gate_budget_authorizations: gate_budget_authorizations.unwrap_or_default(),
         prerequisites,
         provisional_prerequisites: provisional,
         blocking_findings: report.open_blocking_findings.clone(),
@@ -410,7 +421,8 @@ fn plan(
             &state.target_branch,
         )?;
     }
-    let (report, declarations, provisional) = report(ctx, store, state, selection)?;
+    let (report, declarations, provisional, gate_budget_authorizations) =
+        report(ctx, store, state, selection)?;
     let authorization = basis(
         ctx,
         store,
@@ -418,9 +430,10 @@ fn plan(
         &report,
         declarations.clone(),
         provisional,
+        gate_budget_authorizations,
     );
     gitio::forget_mutable_answers();
-    let (confirmation, confirmed_declarations, provisional) =
+    let (confirmation, confirmed_declarations, provisional, confirmed_gate_budget_authorizations) =
         self::report(ctx, store, state, selection)?;
     let confirmed = basis(
         ctx,
@@ -429,6 +442,7 @@ fn plan(
         &confirmation,
         confirmed_declarations,
         provisional,
+        confirmed_gate_budget_authorizations,
     );
     let patchset = state.latest_patchset();
     let mut completed_provisional = None;
@@ -1256,7 +1270,7 @@ pub fn check_provisional(
     let selection = select(ctx, &store, &state, into.as_deref(), None, None)?;
     let (code, report, refusal) = match selection {
         Ok(selection) => {
-            let (report, _, _) = report(ctx, &store, &state, &selection)?;
+            let (report, _, _, _) = report(ctx, &store, &state, &selection)?;
             (status::check_exit_code(&report), Some(report), None)
         }
         Err((code, refusal)) => (code, None, Some(refusal)),

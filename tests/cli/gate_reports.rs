@@ -637,7 +637,7 @@ fn initialization_preserves_the_authored_declaration() {
                 &format!("command='true' # fast{newline}"),
                 &format!("command='true' # fast{newline}budget = \"1100ms\"{newline}"),
             )
-            + &format!("[budget]{newline}total = \"1100ms\"{newline}");
+            + &format!("[budget]{newline}mode = \"advisory\"{newline}total = \"1100ms\"{newline}");
         assert_eq!(written, expected, "init rewrote authored bytes");
         assert!(text.contains("budget total: 1.1s"), "{text}");
         assert!(!repo.root.join(".git/arc/config.json").exists());
@@ -738,7 +738,7 @@ fn initialization_preserves_inline_and_dotted_layouts() {
         let end = if expected.ends_with('\n') { "" } else { "\n" };
         assert_eq!(
             written,
-            format!("{expected}{end}[budget]\ntotal = \"1100ms\"\n"),
+            format!("{expected}{end}[budget]\nmode = \"advisory\"\ntotal = \"1100ms\"\n"),
             "insertion {insertion:?}"
         );
     }
@@ -2767,4 +2767,119 @@ fn overrun_observations_group_deduplicate_reconstruct_landings_and_preserve_stri
     assert_eq!(overruns["join_gaps"]["legacy_closed_integrations"], 1);
     assert!(text.contains("overruns:"), "{text}");
     assert!(text.contains("join gaps: 1 legacy-closed"), "{text}");
+}
+
+/// Claim: `arc gates` and `arc workspace gates` derive and render the D4–D6
+/// active performance item lifecycle (opening on 1st advisory landing,
+/// escalating priority on `>=3/10` unexplained or `>=2x` target without
+/// blocking, recovering after 5 successive within-target distinct landed trees,
+/// and reopening while preserving history) with zero journal writes and zero
+/// review-debt changes.
+#[test]
+fn gates_and_workspace_gates_project_performance_items_priority_recovery_and_reopening() {
+    let repo = Repo::new();
+    repo.redeclare_gates(
+        "[gates.unit]\ncommand = 'true'\nbudget = '10s'\nbudget_mode = 'advisory'\n",
+    );
+    let land_one = |slug: &str, run_ms: u64| {
+        let (id, wt, _) = change_with_patchset(&repo, slug);
+        let out = repo
+            .arc(&wt)
+            .env("ARC_TEST_COMMAND_RUN_MS", run_ms.to_string())
+            .args(["verify", "--all"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "verify {slug} ({run_ms}ms) failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        repo.arc(&wt)
+            .args(["review", "--verdict", "approved"])
+            .assert()
+            .success();
+        repo.arc(&repo.root)
+            .args(["integrate", &id])
+            .assert()
+            .success();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    // 3 unexplained advisory overrun landings -> opens on 1st, escalates priority on 3rd, never blocks!
+    let w1 = land_one("adv-1", 12_000);
+    assert!(w1.contains("warning: gate unit: accepted over advisory budget"));
+    land_one("adv-2", 12_500);
+    land_one("adv-3", 13_000);
+    let r_pri = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    let p_items = r_pri["overruns"]["performance_items"].as_array().unwrap();
+    assert_eq!(p_items.len(), 1, "{r_pri}");
+    assert_eq!(p_items[0]["state"], "active");
+    assert_eq!(p_items[0]["priority"], true);
+    assert_eq!(
+        p_items[0]["priority_reasons"],
+        json!(["recurring-unexplained"])
+    );
+    assert_eq!(p_items[0]["recent_unexplained_advisory_trees"], 3);
+
+    // 5 successive within-target distinct landed trees -> recovers!
+    for i in 1..=5 {
+        land_one(&format!("ok-{i}"), 8_000);
+    }
+    let r_rec = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    let rec_item = &r_rec["overruns"]["performance_items"][0];
+    assert_eq!(rec_item["state"], "recovered", "{rec_item}");
+    assert_eq!(rec_item["priority"], false);
+    assert_eq!(rec_item["consecutive_within_target_trees"], 5);
+
+    // Reopen with a >=2x target (21s vs 10s) run -> immediate priority warning + reopened!
+    let w_reopen = land_one("reopen-2x", 21_000);
+    assert!(
+        w_reopen.contains("warning (priority: >=2x target): gate unit"),
+        "expected >=2x warning, got: {w_reopen}"
+    );
+    let r_reopen = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    let text = stdout(repo.arc(&repo.root).arg("gates"));
+    let item = &r_reopen["overruns"]["performance_items"][0];
+    assert_eq!(item["state"], "active", "{item}");
+    assert_eq!(item["reopened_count"], 1);
+    assert_eq!(item["priority"], true);
+    assert!(
+        item["priority_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "double-target-run"),
+        "{item}"
+    );
+    assert_eq!(item["lifetime_advisory_overrun_trees"], 4);
+    assert_eq!(item["peak_excess_ms"], 11_000);
+    assert!(
+        text.contains("performance items: 1 active (1 priority), 0 recovered"),
+        "{text}"
+    );
+    assert!(text.contains("[PRIORITY:"), "{text}");
+
+    // Workspace projection surfaces compact performance items too!
+    let ws = json_stdout(
+        repo.arc(&repo.root)
+            .args(["workspace", "gates", "--here", "--json"]),
+    );
+    assert_eq!(ws["schema"], "arc-workspace-gates/1");
+    assert_eq!(ws["performance_items"].as_array().unwrap().len(), 1, "{ws}");
+    assert_eq!(ws["performance_items"][0]["state"], "active");
+    assert_eq!(ws["performance_items"][0]["priority"], true);
+    let ws_text = stdout(repo.arc(&repo.root).args(["workspace", "gates", "--here"]));
+    assert!(
+        ws_text.contains("workspace performance items: 1 active (1 priority), 0 recovered"),
+        "{ws_text}"
+    );
+
+    // Zero review debt created by advisory overruns (D4).
+    let catchup = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    assert_eq!(
+        catchup["outstanding_debt"].as_array().map_or(0, Vec::len),
+        0,
+        "advisory overruns must never create review debt: {catchup}"
+    );
 }

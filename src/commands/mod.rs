@@ -935,6 +935,9 @@ impl Ctx {
         created_at: chrono::DateTime<chrono::Utc>,
         payload: Payload,
     ) -> Result<crate::store::LocalEvent> {
+        if crate::gate_budget::payload_uses_budget_mode(&payload) {
+            store.adopt_budget_modes()?;
+        }
         if crate::gate_budget::budgeted_payload(&payload) {
             store.adopt_budgets()?;
         }

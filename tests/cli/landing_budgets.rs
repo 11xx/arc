@@ -553,3 +553,174 @@ fn landing_budgets_missing_receipt_composed() {
     }
     missing_budget_receipt(true, "fresh", true);
 }
+
+/// Claim: mixed-policy members in a landing resolve strictest-wins
+/// (`Hard > Legacy > Advisory`), so when one member tightens a shared advisory
+/// gate to `hard` or `legacy`, an over-budget pass is refused and the
+/// destination stays unchanged with nothing closed (D2).
+#[test]
+fn mixed_policy_members_resolve_strictest_wins_and_keep_destination_unchanged() {
+    for (composed, stricter_mode) in [(false, "hard"), (true, "hard"), (false, "legacy")] {
+        let repo = Repo::new();
+        repo.redeclare_gates(
+            "[gates.unit]\ncommand = 'true'\nbudget = '10s'\nbudget_mode = 'advisory'\n",
+        );
+        let (lower, _, lower_head) = reviewed(&repo, "lower", None, false);
+        let (upper, upper_wt, _) = reviewed(
+            &repo,
+            "upper",
+            (!composed).then_some(lower_head.as_str()),
+            false,
+        );
+        // Upper member tightens unit to `hard` or `legacy` in its own `.arc/gates.toml`.
+        repo.commit(
+            &upper_wt,
+            ".arc/gates.toml",
+            &format!(
+                "[gates.unit]\ncommand = 'true'\nbudget = '10s'\nbudget_mode = '{stricter_mode}'\n"
+            ),
+            "test: tighten member budget mode",
+        );
+        snapshot_and_approve(&repo, &upper_wt);
+
+        let before = repo.head(&repo.root);
+        let out = land(&repo, &lower, &upper)
+            .env("ARC_TEST_COMMAND_RUN_MS", "12000")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(5),
+            "mixed-policy landing must refuse slow pass (composed={composed}, mode={stricter_mode}): {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_unmoved(&repo, &before, &[&lower, &upper]);
+    }
+}
+
+/// Claim: an advisory-overrun multi-member landing interrupted at `authorized`
+/// (before ref move) abandons cleanly with zero performance items, and one
+/// interrupted at `applied` (after ref move, before ledger completion) recovers
+/// cleanly on repeated `arc land --recover` with zero duplicate landing events,
+/// zero duplicate execution observations, and exact persisted
+/// `gate_budget_authorizations` (D3, D4).
+#[test]
+fn advisory_overrun_landing_crash_recovery_produces_zero_duplicates() {
+    // 1. Interrupted before ref move (`authorized`): recover abandons with zero performance items.
+    let abandoned_repo = Repo::new();
+    abandoned_repo.redeclare_gates(
+        "[gates.unit]\ncommand = 'true'\nbudget = '10s'\nbudget_mode = 'advisory'\n",
+    );
+    let [(a_low, _, _), (a_up, _, _)] = pair(&abandoned_repo, false, false);
+    let before = abandoned_repo.head(&abandoned_repo.root);
+    let crashed = abandoned_repo
+        .arc(&abandoned_repo.root)
+        .env("ARC_TEST_COMMAND_RUN_MS", "12000")
+        .env("ARC_TEST_LANDING_CRASH", "authorized")
+        .args(["land", &a_low, &a_up])
+        .output()
+        .unwrap();
+    assert_eq!(crashed.status.code(), Some(86));
+    let attempt = fs::read_dir(abandoned_repo.root.join(".git/arc/landing-intents"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .find_map(|e| {
+            e.path()
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+        .expect("saved landing intent");
+    abandoned_repo
+        .arc(&abandoned_repo.root)
+        .args(["land", "--recover", &attempt])
+        .assert()
+        .success();
+    assert_unmoved(&abandoned_repo, &before, &[&a_low, &a_up]);
+    let abandoned_gates = json_stdout(
+        abandoned_repo
+            .arc(&abandoned_repo.root)
+            .args(["gates", "--json"]),
+    );
+    assert!(
+        abandoned_gates["overruns"]["performance_items"]
+            .as_array()
+            .is_none_or(|items| items.is_empty()),
+        "abandoned landing must not open performance item: {abandoned_gates}"
+    );
+
+    // 2. Interrupted after ref move (`applied`): double recover completes exactly once with zero duplicates.
+    let repo = Repo::new();
+    repo.redeclare_gates(
+        "[gates.unit]\ncommand = 'true'\nbudget = '10s'\nbudget_mode = 'advisory'\n",
+    );
+    let [(lower, _, _), (upper, _, _)] = pair(&repo, false, false);
+
+    let crashed = repo
+        .arc(&repo.root)
+        .env("ARC_TEST_COMMAND_RUN_MS", "12000")
+        .env("ARC_TEST_LANDING_CRASH", "applied")
+        .args(["land", &lower, &upper])
+        .output()
+        .unwrap();
+    assert_eq!(
+        crashed.status.code(),
+        Some(86),
+        "expected crash exit 86: {}{}",
+        String::from_utf8_lossy(&crashed.stdout),
+        String::from_utf8_lossy(&crashed.stderr)
+    );
+    let intents_dir = repo.root.join(".git/arc/landing-intents");
+    let attempt = fs::read_dir(&intents_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .find_map(|e| {
+            e.path()
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+        .expect("saved landing intent");
+
+    // Recover twice: second invocation must be a clean no-op with zero duplicates.
+    repo.arc(&repo.root)
+        .args(["land", "--recover", &attempt])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["land", "--recover", &attempt])
+        .assert()
+        .success();
+
+    let completed: Vec<serde_json::Value> =
+        fs::read_dir(repo.root.join(".git/arc/repository/events"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+            .map(|e| {
+                serde_json::from_slice::<serde_json::Value>(&fs::read(e.path()).unwrap()).unwrap()
+            })
+            .filter(|v| v["event_type"] == "landing-completed")
+            .collect();
+    assert_eq!(completed.len(), 1, "expected exactly 1 landing-completed");
+    let members = completed[0]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    for member in members {
+        let gba = &member["authorization"]["gate_budget_authorizations"]["unit"];
+        assert_eq!(gba["budget_acceptance_basis"], "advisory-overrun", "{gba}");
+        assert_eq!(gba["effective_mode"], "advisory", "{gba}");
+    }
+
+    let report = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    let overruns = &report["overruns"];
+    assert_eq!(overruns["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(overruns["groups"][0]["distinct_executions"], 1);
+    assert_eq!(overruns["groups"][0]["distinct_landed_trees"], 1);
+    let items = overruns["performance_items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["state"], "active");
+    assert_eq!(items[0]["lifetime_advisory_landings"], 1);
+    assert_eq!(items[0]["lifetime_advisory_overrun_trees"], 1);
+    assert_eq!(items[0]["affected_changes"].as_array().unwrap().len(), 2);
+}

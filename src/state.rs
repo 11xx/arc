@@ -10213,4 +10213,115 @@ mod tests {
         assert_eq!(imp.declared.as_ref().unwrap().rank, DebtImportance::Low);
         assert_eq!(imp.danger.as_ref().unwrap().rule, DangerRule::Escalated);
     }
+
+    /// Claim: `AuthorizationBasis.gate_budget_authorizations` and
+    /// `NormalizedGate.budget_mode` survive reduction and `CachedChangeState`
+    /// serialization without loss.
+    #[test]
+    fn closed_cache_codec_preserves_gate_budget_authorizations() {
+        use crate::gate_budget::{
+            BudgetAcceptanceBasis, BudgetMode, BudgetModeSource, BudgetSurface,
+        };
+        use crate::model::GateBudgetAuthorization;
+
+        let auth: AuthorizationBasis = serde_json::from_value(serde_json::json!({
+            "verdict_event_id": "v-1",
+            "gate_evidence": { "unit": "ev-1" },
+            "gate_budget_authorizations": {
+                "unit": {
+                    "budget_mode": "advisory",
+                    "effective_mode": "advisory",
+                    "surface": "integration",
+                    "budget_mode_sources": [{ "mode": "advisory", "source": "target" }],
+                    "budget_acceptance_basis": "advisory-overrun",
+                    "effective_budget_ms": 10000,
+                    "run_ms": 12000,
+                    "excess_ms": 2000,
+                    "busy_host_explained": false
+                }
+            },
+            "prerequisites": [],
+            "blocking_findings": [],
+            "holds": [],
+            "gates": {
+                "unit": {
+                    "budget_ms": 10000,
+                    "budget_mode": "advisory",
+                    "budget_mode_sources": [{ "mode": "advisory", "source": "target" }],
+                    "command": "true",
+                    "declared_by": ["target"]
+                }
+            },
+            "policy": {
+                "forbid_self_approval": false,
+                "require_declared_actor": false,
+                "provenance_git_identity": "tester"
+            }
+        }))
+        .unwrap();
+        let events = vec![
+            ev(
+                "01",
+                serde_json::from_value(serde_json::json!({
+                    "event_type": "change-opened",
+                    "slug": "adv-cache",
+                    "title": "adv cache",
+                    "profile": "local",
+                    "target_branch": "master",
+                    "branch": "arc/adv-cache",
+                    "base": "a".repeat(40),
+                    "blocked_by": [],
+                    "tags": []
+                }))
+                .unwrap(),
+            ),
+            ev(
+                "02",
+                Payload::ChangeIntegrated {
+                    authority_grant_event_id: None,
+                    provisional_resolutions: Vec::new(),
+                    integrated_commit: "b".repeat(40),
+                    source_patchset_id: "ps-1".into(),
+                    source_head: "b".repeat(40),
+                    target_branch: "master".into(),
+                    target_before: "a".repeat(40),
+                    authorization: Some(auth.clone()),
+                    already_contained: false,
+                    shape: None,
+                    started_at: None,
+                    landing: None,
+                },
+            ),
+        ];
+        let reduced = reduce(&events).unwrap();
+        let cached = CachedChangeState::from_state(&reduced).unwrap();
+        let bytes = serde_json::to_vec(&cached).unwrap();
+        let decoded: CachedChangeState = serde_json::from_slice(&bytes).unwrap();
+        let restored = decoded.into_state().unwrap();
+        let restored_auth = restored
+            .closure
+            .as_ref()
+            .unwrap()
+            .authorization
+            .as_ref()
+            .unwrap();
+        assert_eq!(restored_auth, &auth);
+        assert_eq!(
+            restored_auth.gate_budget_authorizations["unit"],
+            GateBudgetAuthorization {
+                budget_mode: BudgetMode::Advisory,
+                effective_mode: BudgetMode::Advisory,
+                surface: BudgetSurface::Integration,
+                budget_mode_sources: vec![BudgetModeSource {
+                    mode: BudgetMode::Advisory,
+                    source: "target".into(),
+                }],
+                budget_acceptance_basis: BudgetAcceptanceBasis::AdvisoryOverrun,
+                effective_budget_ms: Some(10_000),
+                run_ms: Some(12_000),
+                excess_ms: Some(2_000),
+                busy_host_explained: false,
+            }
+        );
+    }
 }

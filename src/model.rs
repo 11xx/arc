@@ -3433,6 +3433,10 @@ pub struct AuthorizationBasis {
     pub external_verdict: Option<ExternalVerdictBasis>,
     /// One passing verification per resolved required gate, by gate name.
     pub gate_evidence: std::collections::BTreeMap<String, String>,
+    /// Exact destination budget-policy evaluation per required budgeted or
+    /// mode-declared gate, keyed by gate name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub gate_budget_authorizations: std::collections::BTreeMap<String, GateBudgetAuthorization>,
     /// Each prerequisite change and the closure that satisfied it.
     pub prerequisites: Vec<PrerequisiteClosure>,
     #[serde(default)]
@@ -3671,8 +3675,7 @@ pub enum DangerRule {
 /// effective budget, observed command time, excess, and the resulting typed
 /// `BudgetAcceptanceBasis` so downstream reporting and replay never infer
 /// acceptance policy from elapsed time alone.
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateBudgetAuthorization {
     pub budget_mode: crate::gate_budget::BudgetMode,
@@ -3691,7 +3694,6 @@ pub struct GateBudgetAuthorization {
     pub busy_host_explained: bool,
 }
 
-#[allow(dead_code)]
 impl GateBudgetAuthorization {
     pub fn from_decision(decision: &crate::gate_budget::DestinationBudgetDecision) -> Self {
         Self {
@@ -3732,6 +3734,10 @@ pub struct NormalizedGate {
     pub budget_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub budget_sources: Vec<crate::gate_budget::BudgetSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_mode: Option<crate::gate_budget::BudgetMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub budget_mode_sources: Vec<crate::gate_budget::BudgetModeSource>,
     pub command: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<GateEvent>,

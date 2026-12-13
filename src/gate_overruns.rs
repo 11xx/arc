@@ -16,8 +16,12 @@
 //! speculative, abandoned, provisional, or interrupted landing attempts stay
 //! excluded from successful pass and landing counts.
 
-use crate::gate_budget::{BudgetJudgement, BudgetSource, BudgetVerdict};
-use crate::model::{Closure, Event, GateEvent, LandingMembership, Payload, VerifyResult};
+use crate::gate_budget::{
+    BudgetAcceptanceBasis, BudgetJudgement, BudgetMode, BudgetSource, BudgetVerdict,
+};
+use crate::model::{
+    Closure, Event, GateBudgetAuthorization, GateEvent, LandingMembership, Payload, VerifyResult,
+};
 #[cfg(test)]
 use crate::store::LedgerRead;
 use crate::verification_timing::VerificationTiming;
@@ -34,14 +38,159 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum PolicyMode {
     /// Existing unmarked / strict budget enforcement.
     LegacyStrict,
+    /// Advisory time target on ordinary integration.
+    Advisory,
+    /// Explicitly hard performance limit.
+    Hard,
 }
 
 impl PolicyMode {
     pub fn as_str(self) -> &'static str {
         match self {
             PolicyMode::LegacyStrict => "legacy-strict",
+            PolicyMode::Advisory => "advisory",
+            PolicyMode::Hard => "hard",
         }
     }
+}
+
+impl From<BudgetMode> for PolicyMode {
+    fn from(mode: BudgetMode) -> Self {
+        match mode {
+            BudgetMode::Legacy => Self::LegacyStrict,
+            BudgetMode::Advisory => Self::Advisory,
+            BudgetMode::Hard => Self::Hard,
+        }
+    }
+}
+
+/// Number of unexplained advisory-overrun landed trees in the recent window
+/// that escalates an active performance item to a priority warning (D5).
+pub const PRIORITY_UNEXPLAINED_THRESHOLD: usize = 3;
+/// Number of distinct landed trees forming the recurrence sliding window (D5).
+pub const RECENT_LANDED_TREE_WINDOW: usize = 10;
+/// Number of successive distinct landed trees within target required to mark
+/// an active performance item recovered (D6).
+pub const RECOVERY_CONSECUTIVE_TREES: usize = 5;
+
+/// Snapshot of a currently declared gate used to label replaced historical
+/// groups without modifying historical observations (D4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrentDeclaration {
+    pub declaration_digest: String,
+    pub command_digest: String,
+    pub budget_ms: Option<u64>,
+    pub policy_mode: PolicyMode,
+}
+
+impl CurrentDeclaration {
+    pub fn from_gate(gate: &crate::gates::Gate) -> Self {
+        let declaration_digest = crate::gates::coverage_identity(gate)
+            .unwrap_or_else(|| crate::gates::declaration_identity(gate));
+        let command_digest = sha256_digest(gate.command.as_bytes());
+        Self {
+            declaration_digest,
+            command_digest,
+            budget_ms: gate.effective_budget(),
+            policy_mode: PolicyMode::from(gate.effective_budget_mode()),
+        }
+    }
+
+    fn matches_group(&self, key: &GroupKey) -> bool {
+        if self.budget_ms != Some(key.budget_ms) || self.policy_mode != key.policy_mode {
+            return false;
+        }
+        match key.declaration_source {
+            DeclarationSource::CommandDigest => self.command_digest == key.command_digest,
+            DeclarationSource::Declaration | DeclarationSource::WorkIdentity => {
+                self.declaration_digest == key.declaration_digest
+                    || self.command_digest == key.command_digest
+            }
+        }
+    }
+}
+
+/// Lifecycle state of a derived comparable-gate performance item (D4–D6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PerformanceItemState {
+    Active,
+    Recovered,
+}
+
+impl PerformanceItemState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Recovered => "recovered",
+        }
+    }
+}
+
+/// Visibility-only priority escalation reason for an active performance item (D5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PriorityReason {
+    /// At least 3 of the last 10 distinct landed trees used an advisory overrun
+    /// without a recorded busy-host explanation.
+    RecurringUnexplained,
+    /// A single advisory-overrun landing in the current active spell reached at
+    /// least twice the declared target (`run_ms >= 2 * budget_ms`).
+    DoubleTargetRun,
+}
+
+impl PriorityReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RecurringUnexplained => "recurring-unexplained",
+            Self::DoubleTargetRun => "double-target-run",
+        }
+    }
+}
+
+/// One typed, recoverable performance item derived from receipts and landing
+/// authorization records for a comparable gate group (D4–D6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PerformanceItem {
+    pub key: GroupKey,
+    pub command: String,
+    pub state: PerformanceItemState,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replaced: bool,
+    pub priority: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub priority_reasons: Vec<PriorityReason>,
+    pub opened_at: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_at: Option<DateTime<Utc>>,
+    pub reopened_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reopened_at: Option<DateTime<Utc>>,
+    pub consecutive_within_target_trees: usize,
+    pub recovery_threshold: usize,
+    pub recent_window_limit: usize,
+    pub recent_window_trees: usize,
+    pub recent_advisory_overrun_trees: usize,
+    pub recent_unexplained_advisory_trees: usize,
+    pub recent_busy_host_advisory_trees: usize,
+    pub lifetime_advisory_overrun_trees: usize,
+    pub lifetime_unexplained_advisory_trees: usize,
+    pub lifetime_busy_host_advisory_trees: usize,
+    pub lifetime_advisory_landings: usize,
+    pub lifetime_slow_executions: usize,
+    pub lifetime_double_target_runs: usize,
+    pub affected_changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_run_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_excess_ms: Option<u64>,
+    pub receipt_links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_slow: Option<ObservationRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_slow: Option<ObservationRef>,
+    pub join_gaps: GroupJoinGaps,
 }
 
 /// Where an execution observation originated.
@@ -96,6 +245,10 @@ impl From<&BudgetVerdict> for AtRunOutcome {
 pub struct AtRunBudget {
     pub budget_ms: Option<u64>,
     pub outcome: AtRunOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_mode: Option<BudgetMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_acceptance_basis: Option<BudgetAcceptanceBasis>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<BudgetSource>,
 }
@@ -105,6 +258,8 @@ impl AtRunBudget {
         Self {
             budget_ms: judgement.budget_ms,
             outcome: AtRunOutcome::from(&judgement.verdict),
+            budget_mode: judgement.budget_mode,
+            budget_acceptance_basis: judgement.budget_acceptance_basis,
             sources: judgement.sources.clone(),
         }
     }
@@ -187,6 +342,8 @@ pub struct LandingLink {
     pub landed_tree: Option<String>,
     pub integrated_commit: String,
     pub integrated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_authorization: Option<GateBudgetAuthorization>,
 }
 
 /// One deduplicated measured gate execution reconstructed from ledger events.
@@ -270,6 +427,8 @@ pub struct SlowBreakdown {
     pub excused: usize,
     pub suspended: usize,
     pub over_budget: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub advisory_overrun: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub other: usize,
 }
@@ -410,12 +569,16 @@ impl ObservationRef {
 pub struct GroupSummary {
     pub key: GroupKey,
     pub command: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replaced: bool,
     pub origins: Vec<String>,
     pub distinct_executions: usize,
     pub qualifying_passes: usize,
     pub on_time_passes: usize,
     pub slow_passes: usize,
     pub slow_by_outcome: SlowBreakdown,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub double_target_runs: usize,
     pub excluded: ExcludedExecutions,
     pub distinct_tested_trees: usize,
     pub distinct_slow_tested_trees: usize,
@@ -470,6 +633,8 @@ pub struct Summary {
 pub struct Report {
     pub summary: Summary,
     pub groups: Vec<GroupSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub performance_items: Vec<PerformanceItem>,
     pub excluded_landings: ExcludedLandings,
     pub join_gaps: JoinGaps,
 }
@@ -489,8 +654,13 @@ impl Report {
             return;
         }
         let s = &self.summary;
+        let adv_summary = if s.slow_by_outcome.advisory_overrun > 0 {
+            format!(", {} advisory-overrun", s.slow_by_outcome.advisory_overrun)
+        } else {
+            String::new()
+        };
         println!(
-            "overruns: {} budgeted executions ({} qualifying passes, {} slow: {} excused, {} suspended, {} over-budget; {} tested trees, {} landed trees; {} affected changes, {} landed)",
+            "overruns: {} budgeted executions ({} qualifying passes, {} slow: {} excused, {} suspended, {} over-budget{adv_summary}; {} tested trees, {} landed trees; {} affected changes, {} landed)",
             s.budgeted_executions,
             s.qualifying_passes,
             s.slow_passes,
@@ -508,8 +678,17 @@ impl Report {
             let peak = group
                 .peak_excess_ms
                 .map_or_else(|| "-".into(), |ms| format!("+{}", format_ms(ms)));
+            let adv_group = if group.slow_by_outcome.advisory_overrun > 0 {
+                format!(
+                    ", {} advisory-overrun",
+                    group.slow_by_outcome.advisory_overrun
+                )
+            } else {
+                String::new()
+            };
+            let replaced = if group.replaced { " [replaced]" } else { "" };
             println!(
-                "  {target}/{} [{decl}] budget {} ({}): {} passes ({} on-time, {} slow: {} excused, {} suspended, {} over-budget; peak {peak}); {} tested trees ({} slow), {} landed trees ({} slow); {} changes ({} landed)",
+                "  {target}/{} [{decl}]{replaced} budget {} ({}): {} passes ({} on-time, {} slow: {} excused, {} suspended, {} over-budget{adv_group}; peak {peak}); {} tested trees ({} slow), {} landed trees ({} slow); {} changes ({} landed)",
                 group.key.gate,
                 crate::gate_budget::duration(group.key.budget_ms),
                 group.key.policy_mode.as_str(),
@@ -526,6 +705,62 @@ impl Report {
                 group.affected_changes.len(),
                 group.landed_changes.len(),
             );
+        }
+        if !self.performance_items.is_empty() {
+            let active = self
+                .performance_items
+                .iter()
+                .filter(|item| item.state == PerformanceItemState::Active)
+                .count();
+            let priority = self
+                .performance_items
+                .iter()
+                .filter(|item| item.priority)
+                .count();
+            let recovered = self.performance_items.len() - active;
+            println!(
+                "performance items: {active} active ({priority} priority), {recovered} recovered"
+            );
+            for item in &self.performance_items {
+                let target = item.key.target_branch.as_deref().unwrap_or("unknown");
+                let decl = short_digest(&item.key.declaration_digest);
+                let replaced = if item.replaced { " [replaced]" } else { "" };
+                let priority_badge = if item.priority {
+                    let reasons = item
+                        .priority_reasons
+                        .iter()
+                        .map(|reason| reason.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" [PRIORITY: {reasons}]")
+                } else {
+                    String::new()
+                };
+                let peak = item
+                    .peak_excess_ms
+                    .map_or_else(|| "-".into(), |ms| format!("+{}", format_ms(ms)));
+                let reopen_note = if item.reopened_count > 0 {
+                    format!("; reopened {}", item.reopened_count)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "  [{}]{priority_badge} {target}/{} [{decl}]{replaced} budget {} ({}): recent {}/{} unexplained ({} busy-host); lifetime {} advisory trees ({} landings, {} changes, {} receipts, peak {peak}); recovery streak {}/{}{reopen_note}",
+                    item.state.as_str(),
+                    item.key.gate,
+                    crate::gate_budget::duration(item.key.budget_ms),
+                    item.key.policy_mode.as_str(),
+                    item.recent_unexplained_advisory_trees,
+                    item.recent_window_trees,
+                    item.recent_busy_host_advisory_trees,
+                    item.lifetime_advisory_overrun_trees,
+                    item.lifetime_advisory_landings,
+                    item.affected_changes.len(),
+                    item.receipt_links.len(),
+                    item.consecutive_within_target_trees,
+                    item.recovery_threshold,
+                );
+            }
         }
         if self.join_gaps.has_any() {
             let g = &self.join_gaps;
@@ -666,6 +901,7 @@ struct RawStandaloneIntegration {
     integrated_commit: String,
     integrated_at: DateTime<Utc>,
     gate_evidence: Option<BTreeMap<String, String>>,
+    gate_budget_authorizations: BTreeMap<String, GateBudgetAuthorization>,
     landing: Option<LandingMembership>,
 }
 
@@ -685,6 +921,7 @@ struct RawLandedMember {
     change_id: String,
     integrated_commit: String,
     gate_evidence: BTreeMap<String, String>,
+    gate_budget_authorizations: BTreeMap<String, GateBudgetAuthorization>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -995,6 +1232,10 @@ impl Collector {
                         integrated_commit: integrated_commit.clone(),
                         integrated_at: event.created_at,
                         gate_evidence: authorization.as_ref().map(|a| a.gate_evidence.clone()),
+                        gate_budget_authorizations: authorization
+                            .as_ref()
+                            .map(|a| a.gate_budget_authorizations.clone())
+                            .unwrap_or_default(),
                         landing: landing.clone(),
                     },
                 );
@@ -1028,6 +1269,10 @@ impl Collector {
                             change_id: member.change_id.clone(),
                             integrated_commit: member.integrated_commit.clone(),
                             gate_evidence: member.authorization.gate_evidence.clone(),
+                            gate_budget_authorizations: member
+                                .authorization
+                                .gate_budget_authorizations
+                                .clone(),
                         }
                     })
                     .collect();
@@ -1132,7 +1377,18 @@ impl Collector {
 
     /// Finalize all cross-references, deduplications, landing joins, and group
     /// aggregations into a deterministic `Analysis`.
-    pub fn finish(mut self) -> Analysis {
+    #[cfg(test)]
+    pub fn finish(self) -> Analysis {
+        self.finish_with_current(&BTreeMap::new())
+    }
+
+    /// Finalize all cross-references, deduplications, landing joins, group
+    /// aggregations, and D4–D6 performance item lifecycles, labelling replaced
+    /// historical groups against `current_declarations` when supplied.
+    pub fn finish_with_current(
+        mut self,
+        current_declarations: &BTreeMap<String, CurrentDeclaration>,
+    ) -> Analysis {
         let mut join_gaps = JoinGaps {
             asserted_integrations: self.asserted_integrations.len(),
             legacy_closed_integrations: self.legacy_closed_integrations.len(),
@@ -1220,6 +1476,10 @@ impl Collector {
                                         landed_tree: Some(completed.tree.clone()),
                                         integrated_commit: member.integrated_commit.clone(),
                                         integrated_at: completed.integrated_at,
+                                        budget_authorization: member
+                                            .gate_budget_authorizations
+                                            .get(gate)
+                                            .cloned(),
                                     },
                                 );
                             } else {
@@ -1291,6 +1551,10 @@ impl Collector {
                                     landed_tree,
                                     integrated_commit: integrated.integrated_commit.clone(),
                                     integrated_at: integrated.integrated_at,
+                                    budget_authorization: integrated
+                                        .gate_budget_authorizations
+                                        .get(gate)
+                                        .cloned(),
                                 });
                         } else {
                             join_gaps.ineligible_receipt_links += 1;
@@ -1361,10 +1625,24 @@ impl Collector {
                 .filter(|id| *id != &raw.canonical_event_id)
                 .cloned()
                 .collect();
-            let landed_links = landed_links_by_exec
+            let landed_links: Vec<LandingLink> = landed_links_by_exec
                 .remove(identity)
                 .map(|set| set.into_iter().collect())
                 .unwrap_or_default();
+            let policy_mode = landed_links
+                .iter()
+                .find_map(|link| {
+                    link.budget_authorization
+                        .as_ref()
+                        .map(|auth| PolicyMode::from(auth.effective_mode))
+                })
+                .or_else(|| {
+                    raw.budget_at_run
+                        .as_ref()
+                        .and_then(|b| b.budget_mode)
+                        .map(PolicyMode::from)
+                })
+                .unwrap_or(PolicyMode::LegacyStrict);
             observations.push(Observation {
                 origin: raw.origin.clone(),
                 execution_id: identity.execution_id().to_string(),
@@ -1389,7 +1667,7 @@ impl Collector {
                 run_ms: raw.run_ms,
                 budget_at_run: raw.budget_at_run.clone(),
                 excess_ms: raw.excess_ms,
-                policy_mode: PolicyMode::LegacyStrict,
+                policy_mode,
                 host_evidence: raw.host_evidence.clone(),
                 affected_changes: raw.affected_changes.iter().cloned().collect(),
                 landed_links,
@@ -1421,7 +1699,13 @@ impl Collector {
             if obs.source == ExecutionSource::Integration && obs.run_id.is_none() {
                 join_gaps.missing_run_id_executions += 1;
             }
-            let Some(budget_ms) = obs.positive_budget_ms() else {
+            let landing_budget_ms = obs.landed_links.iter().find_map(|link| {
+                link.budget_authorization
+                    .as_ref()
+                    .and_then(|auth| auth.effective_budget_ms)
+                    .filter(|ms| *ms > 0)
+            });
+            let Some(budget_ms) = landing_budget_ms.or_else(|| obs.positive_budget_ms()) else {
                 summary.unbudgeted_executions += 1;
                 continue;
             };
@@ -1484,6 +1768,9 @@ impl Collector {
             }
 
             let is_slow = obs.excess_ms.is_some();
+            if u128::from(run_ms) >= u128::from(budget_ms) * 2 {
+                builder.double_target_runs += 1;
+            }
             if let Some(excess_ms) = obs.excess_ms {
                 summary.slow_passes += 1;
                 builder.slow_passes += 1;
@@ -1558,6 +1845,51 @@ impl Collector {
                         join_gaps.missing_landed_tree_links += 1;
                         builder.join_gaps.missing_landed_tree_links += 1;
                     }
+                    let advisory_overrun = link.budget_authorization.as_ref().is_some_and(|auth| {
+                        auth.budget_acceptance_basis == BudgetAcceptanceBasis::AdvisoryOverrun
+                    });
+                    let busy_host_explained = link
+                        .budget_authorization
+                        .as_ref()
+                        .is_some_and(|auth| auth.busy_host_explained)
+                        || obs
+                            .host_evidence
+                            .as_ref()
+                            .is_some_and(|host| host.excuse_other_cpu_basis_points.is_some());
+                    let within_target = match link.budget_authorization.as_ref() {
+                        Some(auth) => {
+                            auth.budget_acceptance_basis == BudgetAcceptanceBasis::WithinBudget
+                                && auth.excess_ms.unwrap_or(0) == 0
+                                && auth
+                                    .run_ms
+                                    .zip(auth.effective_budget_ms)
+                                    .is_some_and(|(r, b)| r <= b)
+                        }
+                        None => obs.excess_ms.is_none(),
+                    };
+                    let eff_run_ms = link
+                        .budget_authorization
+                        .as_ref()
+                        .and_then(|auth| auth.run_ms)
+                        .unwrap_or(run_ms);
+                    let eff_budget_ms = link
+                        .budget_authorization
+                        .as_ref()
+                        .and_then(|auth| auth.effective_budget_ms)
+                        .unwrap_or(budget_ms);
+                    let link_double_target = eff_budget_ms > 0
+                        && u128::from(eff_run_ms) >= u128::from(eff_budget_ms) * 2;
+                    builder.landed_events.push(LandedObservation {
+                        integrated_at: link.integrated_at,
+                        integration_event_id: link.integration_event_id.clone(),
+                        landed_tree: link.landed_tree.clone(),
+                        change_id: link.change_id.clone(),
+                        receipt_event_id: obs.receipt_event_id.clone(),
+                        advisory_overrun,
+                        busy_host_explained,
+                        within_target,
+                        double_target: link_double_target,
+                    });
                 }
             }
         }
@@ -1571,10 +1903,19 @@ impl Collector {
         summary.landed_changes = all_landed_changes.len();
         summary.slow_landed_changes = all_slow_landed_changes.len();
 
-        let mut groups: Vec<GroupSummary> = group_builders
-            .into_iter()
-            .map(|(key, builder)| builder.finish(key))
-            .collect();
+        let mut groups = Vec::with_capacity(group_builders.len());
+        let mut performance_items = Vec::new();
+        for (key, builder) in group_builders {
+            let replaced = !current_declarations.is_empty()
+                && current_declarations
+                    .get(&key.gate)
+                    .is_none_or(|current| !current.matches_group(&key));
+            let (group, item) = builder.finish(key, replaced);
+            groups.push(group);
+            if let Some(item) = item {
+                performance_items.push(item);
+            }
+        }
         groups.sort_by(|a, b| {
             (
                 std::cmp::Reverse(a.slow_passes),
@@ -1587,17 +1928,47 @@ impl Collector {
                     &b.key,
                 ))
         });
+        performance_items.sort_by(|a, b| {
+            (
+                a.state,
+                std::cmp::Reverse(a.priority),
+                std::cmp::Reverse(a.recent_unexplained_advisory_trees),
+                std::cmp::Reverse(a.last_seen),
+                &a.key,
+            )
+                .cmp(&(
+                    b.state,
+                    std::cmp::Reverse(b.priority),
+                    std::cmp::Reverse(b.recent_unexplained_advisory_trees),
+                    std::cmp::Reverse(b.last_seen),
+                    &b.key,
+                ))
+        });
 
         Analysis {
             observations,
             report: Report {
                 summary,
                 groups,
+                performance_items,
                 excluded_landings,
                 join_gaps,
             },
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct LandedObservation {
+    integrated_at: DateTime<Utc>,
+    integration_event_id: String,
+    landed_tree: Option<String>,
+    change_id: String,
+    receipt_event_id: String,
+    advisory_overrun: bool,
+    busy_host_explained: bool,
+    within_target: bool,
+    double_target: bool,
 }
 
 struct GroupBuilder {
@@ -1608,6 +1979,7 @@ struct GroupBuilder {
     on_time_passes: usize,
     slow_passes: usize,
     slow_by_outcome: SlowBreakdown,
+    double_target_runs: usize,
     excluded: ExcludedExecutions,
     tested_trees: BTreeSet<String>,
     slow_tested_trees: BTreeSet<String>,
@@ -1626,6 +1998,7 @@ struct GroupBuilder {
     last_slow: Option<ObservationRef>,
     peak_slow: Option<ObservationRef>,
     join_gaps: GroupJoinGaps,
+    landed_events: Vec<LandedObservation>,
 }
 
 impl GroupBuilder {
@@ -1638,6 +2011,7 @@ impl GroupBuilder {
             on_time_passes: 0,
             slow_passes: 0,
             slow_by_outcome: SlowBreakdown::default(),
+            double_target_runs: 0,
             excluded: ExcludedExecutions::default(),
             tested_trees: BTreeSet::new(),
             slow_tested_trees: BTreeSet::new(),
@@ -1656,19 +2030,23 @@ impl GroupBuilder {
             last_slow: None,
             peak_slow: None,
             join_gaps: GroupJoinGaps::default(),
+            landed_events: Vec::new(),
         }
     }
 
-    fn finish(self, key: GroupKey) -> GroupSummary {
-        GroupSummary {
+    fn finish(mut self, key: GroupKey, replaced: bool) -> (GroupSummary, Option<PerformanceItem>) {
+        let performance_item = self.derive_performance_item(&key, replaced);
+        let summary = GroupSummary {
             key,
             command: self.command,
+            replaced,
             origins: self.origins.into_iter().collect(),
             distinct_executions: self.distinct_executions,
             qualifying_passes: self.qualifying_passes,
             on_time_passes: self.on_time_passes,
             slow_passes: self.slow_passes,
             slow_by_outcome: self.slow_by_outcome,
+            double_target_runs: self.double_target_runs,
             excluded: self.excluded,
             distinct_tested_trees: self.tested_trees.len(),
             distinct_slow_tested_trees: self.slow_tested_trees.len(),
@@ -1687,7 +2065,201 @@ impl GroupBuilder {
             last_slow: self.last_slow,
             peak_slow: self.peak_slow,
             join_gaps: self.join_gaps,
+        };
+        (summary, performance_item)
+    }
+
+    fn derive_performance_item(
+        &mut self,
+        key: &GroupKey,
+        replaced: bool,
+    ) -> Option<PerformanceItem> {
+        self.landed_events.sort_by(|a, b| {
+            (
+                a.integrated_at,
+                a.integration_event_id.as_str(),
+                a.landed_tree.as_deref(),
+                a.change_id.as_str(),
+                a.receipt_event_id.as_str(),
+            )
+                .cmp(&(
+                    b.integrated_at,
+                    b.integration_event_id.as_str(),
+                    b.landed_tree.as_deref(),
+                    b.change_id.as_str(),
+                    b.receipt_event_id.as_str(),
+                ))
+        });
+
+        let mut advisory_landings: BTreeSet<String> = BTreeSet::new();
+        let mut advisory_changes: BTreeSet<String> = BTreeSet::new();
+        let mut advisory_receipts: BTreeSet<String> = BTreeSet::new();
+        for ev in &self.landed_events {
+            if ev.advisory_overrun {
+                advisory_landings.insert(ev.integration_event_id.clone());
+                advisory_changes.insert(ev.change_id.clone());
+                advisory_receipts.insert(ev.receipt_event_id.clone());
+            }
         }
+        if advisory_landings.is_empty() {
+            return None;
+        }
+
+        // One position per distinct landed tree, fixed by the first qualifying
+        // landing of that tree. Reuse, retries, and shared members cannot fill
+        // the window or advance recovery. Missing-tree landings can open/reopen
+        // an item on advisory overrun but can never establish recovery.
+        #[derive(Clone)]
+        struct TreeSlot {
+            advisory_overrun: bool,
+            busy_host_explained: bool,
+        }
+        let mut seen_trees: BTreeSet<String> = BTreeSet::new();
+        let mut seen_missing_events: BTreeSet<String> = BTreeSet::new();
+        let mut tree_slots: Vec<TreeSlot> = Vec::new();
+        let mut state: Option<PerformanceItemState> = None;
+        let mut opened_at: Option<DateTime<Utc>> = None;
+        let mut recovered_at: Option<DateTime<Utc>> = None;
+        let mut reopened_count: usize = 0;
+        let mut last_reopened_at: Option<DateTime<Utc>> = None;
+        let mut consecutive_within_target_trees: usize = 0;
+        let mut lifetime_advisory_overrun_trees: usize = 0;
+        let mut lifetime_unexplained_advisory_trees: usize = 0;
+        let mut lifetime_busy_host_advisory_trees: usize = 0;
+        let mut active_spell_has_double_target = false;
+
+        for ev in &self.landed_events {
+            let has_tree = match ev.landed_tree.as_deref() {
+                Some(tree) => {
+                    if !seen_trees.insert(tree.to_string()) {
+                        continue;
+                    }
+                    true
+                }
+                None => {
+                    if !seen_missing_events.insert(ev.integration_event_id.clone()) {
+                        continue;
+                    }
+                    false
+                }
+            };
+
+            if has_tree {
+                tree_slots.push(TreeSlot {
+                    advisory_overrun: ev.advisory_overrun,
+                    busy_host_explained: ev.busy_host_explained,
+                });
+            }
+
+            if ev.advisory_overrun {
+                if has_tree {
+                    lifetime_advisory_overrun_trees += 1;
+                    if ev.busy_host_explained {
+                        lifetime_busy_host_advisory_trees += 1;
+                    } else {
+                        lifetime_unexplained_advisory_trees += 1;
+                    }
+                }
+                consecutive_within_target_trees = 0;
+                match state {
+                    None => {
+                        state = Some(PerformanceItemState::Active);
+                        opened_at = Some(ev.integrated_at);
+                        active_spell_has_double_target = ev.double_target;
+                    }
+                    Some(PerformanceItemState::Active) => {
+                        active_spell_has_double_target |= ev.double_target;
+                    }
+                    Some(PerformanceItemState::Recovered) => {
+                        state = Some(PerformanceItemState::Active);
+                        reopened_count += 1;
+                        last_reopened_at = Some(ev.integrated_at);
+                        recovered_at = None;
+                        active_spell_has_double_target = ev.double_target;
+                    }
+                }
+            } else if has_tree && ev.within_target {
+                match state {
+                    Some(PerformanceItemState::Active) => {
+                        consecutive_within_target_trees += 1;
+                        if consecutive_within_target_trees >= RECOVERY_CONSECUTIVE_TREES {
+                            state = Some(PerformanceItemState::Recovered);
+                            recovered_at = Some(ev.integrated_at);
+                            active_spell_has_double_target = false;
+                        }
+                    }
+                    Some(PerformanceItemState::Recovered) => {
+                        consecutive_within_target_trees += 1;
+                    }
+                    None => {}
+                }
+            } else {
+                // Missing-tree or non-within-target evidence cannot establish recovery.
+                if state == Some(PerformanceItemState::Active) {
+                    consecutive_within_target_trees = 0;
+                }
+            }
+        }
+
+        let state = state?;
+        let opened_at = opened_at?;
+        let window_start = tree_slots.len().saturating_sub(RECENT_LANDED_TREE_WINDOW);
+        let window = &tree_slots[window_start..];
+        let recent_window_trees = window.len();
+        let recent_advisory_overrun_trees = window.iter().filter(|s| s.advisory_overrun).count();
+        let recent_unexplained_advisory_trees = window
+            .iter()
+            .filter(|s| s.advisory_overrun && !s.busy_host_explained)
+            .count();
+        let recent_busy_host_advisory_trees = window
+            .iter()
+            .filter(|s| s.advisory_overrun && s.busy_host_explained)
+            .count();
+
+        let mut priority_reasons = Vec::new();
+        if state == PerformanceItemState::Active {
+            if recent_unexplained_advisory_trees >= PRIORITY_UNEXPLAINED_THRESHOLD {
+                priority_reasons.push(PriorityReason::RecurringUnexplained);
+            }
+            if active_spell_has_double_target {
+                priority_reasons.push(PriorityReason::DoubleTargetRun);
+            }
+        }
+        let priority = !priority_reasons.is_empty();
+
+        Some(PerformanceItem {
+            key: key.clone(),
+            command: self.command.clone(),
+            state,
+            replaced,
+            priority,
+            priority_reasons,
+            opened_at,
+            last_seen: self.last_seen.unwrap_or(opened_at),
+            recovered_at,
+            reopened_count,
+            last_reopened_at,
+            consecutive_within_target_trees,
+            recovery_threshold: RECOVERY_CONSECUTIVE_TREES,
+            recent_window_limit: RECENT_LANDED_TREE_WINDOW,
+            recent_window_trees,
+            recent_advisory_overrun_trees,
+            recent_unexplained_advisory_trees,
+            recent_busy_host_advisory_trees,
+            lifetime_advisory_overrun_trees,
+            lifetime_unexplained_advisory_trees,
+            lifetime_busy_host_advisory_trees,
+            lifetime_advisory_landings: advisory_landings.len(),
+            lifetime_slow_executions: self.slow_passes,
+            lifetime_double_target_runs: self.double_target_runs,
+            affected_changes: advisory_changes.into_iter().collect(),
+            worst_run_ms: self.worst_run_ms,
+            peak_excess_ms: self.peak_excess_ms,
+            receipt_links: advisory_receipts.into_iter().collect(),
+            last_slow: self.last_slow.clone(),
+            peak_slow: self.peak_slow.clone(),
+            join_gaps: self.join_gaps.clone(),
+        })
     }
 }
 
@@ -1732,6 +2304,7 @@ fn record_slow_outcome(target: &mut SlowBreakdown, outcome: AtRunOutcome) {
     match outcome {
         AtRunOutcome::Excused => target.excused += 1,
         AtRunOutcome::Suspended => target.suspended += 1,
+        AtRunOutcome::AdvisoryOverrun => target.advisory_overrun += 1,
         AtRunOutcome::OverBudget => target.over_budget += 1,
         _ => target.other += 1,
     }
@@ -1788,6 +2361,10 @@ fn format_ms(ms: u64) -> String {
 
 fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]
@@ -1966,6 +2543,7 @@ mod tests {
             verdict_event_id: Some("ev-verdict".into()),
             external_verdict: None,
             gate_evidence,
+            gate_budget_authorizations: BTreeMap::new(),
             prerequisites: Vec::new(),
             provisional_prerequisites: Vec::new(),
             blocking_findings: Vec::new(),
@@ -2836,5 +3414,520 @@ mod tests {
         assert_eq!(before.observations[0].execution_id, "run-before");
         let full = Collector::collect_read(&read, None).unwrap();
         assert_eq!(full.observations.len(), 2);
+    }
+
+    fn advisory_judgement(budget_ms: u64, run_ms: u64, busy_host: bool) -> BudgetJudgement {
+        let over = run_ms > budget_ms;
+        BudgetJudgement {
+            excuse: (over && busy_host).then(|| {
+                Box::new(Excuse {
+                    reference_event_id: "ref-1".into(),
+                    reference_instructions: 1000,
+                    instructions: 1000,
+                    other_cpu_basis_points: 6000,
+                })
+            }),
+            suspension: None,
+            raise_allowance_ms: None,
+            raise_budget_max_ms: None,
+            budget_mode: Some(BudgetMode::Advisory),
+            budget_acceptance_basis: Some(if over {
+                BudgetAcceptanceBasis::AdvisoryOverrun
+            } else {
+                BudgetAcceptanceBasis::WithinBudget
+            }),
+            verdict: if over {
+                BudgetVerdict::AdvisoryOverrun
+            } else {
+                BudgetVerdict::WithinBudget
+            },
+            budget_ms: Some(budget_ms),
+            run_ms: Some(run_ms),
+            excess_ms: Some(run_ms.saturating_sub(budget_ms)),
+            sources: Vec::new(),
+        }
+    }
+
+    fn auth_basis_with_budget(
+        gate: &str,
+        receipt_id: &str,
+        budget_ms: u64,
+        run_ms: u64,
+        busy_host_explained: bool,
+    ) -> AuthorizationBasis {
+        let over = run_ms > budget_ms;
+        let mut basis = auth_basis(BTreeMap::from([(gate.to_string(), receipt_id.to_string())]));
+        basis.gate_budget_authorizations.insert(
+            gate.to_string(),
+            GateBudgetAuthorization {
+                budget_mode: BudgetMode::Advisory,
+                effective_mode: BudgetMode::Advisory,
+                surface: crate::gate_budget::BudgetSurface::Integration,
+                budget_mode_sources: Vec::new(),
+                budget_acceptance_basis: if over {
+                    BudgetAcceptanceBasis::AdvisoryOverrun
+                } else {
+                    BudgetAcceptanceBasis::WithinBudget
+                },
+                effective_budget_ms: Some(budget_ms),
+                run_ms: Some(run_ms),
+                excess_ms: Some(run_ms.saturating_sub(budget_ms)),
+                busy_host_explained,
+            },
+        );
+        basis
+    }
+
+    /// Claim: a 30-run synthetic burst on one comparable gate yields 1 group and
+    /// exactly 30 distinct observations, while replaying the same receipt 30x
+    /// yields exactly 1 observation (D3, D4).
+    #[test]
+    fn synthetic_burst_of_30_runs_and_30x_receipt_replay_deduplicate_exactly() {
+        let mut burst = Collector::new();
+        burst.observe_event(&change_opened(
+            "repo-1",
+            "chg-burst",
+            "0001",
+            1,
+            "arc/b",
+            "master",
+        ));
+        for i in 1..=30_u64 {
+            burst.observe_event(&verification_event(
+                "repo-1",
+                "chg-burst",
+                &format!("ev-{i:04}"),
+                10 + i as i64,
+                "unit",
+                Some("sha256:decl-burst"),
+                "cargo test",
+                Some(&format!("run-{i:04}")),
+                Some(&format!("tree-{i:04}")),
+                VerifyResult::Pass,
+                Some(0),
+                false,
+                false,
+                Some(12_000),
+                Some(advisory_judgement(10_000, 12_000, false)),
+            ));
+        }
+        let burst_out = burst.finish();
+        assert_eq!(burst_out.observations.len(), 30);
+        assert_eq!(burst_out.report.groups.len(), 1);
+        assert_eq!(burst_out.report.groups[0].distinct_executions, 30);
+        assert_eq!(burst_out.report.groups[0].slow_passes, 30);
+        assert_eq!(
+            burst_out.report.groups[0].slow_by_outcome.advisory_overrun,
+            30
+        );
+        // Late unlanded runs NEVER open an active performance item (D5).
+        assert!(burst_out.report.performance_items.is_empty());
+
+        let mut replay = Collector::new();
+        replay.observe_event(&change_opened(
+            "repo-1",
+            "chg-replay",
+            "0001",
+            1,
+            "arc/r",
+            "master",
+        ));
+        for i in 1..=30_u64 {
+            replay.observe_event(&verification_event(
+                "repo-1",
+                "chg-replay",
+                &format!("copy-{i:04}"),
+                10 + i as i64,
+                "unit",
+                Some("sha256:decl-replay"),
+                "cargo test",
+                Some("run-single"),
+                Some("tree-same"),
+                VerifyResult::Pass,
+                Some(0),
+                false,
+                false,
+                Some(12_000),
+                Some(advisory_judgement(10_000, 12_000, false)),
+            ));
+        }
+        let replay_out = replay.finish();
+        assert_eq!(replay_out.observations.len(), 1);
+        assert_eq!(replay_out.report.groups.len(), 1);
+        assert_eq!(replay_out.report.groups[0].distinct_executions, 1);
+        assert_eq!(replay_out.report.groups[0].slow_passes, 1);
+    }
+
+    /// Claim: D4–D6 performance item lifecycle opens on first advisory overrun
+    /// landing (never on unlanded runs), keeps 1 slot per distinct landed tree
+    /// across shared multi-member landings and reuse, escalates priority on
+    /// `>=3/10` unexplained or `>=2x` target, recovers on 5 successive
+    /// within-target distinct landed trees (never on missing-tree landings),
+    /// reopens preserving history, and labels replaced declarations.
+    #[test]
+    fn performance_item_lifecycle_priority_recovery_reopening_and_replaced_labels() {
+        let mut events = Vec::new();
+        let seq = std::cell::Cell::new(1_i64);
+        let next_ts = || {
+            let t = seq.get();
+            seq.set(t + 1);
+            t
+        };
+
+        // 0. Unlanded slow advisory run -> must NOT open an active item.
+        events.push(change_opened(
+            "repo-1",
+            "unlanded",
+            "op-0",
+            next_ts(),
+            "arc/u",
+            "master",
+        ));
+        events.push(verification_event(
+            "repo-1",
+            "unlanded",
+            "v-unlanded",
+            next_ts(),
+            "unit",
+            Some("sha256:decl-adv"),
+            "run-unit",
+            Some("run-unlanded"),
+            Some("tree-unlanded"),
+            VerifyResult::Pass,
+            Some(0),
+            false,
+            false,
+            Some(12_000),
+            Some(advisory_judgement(10_000, 12_000, false)),
+        ));
+        let mut c0 = Collector::new();
+        for ev in &events {
+            c0.observe_event(ev);
+        }
+        assert!(c0.finish().report.performance_items.is_empty());
+
+        let push_landed = |events: &mut Vec<Event>,
+                           change_id: &str,
+                           receipt_id: &str,
+                           run_id: &str,
+                           tree: Option<&str>,
+                           run_ms: u64,
+                           busy_host: bool| {
+            let t_open = next_ts();
+            events.push(change_opened(
+                "repo-1",
+                change_id,
+                &format!("open-{change_id}"),
+                t_open,
+                &format!("arc/{change_id}"),
+                "master",
+            ));
+            let t_v = next_ts();
+            events.push(verification_event(
+                "repo-1",
+                change_id,
+                receipt_id,
+                t_v,
+                "unit",
+                Some("sha256:decl-adv"),
+                "run-unit",
+                Some(run_id),
+                tree,
+                VerifyResult::Pass,
+                Some(0),
+                false,
+                false,
+                Some(run_ms),
+                Some(advisory_judgement(10_000, run_ms, busy_host)),
+            ));
+            let t_i = next_ts();
+            events.push(base_event(
+                "repo-1",
+                change_id,
+                &format!("int-{change_id}"),
+                t_i,
+                Payload::ChangeIntegrated {
+                    authority_grant_event_id: None,
+                    provisional_resolutions: Vec::new(),
+                    integrated_commit: format!("commit-{change_id}"),
+                    target_branch: "master".into(),
+                    target_before: "base".into(),
+                    already_contained: false,
+                    shape: None,
+                    started_at: None,
+                    source_patchset_id: "ps-1".into(),
+                    source_head: format!("head-{change_id}"),
+                    authorization: Some(auth_basis_with_budget(
+                        "unit", receipt_id, 10_000, run_ms, busy_host,
+                    )),
+                    landing: None,
+                },
+            ));
+        };
+
+        // 1. First advisory landing (shared 3-member LandingCompleted on tree-1) -> opens 1 active item, NOT priority yet.
+        let t_open = next_ts();
+        events.push(change_opened(
+            "repo-1", "m1", "op-m1", t_open, "arc/m1", "master",
+        ));
+        events.push(change_opened(
+            "repo-1",
+            "m2",
+            "op-m2",
+            next_ts(),
+            "arc/m2",
+            "master",
+        ));
+        events.push(change_opened(
+            "repo-1",
+            "m3",
+            "op-m3",
+            next_ts(),
+            "arc/m3",
+            "master",
+        ));
+        events.push(verification_event(
+            "repo-1",
+            "m3",
+            "v-shared-1",
+            next_ts(),
+            "unit",
+            Some("sha256:decl-adv"),
+            "run-unit",
+            Some("run-shared-1"),
+            Some("tree-1"),
+            VerifyResult::Pass,
+            Some(0),
+            false,
+            false,
+            Some(12_000),
+            Some(advisory_judgement(10_000, 12_000, false)),
+        ));
+        let auth1 = auth_basis_with_budget("unit", "v-shared-1", 10_000, 12_000, false);
+        events.push(base_event(
+            "repo-1",
+            "repository",
+            "land-shared-1",
+            next_ts(),
+            Payload::LandingCompleted {
+                attempt: "att-1".into(),
+                target_branch: "master".into(),
+                target_before: "base".into(),
+                target_after: "c-m3".into(),
+                tree: "tree-1".into(),
+                gate_evidence: BTreeMap::from([("unit".into(), "v-shared-1".into())]),
+                members: ["m1", "m2", "m3"]
+                    .into_iter()
+                    .map(|cid| LandedMember {
+                        change_id: cid.into(),
+                        closure_event_id: format!("cl-{cid}"),
+                        source_patchset_id: "ps-1".into(),
+                        source_head: format!("h-{cid}"),
+                        range_base: "base".into(),
+                        integrated_commit: format!("c-{cid}"),
+                        authorization: auth1.clone(),
+                        debt: None,
+                    })
+                    .collect(),
+                started_at: None,
+            },
+        ));
+        // Duplicate/reused landing on the SAME tree-1 must NOT occupy a second window slot!
+        events.push(change_opened(
+            "repo-1",
+            "reuse-t1",
+            "op-rt1",
+            next_ts(),
+            "arc/rt1",
+            "master",
+        ));
+        events.push(base_event(
+            "repo-1",
+            "reuse-t1",
+            "int-rt1",
+            next_ts(),
+            Payload::ChangeIntegrated {
+                authority_grant_event_id: None,
+                provisional_resolutions: Vec::new(),
+                integrated_commit: "c-rt1".into(),
+                target_branch: "master".into(),
+                target_before: "c-m3".into(),
+                already_contained: false,
+                shape: None,
+                started_at: None,
+                source_patchset_id: "ps-1".into(),
+                source_head: "h-rt1".into(),
+                authorization: Some(auth1.clone()),
+                landing: None,
+            },
+        ));
+        // Two busy-host explained advisory landings on tree-2 and tree-3 -> still only 1 unexplained!
+        push_landed(
+            &mut events,
+            "bh1",
+            "v-bh1",
+            "run-bh1",
+            Some("tree-2"),
+            13_000,
+            true,
+        );
+        push_landed(
+            &mut events,
+            "bh2",
+            "v-bh2",
+            "run-bh2",
+            Some("tree-3"),
+            14_000,
+            true,
+        );
+
+        let mut c1 = Collector::new();
+        for ev in &events {
+            c1.observe_event(ev);
+        }
+        let r1 = c1.finish().report;
+        assert_eq!(r1.performance_items.len(), 1);
+        let item1 = &r1.performance_items[0];
+        assert_eq!(item1.state, PerformanceItemState::Active);
+        assert!(
+            !item1.priority,
+            "1 unexplained + 2 busy-host must not escalate: {item1:?}"
+        );
+        assert_eq!(item1.recent_window_trees, 3);
+        assert_eq!(item1.recent_unexplained_advisory_trees, 1);
+        assert_eq!(item1.recent_busy_host_advisory_trees, 2);
+        assert_eq!(item1.lifetime_advisory_landings, 4); // land-shared-1 + int-rt1 + bh1 + bh2
+
+        // 2. Two more unexplained advisory landings -> 3/5 unexplained -> PRIORITY escalates!
+        push_landed(
+            &mut events,
+            "u2",
+            "v-u2",
+            "run-u2",
+            Some("tree-4"),
+            12_500,
+            false,
+        );
+        push_landed(
+            &mut events,
+            "u3",
+            "v-u3",
+            "run-u3",
+            Some("tree-5"),
+            15_000,
+            false,
+        );
+        let mut c2 = Collector::new();
+        for ev in &events {
+            c2.observe_event(ev);
+        }
+        let r2 = c2.finish().report;
+        let item2 = &r2.performance_items[0];
+        assert_eq!(item2.state, PerformanceItemState::Active);
+        assert!(item2.priority);
+        assert_eq!(
+            item2.priority_reasons,
+            vec![PriorityReason::RecurringUnexplained]
+        );
+        assert_eq!(item2.recent_unexplained_advisory_trees, 3);
+
+        // 3. Four within-target trees + one missing-tree within-target landing -> NOT recovered!
+        for i in 1..=4 {
+            push_landed(
+                &mut events,
+                &format!("ok-pre-{i}"),
+                &format!("v-ok-pre-{i}"),
+                &format!("run-ok-pre-{i}"),
+                Some(&format!("tree-ok-pre-{i}")),
+                8_000,
+                false,
+            );
+        }
+        push_landed(
+            &mut events,
+            "ok-missing",
+            "v-ok-missing",
+            "run-ok-missing",
+            None,
+            7_000,
+            false,
+        );
+        let mut c3 = Collector::new();
+        for ev in &events {
+            c3.observe_event(ev);
+        }
+        let r3 = c3.finish().report;
+        assert_eq!(r3.performance_items[0].state, PerformanceItemState::Active);
+        assert_eq!(r3.performance_items[0].consecutive_within_target_trees, 0);
+
+        // 4. Five successive within-target distinct landed trees -> RECOVERED!
+        for i in 1..=5 {
+            push_landed(
+                &mut events,
+                &format!("ok-{i}"),
+                &format!("v-ok-{i}"),
+                &format!("run-ok-{i}"),
+                Some(&format!("tree-ok-{i}")),
+                8_500,
+                false,
+            );
+        }
+        let mut c4 = Collector::new();
+        for ev in &events {
+            c4.observe_event(ev);
+        }
+        let r4 = c4.finish().report;
+        let item4 = &r4.performance_items[0];
+        assert_eq!(item4.state, PerformanceItemState::Recovered);
+        assert!(!item4.priority);
+        assert!(item4.recovered_at.is_some());
+        assert_eq!(item4.consecutive_within_target_trees, 5);
+
+        // 5. Reopen with a >=2x target (21s vs 10s) advisory overrun -> REOPENS same group with DoubleTargetRun priority!
+        push_landed(
+            &mut events,
+            "reopen",
+            "v-reopen",
+            "run-reopen",
+            Some("tree-reopen"),
+            21_000,
+            false,
+        );
+        let mut c5 = Collector::new();
+        for ev in &events {
+            c5.observe_event(ev);
+        }
+        // Also verify replaced-declaration labeling when current budget changed to 8s.
+        let current = BTreeMap::from([(
+            "unit".to_string(),
+            CurrentDeclaration {
+                declaration_digest: "sha256:decl-adv".into(),
+                command_digest: sha256_digest(b"run-unit"),
+                budget_ms: Some(8_000),
+                policy_mode: PolicyMode::Advisory,
+            },
+        )]);
+        let r5 = c5.finish_with_current(&current).report;
+        assert_eq!(r5.performance_items.len(), 1);
+        let item5 = &r5.performance_items[0];
+        assert_eq!(item5.state, PerformanceItemState::Active);
+        assert_eq!(item5.reopened_count, 1);
+        assert!(item5.last_reopened_at.is_some());
+        assert!(item5.recovered_at.is_none());
+        assert!(item5.priority);
+        assert!(item5
+            .priority_reasons
+            .contains(&PriorityReason::DoubleTargetRun));
+        assert!(item5.replaced);
+        assert!(r5.groups[0].replaced);
+        assert_eq!(item5.peak_excess_ms, Some(11_000));
+        assert_eq!(item5.worst_run_ms, Some(21_000));
+        assert_eq!(item5.lifetime_advisory_overrun_trees, 6);
+        assert_eq!(item5.lifetime_busy_host_advisory_trees, 2);
+        assert_eq!(item5.lifetime_unexplained_advisory_trees, 4);
+        assert!(item5.affected_changes.contains(&"m1".to_string()));
+        assert!(item5.affected_changes.contains(&"reopen".to_string()));
+        assert!(item5.receipt_links.contains(&"v-shared-1".to_string()));
+        assert!(item5.receipt_links.contains(&"v-reopen".to_string()));
     }
 }

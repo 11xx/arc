@@ -6,10 +6,20 @@ use crate::commands::gate_reports;
 const WORKSPACE_GATES_SCHEMA: &str = "arc-workspace-gates/1";
 
 #[derive(Serialize)]
+struct WorkspacePerformanceItem {
+    project: String,
+    anchor: String,
+    #[serde(flatten)]
+    item: crate::gate_overruns::PerformanceItem,
+}
+
+#[derive(Serialize)]
 struct Output {
     schema: &'static str,
     scope: BacklogScope,
     collection: CollectionManifest,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    performance_items: Vec<WorkspacePerformanceItem>,
     projects: Vec<ProjectGates>,
     unreachable: Vec<UnreachableProject>,
     retired: Vec<RetiredProject>,
@@ -39,6 +49,7 @@ pub(super) fn report(scope: WorkspaceScope, show_retired: bool, json: bool) -> R
             retired: 0,
             failures: Vec::new(),
         },
+        performance_items: Vec::new(),
         projects: Vec::new(),
         unreachable: Vec::new(),
         retired: Vec::new(),
@@ -156,9 +167,77 @@ pub(super) fn report(scope: WorkspaceScope, show_retired: bool, json: bool) -> R
             .cmp(&paid(a))
             .then_with(|| a.project.cmp(&b.project))
     });
+    for project in &output.projects {
+        if let Some(report) = &project.report {
+            for item in &report.overruns.performance_items {
+                output.performance_items.push(WorkspacePerformanceItem {
+                    project: project.project.clone(),
+                    anchor: project.anchor.clone(),
+                    item: item.clone(),
+                });
+            }
+        }
+    }
+    output.performance_items.sort_by(|a, b| {
+        (
+            a.item.state,
+            std::cmp::Reverse(a.item.priority),
+            std::cmp::Reverse(a.item.recent_unexplained_advisory_trees),
+            &a.project,
+            &a.item.key,
+        )
+            .cmp(&(
+                b.item.state,
+                std::cmp::Reverse(b.item.priority),
+                std::cmp::Reverse(b.item.recent_unexplained_advisory_trees),
+                &b.project,
+                &b.item.key,
+            ))
+    });
     if json {
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
+        if !output.performance_items.is_empty() {
+            let active = output
+                .performance_items
+                .iter()
+                .filter(|entry| {
+                    entry.item.state == crate::gate_overruns::PerformanceItemState::Active
+                })
+                .count();
+            let priority = output
+                .performance_items
+                .iter()
+                .filter(|entry| entry.item.priority)
+                .count();
+            let recovered = output.performance_items.len() - active;
+            println!(
+                "workspace performance items: {active} active ({priority} priority), {recovered} recovered"
+            );
+            for entry in &output.performance_items {
+                let target = entry.item.key.target_branch.as_deref().unwrap_or("unknown");
+                let badge = if entry.item.priority {
+                    " [PRIORITY]"
+                } else {
+                    ""
+                };
+                let replaced = if entry.item.replaced {
+                    " [replaced]"
+                } else {
+                    ""
+                };
+                println!(
+                    "  [{}]{badge} {} {target}/{}{replaced}: recent {}/{} unexplained, lifetime {} advisory trees ({} changes)",
+                    entry.item.state.as_str(),
+                    entry.project,
+                    entry.item.key.gate,
+                    entry.item.recent_unexplained_advisory_trees,
+                    entry.item.recent_window_trees,
+                    entry.item.lifetime_advisory_overrun_trees,
+                    entry.item.affected_changes.len(),
+                );
+            }
+        }
         for project in &output.projects {
             println!(
                 "{}: {}",

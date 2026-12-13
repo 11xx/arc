@@ -792,9 +792,9 @@ enum Cmd {
     /// duration_ms samples are identified and excluded from budget shares. Lists budgets,
     /// totals, budget suspensions in force, recent landing costs with the
     /// preparation they paid, arc's own command time and landing time, the
-    /// latest over-budget run, receipt cost kinds, and deduplicated grouped
-    /// overrun observations with verified landing links and explicit join gaps
-    /// (arc guide gate-costs). Reads record
+    /// latest over-budget run, receipt cost kinds, deduplicated grouped overrun
+    /// observations with verified landing links and join gaps, and derived
+    /// active/recovered performance items (arc guide gate-costs). Reads record
     /// no events and do not require a parseable append policy. JSON: arc-gates/1.
     Gates {
         /// Inspect coverage or measure commands without recording evidence
@@ -2485,7 +2485,8 @@ enum Cmd {
     /// Use this guard from push and release tooling before publishing that revision.
     /// Scratch checkout preparation and build leases follow .arc/worktrees.toml; stable
     /// storage never substitutes for complete publication evidence. Fresh and cached
-    /// receipts must meet current budgets; --skip-green never retries a budget refusal.
+    /// receipts must meet current budgets on the strict publication surface
+    /// (advisory mode resolves to legacy; hard stays hard); --skip-green never retries a budget refusal.
     Publication {
         /// Local branch to check; budget authority comes from accepted integration
         /// history or its associated change (--change selects that change)
@@ -2534,9 +2535,10 @@ enum Cmd {
     /// descendant was accounted for.
     /// `load_average` and `core_count` describe the host at command start.
     /// These fields appear in `show --json` and `status`; attestations carry none.
-    /// Budgets judge command run_ms under arc guide gates. An over-budget raw pass
-    /// exits 1 unless the busy-host rule or an active ledger budget suspension
-    /// (`arc gates suspend`) accepts it; a refusal needs --rerun.
+    /// Budgets judge command run_ms under arc guide gates (`budget_mode`:
+    /// `advisory` accepts completed measured integration passes with a warning,
+    /// `legacy` requires busy-host proof or active `arc gates suspend`, `hard`
+    /// refuses even on busy hosts). A refusal exits 1 and needs --rerun.
     /// Untimed evidence is unmeasured.
     /// Validated `Witness:` and `Change-size:` trailers over `merge-base..head`
     /// (`arc guide contributions`) bind reuse identity and pass via `ARC_WITNESSES`

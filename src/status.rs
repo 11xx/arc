@@ -307,11 +307,13 @@ impl GateStatus {
         if self.batch_acceptance_missing {
             return Some("concurrent batch acceptance is not current on this store and host; run the gate alone or measure the current batch".into());
         }
-        if let Some(reason) = self.budget.reason(
-            &self.timing,
-            self.execution_host.as_deref().unwrap_or("unrecorded"),
-        ) {
-            return Some(reason);
+        if self.result == "pass" && !self.timed_out {
+            if let Some(reason) = self.budget.reason(
+                &self.timing,
+                self.execution_host.as_deref().unwrap_or("unrecorded"),
+            ) {
+                return Some(reason);
+            }
         }
         // Before the provenance checks: this evidence may be perfectly good
         // provenance for a command the gate no longer declares, and saying
@@ -390,7 +392,11 @@ impl GateStatus {
         if self.green_at_head {
             return "integrate".into();
         }
-        if !self.budget.accepted() && self.evidence_event_id.is_some() {
+        if self.result == "pass"
+            && !self.timed_out
+            && !self.budget.accepted()
+            && self.evidence_event_id.is_some()
+        {
             return format!("inspect_gate_budget:{}", self.name);
         }
         // While the tree is dirty, no local run can produce evidence that
@@ -4234,9 +4240,21 @@ fn build_report(
             Some(tree) => state.gate_falsification_at_tree(name, tree, &resolve_tree),
             None => state.gate_falsification_at(name, &e.revision),
         });
-        let budget =
-            gate.budget_judgement(evidence.map(|e| &e.timing).unwrap_or(&Default::default()));
-        let budget_ok = budget.accepted();
+        let outcome = evidence.map_or(
+            crate::gate_budget::ExecutionOutcome {
+                result: crate::model::VerifyResult::Fail,
+                timed_out: false,
+                interrupted: false,
+            },
+            |e| crate::gate_budget::ExecutionOutcome::from_receipt(e.result, e.timed_out),
+        );
+        let budget_decision = gate.destination_budget_decision(
+            outcome,
+            crate::gate_budget::BudgetSurface::Integration,
+            evidence.map(|e| &e.timing).unwrap_or(&Default::default()),
+        );
+        let budget = budget_decision.to_judgement();
+        let budget_ok = budget_decision.accepted();
         let branch_head_evidence =
             evaluated_tree
                 .as_ref()
@@ -4256,7 +4274,16 @@ fn build_report(
                             && matches_declaration(entry, gate)
                             && (gate.environment.is_none() || entry.environment.is_some())
                             && entry.green_at_head(state.eligible_dirty_tree_waiver())
-                            && gate.budget_judgement(&entry.timing).accepted()
+                            && gate
+                                .destination_budget_decision(
+                                    crate::gate_budget::ExecutionOutcome::from_receipt(
+                                        entry.result,
+                                        entry.timed_out,
+                                    ),
+                                    crate::gate_budget::BudgetSurface::Integration,
+                                    &entry.timing,
+                                )
+                                .accepted()
                     };
                     state
                         .gate_evidence_at_tree_matching(
@@ -4563,6 +4590,23 @@ fn build_report(
                     code: "scope-growth",
                     detail: drift.advisory_triggers.join("; "),
                 });
+            }
+        }
+        for gate in &gate_statuses {
+            if gate.green_at_head
+                && gate.budget.verdict == crate::gate_budget::BudgetVerdict::AdvisoryOverrun
+            {
+                if let Some(line) = crate::gate_budget::acceptance_line(&gate.budget) {
+                    let prefix = if gate.budget.reaches_double_target() {
+                        " (>=2x target)"
+                    } else {
+                        ""
+                    };
+                    advisories.push(Advisory {
+                        code: "gate-advisory-overrun",
+                        detail: format!("gate {}{prefix}: {line}", gate.name),
+                    });
+                }
             }
         }
     }

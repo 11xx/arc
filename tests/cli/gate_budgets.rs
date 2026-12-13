@@ -812,25 +812,36 @@ fn a_removed_destination_gate_refusal_names_the_two_step_route() {
     }
 }
 
-/// Claim: typed `budget_mode` and `[budget] mode` declarations parse cleanly in
-/// project and operator files and reject invalid values, while keeping live
-/// gate eligibility unchanged until consumers are wired.
+/// Claim: typed `budget_mode` and `[budget] mode` declarations govern live
+/// eligibility (`advisory` accepts +1 ms over on integration, operator `hard`
+/// overrides without spurious budget errors and refuses integration leaving
+/// destination unchanged, and invalid mode values refuse loudly).
 #[test]
-fn typed_budget_mode_parses_cleanly_without_changing_live_eligibility() {
+fn typed_budget_mode_parses_cleanly_and_governs_live_eligibility() {
     let repo = Repo::new();
     repo.redeclare_gates(
         "[budget]\ntotal = '10s'\nmode = 'advisory'\n\
          [gates.unit]\ncommand = 'true'\nbudget = '10s'\nbudget_mode = 'advisory'\n",
     );
-    let (id, wt, _) = change_with_patchset(&repo, "advisory-inactive");
+    let (id, wt, _) = change_with_patchset(&repo, "advisory-active");
     approve(&repo, &wt);
-    // Live eligibility stays on the existing strict path in S2: +1 ms over still refuses.
-    verify(&repo, &wt, 10_001, 1);
+    // Advisory mode accepts +1 ms over on ordinary integration as `advisory-overrun`.
+    verify(&repo, &wt, 10_001, 0);
     assert_eq!(
         status(&repo, &wt, &id)["gates"][0]["budget"]["verdict"],
-        "over-budget"
+        "advisory-overrun"
     );
-    assert_eq!(status(&repo, &wt, &id)["gates"][0]["green_at_head"], false);
+    assert_eq!(status(&repo, &wt, &id)["gates"][0]["green_at_head"], true);
+    repo.arc(&wt).args(["check", &id]).assert().success();
+
+    // Operator `[budget] mode = 'hard'` without `total` parses cleanly without
+    // generating spurious budget errors and strictly overrides advisory on the
+    // existing receipt without moving destination.
+    repo.declare_gates_locally("[budget]\nmode = 'hard'\n");
+    let hard_status = status(&repo, &wt, &id);
+    assert_eq!(hard_status["budget_errors"].as_array().unwrap().len(), 0);
+    assert_eq!(hard_status["gates"][0]["budget"]["verdict"], "over-budget");
+    assert_eq!(hard_status["gates"][0]["green_at_head"], false);
     repo.arc(&wt).args(["check", &id]).assert().code(5);
     let before = repo.head(&repo.root);
     repo.arc(&repo.root)
@@ -838,17 +849,6 @@ fn typed_budget_mode_parses_cleanly_without_changing_live_eligibility() {
         .assert()
         .code(5);
     assert_eq!(repo.head(&repo.root), before);
-
-    // Operator `[budget] mode = 'hard'` without `total` parses cleanly without
-    // generating spurious budget errors.
-    repo.declare_gates_locally("[budget]\nmode = 'hard'\n");
-    assert_eq!(
-        status(&repo, &wt, &id)["budget_errors"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0
-    );
 
     // Invalid `budget_mode` value is refused loudly.
     repo.declare_gates_locally("[budget]\nmode = 'permissive'\n");
