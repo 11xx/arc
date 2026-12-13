@@ -161,6 +161,76 @@ fn journal_notice(line: &[u8], dir: &Path) -> bool {
     }
 }
 
+/// Machine-readable ledger presence report (`arc ledger status --json`).
+pub const LEDGER_STATUS_SCHEMA: &str = "arc-ledger-status/1";
+
+/// Machine-readable exact raw event lookup (`arc events --id <EVENT_ID>`).
+pub const EVENT_LOOKUP_SCHEMA: &str = "arc-event/1";
+
+#[derive(Debug, Serialize)]
+struct LedgerStatusOutput {
+    schema: &'static str,
+    state: crate::store::LedgerPresence,
+    ledger_exists: Option<bool>,
+    ledger_root: Option<String>,
+    repository_id: Option<String>,
+    change_count: Option<usize>,
+    cause: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct EventLookupOutput {
+    schema: &'static str,
+    scope: &'static str,
+    change_id: Option<String>,
+    event_id: String,
+    event: serde_json::Value,
+}
+
+/// Report whether this directory has a repository and initialized change
+/// ledger, without creating directories, config files, locks, or Git refs.
+pub fn ledger_status(ctx: &Ctx, json: bool) -> Result<i32> {
+    let status = Store::ledger_status(&ctx.cwd);
+    let exit = i32::from(status.state == crate::store::LedgerPresence::Unreadable);
+    let output = LedgerStatusOutput {
+        schema: LEDGER_STATUS_SCHEMA,
+        state: status.state,
+        ledger_exists: status.ledger_exists,
+        ledger_root: status
+            .ledger_root
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        repository_id: status.repository_id,
+        change_count: status.change_count,
+        cause: status.cause,
+    };
+    if json {
+        println!("{}", serde_json::to_string(&output)?);
+    } else {
+        let state_label = match output.state {
+            crate::store::LedgerPresence::NoRepository => "no-repository",
+            crate::store::LedgerPresence::Absent => "absent",
+            crate::store::LedgerPresence::Empty => "empty",
+            crate::store::LedgerPresence::Present => "present",
+            crate::store::LedgerPresence::Unreadable => "unreadable",
+        };
+        println!("state: {state_label}");
+        if let Some(root) = &output.ledger_root {
+            println!("ledger_root: {root}");
+        }
+        if let Some(repository_id) = &output.repository_id {
+            println!("repository_id: {repository_id}");
+        }
+        if let Some(change_count) = output.change_count {
+            println!("changes: {change_count}");
+        }
+        if let Some(cause) = &output.cause {
+            println!("cause: {cause}");
+        }
+    }
+    Ok(exit)
+}
+
 /// Replay raw ledger events as compact NDJSON, optionally continuing as new
 /// event files arrive. Local issuance order equals ID order across processes.
 /// A cursor waits below every unresolved provisional reservation.
@@ -171,6 +241,7 @@ fn journal_notice(line: &[u8], dir: &Path) -> bool {
 /// should show which one it chose.
 pub struct EventsArgs<'a> {
     pub follow: bool,
+    pub event_id: Option<&'a str>,
     pub change: Option<&'a str>,
     pub tags: &'a [String],
     pub repository_scope: bool,
@@ -179,9 +250,89 @@ pub struct EventsArgs<'a> {
     pub exec_command: Option<&'a str>,
 }
 
+fn event_by_id(
+    ctx: &Ctx,
+    id: &str,
+    change: Option<&str>,
+    repository_scope: bool,
+    event_type: Option<&str>,
+) -> Result<()> {
+    ids::validate_id_component(id)?;
+    let root = Store::resolve_root(&ctx.cwd)?;
+    let store = match Store::open_at_for(&root, &ctx.cwd) {
+        Ok(Some(mut store)) => {
+            store.read_only = true;
+            store
+        }
+        Ok(None) => {
+            bail!(
+                "event {id} missing: no initialized ledger at {}",
+                root.display()
+            );
+        }
+        Err(error) => {
+            bail!("event {id} unreadable: {error:#}");
+        }
+    };
+    let change_id = change
+        .map(|reference| store.resolve_change(reference))
+        .transpose()?;
+    match store.find_raw_event_by_id(id, change_id.as_deref(), repository_scope)? {
+        crate::store::EventLookup::Found(record) => {
+            if let Some(wanted) = event_type {
+                let actual = record
+                    .event
+                    .get("event_type")
+                    .and_then(serde_json::Value::as_str);
+                if actual != Some(wanted) {
+                    bail!(
+                        "event {id} missing for --type {wanted}: found event_type {} in {}",
+                        actual.unwrap_or("<missing>"),
+                        record.scope.label()
+                    );
+                }
+            }
+            let (scope, change_id) = match record.scope {
+                crate::store::EventScope::Repository => ("repository", None),
+                crate::store::EventScope::Change(cid) => ("change", Some(cid)),
+            };
+            let output = EventLookupOutput {
+                schema: EVENT_LOOKUP_SCHEMA,
+                scope,
+                change_id,
+                event_id: record.event_id,
+                event: record.event,
+            };
+            let mut out = std::io::stdout().lock();
+            let mut line = serde_json::to_vec(&output)?;
+            line.push(b'\n');
+            out.write_all(&line)?;
+            out.flush()?;
+            Ok(())
+        }
+        crate::store::EventLookup::Missing { searched } => {
+            bail!("event {id} missing: not found in {searched}")
+        }
+        crate::store::EventLookup::Ambiguous { matches } => {
+            let scopes = matches
+                .iter()
+                .map(crate::store::EventScope::label)
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "event {id} ambiguous: matched multiple scopes ({scopes}); narrow with --repository or --change <change>"
+            )
+        }
+        crate::store::EventLookup::Unreadable { errors } => {
+            bail!("event {id} unreadable: {}", errors.join("; "))
+        }
+    }
+}
+
 pub fn events(ctx: &Ctx, args: EventsArgs<'_>) -> Result<()> {
     let EventsArgs {
         follow,
+        event_id,
         change,
         tags,
         repository_scope,
@@ -189,11 +340,26 @@ pub fn events(ctx: &Ctx, args: EventsArgs<'_>) -> Result<()> {
         since,
         exec_command,
     } = args;
+    if let Some(id) = event_id {
+        return event_by_id(ctx, id, change, repository_scope, event_type);
+    }
     if change.is_some() && !tags.is_empty() {
         bail!("--change and --tag select different scopes; supply one");
     }
     let mut follower = follow.then(Follower::open);
-    let store = ctx.store()?;
+    let store = if follow || ctx.for_partner_repo {
+        ctx.store()?
+    } else {
+        match Store::discover_existing_for_reading(&ctx.cwd)? {
+            Some(store) => store,
+            None => {
+                if let Some(reference) = change {
+                    bail!("no change matches {reference:?}");
+                }
+                return Ok(());
+            }
+        }
+    };
     // A flag rather than a reserved reference value: `repository` is a
     // perfectly good slug, and a magic string would shadow the change a
     // caller actually named.

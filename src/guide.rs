@@ -118,6 +118,15 @@ SAY WHO YOU ARE (before the first write)
   `messages --since` filters recording timestamps, which imports preserve;
   recover older imported messages by reading without that filter. Other
   timestamp views describe recorded clocks rather than local arrival order.
+  `events --id ID` resolves one exact event ID across repository and change raw
+  event files (plus import batches) without reducing any change, emitting one
+  `arc-event/1` JSON object (`scope`, `change_id`, `event_id`, `event`) or
+  failing explicitly as `missing`, `ambiguous`, or `unreadable`; narrow with
+  `--repository` or `--change` when needed. `arc ledger status [--json]`
+  reports whether a repository and change ledger exist (`no-repository`,
+  `absent`, `empty`, `present`, or `unreadable` with `cause`) using the same
+  discovery path without creating ledger files, locks, or Git refs; `arc list
+  --json` keeps its plain JSON array output and likewise creates no ledger.
 
   Every event records who wrote it. Most writes accept an undeclared
   identity. In that case arc records an actor nobody claimed:
@@ -6536,6 +6545,11 @@ EXIT CODES
       failed; the rows that were read still print.
     `arc journal render --json` exits 16 when any address failed to render;
       its entry carries the error and the other pages still render.
+    `arc ledger status` exits 0 for `no-repository`, `absent`, `empty`, and
+      `present`, and exits 1 for `unreadable` while still printing its report
+      (or `arc-ledger-status/1` JSON) on stdout.
+    `arc events --id` exits 0 with one `arc-event/1` JSON record, and exits 1
+      with an explicit `missing`, `ambiguous`, or `unreadable` error on stderr.
     `arc doctor` exits 1 when problems are present and 0 for a clean or
       advice-only ledger; a ledger it cannot read also exits 1, with the
       error on stderr and no report.
@@ -8631,53 +8645,55 @@ SCHEMAS
   `arc-trailer-edits/1` are two.
 
   Commitments, derived views:
-    `arc-forge-view/1`               arc forge show --json; forge reconstruction
-    `arc-state/3`                    arc show --json
-    `arc-trailers/1`                 arc trailers --json
-    `arc-status/27`                  arc status (review_guards, see repair)
-    `arc-assurance/1`                arc query --assurance --json
-    `arc-debt-list/1`                arc debt-list --json
-    `arc-audit-packet/1`             arc debt-list --packet
-    `arc-check/4`                    arc check --json
-    `arc-inbox/11`                   arc inbox --json
-    `arc-catchup/12`                 arc catchup --json; git_health, opt. t3_delegates
-    `arc-journal-catchup/9`          arc journal catchup --json
-    `arc-resume/8`                   arc resume --json
-    `arc-startup/1` + `arc-observation/1`  arc resume --startup --json
-    `arc-explain/2`                  arc explain --json
-    `arc-watch/1`                    arc watch --json, stdin of arc watch --exec
-    `arc-config/1`                   arc config
-    `arc-accept/1`                   arc accept --json
-    `arc-export/1`                   arc export --json
-    `arc-import/1`                   arc import --json
-    `arc-integration-plan/1`         arc integrate --dry-run --json
-    `arc-landing-plan/1`             arc land --dry-run --json
-    `arc-composition-preview/1`      arc land --preview --json
-    `arc-composition-diagnosis/1`    arc land --preview --diagnose --json
-    `arc-multi-repo-landing-plan/1`  arc land <local> <proj>::<chg> --dry-run --json
-    `arc-verify-preview/1`           arc verify --dry-run --json
-    `arc-check-timings/1`            optional gate timings file; guide gate-costs
-    `arc-gate-delta/1`               gate selector stdin
-    `arc-gate-selection/1`           gate selector stdout
-    `arc-provisional-transition/2`   arc integrate --provisional --json
-    `arc-brief/2`                    arc brief --json
-    `arc-journal-artifact/3`         arc journal show --json
-    `arc-journal-entry/1`            arc journal show <entry address> --json
-    `arc-journal-open/1`             arc journal open --json
-    `arc-feedback/1`                 arc feedback <project> --json
-    `arc-feedback-list/1`            arc feedback <project> --list --json
-    `arc-journal-pins/1`             arc journal pins --json
-    `arc-journal-workbenches/1`      arc journal workbench list --json
-    `arc-journal-render/1`           arc journal render --json
-    `arc-journal-inventory/6`        arc journal inventory --json
-    `arc-rescue/5`                   arc rescue --json (opt. `t3_delegates`)
-    `arc-review/5`                   arc review --json
-    `arc-receipt-result/1`           arc review|audit --receipt --json (optional item `dropped_causes`, `warnings`)
-    `arc-findings/3`                 arc findings --format json
-    `arc-blocker-status/1`           arc blocker-status --json
-    `arc-metadata/1`                 arc metadata --json
-    `arc-chain/5`                    arc chain --json
-    `arc-candidate/1`                arc candidate show|list --json
+    `arc-forge-view/1` arc forge show --json; forge reconstruction
+    `arc-state/3` arc show --json
+    `arc-trailers/1` arc trailers --json
+    `arc-status/27` arc status (review_guards, see repair)
+    `arc-assurance/1` arc query --assurance --json
+    `arc-debt-list/1` arc debt-list --json
+    `arc-audit-packet/1` arc debt-list --packet
+    `arc-check/4` arc check --json
+    `arc-inbox/11` arc inbox --json
+    `arc-catchup/12` arc catchup --json; git_health, opt. t3_delegates
+    `arc-journal-catchup/9` arc journal catchup --json
+    `arc-resume/8` arc resume --json
+    `arc-startup/1` + `arc-observation/1` arc resume --startup --json
+    `arc-explain/2` arc explain --json
+    `arc-watch/1` arc watch --json, stdin of arc watch --exec
+    `arc-event/1` arc events --id <ID>
+    `arc-ledger-status/1` arc ledger status --json
+    `arc-config/1` arc config
+    `arc-accept/1` arc accept --json
+    `arc-export/1` arc export --json
+    `arc-import/1` arc import --json
+    `arc-integration-plan/1` arc integrate --dry-run --json
+    `arc-landing-plan/1` arc land --dry-run --json
+    `arc-composition-preview/1` arc land --preview --json
+    `arc-composition-diagnosis/1` arc land --preview --diagnose --json
+    `arc-multi-repo-landing-plan/1` arc land <local> <proj>::<chg> --dry-run --json
+    `arc-verify-preview/1` arc verify --dry-run --json
+    `arc-check-timings/1` optional gate timings file; guide gate-costs
+    `arc-gate-delta/1` gate selector stdin
+    `arc-gate-selection/1` gate selector stdout
+    `arc-provisional-transition/2` arc integrate --provisional --json
+    `arc-brief/2` arc brief --json
+    `arc-journal-artifact/3` arc journal show --json
+    `arc-journal-entry/1` arc journal show <entry address> --json
+    `arc-journal-open/1` arc journal open --json
+    `arc-feedback/1` arc feedback <project> --json
+    `arc-feedback-list/1` arc feedback <project> --list --json
+    `arc-journal-pins/1` arc journal pins --json
+    `arc-journal-workbenches/1` arc journal workbench list --json
+    `arc-journal-render/1` arc journal render --json
+    `arc-journal-inventory/6` arc journal inventory --json
+    `arc-rescue/5` arc rescue --json (opt. `t3_delegates`)
+    `arc-review/5` arc review --json
+    `arc-receipt-result/1` arc review|audit --receipt --json (optional item `dropped_causes`, `warnings`)
+    `arc-findings/3` arc findings --format json
+    `arc-blocker-status/1` arc blocker-status --json
+    `arc-metadata/1` arc metadata --json
+    `arc-chain/5` arc chain --json
+    `arc-candidate/1` arc candidate show|list --json
     `arc-gates/1` arc gates --json
     `arc-gate-admission/1` arc gates admission [cancel] --json
     `arc-gate-paths/1` arc gates paths --json

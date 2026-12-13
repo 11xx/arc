@@ -188,6 +188,144 @@ struct StoreConfig {
     created_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// Presence state of the change ledger for one working directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LedgerPresence {
+    /// Not inside a Git repository (and no `ARC_DATA_DIR` override is set).
+    NoRepository,
+    /// Repository (or override) resolved, but no initialized ledger exists yet.
+    Absent,
+    /// Initialized ledger exists and is readable, with zero changes.
+    Empty,
+    /// Initialized ledger exists and is readable, with at least one change.
+    Present,
+    /// Repository discovery, configuration, or ledger reading failed.
+    Unreadable,
+}
+
+/// Read-only presence report for a directory's change ledger.
+#[derive(Debug, Clone)]
+pub struct LedgerStatus {
+    pub state: LedgerPresence,
+    pub ledger_exists: Option<bool>,
+    pub ledger_root: Option<PathBuf>,
+    pub repository_id: Option<String>,
+    pub change_count: Option<usize>,
+    pub cause: Option<String>,
+}
+
+/// Scope that owns one ledger event record.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EventScope {
+    Repository,
+    Change(String),
+}
+
+impl EventScope {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Repository => "repository".to_string(),
+            Self::Change(change_id) => format!("change {change_id}"),
+        }
+    }
+}
+
+/// One raw ledger event resolved by exact event ID without state reduction.
+#[derive(Debug, Clone)]
+pub struct RawEventRecord {
+    pub scope: EventScope,
+    pub event_id: String,
+    pub event: serde_json::Value,
+}
+
+/// Outcome of resolving one exact event ID across raw ledger records.
+#[derive(Debug)]
+pub enum EventLookup {
+    Found(RawEventRecord),
+    Missing { searched: String },
+    Ambiguous { matches: Vec<EventScope> },
+    Unreadable { errors: Vec<String> },
+}
+
+/// Distinguish an actual non-repository directory from one whose Git metadata
+/// could not be read, using the same `GIT_CEILING_DIRECTORIES` scope as Git.
+fn check_git_markers(cwd: &Path, error: anyhow::Error) -> Result<()> {
+    let limits = std::env::var_os("GIT_CEILING_DIRECTORIES").unwrap_or_default();
+    let ceilings: Vec<_> = std::env::split_paths(&limits)
+        .filter(|path| path.is_absolute())
+        .map(|path| crate::config::resolved(&path))
+        .collect();
+    let resolved_cwd = crate::config::resolved(cwd);
+    for ancestor in resolved_cwd.ancestors() {
+        if ancestor != resolved_cwd && ceilings.iter().any(|limit| limit == ancestor) {
+            break;
+        }
+        let marker = ancestor.join(".git");
+        match marker.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot inspect {}", marker.display()));
+            }
+            Ok(_) => {
+                return Err(error).with_context(|| {
+                    format!("cannot resolve Git metadata at {}", marker.display())
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify that a ledger root lacking `config.json` is genuinely absent or an
+/// empty readable directory rather than a broken symlink, file, or unreadable
+/// directory.
+fn check_absent_root(root: &Path) -> Result<()> {
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", root.display())),
+        Ok(_) => {
+            let meta =
+                fs::metadata(root).with_context(|| format!("cannot inspect {}", root.display()))?;
+            if !meta.is_dir() {
+                bail!("ledger root {} is not a directory", root.display());
+            }
+            fs::read_dir(root).with_context(|| format!("cannot read {}", root.display()))?;
+            Ok(())
+        }
+    }
+}
+
+fn validate_raw_event_record(
+    scope: &EventScope,
+    event_id: &str,
+    value: &serde_json::Value,
+) -> std::result::Result<(), String> {
+    if !value.is_object() {
+        return Err("event record is not a JSON object".to_string());
+    }
+    match value.get("event_id").and_then(serde_json::Value::as_str) {
+        Some(recorded) if recorded == event_id => {}
+        Some(recorded) => {
+            return Err(format!(
+                "recorded event_id {recorded:?} does not match {event_id:?}"
+            ));
+        }
+        None => return Err("event record has no string event_id".to_string()),
+    }
+    let expected_change_id = match scope {
+        EventScope::Repository => Store::REPOSITORY_SCOPE,
+        EventScope::Change(change_id) => change_id.as_str(),
+    };
+    match value.get("change_id").and_then(serde_json::Value::as_str) {
+        Some(recorded) if recorded == expected_change_id => Ok(()),
+        Some(recorded) => Err(format!(
+            "recorded change_id {recorded:?} does not match expected scope {expected_change_id:?}"
+        )),
+        None => Err("event record has no string change_id".to_string()),
+    }
+}
+
 /// Every change's state in a ledger, either borrowed from the process-wide
 /// shared map or owned for an unshared read.
 pub(crate) enum AllStates {
@@ -1311,6 +1449,97 @@ impl Store {
         Ok(store)
     }
 
+    /// Inspect whether a change ledger exists for `cwd` without creating any
+    /// directory, config file, lock file, or Git ref.
+    pub fn ledger_status(cwd: &Path) -> LedgerStatus {
+        let root = match Self::resolve_root(cwd) {
+            Ok(root) => root,
+            Err(error) if error.is::<gitio::OutsideRepository>() => {
+                return match check_git_markers(cwd, error) {
+                    Ok(()) => LedgerStatus {
+                        state: LedgerPresence::NoRepository,
+                        ledger_exists: Some(false),
+                        ledger_root: None,
+                        repository_id: None,
+                        change_count: None,
+                        cause: None,
+                    },
+                    Err(unreadable) => LedgerStatus {
+                        state: LedgerPresence::Unreadable,
+                        ledger_exists: None,
+                        ledger_root: None,
+                        repository_id: None,
+                        change_count: None,
+                        cause: Some(format!("{unreadable:#}")),
+                    },
+                };
+            }
+            Err(error) => {
+                return LedgerStatus {
+                    state: LedgerPresence::Unreadable,
+                    ledger_exists: None,
+                    ledger_root: None,
+                    repository_id: None,
+                    change_count: None,
+                    cause: Some(format!("{error:#}")),
+                };
+            }
+        };
+        match Self::open_at_for(&root, cwd) {
+            Ok(Some(mut store)) => {
+                store.read_only = true;
+                match store.list_change_ids() {
+                    Ok(ids) => LedgerStatus {
+                        state: if ids.is_empty() {
+                            LedgerPresence::Empty
+                        } else {
+                            LedgerPresence::Present
+                        },
+                        ledger_exists: Some(true),
+                        ledger_root: Some(root),
+                        repository_id: Some(store.repository_id),
+                        change_count: Some(ids.len()),
+                        cause: None,
+                    },
+                    Err(error) => LedgerStatus {
+                        state: LedgerPresence::Unreadable,
+                        ledger_exists: Some(true),
+                        ledger_root: Some(root),
+                        repository_id: Some(store.repository_id),
+                        change_count: None,
+                        cause: Some(format!("{error:#}")),
+                    },
+                }
+            }
+            Ok(None) => match check_absent_root(&root) {
+                Ok(()) => LedgerStatus {
+                    state: LedgerPresence::Absent,
+                    ledger_exists: Some(false),
+                    ledger_root: Some(root),
+                    repository_id: None,
+                    change_count: None,
+                    cause: None,
+                },
+                Err(error) => LedgerStatus {
+                    state: LedgerPresence::Unreadable,
+                    ledger_exists: None,
+                    ledger_root: Some(root),
+                    repository_id: None,
+                    change_count: None,
+                    cause: Some(format!("{error:#}")),
+                },
+            },
+            Err(error) => LedgerStatus {
+                state: LedgerPresence::Unreadable,
+                ledger_exists: None,
+                ledger_root: Some(root),
+                repository_id: None,
+                change_count: None,
+                cause: Some(format!("{error:#}")),
+            },
+        }
+    }
+
     fn discover_with(cwd: &Path, read_only: bool) -> Result<Store> {
         let root = Self::resolve_root(cwd)?;
         Self::discover_at_root(cwd, root, read_only)
@@ -2292,18 +2521,23 @@ impl Store {
     fn change_dir_ids(&self, dir: &Path) -> Result<BTreeSet<String>> {
         let _phase = crate::perf::phase("enumerate");
         let mut ids_out = BTreeSet::new();
-        if dir.is_dir() {
-            let mut visited = 0;
-            for entry in fs::read_dir(dir)? {
-                visited += 1;
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if entry.file_type()?.is_dir() && ids::validate_id_component(&name).is_ok() {
-                    ids_out.insert(name);
-                }
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(ids_out),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot read {}", dir.display()))
             }
-            enumerated("change", visited);
+        };
+        let mut visited = 0;
+        for entry in entries {
+            visited += 1;
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_dir() && ids::validate_id_component(&name).is_ok() {
+                ids_out.insert(name);
+            }
         }
+        enumerated("change", visited);
         Ok(ids_out)
     }
 
@@ -2317,7 +2551,14 @@ impl Store {
         }
         let matches: Vec<&String> = all.iter().filter(|c| c.starts_with(needle)).collect();
         match matches.len() {
-            0 => bail!("no change matches {needle:?}"),
+            0 => {
+                if needle.parse::<ulid::Ulid>().is_ok() {
+                    bail!(
+                        "no change matches {needle:?} (looks like an event ID; inspect with `arc events --id {needle}`)"
+                    );
+                }
+                bail!("no change matches {needle:?}");
+            }
             1 => Ok(matches[0].clone()),
             _ => bail!(
                 "ambiguous change {needle:?}: matches {}",
@@ -3992,6 +4233,208 @@ impl Store {
         events.extend(self.raw_repository_events_unseen(seen)?);
         events.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(events)
+    }
+
+    /// Resolve one raw event by exact event ID across repository and/or change
+    /// event files and import batches without replaying or reducing any change.
+    pub fn find_raw_event_by_id(
+        &self,
+        event_id: &str,
+        change_id: Option<&str>,
+        repository_only: bool,
+    ) -> Result<EventLookup> {
+        ids::validate_id_component(event_id)?;
+        if let Some(cid) = change_id {
+            ids::validate_id_component(cid)?;
+        }
+
+        let mut matches: BTreeMap<EventScope, serde_json::Value> = BTreeMap::new();
+        let mut errors: Vec<String> = Vec::new();
+
+        let inspect_file = |path: PathBuf,
+                            scope: EventScope,
+                            matches: &mut BTreeMap<EventScope, serde_json::Value>,
+                            errors: &mut Vec<String>| {
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) => {
+                    errors.push(format!(
+                        "{}: cannot read {}: {error}",
+                        scope.label(),
+                        path.display()
+                    ));
+                    return;
+                }
+            };
+            let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(value) => value,
+                Err(error) => {
+                    errors.push(format!(
+                        "{}: malformed event file {}: {error}",
+                        scope.label(),
+                        path.display()
+                    ));
+                    return;
+                }
+            };
+            if let Err(reason) = validate_raw_event_record(&scope, event_id, &value) {
+                errors.push(format!(
+                    "{}: malformed event file {}: {reason}",
+                    scope.label(),
+                    path.display()
+                ));
+                return;
+            }
+            matches.insert(scope, value);
+        };
+
+        let inspect_batch = |scope: EventScope,
+                             value: serde_json::Value,
+                             matches: &mut BTreeMap<EventScope, serde_json::Value>,
+                             errors: &mut Vec<String>| {
+            if let Err(reason) = validate_raw_event_record(&scope, event_id, &value) {
+                errors.push(format!(
+                    "{}: malformed imported event {event_id}: {reason}",
+                    scope.label()
+                ));
+                return;
+            }
+            if let Some(existing) = matches.get(&scope) {
+                if existing != &value {
+                    errors.push(format!(
+                        "{}: event {event_id} has conflicting stored contents",
+                        scope.label()
+                    ));
+                }
+            } else {
+                matches.insert(scope, value);
+            }
+        };
+
+        let filename = format!("{event_id}.json");
+        let searched = if repository_only {
+            inspect_file(
+                self.repository_events_dir().join(&filename),
+                EventScope::Repository,
+                &mut matches,
+                &mut errors,
+            );
+            match self.import_batches() {
+                Ok(batches) => {
+                    for batch in batches {
+                        for value in batch.repository_events {
+                            if value.get("event_id").and_then(serde_json::Value::as_str)
+                                == Some(event_id)
+                            {
+                                inspect_batch(
+                                    EventScope::Repository,
+                                    value,
+                                    &mut matches,
+                                    &mut errors,
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(error) => errors.push(format!("imports: {error:#}")),
+            }
+            "repository events".to_string()
+        } else if let Some(cid) = change_id {
+            let scope = EventScope::Change(cid.to_string());
+            inspect_file(
+                self.events_dir(cid).join(&filename),
+                scope.clone(),
+                &mut matches,
+                &mut errors,
+            );
+            match self.import_batches() {
+                Ok(batches) => {
+                    for batch in batches {
+                        if batch.change_id != cid {
+                            continue;
+                        }
+                        for value in batch.events {
+                            if value.get("event_id").and_then(serde_json::Value::as_str)
+                                == Some(event_id)
+                            {
+                                inspect_batch(scope.clone(), value, &mut matches, &mut errors);
+                            }
+                        }
+                    }
+                }
+                Err(error) => errors.push(format!("imports: {error:#}")),
+            }
+            format!("change {cid}")
+        } else {
+            inspect_file(
+                self.repository_events_dir().join(&filename),
+                EventScope::Repository,
+                &mut matches,
+                &mut errors,
+            );
+            match self.change_dir_ids(&self.changes_dir()) {
+                Ok(change_ids) => {
+                    for cid in change_ids {
+                        inspect_file(
+                            self.events_dir(&cid).join(&filename),
+                            EventScope::Change(cid),
+                            &mut matches,
+                            &mut errors,
+                        );
+                    }
+                }
+                Err(error) => errors.push(format!("changes: {error:#}")),
+            }
+            match self.import_batches() {
+                Ok(batches) => {
+                    for batch in batches {
+                        for value in batch.repository_events {
+                            if value.get("event_id").and_then(serde_json::Value::as_str)
+                                == Some(event_id)
+                            {
+                                inspect_batch(
+                                    EventScope::Repository,
+                                    value,
+                                    &mut matches,
+                                    &mut errors,
+                                );
+                            }
+                        }
+                        for value in batch.events {
+                            if value.get("event_id").and_then(serde_json::Value::as_str)
+                                == Some(event_id)
+                            {
+                                inspect_batch(
+                                    EventScope::Change(batch.change_id.clone()),
+                                    value,
+                                    &mut matches,
+                                    &mut errors,
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(error) => errors.push(format!("imports: {error:#}")),
+            }
+            "repository and change events".to_string()
+        };
+
+        if !errors.is_empty() {
+            Ok(EventLookup::Unreadable { errors })
+        } else if matches.len() > 1 {
+            Ok(EventLookup::Ambiguous {
+                matches: matches.into_keys().collect(),
+            })
+        } else if let Some((scope, event)) = matches.into_iter().next() {
+            Ok(EventLookup::Found(RawEventRecord {
+                scope,
+                event_id: event_id.to_string(),
+                event,
+            }))
+        } else {
+            Ok(EventLookup::Missing { searched })
+        }
     }
 
     /// Every repository event file, readable or not, as (id, bytes). Doctor

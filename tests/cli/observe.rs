@@ -2193,3 +2193,559 @@ fn events_and_export_read_a_ledger_whose_event_lock_exists_but_is_unwritable() {
 fn events_and_export_read_a_ledger_that_has_no_event_lock() {
     assert_a_frozen_ledger_reads(false);
 }
+
+/// Claim: `arc ledger status --json` distinguishes no-repository, absent,
+/// empty, present, and unreadable ledgers without creating any ledger files,
+/// locks, or Git refs, while `arc list --json` keeps its plain JSON array
+/// output and creates no ledger on a fresh repository.
+#[test]
+fn ledger_status_distinguishes_all_states_without_mutating_fresh_repo() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+
+    // 1. No repository (isolated from parent repos with GIT_CEILING_DIRECTORIES).
+    let outside = repo.home.join("no-git-dir");
+    fs::create_dir_all(&outside).unwrap();
+    let out = repo
+        .arc(&outside)
+        .env("GIT_CEILING_DIRECTORIES", &repo.home)
+        .args(["ledger", "status", "--json"])
+        .assert()
+        .success();
+    let parsed: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(parsed["schema"], "arc-ledger-status/1");
+    assert_eq!(parsed["state"], "no-repository");
+    assert_eq!(parsed["ledger_exists"], false);
+    assert!(parsed["ledger_root"].is_null());
+    assert!(parsed["repository_id"].is_null());
+    assert!(parsed["change_count"].is_null());
+    assert!(parsed["cause"].is_null());
+
+    let text_out = stdout(
+        repo.arc(&outside)
+            .env("GIT_CEILING_DIRECTORIES", &repo.home)
+            .args(["ledger", "status"]),
+    );
+    assert!(text_out.contains("state: no-repository"), "{text_out}");
+
+    // 2. Fresh Git repository with no initialized ledger (zero-mutation control).
+    let ledger = repo.root.join(".git/arc");
+    assert!(!ledger.exists(), "fresh repo starts without .git/arc");
+    let refs_before = git_out(&repo.root, &["for-each-ref"]);
+
+    let absent = json_stdout(repo.arc(&repo.root).args(["ledger", "status", "--json"]));
+    assert_eq!(absent["schema"], "arc-ledger-status/1");
+    assert_eq!(absent["state"], "absent");
+    assert_eq!(absent["ledger_exists"], false);
+    assert_eq!(
+        absent["ledger_root"].as_str().map(PathBuf::from),
+        Some(ledger.canonicalize().unwrap_or_else(|_| ledger.clone()))
+    );
+    assert!(absent["repository_id"].is_null());
+    assert!(absent["change_count"].is_null());
+    assert!(absent["cause"].is_null());
+
+    let list_absent = json_stdout(repo.arc(&repo.root).args(["list", "--json"]));
+    assert_eq!(list_absent, serde_json::json!([]));
+    assert!(
+        !ledger.exists(),
+        "ledger status and list must not create .git/arc on a fresh repo"
+    );
+    assert_eq!(
+        git_out(&repo.root, &["for-each-ref"]),
+        refs_before,
+        "ledger status and list must not write Git refs"
+    );
+
+    // 3. Initialized empty ledger (config.json present, zero changes).
+    fs::create_dir_all(&ledger).unwrap();
+    let repo_id = "01J00000000000000000000001";
+    fs::write(
+        ledger.join("config.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "repository_id": repo_id,
+            "created_at": "2026-10-16T00:00:00Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let empty = json_stdout(repo.arc(&repo.root).args(["ledger", "status", "--json"]));
+    assert_eq!(empty["schema"], "arc-ledger-status/1");
+    assert_eq!(empty["state"], "empty");
+    assert_eq!(empty["ledger_exists"], true);
+    assert_eq!(empty["repository_id"], repo_id);
+    assert_eq!(empty["change_count"], 0);
+    assert!(empty["cause"].is_null());
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["list", "--json"])),
+        serde_json::json!([])
+    );
+
+    // 4. Populated ledger (at least one change).
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "presence-demo", "--no-worktree"]),
+    );
+    let present = json_stdout(repo.arc(&repo.root).args(["ledger", "status", "--json"]));
+    assert_eq!(present["state"], "present");
+    assert_eq!(present["ledger_exists"], true);
+    assert_eq!(present["repository_id"], repo_id);
+    assert_eq!(present["change_count"], 1);
+    assert!(present["cause"].is_null());
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["list", "--json"]))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 5a. Unreadable ledger: unreadable changes directory.
+    let changes_dir = ledger.join("changes");
+    fs::set_permissions(&changes_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable_changes = repo
+        .arc(&repo.root)
+        .args(["ledger", "status", "--json"])
+        .assert()
+        .code(1);
+    fs::set_permissions(&changes_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&unreadable_changes.get_output().stdout).unwrap();
+    assert_eq!(parsed["schema"], "arc-ledger-status/1");
+    assert_eq!(parsed["state"], "unreadable");
+    assert_eq!(parsed["ledger_exists"], true);
+    assert_eq!(parsed["repository_id"], repo_id);
+    assert!(parsed["cause"].as_str().is_some_and(|c| !c.is_empty()));
+
+    // 5b. Unreadable ledger: malformed config.json.
+    let saved_config = fs::read(ledger.join("config.json")).unwrap();
+    fs::write(ledger.join("config.json"), b"not json\n").unwrap();
+    let unreadable_cfg = repo
+        .arc(&repo.root)
+        .args(["ledger", "status", "--json"])
+        .assert()
+        .code(1);
+    fs::write(ledger.join("config.json"), &saved_config).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&unreadable_cfg.get_output().stdout).unwrap();
+    assert_eq!(parsed["state"], "unreadable");
+    assert!(parsed["ledger_exists"].is_null());
+    assert!(parsed["cause"]
+        .as_str()
+        .is_some_and(|c| c.contains("config.json")));
+
+    // 5c. Unreadable repository metadata: broken .git gitfile must not report no-repository.
+    let broken_gitfile = repo.home.join("broken-gitfile");
+    fs::create_dir_all(&broken_gitfile).unwrap();
+    fs::write(
+        broken_gitfile.join(".git"),
+        "gitdir: /nonexistent/arc-ledger-status-target\n",
+    )
+    .unwrap();
+    let broken_out = repo
+        .arc(&broken_gitfile)
+        .env("GIT_CEILING_DIRECTORIES", &repo.home)
+        .args(["ledger", "status", "--json"])
+        .assert()
+        .code(1);
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&broken_out.get_output().stdout).unwrap();
+    assert_eq!(parsed["state"], "unreadable");
+    assert!(parsed["cause"].as_str().is_some_and(|c| !c.is_empty()));
+
+    // 5d. Unreadable .git directory must not masquerade as no-repository.
+    let locked_git_repo = repo.home.join("locked-git-repo");
+    fs::create_dir_all(locked_git_repo.join(".git")).unwrap();
+    fs::set_permissions(
+        locked_git_repo.join(".git"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let locked_out = repo
+        .arc(&locked_git_repo)
+        .env("GIT_CEILING_DIRECTORIES", &repo.home)
+        .args(["ledger", "status", "--json"])
+        .assert()
+        .code(1);
+    fs::set_permissions(
+        locked_git_repo.join(".git"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&locked_out.get_output().stdout).unwrap();
+    assert_eq!(parsed["state"], "unreadable");
+    assert!(parsed["cause"].as_str().is_some_and(|c| !c.is_empty()));
+}
+
+/// Claim: `arc ledger status` reuses the standard discovery path across Git
+/// worktrees (`gitdir`), `ARC_DATA_DIR`, and `ARC_DATA_ROOT` without creating
+/// directories or config files when the target ledger is absent.
+#[test]
+fn ledger_status_supports_redirected_storage_without_creating_files() {
+    let repo = Repo::new();
+    let linked = repo.home.join("linked-wt");
+    git(
+        &repo.root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let shared_ledger = repo.root.join(".git/arc");
+    assert!(!shared_ledger.exists());
+
+    // Linked worktree before ledger initialization.
+    let wt_absent = json_stdout(repo.arc(&linked).args(["ledger", "status", "--json"]));
+    assert_eq!(wt_absent["state"], "absent");
+    assert_eq!(wt_absent["ledger_exists"], false);
+    assert_eq!(
+        wt_absent["ledger_root"].as_str().map(PathBuf::from),
+        Some(
+            shared_ledger
+                .canonicalize()
+                .unwrap_or_else(|_| shared_ledger.clone())
+        )
+    );
+    assert!(
+        !shared_ledger.exists(),
+        "worktree ledger status must not create shared .git/arc"
+    );
+
+    // ARC_DATA_DIR pointing to an absent path.
+    let redirected = repo.home.join("redirected-ledger");
+    let dir_absent = json_stdout(
+        repo.arc(&repo.root)
+            .env("ARC_DATA_DIR", &redirected)
+            .args(["ledger", "status", "--json"]),
+    );
+    assert_eq!(dir_absent["state"], "absent");
+    assert_eq!(dir_absent["ledger_root"], redirected.display().to_string());
+    assert!(
+        !redirected.exists(),
+        "ARC_DATA_DIR lookup must not create the directory"
+    );
+
+    // ARC_DATA_ROOT pointing to an absent root.
+    let data_root = repo.home.join("redirected-data-root");
+    let root_absent = json_stdout(
+        repo.arc(&repo.root)
+            .env("ARC_DATA_ROOT", &data_root)
+            .args(["ledger", "status", "--json"]),
+    );
+    assert_eq!(root_absent["state"], "absent");
+    assert!(root_absent["ledger_root"]
+        .as_str()
+        .is_some_and(|p| p.starts_with(&data_root.display().to_string())));
+    assert!(
+        !data_root.exists(),
+        "ARC_DATA_ROOT lookup must not create the data root"
+    );
+
+    // After initializing the shared ledger, the linked worktree sees it as present.
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "shared-wt", "--no-worktree"]),
+    );
+    let wt_present = json_stdout(repo.arc(&linked).args(["ledger", "status", "--json"]));
+    assert_eq!(wt_present["state"], "present");
+    assert_eq!(wt_present["ledger_exists"], true);
+    assert_eq!(wt_present["change_count"], 1);
+
+    // Initializing under ARC_DATA_DIR makes ARC_DATA_DIR report present while
+    // leaving its own change count independent.
+    stdout(repo.arc(&repo.root).env("ARC_DATA_DIR", &redirected).args([
+        "begin",
+        "redirected-only",
+        "--no-worktree",
+    ]));
+    let dir_present = json_stdout(
+        repo.arc(&repo.root)
+            .env("ARC_DATA_DIR", &redirected)
+            .args(["ledger", "status", "--json"]),
+    );
+    assert_eq!(dir_present["state"], "present");
+    assert_eq!(dir_present["change_count"], 1);
+    assert_eq!(dir_present["ledger_root"], redirected.display().to_string());
+}
+
+/// Claim: `arc events --id <EVENT_ID>` resolves both repository-scoped and
+/// change-scoped raw events directly from event files even when change
+/// projection/replay fails, emits one `arc-event/1` JSON record, and writes
+/// nothing to the ledger or Git refs.
+#[test]
+fn events_by_id_resolves_repository_and_change_events_even_when_projection_is_broken() {
+    let repo = Repo::new();
+    let out = stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "event-lookup", "--no-worktree"]),
+    );
+    let change_id = opened_change_id(&out);
+    let base_rev = git_out(&repo.root, &["rev-parse", "HEAD"]);
+
+    // Produce a change-scoped verification event.
+    fs::write(repo.root.join("lookup.txt"), "hello\n").unwrap();
+    git(&repo.root, &["add", "lookup.txt"]);
+    git(&repo.root, &["commit", "-m", "add lookup fixture"]);
+    let head_rev = git_out(&repo.root, &["rev-parse", "HEAD"]);
+    stdout(repo.arc(&repo.root).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["verify", &change_id, "--command", "true"]),
+    );
+
+    // Produce a repository-scoped history-rewritten event.
+    let map_file = repo.home.join("rewrite.map");
+    fs::write(&map_file, format!("{base_rev} {head_rev}\n")).unwrap();
+    stdout(repo.arc(&repo.root).args([
+        "history",
+        "rewrite",
+        "--map",
+        map_file.to_str().unwrap(),
+        "--reason",
+        "lookup test rewrite",
+    ]));
+
+    let all_lines = stdout(repo.arc(&repo.root).args(["events"]));
+    let all_events: Vec<serde_json::Value> = all_lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let verify_event = all_events
+        .iter()
+        .find(|ev| ev["event_type"] == "verification-recorded")
+        .expect("verification-recorded event");
+    let verify_id = verify_event["event_id"].as_str().unwrap().to_string();
+    let rewrite_event = all_events
+        .iter()
+        .find(|ev| ev["event_type"] == "history-rewritten")
+        .expect("history-rewritten event");
+    let rewrite_id = rewrite_event["event_id"].as_str().unwrap().to_string();
+
+    // Passing an event ID to `arc show` hints at `arc events --id`.
+    repo.arc(&repo.root)
+        .args(["show", &verify_id])
+        .assert()
+        .failure()
+        .stderr(
+            predicates::str::contains("no change matches").and(predicates::str::contains(format!(
+                "arc events --id {verify_id}"
+            ))),
+        );
+
+    // Corrupt a sibling event in the change so projection/replay fails.
+    fs::write(
+        event_dir(&repo, &change_id).join("01ZZZZZZZZZZZZZZZZZZZZZZZZ.json"),
+        b"not valid json\n",
+    )
+    .unwrap();
+    repo.arc(&repo.root)
+        .args(["show", &change_id])
+        .assert()
+        .failure();
+
+    // Freeze the ledger read-only and remove the event-ids lock to prove zero writes.
+    let ledger = repo.root.join(".git/arc");
+    let lock_file = ledger.join("locks/event-ids.lock");
+    if lock_file.exists() {
+        fs::remove_file(&lock_file).unwrap();
+    }
+    let refs_before = git_out(&repo.root, &["for-each-ref"]);
+    set_tree_writable(&ledger, false);
+
+    let found_change = repo
+        .arc(&repo.root)
+        .args(["events", "--id", &verify_id])
+        .assert()
+        .try_success();
+    let found_repo = repo
+        .arc(&repo.root)
+        .args(["events", "--id", &rewrite_id])
+        .assert()
+        .try_success();
+
+    set_tree_writable(&ledger, true);
+
+    let found_change =
+        found_change.expect("change event lookup must succeed on frozen broken change");
+    let found_repo = found_repo.expect("repository event lookup must succeed on frozen ledger");
+
+    let change_doc: serde_json::Value =
+        serde_json::from_slice(&found_change.get_output().stdout).unwrap();
+    assert_eq!(change_doc["schema"], "arc-event/1");
+    assert_eq!(change_doc["scope"], "change");
+    assert_eq!(change_doc["change_id"], change_id);
+    assert_eq!(change_doc["event_id"], verify_id);
+    assert_eq!(change_doc["event"], *verify_event);
+
+    let repo_doc: serde_json::Value =
+        serde_json::from_slice(&found_repo.get_output().stdout).unwrap();
+    assert_eq!(repo_doc["schema"], "arc-event/1");
+    assert_eq!(repo_doc["scope"], "repository");
+    assert!(repo_doc["change_id"].is_null());
+    assert_eq!(repo_doc["event_id"], rewrite_id);
+    assert_eq!(repo_doc["event"], *rewrite_event);
+
+    assert!(
+        !lock_file.exists(),
+        "events --id must not create lock files"
+    );
+    assert_eq!(
+        git_out(&repo.root, &["for-each-ref"]),
+        refs_before,
+        "events --id must not write Git refs"
+    );
+}
+
+/// Claim: `arc events --id` reports missing, ambiguous, and unreadable records
+/// explicitly (never silently empty or ambiguous), writes nothing on a fresh
+/// repository, and preserves existing stream filters.
+#[test]
+fn events_by_id_reports_missing_ambiguous_and_unreadable_explicitly_without_writes() {
+    let repo = Repo::new();
+    let ledger = repo.root.join(".git/arc");
+    assert!(!ledger.exists());
+
+    // Missing on a fresh repo with no ledger creates nothing.
+    let missing_fresh = repo
+        .arc(&repo.root)
+        .args(["events", "--id", "01J00000000000000000000000"])
+        .assert()
+        .failure();
+    assert!(missing_fresh.get_output().stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&missing_fresh.get_output().stderr);
+    assert!(stderr.contains("missing"), "{stderr}");
+    assert!(!ledger.exists(), "events --id must not initialize .git/arc");
+
+    let out = stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "event-errors", "--no-worktree"]),
+    );
+    let change_id = opened_change_id(&out);
+    let stream = stdout(
+        repo.arc(&repo.root)
+            .args(["events", "--change", &change_id]),
+    );
+    let opening: serde_json::Value = serde_json::from_str(stream.lines().next().unwrap()).unwrap();
+    let opening_id = opening["event_id"].as_str().unwrap().to_string();
+
+    // Missing in an initialized ledger.
+    let missing = repo
+        .arc(&repo.root)
+        .args(["events", "--id", "01J00000000000000000000000"])
+        .assert()
+        .failure();
+    assert!(missing.get_output().stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.get_output().stderr).contains("missing"));
+
+    // Type filter mismatch is explicit missing.
+    let wrong_type = repo
+        .arc(&repo.root)
+        .args([
+            "events",
+            "--id",
+            &opening_id,
+            "--type",
+            "verification-recorded",
+        ])
+        .assert()
+        .failure();
+    assert!(wrong_type.get_output().stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&wrong_type.get_output().stderr);
+    assert!(
+        stderr.contains("missing") && stderr.contains("--type verification-recorded"),
+        "{stderr}"
+    );
+
+    // Ambiguous event ID present in both repository and change scopes.
+    let dup_id = "01J00000000000000000000DUP";
+    let mut dup_change = opening.clone();
+    dup_change["event_id"] = dup_id.into();
+    fs::write(
+        event_dir(&repo, &change_id).join(format!("{dup_id}.json")),
+        serde_json::to_vec_pretty(&dup_change).unwrap(),
+    )
+    .unwrap();
+    let repo_events_dir = ledger.join("repository/events");
+    fs::create_dir_all(&repo_events_dir).unwrap();
+    let mut dup_repo = opening.clone();
+    dup_repo["event_id"] = dup_id.into();
+    dup_repo["change_id"] = "repository".into();
+    fs::write(
+        repo_events_dir.join(format!("{dup_id}.json")),
+        serde_json::to_vec_pretty(&dup_repo).unwrap(),
+    )
+    .unwrap();
+
+    let ambiguous = repo
+        .arc(&repo.root)
+        .args(["events", "--id", dup_id])
+        .assert()
+        .failure();
+    assert!(ambiguous.get_output().stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&ambiguous.get_output().stderr);
+    assert!(
+        stderr.contains("ambiguous")
+            && stderr.contains("repository")
+            && stderr.contains(&change_id),
+        "{stderr}"
+    );
+
+    // Narrowing with --repository or --change disambiguates cleanly.
+    let narrowed_repo =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["events", "--id", dup_id, "--repository"]),
+        );
+    assert_eq!(narrowed_repo["scope"], "repository");
+    let narrowed_change = json_stdout(
+        repo.arc(&repo.root)
+            .args(["events", "--id", dup_id, "--change", &change_id]),
+    );
+    assert_eq!(narrowed_change["scope"], "change");
+    assert_eq!(narrowed_change["change_id"], change_id);
+
+    // Unreadable target event file reports explicit unreadable failure.
+    let bad_id = "01J00000000000000000000BAD";
+    fs::write(
+        event_dir(&repo, &change_id).join(format!("{bad_id}.json")),
+        b"{not json\n",
+    )
+    .unwrap();
+    let unreadable = repo
+        .arc(&repo.root)
+        .args(["events", "--id", bad_id])
+        .assert()
+        .failure();
+    assert!(unreadable.get_output().stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&unreadable.get_output().stderr);
+    assert!(
+        stderr.contains("unreadable") && stderr.contains("malformed"),
+        "{stderr}"
+    );
+
+    // Remove the synthetic corrupt file and verify existing stream filters still work.
+    fs::remove_file(event_dir(&repo, &change_id).join(format!("{bad_id}.json"))).unwrap();
+    let filtered = stdout(repo.arc(&repo.root).args([
+        "events",
+        "--change",
+        &change_id,
+        "--type",
+        "change-opened",
+    ]));
+    let filtered_events: Vec<serde_json::Value> = filtered
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        filtered_events
+            .iter()
+            .any(|ev| ev["event_id"] == opening_id),
+        "{filtered}"
+    );
+}

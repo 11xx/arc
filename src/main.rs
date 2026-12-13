@@ -1508,10 +1508,15 @@ enum Cmd {
         /// then from the worktree the command runs in
         change: Option<String>,
     },
-    /// Replay raw ledger events as NDJSON, optionally following new events
+    /// Replay raw ledger events as NDJSON, optionally following new events, or
+    /// resolve one exact event by ID (`--id`) without reducing change state
     ///
     /// Records no events and writes nothing to the ledger, so a read-only ledger replays;
-    /// ledger reads do not require a parseable append policy. Local IDs are totally ordered
+    /// ledger reads do not require a parseable append policy. With `--id <EVENT_ID>`,
+    /// resolves the exact event directly from raw repository and change event files
+    /// (plus import batches) without replaying or reducing any change, emitting one
+    /// `arc-event/1` JSON object (`scope`, `change_id`, `event_id`, `event`) or failing
+    /// explicitly as `missing`, `ambiguous`, or `unreadable`. Local IDs are totally ordered
     /// by issuance across processes. ID cursors wait below unresolved provisional
     /// reservations. Imported events keep their origin IDs; follow emits unseen imports in
     /// each read. Follow waits on the workspace feed, with a fallback read every
@@ -1521,6 +1526,11 @@ enum Cmd {
         /// Continue emitting matching events appended after the replay
         #[arg(long)]
         follow: bool,
+        /// Resolve one exact event ID across repository and change ledgers without
+        /// replaying change state; emits one arc-event/1 JSON record or fails
+        /// explicitly as missing, ambiguous, or unreadable
+        #[arg(long = "id", conflicts_with_all = ["follow", "since", "tag", "exec_command"])]
+        event_id: Option<String>,
         /// Limit events to one exact change ID or unique prefix
         #[arg(long, id = "change_flag")]
         change: Option<String>,
@@ -4053,6 +4063,11 @@ enum Cmd {
     Sandbox {
         #[command(subcommand)]
         cmd: SandboxCmd,
+    },
+    /// Inspect ledger presence without creating or mutating ledger files
+    Ledger {
+        #[command(subcommand)]
+        cmd: LedgerCmd,
     },
     /// Check the append-only ledger for malformed or stale state (read-only)
     ///
@@ -6823,6 +6838,24 @@ enum CostCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum LedgerCmd {
+    /// Report whether a change ledger exists here without creating any files
+    ///
+    /// Distinguishes `no-repository`, `absent`, `empty`, `present`, and
+    /// `unreadable` (with `cause`) in text or `arc-ledger-status/1` JSON.
+    /// Reuses the same discovery path as ledger reads (including Git worktrees,
+    /// `gitdir`, `ARC_DATA_DIR`, `ARC_DATA_ROOT`, and `--sandbox`) without
+    /// creating `.git/arc`, lock files, or Git refs.
+    /// Exits 0 for `no-repository`, `absent`, `empty`, and `present`; exits 1
+    /// for `unreadable` while still printing the report on stdout.
+    Status {
+        /// Emit the machine-readable arc-ledger-status/1 JSON view
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn role_refusal(
     role: ExecutionRole,
     command: &Cmd,
@@ -7526,7 +7559,12 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
     };
     let needs_git_actor_fallback = !matches!(
         &cmd,
-        Cmd::List { .. } | Cmd::DebtList(_) | Cmd::Inbox { .. } | Cmd::Catchup { .. }
+        Cmd::List { .. }
+            | Cmd::DebtList(_)
+            | Cmd::Inbox { .. }
+            | Cmd::Catchup { .. }
+            | Cmd::Ledger { .. }
+            | Cmd::Events { .. }
     );
     let (mut actor, mut actor_source) =
         match (cli.actor.filter(|value| !value.trim().is_empty()), from_env) {
@@ -7556,7 +7594,10 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
     // an automatic read never opens recordings or prints detection errors.
     // Other commands report configuration failures and leave detection off.
     let detect = (harness.is_none() || session.is_none())
-        && !matches!(cmd, Cmd::Env | Cmd::Resume { startup: true, .. })
+        && !matches!(
+            cmd,
+            Cmd::Env | Cmd::Resume { startup: true, .. } | Cmd::Ledger { .. }
+        )
         && match config::load() {
             Ok(config) => config.identity_detect,
             Err(error) => {
@@ -8243,6 +8284,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         }
         Cmd::Events {
             follow,
+            event_id,
             change,
             tag,
             repository,
@@ -8254,6 +8296,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 &ctx,
                 commands::EventsArgs {
                     follow,
+                    event_id: event_id.as_deref(),
                     change: change.as_deref(),
                     tags: &tag,
                     repository_scope: repository,
@@ -9897,6 +9940,9 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 commands::sandbox::diff(&ctx, Path::new(&prefix), json)
             }
             SandboxCmd::Discard { prefix } => commands::sandbox::discard(&ctx, Path::new(&prefix)),
+        },
+        Cmd::Ledger { cmd } => match cmd {
+            LedgerCmd::Status { json } => commands::ledger_status(&ctx, json),
         },
         Cmd::Doctor { json, verbose } => commands::run_doctor(&ctx, json, verbose),
         Cmd::Instructions { cmd } => {

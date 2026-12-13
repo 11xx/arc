@@ -127,7 +127,7 @@ pub use lifecycle::{
 };
 pub(crate) use lifecycle::{print_projected, status_output};
 pub use messaging::{catchup, inbox, message, messages};
-pub use observe::{events, watch, EventsArgs, WatchArgs, WatchQuorum};
+pub use observe::{events, ledger_status, watch, EventsArgs, WatchArgs, WatchQuorum};
 pub use pass::{abandon_pass, complete_pass, list_passes, open_pass};
 pub use policy_cmd::{path as policy_path, show as policy_show, write as policy_write};
 pub use receipt::{
@@ -235,6 +235,7 @@ pub(crate) const READ_ONLY_COMMANDS: &[&str] = &[
     "diff",
     "chain",
     "events",
+    "ledger status",
     "watch",
     "export",
     "replica id",

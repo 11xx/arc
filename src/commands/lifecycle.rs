@@ -946,7 +946,21 @@ pub fn set_review_rounds(
 }
 
 pub fn list(ctx: &Ctx, open_only: bool, json: bool, format: ListFormat) -> Result<()> {
-    let store = ctx.store()?;
+    let store = if ctx.for_partner_repo {
+        ctx.store()?
+    } else {
+        match crate::store::Store::discover_existing_for_reading(&ctx.cwd)? {
+            Some(store) => store,
+            None => {
+                if json || matches!(format, ListFormat::Json) {
+                    println!("[]");
+                } else {
+                    println!("no changes");
+                }
+                return Ok(());
+            }
+        }
+    };
     let states = if open_only {
         store.readable_orientation_states_shared()?
     } else {
