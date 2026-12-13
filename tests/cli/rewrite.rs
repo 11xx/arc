@@ -4383,3 +4383,172 @@ fn chained_rewrite_conflict_recognizes_landed_final_successor() {
         "must not recommend withdrawing A -> B when B -> C landed on master:\n{stderr}"
     );
 }
+
+#[test]
+fn proven_namespaced_fetch_alias_admits_rewrite_and_rejects_ambiguous_unrelated_and_target() {
+    // Positive cases: proven namespace-stripping tracking refspec and explicit
+    // refs/remotes/<r>/agent/<branch> backed by proven branch-mapping refspec.
+    let positive_cases: [(&str, &[&str], &str); 3] = [
+        (
+            "namespace-stripping tracking glob",
+            &["+refs/heads/agent/*:refs/remotes/gak/*"],
+            "refs/remotes/gak/arc/alpha",
+        ),
+        (
+            "explicit namespaced tracking ref with local-head namespace glob",
+            &[
+                "+refs/heads/*:refs/remotes/gak/*",
+                "+refs/heads/agent/*:refs/heads/*",
+            ],
+            "refs/remotes/gak/agent/arc/alpha",
+        ),
+        (
+            "explicit namespaced tracking ref with exact local-head mapping",
+            &[
+                "+refs/heads/*:refs/remotes/gak/*",
+                "+refs/heads/agent/arc/alpha:refs/heads/arc/alpha",
+            ],
+            "refs/remotes/gak/agent/arc/alpha",
+        ),
+    ];
+    for (label, fetch, tracking) in positive_cases {
+        for mode in ["sign", "trailers"] {
+            for dry in [true, false] {
+                let (repo, worktree, old) = change_fetched_through(&[], tracking);
+                git(&worktree, &["remote", "remove", "origin"]);
+                git(
+                    &worktree,
+                    &["remote", "add", "gak", repo.root.to_str().unwrap()],
+                );
+                git(&worktree, &["config", "--unset-all", "remote.gak.fetch"]);
+                for line in fetch {
+                    git(&worktree, &["config", "--add", "remote.gak.fetch", line]);
+                }
+                let mut command = if mode == "sign" {
+                    let mut cmd = repo.arc(&worktree);
+                    cmd.args(["rewrite", "sign", "--no-sign"]);
+                    cmd
+                } else {
+                    rewrite_trailers_from(&repo, &worktree, &old)
+                };
+                if dry {
+                    command.arg("--dry-run");
+                }
+                command.assert().success();
+                if !dry && mode == "trailers" {
+                    assert_ne!(repo.head(&worktree), old, "{label} ({mode})");
+                }
+                assert_eq!(
+                    git_out(&worktree, &["rev-parse", tracking]),
+                    old,
+                    "{label} ({mode}): tracking ref must remain untouched"
+                );
+            }
+        }
+    }
+
+    // Negative controls: unproven tracking ref, ambiguous overlapping tracking
+    // destination, competing namespaces, unrelated branch, and protected target.
+    let negative_cases: [(&str, &[&str], &str); 5] = [
+        (
+            "unproven namespaced tracking ref under default glob alone",
+            &["+refs/heads/*:refs/remotes/gak/*"],
+            "refs/remotes/gak/agent/arc/alpha",
+        ),
+        (
+            "ambiguous overlapping tracking destination",
+            &[
+                "+refs/heads/*:refs/remotes/gak/*",
+                "+refs/heads/agent/*:refs/remotes/gak/*",
+            ],
+            "refs/remotes/gak/arc/alpha",
+        ),
+        (
+            "ambiguous competing namespaces mapping to the same local branch",
+            &[
+                "+refs/heads/*:refs/remotes/gak/*",
+                "+refs/heads/agent/*:refs/heads/*",
+                "+refs/heads/bot/*:refs/heads/*",
+            ],
+            "refs/remotes/gak/agent/arc/alpha",
+        ),
+        (
+            "unrelated branch under proven namespace refspec",
+            &["+refs/heads/agent/*:refs/remotes/gak/*"],
+            "refs/remotes/gak/arc/other",
+        ),
+        (
+            "identity-preserving agent/*:refs/remotes/gak/agent/* without stripping",
+            &["+refs/heads/agent/*:refs/remotes/gak/agent/*"],
+            "refs/remotes/gak/agent/arc/alpha",
+        ),
+    ];
+    for (label, fetch, tracking) in negative_cases {
+        let (repo, worktree, old) = change_fetched_through(&[], tracking);
+        git(&worktree, &["remote", "remove", "origin"]);
+        git(
+            &worktree,
+            &["remote", "add", "gak", repo.root.to_str().unwrap()],
+        );
+        git(&worktree, &["config", "--unset-all", "remote.gak.fetch"]);
+        for line in fetch {
+            git(&worktree, &["config", "--add", "remote.gak.fetch", line]);
+        }
+        let before = ref_snapshot(&worktree);
+        rewrite_trailers_from(&repo, &worktree, &old)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(tracking));
+        assert_eq!(ref_snapshot(&worktree), before, "{label}");
+        assert!(repository_events(&repo).is_empty(), "{label}");
+        assert!(!intent_path(&repo).exists(), "{label}");
+    }
+
+    // Negative control: protected target ref under a proven namespace refspec
+    // stays target-protected, both from a change branch and on the target itself.
+    let target_tracking = "refs/remotes/gak/master";
+    let (repo, worktree, _) = change_fetched_through(&[], target_tracking);
+    git(&worktree, &["remote", "remove", "origin"]);
+    git(
+        &worktree,
+        &["remote", "add", "gak", repo.root.to_str().unwrap()],
+    );
+    git(&worktree, &["config", "--unset-all", "remote.gak.fetch"]);
+    git(
+        &worktree,
+        &[
+            "config",
+            "--add",
+            "remote.gak.fetch",
+            "+refs/heads/agent/*:refs/remotes/gak/*",
+        ],
+    );
+    let target = repo.head(&repo.root);
+    git(&worktree, &["update-ref", target_tracking, &target]);
+    let before = ref_snapshot(&worktree);
+    rewrite_trailers_from(&repo, &worktree, &target)
+        .assert()
+        .failure()
+        .stderr(
+            predicates::str::contains(target_tracking)
+                .and(predicates::str::contains("target refs:"))
+                .and(predicates::str::contains("refs/heads/master")),
+        );
+    assert_eq!(ref_snapshot(&worktree), before);
+    // Also refuse on master itself (protected target branch).
+    let master_before = ref_snapshot(&repo.root);
+    repo.arc(&repo.root)
+        .args([
+            "rewrite",
+            "trailers",
+            "--from",
+            &target,
+            "--no-sign",
+            "--append",
+            "Planned-by: Planner <planner@example.invalid>",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(target_tracking));
+    assert_eq!(ref_snapshot(&repo.root), master_before);
+}

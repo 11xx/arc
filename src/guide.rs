@@ -1367,9 +1367,13 @@ RUN A CHANGE
                                      Export a versioned event bundle and its
                                      Git objects, with a count by role.
     --objects-json <file>            Write an arc-bundle-objects/1 transport file.
+    --git-bundle <file>              Write a read-only companion standard Git
+                                     bundle carrying the closure's branch,
+                                     refs/arc/{tree,keep,retained,provisional}/*,
+                                     and every remaining listed Git object.
     --json                          Print arc-export/1 summary JSON, including
-                                     scope, inventory, and custody counts;
-                                     requires --output <file>.
+                                     scope, inventory, git_bundle, and custody
+                                     counts; requires --output <file>.
     --custody-dir <dir>              Also write an arc-custody-bundle/1 sidecar
                                      of the retained forge content.
   arc import <file|-> [--dry-run]     Require every listed object locally before
@@ -1408,9 +1412,17 @@ RUN A CHANGE
   `observed-commit` (a commit a forge fact records as the provider's own,
   listed only where the exporter holds it, so a commit never fetched here
   obliges no receiver). Unknown event payloads remain opaque. A transport
-  publishes the listed objects and their Git reachability closure through scoped refs or a Git
-  bundle before announcing the result. Bundles without the objects field
-  retain advisory patchset-commit checks; /6 accepts that absent field.
+  publishes the listed objects and their Git reachability closure through scoped
+  refs or a companion Git bundle (`arc export --git-bundle <file>`, unpacked on
+  the receiver with `git bundle unbundle <file>` or fetched with `git fetch
+  <file> +refs/heads/<branch>:refs/heads/<branch>` before import or acceptance)
+  before announcing the result. `--git-bundle` packs commits, evaluated trees,
+  keep and retained refs, and remaining listed objects read-only without
+  mutating source refs or ledger, refusing if any listed object is missing
+  locally. On import, held `tested_tree` objects and `verify --against`
+  synthesized merges are pinned under `refs/arc/tree/<change>/` alongside
+  `refs/arc/keep/` and `refs/arc/retained/` pins. Bundles without the objects
+  field retain advisory patchset-commit checks; /6 accepts that absent field.
   A bundle's rewrite events carry the retention refs the exporter created; an
   import holds each one it names for the imported change or in repository
   scope, where a checkpoint's are, under `refs/arc/retained/` when the commit
@@ -1477,14 +1489,15 @@ RUN A CHANGE
   one says how many references stay unavailable, which manifest digest the
   bundle binds and that --custody-dir installs it; `arc accept` says the
   same. An
-  export refuses, before writing anything, `--output`, `--objects-json` and
-  `--custody-dir` destinations that name one location or lie inside one
-  another, and a file destination that is a directory. It finishes every
-  artifact beside its destination, publishes the sidecar first and then the
-  object list and the bundle, and on any failure removes what it published
-  and restores what it replaced: a previous file keeps its bytes and an empty
-  directory that was to hold the sidecar is empty again, so no bundle names a
-  missing sidecar. Neither export nor import initializes a replica.
+  export refuses, before writing anything, `--output`, `--objects-json`,
+  `--git-bundle` and `--custody-dir` destinations that name one location or lie
+  inside one another, and a file destination that is a directory. It finishes
+  every artifact beside its destination, publishes the sidecar first and then
+  the object list, Git bundle and event bundle, and on any failure removes what
+  it published and restores what it replaced: a previous file keeps its bytes
+  and an empty directory that was to hold the sidecar is empty again, so no
+  bundle names a missing sidecar. Neither export nor import initializes a
+  replica.
   Full and delta histories use the same admitted map for projection,
   acceptance and proof of a falsification's failure identity. Structural
   checks still cover all held withdrawal targets and map conflicts. A publisher
@@ -2513,10 +2526,21 @@ RUN A CHANGE
 PREPARE A DELIVERED CHANGE
   Fetch the delivery's Git objects and recorded branch through your transport,
   then run `arc accept INPUT --branch LOCAL-BRANCH --publisher PRINCIPAL
-  --received-sha256 SHA256`. The branch must exist under the recorded name at
-  the delivered latest patchset head, or its admitted signature-only successor.
-  Acceptance never fetches, creates a branch alias, or overwrites another branch.
-  The receiver must be paired, hold integration authority, and act as lead.
+  --received-sha256 SHA256`. When the change's closure cites non-branch objects
+  (evaluated trees, keep commits, or retained commits under `refs/arc/*`),
+  export a companion Git bundle on the sender (`arc export <change> --output
+  <bundle> --git-bundle <objects.bundle>`) and unpack it on the receiver (`git
+  bundle unbundle <objects.bundle>`) or fetch `refs/arc/*` before accepting.
+  When a hub restricts worker pushes to a namespace such as `refs/heads/agent/*`,
+  configure a proven namespace-mapping fetch refspec on the remote (such as
+  `+refs/heads/agent/*:refs/remotes/<remote>/*`, or `+refs/heads/agent/*:refs/heads/*`
+  alongside tracking refs) so scoped signing recognizes the change's own
+  tracking ref while keeping unproven, ambiguous, unrelated, and target refs
+  protected (`arc guide rewrites-operations`). The branch must exist under the
+  recorded name at the delivered latest patchset head, or its admitted
+  signature-only successor. Acceptance never fetches, creates a branch alias,
+  or overwrites another branch. The receiver must be paired, hold integration
+  authority, and act as lead.
 
   Acceptance reads and digests the bundle once and uses import admission against
   held history. It verifies the shared dependency closure (refusing cyclic,
@@ -2602,9 +2626,13 @@ PREPARE A DELIVERED CHANGE
 
 PAIR REPLICA STORES
   A change built on a paired worker moves in four steps: `arc snapshot` then
-  `arc export` on the worker; carry the bundle and its Git objects with your own
-  transport; `arc accept` on the authority (`arc guide delivery`); then review
-  and `arc integrate` there.
+  `arc export` (adding `--git-bundle` for `refs/arc/*` objects) on the worker;
+  carry the bundle and Git objects; `arc accept` on the authority (`arc guide
+  delivery`); then review and `arc integrate` there. Return the signed closure
+  via authority `arc export <change>` -> worker `arc import --publisher <auth>
+  --received-sha256 <sha>` (enrolling `<auth>` for `facts, rewrite,
+  review-input, debt-input, integration` with explicit `actors`;
+  `--provenance-only` if skipping objects), not `close --assert-integrated`.
 
   A rebase on the worker requires a patchset before export. On the publishing
   replica, record the branch head with
@@ -4978,7 +5006,11 @@ HISTORY REWRITES
                        refused, naming the commit and ref, including in
                        --dry-run. A remote-tracking ref is the change
                        branch's own work only when its fetch source is a
-                       branch with the change branch's name. The source comes
+                       branch with the change branch's name, or an unambiguous
+                       proven namespaced branch mapping for a non-protected
+                       branch (such as `+refs/heads/agent/*:refs/remotes/<r>/*`
+                       or `+refs/heads/agent/*:refs/heads/*` alongside
+                       tracking refs). The source comes
                        from the `remote.<name>.fetch` refspecs of every
                        remote (exact or `*` globs, `+` or not, several lines,
                        negative `^` refspecs excluding a source), whatever
@@ -4986,14 +5018,16 @@ HISTORY REWRITES
                        change branch's name is that branch's. A ref no
                        refspec writes, from an older configuration or made by
                        hand, has no known source and stays protected, as does
-                       one written from a source outside refs/heads/. Where
+                       one written from a source outside refs/heads/, an
+                       unproven namespaced ref, or an ambiguous/overlapping
+                       mapping. Where
                        several refspecs write one ref, each must name the
                        change branch, including for a configured upstream
                        with a fetch-refspec alias. Upstream configuration
                        grants no exemption from the all-sources check.
-                       Target refs remain
+                       Target refs and protected branches remain
                        protected, a remote-tracking ref fetched from a target
-                       branch among them. --include-shared
+                       branch (directly or through a namespace) among them. --include-shared
                        grants permission without changing the default range.
                        With a target, the default always stays in target..head;
                        an inclusive shared range requires --from. A refusal

@@ -253,16 +253,33 @@ fn plan_acceptance(
                 Some(&args.received_sha256),
             )?;
             let validated = Bundle::parse(&bytes)?;
+            let mut missing = Vec::new();
             for object in validated.bundle.objects.as_deref().unwrap_or_default() {
                 if gitio::git(&ctx.cwd, &["cat-file", "-e", &object.oid]).is_err() {
-                    return refuse(
-                        6,
-                        format!(
-                        "missing {} object {}; fetch the delivery's Git objects before accepting",
-                        object.role, object.oid
-                    ),
-                    );
+                    missing.push(object);
                 }
+            }
+            if let Some(first) = missing.first() {
+                let extra = if missing.len() > 1 {
+                    let rest: Vec<String> = missing[1..]
+                        .iter()
+                        .map(|obj| format!("{} ({})", obj.oid, obj.role))
+                        .collect();
+                    format!(" (and {} more: {})", rest.len(), rest.join(", "))
+                } else {
+                    String::new()
+                };
+                return refuse(
+                    6,
+                    format!(
+                        "missing {} object {}{extra}; fetch the delivery's Git objects before \
+                         accepting (for non-branch objects such as evaluated-tree, keep, or \
+                         retained pins, export with `arc export {} --output <bundle> --git-bundle \
+                         <objects.bundle>` on the sender and unpack with `git bundle unbundle \
+                         <objects.bundle>` here)",
+                        first.role, first.oid, validated.bundle.change_id
+                    ),
+                );
             }
             let sidecar = bundle_io::load_custody_sidecar(&validated, args.custody_dir.as_deref())?;
             let preview = bundle_io::import_validated_guarded(

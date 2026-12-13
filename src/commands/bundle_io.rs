@@ -8,6 +8,7 @@ pub fn export_bundle(
     output: &str,
     since: Option<&str>,
     objects_json: Option<&str>,
+    git_bundle: Option<&str>,
     custody_dir: Option<&str>,
     scope: crate::delivery_closure::DeliveryScope,
     json: bool,
@@ -24,6 +25,9 @@ pub fn export_bundle(
     }
     if let Some(path) = objects_json {
         files.push(("--objects-json", Path::new(path)));
+    }
+    if let Some(path) = git_bundle {
+        files.push(("--git-bundle", Path::new(path)));
     }
     bundle_output::check_destinations(&files, custody_dir.map(Path::new))?;
     let closure = crate::delivery_closure::plan_export(&store, &ctx.cwd, &change_id, since, scope)?;
@@ -69,6 +73,18 @@ pub fn export_bundle(
                 .with_context(|| format!("cannot write object list {path}"))?,
         ));
     }
+    let git_bundle_meta = if let Some(path) = git_bundle {
+        let (git_bytes, ref_count, sha256) =
+            build_companion_git_bundle(&store, &ctx.cwd, &closure, objects)?;
+        publication.files.push((
+            format!("cannot write Git bundle {path}"),
+            bundle_output::StagedFile::stage(Path::new(path), &git_bytes)
+                .with_context(|| format!("cannot write Git bundle {path}"))?,
+        ));
+        Some((path, ref_count, sha256))
+    } else {
+        None
+    };
     let mut counts = BTreeMap::new();
     for object in objects {
         *counts.entry(object.role.as_str()).or_insert(0usize) += 1;
@@ -88,6 +104,11 @@ pub fn export_bundle(
     }
     reported.push_str(&format!("\nsha256: {}", bundle.events_sha256));
     reported.push_str(&format!("\nobjects: {} {summary}", objects.len()));
+    if let Some((path, ref_count, sha256)) = &git_bundle_meta {
+        reported.push_str(&format!(
+            "\ngit-bundle: {path} ({ref_count} refs)\ngit-bundle-sha256: {sha256}"
+        ));
+    }
     if let (Some(exported), Some(dir)) = (&sidecar, custody_dir) {
         reported.push_str(&format!(
             "\ncustody: {} entries, {} available, {} unavailable ({})",
@@ -126,6 +147,13 @@ pub fn export_bundle(
                 "directory": custody_dir,
             })
         });
+        let git_bundle_json = git_bundle_meta.as_ref().map(|(path, ref_count, sha256)| {
+            serde_json::json!({
+                "path": path,
+                "refs": ref_count,
+                "sha256": sha256,
+            })
+        });
         println!(
             "{}",
             serde_json::json!({
@@ -137,6 +165,7 @@ pub fn export_bundle(
                 "prefix": bundle.since,
                 "sha256": bundle.events_sha256,
                 "objects": { "total": objects.len(), "by_role": counts },
+                "git_bundle": git_bundle_json,
                 "custody": custody,
                 "output": output,
             })
@@ -147,6 +176,101 @@ pub fn export_bundle(
         println!("{reported}\noutput: {output}");
     }
     Ok(())
+}
+
+/// Assemble a read-only standard Git bundle carrying the closure's branch
+/// refs, `refs/arc/{tree,keep,retained,provisional}/<change>/*` pins, matching
+/// repository retention/publication pins, and any remaining listed Git objects
+/// (such as evaluated trees, keep/retained commits, or rewrite objects not
+/// reachable from the branch alone).
+fn build_companion_git_bundle(
+    store: &Store,
+    cwd: &Path,
+    closure: &crate::delivery_closure::ExportClosure,
+    objects: &[crate::bundle::BundleObject],
+) -> Result<(Vec<u8>, usize, String)> {
+    let mut missing = Vec::new();
+    for object in objects {
+        if gitio::object_type(cwd, &object.oid)
+            .context("failed to inspect exported Git object")?
+            .is_none()
+        {
+            missing.push(format!("{} ({})", object.oid, object.role));
+        }
+    }
+    if !missing.is_empty() {
+        bail!(
+            "cannot write --git-bundle: missing local Git objects:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    let mut refs: BTreeMap<String, String> = BTreeMap::new();
+    let mut change_ids: Vec<&str> = vec![closure.root_change_id.as_str()];
+    for related in &closure.related_changes {
+        change_ids.push(related.change_id.as_str());
+    }
+
+    let mut branches: BTreeSet<String> = BTreeSet::new();
+    for cid in &change_ids {
+        if let Ok(state) = store.state(cid) {
+            if !state.branch.is_empty() {
+                branches.insert(state.branch);
+            }
+        }
+    }
+    for branch in branches {
+        if let Ok(head) = gitio::branch_head(cwd, &branch) {
+            refs.insert(format!("refs/heads/{branch}"), head);
+        }
+    }
+
+    for cid in &change_ids {
+        for prefix in [
+            format!("refs/arc/tree/{cid}/"),
+            format!("refs/arc/keep/{cid}/"),
+            format!("refs/arc/retained/{cid}/"),
+            format!("refs/arc/provisional/{cid}/"),
+        ] {
+            for (name, oid) in gitio::list_refs(cwd, &prefix)? {
+                refs.insert(name, oid);
+            }
+        }
+    }
+
+    let closure_oids: BTreeSet<&str> = objects.iter().map(|object| object.oid.as_str()).collect();
+    for prefix in ["refs/arc/retained/repository/", "refs/arc/publication/"] {
+        for (name, oid) in gitio::list_refs(cwd, prefix)? {
+            if closure_oids.contains(oid.as_str()) {
+                refs.insert(name, oid);
+            }
+        }
+    }
+
+    let mut covered_oids: BTreeSet<String> = refs.values().cloned().collect();
+    for object in objects {
+        if covered_oids.insert(object.oid.clone()) {
+            refs.insert(
+                format!(
+                    "refs/arc/delivery/{}/objects/{}",
+                    closure.root_change_id, object.oid
+                ),
+                object.oid.clone(),
+            );
+        }
+    }
+
+    if refs.is_empty() {
+        bail!(
+            "cannot write --git-bundle: change {} cites no Git objects to bundle",
+            closure.root_change_id
+        );
+    }
+    let ref_list: Vec<(String, String)> = refs.into_iter().collect();
+    let ref_count = ref_list.len();
+    let bytes = gitio::write_git_bundle(cwd, &ref_list)?;
+    let sha256 = crate::import_authorization::digest(&bytes);
+    Ok((bytes, ref_count, sha256))
 }
 
 /// Judge the sidecar a caller supplies against the bundle that binds it.
@@ -448,7 +572,14 @@ fn import_events(
         if !missing.is_empty() {
             let report = missing.join("\n");
             if !provenance_only {
-                bail!("missing bundled Git objects:\n{report}\nfetch these objects or use --provenance-only; nothing was imported");
+                bail!(
+                    "missing bundled Git objects:\n{report}\nfetch these objects (for non-branch \
+                     objects such as evaluated-tree, keep, or retained pins, export with \
+                     `arc export {} --output <bundle> --git-bundle <objects.bundle>` and unpack \
+                     with `git bundle unbundle <objects.bundle>`) or use --provenance-only; \
+                     nothing was imported",
+                    validated.bundle.change_id
+                );
             }
             println!("warning: provenance-only import is missing Git objects:\n{report}");
         }
@@ -546,14 +677,33 @@ fn import_events(
     for event in &validated.events {
         if let Some(typed) = &event.typed {
             if let Payload::VerificationRecorded {
-                target_revision: Some(target),
+                revision,
+                against_target,
+                tested_tree,
+                target_revision,
                 ..
             } = &typed.payload
             {
-                if gitio::held_commit(&ctx.cwd, target)? {
+                if let Some(target) = target_revision {
+                    if gitio::held_commit(&ctx.cwd, target)? {
+                        pins.push((
+                            gitio::target_retention_ref(&validated.bundle.change_id, target),
+                            target.clone(),
+                        ));
+                    }
+                }
+                if let Some(tree) = tested_tree {
+                    if gitio::object_type(&ctx.cwd, tree)?.as_deref() == Some("tree") {
+                        pins.push((
+                            gitio::tree_retention_ref(&validated.bundle.change_id, &event.event_id),
+                            tree.clone(),
+                        ));
+                    }
+                }
+                if against_target.is_some() && gitio::held_commit(&ctx.cwd, revision)? {
                     pins.push((
-                        gitio::target_retention_ref(&validated.bundle.change_id, target),
-                        target.clone(),
+                        gitio::merge_retention_ref(&validated.bundle.change_id, revision),
+                        revision.clone(),
                     ));
                 }
             }

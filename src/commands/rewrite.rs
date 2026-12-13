@@ -103,7 +103,15 @@ pub fn sign(ctx: &Ctx, args: SignArgs) -> Result<i32> {
         walked.recreated(&cwd, old, &commit, sign)?;
     }
     if !args.include_shared {
-        protect_shared(&cwd, &targets, &walked, range.iter(), args.retag)?;
+        let alias_protected = alias_protected_branches(&cwd, &walked.branch, &targets, &states);
+        protect_shared(
+            &cwd,
+            &targets,
+            &alias_protected,
+            &walked,
+            range.iter(),
+            args.retag,
+        )?;
     }
     Ok(complete(ctx, &store, walked, sign, args.dry_run, args.retag)?.exit_code)
 }
@@ -335,24 +343,16 @@ pub(crate) fn check_integrate_shared_safety(
             protected.insert(reference, tip);
         }
     }
-    let fetches = gitio::FetchMap::read(cwd)?;
-    let own_source = format!("refs/heads/{branch}");
-    for (reference, tip) in gitio::list_refs(cwd, "refs/remotes/")? {
-        let sources: Vec<String> = fetches
-            .sources(&reference)
-            .into_iter()
-            .map(|(_, source)| source)
-            .collect();
-        let target_ref = sources.iter().any(|source| {
-            source
-                .strip_prefix("refs/heads/")
-                .is_some_and(|name| targets.contains(name))
-        }) || target_upstreams.contains(&reference);
-        let own_ref = !sources.is_empty() && sources.iter().all(|source| *source == own_source);
-        if target_ref || !own_ref {
-            protected.insert(reference, tip);
-        }
-    }
+    let alias_protected = alias_protected_branches(cwd, branch, targets, &states);
+    collect_protected_remote_refs(
+        cwd,
+        branch,
+        targets,
+        &alias_protected,
+        &target_upstreams,
+        &mut protected,
+        None,
+    )?;
 
     let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
     if !protected.is_empty() {
@@ -964,7 +964,16 @@ pub(crate) fn sync_change_trailers(
         short(&walked.from)
     );
     if !options.include_shared {
-        protect_shared(&cwd, targets, &walked, walked.mapping.keys(), options.retag)?;
+        let states = store.readable_states()?;
+        let alias_protected = alias_protected_branches(&cwd, &walked.branch, targets, &states);
+        protect_shared(
+            &cwd,
+            targets,
+            &alias_protected,
+            &walked,
+            walked.mapping.keys(),
+            options.retag,
+        )?;
     }
     let outcome = complete(ctx, store, walked, sign, options.dry_run, options.retag)?;
     Ok(SyncTrailersResult {
@@ -1110,7 +1119,15 @@ pub fn trailers(ctx: &Ctx, args: TrailerArgs) -> Result<i32> {
         walked.recreated(&cwd, old, &commit, sign)?;
     }
     if !args.include_shared {
-        protect_shared(&cwd, &targets, &walked, walked.mapping.keys(), args.retag)?;
+        let alias_protected = alias_protected_branches(&cwd, &walked.branch, &targets, &states);
+        protect_shared(
+            &cwd,
+            &targets,
+            &alias_protected,
+            &walked,
+            walked.mapping.keys(),
+            args.retag,
+        )?;
     }
     Ok(complete(ctx, &store, walked, sign, args.dry_run, args.retag)?.exit_code)
 }
@@ -1154,9 +1171,89 @@ fn apply_edits(
     Ok(edited)
 }
 
+/// Branches that must never qualify for a namespaced tracking-ref alias
+/// exemption: the change's targets, every recorded change's target branch,
+/// configured `replica.protected_targets`, and standard trunk names (`master`,
+/// `main`). If policy cannot be loaded, `branch` itself is marked protected so
+/// alias exemption fails closed.
+fn alias_protected_branches(
+    cwd: &Path,
+    branch: &str,
+    targets: &BTreeSet<String>,
+    states: &BTreeMap<String, ChangeState>,
+) -> BTreeSet<String> {
+    let mut protected: BTreeSet<String> = targets.iter().cloned().collect();
+    protected.insert("master".to_string());
+    protected.insert("main".to_string());
+    for state in states.values() {
+        protected.insert(
+            state
+                .target_branch
+                .trim_start_matches("refs/heads/")
+                .to_string(),
+        );
+        if let Some(target) = state
+            .closure
+            .as_ref()
+            .and_then(|closure| closure.target_branch.as_deref())
+        {
+            protected.insert(target.trim_start_matches("refs/heads/").to_string());
+        }
+    }
+    match crate::policy::load(cwd) {
+        Ok(loaded) => {
+            for target in &loaded.replica.protected_targets {
+                protected.insert(target.trim_start_matches("refs/heads/").to_string());
+            }
+        }
+        Err(_) => {
+            protected.insert(branch.to_string());
+        }
+    }
+    protected
+}
+
+fn collect_protected_remote_refs(
+    cwd: &Path,
+    branch: &str,
+    targets: &BTreeSet<String>,
+    alias_protected: &BTreeSet<String>,
+    target_upstreams: &BTreeSet<String>,
+    protected: &mut BTreeMap<String, String>,
+    mut target_protected: Option<&mut BTreeMap<String, String>>,
+) -> Result<()> {
+    let fetches = gitio::FetchMap::read(cwd)?;
+    for (reference, tip) in gitio::list_refs(cwd, "refs/remotes/")? {
+        let ownership = fetches.classify_remote_ref(&reference, branch, alias_protected);
+        let target_ref = target_upstreams.contains(&reference)
+            || match &ownership {
+                gitio::RemoteRefOwnership::DirectOwn
+                | gitio::RemoteRefOwnership::ProvenNamespacedOwn { .. } => targets.contains(branch),
+                gitio::RemoteRefOwnership::Other { mapped_branches } => {
+                    mapped_branches.iter().any(|name| targets.contains(name))
+                }
+            };
+        let own_ref = matches!(
+            ownership,
+            gitio::RemoteRefOwnership::DirectOwn
+                | gitio::RemoteRefOwnership::ProvenNamespacedOwn { .. }
+        );
+        if target_ref {
+            if let Some(ref mut target_map) = target_protected {
+                target_map.insert(reference.clone(), tip.clone());
+            }
+        }
+        if target_ref || !own_ref {
+            protected.insert(reference, tip);
+        }
+    }
+    Ok(())
+}
+
 fn protect_shared<'a>(
     cwd: &Path,
     targets: &BTreeSet<String>,
+    alias_protected: &BTreeSet<String>,
     walked: &Walked,
     commits: impl Iterator<Item = &'a String>,
     retag: bool,
@@ -1185,27 +1282,15 @@ fn protect_shared<'a>(
         target_protected.insert(reference.clone(), tip.clone());
         protected.insert(reference, tip);
     }
-    let fetches = gitio::FetchMap::read(cwd)?;
-    let own_source = format!("refs/heads/{branch}");
-    for (reference, tip) in gitio::list_refs(cwd, "refs/remotes/")? {
-        let sources: Vec<String> = fetches
-            .sources(&reference)
-            .into_iter()
-            .map(|(_, source)| source)
-            .collect();
-        let target_ref = sources.iter().any(|source| {
-            source
-                .strip_prefix("refs/heads/")
-                .is_some_and(|name| targets.contains(name))
-        }) || target_upstreams.contains(&reference);
-        let own_ref = !sources.is_empty() && sources.iter().all(|source| *source == own_source);
-        if target_ref {
-            target_protected.insert(reference.clone(), tip.clone());
-        }
-        if target_ref || !own_ref {
-            protected.insert(reference, tip);
-        }
-    }
+    collect_protected_remote_refs(
+        cwd,
+        branch,
+        targets,
+        alias_protected,
+        &target_upstreams,
+        &mut protected,
+        Some(&mut target_protected),
+    )?;
     if protected.is_empty() {
         return Ok(());
     }

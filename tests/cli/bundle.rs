@@ -2854,3 +2854,188 @@ fn blocked_by_prerequisite_with_untrusted_rewrite_and_absent_blocker_export_clea
         serde_json::json!([])
     );
 }
+
+#[test]
+fn export_git_bundle_carries_evaluated_tree_keep_and_retained_objects_read_only() {
+    let source = Repo::new();
+    fs::create_dir_all(source.root.join(".arc")).unwrap();
+    source.commit(
+        &source.root,
+        ".arc/gates.toml",
+        "[gates.ok]\ncommand = \"true\"\n",
+        "chore: add gate",
+    );
+    let base = source.head(&source.root);
+
+    let opened = stdout(
+        source
+            .arc(&source.root)
+            .args(["begin", "nonbranch", "--no-worktree"]),
+    );
+    let change = opened_change_id(&opened);
+    let branch = git_out(&source.root, &["branch", "--show-current"]);
+    source.commit(&source.root, "feat.txt", "v1\n", "feat: initial");
+    stdout(
+        source
+            .arc(&source.root)
+            .args(["snapshot", &change, "--contributors", "worker"]),
+    );
+    let ps1_head = source.head(&source.root);
+
+    // Move target and evaluate a merged tree so refs/arc/tree/<change>/* holds
+    // both a raw evaluated-tree and a synthesized-merge commit outside refs/heads/<branch>.
+    git(&source.root, &["checkout", "master"]);
+    source.commit(&source.root, "target.txt", "moved\n", "chore: move target");
+    git(&source.root, &["checkout", &branch]);
+    stdout(
+        source
+            .arc(&source.root)
+            .args(["verify", &change, "--against", "master"]),
+    );
+
+    // Rewrite commit trailers so refs/arc/retained/<change>/* holds the replaced
+    // commit ps1_head outside refs/heads/<branch> while keep pins move forward.
+    stdout(source.arc(&source.root).args([
+        "rewrite",
+        "trailers",
+        "--from",
+        &ps1_head,
+        "--no-sign",
+        "--append",
+        "Planned-by: Planner <planner@example.invalid>",
+    ]));
+    let rewritten_head = source.head(&source.root);
+    assert_ne!(rewritten_head, ps1_head);
+    assert!(!git_out(
+        &source.root,
+        &["for-each-ref", &format!("refs/arc/tree/{change}/")]
+    )
+    .is_empty());
+    assert!(!git_out(
+        &source.root,
+        &["for-each-ref", &format!("refs/arc/keep/{change}/")]
+    )
+    .is_empty());
+    assert!(!git_out(
+        &source.root,
+        &["for-each-ref", &format!("refs/arc/retained/{change}/")]
+    )
+    .is_empty());
+
+    // Overlapping --output and --git-bundle refuses before writing anything.
+    let overlap_path = source.home.join("overlap.out");
+    source
+        .arc(&source.root)
+        .args([
+            "export",
+            &change,
+            "--output",
+            overlap_path.to_str().unwrap(),
+            "--git-bundle",
+            overlap_path.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("export destinations overlap"));
+    assert!(!overlap_path.exists());
+
+    // Export bundle + companion Git bundle; source refs must stay untouched.
+    let refs_before = git_out(&source.root, &["for-each-ref"]);
+    let bundle_path = source.home.join("nonbranch.bundle.json");
+    let git_bundle_path = source.home.join("nonbranch.objects.bundle");
+    let summary = json_stdout(source.arc(&source.root).args([
+        "export",
+        &change,
+        "--output",
+        bundle_path.to_str().unwrap(),
+        "--git-bundle",
+        git_bundle_path.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(git_out(&source.root, &["for-each-ref"]), refs_before);
+    assert_eq!(summary["schema"], "arc-export/1");
+    assert_eq!(summary["scope"], "change-closure");
+    assert_eq!(
+        summary["git_bundle"]["path"],
+        git_bundle_path.to_str().unwrap()
+    );
+    assert_eq!(
+        summary["git_bundle"]["sha256"],
+        hex::encode(Sha256::digest(fs::read(&git_bundle_path).unwrap()))
+    );
+    assert!(summary["git_bundle"]["refs"].as_u64().unwrap() >= 4);
+    git(
+        &source.root,
+        &["bundle", "verify", git_bundle_path.to_str().unwrap()],
+    );
+
+    // Receiver with ONLY refs/heads/<branch> fetched refuses with actionable remedy.
+    let receiver = Repo::new();
+    git(
+        &receiver.root,
+        &[
+            "fetch",
+            source.root.to_str().unwrap(),
+            &format!("+refs/heads/{branch}:refs/heads/{branch}"),
+        ],
+    );
+    git(&receiver.root, &["update-ref", "refs/heads/master", &base]);
+    receiver
+        .arc(&receiver.root)
+        .args(["import", bundle_path.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(
+            predicates::str::contains("missing bundled Git objects")
+                .and(predicates::str::contains("evaluated-tree"))
+                .and(predicates::str::contains("--git-bundle"))
+                .and(predicates::str::contains("git bundle unbundle"))
+                .and(predicates::str::contains("--provenance-only")),
+        );
+    assert!(!receiver.root.join(".git/arc/changes").exists());
+
+    // Unpack the companion Git bundle and import cleanly.
+    git(
+        &receiver.root,
+        &["bundle", "unbundle", git_bundle_path.to_str().unwrap()],
+    );
+    stdout(
+        receiver
+            .arc(&receiver.root)
+            .args(["import", bundle_path.to_str().unwrap()]),
+    );
+
+    // Receiver pins evaluated-tree, synthesized-merge, keep, and retained refs.
+    assert!(!git_out(
+        &receiver.root,
+        &["for-each-ref", &format!("refs/arc/tree/{change}/")]
+    )
+    .is_empty());
+    assert!(!git_out(
+        &receiver.root,
+        &["for-each-ref", &format!("refs/arc/keep/{change}/")]
+    )
+    .is_empty());
+    assert!(!git_out(
+        &receiver.root,
+        &["for-each-ref", &format!("refs/arc/retained/{change}/")]
+    )
+    .is_empty());
+
+    // Repeat unbundle + import is idempotent with zero new events and healthy doctor.
+    let refs_after_first = git_out(&receiver.root, &["for-each-ref"]);
+    git(
+        &receiver.root,
+        &["bundle", "unbundle", git_bundle_path.to_str().unwrap()],
+    );
+    let second = json_stdout(receiver.arc(&receiver.root).args([
+        "import",
+        bundle_path.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(second["published"], false);
+    assert_eq!(second["introduced_event_ids"], serde_json::json!([]));
+    assert_eq!(git_out(&receiver.root, &["for-each-ref"]), refs_after_first);
+    let doctor = json_stdout(receiver.arc(&receiver.root).args(["doctor", "--json"]));
+    assert_eq!(doctor["problems"], serde_json::json!([]));
+}

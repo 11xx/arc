@@ -11702,13 +11702,26 @@ pub fn close(ctx: &Ctx, reference: &str, args: CloseArgs) -> Result<()> {
                     && !derive_correspondence
                     && !gitio::is_ancestor(&ctx.cwd, &patchset.head, &rev)?
                 {
+                    let worker_return_hint =
+                        if crate::replica::integration_refusal(&store)?.is_some() {
+                            format!(
+                            "; on a paired worker whose change was signed and integrated on the \
+                             authority, export the closed change from the authority (`arc export \
+                             {change_id} --output <bundle> [--git-bundle <objects.bundle>]`) and \
+                             import it here (`arc import <bundle> --publisher <authority> \
+                             --received-sha256 <sha256>`)"
+                        )
+                        } else {
+                            String::new()
+                        };
                     bail!(
-                    "{rev} does not contain {} ({}), so it is not an integration of this change; \
-                     if it landed by rebase, cherry-pick, or squash, pass --target-before <REV> \
-                     with --derive-correspondence (or --correspondence <FILE>)",
-                    patchset.id,
-                    &patchset.head[..patchset.head.len().min(8)]
-                );
+                        "{rev} does not contain {} ({}), so it is not an integration of this \
+                         change; if it landed by rebase, cherry-pick, or squash, pass \
+                         --target-before <REV> with --derive-correspondence (or --correspondence \
+                         <FILE>){worker_return_hint}",
+                        patchset.id,
+                        &patchset.head[..patchset.head.len().min(8)]
+                    );
                 }
                 if !gitio::is_ancestor(
                     &ctx.cwd,

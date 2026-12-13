@@ -1745,16 +1745,16 @@ enum Cmd {
     /// absent or damaged here gets an explicit unavailable entry and the manifest and
     /// summary say incomplete; no archive claims complete custody it does not hold. The
     /// bundle binds the manifest's digest. The sidecar is finished beside its directory.
-    /// --output, --objects-json and --custody-dir must name separate locations, none inside
-    /// another, and the two files must not be directories; an overlap is refused before
-    /// anything is written. The sidecar is published first, then the object list and the
-    /// bundle; a failure removes what was published and restores what it replaced, so a
-    /// previous file keeps its bytes, an empty directory stays empty and no bundle names a
-    /// missing sidecar. Nonportable cost facts or bindings refuse transport; recording
-    /// locators and unclassified cost reasons are never emitted. Recorded events are
-    /// preserved. Records no events, initializes no replica and writes nothing to the
-    /// ledger, so a read-only ledger exports; ledger reads do not require a parseable
-    /// append policy.
+    /// --output, --objects-json, --git-bundle and --custody-dir must name separate locations,
+    /// none inside another, and file destinations must not be directories; an overlap is
+    /// refused before anything is written. The sidecar is published first, then the object
+    /// list, Git bundle and event bundle; a failure removes what was published and restores
+    /// what it replaced, so a previous file keeps its bytes, an empty directory stays empty
+    /// and no bundle names a missing sidecar. Nonportable cost facts or bindings refuse
+    /// transport; recording locators and unclassified cost reasons are never emitted.
+    /// Recorded events are preserved. Records no events, initializes no replica and writes
+    /// nothing to the ledger or Git refs, so a read-only ledger exports; ledger reads do not
+    /// require a parseable append policy.
     Export {
         /// Change to export as a versioned bundle
         change: String,
@@ -1777,11 +1777,17 @@ enum Cmd {
         /// `objects` fields for a transport
         #[arg(long, value_name = "FILE")]
         objects_json: Option<String>,
+        /// Write a self-contained standard Git bundle carrying the closure's
+        /// branch, `refs/arc/{tree,keep,retained,provisional}/<change>/*`, and
+        /// every remaining listed Git object without modifying refs or ledger
+        #[arg(long, value_name = "FILE")]
+        git_bundle: Option<String>,
         /// Write the custody sidecar into this new or empty directory
         #[arg(long, value_name = "DIR")]
         custody_dir: Option<String>,
-        /// Print an arc-export/1 summary with scope, inventory, and structured
-        /// custody counts. Requires --output <FILE>; the summary goes to stdout
+        /// Print an arc-export/1 summary with scope, inventory, git-bundle
+        /// metadata, and structured custody counts. Requires --output <FILE>;
+        /// the summary goes to stdout
         #[arg(long)]
         json: bool,
     },
@@ -5526,7 +5532,10 @@ enum RewriteCmd {
         /// target..head range; use --from to name an inclusive shared range.
         /// A remote-tracking ref is its own work only when its fetch source,
         /// read from `remote.<name>.fetch`, is a branch with this branch's
-        /// name; a ref no refspec writes stays protected, as do target refs.
+        /// name, or an unambiguous proven namespaced branch mapping for a
+        /// non-protected branch (such as `+refs/heads/agent/*:refs/remotes/<r>/*`
+        /// or `+refs/heads/agent/*:refs/heads/*`); unproven refs, ambiguous
+        /// mappings, unrelated branches, and target refs stay protected.
         /// Every fetch source must name this branch, including for a
         /// configured upstream. Shared commits are refused without
         /// permission before any moves, including --dry-run
@@ -5642,9 +5651,13 @@ enum RewriteCmd {
         /// Permit recreating commits reachable from the target or another
         /// local or remote-tracking branch. A remote-tracking ref is its own
         /// work only when its fetch source, read from `remote.<name>.fetch`,
-        /// is a branch with this branch's name; a ref no refspec writes stays
-        /// protected, as do target refs. Every fetch source must name this
-        /// branch, including for a configured upstream.
+        /// is a branch with this branch's name, or an unambiguous proven
+        /// namespaced branch mapping for a non-protected branch (such as
+        /// `+refs/heads/agent/*:refs/remotes/<r>/*` or
+        /// `+refs/heads/agent/*:refs/heads/*`); unproven refs, ambiguous
+        /// mappings, unrelated branches, and target refs stay protected. Every
+        /// fetch source must name this branch, including for a configured
+        /// upstream.
         /// Without permission shared commits are refused before any ref moves,
         /// including --dry-run; unchanged commits are left alone. Permission
         /// never changes the inclusive range named by --from
@@ -8471,6 +8484,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             since,
             scope,
             objects_json,
+            git_bundle,
             custody_dir,
             json,
         } => {
@@ -8480,6 +8494,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 &output,
                 since.as_deref(),
                 objects_json.as_deref(),
+                git_bundle.as_deref(),
                 custody_dir.as_deref(),
                 scope.into(),
                 json,

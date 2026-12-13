@@ -2618,3 +2618,544 @@ fn accept_refuses_required_unauthorized_rewrite_atomically_with_remedy() {
         assert_eq!(git_out(&d.receiver.root, &["show-ref"]), refs_before);
     }
 }
+
+#[test]
+fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_objects() {
+    // Two synthetic paired local stores (worker + authority) plus a local bare
+    // hub repository — zero network access.
+    let authority = Repo::new();
+    fs::create_dir_all(authority.root.join(".arc")).unwrap();
+    authority.commit(
+        &authority.root,
+        ".arc/gates.toml",
+        "[gates.ok]\ncommand = \"true\"\n",
+        "chore: add gate",
+    );
+    let hub = authority.home.join("hub.git");
+    git(&authority.root, &["init", "--bare", hub.to_str().unwrap()]);
+    git(
+        &authority.root,
+        &["remote", "add", "hub", hub.to_str().unwrap()],
+    );
+    git(&authority.root, &["push", "hub", "master"]);
+
+    let worker = Repo::new();
+    git(
+        &worker.root,
+        &["remote", "add", "hub", hub.to_str().unwrap()],
+    );
+    git(&worker.root, &["fetch", "hub", "master"]);
+    let base = authority.head(&authority.root);
+    git(&worker.root, &["reset", "--hard", &base]);
+
+    // Pair authority and worker, enrolling each direction explicitly.
+    let worker_id = json_stdout(worker.arc(&worker.root).args(["replica", "id", "--json"]))
+        ["repository_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let auth_id = json_stdout(
+        authority
+            .arc(&authority.root)
+            .args(["replica", "id", "--json"]),
+    )["repository_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    stdout(
+        authority
+            .arc(&authority.root)
+            .args(["replica", "init", "authority"]),
+    );
+    stdout(authority.arc(&authority.root).args([
+        "replica",
+        "pair",
+        "worker",
+        "--repository-id",
+        &worker_id,
+    ]));
+    let pairing = authority.home.join("pairing.json");
+    stdout(authority.arc(&authority.root).args([
+        "replica",
+        "export",
+        "--output",
+        pairing.to_str().unwrap(),
+    ]));
+    worker.declare_gates_locally(&format!(
+        "[[replica.publishers]]\n\
+         principal='authority-channel'\n\
+         source_replica_id='{auth_id}'\n\
+         [[replica.publishers.origins]]\n\
+         replica_id='{auth_id}'\n\
+         roles=['authority','facts','rewrite','review-input','debt-input','integration']\n\
+         actors=['tester','lead-auth']\n"
+    ));
+    stdout(worker.arc(&worker.root).args([
+        "replica",
+        "import",
+        pairing.to_str().unwrap(),
+        "--publisher",
+        "authority-channel",
+        "--received-sha256",
+        &hex::encode(Sha256::digest(fs::read(&pairing).unwrap())),
+    ]));
+    authority.declare_gates_locally(&format!(
+        "[[replica.publishers]]\n\
+         principal='worker-channel'\n\
+         source_replica_id='{worker_id}'\n\
+         [[replica.publishers.origins]]\n\
+         replica_id='{worker_id}'\n\
+         roles=['facts','rewrite','review-input','debt-input']\n\
+         actors=['worker','tester']\n"
+    ));
+
+    // Configure SSH signing key on authority.
+    let key = authority.home.join("auth-key");
+    let status = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f", key.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    git(&authority.root, &["config", "gpg.format", "ssh"]);
+    git(
+        &authority.root,
+        &["config", "user.signingkey", key.to_str().unwrap()],
+    );
+
+    // Seed an unrelated authority change + rewrite whose old commit never
+    // exists on the worker, to prove Friction 3 (scoped return bundle omits it).
+    let unrelated_opened = stdout(
+        authority
+            .arc(&authority.root)
+            .env("ARC_ACTOR", "lead-auth")
+            .args(["begin", "unrelated-auth", "--no-worktree"]),
+    );
+    let unrelated_change = opened_change_id(&unrelated_opened);
+    authority.commit(
+        &authority.root,
+        "unrelated.txt",
+        "unrelated\n",
+        "chore: unrelated authority work",
+    );
+    stdout(
+        authority
+            .arc(&authority.root)
+            .env("ARC_ACTOR", "lead-auth")
+            .args(["snapshot", &unrelated_change, "--contributors", "lead-auth"]),
+    );
+    stdout(
+        authority
+            .arc(&authority.root)
+            .env("ARC_ACTOR", "lead-auth")
+            .args(["rewrite", "sign"]),
+    );
+    let unrelated_repo_events: Vec<String> =
+        fs::read_dir(authority.root.join(".git/arc/repository/events"))
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".json").map(str::to_string)
+            })
+            .collect();
+    assert!(!unrelated_repo_events.is_empty());
+    git(&authority.root, &["checkout", "master"]);
+
+    // Worker builds a change with:
+    //  - an evaluated-tree + synthesized-merge pinned under refs/arc/tree/<change>/*
+    //  - a keep pin under refs/arc/keep/<change>/*
+    //  - a retained replaced commit under refs/arc/retained/<change>/*
+    // none of which are reachable from refs/heads/<branch> alone!
+    let opened = stdout(worker.arc(&worker.root).env("ARC_ACTOR", "worker").args([
+        "begin",
+        "roundtrip",
+        "--no-worktree",
+    ]));
+    let change = opened_change_id(&opened);
+    let branch = git_out(&worker.root, &["branch", "--show-current"]);
+    worker.commit(
+        &worker.root,
+        "feature.txt",
+        "roundtrip\n",
+        "feat: round trip",
+    );
+    stdout(worker.arc(&worker.root).env("ARC_ACTOR", "worker").args([
+        "snapshot",
+        &change,
+        "--contributors",
+        "worker",
+    ]));
+    let ps1_head = worker.head(&worker.root);
+
+    // Temporarily advance worker's local master to evaluate a merged tree,
+    // creating refs/arc/tree/<change>/* pins, then restore master to base so
+    // the delivered patchset base matches authority's master.
+    git(&worker.root, &["checkout", "master"]);
+    worker.commit(
+        &worker.root,
+        "local-target-only.txt",
+        "temp\n",
+        "chore: temp target move",
+    );
+    git(&worker.root, &["checkout", &branch]);
+    stdout(worker.arc(&worker.root).env("ARC_ACTOR", "worker").args([
+        "verify",
+        &change,
+        "--against",
+        "master",
+    ]));
+    git(&worker.root, &["branch", "-f", "master", &base]);
+
+    // Rewrite commit trailers so ps1_head is retained under refs/arc/retained/<change>/*
+    // (unreachable from refs/heads/<branch>) and snapshot ps-02 at the rewritten head.
+    stdout(worker.arc(&worker.root).env("ARC_ACTOR", "worker").args([
+        "rewrite",
+        "trailers",
+        "--from",
+        &ps1_head,
+        "--no-sign",
+        "--append",
+        "Planned-by: Planner <planner@example.invalid>",
+    ]));
+    worker.commit(
+        &worker.root,
+        "feature-followup.txt",
+        "followup\n",
+        "feat: follow-up",
+    );
+    stdout(worker.arc(&worker.root).env("ARC_ACTOR", "worker").args([
+        "snapshot",
+        &change,
+        "--contributors",
+        "worker",
+    ]));
+    let worker_head = worker.head(&worker.root);
+    assert_ne!(worker_head, ps1_head);
+
+    // Worker pushes ONLY to hub's restricted refs/heads/agent/* namespace.
+    git(
+        &worker.root,
+        &[
+            "push",
+            "hub",
+            &format!("refs/heads/{branch}:refs/heads/agent/{branch}"),
+        ],
+    );
+
+    // Worker exports scoped bundle + companion Git bundle (read-only).
+    let worker_bundle = worker.home.join("worker-delivery.json");
+    let worker_git_bundle = worker.home.join("worker-delivery.git.bundle");
+    stdout(worker.arc(&worker.root).args([
+        "export",
+        &change,
+        "--output",
+        worker_bundle.to_str().unwrap(),
+        "--git-bundle",
+        worker_git_bundle.to_str().unwrap(),
+    ]));
+    let worker_bundle_sha = hex::encode(Sha256::digest(fs::read(&worker_bundle).unwrap()));
+
+    // Configure hub remote `gak` on authority with proven namespace-mapping
+    // refspec `+refs/heads/agent/*:refs/remotes/gak/*`, plus a second remote
+    // `gak-explicit` proving explicit `refs/remotes/gak-explicit/agent/<branch>`
+    // via `+refs/heads/*:refs/remotes/gak-explicit/*` + `+refs/heads/agent/*:refs/heads/*`.
+    git(
+        &authority.root,
+        &["remote", "add", "gak", hub.to_str().unwrap()],
+    );
+    git(
+        &authority.root,
+        &["config", "--unset-all", "remote.gak.fetch"],
+    );
+    git(
+        &authority.root,
+        &[
+            "config",
+            "--add",
+            "remote.gak.fetch",
+            "+refs/heads/agent/*:refs/remotes/gak/*",
+        ],
+    );
+    git(
+        &authority.root,
+        &["remote", "add", "gak-explicit", hub.to_str().unwrap()],
+    );
+    git(
+        &authority.root,
+        &[
+            "config",
+            "--add",
+            "remote.gak-explicit.fetch",
+            "+refs/heads/agent/*:refs/heads/*",
+        ],
+    );
+
+    // Authority fetches ONLY the branch through both remotes (omitting refs/arc/*).
+    git(
+        &authority.root,
+        &[
+            "fetch",
+            "gak",
+            &format!("+refs/heads/agent/{branch}:refs/heads/{branch}"),
+        ],
+    );
+    git(
+        &authority.root,
+        &[
+            "fetch",
+            "gak-explicit",
+            &format!("+refs/heads/agent/{branch}:refs/heads/{branch}"),
+        ],
+    );
+    assert_eq!(
+        git_out(
+            &authority.root,
+            &["rev-parse", &format!("refs/remotes/gak/{branch}")]
+        ),
+        worker_head
+    );
+    assert_eq!(
+        git_out(
+            &authority.root,
+            &[
+                "rev-parse",
+                &format!("refs/remotes/gak-explicit/agent/{branch}")
+            ]
+        ),
+        worker_head
+    );
+
+    // Friction 4 negative control: branch-only fetch omits refs/arc/tree/* so
+    // arc accept refuses with exit 6 naming the missing object and --git-bundle remedy.
+    let missing_out = authority
+        .arc(&authority.root)
+        .env("ARC_ACTOR", "lead-auth")
+        .env("ARC_ROLE", "lead")
+        .args([
+            "accept",
+            worker_bundle.to_str().unwrap(),
+            "--branch",
+            &branch,
+            "--publisher",
+            "worker-channel",
+            "--received-sha256",
+            &worker_bundle_sha,
+            "--json",
+        ])
+        .assert()
+        .code(6)
+        .get_output()
+        .clone();
+    let missing_json: serde_json::Value = serde_json::from_slice(&missing_out.stdout).unwrap();
+    let missing_outcome = missing_json["steps"][0]["outcome"].as_str().unwrap();
+    assert!(
+        missing_outcome.contains("missing ")
+            && missing_outcome.contains("--git-bundle")
+            && missing_outcome.contains("git bundle unbundle"),
+        "{missing_outcome}"
+    );
+
+    // Unpack companion Git bundle on authority (zero network) and verify all
+    // non-branch objects arrive cleanly.
+    git(
+        &authority.root,
+        &["bundle", "unbundle", worker_git_bundle.to_str().unwrap()],
+    );
+
+    // Friction 1 positive: accept signs cleanly with BOTH proven tracking refs
+    // (`refs/remotes/gak/<branch>` and `refs/remotes/gak-explicit/agent/<branch>`).
+    let accept_out = authority
+        .arc(&authority.root)
+        .env("ARC_ACTOR", "lead-auth")
+        .env("ARC_ROLE", "lead")
+        .args([
+            "accept",
+            worker_bundle.to_str().unwrap(),
+            "--branch",
+            &branch,
+            "--publisher",
+            "worker-channel",
+            "--received-sha256",
+            &worker_bundle_sha,
+            "--json",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let accepted: serde_json::Value = serde_json::from_slice(&accept_out.stdout).unwrap();
+    assert_eq!(accepted["preparation_complete"], true);
+    assert_eq!(accepted["local_verdict_owed"], true);
+    let prepared_head = accepted["prepared_head"].as_str().unwrap().to_string();
+    assert_ne!(prepared_head, worker_head);
+    // Repeat acceptance is idempotent.
+    let accept_repeat = authority
+        .arc(&authority.root)
+        .env("ARC_ACTOR", "lead-auth")
+        .env("ARC_ROLE", "lead")
+        .args([
+            "accept",
+            worker_bundle.to_str().unwrap(),
+            "--branch",
+            &branch,
+            "--publisher",
+            "worker-channel",
+            "--received-sha256",
+            &worker_bundle_sha,
+            "--json",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let accepted2: serde_json::Value = serde_json::from_slice(&accept_repeat.stdout).unwrap();
+    assert_eq!(accepted2["preparation_complete"], true);
+    assert_eq!(accepted2["prepared_head"], prepared_head);
+
+    // Authority approves and integrates the change.
+    stdout(
+        authority
+            .arc(&authority.root)
+            .env("ARC_ACTOR", "lead-auth")
+            .env("ARC_ROLE", "lead")
+            .args(["review", &change, "--verdict", "approved"]),
+    );
+    stdout(
+        authority
+            .arc(&authority.root)
+            .env("ARC_ACTOR", "lead-auth")
+            .env("ARC_ROLE", "lead")
+            .args(["integrate", &change]),
+    );
+    let auth_master = authority.head(&authority.root);
+    let auth_status = json_stdout(
+        authority
+            .arc(&authority.root)
+            .args(["status", &change, "--json"]),
+    );
+    assert_eq!(auth_status["state"], "closed");
+    assert_eq!(auth_status["closure"]["outcome"], "integrated");
+
+    // Push authority's signed master to hub and fetch on worker.
+    git(&authority.root, &["push", "hub", "master"]);
+    git(
+        &worker.root,
+        &["fetch", "hub", "+refs/heads/master:refs/heads/master"],
+    );
+
+    // Friction 2 negative control: worker `close --assert-integrated` refuses
+    // (unsigned ps-02 is not an ancestor of authority's signed head) and guides
+    // the operator to export from authority and `arc import`.
+    worker
+        .arc(&worker.root)
+        .env("ARC_ACTOR", "worker")
+        .args(["close", &change, "--assert-integrated", &auth_master])
+        .assert()
+        .failure()
+        .stderr(
+            predicates::str::contains("does not contain")
+                .and(predicates::str::contains("arc export"))
+                .and(predicates::str::contains("arc import")),
+        );
+
+    // Friction 2 & 3 positive return leg: authority exports closed change under
+    // default `--scope change-closure` (+ companion Git bundle).
+    let return_bundle = authority.home.join("return-closure.json");
+    let return_git_bundle = authority.home.join("return-closure.git.bundle");
+    let return_export = json_stdout(authority.arc(&authority.root).args([
+        "export",
+        &change,
+        "--output",
+        return_bundle.to_str().unwrap(),
+        "--git-bundle",
+        return_git_bundle.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(return_export["scope"], "change-closure");
+    // Unrelated authority rewrite events MUST stay out of the scoped return bundle.
+    let exported_repo_ids: Vec<&str> = return_export["inventory"]["repository_event_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for unrelated_id in &unrelated_repo_events {
+        assert!(
+            !exported_repo_ids.contains(&unrelated_id.as_str()),
+            "unrelated authority event {unrelated_id} leaked into return bundle: {exported_repo_ids:?}"
+        );
+    }
+
+    // Wrong digest on worker refuses without writes.
+    let return_sha = hex::encode(Sha256::digest(fs::read(&return_bundle).unwrap()));
+    worker
+        .arc(&worker.root)
+        .args([
+            "import",
+            return_bundle.to_str().unwrap(),
+            "--publisher",
+            "authority-channel",
+            "--received-sha256",
+            &"0".repeat(64),
+        ])
+        .assert()
+        .failure();
+
+    // Unpack return Git bundle and import return closure on worker cleanly.
+    git(
+        &worker.root,
+        &["bundle", "unbundle", return_git_bundle.to_str().unwrap()],
+    );
+    let imported = json_stdout(worker.arc(&worker.root).args([
+        "import",
+        return_bundle.to_str().unwrap(),
+        "--publisher",
+        "authority-channel",
+        "--received-sha256",
+        &return_sha,
+        "--json",
+    ]));
+    assert_eq!(imported["published"], true);
+    assert_eq!(imported["exit_code"], 0);
+
+    // Repeat return import is idempotent.
+    let imported_again = json_stdout(worker.arc(&worker.root).args([
+        "import",
+        return_bundle.to_str().unwrap(),
+        "--publisher",
+        "authority-channel",
+        "--received-sha256",
+        &return_sha,
+        "--json",
+    ]));
+    assert_eq!(imported_again["published"], false);
+    assert_eq!(
+        imported_again["introduced_event_ids"],
+        serde_json::json!([])
+    );
+
+    // Worker `status`, `show`, and `list` all recognize the signed integrated closure.
+    let worker_status = json_stdout(worker.arc(&worker.root).args(["status", &change, "--json"]));
+    assert_eq!(worker_status["state"], "closed");
+    assert_eq!(worker_status["closure"]["outcome"], "integrated");
+    let worker_show = json_stdout(worker.arc(&worker.root).args(["show", &change, "--json"]));
+    assert_eq!(worker_show["closure"]["outcome"], "integrated");
+    assert_eq!(
+        worker_show["closure"]["integrated_commit"],
+        auth_status["closure"]["integrated_commit"]
+    );
+    let worker_list = json_stdout(worker.arc(&worker.root).args(["list", "--json"]));
+    let listed = worker_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["change_id"] == change)
+        .expect("change appears in worker list");
+    assert_eq!(listed["state"], "closed");
+    assert_eq!(listed["status"], "integrated");
+
+    // Both stores pass `arc doctor --json` with zero problems.
+    let worker_doctor = json_stdout(worker.arc(&worker.root).args(["doctor", "--json"]));
+    assert_eq!(worker_doctor["problems"], serde_json::json!([]));
+    let auth_doctor = json_stdout(authority.arc(&authority.root).args(["doctor", "--json"]));
+    assert_eq!(auth_doctor["problems"], serde_json::json!([]));
+}
