@@ -513,16 +513,20 @@ enum Cmd {
         #[arg(long)]
         iterating: bool,
     },
-    /// Record explicit planning and orchestration assertions on an open change.
+    /// Record explicit planning and orchestration assertions on an open change,
+    /// or append a ledger-only role correction on an integrated change.
     ///
     /// Values follow arc-contribution-trailers/2; ancestry grants no credit.
     /// `Planned-by` and `Orchestrated-by` credit work done for another
     /// participant (solo commits carry only `Implemented-by`), and assertions
     /// recorded after an earlier patchset scope only to subsequent commits.
-    /// Asserting `--orchestrated-by` without a recorded dispatch or other
-    /// participant's patchset advises omitting or withdrawing it if solo.
+    /// After integration, pass `--after-integration` (with optional `--commit`
+    /// or `--range`) to append a ledger-only correction or withdrawal without
+    /// rewriting commits or altering closure authorization, approvals, or debt.
+    /// Pass `--show` (optionally `--json`) to inspect original assertions,
+    /// effective corrected roles, commit exceptions, conflicts, and history.
     Roles {
-        /// Open change whose contribution assertions to record
+        /// Change whose contribution assertions or corrections to record or inspect
         change: String,
         /// Assert a planner (repeatable harness:model[#effort] or Name <email>).
         /// Without a value, the invoking identity: a declared Name <email>
@@ -543,10 +547,41 @@ enum Cmd {
         /// Orchestrated-by=VALUE), whatever value it recorded
         #[arg(long)]
         withdraw: Vec<String>,
+        /// Record an append-only, ledger-only role correction or correction
+        /// withdrawal on an integrated change without modifying Git commits,
+        /// original pre-integration assertions, closure authorization,
+        /// approvals, or review debt
+        #[arg(long)]
+        after_integration: bool,
+        /// Exact shipped commit to scope a post-integration correction to
+        /// (repeatable; requires --after-integration; conflicts with --range)
+        #[arg(long, conflicts_with = "range")]
+        commit: Vec<String>,
+        /// Shipped commit range BASE..HEAD to scope a post-integration
+        /// correction to (requires --after-integration; conflicts with --commit)
+        #[arg(long, conflicts_with = "commit")]
+        range: Option<String>,
+        /// Withdraw an active post-integration role correction by its exact
+        /// event ID while retaining full append-only history (requires
+        /// --after-integration)
+        #[arg(long)]
+        withdraw_correction: Option<String>,
+        /// Why the post-integration role correction or withdrawal was recorded
+        /// (requires --after-integration)
+        #[arg(long)]
+        reason: Option<String>,
+        /// Show original pre-integration assertions, effective corrected roles,
+        /// commit-scoped exceptions, conflicts, and correction history
+        #[arg(long)]
+        show: bool,
+        /// Emit arc-roles/1 JSON (requires --show)
+        #[arg(long)]
+        json: bool,
     },
     /// Print a change's portable trailer block in convention order.
     ///
-    /// Planning and orchestration come from assertions, implementation from recorded
+    /// Planning and orchestration come from assertions (and any active
+    /// post-integration ledger-only corrections), implementation from recorded
     /// patchset contributors (or the snapshot subject when none are listed), and review
     /// credit from qualifying pre-integration Approved verdicts covering the current or
     /// shipped patchset. A subject that is a fresh harness:model[#effort] or Name <email>
@@ -561,6 +596,9 @@ enum Cmd {
     Trailers {
         /// Change whose attributed contribution trailers to print
         change: String,
+        /// Scope the projection to one exact commit belonging to the change
+        #[arg(long)]
+        commit: Option<String>,
         /// Emit arc-trailers/1 JSON with trailers and attribution notes
         #[arg(long)]
         json: bool,
@@ -7174,12 +7212,16 @@ fn parse_cli() -> Result<(Cli, bool), clap::Error> {
     let verify_dry_run = matches
         .subcommand_matches("verify")
         .is_some_and(|verify| verify.get_flag("dry_run"));
+    let roles_show = matches
+        .subcommand_matches("roles")
+        .is_some_and(|roles| roles.get_flag("show"));
     let reads_only = (commands::READ_ONLY_COMMANDS.contains(&path.as_str())
         && !concurrent_measurement)
         || forge_observe_example
         || feedback_list
         || progress_add_dry_run
-        || verify_dry_run;
+        || verify_dry_run
+        || roles_show;
     if reads_only && commands::SHARED_READ_COMMANDS.contains(&path.as_str()) {
         store::share_reads();
     }
@@ -7833,12 +7875,38 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             planned_by,
             orchestrated_by,
             withdraw,
+            after_integration,
+            commit,
+            range,
+            withdraw_correction,
+            reason,
+            show,
+            json,
         } => {
-            commands::roles::record(&ctx, &change, planned_by, orchestrated_by, withdraw)?;
+            commands::roles::record(
+                &ctx,
+                commands::roles::RolesArgs {
+                    change,
+                    planned_by,
+                    orchestrated_by,
+                    withdraw,
+                    after_integration,
+                    commit,
+                    range,
+                    withdraw_correction,
+                    reason,
+                    show,
+                    json,
+                },
+            )?;
             Ok(0)
         }
-        Cmd::Trailers { change, json } => {
-            commands::roles::print(&ctx, &change, json)?;
+        Cmd::Trailers {
+            change,
+            commit,
+            json,
+        } => {
+            commands::roles::print(&ctx, &change, commit.as_deref(), json)?;
             Ok(0)
         }
         Cmd::List { open, json, format } => {

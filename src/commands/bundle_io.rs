@@ -1988,6 +1988,65 @@ fn validate_import_candidate(
                 );
             }
         }
+        if let Payload::RoleCorrectionRecorded {
+            scope,
+            asserted,
+            withdrawn,
+            reason,
+        } = &event.payload
+        {
+            if reason.as_deref().is_some_and(|r| r.trim().is_empty()) {
+                bail!(
+                    "bundled event {} carries a blank role correction reason on {}; nothing was imported",
+                    event.event_id,
+                    validated.bundle.change_id
+                );
+            }
+            scope.validate().with_context(|| {
+                format!(
+                    "bundled event {} carries an invalid role correction scope on {}; nothing was imported",
+                    event.event_id, validated.bundle.change_id
+                )
+            })?;
+            crate::trailers::validate_roles(asserted).with_context(|| {
+                format!(
+                    "bundled event {} carries invalid asserted roles on {}; nothing was imported",
+                    event.event_id, validated.bundle.change_id
+                )
+            })?;
+            crate::trailers::validate_roles(withdrawn).with_context(|| {
+                format!(
+                    "bundled event {} carries invalid withdrawn roles on {}; nothing was imported",
+                    event.event_id, validated.bundle.change_id
+                )
+            })?;
+        }
+        if let Payload::RoleCorrectionWithdrawn {
+            correction_event_id,
+            reason,
+        } = &event.payload
+        {
+            if reason.as_deref().is_some_and(|r| r.trim().is_empty()) {
+                bail!(
+                    "bundled event {} carries a blank role correction withdrawal reason on {}; nothing was imported",
+                    event.event_id,
+                    validated.bundle.change_id
+                );
+            }
+            let has_preceding_correction = candidate.iter().any(|prior| {
+                prior.event_id == *correction_event_id
+                    && prior.event_id < event.event_id
+                    && matches!(prior.payload, Payload::RoleCorrectionRecorded { .. })
+            });
+            if !has_preceding_correction {
+                bail!(
+                    "bundled event {} withdraws unknown or non-preceding role correction {:?} on {}; nothing was imported",
+                    event.event_id,
+                    correction_event_id,
+                    validated.bundle.change_id
+                );
+            }
+        }
     }
     let mut projected = state::reduce_with_repository(&candidate, rewrites, &repository_events)
         .context("combined local and bundled known events are not replayable")?;

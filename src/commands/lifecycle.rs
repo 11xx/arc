@@ -2434,6 +2434,11 @@ fn show(
         if let Some(summary) = build_change_timing_summary(&st) {
             value["timing_summary"] = serde_json::to_value(summary)?;
         }
+        if !st.role_corrections.is_empty() {
+            let shipped = super::roles::shipped_commits_best_effort(&ctx.cwd, &st);
+            let effective = crate::trailers::effective_roles_for_change(&st, shipped.as_deref());
+            value["effective_contribution_roles"] = serde_json::to_value(&effective)?;
+        }
         if crate::forge_round_trip::applies(&st) {
             value["forge_view"] = crate::forge_view::build(
                 &store,

@@ -5276,3 +5276,998 @@ fn role_assertion_advice_solo_guard_and_single_participant_advisory() {
         "integrate --dry-run must surface single-participant advice:\n{sp_stderr}"
     );
 }
+
+/// Integrated mixed-effort commit range (matching the filing's exact scenario):
+/// retained foundation commits keep `#xhigh` while resumed commits receive a
+/// range-scoped post-integration ledger-only correction to un-efforted
+/// `claude:claude-opus-5-5`, with original assertions, Git refs, commit
+/// objects/messages, closure basis, and approvals completely unchanged.
+#[test]
+fn post_integration_mixed_effort_range_correction_and_immutability() {
+    let repo = Repo::new();
+    repo.declare_gates_locally("[gates.smoke]\ncommand = \"true\"\n");
+
+    // 1. Open and abandon a control change so we also test abandoned refusal.
+    let (abandoned_id, _) = open(&repo, "abandoned-control");
+    repo.arc(&repo.root)
+        .args(["close", &abandoned_id, "--abandoned"])
+        .assert()
+        .success();
+    let abandoned_events_before = event_count(&repo, &abandoned_id);
+
+    // 2. Open the main change with pre-integration #xhigh role assertions.
+    let (change, wt) = open(&repo, "svc-qobuz-mixed");
+    stdout(repo.arc(&wt).args([
+        "roles",
+        &change,
+        "--planned-by",
+        "claude:claude-opus-5-5#xhigh",
+        "--orchestrated-by",
+        "claude:claude-opus-5-5#xhigh",
+    ]));
+
+    // `--after-integration` refuses on an open change without writing events.
+    let open_events_before = event_count(&repo, &change);
+    repo.arc(&repo.root)
+        .args([
+            "roles",
+            &change,
+            "--after-integration",
+            "--planned-by",
+            "claude:claude-opus-5-5",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("only after integration"));
+    assert_eq!(event_count(&repo, &change), open_events_before);
+
+    // Phase 1: retained foundation commits carrying #xhigh coordinates.
+    commit_file(
+        &wt,
+        "found1.txt",
+        "feat: foundation 1\n\nPlanned-by: claude:claude-opus-5-5#xhigh\nImplemented-by: claude:sonnet#high\nOrchestrated-by: claude:claude-opus-5-5#xhigh",
+    );
+    commit_file(
+        &wt,
+        "found2.txt",
+        "feat: foundation 2\n\nPlanned-by: claude:claude-opus-5-5#xhigh\nImplemented-by: claude:sonnet#high\nOrchestrated-by: claude:claude-opus-5-5#xhigh",
+    );
+    stdout(
+        repo.arc(&wt)
+            .args(["snapshot", &change, "--contributors", "claude:sonnet#high"]),
+    );
+
+    // Phase 2: resumed implementer commits carrying un-efforted claude:claude-opus-5-5.
+    commit_file(
+        &wt,
+        "resumed1.txt",
+        "feat: resumed 1\n\nPlanned-by: claude:claude-opus-5-5\nImplemented-by: codex:gpt-6.1-sol#xhigh\nOrchestrated-by: claude:claude-opus-5-5",
+    );
+    commit_file(
+        &wt,
+        "resumed2.txt",
+        "feat: resumed 2\n\nPlanned-by: claude:claude-opus-5-5\nImplemented-by: codex:gpt-6.1-sol#xhigh\nOrchestrated-by: claude:claude-opus-5-5",
+    );
+    commit_file(
+        &wt,
+        "resumed3.txt",
+        "feat: resumed 3\n\nPlanned-by: claude:claude-opus-5-5\nImplemented-by: codex:gpt-6.1-sol#xhigh\nOrchestrated-by: claude:claude-opus-5-5",
+    );
+    stdout(repo.arc(&wt).args([
+        "snapshot",
+        &change,
+        "--contributors",
+        "codex:gpt-6.1-sol#xhigh",
+    ]));
+
+    repo.arc(&wt)
+        .args(["verify", &change, "--all"])
+        .assert()
+        .success();
+    repo.arc(&wt)
+        .args([
+            "review",
+            &change,
+            "--verdict",
+            "approved",
+            "--model",
+            "reviewer#high",
+        ])
+        .env("ARC_ACTOR", "reviewer")
+        .env("ARC_HARNESS", "claude")
+        .assert()
+        .success();
+
+    let master_before_integrate = git_out(&repo.root, &["rev-parse", "master"])
+        .trim()
+        .to_string();
+    repo.arc(&repo.root)
+        .args(["integrate", &change, "--no-trailers", "--no-cleanup"])
+        .assert()
+        .success();
+
+    // Capture exact pre-correction Git and ledger state.
+    let refs_before = git_out(&repo.root, &["for-each-ref"]);
+    let shipped: Vec<String> = git_out(
+        &repo.root,
+        &[
+            "rev-list",
+            "--topo-order",
+            "--reverse",
+            &format!("{master_before_integrate}..master"),
+        ],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(shipped.len(), 5, "{shipped:?}");
+    let raw_commits_before: Vec<String> = shipped
+        .iter()
+        .map(|sha| git_out(&repo.root, &["cat-file", "-p", sha]))
+        .collect();
+    let show_before = json_stdout(repo.arc(&repo.root).args(["show", &change, "--json"]));
+    let status_before = json_stdout(repo.arc(&repo.root).args(["status", &change, "--json"]));
+    let events_before = event_count(&repo, &change);
+
+    // Plain `arc roles` without `--after-integration` refuses on an integrated
+    // change and directs the caller to `--after-integration`.
+    repo.arc(&repo.root)
+        .args(["roles", &change, "--planned-by", "claude:claude-opus-5-5"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--after-integration"));
+    assert_eq!(event_count(&repo, &change), events_before);
+
+    // Abandoned changes refuse `--after-integration`.
+    repo.arc(&repo.root)
+        .args([
+            "roles",
+            &abandoned_id,
+            "--after-integration",
+            "--planned-by",
+            "claude:claude-opus-5-5",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("requires an integrated change"));
+    assert_eq!(event_count(&repo, &abandoned_id), abandoned_events_before);
+
+    // Commits outside the integrated change are refused.
+    repo.arc(&repo.root)
+        .args([
+            "roles",
+            &change,
+            "--after-integration",
+            "--commit",
+            &master_before_integrate,
+            "--planned-by",
+            "claude:claude-opus-5-5",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "does not belong to integrated change",
+        ));
+    assert_eq!(event_count(&repo, &change), events_before);
+
+    // Record range-scoped post-integration correction on C2..C5 (covering C3..=C5).
+    let (c1, c2, c3, c4, c5) = (
+        &shipped[0],
+        &shipped[1],
+        &shipped[2],
+        &shipped[3],
+        &shipped[4],
+    );
+    let range_arg = format!("{c2}..{c5}");
+    let rec_out = stdout(repo.arc(&repo.root).args([
+        "roles",
+        &change,
+        "--after-integration",
+        "--range",
+        &range_arg,
+        "--planned-by",
+        "claude:claude-opus-5-5",
+        "--orchestrated-by",
+        "claude:claude-opus-5-5",
+        "--reason",
+        "resumed commits carried un-efforted claude:claude-opus-5-5",
+    ]));
+    assert!(
+        rec_out.contains("recorded post-integration role correction")
+            && rec_out.contains("ledger-only"),
+        "{rec_out}"
+    );
+    assert_eq!(event_count(&repo, &change), events_before + 1);
+
+    // Retained foundation commits C1 and C2 keep their original #xhigh coordinates.
+    for foundation in [c1, c2] {
+        let t = json_stdout(
+            repo.arc(&repo.root)
+                .args(["trailers", &change, "--commit", foundation, "--json"]),
+        );
+        assert_eq!(t["commit"], foundation.as_str(), "{t}");
+        let lines: Vec<&str> = t["trailers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            lines.contains(&"Planned-by: claude:claude-opus-5-5#xhigh")
+                && lines.contains(&"Orchestrated-by: claude:claude-opus-5-5#xhigh")
+                && lines.contains(&"Implemented-by: claude:sonnet#high")
+                && !lines.contains(&"Planned-by: claude:claude-opus-5-5"),
+            "foundation commit {foundation} must retain #xhigh: {t}"
+        );
+        assert!(t.get("applied_corrections").is_none(), "{t}");
+    }
+
+    // Resumed commits C3..=C5 reflect the range-scoped effort exception without #xhigh.
+    for resumed in [c3, c4, c5] {
+        let t = json_stdout(
+            repo.arc(&repo.root)
+                .args(["trailers", &change, "--commit", resumed, "--json"]),
+        );
+        assert_eq!(t["commit"], resumed.as_str(), "{t}");
+        let lines: Vec<&str> = t["trailers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            lines.contains(&"Planned-by: claude:claude-opus-5-5")
+                && lines.contains(&"Orchestrated-by: claude:claude-opus-5-5")
+                && lines.contains(&"Implemented-by: codex:gpt-6.1-sol#xhigh")
+                && !lines.contains(&"Planned-by: claude:claude-opus-5-5#xhigh")
+                && !lines.contains(&"Orchestrated-by: claude:claude-opus-5-5#xhigh"),
+            "resumed commit {resumed} must carry corrected un-efforted roles: {t}"
+        );
+        assert_eq!(
+            t["original_roles"]["Planned-by"],
+            serde_json::json!(["claude:claude-opus-5-5#xhigh"]),
+            "{t}"
+        );
+        assert_eq!(t["applied_corrections"].as_array().unwrap().len(), 1, "{t}");
+    }
+
+    // Change-level `arc trailers --json` surfaces both effective coordinates,
+    // immutable original_roles, and commit_exceptions.
+    let change_trailers = json_stdout(repo.arc(&repo.root).args(["trailers", &change, "--json"]));
+    assert_eq!(change_trailers["schema"], "arc-trailers/1");
+    assert_eq!(
+        change_trailers["original_roles"]["Planned-by"],
+        serde_json::json!(["claude:claude-opus-5-5#xhigh"])
+    );
+    let change_lines: Vec<&str> = change_trailers["trailers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        change_lines.contains(&"Planned-by: claude:claude-opus-5-5#xhigh")
+            && change_lines.contains(&"Planned-by: claude:claude-opus-5-5")
+            && change_lines.contains(&"Orchestrated-by: claude:claude-opus-5-5#xhigh")
+            && change_lines.contains(&"Orchestrated-by: claude:claude-opus-5-5"),
+        "{change_trailers}"
+    );
+    assert_eq!(
+        change_trailers["commit_exceptions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "{change_trailers}"
+    );
+    assert_eq!(
+        change_trailers["commit_exceptions"][0]["scope"]["kind"], "range",
+        "{change_trailers}"
+    );
+    assert_eq!(
+        change_trailers["commit_exceptions"][0]["scope"]["commits"],
+        serde_json::json!([c3, c4, c5]),
+        "{change_trailers}"
+    );
+
+    // `arc roles --show --json` and text view surface original, effective, exceptions, history.
+    let roles_json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["roles", &change, "--show", "--json"]),
+    );
+    assert_eq!(roles_json["schema"], "arc-roles/1");
+    assert_eq!(
+        roles_json["original_roles"]["Planned-by"],
+        serde_json::json!(["claude:claude-opus-5-5#xhigh"])
+    );
+    assert_eq!(roles_json["corrections"].as_array().unwrap().len(), 1);
+    assert_eq!(roles_json["corrections"][0]["status"], "active");
+    let roles_text = stdout(repo.arc(&repo.root).args(["roles", &change, "--show"]));
+    assert!(
+        roles_text.contains("original pre-integration assertions:")
+            && roles_text.contains("commit-scoped exceptions:")
+            && roles_text.contains("post-integration corrections:"),
+        "{roles_text}"
+    );
+
+    // `arc show --json`, `arc show`, `arc log`, and `arc explain` surface the
+    // correction while preserving immutable pre-integration assertions and closure.
+    let show_after = json_stdout(repo.arc(&repo.root).args(["show", &change, "--json"]));
+    assert_eq!(
+        show_after["contribution_roles"],
+        show_before["contribution_roles"]
+    );
+    assert_eq!(show_after["closure"], show_before["closure"]);
+    assert_eq!(show_after["verdicts"], show_before["verdicts"]);
+    assert_eq!(show_after["debt"], show_before["debt"]);
+    assert_eq!(show_after["role_corrections"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        show_after["effective_contribution_roles"]["original"],
+        show_before["contribution_roles"]
+    );
+    let show_md = stdout(repo.arc(&repo.root).args(["show", &change]));
+    assert!(
+        show_md.contains("## Contribution roles")
+            && show_md.contains("Original pre-integration assertions (immutable)")
+            && show_md.contains("Post-integration ledger-only corrections:"),
+        "{show_md}"
+    );
+    let log_out = stdout(repo.arc(&repo.root).args(["log", &change]));
+    assert!(log_out.contains("role-correction-recorded"), "{log_out}");
+    let explain_out = stdout(repo.arc(&repo.root).args(["explain", &change]));
+    assert!(
+        explain_out.contains("post-integration role correction"),
+        "{explain_out}"
+    );
+
+    // Strict immutability: Git refs, raw commit objects/messages, and status are untouched.
+    assert_eq!(git_out(&repo.root, &["for-each-ref"]), refs_before);
+    let raw_commits_after: Vec<String> = shipped
+        .iter()
+        .map(|sha| git_out(&repo.root, &["cat-file", "-p", sha]))
+        .collect();
+    assert_eq!(raw_commits_after, raw_commits_before);
+    let status_after = json_stdout(repo.arc(&repo.root).args(["status", &change, "--json"]));
+    assert_eq!(status_after["state"], status_before["state"]);
+    assert_eq!(status_after["closure"], status_before["closure"]);
+    assert_eq!(status_after["verdict"], status_before["verdict"]);
+    assert_eq!(status_after["debt"], status_before["debt"]);
+}
+
+/// Duplicate submissions, overlapping-scope conflicts, disjoint/orthogonal
+/// coexistence, change-wide + commit-exception narrowing, targeted withdrawals,
+/// and append-only correction withdrawal with replacement.
+#[test]
+fn post_integration_role_corrections_duplicates_conflicts_withdrawal_and_narrowing() {
+    let repo = Repo::new();
+    repo.declare_gates_locally("[gates.smoke]\ncommand = \"true\"\n");
+
+    let (change, wt) = open(&repo, "correction-lifecycle");
+    stdout(repo.arc(&wt).args([
+        "roles",
+        &change,
+        "--planned-by",
+        "claude:opus#xhigh",
+        "--planned-by",
+        "Person <p@example.invalid>",
+        "--orchestrated-by",
+        "claude:opus#xhigh",
+    ]));
+    commit_file(&wt, "a.txt", "feat: commit 1");
+    commit_file(&wt, "b.txt", "feat: commit 2");
+    commit_file(&wt, "c.txt", "feat: commit 3");
+    stdout(
+        repo.arc(&wt)
+            .args(["snapshot", &change, "--contributors", "codex:worker#high"]),
+    );
+    repo.arc(&wt)
+        .args(["verify", &change, "--all"])
+        .assert()
+        .success();
+    repo.arc(&wt)
+        .args([
+            "review",
+            &change,
+            "--verdict",
+            "approved",
+            "--model",
+            "reviewer#high",
+        ])
+        .env("ARC_ACTOR", "reviewer")
+        .env("ARC_HARNESS", "claude")
+        .assert()
+        .success();
+    let base_before = git_out(&repo.root, &["rev-parse", "master"])
+        .trim()
+        .to_string();
+    repo.arc(&repo.root)
+        .args(["integrate", &change, "--no-trailers", "--no-cleanup"])
+        .assert()
+        .success();
+    let shipped: Vec<String> = git_out(
+        &repo.root,
+        &[
+            "rev-list",
+            "--topo-order",
+            "--reverse",
+            &format!("{base_before}..master"),
+        ],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(shipped.len(), 3);
+    let (c1, c2, c3) = (&shipped[0], &shipped[1], &shipped[2]);
+
+    // 1. Record a commit-range correction on c1..c3 (commits c2, c3) for Planned-by.
+    stdout(repo.arc(&repo.root).args([
+        "roles",
+        &change,
+        "--after-integration",
+        "--range",
+        &format!("{c1}..{c3}"),
+        "--withdraw",
+        "Planned-by=claude:opus#xhigh",
+        "--planned-by",
+        "claude:opus",
+        "--reason",
+        "swap only claude effort while keeping human planner",
+    ]));
+    let after_first = event_count(&repo, &change);
+    let roles_v1 = json_stdout(
+        repo.arc(&repo.root)
+            .args(["roles", &change, "--show", "--json"]),
+    );
+    let corr1_id = roles_v1["corrections"][0]["event_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Combining --withdraw and --planned-by swaps only claude:opus#xhigh -> claude:opus,
+    // retaining Person <p@example.invalid> on c2/c3.
+    let c2_trailers = json_stdout(
+        repo.arc(&repo.root)
+            .args(["trailers", &change, "--commit", c2, "--json"]),
+    );
+    assert_eq!(
+        c2_trailers["trailers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v.as_str().unwrap().starts_with("Planned-by:"))
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![
+            "Planned-by: Person <p@example.invalid>",
+            "Planned-by: claude:opus",
+        ],
+        "{c2_trailers}"
+    );
+
+    // 2. Duplicate active submission is an idempotent no-op (exit 0, zero events).
+    let dup_out = stdout(repo.arc(&repo.root).args([
+        "roles",
+        &change,
+        "--after-integration",
+        "--range",
+        &format!("{c1}..{c3}"),
+        "--withdraw",
+        "Planned-by=claude:opus#xhigh",
+        "--planned-by",
+        "claude:opus",
+    ]));
+    assert!(
+        dup_out.contains("already active") && dup_out.contains(&corr1_id),
+        "{dup_out}"
+    );
+    assert_eq!(event_count(&repo, &change), after_first);
+
+    // 3. Conflicting active correction on overlapping commit c2 for same role refuses.
+    repo.arc(&repo.root)
+        .args([
+            "roles",
+            &change,
+            "--after-integration",
+            "--commit",
+            c2,
+            "--planned-by",
+            "codex:other#high",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(&corr1_id))
+        .stderr(predicates::str::contains("--withdraw-correction"));
+    assert_eq!(event_count(&repo, &change), after_first);
+
+    // 4. Orthogonal role (Orchestrated-by) on overlapping commit c2 succeeds.
+    stdout(repo.arc(&repo.root).args([
+        "roles",
+        &change,
+        "--after-integration",
+        "--commit",
+        c2,
+        "--withdraw",
+        "Orchestrated-by=claude:opus#xhigh",
+        "--reason",
+        "c2 had no orchestration",
+    ]));
+    let c2_after_orch = json_stdout(
+        repo.arc(&repo.root)
+            .args(["trailers", &change, "--commit", c2, "--json"]),
+    );
+    assert!(
+        !c2_after_orch["trailers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().starts_with("Orchestrated-by:")),
+        "withdrawn Orchestrated-by must be absent on c2: {c2_after_orch}"
+    );
+
+    // 5. Disjoint commit c1 for Planned-by succeeds without conflict, and
+    // change-wide Orchestrated-by coexists with commit exception on c2 (narrowing).
+    stdout(repo.arc(&repo.root).args([
+        "roles",
+        &change,
+        "--after-integration",
+        "--orchestrated-by",
+        "claude:opus",
+        "--reason",
+        "change-wide un-efforted orchestrator",
+    ]));
+    let c1_after_cw = json_stdout(
+        repo.arc(&repo.root)
+            .args(["trailers", &change, "--commit", c1, "--json"]),
+    );
+    assert!(
+        c1_after_cw["trailers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Orchestrated-by: claude:opus"),
+        "change-wide correction applies to c1: {c1_after_cw}"
+    );
+    // Conflicting second change-wide Orchestrated-by refuses.
+    repo.arc(&repo.root)
+        .args([
+            "roles",
+            &change,
+            "--after-integration",
+            "--orchestrated-by",
+            "codex:other#high",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("conflicting active change-wide"));
+
+    // 6. Withdraw corr1_id: retains full history, reverts c2/c3 Planned-by to
+    // original, refuses double withdrawal, and allows a replacement correction.
+    stdout(repo.arc(&repo.root).args([
+        "roles",
+        &change,
+        "--after-integration",
+        "--withdraw-correction",
+        &corr1_id,
+        "--reason",
+        "replacing with exact coordinate",
+    ]));
+    let after_withdraw = event_count(&repo, &change);
+
+    // Double withdrawal refuses cleanly.
+    repo.arc(&repo.root)
+        .args([
+            "roles",
+            &change,
+            "--after-integration",
+            "--withdraw-correction",
+            &corr1_id,
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("already withdrawn"));
+    assert_eq!(event_count(&repo, &change), after_withdraw);
+
+    // Unknown correction withdrawal refuses cleanly.
+    repo.arc(&repo.root)
+        .args([
+            "roles",
+            &change,
+            "--after-integration",
+            "--withdraw-correction",
+            "01NONEXISTENT",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unknown role correction"));
+    assert_eq!(event_count(&repo, &change), after_withdraw);
+
+    // History retains withdrawn entry; effective Planned-by on c2 reverts to original.
+    let roles_after_w = json_stdout(
+        repo.arc(&repo.root)
+            .args(["roles", &change, "--show", "--json"]),
+    );
+    let withdrawn_entry = roles_after_w["corrections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["event_id"] == corr1_id.as_str())
+        .unwrap();
+    assert_eq!(withdrawn_entry["status"], "withdrawn", "{withdrawn_entry}");
+    assert_eq!(
+        withdrawn_entry["withdrawal"]["reason"],
+        "replacing with exact coordinate"
+    );
+    let c2_reverted = json_stdout(
+        repo.arc(&repo.root)
+            .args(["trailers", &change, "--commit", c2, "--json"]),
+    );
+    assert!(
+        c2_reverted["trailers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Planned-by: claude:claude-opus-5-5#xhigh"
+                || v == "Planned-by: claude:opus#xhigh"),
+        "{c2_reverted}"
+    );
+    assert!(
+        !c2_reverted["trailers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Planned-by: claude:opus"),
+        "{c2_reverted}"
+    );
+
+    // Replacement correction on c2 now succeeds cleanly.
+    stdout(repo.arc(&repo.root).args([
+        "roles",
+        &change,
+        "--after-integration",
+        "--commit",
+        c2,
+        "--planned-by",
+        "codex:replacement#medium",
+    ]));
+    let c2_replaced = json_stdout(
+        repo.arc(&repo.root)
+            .args(["trailers", &change, "--commit", c2, "--json"]),
+    );
+    assert!(
+        c2_replaced["trailers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Planned-by: codex:replacement#medium"),
+        "{c2_replaced}"
+    );
+    let log_out = stdout(repo.arc(&repo.root).args(["log", &change]));
+    assert!(log_out.contains("role-correction-withdrawn"), "{log_out}");
+}
+
+/// Authority boundary (D3): on an integrated change owing independent review
+/// debt, post-integration role corrections and withdrawals leave owed review
+/// debt, model-independence facts (`debt.production`), approval absence,
+/// closure basis, and Git history completely unchanged, and round-trip cleanly
+/// through the closed-state cache.
+#[test]
+fn post_integration_role_correction_preserves_owed_debt_and_model_independence() {
+    let repo = Repo::new();
+    repo.declare_gates_locally("[gates.smoke]\ncommand = \"true\"\n");
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/policy.toml"),
+        "[policy]\nforbid_self_approval = true\n\n[danger]\npaths = [\"danger.txt\"]\n",
+    )
+    .unwrap();
+    git(&repo.root, &["add", ".arc/policy.toml"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "chore: require independent review"],
+    );
+
+    let (change, wt) = open(&repo, "debt-intact");
+    stdout(repo.arc(&wt).args([
+        "roles",
+        &change,
+        "--planned-by",
+        "claude:claude-opus-5-5#xhigh",
+        "--orchestrated-by",
+        "claude:claude-opus-5-5#xhigh",
+    ]));
+    commit_file(&wt, "danger.txt", "feat: dangerous change");
+    stdout(repo.arc(&wt).args([
+        "snapshot",
+        &change,
+        "--contributors",
+        "codex:gpt-6.1-sol#xhigh",
+    ]));
+    repo.arc(&wt)
+        .args(["verify", &change, "--all"])
+        .assert()
+        .success();
+    // Integrate under declared review debt so independent review is owed.
+    repo.arc(&wt)
+        .args(["debt", &change, "--reason", "urgent hotfix; review later"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &change, "--no-trailers", "--no-cleanup"])
+        .assert()
+        .success();
+
+    let refs_before = git_out(&repo.root, &["for-each-ref"]);
+    let head_obj_before = git_out(&repo.root, &["cat-file", "-p", "master"]);
+    let status_before = json_stdout(repo.arc(&repo.root).args(["status", &change, "--json"]));
+    let debt_before = json_stdout(repo.arc(&repo.root).args(["debt-list", "--json"]));
+    let show_before = json_stdout(repo.arc(&repo.root).args(["show", &change, "--json"]));
+    assert_eq!(status_before["debt_outstanding"], true, "{status_before}");
+    assert_eq!(
+        debt_before["items"].as_array().unwrap().len(),
+        1,
+        "{debt_before}"
+    );
+
+    // Apply a post-integration role correction changing both roles to a new model.
+    stdout(repo.arc(&repo.root).args([
+        "roles",
+        &change,
+        "--after-integration",
+        "--planned-by",
+        "claude:claude-opus-5-5",
+        "--orchestrated-by",
+        "claude:claude-opus-5-5",
+        "--reason",
+        "drop effort on ledger attribution",
+    ]));
+
+    // Verify all authority, debt, independence, and Git facts remain identical.
+    assert_eq!(git_out(&repo.root, &["for-each-ref"]), refs_before);
+    assert_eq!(
+        git_out(&repo.root, &["cat-file", "-p", "master"]),
+        head_obj_before
+    );
+    let status_after = json_stdout(repo.arc(&repo.root).args(["status", &change, "--json"]));
+    let debt_after = json_stdout(repo.arc(&repo.root).args(["debt-list", "--json"]));
+    let show_after = json_stdout(repo.arc(&repo.root).args(["show", &change, "--json"]));
+    assert_eq!(status_after["debt_outstanding"], true, "{status_after}");
+    assert_eq!(status_after["debt"], status_before["debt"]);
+    assert_eq!(status_after["closure"], status_before["closure"]);
+    assert_eq!(status_after["verdict"], status_before["verdict"]);
+    assert_eq!(debt_after, debt_before);
+    assert_eq!(
+        show_after["contribution_roles"],
+        show_before["contribution_roles"]
+    );
+    assert_eq!(show_after["closure"], show_before["closure"]);
+    assert_eq!(show_after["debt"], show_before["debt"]);
+    assert_eq!(show_after["verdicts"], show_before["verdicts"]);
+
+    // Trailers still never fabricate Reviewed-by.
+    let trailers_after = json_stdout(repo.arc(&repo.root).args(["trailers", &change, "--json"]));
+    assert!(
+        !trailers_after["trailers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().starts_with("Reviewed-by:")),
+        "{trailers_after}"
+    );
+
+    // Second read (hitting warmed closed-state cache) preserves role_corrections.
+    let show_cached = json_stdout(repo.arc(&repo.root).args(["show", &change, "--json"]));
+    assert_eq!(
+        show_cached["role_corrections"],
+        show_after["role_corrections"]
+    );
+    assert_eq!(
+        show_cached["effective_contribution_roles"],
+        show_after["effective_contribution_roles"]
+    );
+}
+
+/// Legacy integrated changes without corrections keep unchanged JSON surfaces;
+/// concurrent conflicting corrections imported from a second replica surface
+/// explicitly in `conflicts` without guessing until one is withdrawn; invalid
+/// bundled post-integration role corrections are refused atomically.
+#[test]
+fn post_integration_role_correction_concurrent_replica_conflict_and_legacy_records() {
+    let repo_a = Repo::new();
+    repo_a.declare_gates_locally("[gates.smoke]\ncommand = \"true\"\n");
+    let (change, wt) = open(&repo_a, "replica-conflict");
+    stdout(
+        repo_a
+            .arc(&wt)
+            .args(["roles", &change, "--planned-by", "claude:opus#xhigh"]),
+    );
+    commit_file(&wt, "work.txt", "feat: work");
+    stdout(
+        repo_a
+            .arc(&wt)
+            .args(["snapshot", &change, "--contributors", "codex:worker#high"]),
+    );
+    repo_a
+        .arc(&wt)
+        .args(["verify", &change, "--all"])
+        .assert()
+        .success();
+    repo_a
+        .arc(&wt)
+        .args([
+            "review",
+            &change,
+            "--verdict",
+            "approved",
+            "--model",
+            "reviewer#high",
+        ])
+        .env("ARC_ACTOR", "reviewer")
+        .env("ARC_HARNESS", "claude")
+        .assert()
+        .success();
+    repo_a
+        .arc(&repo_a.root)
+        .args(["integrate", &change, "--no-trailers", "--no-cleanup"])
+        .assert()
+        .success();
+
+    // Legacy surface check: with zero role corrections, new optional fields are omitted.
+    let legacy_show = json_stdout(repo_a.arc(&repo_a.root).args(["show", &change, "--json"]));
+    assert!(
+        legacy_show.get("role_corrections").is_none(),
+        "{legacy_show}"
+    );
+    assert!(
+        legacy_show.get("effective_contribution_roles").is_none(),
+        "{legacy_show}"
+    );
+    let legacy_trailers = json_stdout(
+        repo_a
+            .arc(&repo_a.root)
+            .args(["trailers", &change, "--json"]),
+    );
+    assert!(
+        legacy_trailers.get("original_roles").is_none()
+            && legacy_trailers.get("commit_exceptions").is_none()
+            && legacy_trailers.get("applied_corrections").is_none()
+            && legacy_trailers.get("conflicts").is_none(),
+        "{legacy_trailers}"
+    );
+
+    // Clone the integrated change into replica B via export/import.
+    let repo_b = Repo::new();
+    let initial_bundle = repo_a.home.join("initial.json");
+    repo_a
+        .arc(&repo_a.root)
+        .args([
+            "export",
+            &change,
+            "--output",
+            initial_bundle.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    repo_b
+        .arc(&repo_b.root)
+        .args([
+            "import",
+            "--provenance-only",
+            initial_bundle.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    // Both replicas independently record conflicting change-wide corrections.
+    stdout(repo_a.arc(&repo_a.root).args([
+        "roles",
+        &change,
+        "--after-integration",
+        "--planned-by",
+        "claude:opus",
+        "--reason",
+        "replica A correction",
+    ]));
+    stdout(repo_b.arc(&repo_b.root).args([
+        "roles",
+        &change,
+        "--after-integration",
+        "--planned-by",
+        "codex:other#high",
+        "--reason",
+        "replica B correction",
+    ]));
+
+    let b_bundle = repo_b.home.join("from-b.json");
+    repo_b
+        .arc(&repo_b.root)
+        .args(["export", &change, "--output", b_bundle.to_str().unwrap()])
+        .assert()
+        .success();
+    repo_a
+        .arc(&repo_a.root)
+        .args(["import", b_bundle.to_str().unwrap()])
+        .assert()
+        .success();
+
+    // Replica A now surfaces an explicit unresolved conflict without guessing.
+    let conflicted_roles = json_stdout(
+        repo_a
+            .arc(&repo_a.root)
+            .args(["roles", &change, "--show", "--json"]),
+    );
+    assert_eq!(
+        conflicted_roles["conflicts"].as_array().unwrap().len(),
+        1,
+        "{conflicted_roles}"
+    );
+    assert_eq!(conflicted_roles["conflicts"][0]["role"], "Planned-by");
+    assert!(
+        conflicted_roles["effective_roles"]
+            .get("Planned-by")
+            .is_none(),
+        "conflicting Planned-by must not guess a winner: {conflicted_roles}"
+    );
+    let conflicted_trailers = json_stdout(
+        repo_a
+            .arc(&repo_a.root)
+            .args(["trailers", &change, "--json"]),
+    );
+    assert_eq!(
+        conflicted_trailers["conflicts"].as_array().unwrap().len(),
+        1,
+        "{conflicted_trailers}"
+    );
+    let ids: Vec<String> = conflicted_roles["conflicts"][0]["correction_event_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    // Withdrawing one of the conflicting corrections resolves the conflict cleanly.
+    stdout(repo_a.arc(&repo_a.root).args([
+        "roles",
+        &change,
+        "--after-integration",
+        "--withdraw-correction",
+        &ids[1],
+        "--reason",
+        "resolve replica conflict",
+    ]));
+    let resolved_roles = json_stdout(
+        repo_a
+            .arc(&repo_a.root)
+            .args(["roles", &change, "--show", "--json"]),
+    );
+    assert!(
+        resolved_roles.get("conflicts").is_none(),
+        "conflict must clear once resolved: {resolved_roles}"
+    );
+    assert!(
+        resolved_roles["effective_roles"]["Planned-by"].is_array(),
+        "{resolved_roles}"
+    );
+
+    // Tampered bundle placing role-correction-recorded before integration is refused.
+    let mut tampered: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&b_bundle).unwrap()).unwrap();
+    tampered["events"].as_array_mut().unwrap().retain(|ev| {
+        !matches!(
+            ev["event_type"].as_str(),
+            Some("change-integrated" | "change-closed" | "integration-asserted")
+        )
+    });
+    tampered["event_count"] = serde_json::json!(tampered["events"].as_array().unwrap().len());
+    refresh_bundle_checksum(&mut tampered);
+    let bad_path = repo_b.home.join("pre-int-correction.json");
+    fs::write(&bad_path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+    let repo_c = Repo::new();
+    repo_c
+        .arc(&repo_c.root)
+        .args(["import", "--provenance-only", bad_path.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("comes before change"))
+        .stderr(predicates::str::contains("integrated"));
+}

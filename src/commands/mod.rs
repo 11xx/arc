@@ -1902,6 +1902,7 @@ mod tests {
             model_attributions: BTreeMap::new(),
             contribution_roles: BTreeMap::new(),
             contribution_role_meta: BTreeMap::new(),
+            role_corrections: Vec::new(),
             dirty_tree_waiver: None,
             dangerous: false,
             kept: Vec::new(),

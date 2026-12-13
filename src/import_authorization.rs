@@ -232,6 +232,8 @@ pub fn required_roles(payload: &Payload) -> Option<Vec<Vec<Role>>> {
         | SlotReleased { .. }
         | ChangeOpened { .. }
         | ChangeRolesAsserted { .. }
+        | RoleCorrectionRecorded { .. }
+        | RoleCorrectionWithdrawn { .. }
         | MetadataUpdated { .. }
         | Message { .. }
         | ChangelogRecorded { .. }

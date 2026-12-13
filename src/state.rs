@@ -1946,6 +1946,66 @@ pub struct ReviewRoundsOverride {
     pub reason: Option<String>,
 }
 
+/// Append-only withdrawal record for a post-integration contribution-role
+/// correction.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoleCorrectionWithdrawal {
+    pub event_id: String,
+    pub created_at: DateTime<Utc>,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub origin_replica_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One append-only, ledger-only post-integration contribution-role correction.
+///
+/// Retained verbatim even after withdrawal so full attribution history stays
+/// auditable without altering pre-integration assertions, commits, closure
+/// authorization, approvals, or review debt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoleCorrectionEntry {
+    pub event_id: String,
+    pub created_at: DateTime<Utc>,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub origin_replica_id: String,
+    pub scope: crate::model::RoleCorrectionScope,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asserted: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub withdrawn: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawal: Option<RoleCorrectionWithdrawal>,
+}
+
+impl RoleCorrectionEntry {
+    pub fn is_active(&self) -> bool {
+        self.withdrawal.is_none()
+    }
+
+    pub fn touches_role(&self, role: &str) -> bool {
+        self.asserted.contains_key(role) || self.withdrawn.contains_key(role)
+    }
+}
+
 /// Timeline metadata for an active `(role, value)` contribution assertion,
 /// derived from event order relative to recorded patchsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1995,6 +2055,11 @@ pub struct ChangeState {
     /// per-commit stamping scopes credit to work that followed the assertion.
     #[serde(skip)]
     pub(crate) contribution_role_meta: BTreeMap<(String, String), RoleAssertionMeta>,
+    /// Append-only post-integration contribution-role corrections (active and
+    /// withdrawn). Never mutates `contribution_roles`, closure authorization,
+    /// approvals, or review debt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_corrections: Vec<RoleCorrectionEntry>,
     pub slug: String,
     pub title: String,
     pub profile: String,
@@ -2411,6 +2476,27 @@ impl ChangeState {
         for receipt in &mut self.post_integration_verifications {
             rewrites.advance(&mut receipt.revision)?;
             rewrites.advance(&mut receipt.integrated_commit)?;
+        }
+        for correction in &mut self.role_corrections {
+            match &mut correction.scope {
+                crate::model::RoleCorrectionScope::Change => {}
+                crate::model::RoleCorrectionScope::Commits { commits } => {
+                    for sha in commits {
+                        rewrites.advance(sha)?;
+                    }
+                }
+                crate::model::RoleCorrectionScope::Range {
+                    base,
+                    head,
+                    commits,
+                } => {
+                    rewrites.advance(base)?;
+                    rewrites.advance(head)?;
+                    for sha in commits {
+                        rewrites.advance(sha)?;
+                    }
+                }
+            }
         }
         if let Some(closure) = &mut self.closure {
             rewrites.advance_opt(&mut closure.integrated_commit)?;
@@ -2852,6 +2938,7 @@ pub fn reduce_with_repository(
                     model_attributions: BTreeMap::new(),
                     contribution_roles: BTreeMap::new(),
                     contribution_role_meta: BTreeMap::new(),
+                    role_corrections: Vec::new(),
                     dangerous: *dangerous,
                     dirty_tree_waiver: None,
                     iterating: false,
@@ -3084,6 +3171,117 @@ pub fn reduce_with_repository(
                 state
                     .contribution_roles
                     .retain(|_, values| !values.is_empty());
+            }
+            Payload::RoleCorrectionRecorded {
+                scope,
+                asserted,
+                withdrawn,
+                reason,
+            } => {
+                if !state
+                    .closure
+                    .as_ref()
+                    .is_some_and(|closure| closure.outcome == Closure::Integrated)
+                {
+                    bail!(
+                        "post-integration role correction {} comes before change {} integrated",
+                        ev.event_id,
+                        state.change_id
+                    );
+                }
+                scope.validate()?;
+                crate::trailers::validate_roles(asserted)?;
+                crate::trailers::validate_roles(withdrawn)?;
+                if asserted.is_empty() && withdrawn.is_empty() {
+                    bail!(
+                        "post-integration role correction {} carries neither assertions nor withdrawals",
+                        ev.event_id
+                    );
+                }
+                for (role, values) in asserted {
+                    if let Some(removed) = withdrawn.get(role) {
+                        for value in values {
+                            if removed.contains(value) {
+                                bail!(
+                                    "post-integration role correction {} both asserts and withdraws {role}: {value}",
+                                    ev.event_id
+                                );
+                            }
+                        }
+                    }
+                }
+                if reason.as_deref().is_some_and(|r| r.trim().is_empty()) {
+                    bail!(
+                        "post-integration role correction {} carries a blank reason",
+                        ev.event_id
+                    );
+                }
+                state.role_corrections.push(RoleCorrectionEntry {
+                    event_id: ev.event_id.clone(),
+                    created_at: ev.created_at,
+                    actor: ev.actor.clone(),
+                    on_behalf_of: ev.on_behalf_of.clone(),
+                    harness: ev.harness.clone(),
+                    model: ev.model.clone(),
+                    session: ev.session.clone(),
+                    origin_replica_id: ev.repository_id.clone(),
+                    scope: scope.clone(),
+                    asserted: asserted.clone(),
+                    withdrawn: withdrawn.clone(),
+                    reason: reason.clone(),
+                    withdrawal: None,
+                });
+            }
+            Payload::RoleCorrectionWithdrawn {
+                correction_event_id,
+                reason,
+            } => {
+                if !state
+                    .closure
+                    .as_ref()
+                    .is_some_and(|closure| closure.outcome == Closure::Integrated)
+                {
+                    bail!(
+                        "post-integration role correction withdrawal {} comes before change {} integrated",
+                        ev.event_id,
+                        state.change_id
+                    );
+                }
+                if reason.as_deref().is_some_and(|r| r.trim().is_empty()) {
+                    bail!(
+                        "post-integration role correction withdrawal {} carries a blank reason",
+                        ev.event_id
+                    );
+                }
+                let Some(entry) = state
+                    .role_corrections
+                    .iter_mut()
+                    .find(|entry| entry.event_id == *correction_event_id)
+                else {
+                    bail!(
+                        "post-integration role correction withdrawal {} references unknown correction {:?}",
+                        ev.event_id,
+                        correction_event_id
+                    );
+                };
+                if let Some(existing) = &entry.withdrawal {
+                    bail!(
+                        "post-integration role correction {} was already withdrawn by {}",
+                        correction_event_id,
+                        existing.event_id
+                    );
+                }
+                entry.withdrawal = Some(RoleCorrectionWithdrawal {
+                    event_id: ev.event_id.clone(),
+                    created_at: ev.created_at,
+                    actor: ev.actor.clone(),
+                    on_behalf_of: ev.on_behalf_of.clone(),
+                    harness: ev.harness.clone(),
+                    model: ev.model.clone(),
+                    session: ev.session.clone(),
+                    origin_replica_id: ev.repository_id.clone(),
+                    reason: reason.clone(),
+                });
             }
             Payload::IterationScopeSet { iterating } => {
                 state.iterating = *iterating;
@@ -7841,6 +8039,8 @@ mod closed_cache_codec {
         change_id: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         contribution_roles: BTreeMap<String, Vec<String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        role_corrections: Vec<RoleCorrectionEntry>,
         slug: String,
         title: String,
         profile: String,
@@ -7968,6 +8168,7 @@ mod closed_cache_codec {
                 change_id,
                 contribution_roles,
                 contribution_role_meta: _,
+                role_corrections,
                 slug,
                 title,
                 profile,
@@ -8075,6 +8276,7 @@ mod closed_cache_codec {
                 model_attributions: model_attributions.clone(),
                 change_id: change_id.clone(),
                 contribution_roles: contribution_roles.clone(),
+                role_corrections: role_corrections.clone(),
                 slug: slug.clone(),
                 title: title.clone(),
                 profile: profile.clone(),
@@ -8185,6 +8387,7 @@ mod closed_cache_codec {
                 change_id: self.change_id,
                 contribution_roles: self.contribution_roles,
                 contribution_role_meta: BTreeMap::new(),
+                role_corrections: self.role_corrections,
                 slug: self.slug,
                 title: self.title,
                 profile: self.profile,
@@ -8494,6 +8697,7 @@ mod closed_cache_codec {
                 change_id: self.change_id,
                 contribution_roles: self.contribution_roles,
                 contribution_role_meta: BTreeMap::new(),
+                role_corrections: Vec::new(),
                 slug: self.slug,
                 title: self.title,
                 profile: self.profile,
@@ -10876,5 +11080,157 @@ mod tests {
                 .push,
             None
         );
+    }
+
+    #[test]
+    fn post_integration_role_correction_replay_cache_and_invariants() {
+        let c1 = "1".repeat(40);
+        let c2 = "2".repeat(40);
+        let c3 = "3".repeat(40);
+        let base_events = vec![
+            ev(
+                "01",
+                serde_json::from_value(serde_json::json!({
+                    "event_type": "change-opened",
+                    "slug": "mixed-effort",
+                    "title": "Mixed effort",
+                    "profile": "local",
+                    "target_branch": "master",
+                    "branch": "arc/mixed-effort",
+                    "base": "0".repeat(40),
+                    "blocked_by": [],
+                    "tags": []
+                }))
+                .unwrap(),
+            ),
+            ev(
+                "02",
+                Payload::ChangeRolesAsserted {
+                    asserted: BTreeMap::from([
+                        (
+                            "Planned-by".to_string(),
+                            vec!["claude:claude-opus-5-5#xhigh".to_string()],
+                        ),
+                        (
+                            "Orchestrated-by".to_string(),
+                            vec!["claude:claude-opus-5-5#xhigh".to_string()],
+                        ),
+                    ]),
+                    withdrawn: BTreeMap::new(),
+                },
+            ),
+            ev(
+                "03",
+                Payload::ChangeIntegrated {
+                    authority_grant_event_id: None,
+                    provisional_resolutions: Vec::new(),
+                    integrated_commit: c3.clone(),
+                    source_patchset_id: "ps-1".into(),
+                    source_head: c3.clone(),
+                    target_branch: "master".into(),
+                    target_before: "0".repeat(40),
+                    authorization: None,
+                    already_contained: false,
+                    shape: Some(crate::model::IntegrationShape::FastForward),
+                    started_at: None,
+                    landing: None,
+                    stage_timings: None,
+                },
+            ),
+        ];
+
+        // A role correction before integration must be rejected on replay.
+        let mut pre_int = vec![base_events[0].clone(), base_events[1].clone()];
+        pre_int.push(ev(
+            "02a",
+            Payload::RoleCorrectionRecorded {
+                scope: crate::model::RoleCorrectionScope::Change,
+                asserted: BTreeMap::from([(
+                    "Planned-by".to_string(),
+                    vec!["claude:claude-opus-5-5".to_string()],
+                )]),
+                withdrawn: BTreeMap::new(),
+                reason: Some("too early".into()),
+            },
+        ));
+        assert!(reduce(&pre_int).is_err());
+
+        // Valid post-integration range correction and withdrawal retain full
+        // history while leaving pre-integration contribution_roles immutable.
+        let mut events = base_events;
+        let corr_event = ev(
+            "04",
+            Payload::RoleCorrectionRecorded {
+                scope: crate::model::RoleCorrectionScope::Range {
+                    base: c1.clone(),
+                    head: c3.clone(),
+                    commits: vec![c2.clone(), c3.clone()],
+                },
+                asserted: BTreeMap::from([
+                    (
+                        "Planned-by".to_string(),
+                        vec!["claude:claude-opus-5-5".to_string()],
+                    ),
+                    (
+                        "Orchestrated-by".to_string(),
+                        vec!["claude:claude-opus-5-5".to_string()],
+                    ),
+                ]),
+                withdrawn: BTreeMap::new(),
+                reason: Some("resumed commits had no effort".into()),
+            },
+        );
+        let corr_id = corr_event.event_id.clone();
+        events.push(corr_event);
+        let withdraw_event = ev(
+            "05",
+            Payload::RoleCorrectionWithdrawn {
+                correction_event_id: corr_id.clone(),
+                reason: Some("superseded".into()),
+            },
+        );
+        let withdraw_id = withdraw_event.event_id.clone();
+        events.push(withdraw_event);
+
+        let reduced = reduce(&events).unwrap();
+        assert_eq!(
+            reduced.contribution_roles.get("Planned-by"),
+            Some(&vec!["claude:claude-opus-5-5#xhigh".to_string()])
+        );
+        assert_eq!(reduced.role_corrections.len(), 1);
+        assert!(!reduced.role_corrections[0].is_active());
+        assert_eq!(
+            reduced.role_corrections[0]
+                .withdrawal
+                .as_ref()
+                .unwrap()
+                .event_id,
+            withdraw_id
+        );
+
+        // Double withdrawal refuses.
+        let mut double_withdraw = events.clone();
+        double_withdraw.push(ev(
+            "06",
+            Payload::RoleCorrectionWithdrawn {
+                correction_event_id: corr_id,
+                reason: None,
+            },
+        ));
+        assert!(reduce(&double_withdraw).is_err());
+
+        // CachedChangeState round-trips role_corrections losslessly.
+        let cached = CachedChangeState::from_state(&reduced).unwrap();
+        let bytes = serde_json::to_vec(&cached).unwrap();
+        let decoded: CachedChangeState = serde_json::from_slice(&bytes).unwrap();
+        let restored = decoded.into_state().unwrap();
+        assert_eq!(restored.role_corrections, reduced.role_corrections);
+        assert_eq!(restored.contribution_roles, reduced.contribution_roles);
+
+        // Legacy cache payloads without role_corrections still deserialize cleanly.
+        let mut raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        raw.as_object_mut().unwrap().remove("role_corrections");
+        let legacy: CachedChangeState = serde_json::from_value(raw).unwrap();
+        assert!(legacy.into_state().unwrap().role_corrections.is_empty());
     }
 }

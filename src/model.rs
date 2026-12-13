@@ -71,6 +71,133 @@ impl std::str::FromStr for ReviewRoundsArg {
     }
 }
 
+/// Scope of a post-integration contribution-role correction.
+///
+/// Always ledger-only: names the integrated change as a whole, exact commits
+/// in its shipped range, or an explicit `base..head` sub-range of its shipped
+/// commits. `commits` on `Range` retains the resolved commit SHAs at recording
+/// time so replay and projection remain deterministic without invoking Git.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum RoleCorrectionScope {
+    /// Applies across the integrated change unless narrowed by a commit/range
+    /// exception.
+    Change,
+    /// Applies to exact commit SHAs belonging to the integrated change.
+    Commits { commits: Vec<String> },
+    /// Applies to commits in `base..head` within the integrated change.
+    Range {
+        base: String,
+        head: String,
+        commits: Vec<String>,
+    },
+}
+
+impl RoleCorrectionScope {
+    /// Exact commit SHAs covered by a commit- or range-scoped correction, or
+    /// `None` for a change-wide correction.
+    pub fn commits(&self) -> Option<&[String]> {
+        match self {
+            Self::Change => None,
+            Self::Commits { commits } | Self::Range { commits, .. } => Some(commits.as_slice()),
+        }
+    }
+
+    /// Whether this scope covers `commit_sha`.
+    pub fn covers_commit(&self, commit_sha: &str) -> bool {
+        match self {
+            Self::Change => true,
+            Self::Commits { commits } | Self::Range { commits, .. } => {
+                commits.iter().any(|sha| sha == commit_sha)
+            }
+        }
+    }
+
+    /// Validate structural invariants for replay and write paths.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let valid_sha = |s: &str| {
+            let s = s.trim();
+            s.len() >= 7 && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        match self {
+            Self::Change => Ok(()),
+            Self::Commits { commits } => {
+                anyhow::ensure!(
+                    !commits.is_empty(),
+                    "commit-scoped role correction requires at least one commit"
+                );
+                let mut seen = std::collections::BTreeSet::new();
+                for sha in commits {
+                    anyhow::ensure!(
+                        valid_sha(sha),
+                        "invalid commit SHA {sha:?} in role correction scope"
+                    );
+                    anyhow::ensure!(
+                        seen.insert(sha.as_str()),
+                        "duplicate commit SHA {sha:?} in role correction scope"
+                    );
+                }
+                Ok(())
+            }
+            Self::Range {
+                base,
+                head,
+                commits,
+            } => {
+                anyhow::ensure!(
+                    valid_sha(base) && valid_sha(head),
+                    "invalid range endpoints {base:?}..{head:?} in role correction scope"
+                );
+                anyhow::ensure!(
+                    !commits.is_empty(),
+                    "range-scoped role correction requires at least one resolved commit"
+                );
+                let mut seen = std::collections::BTreeSet::new();
+                for sha in commits {
+                    anyhow::ensure!(
+                        valid_sha(sha),
+                        "invalid commit SHA {sha:?} in role correction range"
+                    );
+                    anyhow::ensure!(
+                        seen.insert(sha.as_str()),
+                        "duplicate commit SHA {sha:?} in role correction range"
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Human-readable one-line description of this scope.
+    pub fn describe(&self) -> String {
+        fn short(sha: &str) -> &str {
+            &sha[..sha.len().min(8)]
+        }
+        match self {
+            Self::Change => "change".to_string(),
+            Self::Commits { commits } => {
+                let list: Vec<&str> = commits.iter().map(|s| short(s)).collect();
+                if list.len() == 1 {
+                    format!("commit {}", list[0])
+                } else {
+                    format!("commits {}", list.join(", "))
+                }
+            }
+            Self::Range {
+                base,
+                head,
+                commits,
+            } => format!(
+                "range {}..{} ({} commit{})",
+                short(base),
+                short(head),
+                commits.len(),
+                if commits.len() == 1 { "" } else { "s" }
+            ),
+        }
+    }
+}
+
 /// The envelope version emitted by ordinary events.
 pub const SCHEMA_VERSION: u32 = 7;
 
@@ -1865,6 +1992,24 @@ pub enum Payload {
     ChangeRolesAsserted {
         asserted: BTreeMap<String, Vec<String>>,
         withdrawn: BTreeMap<String, Vec<String>>,
+    },
+    /// Append-only, ledger-only correction of explicit contribution role
+    /// assertions (`Planned-by`, `Orchestrated-by`) recorded after integration.
+    RoleCorrectionRecorded {
+        scope: RoleCorrectionScope,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        asserted: BTreeMap<String, Vec<String>>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        withdrawn: BTreeMap<String, Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Append-only withdrawal of an earlier post-integration
+    /// `RoleCorrectionRecorded` event, retaining full history.
+    RoleCorrectionWithdrawn {
+        correction_event_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     MetadataUpdated {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3968,7 +4113,9 @@ pub fn append_permission(payload: &Payload) -> AppendPermission {
         | Payload::AuditFindingAdded { .. }
         | Payload::AuditDispositionRecorded { .. }
         | Payload::PostIntegrationDispositionRecorded { .. }
-        | Payload::PostIntegrationVerificationRecorded { .. } => {
+        | Payload::PostIntegrationVerificationRecorded { .. }
+        | Payload::RoleCorrectionRecorded { .. }
+        | Payload::RoleCorrectionWithdrawn { .. } => {
             AppendPermission::IntegratedOnlyFact
         }
         Payload::ChangeOpened { .. }

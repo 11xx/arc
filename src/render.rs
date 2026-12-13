@@ -698,6 +698,98 @@ pub fn markdown(
         }
     }
 
+    if !state.contribution_roles.is_empty() || !state.role_corrections.is_empty() {
+        let _ = writeln!(w, "\n## Contribution roles\n");
+        let heading = if state.role_corrections.is_empty() {
+            "Assertions"
+        } else {
+            "Original pre-integration assertions (immutable)"
+        };
+        if state.contribution_roles.is_empty() {
+            let _ = writeln!(w, "- {heading}: (none)");
+        } else {
+            let _ = writeln!(w, "- {heading}:");
+            for (role, values) in &state.contribution_roles {
+                for value in values {
+                    let _ = writeln!(w, "  - {role}: {value}");
+                }
+            }
+        }
+        if !state.role_corrections.is_empty() {
+            let effective = crate::trailers::effective_roles_for_change(state, None);
+            if !effective.commit_exceptions.is_empty() {
+                let _ = writeln!(w, "- Active commit-scoped exceptions:");
+                for exception in &effective.commit_exceptions {
+                    let summary: Vec<String> = exception
+                        .roles
+                        .iter()
+                        .map(|(role, values)| {
+                            if values.is_empty() {
+                                format!("{role}: (none)")
+                            } else {
+                                format!("{role}: {}", values.join(", "))
+                            }
+                        })
+                        .collect();
+                    let _ = writeln!(
+                        w,
+                        "  - `{}` ({}): {}",
+                        exception.correction_event_id,
+                        exception.scope.describe(),
+                        summary.join("; ")
+                    );
+                }
+            }
+            for conflict in &effective.conflicts {
+                let _ = writeln!(w, "- **Role correction conflict**: {}", conflict.detail);
+            }
+            let _ = writeln!(w, "- Post-integration ledger-only corrections:");
+            for entry in &state.role_corrections {
+                let status = if entry.is_active() {
+                    "active"
+                } else {
+                    "withdrawn"
+                };
+                let mut changes = Vec::new();
+                for (role, values) in &entry.asserted {
+                    for value in values {
+                        changes.push(format!("{role}: {value}"));
+                    }
+                }
+                for (role, values) in &entry.withdrawn {
+                    for value in values {
+                        changes.push(format!("withdraw {role}: {value}"));
+                    }
+                }
+                let reason = entry
+                    .reason
+                    .as_deref()
+                    .map(|r| format!(" — {r}"))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    w,
+                    "  - `{}` [{status}] by {} on {}: {}{reason}",
+                    entry.event_id,
+                    entry.actor,
+                    entry.scope.describe(),
+                    changes.join(", ")
+                );
+                if let Some(withdrawal) = &entry.withdrawal {
+                    let w_reason = withdrawal
+                        .reason
+                        .as_deref()
+                        .map(|r| format!(" — {r}"))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        w,
+                        "    - withdrawn by {} (`{}`){w_reason}",
+                        withdrawal.actor, withdrawal.event_id
+                    );
+                }
+            }
+        }
+    }
+
     if !state.patchsets.is_empty() {
         let _ = writeln!(w, "\n## Patchsets\n");
         for p in &state.patchsets {
@@ -3236,6 +3328,48 @@ pub(crate) fn event_kind_summary(payload: &Payload) -> (&'static str, String) {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+        ),
+        Payload::RoleCorrectionRecorded {
+            scope,
+            asserted,
+            withdrawn,
+            reason,
+        } => {
+            let mut parts = vec![scope.describe()];
+            let asserted_str = asserted
+                .iter()
+                .flat_map(|(role, values)| {
+                    values.iter().map(move |value| format!("{role}: {value}"))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !asserted_str.is_empty() {
+                parts.push(format!("asserted: {asserted_str}"));
+            }
+            let withdrawn_str = withdrawn
+                .iter()
+                .flat_map(|(role, values)| {
+                    values.iter().map(move |value| format!("{role}: {value}"))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !withdrawn_str.is_empty() {
+                parts.push(format!("withdrawn: {withdrawn_str}"));
+            }
+            if let Some(reason) = reason {
+                parts.push(one_line(reason));
+            }
+            ("role-correction-recorded", parts.join("; "))
+        }
+        Payload::RoleCorrectionWithdrawn {
+            correction_event_id,
+            reason,
+        } => (
+            "role-correction-withdrawn",
+            match reason {
+                Some(reason) => format!("{correction_event_id}: {}", one_line(reason)),
+                None => correction_event_id.clone(),
+            },
         ),
         Payload::ContextKept {
             kind, body, cites, ..

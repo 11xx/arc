@@ -408,6 +408,24 @@ pub enum Detail {
         runner: String,
         producer: String,
     },
+    /// Ledger-only contribution-role correction recorded after integration.
+    RoleCorrectionRecorded {
+        event_id: String,
+        scope: String,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        asserted: std::collections::BTreeMap<String, Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        withdrawn: std::collections::BTreeMap<String, Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Withdrawal of a post-integration contribution-role correction.
+    RoleCorrectionWithdrawn {
+        event_id: String,
+        correction_event_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     DebtDeclared {
         event_id: String,
         debt_reason: String,
@@ -1770,6 +1788,32 @@ fn later_knowledge(events: &[Event], discharge: Option<&Discharge>, at: Option<&
                     producer: reviewer.clone(),
                 },
             )),
+            Payload::RoleCorrectionRecorded {
+                scope,
+                asserted,
+                withdrawn,
+                reason,
+            } => rows.push(row(
+                Standing::recorded(),
+                Detail::RoleCorrectionRecorded {
+                    event_id: event.event_id.clone(),
+                    scope: scope.describe(),
+                    asserted: asserted.clone(),
+                    withdrawn: withdrawn.clone(),
+                    reason: reason.clone(),
+                },
+            )),
+            Payload::RoleCorrectionWithdrawn {
+                correction_event_id,
+                reason,
+            } => rows.push(row(
+                Standing::recorded(),
+                Detail::RoleCorrectionWithdrawn {
+                    event_id: event.event_id.clone(),
+                    correction_event_id: correction_event_id.clone(),
+                    reason: reason.clone(),
+                },
+            )),
             Payload::DebtDeclared {
                 reason, missing, ..
             } => rows.push(row(
@@ -2297,6 +2341,47 @@ fn describe(detail: &Detail) -> String {
              reported by {producer} `{event_id}`",
             gate.as_deref().unwrap_or("(ad hoc)")
         ),
+        Detail::RoleCorrectionRecorded {
+            event_id,
+            scope,
+            asserted,
+            withdrawn,
+            reason,
+        } => {
+            let mut changes = Vec::new();
+            for (role, values) in asserted {
+                for value in values {
+                    changes.push(format!("{role}: {value}"));
+                }
+            }
+            for (role, values) in withdrawn {
+                for value in values {
+                    changes.push(format!("withdraw {role}: {value}"));
+                }
+            }
+            match reason {
+                Some(reason) => format!(
+                    "post-integration role correction `{event_id}` on {scope}: {} ({reason})",
+                    changes.join(", ")
+                ),
+                None => format!(
+                    "post-integration role correction `{event_id}` on {scope}: {}",
+                    changes.join(", ")
+                ),
+            }
+        }
+        Detail::RoleCorrectionWithdrawn {
+            event_id,
+            correction_event_id,
+            reason,
+        } => match reason {
+            Some(reason) => format!(
+                "post-integration role correction `{correction_event_id}` withdrawn `{event_id}`: {reason}"
+            ),
+            None => format!(
+                "post-integration role correction `{correction_event_id}` withdrawn `{event_id}`"
+            ),
+        },
         Detail::DebtDeclared {
             event_id,
             debt_reason,

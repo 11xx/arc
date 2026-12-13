@@ -834,12 +834,62 @@ pub(crate) fn range_implementers(
     Ok(seen)
 }
 
+/// One unresolved conflict between active post-integration role corrections
+/// covering the same role and scope (for example after importing concurrent
+/// corrections from separate replicas).
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub(crate) struct RoleCorrectionConflict {
+    pub role: String,
+    pub scope: &'static str,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<String>,
+    pub correction_event_ids: Vec<String>,
+    pub detail: String,
+}
+
+/// Active commit- or range-scoped post-integration role exception.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub(crate) struct ScopedRoleException {
+    pub correction_event_id: String,
+    pub scope: crate::model::RoleCorrectionScope,
+    pub roles: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Derived contribution-role view separating immutable pre-integration
+/// assertions from effective post-integration corrected roles, commit-scoped
+/// exceptions, and unresolved conflicts.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub(crate) struct EffectiveContributionRoles {
+    pub original: std::collections::BTreeMap<String, Vec<String>>,
+    pub effective: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commit_exceptions: Vec<ScopedRoleException>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<RoleCorrectionConflict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_corrections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn_corrections: Vec<String>,
+}
+
 /// Portable contribution lines and unresolved attribution notes for a change.
 #[derive(serde::Serialize)]
 pub(crate) struct ChangeTrailers {
     pub schema: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     pub trailers: Vec<String>,
     pub notes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_roles: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commit_exceptions: Vec<ScopedRoleException>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_corrections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<RoleCorrectionConflict>,
 }
 
 /// Policy and head context used to decide which pre-integration approvals
@@ -1312,6 +1362,430 @@ pub(crate) fn supported_for_merge_commit(
         .collect()
 }
 
+const ASSERTABLE_ROLES: [&str; 2] = ["Planned-by", "Orchestrated-by"];
+
+fn apply_single_role_correction(
+    baseline: &[String],
+    role: &str,
+    correction: &crate::state::RoleCorrectionEntry,
+) -> Vec<String> {
+    let asserted = correction.asserted.get(role);
+    let withdrawn = correction.withdrawn.get(role);
+    let mut result = Vec::new();
+    match (asserted, withdrawn) {
+        (Some(added), None) => {
+            for value in added {
+                if !result.contains(value) {
+                    result.push(value.clone());
+                }
+            }
+        }
+        (None, Some(removed)) => {
+            for value in baseline {
+                if !removed.contains(value) && !result.contains(value) {
+                    result.push(value.clone());
+                }
+            }
+        }
+        (Some(added), Some(removed)) => {
+            for value in baseline {
+                if !removed.contains(value) && !result.contains(value) {
+                    result.push(value.clone());
+                }
+            }
+            for value in added {
+                if !result.contains(value) {
+                    result.push(value.clone());
+                }
+            }
+        }
+        (None, None) => {
+            for value in baseline {
+                if !result.contains(value) {
+                    result.push(value.clone());
+                }
+            }
+        }
+    }
+    result
+}
+
+fn apply_correction_layer(
+    baseline: &[String],
+    role: &str,
+    corrections: &[&crate::state::RoleCorrectionEntry],
+) -> Result<(Vec<String>, Vec<String>), Vec<String>> {
+    let touching: Vec<&crate::state::RoleCorrectionEntry> = corrections
+        .iter()
+        .copied()
+        .filter(|entry| entry.touches_role(role))
+        .collect();
+    let Some(first) = touching.first() else {
+        return Ok((baseline.to_vec(), Vec::new()));
+    };
+    let expected = apply_single_role_correction(baseline, role, first);
+    let mut ids = vec![first.event_id.clone()];
+    let mut conflicted = false;
+    for entry in &touching[1..] {
+        ids.push(entry.event_id.clone());
+        if apply_single_role_correction(baseline, role, entry) != expected {
+            conflicted = true;
+        }
+    }
+    if conflicted {
+        Err(ids)
+    } else {
+        Ok((expected, ids))
+    }
+}
+
+/// Effective contribution roles for one exact commit, combining its
+/// pre-integration `baseline_roles` with active change-level and
+/// commit/range-scoped post-integration corrections.
+pub(crate) fn effective_roles_for_commit(
+    state: &crate::state::ChangeState,
+    commit_sha: &str,
+    baseline_roles: &std::collections::BTreeMap<String, Vec<String>>,
+) -> (
+    std::collections::BTreeMap<String, Vec<String>>,
+    Vec<String>,
+    Vec<RoleCorrectionConflict>,
+) {
+    let change_layer: Vec<&crate::state::RoleCorrectionEntry> = state
+        .role_corrections
+        .iter()
+        .filter(|entry| {
+            entry.is_active() && matches!(entry.scope, crate::model::RoleCorrectionScope::Change)
+        })
+        .collect();
+    let commit_layer: Vec<&crate::state::RoleCorrectionEntry> = state
+        .role_corrections
+        .iter()
+        .filter(|entry| {
+            entry.is_active()
+                && !matches!(entry.scope, crate::model::RoleCorrectionScope::Change)
+                && entry.scope.covers_commit(commit_sha)
+        })
+        .collect();
+
+    let mut effective = std::collections::BTreeMap::new();
+    let mut applied = Vec::new();
+    let mut conflicts = Vec::new();
+
+    for role in ASSERTABLE_ROLES {
+        let base = baseline_roles.get(role).map(Vec::as_slice).unwrap_or(&[]);
+        let commit_touching: Vec<&crate::state::RoleCorrectionEntry> = commit_layer
+            .iter()
+            .copied()
+            .filter(|entry| entry.touches_role(role))
+            .collect();
+
+        match apply_correction_layer(base, role, &change_layer) {
+            Ok((after_change, change_ids)) => {
+                if commit_touching.is_empty() {
+                    if !after_change.is_empty() {
+                        effective.insert(role.to_string(), after_change);
+                    }
+                    for id in change_ids {
+                        if !applied.contains(&id) {
+                            applied.push(id);
+                        }
+                    }
+                } else {
+                    match apply_correction_layer(&after_change, role, &commit_touching) {
+                        Ok((after_commit, commit_ids)) => {
+                            if !after_commit.is_empty() {
+                                effective.insert(role.to_string(), after_commit);
+                            }
+                            let depends_on_change = commit_touching
+                                .iter()
+                                .any(|entry| entry.withdrawn.contains_key(role));
+                            if depends_on_change {
+                                for id in change_ids {
+                                    if !applied.contains(&id) {
+                                        applied.push(id);
+                                    }
+                                }
+                            }
+                            for id in commit_ids {
+                                if !applied.contains(&id) {
+                                    applied.push(id);
+                                }
+                            }
+                        }
+                        Err(ids) => {
+                            let short = &commit_sha[..commit_sha.len().min(8)];
+                            conflicts.push(RoleCorrectionConflict {
+                                role: role.to_string(),
+                                scope: "commits",
+                                commits: vec![commit_sha.to_string()],
+                                detail: format!(
+                                    "conflicting post-integration {role} corrections on commit {short} ({}); withdraw all but one with `arc roles {} --after-integration --withdraw-correction <event-id>`",
+                                    ids.join(", "),
+                                    state.change_id
+                                ),
+                                correction_event_ids: ids,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(change_ids) => {
+                let all_override = !commit_touching.is_empty()
+                    && commit_touching
+                        .iter()
+                        .all(|entry| !entry.withdrawn.contains_key(role));
+                if all_override {
+                    match apply_correction_layer(base, role, &commit_touching) {
+                        Ok((after_commit, commit_ids)) => {
+                            if !after_commit.is_empty() {
+                                effective.insert(role.to_string(), after_commit);
+                            }
+                            for id in commit_ids {
+                                if !applied.contains(&id) {
+                                    applied.push(id);
+                                }
+                            }
+                        }
+                        Err(ids) => {
+                            let short = &commit_sha[..commit_sha.len().min(8)];
+                            conflicts.push(RoleCorrectionConflict {
+                                role: role.to_string(),
+                                scope: "commits",
+                                commits: vec![commit_sha.to_string()],
+                                detail: format!(
+                                    "conflicting post-integration {role} corrections on commit {short} ({}); withdraw all but one with `arc roles {} --after-integration --withdraw-correction <event-id>`",
+                                    ids.join(", "),
+                                    state.change_id
+                                ),
+                                correction_event_ids: ids,
+                            });
+                        }
+                    }
+                } else {
+                    conflicts.push(RoleCorrectionConflict {
+                        role: role.to_string(),
+                        scope: "change",
+                        commits: Vec::new(),
+                        detail: format!(
+                            "conflicting change-wide post-integration {role} corrections ({}); withdraw all but one with `arc roles {} --after-integration --withdraw-correction <event-id>`",
+                            change_ids.join(", "),
+                            state.change_id
+                        ),
+                        correction_event_ids: change_ids,
+                    });
+                }
+            }
+        }
+    }
+
+    (effective, applied, conflicts)
+}
+
+/// Derive effective change-level contribution roles, commit-scoped exceptions,
+/// and unresolved conflicts without mutating `state.contribution_roles`.
+pub(crate) fn effective_roles_for_change(
+    state: &crate::state::ChangeState,
+    shipped_commits: Option<&[String]>,
+) -> EffectiveContributionRoles {
+    let original = state.contribution_roles.clone();
+    let mut active_corrections = Vec::new();
+    let mut withdrawn_corrections = Vec::new();
+    let mut change_layer = Vec::new();
+    let mut scoped_layer = Vec::new();
+
+    for entry in &state.role_corrections {
+        if entry.is_active() {
+            active_corrections.push(entry.event_id.clone());
+            match entry.scope {
+                crate::model::RoleCorrectionScope::Change => change_layer.push(entry),
+                _ => scoped_layer.push(entry),
+            }
+        } else {
+            withdrawn_corrections.push(entry.event_id.clone());
+        }
+    }
+
+    let mut change_level = std::collections::BTreeMap::new();
+    let mut change_conflicted_roles = std::collections::BTreeSet::new();
+    let mut conflicts = Vec::new();
+
+    for role in ASSERTABLE_ROLES {
+        let base = original.get(role).map(Vec::as_slice).unwrap_or(&[]);
+        match apply_correction_layer(base, role, &change_layer) {
+            Ok((values, _)) => {
+                if !values.is_empty() {
+                    change_level.insert(role.to_string(), values);
+                }
+            }
+            Err(ids) => {
+                change_conflicted_roles.insert(role.to_string());
+                conflicts.push(RoleCorrectionConflict {
+                    role: role.to_string(),
+                    scope: "change",
+                    commits: Vec::new(),
+                    detail: format!(
+                        "conflicting change-wide post-integration {role} corrections ({}); withdraw all but one with `arc roles {} --after-integration --withdraw-correction <event-id>`",
+                        ids.join(", "),
+                        state.change_id
+                    ),
+                    correction_event_ids: ids,
+                });
+            }
+        }
+    }
+
+    // Detect commit-level conflicts across all active commit/range corrections.
+    let mut scoped_conflicted_commits: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    for role in ASSERTABLE_ROLES {
+        let mut by_commit: std::collections::BTreeMap<
+            &str,
+            Vec<&crate::state::RoleCorrectionEntry>,
+        > = std::collections::BTreeMap::new();
+        for entry in &scoped_layer {
+            if !entry.touches_role(role) {
+                continue;
+            }
+            if let Some(commits) = entry.scope.commits() {
+                for sha in commits {
+                    by_commit.entry(sha.as_str()).or_default().push(entry);
+                }
+            }
+        }
+        let base = change_level
+            .get(role)
+            .or_else(|| original.get(role))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut grouped: std::collections::BTreeMap<Vec<String>, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (sha, entries) in by_commit {
+            if entries.len() < 2 {
+                continue;
+            }
+            if let Err(ids) = apply_correction_layer(base, role, &entries) {
+                scoped_conflicted_commits.insert((role.to_string(), sha.to_string()));
+                grouped.entry(ids).or_default().push(sha.to_string());
+            }
+        }
+        for (ids, commits) in grouped {
+            let short_list: Vec<&str> =
+                commits.iter().map(|sha| &sha[..sha.len().min(8)]).collect();
+            conflicts.push(RoleCorrectionConflict {
+                role: role.to_string(),
+                scope: "commits",
+                detail: format!(
+                    "conflicting post-integration {role} corrections on {} ({}); withdraw all but one with `arc roles {} --after-integration --withdraw-correction <event-id>`",
+                    short_list.join(", "),
+                    ids.join(", "),
+                    state.change_id
+                ),
+                commits,
+                correction_event_ids: ids,
+            });
+        }
+    }
+
+    // Build commit-scoped exception summaries for each active scoped correction.
+    let mut commit_exceptions = Vec::new();
+    for entry in &scoped_layer {
+        let mut roles = std::collections::BTreeMap::new();
+        for role in ASSERTABLE_ROLES {
+            if !entry.touches_role(role) {
+                continue;
+            }
+            let base = change_level
+                .get(role)
+                .or_else(|| original.get(role))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let values = apply_single_role_correction(base, role, entry);
+            roles.insert(role.to_string(), values);
+        }
+        commit_exceptions.push(ScopedRoleException {
+            correction_event_id: entry.event_id.clone(),
+            scope: entry.scope.clone(),
+            roles,
+            reason: entry.reason.clone(),
+        });
+    }
+
+    // Aggregate effective roles across the change.
+    let mut effective = std::collections::BTreeMap::new();
+    for role in ASSERTABLE_ROLES {
+        let has_scoped = scoped_layer.iter().any(|entry| entry.touches_role(role));
+        if !has_scoped {
+            if !change_conflicted_roles.contains(role) {
+                if let Some(values) = change_level.get(role) {
+                    if !values.is_empty() {
+                        effective.insert(role.to_string(), values.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        let mut union = Vec::new();
+        if let Some(commits) = shipped_commits.filter(|commits| !commits.is_empty()) {
+            for sha in commits {
+                let (per_commit, _, _) = effective_roles_for_commit(state, sha, &original);
+                if let Some(values) = per_commit.get(role) {
+                    for value in values {
+                        if !union.contains(value) {
+                            union.push(value.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            if !change_conflicted_roles.contains(role) {
+                if let Some(values) = change_level.get(role) {
+                    for value in values {
+                        if !union.contains(value) {
+                            union.push(value.clone());
+                        }
+                    }
+                }
+            }
+            for entry in &scoped_layer {
+                if !entry.touches_role(role) {
+                    continue;
+                }
+                let all_conflicted = entry.scope.commits().is_some_and(|commits| {
+                    commits.iter().all(|sha| {
+                        scoped_conflicted_commits.contains(&(role.to_string(), sha.clone()))
+                    })
+                });
+                if all_conflicted {
+                    continue;
+                }
+                let base = change_level
+                    .get(role)
+                    .or_else(|| original.get(role))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for value in apply_single_role_correction(base, role, entry) {
+                    if !union.contains(&value) {
+                        union.push(value);
+                    }
+                }
+            }
+        }
+        if !union.is_empty() {
+            effective.insert(role.to_string(), union);
+        }
+    }
+
+    EffectiveContributionRoles {
+        original,
+        effective,
+        commit_exceptions,
+        conflicts,
+        active_corrections,
+        withdrawn_corrections,
+    }
+}
+
 /// The trailer block a change projects, and a note for every contribution it
 /// cannot attribute.
 ///
@@ -1325,6 +1799,27 @@ pub(crate) fn for_change(
     state: &crate::state::ChangeState,
     review: &ReviewProjection<'_>,
 ) -> ChangeTrailers {
+    for_change_with_shipped(state, review, None)
+}
+
+/// Like [`for_change`], using `shipped_commits` when available so
+/// post-integration commit-scoped role corrections determine exact change-wide
+/// effective coordinates.
+pub(crate) fn for_change_with_shipped(
+    state: &crate::state::ChangeState,
+    review: &ReviewProjection<'_>,
+    shipped_commits: Option<&[String]>,
+) -> ChangeTrailers {
+    let effective_view = (!state.role_corrections.is_empty())
+        .then(|| effective_roles_for_change(state, shipped_commits));
+    let has_active_corrections = effective_view
+        .as_ref()
+        .is_some_and(|view| !view.active_corrections.is_empty());
+    let role_source = effective_view
+        .as_ref()
+        .map(|view| &view.effective)
+        .unwrap_or(&state.contribution_roles);
+
     let mut trailers = Vec::new();
     let mut notes = Vec::new();
     for role in CONTRIBUTION_ROLES {
@@ -1380,7 +1875,7 @@ pub(crate) fn for_change(
                     }
                 }
             }
-        } else if let Some(values) = state.contribution_roles.get(role) {
+        } else if let Some(values) = role_source.get(role) {
             for value in values {
                 match crate::coordinate::coordinate_defect(value, None) {
                     None => {
@@ -1407,10 +1902,167 @@ pub(crate) fn for_change(
                 .to_string(),
         );
     }
+
+    let (original_roles, commit_exceptions, applied_corrections, conflicts) = if let Some(view) =
+        effective_view.filter(|_| has_active_corrections)
+    {
+        notes.push(format!(
+                "post-integration ledger-only role correction(s) active ({}); original pre-integration assertions and integrated commits remain unchanged",
+                view.active_corrections.join(", ")
+            ));
+        for exception in &view.commit_exceptions {
+            let summary: Vec<String> = exception
+                .roles
+                .iter()
+                .map(|(role, values)| {
+                    if values.is_empty() {
+                        format!("{role}: (none)")
+                    } else {
+                        format!("{role}: {}", values.join(", "))
+                    }
+                })
+                .collect();
+            notes.push(format!(
+                "commit-scoped role exception {} on {}: {}",
+                exception.correction_event_id,
+                exception.scope.describe(),
+                summary.join("; ")
+            ));
+        }
+        for conflict in &view.conflicts {
+            notes.push(conflict.detail.clone());
+        }
+        (
+            Some(view.original),
+            view.commit_exceptions,
+            view.active_corrections,
+            view.conflicts,
+        )
+    } else {
+        (None, Vec::new(), Vec::new(), Vec::new())
+    };
+
     ChangeTrailers {
         schema: "arc-trailers/1",
+        commit: None,
         trailers,
         notes,
+        original_roles,
+        commit_exceptions,
+        applied_corrections,
+        conflicts,
+    }
+}
+
+/// Project effective contribution trailers for one exact commit in a change,
+/// applying B008 per-commit phase baselines and any post-integration role
+/// corrections scoped to that commit or the whole change.
+pub(crate) fn for_commit(
+    state: &crate::state::ChangeState,
+    review: &ReviewProjection<'_>,
+    commit_sha: &str,
+    baseline_roles: &std::collections::BTreeMap<String, Vec<String>>,
+    commit_implementers: Option<&[String]>,
+) -> ChangeTrailers {
+    let (effective_roles, applied_corrections, conflicts) =
+        effective_roles_for_commit(state, commit_sha, baseline_roles);
+    let mut trailers = Vec::new();
+    let mut notes = Vec::new();
+
+    for role in CONTRIBUTION_ROLES {
+        if role == "Reviewed-by" {
+            if let Some(patchset) = review_subject_patchset(state, review.current_head) {
+                for verdict in qualifying_approvals(state, patchset, review.policy, review.danger) {
+                    match review_identity(state, verdict) {
+                        Ok(value) => {
+                            let line = format!("{role}: {value}");
+                            if !trailers.contains(&line) {
+                                trailers.push(line);
+                            }
+                        }
+                        Err(reason) => notes.push(format!(
+                            "{}: Reviewed-by omitted for {}; {reason}",
+                            verdict.event_id,
+                            verdict.effective_author()
+                        )),
+                    }
+                }
+            }
+            continue;
+        }
+        if role == "Implemented-by" {
+            if let Some(impls) = commit_implementers {
+                for value in impls {
+                    if crate::coordinate::coordinate_defect(value, None).is_none() {
+                        let line = format!("{role}: {value}");
+                        if !trailers.contains(&line) {
+                            trailers.push(line);
+                        }
+                    }
+                }
+            } else {
+                for patchset in &state.patchsets {
+                    let subjects = if patchset.contributors.is_empty() {
+                        vec![patchset.effective_author()]
+                    } else {
+                        patchset.contributors.iter().map(String::as_str).collect()
+                    };
+                    for subject in subjects {
+                        match implementation_identity(state, patchset, subject) {
+                            Ok(value) => {
+                                let line = format!("{role}: {value}");
+                                if !trailers.contains(&line) {
+                                    trailers.push(line);
+                                }
+                            }
+                            Err(reason) => notes.push(format!(
+                                "{}: Implemented-by omitted for {subject}; {reason}",
+                                patchset.id
+                            )),
+                        }
+                    }
+                }
+            }
+        } else if let Some(values) = effective_roles.get(role) {
+            for value in values {
+                if crate::coordinate::coordinate_defect(value, None).is_none() {
+                    let line = format!("{role}: {value}");
+                    if !trailers.contains(&line) {
+                        trailers.push(line);
+                    }
+                }
+            }
+        }
+    }
+
+    if !state.audit_verdicts.is_empty() {
+        notes.push(
+            "post-integration audit verdicts stay in the ledger; Reviewed-by is never backfilled into integrated commits"
+                .to_string(),
+        );
+    }
+    let short = &commit_sha[..commit_sha.len().min(8)];
+    if !applied_corrections.is_empty() {
+        notes.push(format!(
+            "post-integration ledger-only role correction(s) applied to commit {short} ({}); original pre-integration assertions and integrated commits remain unchanged",
+            applied_corrections.join(", ")
+        ));
+    }
+    for conflict in &conflicts {
+        notes.push(conflict.detail.clone());
+    }
+    let original_roles =
+        (!applied_corrections.is_empty() || !conflicts.is_empty()).then(|| baseline_roles.clone());
+
+    ChangeTrailers {
+        schema: "arc-trailers/1",
+        commit: Some(commit_sha.to_string()),
+        trailers,
+        notes,
+        original_roles,
+        commit_exceptions: Vec::new(),
+        applied_corrections,
+        conflicts,
     }
 }
 
@@ -2382,5 +3034,153 @@ mod tests {
             &rewritten_multi
         ));
         assert!(check_contribution(&rewritten_multi).is_empty());
+    }
+
+    #[test]
+    fn post_integration_effective_roles_mixed_effort_narrowing_and_conflicts() {
+        let c1 = "1".repeat(40);
+        let c2 = "2".repeat(40);
+        let c3 = "3".repeat(40);
+        let c4 = "4".repeat(40);
+        let original = std::collections::BTreeMap::from([
+            (
+                "Planned-by".to_string(),
+                vec!["claude:claude-opus-5-5#xhigh".to_string()],
+            ),
+            (
+                "Orchestrated-by".to_string(),
+                vec!["claude:claude-opus-5-5#xhigh".to_string()],
+            ),
+        ]);
+        let make_entry =
+            |id: &str,
+             scope: crate::model::RoleCorrectionScope,
+             asserted: std::collections::BTreeMap<String, Vec<String>>,
+             withdrawn: std::collections::BTreeMap<String, Vec<String>>| {
+                crate::state::RoleCorrectionEntry {
+                    event_id: id.into(),
+                    created_at: chrono::Utc::now(),
+                    actor: "lead".into(),
+                    on_behalf_of: None,
+                    harness: Some("claude".into()),
+                    model: Some("claude-opus-5-5".into()),
+                    session: None,
+                    origin_replica_id: "repo-1".into(),
+                    scope,
+                    asserted,
+                    withdrawn,
+                    reason: Some("effort exception".into()),
+                    withdrawal: None,
+                }
+            };
+
+        let events: Vec<crate::model::Event> = vec![
+            serde_json::from_value(serde_json::json!({
+                "schema_version": crate::model::SCHEMA_VERSION,
+                "event_id": "01",
+                "change_id": "chg-1",
+                "repository_id": "repo-1",
+                "actor": "lead",
+                "created_at": chrono::Utc::now(),
+                "event_type": "change-opened",
+                "slug": "chg",
+                "title": "chg",
+                "profile": "local",
+                "target_branch": "master",
+                "branch": "arc/chg",
+                "base": "0".repeat(40),
+                "blocked_by": [],
+                "tags": []
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "schema_version": crate::model::SCHEMA_VERSION,
+                "event_id": "02",
+                "change_id": "chg-1",
+                "repository_id": "repo-1",
+                "actor": "lead",
+                "created_at": chrono::Utc::now(),
+                "event_type": "change-roles-asserted",
+                "asserted": original,
+                "withdrawn": {}
+            }))
+            .unwrap(),
+        ];
+        let mut state = crate::state::reduce(&events).unwrap();
+
+        // Range exception on c2..c4 (c3, c4) drops #xhigh while c1, c2 keep #xhigh.
+        state.role_corrections.push(make_entry(
+            "corr-1",
+            crate::model::RoleCorrectionScope::Range {
+                base: c2.clone(),
+                head: c4.clone(),
+                commits: vec![c3.clone(), c4.clone()],
+            },
+            std::collections::BTreeMap::from([
+                (
+                    "Planned-by".to_string(),
+                    vec!["claude:claude-opus-5-5".to_string()],
+                ),
+                (
+                    "Orchestrated-by".to_string(),
+                    vec!["claude:claude-opus-5-5".to_string()],
+                ),
+            ]),
+            std::collections::BTreeMap::new(),
+        ));
+
+        let (eff_c1, applied_c1, conf_c1) = effective_roles_for_commit(&state, &c1, &original);
+        assert_eq!(eff_c1, original);
+        assert!(applied_c1.is_empty());
+        assert!(conf_c1.is_empty());
+
+        let (eff_c3, applied_c3, conf_c3) = effective_roles_for_commit(&state, &c3, &original);
+        assert_eq!(
+            eff_c3.get("Planned-by"),
+            Some(&vec!["claude:claude-opus-5-5".to_string()])
+        );
+        assert_eq!(
+            eff_c3.get("Orchestrated-by"),
+            Some(&vec!["claude:claude-opus-5-5".to_string()])
+        );
+        assert_eq!(applied_c3, vec!["corr-1".to_string()]);
+        assert!(conf_c3.is_empty());
+
+        let shipped = vec![c1.clone(), c2.clone(), c3.clone(), c4.clone()];
+        let change_eff = effective_roles_for_change(&state, Some(&shipped));
+        assert_eq!(change_eff.original, original);
+        assert_eq!(
+            change_eff.effective.get("Planned-by"),
+            Some(&vec![
+                "claude:claude-opus-5-5#xhigh".to_string(),
+                "claude:claude-opus-5-5".to_string(),
+            ])
+        );
+        assert_eq!(change_eff.commit_exceptions.len(), 1);
+        assert!(change_eff.conflicts.is_empty());
+
+        // Concurrent conflicting correction on c3 surfaces an explicit conflict
+        // and withholds guessing a winner on c3.
+        state.role_corrections.push(make_entry(
+            "corr-2",
+            crate::model::RoleCorrectionScope::Commits {
+                commits: vec![c3.clone()],
+            },
+            std::collections::BTreeMap::from([(
+                "Planned-by".to_string(),
+                vec!["codex:other#high".to_string()],
+            )]),
+            std::collections::BTreeMap::new(),
+        ));
+        let (eff_c3_conf, _, conf_c3_conf) = effective_roles_for_commit(&state, &c3, &original);
+        assert!(!eff_c3_conf.contains_key("Planned-by"));
+        assert_eq!(conf_c3_conf.len(), 1);
+        assert_eq!(conf_c3_conf[0].role, "Planned-by");
+        assert_eq!(
+            conf_c3_conf[0].correction_event_ids,
+            vec!["corr-1".to_string(), "corr-2".to_string()]
+        );
+        let change_conf = effective_roles_for_change(&state, Some(&shipped));
+        assert_eq!(change_conf.conflicts.len(), 1);
     }
 }

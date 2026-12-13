@@ -4809,8 +4809,34 @@ CONTRIBUTION TRAILERS
                        A role value resolving to a repository change refuses.
                        begin records the assertions directly
                        after opening, brief when writing a contract.
-    arc trailers <change> [--json]
-                       Print Planned-by and Orchestrated-by assertions,
+                       After integration, pre-integration assertions are
+                       immutable; pass --after-integration to append a
+                       ledger-only correction (optionally scoped with
+                       --commit <rev> or --range <base>..<head>, and
+                       --reason <text>) or --withdraw-correction <event-id>
+                       to withdraw an active correction while retaining full
+                       history. On a scope, asserting a role without
+                       --withdraw for that role replaces inherited values
+                       (supporting effort exceptions such as dropping #xhigh
+                       on resumed commits while foundation commits keep
+                       #xhigh); combining --withdraw with an assertion swaps
+                       specific coordinates. Duplicate active submissions are
+                       idempotent no-ops; overlapping same-specificity
+                       corrections for the same role refuse until the earlier
+                       correction is withdrawn (commit/range exceptions may
+                       narrow a change-wide correction), and concurrent
+                       imported conflicts surface explicitly without guessing.
+                       Post-integration corrections never rewrite commits,
+                       change Git refs, reopen implementation, alter closure
+                       authorization or model-independence facts, grant
+                       approval, or discharge review debt. Pass --show
+                       [--json] (arc-roles/1) to inspect original assertions,
+                       effective corrected roles, commit exceptions,
+                       conflicts, and correction history.
+    arc trailers <change> [--commit <rev>] [--json]
+                       Print Planned-by and Orchestrated-by assertions (with
+                       active post-integration ledger-only corrections applied;
+                       use --commit <rev> for one commit's scoped projection),
                        Implemented-by from recorded patchset contributors
                        (or the snapshot subject when none are listed), and
                        Reviewed-by from qualifying pre-integration Approved
@@ -8752,6 +8778,7 @@ SCHEMAS
     `arc-forge-view/1` arc forge show --json; forge reconstruction
     `arc-state/3` arc show --json
     `arc-trailers/1` arc trailers --json
+    `arc-roles/1` arc roles --show --json
     `arc-status/27` arc status (review_guards, see repair)
     `arc-assurance/1` arc query --assurance --json
     `arc-debt-list/1` arc debt-list --json
@@ -8964,6 +8991,11 @@ SCHEMAS
   Each `debt-owed` row of `arc-inbox/11` carries the `arc-status/27` `debt`
   object (`importance`, optional `production`); same in `arc-catchup/12`,
   `arc-workspace/2` and `arc-workspace-backlog/19`. Flat `debt_*` fields stay.
+
+  `role-correction-recorded` and `role-correction-withdrawn` are optional
+  post-integration events (`Facts`, no store format bump, no authority);
+  `arc-state/3`, `arc-trailers/1`, and `arc-roles/1` project them alongside
+  immutable `contribution_roles`.
 
   Internal:
     store format 9                   .git/arc/config.json and change ledger
