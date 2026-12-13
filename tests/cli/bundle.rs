@@ -2183,7 +2183,7 @@ fn final_round_max_lines_stamps_store_format_16_only_when_persisted() {
 /// Claim: scoped change delivery includes transitive rewrites, withdrawals,
 /// required related changes (such as supersession), dispatches, and bindings
 /// while omitting unrelated repository events; explicit `--scope full-repository`
-/// remains distinct and `arc export --json` emits `arc-export/2`.
+/// remains distinct and `arc export --json` emits `arc-export/1`.
 #[test]
 fn scoped_export_includes_required_dependencies_and_excludes_unrelated_events() {
     let source = Repo::new();
@@ -2368,7 +2368,7 @@ fn scoped_export_includes_required_dependencies_and_excludes_unrelated_events() 
         objects_path.to_str().unwrap(),
         "--json",
     ]));
-    assert_eq!(summary["schema"], "arc-export/2");
+    assert_eq!(summary["schema"], "arc-export/1");
     assert_eq!(summary["scope"], "change-closure");
     assert_eq!(
         summary["inventory"]["related_change_ids"],
@@ -2411,7 +2411,7 @@ fn scoped_export_includes_required_dependencies_and_excludes_unrelated_events() 
         broad_path.to_str().unwrap(),
         "--json",
     ]));
-    assert_eq!(broad_summary["schema"], "arc-export/2");
+    assert_eq!(broad_summary["schema"], "arc-export/1");
     assert_eq!(broad_summary["scope"], "full-repository");
     let broad_ids: Vec<&str> = broad_summary["inventory"]["repository_event_ids"]
         .as_array()
@@ -2782,7 +2782,7 @@ fn blocked_by_prerequisite_with_untrusted_rewrite_and_absent_blocker_export_clea
         x_bundle_path.to_str().unwrap(),
         "--json",
     ]));
-    assert_eq!(x_summary["schema"], "arc-export/2");
+    assert_eq!(x_summary["schema"], "arc-export/1");
     assert_eq!(x_summary["scope"], "change-closure");
     assert_eq!(
         x_summary["inventory"]["related_change_ids"],
@@ -2830,7 +2830,7 @@ fn blocked_by_prerequisite_with_untrusted_rewrite_and_absent_blocker_export_clea
         b_scoped_path.to_str().unwrap(),
         "--json",
     ]));
-    assert_eq!(b_scoped["schema"], "arc-export/2");
+    assert_eq!(b_scoped["schema"], "arc-export/1");
     assert_eq!(b_scoped["scope"], "change-closure");
     assert_eq!(
         b_scoped["inventory"]["related_change_ids"],
@@ -2847,7 +2847,7 @@ fn blocked_by_prerequisite_with_untrusted_rewrite_and_absent_blocker_export_clea
         b_full_path.to_str().unwrap(),
         "--json",
     ]));
-    assert_eq!(b_full["schema"], "arc-export/2");
+    assert_eq!(b_full["schema"], "arc-export/1");
     assert_eq!(b_full["scope"], "full-repository");
     assert_eq!(
         b_full["inventory"]["related_change_ids"],

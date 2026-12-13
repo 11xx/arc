@@ -129,7 +129,7 @@ pub fn export_bundle(
         println!(
             "{}",
             serde_json::json!({
-                "schema": "arc-export/2",
+                "schema": "arc-export/1",
                 "change_id": change_id,
                 "scope": scope.as_str(),
                 "inventory": closure.inventory,

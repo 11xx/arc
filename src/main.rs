@@ -1742,7 +1742,7 @@ enum Cmd {
         /// Write the custody sidecar into this new or empty directory
         #[arg(long, value_name = "DIR")]
         custody_dir: Option<String>,
-        /// Print an arc-export/2 summary with scope, inventory, and structured
+        /// Print an arc-export/1 summary with scope, inventory, and structured
         /// custody counts. Requires --output <FILE>; the summary goes to stdout
         #[arg(long)]
         json: bool,

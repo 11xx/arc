@@ -1367,7 +1367,7 @@ RUN A CHANGE
                                      Export a versioned event bundle and its
                                      Git objects, with a count by role.
     --objects-json <file>            Write an arc-bundle-objects/1 transport file.
-    --json                          Print arc-export/2 summary JSON, including
+    --json                          Print arc-export/1 summary JSON, including
                                      scope, inventory, and custody counts;
                                      requires --output <file>.
     --custody-dir <dir>              Also write an arc-custody-bundle/1 sidecar
@@ -1439,7 +1439,7 @@ RUN A CHANGE
   anything, naming the blocking event ID and a remedy. Pass `--scope
   full-repository` for explicit full-repository event replication beside the
   change; `arc replica export` remains distinct for replica identity and
-  authority exchange. `arc export --json` (`arc-export/2`) reports `scope` and
+  authority exchange. `arc export --json` (`arc-export/1`) reports `scope` and
   the deterministic read-only `inventory` (`root_change_id`,
   `related_change_ids`, `repository_event_ids`); object lists (`--objects-json`),
   custody sidecars (`--custody-dir`), and import/acceptance preflight all
@@ -8768,7 +8768,7 @@ SCHEMAS
     `arc-ledger-status/1` arc ledger status --json
     `arc-config/1` arc config
     `arc-accept/1` arc accept --json
-    `arc-export/2` arc export --json
+    `arc-export/1` arc export --json
     `arc-import/1` arc import --json
     `arc-integration-plan/1` arc integrate --dry-run --json
     `arc-landing-plan/1` arc land --dry-run --json
