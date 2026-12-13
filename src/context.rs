@@ -773,9 +773,15 @@ pub fn print_env() -> i32 {
         );
     }
     if let Some(unavailable) = &identity.model_unavailable {
+        let line = identity
+            .subagent_diagnostic
+            .as_deref()
+            .filter(|_| unavailable.kind == ModelUnavailableKind::SubagentActivity)
+            .map(str::to_owned)
+            .unwrap_or_else(|| unavailable.env_line());
         println!(
             "# export ARC_MODEL=<model[#effort]>  # unavailable: {}",
-            crate::render::one_line(&unavailable.env_line())
+            crate::render::one_line(&line)
         );
     }
     match identity.harness.as_str() {
