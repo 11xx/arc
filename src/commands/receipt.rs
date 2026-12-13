@@ -1023,6 +1023,7 @@ fn reviewer_ctx(ctx: &Ctx, subject: String) -> Result<Ctx> {
     represented.model = None;
     represented.model_source = None;
     represented.model_attribution = std::sync::Arc::new(std::sync::OnceLock::new());
+    represented.model_unavailable_announced = Default::default();
     represented.ensure_fresh_identity()?;
     Ok(represented)
 }

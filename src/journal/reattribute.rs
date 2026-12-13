@@ -214,8 +214,10 @@ pub(super) fn reattribute(
         object.remove("model_observation");
         object.remove("model_disagreement");
         object.remove("model_source");
+        object.remove("model_unavailable");
     }
     if changed.iter().any(|(field, _)| *field == "model") {
+        object.remove("model_unavailable");
         object.insert("model_source".to_string(), serde_json::json!("flag"));
         let observed = object
             .get("model_observation")

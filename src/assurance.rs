@@ -1061,6 +1061,7 @@ mod tests {
                         model_source: model.map(|_| ModelSource::Flag),
                         model_observation: None,
                         model_disagreement,
+                        model_unavailable: None,
                     },
                     harness: Some("codex".to_string()),
                     session: None,

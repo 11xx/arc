@@ -2893,7 +2893,10 @@ pub fn reduce_with_repository(
     let _ = first_event;
     state.model_attributions = events
         .iter()
-        .filter(|event| event.model_provenance.model_source.is_some())
+        .filter(|event| {
+            event.model_provenance.model_source.is_some()
+                || event.model_provenance.model_unavailable.is_some()
+        })
         .map(|event| {
             (
                 event.event_id.clone(),

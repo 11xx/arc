@@ -14031,6 +14031,7 @@ impl JournalEvent {
     fn base(ctx: &Ctx, now: DateTime<Utc>, topic: &str, event: &str) -> Self {
         let (harness, session) = identity(ctx);
         let attribution = ctx.resolve_model();
+        ctx.announce_model_unavailable(&attribution);
         Self {
             schema: JOURNAL_SCHEMA.to_string(),
             ts: now.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -18791,6 +18792,7 @@ pub(crate) struct RecordedIdentity {
     pub(crate) session: Option<String>,
     pub(crate) actor: Option<String>,
     pub(crate) model: Option<String>,
+    pub(crate) model_unavailable: Option<crate::model::ModelUnavailable>,
 }
 
 impl From<&JournalEvent> for RecordedIdentity {
@@ -18800,6 +18802,7 @@ impl From<&JournalEvent> for RecordedIdentity {
             session: event.session().map(str::to_string),
             actor: event.actor.clone(),
             model: event.model.clone(),
+            model_unavailable: event.model_provenance.model_unavailable.clone(),
         }
     }
 }
@@ -18814,6 +18817,9 @@ impl Serialize for RecordedIdentity {
         map.serialize_entry("model", &self.model)?;
         if !crate::coordinate::model_recorded(self.model.as_deref(), self.session.as_deref()) {
             map.serialize_entry("model_recorded", &false)?;
+        }
+        if let Some(unavailable) = &self.model_unavailable {
+            map.serialize_entry("model_unavailable", unavailable)?;
         }
         map.end()
     }
@@ -27055,6 +27061,7 @@ mod tests {
                 harness: Some("codex".into()),
                 session: Some("fixture-recording".into()),
                 model: model.map(str::to_string),
+                model_unavailable: None,
             };
             let value = serde_json::to_value(identity).unwrap();
             assert_eq!(value["model"].as_str(), model);

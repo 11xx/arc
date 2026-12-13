@@ -2802,7 +2802,14 @@ fn event_prefix(event: &Event) -> String {
             )
         })
         .unwrap_or_default();
-    let provenance = one_line(&format!("{source}{observation}{disagreement}"));
+    let unavailable = event
+        .model_provenance
+        .model_unavailable
+        .as_ref()
+        .filter(|unavailable| unavailable.should_warn_stderr())
+        .map(|unavailable| format!("; {}", unavailable.log_line()))
+        .unwrap_or_default();
+    let provenance = one_line(&format!("{source}{observation}{disagreement}{unavailable}"));
     format!("{ts}  {actor}@{producer}{provenance}")
 }
 

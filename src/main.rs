@@ -774,7 +774,8 @@ enum Cmd {
     ///
     /// Events are in ledger order. A review batch records several, so it renders as several
     /// lines. This is the ledger, not Git history: for commits, use `git log`. Model
-    /// sources, observation coordinates, and declaration disagreements accompany each fact
+    /// sources, observation coordinates, declaration disagreements, and unavailability causes
+    /// accompany each fact.
     /// Recorded producer models that are missing, placeholders or session ids print as
     /// model not recorded, qualified by the harness when established.
     Log {
@@ -2913,7 +2914,9 @@ enum Cmd {
     /// turn. An earlier observation may predate an effort change. ARC_MODEL
     /// stays unset so each write resolves its own model; declare one by hand
     /// with ARC_MODEL or --model only when it is known, since a write refuses
-    /// a placeholder or a session id. Missing boundaries and incomplete head
+    /// a placeholder or a session id. When a write's lookup cannot identify a
+    /// model, the event records a bounded typed `model_unavailable` cause and
+    /// stderr explains it once for store-backed or live lookups. Missing boundaries and incomplete head
     /// coverage are reported.
     /// A Codex selection outside the transcript tail is sought through at most
     /// sixteen 1 MiB metadata pages per invocation. A private checkpoint under
@@ -7542,6 +7545,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         subagent_diagnostic,
         subagent_warning_announced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         model_attribution: Default::default(),
+        model_unavailable_announced: Default::default(),
         // An empty --on-behalf-of is the same as absent: today's behavior.
         on_behalf_of: cli.on_behalf_of.filter(|value| !value.trim().is_empty()),
         for_partner_repo: false,

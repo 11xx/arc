@@ -1715,3 +1715,655 @@ fn stopped_children_matrix_truncated_legacy_mirror_unreadable_and_explicit_decla
         assert!(child_path.is_file());
     }
 }
+
+#[test]
+fn corroborated_missing_model_records_unavailable_cause_warns_once_and_recovers_on_next_write() {
+    let repo = Repo::new();
+    // Enable journal auto-log so `arc begin` appends both a ledger event and a
+    // journal event in one invocation, verifying the stderr warning fires once.
+    fs::write(
+        repo.home.join(".local/ai/arc/config.toml"),
+        "[journal]\nauto_log = true\n",
+    )
+    .unwrap();
+    recording(&repo, &[prompt("u1", "2026-01-01T10:00:00Z")]);
+
+    let opened = acting(&repo)
+        .args(["begin", "missing-model-cause"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&opened.stderr);
+    assert!(opened.status.success(), "{stderr}");
+    assert_eq!(
+        stderr
+            .matches("warning: model unavailable (not-recorded-after-wait):")
+            .count(),
+        1,
+        "one multi-event invocation should warn once: {stderr}"
+    );
+    let change = opened_change_id(&String::from_utf8_lossy(&opened.stdout));
+
+    let events: Vec<Value> = stdout(acting(&repo).args(["events", "--change", &change]))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let first = &events[0];
+    assert_eq!(first["session_resolution"], "corroborated", "{first}");
+    assert!(first.get("session_resolution_reason").is_none(), "{first}");
+    assert!(first.get("model").is_none(), "{first}");
+    assert!(first.get("model_source").is_none(), "{first}");
+    assert_eq!(
+        first["model_unavailable"]["kind"], "not-recorded-after-wait",
+        "{first}"
+    );
+    assert_eq!(first["model_unavailable"]["source"], "recording", "{first}");
+    assert_eq!(first["model_unavailable"]["harness"], "claude", "{first}");
+    assert!(
+        first["model_unavailable"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("after waiting up to 1 second"),
+        "{first}"
+    );
+
+    let shown = json_stdout(acting(&repo).args(["show", &change, "--json"]));
+    assert_eq!(
+        shown["model_attributions"][first["event_id"].as_str().unwrap()]["model_unavailable"],
+        first["model_unavailable"]
+    );
+    let logged = stdout(acting(&repo).args(["log", &change]));
+    assert!(
+        logged.contains("model unavailable (not-recorded-after-wait):"),
+        "{logged}"
+    );
+
+    // Journal note & evidence writes retain the same typed cause and warn once.
+    let body = repo.home.join("missing-body.md");
+    fs::write(&body, "# Note without model\n\nBody.\n").unwrap();
+    let note_out = acting(&repo)
+        .args([
+            "journal",
+            "note",
+            "missing-note",
+            "--body-file",
+            body.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let note_stderr = String::from_utf8_lossy(&note_out.stderr);
+    assert!(note_out.status.success(), "{note_stderr}");
+    assert_eq!(
+        note_stderr
+            .matches("warning: model unavailable (not-recorded-after-wait):")
+            .count(),
+        1,
+        "{note_stderr}"
+    );
+    let note_path = String::from_utf8_lossy(&note_out.stdout).trim().to_string();
+    let note_file = Path::new(&note_path)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let journal_events: Vec<Value> = stdout(acting(&repo).args(["journal", "events"]))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let note_event = journal_events
+        .iter()
+        .find(|ev| ev["topic"] == "missing-note")
+        .unwrap();
+    assert!(note_event.get("model").is_none(), "{note_event}");
+    assert_eq!(
+        note_event["model_unavailable"], first["model_unavailable"],
+        "{note_event}"
+    );
+    let shown_note = json_stdout(acting(&repo).args(["journal", "show", &note_file, "--json"]));
+    assert_eq!(shown_note["recorded_by"]["model_recorded"], false);
+    assert_eq!(
+        shown_note["recorded_by"]["model_unavailable"],
+        first["model_unavailable"]
+    );
+
+    // As soon as the recording flushes a model, the very next ledger and
+    // journal writes record the model cleanly with no stale unavailable cause.
+    recording(
+        &repo,
+        &[
+            prompt("u1", "2026-01-01T10:00:00Z"),
+            assistant("a1", "2026-01-01T10:00:01Z", "medium"),
+        ],
+    );
+    let next_ledger = acting(&repo)
+        .args(["comment", &change, "--body", "model now flushed"])
+        .output()
+        .unwrap();
+    assert!(next_ledger.status.success(), "{next_ledger:?}");
+    assert!(
+        String::from_utf8_lossy(&next_ledger.stderr)
+            .trim()
+            .is_empty(),
+        "successful lookup should not warn: {:?}",
+        String::from_utf8_lossy(&next_ledger.stderr)
+    );
+    let events: Vec<Value> = stdout(acting(&repo).args(["events", "--change", &change]))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let second = events.last().unwrap();
+    assert_eq!(second["model"], "m#medium", "{second}");
+    assert_eq!(second["model_source"], "resolved", "{second}");
+    assert!(second.get("model_unavailable").is_none(), "{second}");
+
+    let next_journal = acting(&repo)
+        .args(["journal", "log", "recovered", "model flushed"])
+        .output()
+        .unwrap();
+    assert!(next_journal.status.success(), "{next_journal:?}");
+    assert!(
+        String::from_utf8_lossy(&next_journal.stderr)
+            .trim()
+            .is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&next_journal.stderr)
+    );
+    let journal_events: Vec<Value> = stdout(acting(&repo).args(["journal", "events"]))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let recovered = journal_events
+        .iter()
+        .find(|ev| ev["topic"] == "recovered")
+        .unwrap();
+    assert_eq!(recovered["model"], "m#medium", "{recovered}");
+    assert_eq!(recovered["model_source"], "resolved", "{recovered}");
+    assert!(recovered.get("model_unavailable").is_none(), "{recovered}");
+
+    // Reattributing a model onto the earlier unavailable journal event clears
+    // its stale `model_unavailable` provenance.
+    acting(&repo)
+        .args([
+            "journal",
+            "reattribute",
+            &note_file,
+            "--set-model",
+            "m#medium",
+        ])
+        .assert()
+        .success();
+    let repaired: Vec<Value> = stdout(acting(&repo).args(["journal", "events"]))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let repaired_note = repaired
+        .iter()
+        .find(|ev| ev["topic"] == "missing-note")
+        .unwrap();
+    assert_eq!(repaired_note["model"], "m#medium", "{repaired_note}");
+    assert_eq!(repaired_note["model_source"], "flag", "{repaired_note}");
+    assert!(
+        repaired_note.get("model_unavailable").is_none(),
+        "{repaired_note}"
+    );
+}
+
+#[test]
+fn unreadable_source_records_bounded_unavailable_cause_and_keeps_json_stdout_clean() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let codex_session = "019f0000-0000-7000-8000-000000000002";
+    let non_ascii_home = repo
+        .home
+        .join("日本語-café-🦀")
+        .join("セッション記録-".repeat(10))
+        .join("保管庫-é-🚀".repeat(8));
+    let day = non_ascii_home.join("sessions/2026/07/20");
+    fs::create_dir_all(&day).unwrap();
+    let path = day.join(format!("rollout-2026-07-20T00-00-00-{codex_session}.jsonl"));
+    fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            json!({"type":"session_meta","payload":{"id":codex_session}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-fixture","effort":"high"}}),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Ledger write + stale claim setup for a JSON-emitting write (`rescue --take --json`).
+    let begin_out = repo
+        .arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", codex_session)
+        .env("CODEX_HOME", &non_ascii_home)
+        .args(["begin", "unreadable-write"])
+        .output()
+        .unwrap();
+    let begin_stderr = String::from_utf8_lossy(&begin_out.stderr);
+    assert!(begin_out.status.success(), "{begin_stderr}");
+    assert_eq!(
+        begin_stderr
+            .matches("warning: model unavailable (lookup-unresolved):")
+            .count(),
+        1,
+        "{begin_stderr}"
+    );
+    assert!(
+        begin_stderr.contains("lookup coverage: incomplete stores: codex"),
+        "{begin_stderr}"
+    );
+    let change = opened_change_id(&String::from_utf8_lossy(&begin_out.stdout));
+    let events: Vec<Value> = stdout(repo.arc(&repo.root).args(["events", "--change", &change]))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let opened = &events[0];
+    assert_eq!(opened["session_resolution"], "unresolved", "{opened}");
+    assert_eq!(
+        opened["model_unavailable"]["kind"], "lookup-unresolved",
+        "{opened}"
+    );
+    assert_eq!(
+        opened["model_unavailable"]["source"], "session-store",
+        "{opened}"
+    );
+    assert_eq!(opened["model_unavailable"]["harness"], "codex", "{opened}");
+    assert_eq!(
+        opened["model_unavailable"]["lookup_coverage"], "incomplete stores: codex",
+        "{opened}"
+    );
+    let reason = opened["model_unavailable"]["reason"].as_str().unwrap();
+    assert_eq!(reason.chars().count(), 240, "{reason}");
+    assert!(reason.contains('…'), "{reason}");
+    assert!(!reason.contains('\n'), "{reason}");
+    assert_eq!(opened["session_resolution_reason"], reason, "{opened}");
+
+    // Journal write carries the same bounded cause and lookup coverage.
+    let journal_out = repo
+        .arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", codex_session)
+        .env("CODEX_HOME", &non_ascii_home)
+        .args(["journal", "log", "unreadable-journal", "entry"])
+        .output()
+        .unwrap();
+    assert!(journal_out.status.success(), "{journal_out:?}");
+    let journal_stderr = String::from_utf8_lossy(&journal_out.stderr);
+    assert_eq!(
+        journal_stderr
+            .matches("warning: model unavailable (lookup-unresolved):")
+            .count(),
+        1,
+        "{journal_stderr}"
+    );
+    let journal_events: Vec<Value> = stdout(repo.arc(&repo.root).args(["journal", "events"]))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let j_event = journal_events
+        .iter()
+        .find(|ev| ev["topic"] == "unreadable-journal")
+        .unwrap();
+    assert_eq!(j_event["model_unavailable"], opened["model_unavailable"]);
+
+    // A write command with `--json` stdout keeps stdout 100% clean JSON while
+    // explaining the unavailable model once on stderr.
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "stale-owner")
+        .env("ARC_HARNESS", "dead-harness")
+        .env("ARC_SESSION", "dead-session")
+        .args(["claim", &change, "--stage-budget", "launch=1s"])
+        .assert()
+        .success();
+    age_event(&repo, &change, "claim-set", 5);
+    let rescue_out = repo
+        .arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", codex_session)
+        .env("CODEX_HOME", &non_ascii_home)
+        .args(["rescue", &change, "--take", "--json"])
+        .output()
+        .unwrap();
+    let rescue_stderr = String::from_utf8_lossy(&rescue_out.stderr);
+    assert!(rescue_out.status.success(), "{rescue_stderr}");
+    assert_eq!(
+        rescue_stderr
+            .matches("warning: model unavailable (lookup-unresolved):")
+            .count(),
+        1,
+        "{rescue_stderr}"
+    );
+    let parsed: Value = serde_json::from_slice(&rescue_out.stdout)
+        .expect("JSON stdout must remain uncontaminated by stderr warnings");
+    assert_eq!(parsed["schema"], "arc-rescue/5");
+    assert_eq!(parsed["change_id"], change);
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn unfinished_claude_subagent_records_typed_unavailable_cause_on_writes() {
+    let repo = Repo::new();
+    let path = recording(
+        &repo,
+        &[
+            prompt("u1", "2026-01-01T10:00:00Z"),
+            assistant("a1", "2026-01-01T10:00:01Z", "high"),
+        ],
+    );
+    let subagents = path.with_extension("").join("subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    fs::write(
+        subagents.join("agent-child-1.meta.json"),
+        json!({"agentType":"Explore","description":"Active child."}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        subagents.join("agent-child-1.jsonl"),
+        format!(
+            "{}\n",
+            json!({"type":"user","uuid":"cu1","timestamp":"2026-01-01T10:00:02Z","message":{"role":"user","content":"work"}})
+        ),
+    )
+    .unwrap();
+
+    let begin_out = acting(&repo)
+        .args(["begin", "ambiguous-child-write"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&begin_out.stderr);
+    assert!(begin_out.status.success(), "{stderr}");
+    assert_eq!(
+        stderr
+            .matches("warning: model unavailable (subagent-activity):")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("agent child-1, role Explore"), "{stderr}");
+    let change = opened_change_id(&String::from_utf8_lossy(&begin_out.stdout));
+    let events: Vec<Value> = stdout(acting(&repo).args(["events", "--change", &change]))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[0]["session_resolution"], "corroborated");
+    assert!(events[0].get("model").is_none());
+    assert_eq!(
+        events[0]["model_unavailable"]["kind"], "subagent-activity",
+        "{}",
+        events[0]
+    );
+    assert_eq!(events[0]["model_unavailable"]["source"], "recording");
+    assert_eq!(events[0]["model_unavailable"]["harness"], "claude");
+    assert!(events[0]["model_unavailable"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("agent child-1, role Explore"));
+
+    let j_out = acting(&repo)
+        .args(["journal", "log", "child-active", "during subagent"])
+        .output()
+        .unwrap();
+    assert!(j_out.status.success(), "{j_out:?}");
+    let j_stderr = String::from_utf8_lossy(&j_out.stderr);
+    assert_eq!(
+        j_stderr
+            .matches("warning: model unavailable (subagent-activity):")
+            .count(),
+        1,
+        "{j_stderr}"
+    );
+    let journal_events: Vec<Value> = stdout(acting(&repo).args(["journal", "events"]))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let j_event = journal_events
+        .iter()
+        .find(|ev| ev["topic"] == "child-active")
+        .unwrap();
+    assert_eq!(j_event["model_unavailable"], events[0]["model_unavailable"]);
+}
+
+#[test]
+fn represented_subject_model_unavailability_stays_separate_from_recorder_corroboration() {
+    let repo = Repo::new();
+    let codex_session = "019f0000-0000-7000-8000-000000000002";
+    codex_recording(&repo, codex_session, "gpt-fixture");
+    let subject = "claude:22222222-2222-3333-4444-555555555555";
+
+    let out = repo
+        .arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", codex_session)
+        .env("CODEX_HOME", repo.home.join("codex-state"))
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .args([
+            "begin",
+            "delegated-missing-subject",
+            "--on-behalf-of",
+            subject,
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        stderr
+            .matches(&format!(
+                "warning: model unavailable for {subject} (no-recording):"
+            ))
+            .count(),
+        1,
+        "{stderr}"
+    );
+    let change = opened_change_id(&String::from_utf8_lossy(&out.stdout));
+    let events: Vec<Value> = stdout(repo.arc(&repo.root).args(["events", "--change", &change]))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let ev = &events[0];
+    // Recorder corroboration, recording actor, represented subject, and model
+    // unavailability remain strictly separate facts.
+    assert_eq!(ev["actor"], "tester", "{ev}");
+    assert_eq!(ev["harness"], "codex", "{ev}");
+    assert_eq!(ev["session"], codex_session, "{ev}");
+    assert_eq!(ev["session_resolution"], "corroborated", "{ev}");
+    assert!(ev.get("session_resolution_reason").is_none(), "{ev}");
+    assert_eq!(ev["on_behalf_of"], subject, "{ev}");
+    assert!(ev.get("model").is_none(), "{ev}");
+    assert_eq!(ev["model_unavailable"]["kind"], "no-recording", "{ev}");
+    assert_eq!(ev["model_unavailable"]["source"], "session-store", "{ev}");
+    assert_eq!(ev["model_unavailable"]["harness"], "claude", "{ev}");
+}
+
+#[test]
+fn unreadable_live_pi_env_records_typed_unavailable_cause_on_writes() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let repo = Repo::new();
+    let session = "019f0000-0000-7000-8000-000000000001";
+    let sessions = repo.home.join("pi-sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let rows = [
+        json!({"type":"session", "version":3, "id":session, "timestamp":"2026-01-01T10:00:00Z", "cwd":"/fixture"}),
+        json!({"type":"thinking_level_change", "id":"thinking-1", "parentId":null, "timestamp":"2026-01-01T10:00:01Z", "thinkingLevel":"low"}),
+        json!({"type":"message", "id":"assistant-1", "parentId":"thinking-1", "timestamp":"2026-01-01T10:00:02Z", "message":{"role":"assistant", "model":"m", "provider":"openai", "content":[{"type":"text", "text":"answer"}]}}),
+    ];
+    fs::write(
+        sessions.join(format!("2026-01-01T10-00-00Z_{session}.jsonl")),
+        rows.map(|row| format!("{row}\n")).concat(),
+    )
+    .unwrap();
+    let unreadable = std::ffi::OsStr::from_bytes(b"secret-live-\xff-value");
+
+    let out = repo
+        .arc(&repo.root)
+        .env("ARC_HARNESS", "pi")
+        .env("ARC_SESSION", session)
+        .env("PI_SESSION_ID", session)
+        .env("PI_MODEL", unreadable)
+        .env("PI_CODING_AGENT_SESSION_DIR", &sessions)
+        .args(["begin", "pi-unreadable-live"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        stderr
+            .matches("warning: model unavailable (live-env-unreadable):")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("PI_MODEL is not valid Unicode"), "{stderr}");
+    assert!(!stderr.contains("secret-live"), "{stderr}");
+
+    let change = opened_change_id(&String::from_utf8_lossy(&out.stdout));
+    let events: Vec<Value> = stdout(repo.arc(&repo.root).args(["events", "--change", &change]))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let ev = &events[0];
+    assert_eq!(ev["session_resolution"], "corroborated", "{ev}");
+    assert!(ev.get("model").is_none(), "{ev}");
+    assert_eq!(ev["model_unavailable"]["kind"], "live-env-unreadable");
+    assert_eq!(ev["model_unavailable"]["source"], "live-env");
+    assert_eq!(ev["model_unavailable"]["harness"], "pi");
+    let reason = ev["model_unavailable"]["reason"].as_str().unwrap();
+    assert!(reason.contains("PI_MODEL is not valid Unicode"), "{reason}");
+    assert!(!reason.contains("secret-live"), "{reason}");
+}
+
+#[test]
+fn model_unavailable_round_trips_and_historical_events_without_it_replay_cleanly() {
+    let alpha = Repo::new();
+    let beta = Repo::new();
+    super::journal_exchange::pair(&alpha, &beta, "alpha", "beta");
+
+    recording(&alpha, &[prompt("u1", "2026-01-01T10:00:00Z")]);
+    let change = begin(&alpha);
+    let body = alpha.home.join("roundtrip.md");
+    fs::write(&body, "# Round-trip unavailable\n\nBody.\n").unwrap();
+    let note_path = stdout(acting(&alpha).args([
+        "journal",
+        "note",
+        "roundtrip-unavailable",
+        "--body-file",
+        body.to_str().unwrap(),
+    ]));
+    let note_file = Path::new(note_path.trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Ledger export/import preserves `model_unavailable`.
+    let ledger_bundle = alpha.home.join("change-bundle.json");
+    stdout(acting(&alpha).args([
+        "export",
+        &change,
+        "--output",
+        ledger_bundle.to_str().unwrap(),
+    ]));
+    let ledger_recipient = Repo::new();
+    ledger_recipient
+        .arc(&ledger_recipient.root)
+        .args(["import", ledger_bundle.to_str().unwrap()])
+        .assert()
+        .success();
+    let imported_events: Vec<Value> = stdout(
+        ledger_recipient
+            .arc(&ledger_recipient.root)
+            .args(["events", "--change", &change]),
+    )
+    .lines()
+    .map(|line| serde_json::from_str(line).unwrap())
+    .collect();
+    assert_eq!(
+        imported_events[0]["model_unavailable"]["kind"],
+        "not-recorded-after-wait"
+    );
+    assert_eq!(
+        imported_events[0]["model_unavailable"]["source"],
+        "recording"
+    );
+
+    // 2. Historical ledger event without `model_unavailable` imports & re-exports
+    // cleanly without inventing the field.
+    let legacy_recipient = Repo::new();
+    let mut legacy_bundle: Value =
+        serde_json::from_slice(&fs::read(&ledger_bundle).unwrap()).unwrap();
+    for event in legacy_bundle["events"].as_array_mut().unwrap() {
+        event.as_object_mut().unwrap().remove("model_unavailable");
+    }
+    let checksum = {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for event in legacy_bundle["events"].as_array().unwrap() {
+            digest.update(serde_json::to_vec(event).unwrap());
+            digest.update(b"\n");
+        }
+        hex::encode(digest.finalize())
+    };
+    legacy_bundle["events_sha256"] = json!(checksum);
+    let legacy_path = alpha.home.join("legacy-no-unavailable.json");
+    fs::write(&legacy_path, serde_json::to_vec(&legacy_bundle).unwrap()).unwrap();
+    legacy_recipient
+        .arc(&legacy_recipient.root)
+        .args(["import", legacy_path.to_str().unwrap()])
+        .assert()
+        .success();
+    let reexported = json_stdout(
+        legacy_recipient
+            .arc(&legacy_recipient.root)
+            .args(["export", &change, "--output", "-"]),
+    );
+    assert!(reexported["events"][0].get("model_unavailable").is_none());
+    let legacy_show = json_stdout(
+        legacy_recipient
+            .arc(&legacy_recipient.root)
+            .args(["show", &change, "--json"]),
+    );
+    assert_eq!(legacy_show["model_attributions"], json!({}));
+
+    // 3. Journal export/import preserves `model_unavailable` losslessly.
+    let j_bundle = alpha.home.join("journal-bundle.json");
+    stdout(acting(&alpha).args([
+        "journal",
+        "export",
+        &note_file,
+        "--output",
+        j_bundle.to_str().unwrap(),
+    ]));
+    beta.arc(&beta.root)
+        .args(["journal", "import", j_bundle.to_str().unwrap()])
+        .assert()
+        .success();
+    let beta_shown = json_stdout(
+        beta.arc(&beta.root)
+            .args(["journal", "show", &note_file, "--json"]),
+    );
+    assert_eq!(
+        beta_shown["recorded_by"]["model_unavailable"]["kind"],
+        "not-recorded-after-wait"
+    );
+
+    // 4. Replica export/import preserves `model_unavailable`.
+    let gamma = Repo::new();
+    recording(&gamma, &[prompt("u1", "2026-01-01T10:00:00Z")]);
+    let replica_out = acting(&gamma)
+        .args(["replica", "init", "gamma"])
+        .output()
+        .unwrap();
+    assert!(replica_out.status.success(), "{replica_out:?}");
+    let replica_bundle = json_stdout(acting(&gamma).args(["replica", "export", "--output", "-"]));
+    assert_eq!(
+        replica_bundle["events"][0]["model_unavailable"]["kind"],
+        "not-recorded-after-wait"
+    );
+}

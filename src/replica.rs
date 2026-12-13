@@ -1081,6 +1081,7 @@ fn make_event(
     payload: ReplicaPayload,
 ) -> ReplicaEvent {
     let attribution = ctx.resolve_model();
+    ctx.announce_model_unavailable(&attribution);
     ReplicaEvent {
         schema: EVENT_SCHEMA.to_string(),
         event_id: String::new(),

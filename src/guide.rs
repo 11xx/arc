@@ -40,8 +40,14 @@ SAY WHO YOU ARE (before the first write)
   `export ARC_ACTOR=<name>` or pass `--actor <name>` when acting as a declared
   author or reviewer. For direct audits under an assumed identity see
   `arc audit --help`. Declare a model with `--model` or export ARC_MODEL; the
-  declaration is recorded with any observed disagreement. `arc show --json` and
-  `arc log` show the model evidence. See `arc guide identity-options` for
+  declaration is recorded with any observed disagreement. When a write's model
+  lookup cannot identify a model and none is declared, the event records a
+  bounded typed `model_unavailable` object (`kind`, `source`, `reason`, and
+  optional `harness` and `lookup_coverage`), kept separate from session
+  corroboration, the recording actor, and any represented subject; store-backed
+  and live lookup failures also explain the cause once on stderr while keeping
+  stdout clean. `arc show --json`, `arc log`, and `arc journal show --json`
+  surface the model evidence. See `arc guide identity-options` for
   delegated writes.
 
   A Codex model selection outside the transcript tail is sought through at
@@ -201,7 +207,10 @@ SAY WHO YOU ARE (before the first write)
   50 ms for up to 1 second to allow the model-bearing record to reach disk.
   Other store answers return immediately. A missing recording and a
   recording still without a model after the wait each receive an explicit
-  diagnostic. A recorded model that is a placeholder or a session id names no
+  diagnostic in `arc env` and on writes (`model_unavailable` on ledger,
+  journal, and replica events plus a once-per-invocation stderr warning for
+  store-backed or live lookup failures). A subsequent write once a model is
+  available records the model cleanly with no `model_unavailable` field. A recorded model that is a placeholder or a session id names no
   model: the diagnostic names the value and no write records it, and a live
   Pi value of that kind leaves the recording to answer. A live Pi variable
   that is set but not valid Unicode is unreadable, not absent: no model is

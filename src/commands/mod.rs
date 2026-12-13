@@ -339,6 +339,10 @@ pub struct Ctx {
     pub subagent_warning_announced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Attribution shared by every event and checkout view of this invocation.
     pub model_attribution: std::sync::Arc<std::sync::OnceLock<ModelAttribution>>,
+    /// Set once a write-time model-unavailability explanation has been printed
+    /// to stderr, so one invocation explains a failed lookup once however many
+    /// events it appends.
+    pub model_unavailable_announced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Subject a lead runs delegated ceremony for (`--on-behalf-of`). The
     /// effective author of any event is `on_behalf_of.unwrap_or(actor)`.
     pub on_behalf_of: Option<String>,
@@ -659,6 +663,7 @@ impl Ctx {
             subagent_diagnostic: self.subagent_diagnostic.clone(),
             subagent_warning_announced: self.subagent_warning_announced.clone(),
             model_attribution: Default::default(),
+            model_unavailable_announced: Default::default(),
             on_behalf_of: Some(subject),
             for_partner_repo: self.for_partner_repo,
             ignored_cross_repo_lands_with: self.ignored_cross_repo_lands_with.clone(),
@@ -692,6 +697,7 @@ impl Ctx {
             subagent_diagnostic: self.subagent_diagnostic.clone(),
             subagent_warning_announced: self.subagent_warning_announced.clone(),
             model_attribution: self.model_attribution.clone(),
+            model_unavailable_announced: self.model_unavailable_announced.clone(),
             on_behalf_of: self.on_behalf_of.clone(),
             for_partner_repo: self.for_partner_repo,
             ignored_cross_repo_lands_with: self.ignored_cross_repo_lands_with.clone(),
@@ -819,6 +825,25 @@ impl Ctx {
              Pass --actor or set ARC_ACTOR.",
             self.actor,
             self.actor_source.assumed_from().unwrap_or_default()
+        );
+    }
+
+    /// Explain once on stderr when a write's model lookup could not identify a
+    /// model, keeping stdout (including JSON output) clean.
+    pub(crate) fn announce_model_unavailable(&self, attribution: &ModelAttribution) {
+        let Some(unavailable) = attribution.provenance.model_unavailable.as_ref() else {
+            return;
+        };
+        if !unavailable.should_warn_stderr()
+            || self
+                .model_unavailable_announced
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        eprintln!(
+            "warning: {}",
+            crate::render::one_line(&unavailable.stderr_line(self.on_behalf_of.as_deref()))
         );
     }
 
@@ -978,6 +1003,7 @@ impl Ctx {
         }
         self.announce_assumed_identity();
         let mut attribution = self.resolve_model();
+        self.announce_model_unavailable(&attribution);
         if self
             .on_behalf_of
             .as_deref()

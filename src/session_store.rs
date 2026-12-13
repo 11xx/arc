@@ -181,6 +181,11 @@ fn harness_backends(harness: &str) -> Vec<Box<dyn Backend>> {
         .collect()
 }
 
+/// Whether arc has a session store reader for `harness`.
+pub(crate) fn has_store(harness: &str) -> bool {
+    !harness_backends(harness).is_empty()
+}
+
 /// Format structured store coverage from tapes as one bounded, portable line.
 /// Returns `None` when tapes reported no store coverage.
 pub(crate) fn format_lookup_coverage(coverage: &[LookupCoverage]) -> Option<String> {

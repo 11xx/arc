@@ -213,13 +213,13 @@ fn read_transcript(owner: Option<&ClaimIdentity>, tail: usize) -> Result<RescueT
             session_store::SessionAnswer::Ambiguous(reason) => (
                 None,
                 Some(TranscriptCause::Ambiguous),
-                Some(reason),
+                Some(session_store::bounded_reason(&reason)),
                 Vec::new(),
             ),
             session_store::SessionAnswer::Unreadable { reason, coverage } => (
                 None,
                 Some(TranscriptCause::Unreadable),
-                Some(reason),
+                Some(session_store::bounded_reason(&reason)),
                 coverage,
             ),
         };
@@ -497,4 +497,24 @@ fn render(output: &RescueOutput<'_>) {
         if output.abandoned { "yes" } else { "no" }
     );
     println!("\nNext step: {}", output.next_step);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rescue_bounds_and_cleans_ambiguous_and_unreadable_reasons() {
+        let oversized = format!(
+            "native session query \"sess-1\" could not be completed: head\n\t{}tail-cause",
+            "é".repeat(300)
+        );
+        let bounded = session_store::bounded_reason(&oversized);
+        assert_eq!(bounded.chars().count(), 240, "{bounded}");
+        assert!(bounded.starts_with("head "), "{bounded}");
+        assert!(bounded.ends_with("tail-cause"), "{bounded}");
+        assert!(bounded.contains('…'), "{bounded}");
+        assert!(!bounded.contains('\n'), "{bounded}");
+        assert!(!bounded.contains("native session query"), "{bounded}");
+    }
 }

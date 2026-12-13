@@ -12,7 +12,7 @@ use crate::gitio;
 use crate::journal;
 use crate::model::{
     ModelAttribution, ModelDisagreement, ModelObservation, ModelProvenance, ModelSource,
-    SessionVerdict,
+    ModelUnavailable, ModelUnavailableKind, ModelUnavailableSource, SessionVerdict,
 };
 use crate::session_store;
 use crate::state::ChangeState;
@@ -282,9 +282,10 @@ pub struct DetectedIdentity {
     pub session: Option<DetectedSession>,
     pub model: Option<String>,
     pub model_observation: Option<ModelObservation>,
-    /// Why no model is named, where the store answered without one. `None`
-    /// beside an absent model means the model was never asked for.
-    pub model_unavailable: Option<String>,
+    /// Why no model is named, where the store or live environment answered
+    /// without one. `None` beside an absent model means the model was never
+    /// asked for.
+    pub model_unavailable: Option<ModelUnavailable>,
     /// Subagent lineage diagnostic when unfinished children or unreadable
     /// subagent lineage withheld parent attribution.
     pub subagent_diagnostic: Option<String>,
@@ -442,23 +443,53 @@ fn resolved(harness: &str, session: &str) -> DetectedIdentity {
             let line = reason.line();
             let subagent = matches!(reason, session_store::ModelUnavailable::SubagentActivity(_))
                 .then(|| line.clone());
+            let kind = match &reason {
+                session_store::ModelUnavailable::NotRecorded => ModelUnavailableKind::NotRecorded,
+                session_store::ModelUnavailable::NotRecordedAfterWait => {
+                    ModelUnavailableKind::NotRecordedAfterWait
+                }
+                session_store::ModelUnavailable::SubagentActivity(_) => {
+                    ModelUnavailableKind::SubagentActivity
+                }
+                session_store::ModelUnavailable::ModelScanLimit => ModelUnavailableKind::ScanLimit,
+                session_store::ModelUnavailable::OutsideRead => ModelUnavailableKind::OutsideRead,
+            };
             (
                 SessionVerdict::Corroborated,
                 None,
                 None,
-                Some(line),
+                Some(ModelUnavailable {
+                    kind,
+                    source: ModelUnavailableSource::Recording,
+                    reason: session_store::bounded_reason(&line),
+                    harness: Some(harness.to_string()),
+                    lookup_coverage: None,
+                }),
                 subagent,
                 Vec::new(),
             )
         }
-        session_store::SessionIdentity::NoRecording { reason, coverage } => (
-            SessionVerdict::Uncorroborated(reason.clone()),
-            None,
-            None,
-            Some(reason),
-            None,
-            coverage,
-        ),
+        session_store::SessionIdentity::NoRecording { reason, coverage } => {
+            let kind = if session_store::has_store(harness) {
+                ModelUnavailableKind::NoRecording
+            } else {
+                ModelUnavailableKind::NoStore
+            };
+            (
+                SessionVerdict::Uncorroborated(reason.clone()),
+                None,
+                None,
+                Some(ModelUnavailable {
+                    kind,
+                    source: ModelUnavailableSource::SessionStore,
+                    reason: session_store::bounded_reason(&reason),
+                    harness: Some(harness.to_string()),
+                    lookup_coverage: None,
+                }),
+                None,
+                coverage,
+            )
+        }
         session_store::SessionIdentity::Unresolved { reason, coverage } => {
             let subagent = reason
                 .starts_with("cannot read the recording's subagent lineage:")
@@ -467,13 +498,18 @@ fn resolved(harness: &str, session: &str) -> DetectedIdentity {
                         "{reason}; declare explicitly with --model <model[#effort]> (or ARC_MODEL) and --actor <name> (recorded as declared, not observed)"
                     )
                 });
+            let formatted_coverage = session_store::format_lookup_coverage(&coverage);
             (
                 SessionVerdict::Unresolved(reason.clone()),
                 None,
                 None,
-                Some(format!(
-                    "the session store could not resolve or read this id: {reason}"
-                )),
+                Some(ModelUnavailable {
+                    kind: ModelUnavailableKind::LookupUnresolved,
+                    source: ModelUnavailableSource::SessionStore,
+                    reason: session_store::bounded_reason(&reason),
+                    harness: Some(harness.to_string()),
+                    lookup_coverage: formatted_coverage,
+                }),
                 subagent,
                 coverage,
             )
@@ -484,10 +520,16 @@ fn resolved(harness: &str, session: &str) -> DetectedIdentity {
             None => model = Some(recorded),
             Some(defect) => {
                 model_observation = None;
-                model_unavailable = Some(format!(
-                    "the recording names {recorded:?} where a model belongs; {}",
-                    defect.reason()
-                ));
+                model_unavailable = Some(ModelUnavailable {
+                    kind: ModelUnavailableKind::DefectiveModel,
+                    source: ModelUnavailableSource::Recording,
+                    reason: session_store::bounded_reason(&format!(
+                        "the recording names {recorded:?} where a model belongs; {}",
+                        defect.reason()
+                    )),
+                    harness: Some(harness.to_string()),
+                    lookup_coverage: None,
+                });
             }
         }
     }
@@ -502,11 +544,18 @@ fn resolved(harness: &str, session: &str) -> DetectedIdentity {
         Err(cause) => {
             model = None;
             model_observation = None;
-            model_unavailable = Some(match model_unavailable {
-                Some(reason) => format!("{reason}; {cause}"),
+            let joined = match model_unavailable {
+                Some(previous) => format!("{}; {cause}", previous.env_line()),
                 None => format!(
                     "{cause}; the live model cannot be read and the recording may predate the turn in flight"
                 ),
+            };
+            model_unavailable = Some(ModelUnavailable {
+                kind: ModelUnavailableKind::LiveEnvUnreadable,
+                source: ModelUnavailableSource::LiveEnv,
+                reason: session_store::bounded_reason(&joined),
+                harness: Some(harness.to_string()),
+                lookup_coverage: None,
             });
         }
     }
@@ -569,20 +618,30 @@ pub fn model_attribution(
         }),
         _ => None,
     };
+    let model = declared.map(str::to_string).or(observed);
+    let model_source = if declared.is_some() {
+        source
+    } else {
+        detected
+            .as_ref()
+            .and_then(|identity| identity.model.as_ref())
+            .map(|_| ModelSource::Resolved)
+    };
+    let model_unavailable = if model.is_none() {
+        detected
+            .as_ref()
+            .and_then(|identity| identity.model_unavailable.clone())
+    } else {
+        None
+    };
     ModelAttribution {
-        model: declared.map(str::to_string).or(observed),
+        model,
         provenance: ModelProvenance {
             recorder_model: None,
-            model_source: if declared.is_some() {
-                source
-            } else {
-                detected
-                    .as_ref()
-                    .and_then(|identity| identity.model.as_ref())
-                    .map(|_| ModelSource::Resolved)
-            },
+            model_source,
             model_observation: detected.and_then(|identity| identity.model_observation),
             model_disagreement: disagreement,
+            model_unavailable,
         },
         session_verdict,
     }
@@ -713,8 +772,11 @@ pub fn print_env() -> i32 {
             crate::render::one_line(&observation.line(Some(&session.id)))
         );
     }
-    if let Some(reason) = &identity.model_unavailable {
-        println!("# export ARC_MODEL=<model[#effort]>  # unavailable: {reason}");
+    if let Some(unavailable) = &identity.model_unavailable {
+        println!(
+            "# export ARC_MODEL=<model[#effort]>  # unavailable: {}",
+            crate::render::one_line(&unavailable.env_line())
+        );
     }
     match identity.harness.as_str() {
         "claude" => match claude_session_link() {

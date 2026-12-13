@@ -684,3 +684,47 @@ fn rescue_refuses_a_transcript_of_an_artifact_in_one_line() {
         "refusal must not carry a run of spaces: {stderr}"
     );
 }
+
+#[test]
+fn unreadable_rescue_with_long_non_ascii_path_bounds_reason_cleanly() {
+    let repo = Repo::new();
+    let session = "019f0000-0000-7000-8000-000000000002";
+    let non_ascii_home = repo
+        .home
+        .join("日本語-café-🦀")
+        .join("セッション記録-".repeat(10))
+        .join("保管庫-é-🚀".repeat(8));
+    let day = non_ascii_home.join("sessions/2026/07/20");
+    fs::create_dir_all(&day).unwrap();
+    let path = day.join(format!("rollout-2026-07-20T00-00-00-{session}.jsonl"));
+    fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":session}}),
+            serde_json::json!({"type":"turn_context","payload":{"model":"gpt-fixture","effort":"high"}}),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (_, worktree) = begin(&repo, "bounded-unreadable-rescue");
+    claim_from_session(&repo, "bounded-unreadable-rescue", "codex", session);
+
+    let output = stdout(
+        repo.arc(&worktree)
+            .env("CODEX_HOME", &non_ascii_home)
+            .args(["rescue", "--transcript", "--json"]),
+    );
+    let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(value["transcript"]["cause"], "unreadable", "{value}");
+    let reason = value["transcript"]["reason"].as_str().unwrap();
+    assert_eq!(reason.chars().count(), 240, "{reason}");
+    assert!(reason.contains('…'), "{reason}");
+    assert!(!reason.contains('\n'), "{reason}");
+    assert!(
+        reason.ends_with("open file failed (PermissionDenied)"),
+        "{reason}"
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+}

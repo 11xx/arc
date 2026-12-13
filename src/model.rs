@@ -835,6 +835,133 @@ pub struct ModelProvenance {
     pub model_observation: Option<ModelObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_disagreement: Option<ModelDisagreement>,
+    /// Why write-time model resolution could not establish a model when no
+    /// model was identified for the attributed subject. Absent when a model
+    /// was recorded, when no store lookup ran, or on historical events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_unavailable: Option<ModelUnavailable>,
+}
+
+/// Typed, bounded cause when write-time model lookup could not identify a
+/// model. Kept distinct from session corroboration, the recording actor, and
+/// any represented subject.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelUnavailable {
+    pub kind: ModelUnavailableKind,
+    pub source: ModelUnavailableSource,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup_coverage: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelUnavailableKind {
+    /// The corroborated recording carries no model selection to attribute.
+    NotRecorded,
+    /// The corroborated Claude recording carried no model selection after the
+    /// bounded flush wait.
+    NotRecordedAfterWait,
+    /// One or more unfinished subagents share the session id, leaving the
+    /// acting shell's model ambiguous.
+    SubagentActivity,
+    /// Bounded backward metadata scan reached its page limit without finding a
+    /// model selection.
+    ScanLimit,
+    /// The recording head was not read inside the bounded read window.
+    OutsideRead,
+    /// The recording named a placeholder or session id where a model belongs.
+    DefectiveModel,
+    /// Arc reads no session store for the named harness.
+    NoStore,
+    /// The harness's session store holds no recording for the session id.
+    NoRecording,
+    /// Store resolution, transcript reading, or subagent lineage reading could
+    /// not complete.
+    LookupUnresolved,
+    /// A live harness environment variable is set but not valid Unicode.
+    LiveEnvUnreadable,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelUnavailableSource {
+    SessionStore,
+    Recording,
+    LiveEnv,
+}
+
+impl ModelUnavailableKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRecorded => "not-recorded",
+            Self::NotRecordedAfterWait => "not-recorded-after-wait",
+            Self::SubagentActivity => "subagent-activity",
+            Self::ScanLimit => "scan-limit",
+            Self::OutsideRead => "outside-read",
+            Self::DefectiveModel => "defective-model",
+            Self::NoStore => "no-store",
+            Self::NoRecording => "no-recording",
+            Self::LookupUnresolved => "lookup-unresolved",
+            Self::LiveEnvUnreadable => "live-env-unreadable",
+        }
+    }
+}
+
+impl ModelUnavailable {
+    /// Whether a write carrying this cause should emit a once-per-invocation
+    /// stderr notice. Harnesses arc reads no session store for record the
+    /// cause on the event without warning on every write.
+    pub fn should_warn_stderr(&self) -> bool {
+        !matches!(self.kind, ModelUnavailableKind::NoStore)
+    }
+
+    /// The diagnostic text `arc env` prints after `# unavailable: `.
+    pub fn env_line(&self) -> String {
+        match self.kind {
+            ModelUnavailableKind::LookupUnresolved => format!(
+                "the session store could not resolve or read this id: {}",
+                self.reason
+            ),
+            _ => self.reason.clone(),
+        }
+    }
+
+    /// One-line explanation for `arc log`.
+    pub fn log_line(&self) -> String {
+        let mut line = format!(
+            "model unavailable ({}): {}",
+            self.kind.as_str(),
+            self.reason
+        );
+        if let Some(coverage) = &self.lookup_coverage {
+            line.push_str(&format!("; lookup coverage: {coverage}"));
+        }
+        line
+    }
+
+    /// Concise stderr explanation for a write whose model lookup named no
+    /// model, naming the represented subject separately when delegated.
+    pub fn stderr_line(&self, on_behalf_of: Option<&str>) -> String {
+        let mut line = match on_behalf_of {
+            Some(subject) => format!(
+                "model unavailable for {subject} ({}): {}",
+                self.kind.as_str(),
+                self.reason
+            ),
+            None => format!(
+                "model unavailable ({}): {}",
+                self.kind.as_str(),
+                self.reason
+            ),
+        };
+        if let Some(coverage) = &self.lookup_coverage {
+            line.push_str(&format!("; lookup coverage: {coverage}"));
+        }
+        line
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
