@@ -152,8 +152,10 @@ impl View {
             "findings",
             "kept",
             "sources",
+            "items_summary",
             "items",
             "questions",
+            "linked_changes_summary",
             "linked_changes",
             "operator_corrections",
             "activity",
@@ -571,7 +573,7 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
     Ok(())
 }
 
-fn latest_activity(state: &ChangeState) -> chrono::DateTime<chrono::Utc> {
+pub(super) fn latest_activity(state: &ChangeState) -> chrono::DateTime<chrono::Utc> {
     let mut latest = state.opened_at;
     let mut bump = |at: chrono::DateTime<chrono::Utc>| {
         if at > latest {

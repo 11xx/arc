@@ -4332,3 +4332,330 @@ fn startup_root_cold_start_enforces_wire_bound_and_omits_oversize_identifiers() 
         "{text}"
     );
 }
+
+#[test]
+fn startup_activity_orders_open_items_and_open_linked_changes_first_with_coherent_sources() {
+    let repo = Repo::new();
+    let (_, todo_i1) = journal_artifact(&repo, "todo-done-first", "todo", "# CANARY done 1\n");
+    let (_, todo_i15) = journal_artifact(&repo, "todo-done-last", "todo", "# CANARY done 15\n");
+    let (_, todo_i16) = journal_artifact(&repo, "todo-open-first", "todo", "# CANARY open 16\n");
+    let (_, todo_i25) = journal_artifact(&repo, "todo-open-last", "todo", "# CANARY open 25\n");
+
+    let mut closed_ids = Vec::new();
+    for idx in 1..=15 {
+        let slug = format!("a-done-{idx:02}");
+        let (id, work, _) = change_with_patchset(&repo, &slug);
+        stdout(repo.arc(&work).args(["review", "--verdict", "approved"]));
+        stdout(repo.arc(&repo.root).args(["integrate", "--cleanup", &id]));
+        closed_ids.push(id);
+    }
+    // Name the single open change lexicographically last and age its opening
+    // earlier than the integrated changes so only open-first ordering puts it at index 0.
+    let open_id = begin_change(&repo, "z-open-active", None);
+    age_event(&repo, &open_id, "change-opened", 600);
+
+    let mut start = repo.arc(&repo.root);
+    start.args(["progress", "start", "mahaf", "--title", "CANARY plan"]);
+    for i in 1..=25 {
+        start.args(["--item", &format!("CANARY item {i}")]);
+    }
+    start.args([
+        "--from",
+        &format!("i1={todo_i1}"),
+        "--from",
+        &format!("i15={todo_i15}"),
+        "--from",
+        &format!("i16={todo_i16}"),
+        "--from",
+        &format!("i25={todo_i25}"),
+    ]);
+    let series_file = stdout(&mut start).lines().next().unwrap().to_owned();
+
+    for (idx, id) in closed_ids.iter().enumerate() {
+        let item_id = format!("i{}", idx + 1);
+        stdout(
+            repo.arc(&repo.root)
+                .args(["progress", "link", "mahaf", &item_id, id]),
+        );
+    }
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "mahaf", "i16", &open_id]),
+    );
+
+    let view = startup(&repo, &repo.root, &["--journal", &series_file]);
+    let items = view["items"].as_array().unwrap();
+    assert_eq!(items.len(), 12, "{view}");
+    assert_eq!(view["omitted"]["items"], 13, "{view}");
+    let emitted_ids: Vec<&str> = items
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        emitted_ids,
+        vec!["i16", "i17", "i18", "i19", "i20", "i21", "i22", "i23", "i24", "i25", "i1", "i2",],
+        "{view}"
+    );
+    assert_eq!(items[0]["stage"], "opened");
+    assert_eq!(items[0]["change_id"], open_id);
+    assert_eq!(items[10]["stage"], "integrated");
+    assert_eq!(items[11]["stage"], "integrated");
+    assert_eq!(
+        view["items_summary"],
+        serde_json::json!({
+            "open": 10,
+            "done": 15,
+            "inactive": 0,
+            "total": 25,
+        }),
+        "{view}"
+    );
+
+    let linked = view["linked_changes"].as_array().unwrap();
+    assert_eq!(linked.len(), 12, "{view}");
+    assert_eq!(view["omitted"]["linked_changes"], 4, "{view}");
+    assert_eq!(linked[0]["change_id"], open_id, "{view}");
+    assert_eq!(linked[0]["closed"], false, "{view}");
+    assert!(
+        linked[1..].iter().all(|row| row["closed"] == true),
+        "{view}"
+    );
+    assert_eq!(
+        view["linked_changes_summary"],
+        serde_json::json!({
+            "open": 1,
+            "closed": 15,
+            "total": 16,
+        }),
+        "{view}"
+    );
+
+    // Every emitted item source index matches its item's reordered position in
+    // `items`, and the hidden `i15` source (index 24) is omitted cleanly.
+    let sources = view["sources"].as_array().unwrap();
+    let item_source_indices: Vec<usize> = sources
+        .iter()
+        .filter(|s| s["at"] == "item")
+        .map(|s| s["index"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(item_source_indices, vec![0, 9, 10], "{view}");
+    for idx in &item_source_indices {
+        assert!(*idx < items.len(), "source index {idx} out of bounds");
+    }
+    assert_eq!(items[0]["id"], "i16");
+    assert_eq!(items[9]["id"], "i25");
+    assert_eq!(items[10]["id"], "i1");
+    assert!(
+        sources
+            .iter()
+            .filter(|s| matches!(s["at"].as_str(), Some("item" | "series" | "resolution")))
+            .all(|s| (s["index"].as_u64().unwrap() as usize) < items.len()),
+        "{view}"
+    );
+    assert_eq!(view["omitted"]["sources"], 1, "{view}");
+
+    let text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["resume", "--startup", "--journal", &series_file]),
+        );
+    assert!(
+        text.len() <= 8192
+            && !text.contains("CANARY")
+            && text.contains("items_summary:")
+            && text.contains("linked_changes_summary:")
+            && text.contains(&open_id)
+            && text.contains("Omitted items: 13")
+            && text.contains("Omitted linked_changes: 4")
+            && text.contains("Omitted sources: 1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn startup_activity_orders_linked_changes_by_recency_and_groups_item_tiers() {
+    let repo = Repo::new();
+    let (_, plan) = journal_artifact(&repo, "roadmap", "plan", "# CANARY roadmap\n");
+    let (_, conclusion) =
+        journal_artifact(&repo, "done-proof", "conclusion", "# CANARY conclusion\n");
+
+    let open_older = begin_change(&repo, "a-open-older", None);
+    let open_newer = begin_change(&repo, "z-open-newer", None);
+    let closed_older = begin_change(&repo, "a-closed-older", None);
+    let closed_newer = begin_change(&repo, "z-closed-newer", None);
+
+    stdout(
+        repo.arc(&repo.root)
+            .args(["close", &closed_older, "--abandoned"]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["close", &closed_newer, "--abandoned"]),
+    );
+
+    age_event(&repo, &open_older, "change-opened", 500);
+    age_event(&repo, &open_newer, "change-opened", 400);
+    age_event(&repo, &closed_older, "change-opened", 300);
+    age_event(&repo, &closed_older, "change-closed", 250);
+    age_event(&repo, &closed_newer, "change-opened", 200);
+    age_event(&repo, &closed_newer, "change-closed", 100);
+
+    // Build a series whose items span all three ordering tiers:
+    // i1: dropped (inactive), i2: done with resolution (done),
+    // i3: linked to abandoned change (standing unfinished -> open tier),
+    // i4: linked to open_older (open), i5: linked to open_newer (open),
+    // i6: linked to closed_newer (standing unfinished -> open tier),
+    // i7: unlinked open (open).
+    let series_file = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "tiered",
+        "--title",
+        "CANARY tiered",
+        "--follows",
+        &plan,
+        "--item",
+        "CANARY dropped",
+        "--item",
+        "CANARY done",
+        "--item",
+        "CANARY closed-older",
+        "--item",
+        "CANARY open-older",
+        "--item",
+        "CANARY open-newer",
+        "--item",
+        "CANARY closed-newer",
+        "--item",
+        "CANARY open-unlinked",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_owned();
+
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "drop",
+        "tiered",
+        "i1",
+        "--reason",
+        "CANARY dropped",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "done", "tiered", "i2", "--by", &conclusion]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "tiered", "i3", &closed_older]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "tiered", "i4", &open_older]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "tiered", "i5", &open_newer]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "tiered", "i6", &closed_newer]),
+    );
+
+    let view = startup(&repo, &repo.root, &["--journal", &series_file]);
+    let items = view["items"].as_array().unwrap();
+    let ids: Vec<&str> = items.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        vec!["i3", "i4", "i5", "i6", "i7", "i2", "i1"],
+        "{view}"
+    );
+    assert_eq!(
+        view["items_summary"],
+        serde_json::json!({
+            "open": 5,
+            "done": 1,
+            "inactive": 1,
+            "total": 7,
+        }),
+        "{view}"
+    );
+
+    // Linked changes sort open (newest activity first), then closed (newest activity first).
+    let linked_ids: Vec<&str> = view["linked_changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["change_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        linked_ids,
+        vec![
+            open_newer.as_str(),
+            open_older.as_str(),
+            closed_newer.as_str(),
+            closed_older.as_str(),
+        ],
+        "{view}"
+    );
+    assert_eq!(
+        view["linked_changes_summary"],
+        serde_json::json!({
+            "open": 2,
+            "closed": 2,
+            "total": 4,
+        }),
+        "{view}"
+    );
+
+    // Resolution source for `i2` carries index 5 (its reordered position in `items`, not 1).
+    let resolution = view["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["at"] == "resolution")
+        .unwrap();
+    assert_eq!(resolution["index"], 5, "{view}");
+    assert_eq!(items[5]["id"], "i2");
+
+    // Fresh activity on `open_older` promotes it ahead of `open_newer`.
+    stdout(repo.arc(&repo.root).args([
+        "keep",
+        &open_older,
+        "--kind",
+        "verified",
+        "--body",
+        "CANARY",
+    ]));
+    let refreshed = startup(&repo, &repo.root, &["--journal", &series_file]);
+    let refreshed_ids: Vec<&str> = refreshed["linked_changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["change_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        refreshed_ids,
+        vec![
+            open_older.as_str(),
+            open_newer.as_str(),
+            closed_newer.as_str(),
+            closed_older.as_str(),
+        ],
+        "{refreshed}"
+    );
+
+    // Change-mode startup also reports `items_summary` for its matched items.
+    let change_view = startup(&repo, &repo.root, &[&open_older]);
+    assert_eq!(
+        change_view["items_summary"],
+        serde_json::json!({
+            "open": 1,
+            "done": 0,
+            "inactive": 0,
+            "total": 1,
+        }),
+        "{change_view}"
+    );
+}

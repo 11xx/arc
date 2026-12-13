@@ -438,7 +438,10 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     transition adds lineage. Pending publication, missing bytes and a changed
     digest are separate gaps. Series note and question event indices count
     from zero in local journal replay. Item, resolution and series source
-    indices refer to the items array. Omitting an item also omits and
+    indices refer to the items array. Standing unfinished items precede
+    completed and inactive rows before source indexing, and open linked
+    changes precede closed ones by latest ledger activity; summary counts
+    include omitted rows. Omitting an item also omits and
     counts its source references. Stage describes recorded progress.
     An explicit item can inspect a retired series. Reverse links use active
     series. Topic similarity, age and a shared plan never assign a change.

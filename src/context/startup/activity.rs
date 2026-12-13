@@ -447,22 +447,52 @@ pub(super) fn inspect(ctx: &Ctx, anchor: Anchor<'_>, view: &mut View) {
         None,
         view,
     );
-    for id in links.changes.clone() {
-        if let Some(state) = states.get(&id) {
-            view.evidence.claim(state);
-            links.provenance(&local, state, view);
+    let mut linked = Vec::new();
+    for id in &links.changes {
+        if let Some(state) = states.get(id) {
+            linked.push(state);
         } else {
             view.gap("linked-change-unavailable");
         }
     }
-    view.rows("linked_changes", links.changes.iter().filter_map(|id| {
-        let state = states.get(id)?;
-        let claim = state.claim.as_ref().map(|claim| crate::state::claim_timing_at(claim, local.now));
-        Some(json!({
-            "change_id": id, "closed": state.is_closed(), "assigned": state.assigned_to.is_some(),
-            "active_claim": claim.as_ref().is_some_and(|c| c.active), "stale": claim.map(|c| c.stale)
-        }))
-    }));
+    linked.sort_by(|a, b| {
+        a.is_closed()
+            .cmp(&b.is_closed())
+            .then_with(|| super::latest_activity(b).cmp(&super::latest_activity(a)))
+            .then_with(|| a.change_id.cmp(&b.change_id))
+    });
+    for state in &linked {
+        view.evidence.claim(state);
+        links.provenance(&local, state, view);
+    }
+    if !linked.is_empty() {
+        let open = linked.iter().filter(|state| !state.is_closed()).count();
+        let total = linked.len();
+        view.facts.insert(
+            "linked_changes_summary",
+            json!({
+                "open": open,
+                "closed": total - open,
+                "total": total,
+            }),
+        );
+    }
+    view.rows(
+        "linked_changes",
+        linked.into_iter().map(|state| {
+            let claim = state
+                .claim
+                .as_ref()
+                .map(|claim| crate::state::claim_timing_at(claim, local.now));
+            json!({
+                "change_id": state.change_id,
+                "closed": state.is_closed(),
+                "assigned": state.assigned_to.is_some(),
+                "active_claim": claim.as_ref().is_some_and(|c| c.active),
+                "stale": claim.map(|c| c.stale),
+            })
+        }),
+    );
     links.finish(Some(&local), store.as_ref(), &states, view);
 }
 
@@ -743,7 +773,17 @@ impl Links {
         };
         let lanes = journal::live_lanes_in(&local.events, local.now);
         let milestones = milestone::active_in(&local.events);
-        let mut rows = Vec::new();
+        struct MatchedItem<'a> {
+            plan: &'a series::Series,
+            position: Option<usize>,
+            item: &'a series::Item,
+            source: Option<&'a series::ItemSource>,
+            id: Option<&'a str>,
+            stage: &'static str,
+            standing: bool,
+            order: u8,
+        }
+        let mut matched = Vec::new();
         for plan in plans {
             let position = local
                 .events
@@ -772,72 +812,7 @@ impl Links {
                 if !matches {
                     continue;
                 }
-                if item.project.is_some()
-                    || item.source.as_ref().is_some_and(|s| s.project.is_some())
-                {
-                    view.gap("foreign-item-unchecked");
-                }
-                if let Some(id) = id {
-                    self.changes.insert(id.to_owned());
-                }
-                if item.id.len() > 32 {
-                    view.gap("item-id-omitted");
-                }
-                if item.change.is_some() && item.project.is_none() && id.is_none() {
-                    view.gap("linked-change-unavailable");
-                }
-                let at = rows.len();
-                if let Some(source) = source {
-                    self.source(
-                        local,
-                        &source.file,
-                        None,
-                        json!({"at":"item","index":at}),
-                        view,
-                    );
-                }
-                if let Some(file) = &plan.follows {
-                    if let Some(file) = local.file(file) {
-                        self.source(local, file, None, json!({"at":"series","index":at}), view);
-                    } else {
-                        view.gap("nonlocal-source-unchecked");
-                    }
-                }
-                if let Some(home) = item.resolved_by.as_ref().filter(|r| r.kind != "checkpoint") {
-                    self.source(
-                        local,
-                        &home.target,
-                        None,
-                        json!({"at":"resolution","index":at}),
-                        view,
-                    );
-                }
-                let live = lanes
-                    .iter()
-                    .filter(|l| {
-                        l.item.as_ref().is_some_and(|target| {
-                            target.file == plan.file && target.item == item.id
-                        })
-                    })
-                    .inspect(|l| {
-                        view.evidence.add(
-                            Fact::Claim,
-                            &(&l.owner, &l.opened_at, &l.last_activity, l.ttl_seconds),
-                        )
-                    })
-                    .count();
-                let wait = item.waits_on.as_ref().map(|w| {
-                    let facts = journal::question_facts(&local.events, &w.file, &w.question);
-                    view.evidence.add(Fact::Waits, &w);
-                    if let Some(q) = &facts {
-                        view.evidence.question(q);
-                    } else {
-                        view.gap("question-unavailable");
-                    }
-                    facts
-                });
-                let (prereqs, waves) = requirements(local, states, plan, item, view);
-                let gates = milestone_gates(local, &milestones, plan, item, view);
+                let standing = plan.retired.is_none() && item.stands();
                 let mut recorded = ItemRow::of(item);
                 let stage = if item.stands() && item.change.is_some() {
                     id.and_then(|id| states.get(id))
@@ -845,37 +820,150 @@ impl Links {
                 } else {
                     recorded.stage
                 };
-                let key = (&plan.file, &item.id);
-                view.evidence.add(
-                    Fact::Items,
-                    &(
-                        key,
-                        stage,
-                        &item.state,
-                        plan.retired.is_some(),
-                        id,
-                        &item.source,
-                        &item.resolved_by,
-                        plan.effective_proof(item),
-                        live,
-                    ),
-                );
-                view.evidence.add(
-                    Fact::Prerequisites,
-                    &(key, &item.wave, &item.depends_on, &prereqs, &waves, &gates),
-                );
-                rows.push(json!({
-                    "stage":stage, "series_note":position,"id":(item.id.len()<=32).then_some(&item.id),
-                    "state":item.state,"retired":plan.retired.is_some(),"change_id":id,
-                    "standing":plan.retired.is_none() && item.stands(),
-                    "live_lanes":live,"wait":wait,"wave":item.wave.is_some(),
-                    "prerequisites":prereqs, "earlier_wave":waves, "milestones":gates,
-                    "proof_required":item.stands() && plan.item_requires_proof(item),
-                    "resolution":item.resolved_by.as_ref().map(|r| match r.kind.as_str() {
-                        "decision" => "decision","conclusion"=>"conclusion","checkpoint"=>"checkpoint",_=>"unknown"
-                    })
-                }));
+                // Order standing unfinished items ahead of completed and inactive rows
+                // before source indexing so `sources[].index` stays bound to `items`.
+                let order = if !standing {
+                    2
+                } else if matches!(stage, "integrated" | "done") {
+                    1
+                } else {
+                    0
+                };
+                matched.push(MatchedItem {
+                    plan,
+                    position,
+                    item,
+                    source,
+                    id,
+                    stage,
+                    standing,
+                    order,
+                });
             }
+        }
+        let total = matched.len();
+        let open = matched.iter().filter(|m| m.order == 0).count();
+        let done = matched.iter().filter(|m| m.order == 1).count();
+        let inactive = total - open - done;
+        matched.sort_by_key(|m| m.order);
+
+        let mut rows = Vec::new();
+        for MatchedItem {
+            plan,
+            position,
+            item,
+            source,
+            id,
+            stage,
+            standing,
+            ..
+        } in matched
+        {
+            if item.project.is_some() || item.source.as_ref().is_some_and(|s| s.project.is_some()) {
+                view.gap("foreign-item-unchecked");
+            }
+            if let Some(id) = id {
+                self.changes.insert(id.to_owned());
+            }
+            if item.id.len() > 32 {
+                view.gap("item-id-omitted");
+            }
+            if item.change.is_some() && item.project.is_none() && id.is_none() {
+                view.gap("linked-change-unavailable");
+            }
+            let at = rows.len();
+            if let Some(source) = source {
+                self.source(
+                    local,
+                    &source.file,
+                    None,
+                    json!({"at":"item","index":at}),
+                    view,
+                );
+            }
+            if let Some(file) = &plan.follows {
+                if let Some(file) = local.file(file) {
+                    self.source(local, file, None, json!({"at":"series","index":at}), view);
+                } else {
+                    view.gap("nonlocal-source-unchecked");
+                }
+            }
+            if let Some(home) = item.resolved_by.as_ref().filter(|r| r.kind != "checkpoint") {
+                self.source(
+                    local,
+                    &home.target,
+                    None,
+                    json!({"at":"resolution","index":at}),
+                    view,
+                );
+            }
+            let live = lanes
+                .iter()
+                .filter(|l| {
+                    l.item
+                        .as_ref()
+                        .is_some_and(|target| target.file == plan.file && target.item == item.id)
+                })
+                .inspect(|l| {
+                    view.evidence.add(
+                        Fact::Claim,
+                        &(&l.owner, &l.opened_at, &l.last_activity, l.ttl_seconds),
+                    )
+                })
+                .count();
+            let wait = item.waits_on.as_ref().map(|w| {
+                let facts = journal::question_facts(&local.events, &w.file, &w.question);
+                view.evidence.add(Fact::Waits, &w);
+                if let Some(q) = &facts {
+                    view.evidence.question(q);
+                } else {
+                    view.gap("question-unavailable");
+                }
+                facts
+            });
+            let (prereqs, waves) = requirements(local, states, plan, item, view);
+            let gates = milestone_gates(local, &milestones, plan, item, view);
+            let key = (&plan.file, &item.id);
+            view.evidence.add(
+                Fact::Items,
+                &(
+                    key,
+                    stage,
+                    &item.state,
+                    plan.retired.is_some(),
+                    id,
+                    &item.source,
+                    &item.resolved_by,
+                    plan.effective_proof(item),
+                    live,
+                ),
+            );
+            view.evidence.add(
+                Fact::Prerequisites,
+                &(key, &item.wave, &item.depends_on, &prereqs, &waves, &gates),
+            );
+            rows.push(json!({
+                "stage":stage, "series_note":position,"id":(item.id.len()<=32).then_some(&item.id),
+                "state":item.state,"retired":plan.retired.is_some(),"change_id":id,
+                "standing":standing,
+                "live_lanes":live,"wait":wait,"wave":item.wave.is_some(),
+                "prerequisites":prereqs, "earlier_wave":waves, "milestones":gates,
+                "proof_required":item.stands() && plan.item_requires_proof(item),
+                "resolution":item.resolved_by.as_ref().map(|r| match r.kind.as_str() {
+                    "decision" => "decision","conclusion"=>"conclusion","checkpoint"=>"checkpoint",_=>"unknown"
+                })
+            }));
+        }
+        if total > 0 {
+            view.facts.insert(
+                "items_summary",
+                json!({
+                    "open": open,
+                    "done": done,
+                    "inactive": inactive,
+                    "total": total,
+                }),
+            );
         }
         view.rows("items", rows.into_iter());
     }
