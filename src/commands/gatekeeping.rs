@@ -1195,11 +1195,7 @@ fn reuse_named_gate(
             .and_then(|sources| sources.for_gate(name).cloned())
         {
             let paths = gates::delta_paths(&run_ctx.cwd, &source.baseline.tree, &tree);
-            let clean = gitio::git(
-                &run_ctx.cwd,
-                &["status", "--porcelain=v1", "--untracked-files=normal"],
-            )?
-            .is_empty();
+            let clean = gitio::is_clean_for_verification(&run_ctx.cwd)?;
             if let Some(witness) = paths.filter(|_| clean).and_then(|paths| {
                 crate::base_pass::select(
                     st,
@@ -1699,11 +1695,7 @@ fn verify_dry_run(
     .flatten();
     let checkout_clean_at_head = evaluated_revision.as_deref().is_some_and(|head| {
         gitio::head(&eval_ctx.cwd).ok().as_deref() == Some(head)
-            && gitio::git(
-                &eval_ctx.cwd,
-                &["status", "--porcelain=v1", "--untracked-files=normal"],
-            )
-            .is_ok_and(|text| text.is_empty())
+            && gitio::is_clean_for_verification(&eval_ctx.cwd).unwrap_or(false)
     });
     let reuse = !rerun;
 
@@ -2782,12 +2774,8 @@ fn partition<'a>(
         .as_ref()
         .filter(|sources| !sources.is_empty())
         .and_then(|_| gitio::head(&ctx.cwd).ok());
-    let clean = evaluated_revision.is_some()
-        && gitio::git(
-            &ctx.cwd,
-            &["status", "--porcelain=v1", "--untracked-files=normal"],
-        )
-        .is_ok_and(|text| text.is_empty());
+    let clean =
+        evaluated_revision.is_some() && gitio::is_clean_for_verification(&ctx.cwd).unwrap_or(false);
     for (name, gate) in gates {
         let _confinement = crate::confinement::Scope::new(&gate.confine);
         let environment = declared_environment(environments, gate);
@@ -2992,12 +2980,7 @@ fn incremental_evidence(
     }
     let head = gitio::fresh_read(|| gitio::head(&ctx.cwd)).ok()?;
     if gitio::commit_tree(&ctx.cwd, &head).ok()?.as_str() != tree
-        || !gitio::git(
-            &ctx.cwd,
-            &["status", "--porcelain=v1", "--untracked-files=normal"],
-        )
-        .ok()?
-        .is_empty()
+        || !gitio::is_clean_for_verification(&ctx.cwd).ok()?
     {
         return None;
     }
@@ -3027,12 +3010,7 @@ fn incremental_evidence(
         paths,
     )?;
     if gitio::fresh_read(|| gitio::head(&ctx.cwd)).ok()? != head
-        || !gitio::git(
-            &ctx.cwd,
-            &["status", "--porcelain=v1", "--untracked-files=normal"],
-        )
-        .ok()?
-        .is_empty()
+        || !gitio::is_clean_for_verification(&ctx.cwd).ok()?
     {
         return None;
     }
@@ -5381,7 +5359,10 @@ fn run_interruptible_git_inner(
 
     let _watch = crate::interruption::Watch::start().context("cannot watch for interruption")?;
     crate::interruption::check()?;
-    let mut command = gitio::git_command();
+    let mut command = match cwd {
+        Some(cwd) => gitio::git_command_for(cwd),
+        None => gitio::git_command(),
+    };
     command
         .args(args)
         .stdin(Stdio::null())
@@ -5484,19 +5465,60 @@ fn git_at_fd(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+fn has_dot_git_at_fd(dir_fd: std::os::fd::RawFd) -> bool {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `dir_fd` is a valid open directory fd and `c".git"` is NUL-terminated.
+    unsafe {
+        libc::fstatat(
+            dir_fd,
+            c".git".as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        ) == 0
+    }
+}
+
+fn tracked_only_at_fd(dir_fd: std::os::fd::RawFd) -> bool {
+    if !has_dot_git_at_fd(dir_fd) {
+        return true;
+    }
+    git_at_fd(
+        dir_fd,
+        None,
+        &["config", "--get", "status.showUntrackedFiles"],
+    )
+    .is_ok_and(|value| value.trim().eq_ignore_ascii_case("no"))
+}
+
 fn worktree_tree_at_fd(dir_fd: std::os::fd::RawFd, admin: &Path) -> Result<String> {
     let index_path = admin.join(format!(
         "arc-scratch-index.{}",
         crate::ids::new_identifier()
     ));
     let index = index_path.display().to_string();
+    let tracked_only = tracked_only_at_fd(dir_fd);
     let result = (|| {
-        let _ = git_at_fd(
-            dir_fd,
-            Some(("GIT_INDEX_FILE", &index)),
-            &["read-tree", "HEAD"],
-        );
-        git_at_fd(dir_fd, Some(("GIT_INDEX_FILE", &index)), &["add", "-A"])?;
+        if tracked_only {
+            let real_index = admin.join("index");
+            if real_index.is_file() {
+                std::fs::copy(&real_index, &index_path)
+                    .with_context(|| format!("cannot copy index {}", real_index.display()))?;
+            } else {
+                let _ = git_at_fd(
+                    dir_fd,
+                    Some(("GIT_INDEX_FILE", &index)),
+                    &["read-tree", "HEAD"],
+                );
+            }
+            git_at_fd(dir_fd, Some(("GIT_INDEX_FILE", &index)), &["add", "-u"])?;
+        } else {
+            let _ = git_at_fd(
+                dir_fd,
+                Some(("GIT_INDEX_FILE", &index)),
+                &["read-tree", "HEAD"],
+            );
+            git_at_fd(dir_fd, Some(("GIT_INDEX_FILE", &index)), &["add", "-A"])?;
+        }
         git_at_fd(dir_fd, Some(("GIT_INDEX_FILE", &index)), &["write-tree"])
     })();
     let _ = std::fs::remove_file(&index_path);
@@ -5504,7 +5526,15 @@ fn worktree_tree_at_fd(dir_fd: std::os::fd::RawFd, admin: &Path) -> Result<Strin
 }
 
 fn dirt_at_fd(dir_fd: std::os::fd::RawFd) -> Result<gitio::Dirt> {
-    let status = git_at_fd(dir_fd, None, &["status", "--porcelain"])?;
+    let status = if tracked_only_at_fd(dir_fd) {
+        git_at_fd(
+            dir_fd,
+            None,
+            &["status", "--porcelain", "--untracked-files=no"],
+        )?
+    } else {
+        git_at_fd(dir_fd, None, &["status", "--porcelain"])?
+    };
     let mut dirt = gitio::Dirt::default();
     for line in status.lines().filter(|line| !line.trim().is_empty()) {
         if line.starts_with("??") {
@@ -8020,11 +8050,21 @@ impl VerificationRecord {
                 .unwrap_or_else(|| "declaration source unavailable".to_string());
             println!("gate: {gate} (declared by {declared_by})");
         }
-        let marker = if *attested { " (attested)" } else { "" };
-        if let Some(reason) = inconclusive_reason {
-            println!("verification: Inconclusive ({reason}){marker}{budget_marker} at {revision}");
+        let (attested_marker, executed_marker) = if *attested {
+            (" (attested)", "")
+        } else if *result == VerifyResult::NotAdmitted {
+            ("", "")
         } else {
-            println!("verification: {result:?}{marker}{budget_marker} at {revision}");
+            ("", " (executed)")
+        };
+        if let Some(reason) = inconclusive_reason {
+            println!(
+                "verification: Inconclusive ({reason}){attested_marker}{budget_marker}{executed_marker} at {revision}"
+            );
+        } else {
+            println!(
+                "verification: {result:?}{attested_marker}{budget_marker}{executed_marker} at {revision}"
+            );
             if *result == VerifyResult::NotAdmitted {
                 if exit_code.is_none() && !*attested {
                     println!("not admitted: exclusive admission expired before any check ran; rerun the gate");
@@ -9450,16 +9490,38 @@ pub(super) fn target_checkout(ctx: &Ctx, st: &ChangeState, target: &str) -> Resu
         });
     }
     let recorded = st.worktree.as_deref().map(PathBuf::from);
+    let in_place_eligible = !gitio::is_bare_common_repo(&ctx.cwd)
+        || (!st.worktree_created
+            && recorded
+                .as_deref()
+                .is_some_and(|path| gitio::explicit_bare_checkout(path).is_some()));
     let holds_change = match recorded.as_deref() {
-        Some(path) => gitio::worktree_for_branch(&ctx.cwd, &st.branch)?
+        Some(path) if in_place_eligible => gitio::worktree_for_branch(&ctx.cwd, &st.branch)?
             .is_some_and(|holding| same_path(&holding, path)),
-        None => false,
+        _ => false,
     };
     match (recorded, holds_change) {
         (Some(path), true) => Ok(TargetCheckout {
             path,
             switch_from: Some(st.branch.clone()),
         }),
+        _ if gitio::is_bare_common_repo(&ctx.cwd) => {
+            let common = gitio::common_dir(&ctx.cwd)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "<bare-git-dir>".to_string());
+            let target_before = gitio::branch_head(&ctx.cwd, target)
+                .unwrap_or_else(|_| "<target-before>".to_string());
+            bail!(
+                "no worktree has {target:?} checked out in bare repository {common}; \
+                 either supply its explicit bare checkout with \
+                 `GIT_DIR={common} GIT_WORK_TREE=<work-tree> arc integrate {}` (when {target:?} is HEAD with no tracked modifications), \
+                 check {target:?} out in a worktree first, \
+                 or integrate manually and record closure with \
+                 `arc close {} --assert-integrated <commit> --target-before {target_before}`",
+                st.change_id,
+                st.change_id,
+            )
+        }
         _ => bail!("no worktree has {target:?} checked out; check it out first"),
     }
 }
@@ -12717,6 +12779,163 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
         assert_eq!(
             classify_baseline_inconclusive(assertion_mentions_error, VerifyResult::Fail, true),
             None
+        );
+    }
+
+    #[test]
+    fn worktree_tree_at_fd_respects_tracked_only_and_preserves_index_and_sentinels() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let bare = temp.path().join("bare.git");
+        let seed = temp.path().join("seed-home");
+        std::fs::create_dir_all(seed.join(".config/codex")).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = gitio::git_command().args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let bare_str = bare.to_str().unwrap();
+        let seed_str = seed.to_str().unwrap();
+        run_git(&["init", "--bare", "-q", bare_str]);
+        run_git(&["--git-dir", bare_str, "config", "user.name", "Tester"]);
+        run_git(&[
+            "--git-dir",
+            bare_str,
+            "config",
+            "user.email",
+            "tester@example.dev",
+        ]);
+        run_git(&[
+            "--git-dir",
+            bare_str,
+            "config",
+            "status.showUntrackedFiles",
+            "no",
+        ]);
+        std::fs::write(seed.join(".config/codex/config.toml"), "theme = \"dark\"\n").unwrap();
+        std::fs::write(seed.join(".bashrc"), "export A=base\n").unwrap();
+        run_git(&[
+            "--git-dir",
+            bare_str,
+            "--work-tree",
+            seed_str,
+            "add",
+            ".config/codex/config.toml",
+            ".bashrc",
+        ]);
+        run_git(&[
+            "--git-dir",
+            bare_str,
+            "--work-tree",
+            seed_str,
+            "commit",
+            "-qm",
+            "init",
+        ]);
+
+        let wt = temp.path().join("linked-scratch");
+        run_git(&[
+            "--git-dir",
+            bare_str,
+            "worktree",
+            "add",
+            "--detach",
+            "-q",
+            wt.to_str().unwrap(),
+            "HEAD",
+        ]);
+        let dir_fd = open_dir_nofollow(&wt).unwrap();
+        let admin = resolve_admin_from_dir_fd(dir_fd.as_raw_fd(), &wt).unwrap();
+
+        // Untracked readable sentinel + unreadable 0o000 directory.
+        std::fs::create_dir_all(wt.join("sentinel")).unwrap();
+        std::fs::write(wt.join("sentinel/secret.txt"), "FD-SENTINEL-SECRET\n").unwrap();
+        let sentinel_oid = run_git(&[
+            "--git-dir",
+            bare_str,
+            "hash-object",
+            wt.join("sentinel/secret.txt").to_str().unwrap(),
+        ]);
+        let locked = wt.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("nope.txt"), "LOCKED-FD\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestorePerm(locked);
+
+        // Clean tracked state with untracked sentinels present.
+        let clean_tree = worktree_tree_at_fd(dir_fd.as_raw_fd(), &admin).unwrap();
+        assert_eq!(
+            clean_tree,
+            commit_tree_at_fd(dir_fd.as_raw_fd(), "HEAD").unwrap()
+        );
+        let clean_dirt = dirt_at_fd(dir_fd.as_raw_fd()).unwrap();
+        assert!(!clean_dirt.tracked && !clean_dirt.untracked);
+
+        // Add unrelated staged edit, staged new file, and unstaged edit.
+        std::fs::write(wt.join(".bashrc"), "export A=staged\n").unwrap();
+        run_git(&["-C", wt.to_str().unwrap(), "add", ".bashrc"]);
+        std::fs::write(wt.join(".bashrc"), "export A=unstaged\n").unwrap();
+        std::fs::write(wt.join(".profile"), "export P=staged\n").unwrap();
+        run_git(&["-C", wt.to_str().unwrap(), "add", ".profile"]);
+
+        let index_before = std::fs::read(admin.join("index")).unwrap();
+        let dirty_tree = worktree_tree_at_fd(dir_fd.as_raw_fd(), &admin).unwrap();
+        assert_eq!(index_before, std::fs::read(admin.join("index")).unwrap());
+        let dirty_dirt = dirt_at_fd(dir_fd.as_raw_fd()).unwrap();
+        assert!(dirty_dirt.tracked && !dirty_dirt.untracked);
+
+        assert!(
+            !gitio::git_command()
+                .args(["--git-dir", bare_str, "cat-file", "-e", &sentinel_oid])
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "worktree_tree_at_fd must never store untracked sentinel in ODB"
+        );
+        let listed = run_git(&[
+            "--git-dir",
+            bare_str,
+            "ls-tree",
+            "-r",
+            "--name-only",
+            &dirty_tree,
+        ]);
+        let paths: Vec<&str> = listed.lines().collect();
+        assert_eq!(
+            paths,
+            vec![".bashrc", ".config/codex/config.toml", ".profile"]
+        );
+        assert_eq!(
+            run_git(&[
+                "--git-dir",
+                bare_str,
+                "show",
+                &format!("{dirty_tree}:.bashrc")
+            ]),
+            "export A=unstaged"
+        );
+        assert_eq!(
+            run_git(&["-C", wt.to_str().unwrap(), "show", ":.bashrc"]),
+            "export A=staged"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".bashrc")).unwrap(),
+            "export A=unstaged\n"
         );
     }
 }

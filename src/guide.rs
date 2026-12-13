@@ -899,7 +899,11 @@ SANDBOX (rehearse something destructive)
   probes, preparation, slot warming, renderers, explicit checkout hooks and
   scratch-checkout commands share this boundary. Global and system Git
   configuration still apply. A hook parent's GIT_DIR and GIT_WORK_TREE locate
-  arc's checkout once; subsequent Git calls use explicit directories. This
+  arc's checkout once; subsequent Git calls use explicit directories. For a bare
+  repository paired with an external GIT_WORK_TREE (such as dotfiles in HOME),
+  arc binds that checkout for Git operations in the work tree while keeping
+  linked worktrees on their own administrative GIT_DIR and stripping Git
+  selectors from project commands. This
   protects against inherited redirection, not commands that choose another
   repository themselves. `arc guide gate-confinement` defines kernel-enforced
   writable roots for project commands.
@@ -2036,7 +2040,12 @@ RUN A CHANGE
   events. Without the flag, a merge head supplies its first parent; other
   heads record no base. A merge's first parent describes the prior target
   when that merge performed the integration. For a fast-forward onto a
-  merge head, name the prior target with `--target-before`.
+  merge head, name the prior target with `--target-before`. On a bare
+  repository whose target branch has no worktree in Git's inventory, guarded
+  integration accepts an explicit bare checkout (`GIT_DIR` + `GIT_WORK_TREE`)
+  whose `HEAD` is on the target branch with no tracked modifications; otherwise
+  `begin` and `integrate` name that route alongside manual integration plus
+  `close --assert-integrated`.
 
   A closed change is judged at the head its closure recorded, or at its
   newest patchset's when the closure recorded none. Head drift compares with

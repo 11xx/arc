@@ -1013,6 +1013,8 @@ pub fn markdown(
                     " (timed out)"
                 } else if g.result == crate::model::VerifyResult::NotAdmitted.as_str() {
                     " (not admitted)"
+                } else if g.evidence_event_id.is_some() && g.bypass.is_none() {
+                    " (executed)"
                 } else {
                     ""
                 },
@@ -1376,8 +1378,10 @@ pub fn markdown(
                     " (attested)"
                 } else if v.timed_out {
                     " (timed out)"
+                } else if v.result == crate::model::VerifyResult::NotAdmitted {
+                    " (not admitted)"
                 } else {
-                    ""
+                    " (executed)"
                 },
                 v.hostname
             );

@@ -15,6 +15,9 @@ pub(crate) struct Repository {
 }
 
 pub(crate) fn repository(cwd: &Path) -> Option<Repository> {
+    if let Some((admin, directory)) = super::explicit_bare_checkout(cwd) {
+        return Some(Repository { directory, admin });
+    }
     let cwd = cwd.canonicalize().ok()?;
     for directory in cwd.ancestors() {
         let dot = directory.join(".git");

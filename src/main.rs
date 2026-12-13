@@ -2581,6 +2581,10 @@ enum Cmd {
     /// (`arc guide contributions`) bind reuse identity and pass via `ARC_WITNESSES`
     /// and `ARC_CHANGE_SIZE`; target-branch `invariants` files pass via `ARC_INVARIANTS`.
     /// Declared timeout_seconds and effective execution_limit_ms are recorded apart.
+    /// On bare external work trees or repositories setting `status.showUntrackedFiles=no`,
+    /// worktree snapshots copy the real index privately and stage only tracked updates
+    /// (`git add -u`) without traversing or storing untracked files; executed runs are
+    /// labeled `(executed)` apart from `--attest` (`(attested)`).
     /// See `arc guide change-gates` for accounting boundaries.
     Verify {
         /// Change to act on. Omitted, it is inferred from the current branch,
@@ -3207,6 +3211,10 @@ enum Cmd {
     /// detached `arc slots warm --limit 1` when no slot's use lock is held,
     /// writing its output to warm.log in the pool root; it never blocks or
     /// fails the integration, and the output says what it started or why not.
+    /// On a bare repository, guarded integration accepts an explicit `GIT_DIR` +
+    /// `GIT_WORK_TREE` checkout whose `HEAD` holds the target branch cleanly;
+    /// without one, integration refuses and names that route alongside
+    /// `arc close --assert-integrated`.
     #[command(
         group(clap::ArgGroup::new("integration_json_mode").args(["dry_run", "provisional"]).multiple(true)),
         after_help = "Arc exits 11 when --shape ff-only encounters a diverged target; run arc rebase <change> --verify and check any review still owed. When --into selects a different destination, arc rebase cannot select it: run git rebase <destination> in the change checkout, then arc snapshot <change> --verify and obtain fresh review or debt. Arc exits 17 when a paired replica does not hold integration authority; the refusal names the holder or an offer in flight."

@@ -554,6 +554,7 @@ fn cleanliness(cwd: &Path, worktrees: &[PathBuf]) -> HashMap<PathBuf, bool> {
     const KEY: &str = "arc.listing-worktree";
     let worktrees: Vec<&PathBuf> = worktrees
         .iter()
+        .filter(|path| super::explicit_bare_checkout(path).is_none())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();

@@ -176,11 +176,15 @@ impl Source {
                 pinned_cwd,
                 &["diff", "--cached", "--binary", "HEAD", "--"],
             )?,
-            untracked: source_bytes_with_fd(
-                path,
-                pinned_cwd,
-                &["ls-files", "--others", "--exclude-standard", "-z"],
-            )?,
+            untracked: if is_tracked_only_source(path, pinned_cwd) {
+                Vec::new()
+            } else {
+                source_bytes_with_fd(
+                    path,
+                    pinned_cwd,
+                    &["ls-files", "--others", "--exclude-standard", "-z"],
+                )?
+            },
             index: index_entries_with_fd(path, pinned_cwd)?,
         })
     }
@@ -202,6 +206,20 @@ impl Source {
     }
 }
 
+fn is_tracked_only_source(path: &Path, pinned_cwd: Option<std::os::fd::RawFd>) -> bool {
+    if pinned_cwd.is_none() {
+        return gitio::tracked_only_worktree(path);
+    }
+    source_bytes_with_fd(
+        path,
+        pinned_cwd,
+        &["config", "--get", "status.showUntrackedFiles"],
+    )
+    .ok()
+    .and_then(|bytes| String::from_utf8(bytes).ok())
+    .is_some_and(|value| value.trim().eq_ignore_ascii_case("no"))
+}
+
 fn index_entries_with_fd(path: &Path, pinned_cwd: Option<std::os::fd::RawFd>) -> Result<Vec<u8>> {
     let mut entries = Vec::new();
     for flag in ["-v", "-f"] {
@@ -220,7 +238,11 @@ fn source_bytes_with_fd(
 ) -> Result<Vec<u8>> {
     use std::os::unix::process::CommandExt;
 
-    let mut command = gitio::git_command();
+    let mut command = if pinned_cwd.is_some() {
+        gitio::git_command()
+    } else {
+        gitio::git_command_for(path)
+    };
     command.args(args).env("GIT_OPTIONAL_LOCKS", "0");
     if let Some(fd) = pinned_cwd {
         command.env_remove("PWD");

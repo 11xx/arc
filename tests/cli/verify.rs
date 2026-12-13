@@ -10538,3 +10538,242 @@ fn advisory_overrun_end_to_end_and_refused_routes_leave_destination_unchanged() 
         .code(5);
     assert_eq!(hard_repo.head(&hard_repo.root), before_hard);
 }
+
+/// Claim: verification on a bare dotfiles repository with an external fake home
+/// work tree and on its linked/parallel checkouts never traverses or stores
+/// unrelated untracked sentinels, preserves the real index and unrelated
+/// staged/unstaged edits, isolates linked worktree administrative GIT_DIR from
+/// the common bare GIT_DIR, and explicitly distinguishes executed from attested
+/// verification proof.
+#[test]
+fn bare_dotfiles_worktree_verification_bounds_snapshots_and_distinguishes_proof() {
+    let fx = BareDotfilesFixture::new();
+
+    // 1. Opening an in-place change on the bare home work tree succeeds and
+    // exposes supported bare-repository integration routes before work begins.
+    let opened = stdout(
+        fx.arc_bare()
+            .args(["begin", "codex-colour", "--no-worktree"]),
+    );
+    assert!(
+        opened.contains("integration-route: bare repository")
+            && opened.contains("arc integrate")
+            && opened.contains("arc close")
+            && opened.contains("--assert-integrated"),
+        "begin must surface bare-repository integration routes:\n{opened}"
+    );
+    let change_id = opened_change_id(&opened);
+
+    fs::write(
+        fx.fake_home.join(".config/codex/config.toml"),
+        "theme = \"light\"\n",
+    )
+    .unwrap();
+    fx.git_bare(&["add", ".config/codex/config.toml"]);
+    fx.git_bare(&["commit", "-qm", "feat: switch codex theme"]);
+    stdout(fx.arc_bare().args(["snapshot", &change_id]));
+
+    // Stage an unrelated edit and a new file, plus an unrelated unstaged edit
+    // in fake home while both readable and 0o000 untracked sentinels sit beside them.
+    fs::write(fx.fake_home.join(".bashrc"), "export A=staged\n").unwrap();
+    fx.git_bare(&["add", ".bashrc"]);
+    fs::write(fx.fake_home.join(".bashrc"), "export A=unstaged\n").unwrap();
+    fs::write(fx.fake_home.join(".profile"), "export P=staged\n").unwrap();
+    fx.git_bare(&["add", ".profile"]);
+
+    let index_before = fs::read(fx.bare.join("index")).unwrap();
+    let executed_out = stdout(fx.arc_bare().args([
+        "verify",
+        &change_id,
+        "--command",
+        "test -f .config/codex/config.toml",
+    ]));
+    assert!(
+        executed_out.contains("verification: Pass (executed)"),
+        "executed verification must be explicitly labeled:\n{executed_out}"
+    );
+    assert_eq!(
+        index_before,
+        fs::read(fx.bare.join("index")).unwrap(),
+        "real bare index must be preserved byte-for-byte"
+    );
+    assert_eq!(
+        fx.git_bare(&["show", ":.bashrc"]),
+        "export A=staged",
+        "unrelated staged edit must stay intact"
+    );
+    assert_eq!(
+        fx.git_bare(&["show", ":.profile"]),
+        "export P=staged",
+        "unrelated staged addition must stay intact"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.fake_home.join(".bashrc")).unwrap(),
+        "export A=unstaged\n",
+        "unrelated unstaged edit must stay intact"
+    );
+    assert!(
+        !fx.has_object(&fx.sentinel_oid),
+        "untracked sentinel in fake home must never be stored in ODB"
+    );
+
+    // 2. Attested verification records explicit attested provenance distinct
+    // from executed verification in both text and JSON.
+    let head = fx.git_bare(&["rev-parse", "HEAD"]);
+    let attested_out = stdout(fx.arc_bare().args([
+        "verify",
+        &change_id,
+        "--command",
+        "test -f .config/codex/config.toml",
+        "--attest",
+        "--result",
+        "pass",
+        "--tested-revision",
+        &head,
+        "--execution-host",
+        "workstation",
+        "--runner",
+        "manual-probe",
+    ]));
+    assert!(
+        attested_out.contains("verification: Pass (attested)"),
+        "attested verification must be explicitly labeled:\n{attested_out}"
+    );
+    let shown_text = stdout(fx.arc_bare().args(["show", &change_id]));
+    assert!(
+        shown_text.contains("→ Pass (executed)") && shown_text.contains("→ Pass (attested)"),
+        "arc show must distinguish executed from attested proof:\n{shown_text}"
+    );
+    let shown = json_stdout(fx.arc_bare().args(["show", &change_id, "--json"]));
+    let verifications = shown["verifications"].as_array().unwrap();
+    assert_eq!(verifications.len(), 2, "{shown}");
+    assert_eq!(verifications[0]["attested"], false);
+    assert!(verifications[0]["tested_tree"].is_string());
+    assert_eq!(verifications[0]["worktree_dirty"], true);
+    assert_eq!(verifications[0]["worktree_dirty_tracked"], true);
+    assert_eq!(verifications[0]["worktree_dirty_untracked"], false);
+    assert!(verifications[0]["duration_ms"].is_u64());
+    assert_eq!(verifications[1]["attested"], true);
+    assert!(verifications[1]["tested_tree"].is_null());
+    assert!(verifications[1]["worktree_dirty"].is_null());
+    assert!(verifications[1]["duration_ms"].is_null());
+    assert_eq!(verifications[1]["runner"], "manual-probe");
+
+    // Raw ledger events carry exit_code=0 for executed vs null for attested.
+    let events_out = stdout(fx.arc_bare().args([
+        "events",
+        "--change",
+        &change_id,
+        "--type",
+        "verification-recorded",
+    ]));
+    let verify_events: Vec<serde_json::Value> = events_out
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(verify_events.len(), 2, "{verify_events:?}");
+    assert!(!verify_events[0]["attested"].as_bool().unwrap_or(false));
+    assert_eq!(verify_events[0]["exit_code"], 0);
+    assert_eq!(verify_events[1]["attested"], true);
+    assert!(verify_events[1]["exit_code"].is_null());
+
+    // 3. Linked worktree created inside fake-home uses its own administrative
+    // GIT_DIR and index, and parallel verification exercises worktree_tree_at_fd
+    // without importing untracked sentinels into the ODB.
+    fx.git_bare(&["reset", "--hard", "HEAD"]);
+    let _ = fs::remove_file(fx.fake_home.join(".profile"));
+    fx.git_bare(&["checkout", "arch-linux"]);
+
+    // Declare two gates so `--all --parallel` exercises `worktree_tree_at_fd`.
+    fs::create_dir_all(fx.fake_home.join(".arc")).unwrap();
+    fs::write(
+        fx.fake_home.join(".arc/gates.toml"),
+        "[gates.alpha]\ncommand = 'printf PARALLEL-SENTINEL-ALPHA > alpha-untracked.txt'\n\
+         [gates.beta]\ncommand = 'test -f .config/codex/config.toml'\n",
+    )
+    .unwrap();
+    fx.git_bare(&["add", ".arc/gates.toml"]);
+    fx.git_bare(&["commit", "-qm", "chore: declare dotfiles gates"]);
+
+    // Leave an unrelated staged edit in bare.git/index to verify linked worktree
+    // administrative GIT_DIR isolation.
+    fs::write(fx.fake_home.join(".bashrc"), "export A=bare-staged\n").unwrap();
+    fx.git_bare(&["add", ".bashrc"]);
+
+    let linked_wt = fx.fake_home.join(".worktrees/dotfiles-linked");
+    let linked_open = stdout(fx.arc_bare().args([
+        "begin",
+        "linked-parallel",
+        "--worktree",
+        linked_wt.to_str().unwrap(),
+    ]));
+    let linked_id = opened_change_id(&linked_open);
+    fs::write(
+        linked_wt.join(".config/codex/config.toml"),
+        "theme = \"solarized\"\n",
+    )
+    .unwrap();
+    git(&linked_wt, &["add", ".config/codex/config.toml"]);
+    git(&linked_wt, &["commit", "-qm", "feat: solarized theme"]);
+    stdout(fx.arc_in(&linked_wt).args(["snapshot", &linked_id]));
+
+    // Untracked sentinel inside the linked worktree must not block --parallel
+    // or enter the object database when status.showUntrackedFiles=no.
+    fs::write(
+        linked_wt.join("linked-sentinel.txt"),
+        "LINKED-SENTINEL-CLI-PAYLOAD\n",
+    )
+    .unwrap();
+    let linked_sentinel_oid = git_out(
+        &fx.fake_home,
+        &[
+            "--git-dir",
+            fx.bare.to_str().unwrap(),
+            "hash-object",
+            linked_wt.join("linked-sentinel.txt").to_str().unwrap(),
+        ],
+    );
+    let alpha_sentinel_oid = {
+        let tmp_file = fx.fake_home.join("sentinel/alpha-expected.txt");
+        fs::write(&tmp_file, "PARALLEL-SENTINEL-ALPHA").unwrap();
+        let oid = git_out(
+            &fx.fake_home,
+            &[
+                "--git-dir",
+                fx.bare.to_str().unwrap(),
+                "hash-object",
+                tmp_file.to_str().unwrap(),
+            ],
+        );
+        let _ = fs::remove_file(tmp_file);
+        oid
+    };
+
+    let parallel_out =
+        stdout(
+            fx.arc_in(&linked_wt)
+                .args(["verify", &linked_id, "--all", "--parallel"]),
+        );
+    assert!(
+        parallel_out.contains("verification: Pass (executed)"),
+        "parallel verification in bare repo linked worktree must succeed:\n{parallel_out}"
+    );
+    assert!(
+        !fx.has_object(&linked_sentinel_oid),
+        "linked worktree untracked sentinel must never enter ODB"
+    );
+    assert!(
+        !fx.has_object(&alpha_sentinel_oid),
+        "parallel scratch untracked file must never enter ODB via worktree_tree_at_fd"
+    );
+    assert!(
+        !fx.has_object(&fx.sentinel_oid),
+        "fake-home sentinel must never enter ODB"
+    );
+    assert_eq!(
+        fx.git_bare(&["show", ":.bashrc"]),
+        "export A=bare-staged",
+        "bare repository index must remain untouched by linked worktree operations"
+    );
+}

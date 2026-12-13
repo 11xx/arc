@@ -275,7 +275,11 @@ pub fn begin(
             && !no_worktree
             && style.checkout() == crate::style::Checkout::Worktree)
     {
-        crate::warm_worktree::slot_declaration(&gitio::toplevel(&ctx.cwd)?, slot)?
+        match gitio::toplevel(&ctx.cwd) {
+            Ok(top) => crate::warm_worktree::slot_declaration(&top, slot)?,
+            Err(_) if !slot && gitio::is_bare_common_repo(&ctx.cwd) => None,
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
@@ -573,7 +577,7 @@ pub fn begin(
             slug: slug.to_string(),
             title,
             profile: profile.to_string(),
-            target_branch,
+            target_branch: target_branch.clone(),
             branch: branch_name.clone(),
             base: base_rev.clone(),
             worktree: worktree_path.clone(),
@@ -753,6 +757,17 @@ pub fn begin(
     println!("branch: {branch_name}");
     if let Some(wt) = worktree_path {
         println!("worktree: {wt}");
+    }
+    if gitio::is_bare_common_repo(&ctx.cwd) {
+        let common = gitio::common_dir(&ctx.cwd)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "<bare-git-dir>".to_string());
+        let work_tree = gitio::explicit_bare_checkout(&ctx.cwd)
+            .map(|(_, tree)| tree.display().to_string())
+            .unwrap_or_else(|| "<work-tree>".to_string());
+        println!(
+            "integration-route: bare repository — use `GIT_DIR={common} GIT_WORK_TREE={work_tree} arc integrate {change_id}` (when {target_branch} is HEAD with no tracked edits), or integrate manually and run `arc close {change_id} --assert-integrated <commit> --target-before {target_head}`"
+        );
     }
     if let Some(scaffold) = &inherited_contract.brief_scaffold {
         println!("brief-scaffold: {scaffold}");
@@ -2258,8 +2273,12 @@ fn default_worktree_path(cwd: &Path, slug: &str) -> Result<PathBuf> {
 /// `<repo>-<name>`, so a scratch tree lands beside the change's own rather
 /// than somewhere only whoever made it knows to look.
 pub(crate) fn worktree_path_for(cwd: &Path, name: &str) -> Result<PathBuf> {
-    let toplevel = gitio::toplevel(cwd)?;
-    let repo_name = toplevel
+    let base_dir = match gitio::toplevel(cwd) {
+        Ok(top) => top,
+        Err(_) if gitio::is_bare_common_repo(cwd) => gitio::common_dir(cwd)?,
+        Err(error) => return Err(error),
+    };
+    let repo_name = base_dir
         .file_name()
         .context("cannot determine repository name")?
         .to_string_lossy()

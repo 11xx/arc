@@ -1462,3 +1462,166 @@ pub(crate) fn write_t3_delegate_fixture(
     );
     db
 }
+
+/// Synthetic bare dotfiles repository whose external work tree is a fake home
+/// directory containing sparse tracked paths, a readable untracked sentinel,
+/// and an unreadable `0o000` sentinel directory.
+pub(crate) struct BareDotfilesFixture {
+    pub(crate) repo: Repo,
+    pub(crate) bare: PathBuf,
+    pub(crate) fake_home: PathBuf,
+    pub(crate) locked_dir: PathBuf,
+    pub(crate) sentinel_oid: String,
+}
+
+impl Drop for BareDotfilesFixture {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.locked_dir, fs::Permissions::from_mode(0o700));
+    }
+}
+
+impl BareDotfilesFixture {
+    pub(crate) fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = Repo::new();
+        let fake_home = repo.home.clone();
+        let bare = fake_home.join(".dotfiles.git");
+        let locked_dir = fake_home.join("sentinel-locked");
+        fs::create_dir_all(fake_home.join(".config/codex")).unwrap();
+        fs::create_dir_all(fake_home.join(".config/unrelated")).unwrap();
+        fs::create_dir_all(fake_home.join("sentinel")).unwrap();
+        fs::create_dir_all(&locked_dir).unwrap();
+
+        let bare_str = bare.to_str().unwrap();
+        let home_str = fake_home.to_str().unwrap();
+        git(&fake_home, &["init", "--bare", "-q", bare_str]);
+        git(
+            &fake_home,
+            &[
+                "--git-dir",
+                bare_str,
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/arch-linux",
+            ],
+        );
+        git(
+            &fake_home,
+            &["--git-dir", bare_str, "config", "user.name", "Tester"],
+        );
+        git(
+            &fake_home,
+            &[
+                "--git-dir",
+                bare_str,
+                "config",
+                "user.email",
+                "tester@fixture.dev",
+            ],
+        );
+        git(
+            &fake_home,
+            &[
+                "--git-dir",
+                bare_str,
+                "config",
+                "status.showUntrackedFiles",
+                "no",
+            ],
+        );
+
+        fs::write(
+            fake_home.join(".config/codex/config.toml"),
+            "theme = \"dark\"\n",
+        )
+        .unwrap();
+        fs::write(fake_home.join(".bashrc"), "export A=base\n").unwrap();
+        fs::write(
+            fake_home.join(".config/unrelated/other.txt"),
+            "untracked sibling\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join("sentinel/secret.txt"),
+            "SENTINEL-SECRET-CLI-PAYLOAD\n",
+        )
+        .unwrap();
+        fs::write(locked_dir.join("nope.txt"), "LOCKED-CLI-PAYLOAD\n").unwrap();
+
+        git(
+            &fake_home,
+            &[
+                "--git-dir",
+                bare_str,
+                "--work-tree",
+                home_str,
+                "add",
+                ".config/codex/config.toml",
+                ".bashrc",
+            ],
+        );
+        git(
+            &fake_home,
+            &[
+                "--git-dir",
+                bare_str,
+                "--work-tree",
+                home_str,
+                "commit",
+                "-qm",
+                "init dotfiles",
+            ],
+        );
+        let sentinel_oid = git_out(
+            &fake_home,
+            &[
+                "--git-dir",
+                bare_str,
+                "hash-object",
+                fake_home.join("sentinel/secret.txt").to_str().unwrap(),
+            ],
+        );
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        Self {
+            repo,
+            bare,
+            fake_home,
+            locked_dir,
+            sentinel_oid,
+        }
+    }
+
+    pub(crate) fn arc_bare(&self) -> AssertCommand {
+        let mut cmd = self.repo.arc(&self.fake_home);
+        cmd.env("GIT_DIR", &self.bare)
+            .env("GIT_WORK_TREE", &self.fake_home);
+        cmd
+    }
+
+    pub(crate) fn arc_in(&self, cwd: &Path) -> AssertCommand {
+        self.repo.arc(cwd)
+    }
+
+    pub(crate) fn git_bare(&self, args: &[&str]) -> String {
+        let bare_str = self.bare.to_str().unwrap();
+        let home_str = self.fake_home.to_str().unwrap();
+        let mut full = vec!["--git-dir", bare_str, "--work-tree", home_str];
+        full.extend_from_slice(args);
+        git_out(&self.fake_home, &full)
+    }
+
+    pub(crate) fn has_object(&self, oid: &str) -> bool {
+        let mut cmd = Command::new("git");
+        cmd.args([
+            "--git-dir",
+            self.bare.to_str().unwrap(),
+            "cat-file",
+            "-e",
+            oid,
+        ]);
+        cmd.output().unwrap().status.success()
+    }
+}

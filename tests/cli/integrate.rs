@@ -5955,3 +5955,159 @@ fn target_move_names_passed_branch_head_and_prospective_merged_tree() {
         "{show_after}"
     );
 }
+
+/// Claim: on a bare dotfiles repository, integration without an explicit bare
+/// work tree refuses cleanly and names both the explicit `GIT_DIR` +
+/// `GIT_WORK_TREE` route and `arc close --assert-integrated`; guarded
+/// integration with `GIT_DIR` + `GIT_WORK_TREE` refuses tracked modifications
+/// and untracked write collisions, succeeds cleanly beside unrelated readable
+/// and `0o000` untracked sentinels, cleans up the linked worktree via its own
+/// administrative `GIT_DIR`, and leaves sentinels untouched and absent from the
+/// object database; the manual fast-forward + `close --assert-integrated` route
+/// also works cleanly.
+#[test]
+fn bare_dotfiles_guarded_integration_and_assert_integrated_route() {
+    let fx = BareDotfilesFixture::new();
+    let initial_target = fx.git_bare(&["rev-parse", "arch-linux"]);
+
+    let wt = fx.fake_home.join(".worktrees/dotfiles-theme");
+    let opened = stdout(fx.arc_bare().args([
+        "begin",
+        "dotfiles-theme",
+        "--worktree",
+        wt.to_str().unwrap(),
+    ]));
+    assert!(
+        opened.contains("integration-route: bare repository"),
+        "{opened}"
+    );
+    let change_id = opened_change_id(&opened);
+
+    fs::write(wt.join(".config/codex/config.toml"), "theme = \"light\"\n").unwrap();
+    git(&wt, &["add", ".config/codex/config.toml"]);
+    git(&wt, &["commit", "-qm", "feat: switch codex theme"]);
+    let approved_head = git_out(&wt, &["rev-parse", "HEAD"]);
+    stdout(fx.arc_in(&wt).args(["snapshot", &change_id]));
+    stdout(
+        fx.arc_in(&wt)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+
+    // 1. Without GIT_WORK_TREE, integrate refuses and names both supported routes.
+    fx.arc_in(&wt)
+        .args(["integrate", &change_id, "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(
+            predicates::str::contains("bare repository")
+                .and(predicates::str::contains("GIT_WORK_TREE="))
+                .and(predicates::str::contains("--assert-integrated")),
+        );
+    assert_eq!(fx.git_bare(&["rev-parse", "arch-linux"]), initial_target);
+
+    // 2. With GIT_DIR + GIT_WORK_TREE while fake-home carries unrelated tracked
+    // edits, guarded integrate refuses before mutating any ref or file.
+    fs::write(fx.fake_home.join(".bashrc"), "export A=local-edit\n").unwrap();
+    fx.arc_bare()
+        .args(["integrate", &change_id])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("tracked modifications"));
+    assert_eq!(fx.git_bare(&["rev-parse", "arch-linux"]), initial_target);
+    assert_eq!(
+        fs::read_to_string(fx.fake_home.join(".bashrc")).unwrap(),
+        "export A=local-edit\n"
+    );
+    fx.git_bare(&["checkout", "HEAD", "--", ".bashrc"]);
+
+    // 3. Guarded integrate --dry-run and integrate --cleanup succeed beside
+    // readable and 0o000 sentinels, updating fake-home and removing the linked worktree.
+    let dry_run = stdout(fx.arc_bare().args(["integrate", &change_id, "--dry-run"]));
+    assert!(
+        dry_run.contains("dry-run: would integrate") && dry_run.contains("into arch-linux"),
+        "{dry_run}"
+    );
+    let landed = stdout(fx.arc_bare().args(["integrate", &change_id, "--cleanup"]));
+    assert!(
+        landed.contains(&format!("integrated: {approved_head}"))
+            && landed.contains("removed worktree"),
+        "{landed}"
+    );
+    assert!(!wt.exists(), "linked worktree should be removed by cleanup");
+    assert_eq!(fx.git_bare(&["rev-parse", "arch-linux"]), approved_head);
+    assert_eq!(
+        fs::read_to_string(fx.fake_home.join(".config/codex/config.toml")).unwrap(),
+        "theme = \"light\"\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.fake_home.join("sentinel/secret.txt")).unwrap(),
+        "SENTINEL-SECRET-CLI-PAYLOAD\n"
+    );
+    assert!(
+        !fx.has_object(&fx.sentinel_oid),
+        "guarded integration must never store fake-home sentinel in ODB"
+    );
+
+    // 4. Write-collision guard still refuses overwriting an untracked file in fake-home.
+    let wt_collide = fx.fake_home.join(".worktrees/dotfiles-collide");
+    let collide_id = opened_change_id(&stdout(fx.arc_bare().args([
+        "begin",
+        "dotfiles-collide",
+        "--worktree",
+        wt_collide.to_str().unwrap(),
+    ])));
+    fs::write(wt_collide.join("collide.conf"), "from-change\n").unwrap();
+    git(&wt_collide, &["add", "collide.conf"]);
+    git(&wt_collide, &["commit", "-qm", "feat: add collide.conf"]);
+    stdout(fx.arc_in(&wt_collide).args(["snapshot", &collide_id]));
+    stdout(
+        fx.arc_in(&wt_collide)
+            .args(["review", &collide_id, "--verdict", "approved"]),
+    );
+    fs::write(fx.fake_home.join("collide.conf"), "local-untracked\n").unwrap();
+    fx.arc_bare()
+        .args(["integrate", &collide_id])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "untracked or ignored: collide.conf",
+        ));
+    assert_eq!(
+        fs::read_to_string(fx.fake_home.join("collide.conf")).unwrap(),
+        "local-untracked\n"
+    );
+    assert_eq!(fx.git_bare(&["rev-parse", "arch-linux"]), approved_head);
+
+    // 5. Supported manual fast-forward + `arc close --assert-integrated` route.
+    let wt_manual = fx.fake_home.join(".worktrees/dotfiles-manual");
+    let manual_id = opened_change_id(&stdout(fx.arc_bare().args([
+        "begin",
+        "dotfiles-manual",
+        "--worktree",
+        wt_manual.to_str().unwrap(),
+    ])));
+    fs::write(wt_manual.join(".bashrc"), "export A=manual\n").unwrap();
+    git(&wt_manual, &["add", ".bashrc"]);
+    git(&wt_manual, &["commit", "-qm", "feat: manual bashrc update"]);
+    let manual_head = git_out(&wt_manual, &["rev-parse", "HEAD"]);
+    stdout(fx.arc_in(&wt_manual).args(["snapshot", &manual_id]));
+    fx.git_bare(&["merge", "--ff-only", &manual_head]);
+    stdout(fx.arc_in(&wt_manual).args([
+        "close",
+        &manual_id,
+        "--assert-integrated",
+        &manual_head,
+        "--target-before",
+        &approved_head,
+    ]));
+    let closed = json_stdout(fx.arc_in(&wt_manual).args(["status", &manual_id, "--json"]));
+    assert_eq!(closed["state"], "closed", "{closed}");
+    assert_eq!(
+        closed["closure"]["integrated_commit"], manual_head,
+        "{closed}"
+    );
+    assert_eq!(
+        closed["closure"]["target_before"], approved_head,
+        "{closed}"
+    );
+}

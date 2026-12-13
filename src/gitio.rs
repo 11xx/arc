@@ -51,6 +51,68 @@ pub fn with_deadline<T>(deadline: Option<Instant>, f: impl FnOnce() -> Result<T>
 /// this rather than one per call site.
 static PROCESSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// An explicit bare-repository checkout bound once from the invoking
+/// `GIT_DIR` + `GIT_WORK_TREE` pair when the worktree holds no `.git` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExplicitBareCheckout {
+    git_dir: PathBuf,
+    work_tree: PathBuf,
+}
+
+static EXPLICIT_BARE_CHECKOUT: std::sync::OnceLock<
+    std::sync::RwLock<Option<ExplicitBareCheckout>>,
+> = std::sync::OnceLock::new();
+
+fn explicit_bare_slot() -> &'static std::sync::RwLock<Option<ExplicitBareCheckout>> {
+    EXPLICIT_BARE_CHECKOUT.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+fn set_explicit_bare_checkout(binding: Option<ExplicitBareCheckout>) {
+    *explicit_bare_slot()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = binding;
+}
+
+fn registered_explicit_bare_checkout() -> Option<ExplicitBareCheckout> {
+    explicit_bare_slot()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// If `cwd` is inside the invoking bare repository's explicit external work
+/// tree (and not inside its Git directory or any nested repository or linked
+/// worktree with its own `.git` entry), return `(git_dir, work_tree)`.
+pub(crate) fn explicit_bare_checkout(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+    let binding = registered_explicit_bare_checkout()?;
+    let resolved = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    if !resolved.starts_with(&binding.work_tree) || resolved.starts_with(&binding.git_dir) {
+        return None;
+    }
+    for ancestor in resolved.ancestors() {
+        if fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+            return None;
+        }
+        if ancestor == binding.work_tree {
+            break;
+        }
+    }
+    Some((binding.git_dir, binding.work_tree))
+}
+
+/// Build a Git command scoped to `cwd`, restoring the invoking bare checkout's
+/// `GIT_DIR` and `GIT_WORK_TREE` only when `cwd` belongs to that external work
+/// tree rather than a linked worktree or another repository.
+pub fn git_command_for(cwd: &Path) -> Command {
+    let mut command = git_command();
+    if let Some((git_dir, work_tree)) = explicit_bare_checkout(cwd) {
+        command
+            .env("GIT_DIR", git_dir)
+            .env("GIT_WORK_TREE", work_tree);
+    }
+    command
+}
+
 /// How many Git commands this process has built.
 pub fn processes() -> usize {
     PROCESSES.load(std::sync::atomic::Ordering::Relaxed)
@@ -140,15 +202,48 @@ pub fn invocation_directory(cwd: &Path) -> Result<PathBuf> {
         .then(|| admin.parent().map(Path::to_path_buf))
         .flatten();
     for candidate in explicit
-        .into_iter()
+        .iter()
+        .cloned()
         .chain(std::iter::once(cwd.to_path_buf()))
         .chain(linked)
         .chain(conventional)
-        .chain(std::iter::once(admin.clone()))
     {
         if worktree_admin_dir(&candidate).is_ok_and(|actual| actual == admin) {
             return Ok(candidate);
         }
+    }
+    if let Some(work_tree_path) = explicit.filter(|path| path.is_dir()) {
+        if worktree_admin_dir(&admin).is_ok_and(|actual| actual == admin) {
+            let canonical_work_tree = fs::canonicalize(&work_tree_path)?;
+            if canonical_work_tree != admin && !canonical_work_tree.starts_with(&admin) {
+                let top_out = git_command()
+                    .arg("--git-dir")
+                    .arg(&admin)
+                    .arg("--work-tree")
+                    .arg(&canonical_work_tree)
+                    .current_dir(&canonical_work_tree)
+                    .args(["rev-parse", "--show-toplevel"])
+                    .counted_output()?;
+                if top_out.status.success() {
+                    let top = fs::canonicalize(String::from_utf8(top_out.stdout)?.trim_end())?;
+                    if top == canonical_work_tree {
+                        set_explicit_bare_checkout(Some(ExplicitBareCheckout {
+                            git_dir: admin.clone(),
+                            work_tree: canonical_work_tree.clone(),
+                        }));
+                        if let Ok(canonical_cwd) = fs::canonicalize(cwd) {
+                            if explicit_bare_checkout(&canonical_cwd).is_some() {
+                                return Ok(canonical_cwd);
+                            }
+                        }
+                        return Ok(canonical_work_tree);
+                    }
+                }
+            }
+        }
+    }
+    if worktree_admin_dir(&admin).is_ok_and(|actual| actual == admin) {
+        return Ok(admin);
     }
     bail!(
         "the invoking Git directory {} has no discoverable checkout; run arc from its work tree",
@@ -158,7 +253,7 @@ pub fn invocation_directory(cwd: &Path) -> Result<PathBuf> {
 
 #[track_caller]
 pub fn git(cwd: &Path, args: &[&str]) -> Result<String> {
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command.args(args).current_dir(cwd);
     let out = command_output(&mut command)
         .with_context(|| format!("failed to run git in {}", cwd.display()))?;
@@ -177,7 +272,7 @@ pub fn git(cwd: &Path, args: &[&str]) -> Result<String> {
 /// Forwarding preserves Git's diff rendering while keeping command output
 /// visible to callers that capture Arc itself, including the CLI test harness.
 pub fn git_inherit(cwd: &Path, args: &[String]) -> Result<()> {
-    let output = git_command()
+    let output = git_command_for(cwd)
         .args(args)
         .current_dir(cwd)
         .counted_output()
@@ -345,7 +440,7 @@ pub fn common_dir(cwd: &Path) -> Result<PathBuf> {
     }
     let absolute = answers::text(cwd, &["common_dir"], true, || {
         let output = command_output(
-            git_command()
+            git_command_for(cwd)
                 .args(["rev-parse", "--git-common-dir"])
                 .env("LC_ALL", "C")
                 .current_dir(cwd),
@@ -529,7 +624,7 @@ pub fn head(cwd: &Path) -> Result<String> {
 }
 
 pub fn latest_tag(cwd: &Path) -> Result<Option<String>> {
-    let output = git_command()
+    let output = git_command_for(cwd)
         .args(["describe", "--tags", "--abbrev=0"])
         .current_dir(cwd)
         .counted_output()
@@ -552,7 +647,7 @@ pub fn head_if_present(cwd: &Path) -> Result<Option<String>> {
         }
         // Unborn and dangling HEAD both report `missing` from `cat-file`, so
         // fall back to `rev-parse --verify -q HEAD` to preserve dangling OIDs.
-        let out = git_command()
+        let out = git_command_for(cwd)
             .args(["rev-parse", "--verify", "-q", "HEAD"])
             .current_dir(cwd)
             .counted_output()
@@ -723,7 +818,7 @@ pub fn fresh_branch_head(cwd: &Path, branch: &str) -> Result<String> {
 
 pub fn current_branch(cwd: &Path) -> Result<Option<String>> {
     answers::optional_text(cwd, &["current_branch"], false, || {
-        let out = git_command()
+        let out = git_command_for(cwd)
             .args(["symbolic-ref", "-q", "HEAD"])
             .current_dir(cwd)
             .counted_output()?;
@@ -824,7 +919,7 @@ pub fn merge_outcome(cwd: &Path, target_rev: &str, head_rev: &str) -> Result<Mer
     }
     let scratch = preview::directory();
     let cwd = scratch.as_deref().unwrap_or(cwd);
-    let out = git_command()
+    let out = git_command_for(cwd)
         .args([
             "merge-tree",
             "--write-tree",
@@ -937,7 +1032,15 @@ pub fn write_overlap(checkout: &Path, writes: &WriteSet) -> Result<Vec<String>> 
         // loss of ignored bytes otherwise.
         if !git(
             checkout,
-            &["status", "--porcelain", "-z", "--ignored", "--", path],
+            &[
+                "status",
+                "--porcelain",
+                "-z",
+                "--untracked-files=normal",
+                "--ignored",
+                "--",
+                path,
+            ],
         )?
         .is_empty()
         {
@@ -960,8 +1063,13 @@ pub fn write_overlap(checkout: &Path, writes: &WriteSet) -> Result<Vec<String>> 
 
 /// Untracked and ignored paths a checkout holds, as Git reports them. Ignored
 /// directories are collapsed to their top entry, which is what a report can
-/// name without walking a tree Git already walked.
+/// name without walking a tree Git already walked. Tracked-only worktrees
+/// (such as bare dotfiles checkouts or repositories configuring
+/// `status.showUntrackedFiles=no`) skip enumerating unrelated untracked trees.
 pub fn untracked_and_ignored(checkout: &Path) -> Result<Vec<String>> {
+    if tracked_only_worktree(checkout) {
+        return Ok(Vec::new());
+    }
     let out = git(checkout, &["status", "--porcelain", "-z", "--ignored"])?;
     let mut paths = Vec::new();
     for entry in out.split('\0') {
@@ -1023,7 +1131,7 @@ pub fn commit_tree_committed_by(
     message: &str,
     committer: &str,
 ) -> Result<String> {
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command
         .args(["commit-tree", tree, "-p", parent, "-m", message])
         .current_dir(cwd)
@@ -1381,7 +1489,7 @@ fn parse_commit_object(raw: &[u8]) -> Result<RawCommit> {
 /// Git accepts multiple boolean spellings (`true`, `yes`, `on`, `1`, etc.),
 /// so Git itself resolves the value. Unset resolves to `false`.
 pub fn commit_gpgsign(cwd: &Path) -> Result<bool> {
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command
         .args(["config", "--get", "--type=bool", "commit.gpgsign"])
         .current_dir(cwd);
@@ -1442,7 +1550,7 @@ pub fn commit_tree_as(
             None => "-S".into(),
         });
     }
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command
         .args(&args)
         .current_dir(cwd)
@@ -1674,7 +1782,7 @@ fn hash_object(cwd: &Path, kind: &str, object: &[u8]) -> Result<String> {
 #[track_caller]
 fn git_piped(cwd: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command.current_dir(cwd);
     piped_output_with(command, "git", &owned, input)
 }
@@ -1693,7 +1801,7 @@ pub fn set_note(cwd: &Path, name: &str, commit: &str, text: &str) -> Result<()> 
 /// The note `commit` holds under `refs/notes/<name>`, if any.
 pub fn read_note(cwd: &Path, name: &str, commit: &str) -> Result<Option<String>> {
     let notes = format!("--ref={name}");
-    let output = git_command()
+    let output = git_command_for(cwd)
         .args(["notes", &notes, "show", commit])
         .current_dir(cwd)
         .counted_output()
@@ -1754,7 +1862,7 @@ fn openpgp_sign(cwd: &Path, payload: &[u8], key: Option<&str>) -> Result<Vec<u8>
 
 /// One Git configuration value, or nothing where it is unset.
 fn config_value(cwd: &Path, key: &str) -> Result<Option<String>> {
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command.args(["config", "--get", key]).current_dir(cwd);
     let out = command_output(&mut command)
         .with_context(|| format!("failed to read git config in {}", cwd.display()))?;
@@ -1769,7 +1877,7 @@ fn config_value(cwd: &Path, key: &str) -> Result<Option<String>> {
 /// `(key, value)`. Nothing matching, or a configuration Git cannot read, is
 /// no entries.
 fn config_entries(cwd: &Path, key_pattern: &str) -> Result<Vec<(String, String)>> {
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command
         .args(["config", "-z", "--get-regexp", key_pattern])
         .current_dir(cwd);
@@ -1972,7 +2080,7 @@ fn is_cwd_sensitive_path_bytes(path: &[u8]) -> bool {
 }
 
 fn file_at_uncached(cwd: &Path, object: &str) -> Result<Option<String>> {
-    let out = git_command()
+    let out = git_command_for(cwd)
         .args(["rev-parse", "--verify", "-q", object])
         .current_dir(cwd)
         .counted_output()
@@ -2080,7 +2188,7 @@ pub fn blob_bytes(cwd: &Path, blob: &str) -> Result<Vec<u8>> {
 /// Git's raw output, for the callers that read objects rather than text.
 #[track_caller]
 pub(crate) fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command.args(args).current_dir(cwd);
     let out = command_output(&mut command)
         .with_context(|| format!("failed to run git in {}", cwd.display()))?;
@@ -2267,10 +2375,37 @@ pub fn commit_tree(cwd: &Path, rev: &str) -> Result<String> {
     })
 }
 
+/// Whether `cwd` snapshots and checks tracked content only, without traversing
+/// or staging untracked trees.
+///
+/// Applies when the repository explicitly hides untracked files
+/// (`status.showUntrackedFiles = no`), when `cwd` is bound to a bare repository
+/// through an explicit external `GIT_WORK_TREE`, or when the checkout root has
+/// no colocated `.git` entry (external work tree such as a dotfiles home).
+pub fn tracked_only_worktree(cwd: &Path) -> bool {
+    if explicit_bare_checkout(cwd).is_some() {
+        return true;
+    }
+    if toplevel(cwd).is_ok_and(|top| fs::symlink_metadata(top.join(".git")).is_err()) {
+        return true;
+    }
+    config_value(cwd, "status.showUntrackedFiles")
+        .ok()
+        .flatten()
+        .is_some_and(|value| value.eq_ignore_ascii_case("no"))
+}
+
 /// The tree a checkout would have to reproduce to match this worktree:
 /// tracked content with its staged and unstaged edits, plus files Git is not
-/// yet tracking. Ignored files and the contents of submodules are outside it,
-/// exactly as they are outside a commit.
+/// yet tracking when untracked files are in scope. Ignored files and the
+/// contents of submodules are outside it, exactly as they are outside a commit.
+///
+/// On a tracked-only worktree (a bare repository's external work tree or a
+/// repository with `status.showUntrackedFiles = no`), the scratch index is
+/// seeded from a private copy of the worktree's real index (or `HEAD` when no
+/// index file exists yet) and updated with `git add -u` so untracked trees are
+/// never traversed or imported into the object database while staged additions,
+/// tracked edits, and the real index remain intact.
 ///
 /// Evidence recorded against a commit describes a tree no checkout of that
 /// commit reproduces whenever the worktree was dirty, which is the ordinary
@@ -2281,17 +2416,19 @@ pub fn worktree_tree(cwd: &Path) -> Result<String> {
     // Inside the Git directory rather than the system temp dir: the index has
     // to be on the same filesystem as the object store it feeds, and this one
     // is already private to the repository.
-    let index_path = worktree_admin_dir(cwd)?.join(format!(
+    let admin = worktree_admin_dir(cwd)?;
+    let index_path = admin.join(format!(
         "arc-scratch-index.{}",
         crate::ids::new_identifier()
     ));
     let index = index_path.display().to_string();
+    let tracked_only = tracked_only_worktree(cwd);
 
-    // From the top of the worktree, so `add -A` means the whole worktree
-    // rather than the subtree a caller happened to run from.
+    // From the top of the worktree, so `add -A` / `add -u` means the whole
+    // worktree rather than the subtree a caller happened to run from.
     let top = toplevel(cwd)?;
     let run = |args: &[&str]| -> Result<String> {
-        let output = git_command()
+        let output = git_command_for(&top)
             .args(args)
             .current_dir(&top)
             .env("GIT_INDEX_FILE", &index)
@@ -2307,10 +2444,21 @@ pub fn worktree_tree(cwd: &Path) -> Result<String> {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     };
     let result = (|| {
-        // An unborn HEAD has no tree to read; the add below still captures
-        // everything present.
-        let _ = run(&["read-tree", "HEAD"]);
-        run(&["add", "-A"])?;
+        if tracked_only {
+            let real_index = admin.join("index");
+            if real_index.is_file() {
+                fs::copy(&real_index, &index_path)
+                    .with_context(|| format!("cannot copy index {}", real_index.display()))?;
+            } else {
+                let _ = run(&["read-tree", "HEAD"]);
+            }
+            run(&["add", "-u"])?;
+        } else {
+            // An unborn HEAD has no tree to read; the add below still captures
+            // everything present.
+            let _ = run(&["read-tree", "HEAD"]);
+            run(&["add", "-A"])?;
+        }
         run(&["write-tree"])
     })();
     let _ = std::fs::remove_file(&index_path);
@@ -2319,10 +2467,25 @@ pub fn worktree_tree(cwd: &Path) -> Result<String> {
 
 pub fn is_clean(cwd: &Path) -> Result<bool> {
     preview::guard_checkout(cwd)?;
+    if tracked_only_worktree(cwd) {
+        return Ok(git(cwd, &["status", "--porcelain", "--untracked-files=no"])?.is_empty());
+    }
     if let Some(clean) = listing::is_clean(cwd) {
         return Ok(clean);
     }
     Ok(git(cwd, &["status", "--porcelain"])?.is_empty())
+}
+
+/// Whether `cwd` is clean for verification reuse and delta-selection checks,
+/// avoiding untracked traversal on tracked-only worktrees.
+pub fn is_clean_for_verification(cwd: &Path) -> Result<bool> {
+    preview::guard_checkout(cwd)?;
+    let untracked = if tracked_only_worktree(cwd) {
+        "--untracked-files=no"
+    } else {
+        "--untracked-files=normal"
+    };
+    Ok(git(cwd, &["status", "--porcelain=v1", untracked])?.is_empty())
 }
 
 /// Tracked and untracked dirt, recorded separately so a waiver reason is
@@ -2340,10 +2503,15 @@ pub struct Dirt {
 /// untracked-only dirt could not be checked. `git status --porcelain` already
 /// exempts ignored paths, so what it reports as untracked is versionable
 /// content nobody added — most often the forgotten `git add` the build may
-/// already be reading.
+/// already be reading. On tracked-only worktrees, untracked scanning is
+/// suppressed so unrelated files outside tracked paths are not traversed.
 pub fn dirt(cwd: &Path) -> Result<Dirt> {
     preview::guard_checkout(cwd)?;
-    let status = git(cwd, &["status", "--porcelain"])?;
+    let status = if tracked_only_worktree(cwd) {
+        git(cwd, &["status", "--porcelain", "--untracked-files=no"])?
+    } else {
+        git(cwd, &["status", "--porcelain"])?
+    };
     let mut dirt = Dirt::default();
     for line in status.lines().filter(|line| !line.trim().is_empty()) {
         if line.starts_with("??") {
@@ -2794,6 +2962,9 @@ fn glob_capture<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
 /// nothing to describe.
 pub fn worktree_dirt(cwd: &Path) -> Result<(usize, usize)> {
     let modified = git(cwd, &["ls-files", "--modified", "--exclude-standard"])?;
+    if tracked_only_worktree(cwd) {
+        return Ok((modified.lines().count(), 0));
+    }
     let untracked = git(cwd, &["ls-files", "--others", "--exclude-standard"])?;
     Ok((modified.lines().count(), untracked.lines().count()))
 }
@@ -2808,6 +2979,7 @@ pub struct WorktreeEntry {
     pub path: PathBuf,
     pub branch: Option<String>,
     pub prunable: bool,
+    pub bare: bool,
 }
 
 fn worktree_list_porcelain(cwd: &Path) -> Result<String> {
@@ -2823,6 +2995,7 @@ pub fn worktree_inventory(cwd: &Path) -> Result<Vec<WorktreeEntry>> {
     let mut current_path: Option<PathBuf> = None;
     let mut current_branch: Option<String> = None;
     let mut current_prunable = false;
+    let mut current_bare = false;
     for line in out.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
             if let Some(path) = current_path.replace(PathBuf::from(path)) {
@@ -2830,10 +3003,12 @@ pub fn worktree_inventory(cwd: &Path) -> Result<Vec<WorktreeEntry>> {
                     path,
                     branch: current_branch.take(),
                     prunable: current_prunable,
+                    bare: current_bare,
                 });
             }
             current_branch = None;
             current_prunable = false;
+            current_bare = false;
         } else if let Some(branch) = line.strip_prefix("branch ") {
             current_branch = Some(
                 branch
@@ -2842,6 +3017,9 @@ pub fn worktree_inventory(cwd: &Path) -> Result<Vec<WorktreeEntry>> {
                     .to_string(),
             );
         } else if line == "detached" {
+            current_branch = None;
+        } else if line == "bare" {
+            current_bare = true;
             current_branch = None;
         } else if line == "prunable" || line.starts_with("prunable ") {
             current_prunable = true;
@@ -2852,20 +3030,50 @@ pub fn worktree_inventory(cwd: &Path) -> Result<Vec<WorktreeEntry>> {
             path,
             branch: current_branch,
             prunable: current_prunable,
+            bare: current_bare,
         });
     }
     Ok(entries)
 }
 
+/// Whether the common repository backing `cwd` is bare (its primary entry in
+/// `git worktree list` is marked `bare`).
+pub fn is_bare_common_repo(cwd: &Path) -> bool {
+    worktree_inventory(cwd).is_ok_and(|entries| entries.first().is_some_and(|entry| entry.bare))
+}
+
 /// The live worktree (if any) that has `branch` checked out.
+///
+/// When Git's own worktree inventory has no checkout holding `branch` (such as
+/// a bare dotfiles repository whose primary entry is `bare`), an explicit bare
+/// checkout bound via `GIT_DIR` + `GIT_WORK_TREE` for the same repository
+/// qualifies when its `HEAD` currently points to `branch`.
 pub fn worktree_for_branch(cwd: &Path, branch: &str) -> Result<Option<PathBuf>> {
     let inventory = worktree_inventory(cwd)?;
-    Ok(inventory
+    if let Some(path) = inventory
         .iter()
         .find(|entry| {
-            !entry.prunable && entry.path.exists() && entry.branch.as_deref() == Some(branch)
+            !entry.prunable
+                && !entry.bare
+                && entry.path.exists()
+                && entry.branch.as_deref() == Some(branch)
         })
-        .map(|entry| entry.path.clone()))
+        .map(|entry| entry.path.clone())
+    {
+        return Ok(Some(path));
+    }
+    if let Some(binding) = registered_explicit_bare_checkout() {
+        if binding.work_tree.is_dir() {
+            let repo_common = common_dir(cwd)?;
+            let bound_common = common_dir(&binding.git_dir)?;
+            if repo_common == bound_common
+                && current_branch(&binding.work_tree)?.as_deref() == Some(branch)
+            {
+                return Ok(Some(binding.work_tree));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The primary worktree path (the first entry from `git worktree list`),
@@ -2915,7 +3123,7 @@ pub fn update_refs(cwd: &Path, updates: &[RefUpdate]) -> Result<()> {
 }
 
 fn ref_value_uncached(cwd: &Path, name: &str) -> Result<Option<String>> {
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command
         .args(["rev-parse", "--verify", "--quiet", name])
         .current_dir(cwd);
@@ -3269,7 +3477,7 @@ pub fn is_ancestor(cwd: &Path, ancestor: &str, descendant: &str) -> Result<bool>
     if let Some(answer) = listing::is_ancestor(cwd, ancestor, descendant) {
         return Ok(answer);
     }
-    let out = git_command()
+    let out = git_command_for(cwd)
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .current_dir(cwd)
         .counted_output()
@@ -3304,7 +3512,7 @@ pub fn ancestry(cwd: &Path, ancestor: &str, descendant: &str) -> Result<Ancestry
             Ancestry::NotAncestor
         });
     }
-    let out = git_command()
+    let out = git_command_for(cwd)
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .current_dir(cwd)
         .counted_output()
@@ -3396,7 +3604,7 @@ pub fn replay_onto(
 
 /// Continue an in-progress `git rebase` non-interactively.
 pub fn rebase_continue(cwd: &Path) -> Result<ReplayOutcome> {
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command
         .args(["rebase", "--continue"])
         .env("GIT_EDITOR", "true")
@@ -3418,7 +3626,7 @@ pub fn rebase_continue(cwd: &Path) -> Result<ReplayOutcome> {
 
 /// Abort an in-progress `git rebase` in `cwd`.
 pub fn rebase_abort(cwd: &Path) -> Result<()> {
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command.args(["rebase", "--abort"]).current_dir(cwd);
     let out = command_output(&mut command)
         .with_context(|| format!("failed to run git in {}", cwd.display()))?;
@@ -3778,7 +3986,7 @@ fn git_config_value(cwd: &Path, key: &str) -> Option<String> {
 }
 
 fn rebase_with_command(cwd: &Path, onto: &str) -> Result<ReplayOutcome> {
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command.args(["rebase", onto]).current_dir(cwd);
     let out = command_output(&mut command)
         .with_context(|| format!("failed to run git in {}", cwd.display()))?;
@@ -3795,7 +4003,7 @@ fn rebase_with_command(cwd: &Path, onto: &str) -> Result<ReplayOutcome> {
 }
 
 fn rebase_onto_with_command(cwd: &Path, from: &str, onto: &str) -> Result<ReplayOutcome> {
-    let mut command = git_command();
+    let mut command = git_command_for(cwd);
     command
         .args(["rebase", "--onto", onto, from])
         .env("GIT_EDITOR", "true")
@@ -4335,7 +4543,7 @@ pub fn held_commit(cwd: &Path, oid: &str) -> Result<bool> {
 pub fn commit_exists(cwd: &Path, oid: &str) -> Result<bool> {
     if is_cwd_sensitive_spec(oid.as_bytes()) {
         let object = format!("{oid}^{{commit}}");
-        let out = git_command()
+        let out = git_command_for(cwd)
             .args(["cat-file", "-e", "--", &object])
             .current_dir(cwd)
             .counted_output()
@@ -4355,7 +4563,7 @@ pub fn commit_exists(cwd: &Path, oid: &str) -> Result<bool> {
                     }
                 });
             }
-            let out = git_command()
+            let out = git_command_for(cwd)
                 .args(["cat-file", "-e", "--", &object])
                 .current_dir(cwd)
                 .counted_output()
@@ -4426,7 +4634,7 @@ impl Drop for ObjectReader {
 
 impl ObjectReader {
     fn spawn(cwd: &Path) -> Option<Self> {
-        let mut child = git_command()
+        let mut child = git_command_for(cwd)
             .args(["cat-file", "--batch-command", "-Z"])
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -6162,5 +6370,241 @@ mod tests {
         assert_eq!(empty.files, 0);
         assert_eq!(empty.total_lines(), 0);
         assert!(empty.paths.is_empty());
+    }
+
+    #[test]
+    fn bare_worktree_tree_skips_untracked_sentinels_preserves_index_and_isolates_linked_admin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+        struct RestoreBinding;
+        impl Drop for RestoreBinding {
+            fn drop(&mut self) {
+                set_explicit_bare_checkout(None);
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bare = tmp.path().join("bare.git");
+        let fake_home = tmp.path().join("fake-home");
+        fs::create_dir_all(fake_home.join(".config/codex")).unwrap();
+        fs::create_dir_all(fake_home.join(".config/unrelated")).unwrap();
+        fs::create_dir_all(fake_home.join("sentinel")).unwrap();
+        fs::create_dir_all(fake_home.join("locked")).unwrap();
+
+        let run_raw = |args: &[&str]| {
+            let out = git_command().args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let bare_str = bare.to_str().unwrap();
+        let home_str = fake_home.to_str().unwrap();
+        run_raw(&["init", "--bare", "-q", bare_str]);
+        run_raw(&[
+            "--git-dir",
+            bare_str,
+            "symbolic-ref",
+            "HEAD",
+            "refs/heads/arch-linux",
+        ]);
+        run_raw(&["--git-dir", bare_str, "config", "user.name", "Tester"]);
+        run_raw(&[
+            "--git-dir",
+            bare_str,
+            "config",
+            "user.email",
+            "tester@example.dev",
+        ]);
+        run_raw(&[
+            "--git-dir",
+            bare_str,
+            "config",
+            "status.showUntrackedFiles",
+            "no",
+        ]);
+
+        fs::write(
+            fake_home.join(".config/codex/config.toml"),
+            "theme = \"dark\"\n",
+        )
+        .unwrap();
+        fs::write(fake_home.join(".bashrc"), "export A=base\n").unwrap();
+        fs::write(
+            fake_home.join(".config/unrelated/other.txt"),
+            "untracked sibling\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join("sentinel/secret.txt"),
+            "SENTINEL-SECRET-UNIT\n",
+        )
+        .unwrap();
+        fs::write(fake_home.join("locked/nope.txt"), "LOCKED-UNIT\n").unwrap();
+
+        run_raw(&[
+            "--git-dir",
+            bare_str,
+            "--work-tree",
+            home_str,
+            "add",
+            ".config/codex/config.toml",
+            ".bashrc",
+        ]);
+        run_raw(&[
+            "--git-dir",
+            bare_str,
+            "--work-tree",
+            home_str,
+            "commit",
+            "-qm",
+            "init dotfiles",
+        ]);
+        let sentinel_oid = run_raw(&[
+            "--git-dir",
+            bare_str,
+            "hash-object",
+            fake_home.join("sentinel/secret.txt").to_str().unwrap(),
+        ]);
+
+        // Unrelated staged edit, unstaged edit, and newly staged file in fake home.
+        fs::write(fake_home.join(".bashrc"), "export A=staged\n").unwrap();
+        run_raw(&[
+            "--git-dir",
+            bare_str,
+            "--work-tree",
+            home_str,
+            "add",
+            ".bashrc",
+        ]);
+        fs::write(fake_home.join(".bashrc"), "export A=unstaged\n").unwrap();
+        fs::write(fake_home.join(".profile"), "export P=staged\n").unwrap();
+        run_raw(&[
+            "--git-dir",
+            bare_str,
+            "--work-tree",
+            home_str,
+            "add",
+            ".profile",
+        ]);
+
+        let locked_dir = fake_home.join("locked");
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore_perm = RestorePerm(locked_dir);
+
+        let canonical_bare = fs::canonicalize(&bare).unwrap();
+        let canonical_home = fs::canonicalize(&fake_home).unwrap();
+        set_explicit_bare_checkout(Some(ExplicitBareCheckout {
+            git_dir: canonical_bare.clone(),
+            work_tree: canonical_home.clone(),
+        }));
+        let _restore_binding = RestoreBinding;
+
+        let index_before = fs::read(bare.join("index")).unwrap();
+        let tree = worktree_tree(&canonical_home).unwrap();
+        let index_after = fs::read(bare.join("index")).unwrap();
+        assert_eq!(
+            index_before, index_after,
+            "real bare index must be preserved byte-for-byte"
+        );
+
+        // Sentinel must never be stored in the object database or the captured tree.
+        assert!(
+            !git_command()
+                .args(["--git-dir", bare_str, "cat-file", "-e", &sentinel_oid])
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "untracked sentinel blob must not be imported into ODB"
+        );
+        let listed = run_raw(&["--git-dir", bare_str, "ls-tree", "-r", "--name-only", &tree]);
+        let paths: Vec<&str> = listed.lines().collect();
+        assert_eq!(
+            paths,
+            vec![".bashrc", ".config/codex/config.toml", ".profile"],
+            "tracked-only snapshot must capture sparse tracked paths and staged additions only"
+        );
+        assert_eq!(
+            run_raw(&["--git-dir", bare_str, "show", &format!("{tree}:.bashrc")]),
+            "export A=unstaged"
+        );
+        assert_eq!(
+            run_raw(&["--git-dir", bare_str, "show", ":.bashrc"]),
+            "export A=staged",
+            "real index staged content must stay intact"
+        );
+        assert_eq!(
+            fs::read_to_string(fake_home.join(".bashrc")).unwrap(),
+            "export A=unstaged\n",
+            "unstaged working-tree edits must stay intact"
+        );
+
+        // Linked worktree nested inside fake-home must use its own administrative GIT_DIR
+        // and index, never the common bare GIT_DIR.
+        let linked = fake_home.join(".worktrees/dotfiles-feat");
+        fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        run_raw(&["--git-dir", bare_str, "branch", "feat"]);
+        run_raw(&[
+            "--git-dir",
+            bare_str,
+            "worktree",
+            "add",
+            "-q",
+            linked.to_str().unwrap(),
+            "feat",
+        ]);
+        let canonical_linked = fs::canonicalize(&linked).unwrap();
+        assert!(
+            explicit_bare_checkout(&canonical_linked).is_none(),
+            "linked worktree inside fake-home must not bind to common bare GIT_DIR"
+        );
+        let linked_admin = worktree_admin_dir(&canonical_linked).unwrap();
+        assert_ne!(linked_admin, canonical_bare);
+        assert!(linked_admin.starts_with(canonical_bare.join("worktrees")));
+
+        fs::write(linked.join("linked-sentinel.txt"), "LINKED-SENTINEL-UNIT\n").unwrap();
+        let linked_sentinel_oid = run_raw(&[
+            "--git-dir",
+            bare_str,
+            "hash-object",
+            linked.join("linked-sentinel.txt").to_str().unwrap(),
+        ]);
+        let linked_index_before = fs::read(linked_admin.join("index")).unwrap();
+        let linked_tree = worktree_tree(&canonical_linked).unwrap();
+        assert_eq!(
+            linked_index_before,
+            fs::read(linked_admin.join("index")).unwrap(),
+            "linked worktree index must stay intact"
+        );
+        assert_eq!(
+            linked_tree,
+            commit_tree(&canonical_linked, "HEAD").unwrap(),
+            "linked worktree snapshot must reflect its own clean index, not bare index"
+        );
+        assert!(
+            !git_command()
+                .args([
+                    "--git-dir",
+                    bare_str,
+                    "cat-file",
+                    "-e",
+                    &linked_sentinel_oid
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "untracked sentinel in linked worktree must not enter ODB"
+        );
     }
 }
