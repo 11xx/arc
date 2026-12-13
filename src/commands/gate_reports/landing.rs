@@ -20,6 +20,21 @@ pub(in crate::commands) struct ChangeCost {
     own_ms: Option<u64>,
     /// Gate, preparation and arc's own time summed, when all three are known.
     total_ms: Option<u64>,
+    #[serde(skip)]
+    landing_attempt: Option<String>,
+    #[serde(skip)]
+    stage_timings: Option<crate::verification_timing::LandingStageTimings>,
+}
+
+/// One landing's stage-timing receipt, deduplicated so multi-member landings
+/// are counted once rather than once per member (D3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(in crate::commands) struct StageReceipt {
+    pub(in crate::commands) landing_attempt: Option<String>,
+    pub(in crate::commands) integrated_at: DateTime<Utc>,
+    pub(in crate::commands) members: Vec<String>,
+    pub(in crate::commands) stage_timings: Option<crate::verification_timing::LandingStageTimings>,
 }
 
 /// One integrated change's landing time and its parts, as `arc show` states it.
@@ -148,6 +163,48 @@ pub(in crate::commands) fn integrated_at(events: &[Event]) -> Option<DateTime<Ut
         .max()
 }
 
+/// The landing attempt (when derived from `landing-completed`) and monotonic
+/// stage timings of a change's final integration event. Returns `(None, None)`
+/// for legacy closures, asserted integrations, and records without stage
+/// timings.
+pub(in crate::commands) fn stage_timings(
+    events: &[Event],
+) -> (
+    Option<String>,
+    Option<crate::verification_timing::LandingStageTimings>,
+) {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.payload,
+                Payload::ChangeIntegrated { .. }
+                    | Payload::IntegrationAsserted { .. }
+                    | Payload::ChangeClosed {
+                        outcome: crate::model::Closure::Integrated,
+                        ..
+                    }
+            )
+        })
+        .max_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.event_id.cmp(&b.event_id))
+        })
+        .map(|event| match &event.payload {
+            Payload::ChangeIntegrated {
+                landing,
+                stage_timings,
+                ..
+            } => (
+                landing.as_ref().map(|item| item.attempt.clone()),
+                stage_timings.as_deref().cloned(),
+            ),
+            _ => (None, None),
+        })
+        .unwrap_or((None, None))
+}
+
 /// The invocation stamp an event carries: a well-formed invocation id, its
 /// running time and the gate and preparation time it had recorded. `None`
 /// unless all three are present.
@@ -212,6 +269,7 @@ impl Costs {
         integrated_at: Option<DateTime<Utc>>,
     ) {
         let mut run_events = BTreeMap::new();
+        let (landing_attempt, timings) = stage_timings(events);
         let mut cost = integrated_at.map(|integrated_at| ChangeCost {
             change_id: id.into(),
             integrated_at,
@@ -222,6 +280,8 @@ impl Costs {
             measured_prepare_ms: 0,
             own_ms: own_ms(events),
             total_ms: None,
+            landing_attempt,
+            stage_timings: timings,
         });
         for event in events {
             match &event.payload {
@@ -273,6 +333,47 @@ impl Costs {
             cost.total_ms = paid([cost.run_ms, cost.prepare_ms, cost.own_ms]);
         }
         self.changes.extend(cost);
+    }
+
+    /// Deduplicated per-landing stage timing receipts, counting each shared
+    /// multi-member landing attempt once rather than once per member.
+    #[allow(dead_code)]
+    pub(in crate::commands) fn unique_stage_receipts(&self) -> Vec<StageReceipt> {
+        let mut by_attempt: BTreeMap<String, StageReceipt> = BTreeMap::new();
+        let mut singles: Vec<StageReceipt> = Vec::new();
+        for change in &self.changes {
+            if let Some(attempt) = &change.landing_attempt {
+                let entry = by_attempt
+                    .entry(attempt.clone())
+                    .or_insert_with(|| StageReceipt {
+                        landing_attempt: Some(attempt.clone()),
+                        integrated_at: change.integrated_at,
+                        members: Vec::new(),
+                        stage_timings: change.stage_timings.clone(),
+                    });
+                entry.members.push(change.change_id.clone());
+                if entry.stage_timings.is_none() {
+                    entry.stage_timings = change.stage_timings.clone();
+                }
+            } else {
+                singles.push(StageReceipt {
+                    landing_attempt: None,
+                    integrated_at: change.integrated_at,
+                    members: vec![change.change_id.clone()],
+                    stage_timings: change.stage_timings.clone(),
+                });
+            }
+        }
+        let mut receipts: Vec<StageReceipt> = by_attempt.into_values().chain(singles).collect();
+        for receipt in &mut receipts {
+            receipt.members.sort();
+        }
+        receipts.sort_by(|a, b| {
+            b.integrated_at
+                .cmp(&a.integrated_at)
+                .then_with(|| a.members.cmp(&b.members))
+        });
+        receipts
     }
 
     pub(in crate::commands) fn summarize(
@@ -475,6 +576,8 @@ mod tests {
             measured_prepare_ms: 1,
             own_ms: Some(half),
             total_ms: Some(half),
+            landing_attempt: None,
+            stage_timings: None,
         };
         let period = Period::of(&[landing("a"), landing("b")], at - Duration::days(1), at);
         assert_eq!(period.landings, 2);
@@ -483,5 +586,65 @@ mod tests {
         assert_eq!(period.own_paid_ms, None);
         assert_eq!(period.total_paid_ms, None);
         assert_eq!(period.prepare_paid_ms, Some(2));
+    }
+
+    /// Claim: `Costs::unique_stage_receipts` counts a shared multi-member
+    /// landing once rather than once per member while preserving `None` gaps on
+    /// legacy landings.
+    #[test]
+    fn unique_stage_receipts_deduplicates_multi_member_landings_and_preserves_gaps() {
+        use crate::verification_timing::{LandingStageTimings, StageSpan};
+        let at = Utc::now();
+        let shared = LandingStageTimings {
+            lock_wait: Some(StageSpan {
+                start_offset_ms: 5,
+                elapsed_ms: 12,
+            }),
+            ref_update: Some(StageSpan {
+                start_offset_ms: 100,
+                elapsed_ms: 8,
+            }),
+            ..Default::default()
+        };
+        let mut costs = Costs::default();
+        for id in ["chg-a", "chg-b", "chg-c"] {
+            costs.changes.push(ChangeCost {
+                change_id: id.into(),
+                integrated_at: at,
+                executions: 0,
+                run_ms: Some(0),
+                measured_ms: 0,
+                prepare_ms: Some(0),
+                measured_prepare_ms: 0,
+                own_ms: None,
+                total_ms: None,
+                landing_attempt: Some("attempt-shared".into()),
+                stage_timings: Some(shared.clone()),
+            });
+        }
+        costs.changes.push(ChangeCost {
+            change_id: "chg-legacy".into(),
+            integrated_at: at - Duration::seconds(10),
+            executions: 0,
+            run_ms: Some(0),
+            measured_ms: 0,
+            prepare_ms: Some(0),
+            measured_prepare_ms: 0,
+            own_ms: None,
+            total_ms: None,
+            landing_attempt: None,
+            stage_timings: None,
+        });
+        let receipts = costs.unique_stage_receipts();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(
+            receipts[0].landing_attempt.as_deref(),
+            Some("attempt-shared")
+        );
+        assert_eq!(receipts[0].members, vec!["chg-a", "chg-b", "chg-c"]);
+        assert_eq!(receipts[0].stage_timings.as_ref(), Some(&shared));
+        assert_eq!(receipts[1].landing_attempt, None);
+        assert_eq!(receipts[1].members, vec!["chg-legacy"]);
+        assert_eq!(receipts[1].stage_timings, None);
     }
 }

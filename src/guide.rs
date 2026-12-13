@@ -1489,6 +1489,16 @@ RUN A CHANGE
   `arc stats` uses `run_ms`, falling back to `duration_ms` only for events
   without command timing. These observations impose no cost limit.
 
+  `change-integrated` and `landing-completed` events (and `closure.stage_timings`
+  on `arc-state/3`) carry optional monotonic `stage_timings` measured from
+  `CLOCK_MONOTONIC` for `lock_wait`, `verification` (distinguishing `executed`,
+  `reused`, `mixed`, and `none-required`, plus non-overlapping `admission_ms`,
+  `prepare_ms`, and `run_ms` so concurrent checks never inflate totals),
+  `ref_update`, pre-publication `hooks`, and only `push` work Arc observes.
+  Legacy records, interrupted recoveries before `applied`, partial movement,
+  post-publication hooks, and unobserved stages stay absent rather than
+  fabricated. Shared landings record one receipt rather than one per member.
+
   A pass already recorded for the content answers again instead of running
   again: `verify`, `snapshot --verify`, `done`, `rebase --verify` and an
   integration queue record `verification-reused` for each declared gate whose

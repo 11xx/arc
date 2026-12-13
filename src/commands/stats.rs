@@ -3538,6 +3538,7 @@ mod tests {
                 shape: None,
                 started_at: integrate_started.map(at),
                 landing: None,
+                stage_timings: None,
             },
         )
     }

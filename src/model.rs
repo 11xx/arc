@@ -2534,6 +2534,11 @@ pub enum Payload {
         /// a change's own ledger.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         landing: Option<LandingMembership>,
+        /// Monotonic stage timings observed during this integration. Absent on
+        /// events written before arc recorded them, and carried from the shared
+        /// `landing-completed` event when a landing closes a member.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_timings: Option<Box<crate::verification_timing::LandingStageTimings>>,
     },
     /// An integration somebody performed elsewhere and asserted afterwards.
     /// Deliberately carries no authorization: arc did not guard this merge and
@@ -2769,6 +2774,10 @@ pub enum Payload {
         members: Vec<LandedMember>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<DateTime<Utc>>,
+        /// Monotonic stage timings observed once for this landing attempt.
+        /// Shared across all members rather than double-counted per member.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_timings: Option<Box<crate::verification_timing::LandingStageTimings>>,
     },
     /// A landing attempt that installed nothing and closes nothing.
     LandingAbandoned {

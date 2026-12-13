@@ -15,6 +15,7 @@ pub(super) fn run_required(
     store: &Store,
     change_id: &str,
     required: Vec<(&String, &gates::Gate)>,
+    mut collector: Option<&mut crate::verification_timing::VerificationStageCollector>,
     mut input: impl FnMut(&String, &gates::Gate) -> VerificationInput,
 ) -> Result<usize> {
     if required.iter().any(|(_, gate)| gate.concurrent) {
@@ -44,7 +45,15 @@ pub(super) fn run_required(
         required.into_iter().partition(|(_, gate)| !gate.concurrent);
     let mut passed = 0;
     for (name, gate) in alone {
-        passed += usize::from(record_verification(ctx, store, change_id, input(name, gate))? == 0);
+        passed += usize::from(
+            record_verification_collecting(
+                ctx,
+                store,
+                change_id,
+                input(name, gate),
+                collector.as_deref_mut(),
+            )? == 0,
+        );
     }
     let acceptance = crate::gate_concurrency::accepted(&concurrent)
         .filter(|accepted| {
@@ -57,12 +66,19 @@ pub(super) fn run_required(
             .iter()
             .map(|(name, gate)| input(name, gate))
             .collect();
-        passed += batch(ctx, store, change_id, inputs, acceptance)?;
+        passed += batch(ctx, store, change_id, inputs, acceptance, collector)?;
     } else {
         for (name, gate) in concurrent {
             eprintln!("gate {name}: running alone; concurrent batch has no current local measurement for this exact membership (a batch of one runs alone)");
-            passed +=
-                usize::from(record_verification(ctx, store, change_id, input(name, gate))? == 0);
+            passed += usize::from(
+                record_verification_collecting(
+                    ctx,
+                    store,
+                    change_id,
+                    input(name, gate),
+                    collector.as_deref_mut(),
+                )? == 0,
+            );
         }
     }
     Ok(passed)
@@ -74,6 +90,7 @@ fn batch(
     change_id: &str,
     inputs: Vec<VerificationInput>,
     acceptance: crate::gate_concurrency::Acceptance,
+    collector: Option<&mut crate::verification_timing::VerificationStageCollector>,
 ) -> Result<usize> {
     store.adopt_concurrency()?;
     let revision = gitio::fresh_read(|| gitio::head(&ctx.cwd))?;
@@ -196,6 +213,12 @@ fn batch(
     }
     if dirty || moved || !accepted {
         eprintln!("concurrent batch is not green: dirty before={dirty}, moved={moved}, local acceptance current={accepted}");
+    }
+    if let Some(collector) = collector {
+        for item in &completed {
+            collector.add_executed(1);
+            collector.record_gate_intervals(item.intervals);
+        }
     }
     append_verifications(ctx, store, change_id, completed)?;
     Ok(passed)

@@ -699,3 +699,71 @@ fn queue_unresolved_projection_external_veto_requests_external_decision() {
     );
     assert!(!err.contains(&format!("arc review {second}")), "{err}");
 }
+
+/// Claim: an integration queue records monotonic `stage_timings` per change,
+/// distinguishing already-green reuse on the first change from fresh
+/// merged-tree verification on a subsequent rebased/diverged member.
+#[test]
+fn queue_records_stage_timings_separating_reuse_from_merged_tree_execution() {
+    let repo = repo_with_gates();
+    let (first, _) = approved(&repo, "timing-first", "first.txt", "first\n");
+    let (second, _) = approved(&repo, "timing-second", "second.txt", "second\n");
+
+    repo.arc(&repo.root)
+        .args(["integrate", "--shape", "no-ff", &first, &second])
+        .assert()
+        .success();
+
+    let first_show = json_stdout(repo.arc(&repo.root).args(["show", &first, "--json"]));
+    let second_show = json_stdout(repo.arc(&repo.root).args(["show", &second, "--json"]));
+
+    let first_stages = &first_show["closure"]["stage_timings"];
+    assert_eq!(
+        first_stages["verification"]["kind"], "reused",
+        "{first_stages}"
+    );
+    assert_eq!(
+        first_stages["verification"]["executed_gates"], 0,
+        "{first_stages}"
+    );
+    assert_eq!(
+        first_stages["verification"]["reused_gates"], 2,
+        "{first_stages}"
+    );
+    assert!(
+        first_stages["lock_wait"]["elapsed_ms"].is_u64(),
+        "{first_stages}"
+    );
+    assert!(
+        first_stages["ref_update"]["elapsed_ms"].is_u64(),
+        "{first_stages}"
+    );
+    assert!(first_stages.get("push").is_none(), "{first_stages}");
+
+    let second_stages = &second_show["closure"]["stage_timings"];
+    assert_eq!(
+        second_stages["verification"]["kind"], "executed",
+        "{second_stages}"
+    );
+    assert_eq!(
+        second_stages["verification"]["executed_gates"], 2,
+        "{second_stages}"
+    );
+    assert_eq!(
+        second_stages["verification"]["reused_gates"], 0,
+        "{second_stages}"
+    );
+    assert!(
+        second_stages["verification"]["run_ms"].is_u64(),
+        "{second_stages}"
+    );
+    assert!(
+        second_stages["lock_wait"]["elapsed_ms"].is_u64(),
+        "{second_stages}"
+    );
+    assert!(
+        second_stages["ref_update"]["elapsed_ms"].is_u64(),
+        "{second_stages}"
+    );
+    assert!(second_stages.get("push").is_none(), "{second_stages}");
+}

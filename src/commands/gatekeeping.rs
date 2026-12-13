@@ -193,10 +193,11 @@ struct CompletedVerification {
     against_target: Option<String>,
     target_revision: Option<String>,
     landing: Option<String>,
+    intervals: crate::verification_timing::GateRunIntervals,
 }
 
 pub fn verify(ctx: &Ctx, reference: &str, args: VerifyArgs) -> Result<i32> {
-    verify_with_landing(ctx, reference, args, None)
+    verify_with_landing(ctx, reference, args, None, None)
 }
 
 /// Verify a stack against the destination and gate union pinned by its plan.
@@ -206,8 +207,9 @@ pub(crate) fn verify_landing_stack(
     args: VerifyArgs,
     target: &str,
     gates: &[(String, gates::Gate)],
+    collector: &mut crate::verification_timing::VerificationStageCollector,
 ) -> Result<i32> {
-    verify_with_landing(ctx, reference, args, Some((target, gates)))
+    verify_with_landing(ctx, reference, args, Some((target, gates)), Some(collector))
 }
 
 fn verify_with_landing(
@@ -215,6 +217,7 @@ fn verify_with_landing(
     reference: &str,
     args: VerifyArgs,
     landing_gates: Option<(&str, &[(String, gates::Gate)])>,
+    mut collector: Option<&mut crate::verification_timing::VerificationStageCollector>,
 ) -> Result<i32> {
     let VerifyArgs {
         event,
@@ -799,7 +802,9 @@ fn verify_with_landing(
     // Evidence for a merge is counted at its tree rather than at the change's
     // head, so the head check below is not the question this path answers.
     if let Some(target) = against {
-        return verify_against(ctx, &store, &change_id, &st, &target, note, reuse, event);
+        return verify_against(
+            ctx, &store, &change_id, &st, &target, note, reuse, event, None,
+        );
     }
     // The remaining paths record evidence for the selected event at the
     // change's head.
@@ -849,6 +854,7 @@ fn verify_with_landing(
         let mut parallel_reuse_prep = None;
         let mut preparation_ms = if need_reuse_environments {
             let preparing = Instant::now();
+            let prep_start = crate::verification_timing::monotonic_ns();
             if parallel {
                 parallel_reuse_prep = Some(crate::warm_worktree::prepare_isolated(
                     &run_ctx.cwd,
@@ -858,6 +864,10 @@ fn verify_with_landing(
                 )?);
             } else {
                 crate::warm_worktree::prepare(&run_ctx.cwd)?;
+            }
+            let prep_end = crate::verification_timing::monotonic_ns();
+            if let Some(collector) = collector.as_deref_mut() {
+                collector.record_prepare(prep_start, prep_end);
             }
             preparing.elapsed().as_millis() as u64
         } else {
@@ -943,6 +953,9 @@ fn verify_with_landing(
                 .iter()
                 .map(|(name, source, _)| (name.clone(), source.clone())),
         );
+        if let Some(collector) = collector.as_deref_mut() {
+            collector.add_reused(reused.len() as u64);
+        }
         if parallel {
             return verify_all_parallel(
                 run_ctx,
@@ -958,11 +971,17 @@ fn verify_with_landing(
                 note,
                 target_head.as_deref(),
                 landing,
+                collector,
             );
         }
         let passed = reused.len() - budget_refused
-            + together::run_required(run_ctx, &store, &change_id, to_run, |name, gate| {
-                VerificationInput {
+            + together::run_required(
+                run_ctx,
+                &store,
+                &change_id,
+                to_run,
+                collector,
+                |name, gate| VerificationInput {
                     confine: gate.confine.clone(),
                     timings: gate.timings.clone(),
                     budget: Some(gate.declared_budget()),
@@ -987,8 +1006,8 @@ fn verify_with_landing(
                     against_target: None,
                     target_revision: target_head.clone(),
                     landing: landing.clone(),
-                }
-            })?;
+                },
+            )?;
         println!("gates: {passed}/{total} pass");
         return Ok(if passed == total { 0 } else { 1 });
     }
@@ -1332,32 +1351,39 @@ pub(super) struct ScratchWorktree {
     pub(super) path: PathBuf,
     preserve: bool,
     pub(super) preparation_ms: u64,
+    pub(super) preparation_interval: Option<(u64, u64)>,
+    pub(super) hook_interval: Option<(u64, u64)>,
 }
 
 impl ScratchWorktree {
     pub(super) fn create(repo: &Path, path: PathBuf, revision: &str) -> Result<Self> {
         let mut scratch = Self::create_for_probe(repo, path, revision)?;
         let preparing = Instant::now();
+        let prep_start = crate::verification_timing::monotonic_ns();
         if let Err(error) = crate::warm_worktree::prepare(&scratch.path) {
             scratch.preserve = error.is::<crate::warm_worktree::SourceMutation>();
             return Err(error);
         }
+        let prep_end = crate::verification_timing::monotonic_ns();
         scratch.preparation_ms = preparing.elapsed().as_millis() as u64;
+        scratch.preparation_interval = prep_start.zip(prep_end).filter(|(start, end)| end >= start);
         Ok(scratch)
     }
 
     /// Environment probes observe source without running build preparation.
     pub(super) fn create_for_probe(repo: &Path, path: PathBuf, revision: &str) -> Result<Self> {
-        Self::populate(repo, &path, revision)?;
+        let hook_interval = Self::populate(repo, &path, revision)?;
         Ok(Self {
             repo: repo.to_path_buf(),
             path,
             preserve: false,
             preparation_ms: 0,
+            preparation_interval: None,
+            hook_interval,
         })
     }
 
-    fn populate(repo: &Path, path: &Path, revision: &str) -> Result<()> {
+    fn populate(repo: &Path, path: &Path, revision: &str) -> Result<Option<(u64, u64)>> {
         let display = path.display().to_string();
         // A checkout an interrupted run left behind is stale by construction:
         // it holds one revision and this run is asking for another.
@@ -1372,8 +1398,24 @@ impl ScratchWorktree {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
-        gitio::git(repo, &["worktree", "add", "--detach", &display, revision])?;
-        Ok(())
+        gitio::git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--no-checkout",
+                "--detach",
+                &display,
+                revision,
+            ],
+        )?;
+        match gitio::populate_checkout_timed(path) {
+            Ok(hook_interval) => Ok(hook_interval),
+            Err(error) => {
+                let _ = gitio::git(repo, &["worktree", "remove", "--force", &display]);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1997,6 +2039,7 @@ fn verify_against(
     note: Option<String>,
     reuse: bool,
     event: GateEvent,
+    mut collector: Option<&mut crate::verification_timing::VerificationStageCollector>,
 ) -> Result<i32> {
     let mut selected = st.clone();
     selected.target_branch = target.to_string();
@@ -2091,7 +2134,16 @@ fn verify_against(
     let mut scratch_ctx = None;
     if any_probe || !answered_already {
         let path = super::lifecycle::worktree_path_for(&ctx.cwd, &format!("{}-against", st.slug))?;
-        _scratch = Some(ScratchWorktree::create(&ctx.cwd, path, &synthesized)?);
+        let scratch = ScratchWorktree::create(&ctx.cwd, path, &synthesized)?;
+        if let Some(collector) = collector.as_deref_mut() {
+            if let Some((start, end)) = scratch.hook_interval {
+                collector.record_hook(Some(start), Some(end));
+            }
+            if let Some((start, end)) = scratch.preparation_interval {
+                collector.record_prepare(Some(start), Some(end));
+            }
+        }
+        _scratch = Some(scratch);
         scratch_ctx = _scratch
             .as_ref()
             .map(|scratch| ctx.with_cwd(scratch.path.clone()));
@@ -2162,6 +2214,9 @@ fn verify_against(
             .iter()
             .map(|(name, source, _)| (name.clone(), source.clone())),
     );
+    if let Some(collector) = collector.as_deref_mut() {
+        collector.add_reused(reused.len() as u64);
+    }
 
     let mut passed = reused.len() - budget_refused;
     let mut preparation_ms = _scratch
@@ -2171,8 +2226,13 @@ fn verify_against(
         let scratch_ctx = scratch_ctx
             .as_ref()
             .context("a gate is left to run but its checkout was not created")?;
-        passed += together::run_required(scratch_ctx, store, change_id, to_run, |name, gate| {
-            VerificationInput {
+        passed += together::run_required(
+            scratch_ctx,
+            store,
+            change_id,
+            to_run,
+            collector,
+            |name, gate| VerificationInput {
                 confine: gate.confine.clone(),
                 timings: gate.timings.clone(),
                 budget: Some(gate.declared_budget()),
@@ -2196,8 +2256,8 @@ fn verify_against(
                 against_target: Some(target_head.clone()),
                 target_revision: None,
                 landing: None,
-            }
-        })?;
+            },
+        )?;
     }
     println!("gates: {passed}/{total} pass at the merged tree");
     Ok(if passed == total { 0 } else { 1 })
@@ -2217,6 +2277,9 @@ pub(crate) struct LandingGateRun<'a> {
     /// A checkout holding `commit`, where every gate runs.
     pub checkout: &'a Path,
     pub attempt: &'a str,
+    /// Preparation time already spent setting up `checkout` (carried onto the
+    /// first executed gate receipt so `prepare_ms` stays accurate).
+    pub preparation_ms: u64,
 }
 
 /// Partition gate obligations into sequential passes where each pass has unique
@@ -2250,6 +2313,7 @@ pub(crate) fn verify_landing_head(
     ctx: &Ctx,
     store: &Store,
     run: LandingGateRun<'_>,
+    collector: &mut crate::verification_timing::VerificationStageCollector,
 ) -> Result<(i32, LandingEvidence)> {
     let event = GateEvent::Integration;
     let checkout_ctx = ctx.with_cwd(run.checkout.to_path_buf());
@@ -2274,6 +2338,7 @@ pub(crate) fn verify_landing_head(
         run.gates.iter().map(|(name, gate)| (name.as_str(), gate)),
     )?;
     let mut failed = 0usize;
+    let mut preparation_ms = run.preparation_ms;
     for required in &passes {
         let current_state = store.state(run.change_id)?;
         let run_id = start_verification_run_for_event(
@@ -2328,36 +2393,40 @@ pub(crate) fn verify_landing_head(
             run.tree,
             &delta_reuses,
         )?;
+        collector.add_reused((reused.len() + delta_reuses.len() + base_reuses.len()) as u64);
         let to_run_count = to_run.len();
-        let passed =
-            together::run_required(&checkout_ctx, store, run.change_id, to_run, |name, gate| {
-                VerificationInput {
-                    confine: gate.confine.clone(),
-                    timings: gate.timings.clone(),
-                    budget: Some(gate.declared_budget()),
-                    exclusive: crate::exclusive::Request::for_gate(gate),
-                    env: crate::gate_trailers::GateCommandEnv::for_gate(gate),
-                    preparation_ms: 0,
-                    run_id: Some(run_id.clone()),
-                    probe: None,
-                    gate: Some(name.clone()),
-                    command: gate.command.clone(),
-                    timeout_seconds: gate.timeout,
-                    work_declaration: Some(gates::declaration_identity(gate)),
-                    declaration: gates::coverage_identity(gate),
-                    attested_result: None,
-                    tested_revision: Some(run.commit.to_string()),
-                    execution_host: None,
-                    runner: None,
-                    environment_identity: declared_environment(&environments, gate)
-                        .map(str::to_owned),
-                    note: None,
-                    falsification: None,
-                    against_target: None,
-                    target_revision: None,
-                    landing: Some(run.attempt.to_string()),
-                }
-            })?;
+        let passed = together::run_required(
+            &checkout_ctx,
+            store,
+            run.change_id,
+            to_run,
+            Some(&mut *collector),
+            |name, gate| VerificationInput {
+                confine: gate.confine.clone(),
+                timings: gate.timings.clone(),
+                budget: Some(gate.declared_budget()),
+                exclusive: crate::exclusive::Request::for_gate(gate),
+                env: crate::gate_trailers::GateCommandEnv::for_gate(gate),
+                preparation_ms: std::mem::take(&mut preparation_ms),
+                run_id: Some(run_id.clone()),
+                probe: None,
+                gate: Some(name.clone()),
+                command: gate.command.clone(),
+                timeout_seconds: gate.timeout,
+                work_declaration: Some(gates::declaration_identity(gate)),
+                declaration: gates::coverage_identity(gate),
+                attested_result: None,
+                tested_revision: Some(run.commit.to_string()),
+                execution_host: None,
+                runner: None,
+                environment_identity: declared_environment(&environments, gate).map(str::to_owned),
+                note: None,
+                falsification: None,
+                against_target: None,
+                target_revision: None,
+                landing: Some(run.attempt.to_string()),
+            },
+        )?;
         failed += budget_refused + to_run_count - passed;
     }
     let state = store.state(run.change_id)?;
@@ -4827,6 +4896,7 @@ fn verify_all_parallel(
     note: Option<String>,
     target_revision: Option<&str>,
     landing: Option<String>,
+    mut collector: Option<&mut crate::verification_timing::VerificationStageCollector>,
 ) -> Result<i32> {
     if required.is_empty() {
         println!("gates: {skipped_green}/{total} pass");
@@ -4913,12 +4983,14 @@ fn verify_all_parallel(
                             verify_ownership()?;
                             let _confinement = crate::confinement::Scope::new(&gate.confine);
                             let preparing = Instant::now();
+                            let prep_start = crate::verification_timing::monotonic_ns();
                             let prepared = crate::warm_worktree::prepare_isolated(
                                 scratch_path,
                                 Some(&scratch.storage_key),
                                 Some(pinned),
                                 Some(&verify_ownership),
                             )?;
+                            let prep_end = crate::verification_timing::monotonic_ns();
                             let gate_preparation_ms = preparing.elapsed().as_millis() as u64
                                 + if index == 0 { preparation_ms } else { 0 };
                             crate::interruption::check()?;
@@ -5003,6 +5075,14 @@ fn verify_all_parallel(
                             item.worktree_dirty_untracked = Some(dirt_before.untracked);
                             item.tree_moved = tree_moved;
                             item.parallel_batch = true;
+                            if let Some((start, end)) =
+                                prep_start.zip(prep_end).filter(|(s, e)| e >= s)
+                            {
+                                item.intervals.prepare = Some(match item.intervals.prepare {
+                                    Some((old_s, old_e)) => (old_s.min(start), old_e.max(end)),
+                                    None => (start, end),
+                                });
+                            }
                             group_results.push((index, item, head_moved, post));
                         }
                         Ok(group_results)
@@ -5054,6 +5134,10 @@ fn verify_all_parallel(
         }
         crate::gate_work::refuse_unattributed_batch(&mut item.timing);
         attach_work_reference(&mut work_references, store, &ctx.cwd, &mut item)?;
+        if let Some(collector) = collector.as_deref_mut() {
+            collector.add_executed(1);
+            collector.record_gate_intervals(item.intervals);
+        }
         completed.push(item);
     }
     let current_state = store.state(change_id)?;
@@ -5713,6 +5797,7 @@ struct RecordedOutcome {
     timed_out: bool,
     run_ms: Option<u64>,
     inconclusive_reason: Option<String>,
+    intervals: crate::verification_timing::GateRunIntervals,
 }
 
 fn record_verification(
@@ -5721,7 +5806,21 @@ fn record_verification(
     change_id: &str,
     input: VerificationInput,
 ) -> Result<i32> {
+    record_verification_collecting(ctx, store, change_id, input, None)
+}
+
+fn record_verification_collecting(
+    ctx: &Ctx,
+    store: &Store,
+    change_id: &str,
+    input: VerificationInput,
+    collector: Option<&mut crate::verification_timing::VerificationStageCollector>,
+) -> Result<i32> {
     let outcome = record_verification_outcome_at(ctx, &ctx.cwd, store, change_id, input)?;
+    if let Some(collector) = collector {
+        collector.add_executed(1);
+        collector.record_gate_intervals(outcome.intervals);
+    }
     Ok(
         if outcome.result == VerifyResult::Pass && outcome.budget_accepted {
             0
@@ -5845,6 +5944,7 @@ fn record_verification_outcome_at(
     let result = completed.result;
     let timed_out = completed.timed_out;
     let run_ms = completed.timing.run_ms;
+    let intervals = completed.intervals;
     let inconclusive_reason = completed
         .probe
         .as_ref()
@@ -5856,6 +5956,7 @@ fn record_verification_outcome_at(
         timed_out,
         run_ms,
         inconclusive_reason,
+        intervals,
     })
 }
 
@@ -5916,11 +6017,19 @@ fn execute_verification(
                 .map(|_| "budget-times-ten".to_string()),
         ),
     };
-    let (result, exit_code, duration_ms, output_tail, output_artifact, timed_out) =
+    let (result, exit_code, duration_ms, output_tail, output_artifact, timed_out, intervals) =
         match attested_result {
             // Attested evidence has only the caller's result because arc did not
             // execute a process or observe an exit code or duration.
-            Some(result) => (result, None, None, None, None, false),
+            Some(result) => (
+                result,
+                None,
+                None,
+                None,
+                None,
+                false,
+                crate::verification_timing::GateRunIntervals::default(),
+            ),
             None => {
                 let started = std::time::Instant::now();
                 let observed = run_gate_budgeted_with_prep(
@@ -5977,6 +6086,7 @@ fn execute_verification(
                     observed.output_tail,
                     observed.output_artifact,
                     observed.timed_out,
+                    observed.intervals,
                 )
             }
         };
@@ -6030,6 +6140,7 @@ fn execute_verification(
         against_target,
         target_revision,
         landing,
+        intervals,
         // Filled in by the caller, which is what sees the worktree on both
         // sides of the run.
         tested_tree: None,
@@ -6563,10 +6674,11 @@ pub(super) struct GateRun {
     pub(super) output_artifact: Option<crate::verification_output::OutputArtifact>,
     pub(super) timed_out: bool,
     pub(super) timing: crate::verification_timing::VerificationTiming,
+    pub(super) intervals: crate::verification_timing::GateRunIntervals,
 }
 
 impl GateRun {
-    fn not_admitted(wait_ms: u64) -> Self {
+    fn not_admitted(wait_ms: u64, admission: Option<(u64, u64)>) -> Self {
         use std::os::unix::process::ExitStatusExt;
         Self {
             admission_expired: true,
@@ -6577,6 +6689,11 @@ impl GateRun {
             timing: crate::verification_timing::VerificationTiming {
                 wait_ms: Some(wait_ms),
                 ..Default::default()
+            },
+            intervals: crate::verification_timing::GateRunIntervals {
+                admission,
+                prepare: None,
+                run: None,
             },
         }
     }
@@ -6691,19 +6808,46 @@ fn run_gate_with_capture(
     env: &crate::gate_trailers::GateCommandEnv,
     capture: impl FnOnce() -> crate::verification_output::Capture,
 ) -> Result<GateRun> {
-    let (shell, wait_ms) = match admission {
+    let (shell, wait_ms, admission_interval) = match admission {
         Some((request, change, gate)) => {
+            let adm_start = crate::verification_timing::monotonic_ns();
             let (lock, wait_ms) = crate::exclusive::acquire(request, cwd, change, gate)?;
             let Some(lock) = lock else {
-                return Ok(GateRun::not_admitted(wait_ms));
+                let adm_end = crate::verification_timing::monotonic_ns();
+                return Ok(GateRun::not_admitted(
+                    wait_ms,
+                    adm_start.zip(adm_end).filter(|(s, e)| e >= s),
+                ));
             };
             let (shell, slot_wait_ms) = crate::slots::measured_shell_with_lock(cwd, Some(lock))?;
-            (shell, wait_ms + slot_wait_ms)
+            let adm_end = crate::verification_timing::monotonic_ns();
+            (
+                shell,
+                wait_ms + slot_wait_ms,
+                adm_start.zip(adm_end).filter(|(s, e)| e >= s),
+            )
         }
-        None => crate::slots::measured_shell(cwd)?,
+        None => {
+            let adm_start = crate::verification_timing::monotonic_ns();
+            let (shell, slot_wait_ms) = crate::slots::measured_shell(cwd)?;
+            let adm_end = crate::verification_timing::monotonic_ns();
+            let interval = (slot_wait_ms > 0)
+                .then(|| adm_start.zip(adm_end).filter(|(s, e)| e >= s))
+                .flatten();
+            (shell, slot_wait_ms, interval)
+        }
     };
     run_gate_in_shell(
-        shell, wait_ms, cmd, cwd, timeout, prepared, pinned_cwd, env, capture,
+        shell,
+        wait_ms,
+        admission_interval,
+        cmd,
+        cwd,
+        timeout,
+        prepared,
+        pinned_cwd,
+        env,
+        capture,
     )
 }
 
@@ -6711,6 +6855,7 @@ fn run_gate_with_capture(
 fn run_gate_in_shell(
     mut shell: crate::slots::Shell,
     wait_ms: u64,
+    admission_interval: Option<(u64, u64)>,
     cmd: &str,
     cwd: &Path,
     timeout: Option<Duration>,
@@ -6743,12 +6888,14 @@ fn run_gate_in_shell(
     }
     env.apply(command);
     let preparing = Instant::now();
+    let prep_start = crate::verification_timing::monotonic_ns();
     let _preparation = if let Some(prepared) = prepared {
         prepared.configure(command);
         crate::warm_worktree::CommandLease::default()
     } else {
         crate::warm_worktree::prepare_command(command, cwd)?
     };
+    let prep_end = crate::verification_timing::monotonic_ns();
     let prepare_ms = preparing.elapsed().as_millis() as u64;
     #[cfg(not(test))]
     let mut deadline = None;
@@ -6842,6 +6989,12 @@ fn run_gate_in_shell(
         timing.host_capacity_ms = None;
     }
     crate::gate_work::test_observations(&mut timing)?;
+    let run_interval = child
+        .observation
+        .started_ns
+        .zip(finished_ns)
+        .filter(|(start, end)| end >= start);
+    let prepare_interval = prep_start.zip(prep_end).filter(|(start, end)| end >= start);
     Ok(GateRun {
         admission_expired: false,
         status,
@@ -6849,6 +7002,11 @@ fn run_gate_in_shell(
         output_artifact,
         timed_out,
         timing,
+        intervals: crate::verification_timing::GateRunIntervals {
+            admission: admission_interval,
+            prepare: prepare_interval,
+            run: run_interval,
+        },
     })
 }
 
@@ -7003,17 +7161,23 @@ pub fn integrate(ctx: &Ctx, references: &[String], args: IntegrateArgs) -> Resul
             );
         }
     }
+    let integrate_origin_ns = crate::verification_timing::monotonic_ns();
     let expect_basis = expect_basis
         .map(|path| read_expected_basis(&path))
         .transpose()?;
     let authority_store = ctx.store()?;
+    let auth_lock_start = crate::verification_timing::monotonic_ns();
     let _authority_lock = crate::replica::lock(&authority_store)?;
+    let auth_lock_end = crate::verification_timing::monotonic_ns();
     if let Some(refusal) = crate::replica::integration_refusal(&authority_store)? {
         eprintln!("Cannot integrate: {refusal}");
         return Ok(crate::replica::INTEGRATION_AUTHORITY_EXIT_CODE);
     }
     match (references, tags.is_empty()) {
         ([reference], true) => {
+            let mut stage_recorder =
+                crate::verification_timing::LandingStageRecorder::with_origin(integrate_origin_ns);
+            stage_recorder.record_lock_interval(auth_lock_start, auth_lock_end);
             let store = ctx.store()?;
             let (_, state) = ctx.load_state(&store, reference)?;
             let target = into.as_deref().unwrap_or(&state.target_branch);
@@ -7054,6 +7218,7 @@ pub fn integrate(ctx: &Ctx, references: &[String], args: IntegrateArgs) -> Resul
                     cleanup_checkout: None,
                     debt,
                     no_trailers,
+                    stage_recorder: Some(stage_recorder),
                 },
             )
         }
@@ -7277,6 +7442,7 @@ fn queue_step(
     no_trailers: bool,
     cleanup_checkout: &Path,
 ) -> Result<QueueStep> {
+    let mut stage_recorder = crate::verification_timing::LandingStageRecorder::new();
     // Preparation and landing read append policy from the same checkout,
     // freshly for each member so earlier landings govern later writes.
     let store = ctx.store()?;
@@ -7353,6 +7519,9 @@ fn queue_step(
     }) {
         let st = store.state(change_id)?;
         let target = st.target_branch.clone();
+        let mut verification =
+            crate::verification_timing::VerificationStageCollector::new(stage_recorder.origin_ns());
+        verification.begin();
         let code = verify_against(
             ctx,
             &store,
@@ -7362,7 +7531,11 @@ fn queue_step(
             None,
             true,
             GateEvent::Integration,
+            Some(&mut verification),
         )?;
+        verification.end();
+        stage_recorder.set_verification(verification.finish_verification());
+        stage_recorder.extend_hook_intervals(verification.hook_intervals());
         let st = store.state(change_id)?;
         report = ctx.report_evaluating_integration(&store, &st, &st.target_branch, shape)?;
         if code != 0 {
@@ -7401,6 +7574,7 @@ fn queue_step(
             style_flags: flags,
             cleanup_checkout: Some(cleanup_checkout.to_path_buf()),
             no_trailers,
+            stage_recorder: Some(stage_recorder),
             ..SingleOptions::default()
         },
     )?;
@@ -7663,6 +7837,7 @@ struct SingleOptions {
     /// what moved since is named beside it.
     expect_basis: Option<IntegrationPlan>,
     no_trailers: bool,
+    stage_recorder: Option<crate::verification_timing::LandingStageRecorder>,
 }
 
 /// Cleanup uses the style selected before the change is merged.
@@ -7880,7 +8055,10 @@ fn integrate_one(
         json,
         mut expect_basis,
         no_trailers,
+        stage_recorder,
     } = options;
+    let mut stage_recorder =
+        stage_recorder.unwrap_or_else(crate::verification_timing::LandingStageRecorder::new);
     let store = ctx.store()?;
     let change_id = initial.change_id.clone();
     if let Some(expected) = &expect_basis {
@@ -7941,9 +8119,9 @@ fn integrate_one(
     // serializes the target worktree, and holds the must-land-together
     // frontier still from the readiness reading through the closure, without
     // allowing an integration/metadata lock cycle.
-    let target_lock = store.lock_target(&target)?;
-    let graph = store.lock_graph()?;
-    let transition = store.lock_transition(&change_id)?;
+    let target_lock = stage_recorder.time_lock(|| store.lock_target(&target))?;
+    let graph = stage_recorder.time_lock(|| store.lock_graph())?;
+    let transition = stage_recorder.time_lock(|| store.lock_transition(&change_id))?;
     let mut st = store.state(&change_id)?;
     let recorded_target = st.target_branch.clone();
     st.target_branch = target.clone();
@@ -8021,7 +8199,9 @@ fn integrate_one(
     if let Some(worktree) = st.worktree.as_deref() {
         crate::journal::promote_worktree_spool(ctx, Path::new(worktree));
     }
+    let eval_start = crate::verification_timing::monotonic_ns();
     let report = ctx.report_evaluating_integration(&store, &st, &target, shape)?;
+    let eval_end = crate::verification_timing::monotonic_ns();
     if let Some(claim) = &st.claim {
         let timing = state::claim_timing_at(claim, chrono::Utc::now());
         let caller = super::claims::command_identity(ctx).ok();
@@ -8086,6 +8266,31 @@ fn integrate_one(
         untouched,
         ..
     } = plan;
+    if !stage_recorder.has_verification() {
+        let reused_gates = authorization.gate_evidence.len() as u64;
+        let kind = if reused_gates > 0 {
+            crate::verification_timing::VerificationStageKind::Reused
+        } else {
+            crate::verification_timing::VerificationStageKind::NoneRequired
+        };
+        let span = crate::verification_timing::span_from_ns(
+            stage_recorder.origin_ns(),
+            eval_start,
+            eval_end,
+        );
+        let observed = span.is_some();
+        stage_recorder.set_verification(Some(
+            crate::verification_timing::VerificationStageTimings {
+                kind: Some(kind),
+                span,
+                admission_ms: observed.then_some(0),
+                prepare_ms: observed.then_some(0),
+                run_ms: observed.then_some(0),
+                executed_gates: Some(0),
+                reused_gates: Some(reused_gates),
+            },
+        ));
+    }
     let integration::Approved {
         patchset_id: approved_patchset_id,
         head: approved_head,
@@ -8108,7 +8313,7 @@ fn integrate_one(
     };
 
     let wt = checkout.path.clone();
-    let slot_use = crate::slots::exclusive_in(&wt)?;
+    let slot_use = stage_recorder.time_lock(|| crate::slots::exclusive_in(&wt))?;
     if actual_shape == crate::model::IntegrationShape::FastForward {
         refuse_initialized_gitlink_changes(&wt, &old_target, &approved_head)?;
     }
@@ -8158,10 +8363,13 @@ fn integrate_one(
             shape: Some(actual_shape),
             started_at: Some(started_at),
             landing: None,
+            stage_timings: None,
         },
     )?;
     let stamped_used = prepared_stamp.is_some();
     let mut stamp_published = false;
+    let mut ref_update_interval: Option<(u64, u64)> = None;
+    let mut stamp_lock_interval: Option<(u64, u64)> = None;
     let merged = (|| -> Result<String> {
         report_untouched(&checkout, &untouched);
         if checkout.switch_from.is_some() {
@@ -8184,8 +8392,12 @@ fn integrate_one(
             bail!("target moved during integration before merge; nothing recorded");
         }
         if let Some(stamp) = &mut prepared_stamp {
+            let lock_start = crate::verification_timing::monotonic_ns();
             let lock = store.lock_repository_events()?;
+            let lock_end = crate::verification_timing::monotonic_ns();
+            stamp_lock_interval = lock_start.zip(lock_end).filter(|(s, e)| e >= s);
             store.ensure_repository_event_allowed(&stamp.event)?;
+            let ref_start = crate::verification_timing::monotonic_ns();
             gitio::update_refs(&wt, &stamp.ref_updates)?;
             // Refs have moved while `stamp.event` is unpublished. Every
             // subsequent failure before event publication routes through
@@ -8200,6 +8412,8 @@ fn integrate_one(
                     anyhow::anyhow!("checkout update failed: {error}"),
                 ));
             }
+            let ref_end = crate::verification_timing::monotonic_ns();
+            ref_update_interval = ref_start.zip(ref_end).filter(|(s, e)| e >= s);
             let verified = (|| -> Result<String> {
                 let head = gitio::fresh_read(|| gitio::head(&wt))?;
                 if head != stamp.new_head
@@ -8302,6 +8516,7 @@ fn integrate_one(
         } else if actual_shape == crate::model::IntegrationShape::FastForward {
             let target_ref = format!("refs/heads/{target}");
             let reflog = format!("arc integrate {}: fast-forward", st.slug);
+            let ref_start = crate::verification_timing::monotonic_ns();
             gitio::git(
                 &wt,
                 &[
@@ -8330,6 +8545,8 @@ fn integrate_one(
                 };
                 return Err(cause);
             }
+            let ref_end = crate::verification_timing::monotonic_ns();
+            ref_update_interval = ref_start.zip(ref_end).filter(|(s, e)| e >= s);
             let head = gitio::fresh_read(|| gitio::head(&wt))?;
             if head != approved_head
                 || gitio::fresh_read(|| gitio::branch_head(&wt, &target))
@@ -8343,6 +8560,7 @@ fn integrate_one(
             }
             head
         } else {
+            let ref_start = crate::verification_timing::monotonic_ns();
             if let Err(e) = gitio::git(
                 &wt,
                 &[
@@ -8361,6 +8579,8 @@ fn integrate_one(
             ) {
                 bail!("merge failed: {e}");
             }
+            let ref_end = crate::verification_timing::monotonic_ns();
+            ref_update_interval = ref_start.zip(ref_end).filter(|(s, e)| e >= s);
 
             let merged = gitio::fresh_read(|| gitio::head(&wt))?;
             let parents = gitio::commit_parents(&wt, &merged)?;
@@ -8431,11 +8651,20 @@ fn integrate_one(
         st = store.state(&change_id)?;
         st.target_branch = target.clone();
     }
+    if let Some((start, end)) = stamp_lock_interval {
+        stage_recorder.record_lock_interval(Some(start), Some(end));
+    }
+    if let Some((start, end)) = ref_update_interval {
+        stage_recorder.record_ref_update(Some(start), Some(end));
+    }
     if let Payload::ChangeIntegrated {
-        integrated_commit, ..
+        integrated_commit,
+        stage_timings,
+        ..
     } = &mut ev.payload
     {
         *integrated_commit = merged.clone();
+        *stage_timings = stage_recorder.build().map(Box::new);
     }
     ev.created_at = chrono::Utc::now();
     if let Err(error) = store.append_local_event(&mut ev) {
@@ -10607,6 +10836,7 @@ mod pipe_deadline_tests {
         run_gate_in_shell(
             crate::slots::shell(cwd)?,
             0,
+            None,
             cmd,
             cwd,
             timeout_seconds.map(Duration::from_secs),

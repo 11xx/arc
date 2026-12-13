@@ -4531,3 +4531,286 @@ Composed land refuses with exit 24 when stable.txt is touched.
         .assert()
         .code(3);
 }
+
+/// Claim: `arc land` records monotonic stage timings once on `landing-completed`
+/// (shared across members without double-counting), distinguishes fresh gate
+/// execution from reuse and preparation from run time, merges concurrent
+/// parallel gate intervals without inflating totals, captures pre-publication
+/// checkout hooks while refusing hook failure cleanly, keeps split child
+/// receipts separate, and preserves `ref_update` gaps on interrupted recovery
+/// before `applied`.
+#[test]
+fn land_stage_timings_cover_execution_reuse_parallel_hooks_split_and_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Fresh execution (with preparation) vs reuse, shared across a 2-member stack.
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/gates.toml"),
+        "[gates.smoke]\ncommand = \"sleep 0.12\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.root.join(".arc/worktrees.toml"),
+        "[prepare]\ncommand = 'sleep 0.15'\ntimeout = '5s'\n",
+    )
+    .unwrap();
+    git(&repo.root, &["add", ".arc"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "test: declare gates and prepare"],
+    );
+    let (a, _, a_head) = reviewed_change(&repo, "stack-a", None);
+    let (b, _, _) = reviewed_change(&repo, "stack-b", Some(&a_head));
+    repo.arc(&repo.root)
+        .args(["land", &a, &b])
+        .assert()
+        .success();
+    let completions: Vec<Value> = repository_events(&repo)
+        .into_iter()
+        .filter(|e| e["event_type"] == "landing-completed")
+        .collect();
+    assert_eq!(completions.len(), 1);
+    let stages = &completions[0]["stage_timings"];
+    assert_eq!(stages["verification"]["kind"], "executed", "{stages}");
+    assert_eq!(stages["verification"]["executed_gates"], 1, "{stages}");
+    assert_eq!(stages["verification"]["reused_gates"], 0, "{stages}");
+    assert!(
+        stages["verification"]["run_ms"].as_u64().unwrap() >= 100,
+        "fresh execution run_ms missing: {stages}"
+    );
+    assert!(
+        stages["verification"]["prepare_ms"].as_u64().unwrap() >= 100,
+        "preparation time not separated: {stages}"
+    );
+    assert!(stages["lock_wait"]["elapsed_ms"].is_u64(), "{stages}");
+    assert!(stages["ref_update"]["elapsed_ms"].is_u64(), "{stages}");
+    assert!(stages.get("push").is_none(), "{stages}");
+    // Both members share the exact same landing receipt & attempt (no double counting).
+    let show_a = json_stdout(repo.arc(&repo.root).args(["show", &a, "--json"]));
+    let show_b = json_stdout(repo.arc(&repo.root).args(["show", &b, "--json"]));
+    assert_eq!(show_a["closure"]["stage_timings"], *stages);
+    assert_eq!(show_b["closure"]["stage_timings"], *stages);
+    assert_eq!(
+        show_a["closure"]["landing"]["attempt"],
+        show_b["closure"]["landing"]["attempt"]
+    );
+
+    // 2. Reuse: pre-verified stack head records `kind: "reused"` with `run_ms == 0`.
+    let repo_reuse = gated_repo();
+    let (r1, _, r1_head) = reviewed_change(&repo_reuse, "reuse-a", None);
+    let (r2, r2_wt, _) = reviewed_change(&repo_reuse, "reuse-b", Some(&r1_head));
+    repo_reuse
+        .arc(&r2_wt)
+        .args(["verify", &r2, "--all"])
+        .assert()
+        .success();
+    repo_reuse
+        .arc(&repo_reuse.root)
+        .args(["land", &r1, &r2])
+        .assert()
+        .success();
+    let reuse_completion = repository_events(&repo_reuse)
+        .into_iter()
+        .find(|e| e["event_type"] == "landing-completed")
+        .unwrap();
+    let reuse_stages = &reuse_completion["stage_timings"];
+    assert_eq!(
+        reuse_stages["verification"]["kind"], "reused",
+        "{reuse_stages}"
+    );
+    assert_eq!(
+        reuse_stages["verification"]["executed_gates"], 0,
+        "{reuse_stages}"
+    );
+    assert_eq!(
+        reuse_stages["verification"]["reused_gates"], 1,
+        "{reuse_stages}"
+    );
+    assert_eq!(reuse_stages["verification"]["run_ms"], 0, "{reuse_stages}");
+    assert!(
+        reuse_stages["ref_update"]["elapsed_ms"].is_u64(),
+        "{reuse_stages}"
+    );
+
+    // 3. Parallel concurrent checks do NOT inflate total stage wall time.
+    let repo_par = Repo::new();
+    repo_par.redeclare_gates(
+        "[gates.pa]\ncommand = 'sleep ${GATE_SLEEP:-0}'\nconcurrent = true\nbudget = '10s'\ntimeout = '5s'\n\
+         [gates.pb]\ncommand = 'sleep ${GATE_SLEEP:-0}'\nconcurrent = true\nbudget = '10s'\ntimeout = '5s'\n",
+    );
+    let (p1, p1_wt, _) = reviewed_change(&repo_par, "par-one", None);
+    repo_par
+        .arc(&p1_wt)
+        .args(["gates", "measure", "--concurrent"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("concurrent batch accepted"));
+    repo_par
+        .arc(&repo_par.root)
+        .env("GATE_SLEEP", "0.35")
+        .args(["land", &p1])
+        .assert()
+        .success();
+    let par_completion = repository_events(&repo_par)
+        .into_iter()
+        .find(|e| e["event_type"] == "landing-completed")
+        .unwrap();
+    let par_verif = &par_completion["stage_timings"]["verification"];
+    assert_eq!(par_verif["kind"], "executed", "{par_verif}");
+    assert_eq!(par_verif["executed_gates"], 2, "{par_verif}");
+    let stage_run_ms = par_verif["run_ms"].as_u64().unwrap();
+    let stage_span_ms = par_verif["span"]["elapsed_ms"].as_u64().unwrap();
+    let par_show = json_stdout(repo_par.arc(&repo_par.root).args(["show", &p1, "--json"]));
+    let indiv_sum: u64 = par_show["verifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["run_ms"].as_u64())
+        .sum();
+    assert!(
+        indiv_sum >= 600,
+        "each concurrent gate should run >=300ms: sum={indiv_sum}"
+    );
+    assert!(
+        stage_run_ms >= 300 && stage_run_ms < indiv_sum - 150,
+        "concurrent intervals inflated verification.run_ms: stage_run_ms={stage_run_ms}, indiv_sum={indiv_sum}, {par_verif}"
+    );
+    assert!(
+        stage_run_ms <= stage_span_ms + 5,
+        "stage run_ms exceeded wall span: {par_verif}"
+    );
+
+    // 4. Pre-publication checkout hook measured on composed landing, and hook failure aborts cleanly.
+    let repo_hook = gated_repo();
+    let (h1, _, _) = reviewed_change(&repo_hook, "hook-a", None);
+    let (h2, _, _) = reviewed_change(&repo_hook, "hook-b", None);
+    let hook_path = repo_hook.root.join(".git/hooks/post-checkout");
+    // Failing hook aborts composed landing cleanly with no LandingCompleted.
+    fs::write(&hook_path, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    let before_head = git_out(&repo_hook.root, &["rev-parse", "master"]);
+    repo_hook
+        .arc(&repo_hook.root)
+        .args(["land", &h1, &h2, "--debt", "hook failure test"])
+        .assert()
+        .failure();
+    assert_eq!(
+        git_out(&repo_hook.root, &["rev-parse", "master"]),
+        before_head
+    );
+    assert!(
+        !repository_events(&repo_hook)
+            .iter()
+            .any(|e| e["event_type"] == "landing-completed"),
+        "failed hook must not publish landing-completed"
+    );
+    // Succeeding slow hook records its monotonic span in `stage_timings.hooks`.
+    fs::write(&hook_path, "#!/bin/sh\nsleep 0.15\n").unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    repo_hook
+        .arc(&repo_hook.root)
+        .args(["land", &h1, &h2, "--debt", "hook success test"])
+        .assert()
+        .success();
+    let hook_completion = repository_events(&repo_hook)
+        .into_iter()
+        .find(|e| e["event_type"] == "landing-completed")
+        .unwrap();
+    let hook_stages = &hook_completion["stage_timings"];
+    assert!(
+        hook_stages["hooks"]["elapsed_ms"].as_u64().unwrap() >= 120,
+        "pre-publication checkout hook not measured: {hook_stages}"
+    );
+    assert!(
+        hook_stages["ref_update"]["elapsed_ms"].is_u64(),
+        "{hook_stages}"
+    );
+    assert!(hook_stages.get("push").is_none(), "{hook_stages}");
+
+    // 5. Split landing: prefix child records its own receipt without failing parent contamination.
+    let repo_split = Repo::new();
+    repo_split.redeclare_gates("[gates.no-d]\ncommand = \"test ! -f d.txt\"\n");
+    let (sa, _, _) = reviewed_change(&repo_split, "a", None);
+    let (sd, _, _) = reviewed_change(&repo_split, "d", None);
+    let split = repo_split
+        .arc(&repo_split.root)
+        .args([
+            "land",
+            &sa,
+            &sd,
+            "--debt",
+            "split timing",
+            "--max-attempts",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(split.status.code(), Some(5), "{}", stderr_of(&split));
+    let split_completions: Vec<Value> = repository_events(&repo_split)
+        .into_iter()
+        .filter(|e| e["event_type"] == "landing-completed")
+        .collect();
+    assert_eq!(split_completions.len(), 1);
+    let split_stages = &split_completions[0]["stage_timings"];
+    assert_eq!(
+        split_stages["verification"]["executed_gates"], 1,
+        "{split_stages}"
+    );
+    assert!(
+        split_stages["ref_update"]["elapsed_ms"].is_u64(),
+        "{split_stages}"
+    );
+    assert_eq!(
+        json_stdout(
+            repo_split
+                .arc(&repo_split.root)
+                .args(["show", &sa, "--json"])
+        )["closure"]["stage_timings"],
+        *split_stages
+    );
+
+    // 6. Interrupted landing recovery preserves `ref_update` gap when crashed at `moved`,
+    // and preserves recorded `ref_update` when crashed at `applied`.
+    for (phase, expect_ref_update) in [("moved", false), ("applied", true)] {
+        let repo_crash = gated_repo();
+        let (c1, _, c1_head) = reviewed_change(&repo_crash, "crash-a", None);
+        let (c2, _, _) = reviewed_change(&repo_crash, "crash-b", Some(&c1_head));
+        let crashed = repo_crash
+            .arc(&repo_crash.root)
+            .env("ARC_TEST_LANDING_CRASH", phase)
+            .args(["land", &c1, &c2])
+            .output()
+            .unwrap();
+        assert_eq!(crashed.status.code(), Some(86), "{}", stderr_of(&crashed));
+        let attempt = String::from_utf8_lossy(&crashed.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("landing: "))
+            .unwrap()
+            .to_string();
+        repo_crash
+            .arc(&repo_crash.root)
+            .args(["land", "--recover", &attempt])
+            .assert()
+            .success();
+        let rec_completion = repository_events(&repo_crash)
+            .into_iter()
+            .find(|e| e["event_type"] == "landing-completed")
+            .unwrap();
+        let rec_stages = &rec_completion["stage_timings"];
+        assert!(
+            rec_stages["lock_wait"]["elapsed_ms"].is_u64(),
+            "{phase}: {rec_stages}"
+        );
+        assert!(
+            rec_stages["verification"]["span"]["elapsed_ms"].is_u64(),
+            "{phase}: {rec_stages}"
+        );
+        assert_eq!(
+            rec_stages.get("ref_update").is_some(),
+            expect_ref_update,
+            "crash at {phase}: {rec_stages}"
+        );
+    }
+}

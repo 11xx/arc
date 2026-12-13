@@ -341,3 +341,175 @@ fn stats_uses_command_time_and_legacy_events_replay_unchanged() {
     assert_eq!(report["changes"][0]["gate_seconds"]["unit"], 19, "{report}");
     assert_eq!(bytes(), before, "reading modified legacy events");
 }
+
+/// Claim: `arc integrate` records monotonic stage timings (`lock_wait`,
+/// `verification` marked `reused`, `ref_update`, and absent `hooks`/`push`),
+/// measures an induced lock wait in `lock_wait.elapsed_ms`, preserves
+/// `closure.stage_timings` across closed-change cache reads, and leaves
+/// missing/legacy, partial-movement (`already-contained`), and post-publication
+/// hook gaps explicitly `None` rather than fabricating them.
+#[test]
+fn integrate_stage_timings_measure_lock_wait_and_preserve_gaps() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Success + induced lock wait + P1 closed-change cache round-trip + legacy gap.
+    let repo = Repo::new();
+    declare(&repo, "true", "");
+    let (id, wt) = begin(&repo, false);
+    repo.commit(&wt, "work.txt", "ok\n", "feat: stage timings");
+    stdout(repo.arc(&wt).args(["snapshot", &id]));
+    repo.arc(&wt)
+        .args(["verify", &id, "--gate", "unit"])
+        .assert()
+        .success();
+    repo.arc(&wt)
+        .args(["review", &id, "--verdict", "approved"])
+        .assert()
+        .success();
+
+    // Induce a real lock wait on the change's transition lock while `integrate` waits.
+    let lock_dir = repo.root.join(".git/arc/locks");
+    fs::create_dir_all(&lock_dir).unwrap();
+    let lock_path = lock_dir.join(format!("{id}.lock"));
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    // SAFETY: fixture owns the lock file descriptor and inotify descriptor.
+    let notifications = unsafe {
+        assert_eq!(libc::flock(lock.as_raw_fd(), libc::LOCK_EX), 0);
+        let fd = libc::inotify_init1(libc::IN_CLOEXEC);
+        assert!(fd >= 0);
+        let name = std::ffi::CString::new(lock_path.to_str().unwrap()).unwrap();
+        assert!(libc::inotify_add_watch(fd, name.as_ptr(), libc::IN_OPEN) >= 0);
+        fs::File::from_raw_fd(fd)
+    };
+    let mut cmd = repo.arc(&repo.root);
+    cmd.args(["integrate", &id]);
+    let integrator = thread::spawn(move || cmd.output().unwrap());
+    let mut ready = libc::pollfd {
+        fd: notifications.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll borrows one initialized pollfd, bounded to ten seconds.
+    let observed = unsafe { libc::poll(&mut ready, 1, 10_000) };
+    thread::sleep(Duration::from_millis(300));
+    drop(lock);
+    let output = integrator.join().unwrap();
+    assert_eq!(observed, 1, "integrator never opened transition lock");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = stdout(repo.arc(&repo.root).args([
+        "events",
+        "--change",
+        &id,
+        "--type",
+        "change-integrated",
+    ]));
+    let integrated: serde_json::Value =
+        serde_json::from_str(events.lines().last().unwrap()).unwrap();
+    let stages = &integrated["stage_timings"];
+    assert!(
+        stages["lock_wait"]["elapsed_ms"].as_u64().unwrap() >= 250,
+        "induced lock wait not measured: {stages}"
+    );
+    assert!(stages["lock_wait"]["start_offset_ms"].is_u64(), "{stages}");
+    assert_eq!(stages["verification"]["kind"], "reused", "{stages}");
+    assert_eq!(stages["verification"]["executed_gates"], 0, "{stages}");
+    assert_eq!(stages["verification"]["reused_gates"], 1, "{stages}");
+    assert_eq!(stages["verification"]["run_ms"], 0, "{stages}");
+    assert!(
+        stages["verification"]["span"]["elapsed_ms"].is_u64(),
+        "{stages}"
+    );
+    assert!(stages["ref_update"]["elapsed_ms"].is_u64(), "{stages}");
+    assert!(
+        stages["ref_update"]["start_offset_ms"].as_u64().unwrap()
+            >= stages["lock_wait"]["start_offset_ms"].as_u64().unwrap(),
+        "{stages}"
+    );
+    assert!(
+        stages.get("hooks").is_none(),
+        "no pre-pub hook ran: {stages}"
+    );
+    assert!(stages.get("push").is_none(), "arc never pushed: {stages}");
+
+    // First and second `arc show --json` (warming and hitting the P1 closed-change cache)
+    // must preserve `closure.stage_timings` losslessly.
+    let first_show = json_stdout(repo.arc(&repo.root).args(["show", &id, "--json"]));
+    let second_show = json_stdout(repo.arc(&repo.root).args(["show", &id, "--json"]));
+    assert_eq!(first_show["closure"]["stage_timings"], *stages);
+    assert_eq!(second_show["closure"]["stage_timings"], *stages);
+
+    // Legacy record without `stage_timings` stays absent (never fabricated).
+    rewrite_event(&repo, &id, "change-integrated", |event| {
+        event.as_object_mut().unwrap().remove("stage_timings");
+    });
+    let legacy_show = json_stdout(repo.arc(&repo.root).args(["show", &id, "--json"]));
+    assert!(
+        legacy_show["closure"].get("stage_timings").is_none(),
+        "legacy closure must not invent stage_timings: {legacy_show}"
+    );
+
+    // 2. Partial movement (`already-contained` after ref moved before publication) keeps
+    // `ref_update` absent, and post-publication cleanup hooks stay absent on `change-integrated`.
+    let repo2 = Repo::new();
+    declare(&repo2, "true", "");
+    let (id2, wt2) = begin(&repo2, false);
+    repo2.commit(&wt2, "partial.txt", "ok\n", "feat: partial move");
+    stdout(repo2.arc(&wt2).args(["snapshot", &id2]));
+    repo2
+        .arc(&wt2)
+        .args(["verify", &id2, "--gate", "unit"])
+        .assert()
+        .success();
+    repo2
+        .arc(&wt2)
+        .args(["review", &id2, "--verdict", "approved"])
+        .assert()
+        .success();
+    let head2 = repo2.head(&wt2);
+    // Simulate prior partial movement: target already holds the approved head before `integrate`.
+    git(&repo2.root, &["merge", "--ff-only", &head2]);
+    // Install a post-publication hook that runs during `--cleanup` branch deletion (after closure).
+    let marker = repo2.home.join("post-pub-hook-ran");
+    let ref_hook = repo2.root.join(".git/hooks/reference-transaction");
+    fs::write(
+        &ref_hook,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = committed ]; then sleep 0.1; touch '{}'; fi\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ref_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    repo2
+        .arc(&repo2.root)
+        .args(["integrate", &id2, "--cleanup"])
+        .assert()
+        .success();
+    assert!(
+        marker.exists(),
+        "post-publication cleanup hook should have run"
+    );
+    let show2 = json_stdout(repo2.arc(&repo2.root).args(["show", &id2, "--json"]));
+    let stages2 = &show2["closure"]["stage_timings"];
+    assert_eq!(show2["closure"]["shape"], "already-contained", "{show2}");
+    assert!(
+        stages2.get("ref_update").is_none(),
+        "already-contained partial movement must not invent ref_update: {stages2}"
+    );
+    assert!(
+        stages2.get("hooks").is_none(),
+        "post-publication cleanup hook must not be backfilled onto closure: {stages2}"
+    );
+    assert!(stages2.get("push").is_none(), "{stages2}");
+}

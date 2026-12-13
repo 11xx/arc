@@ -1913,6 +1913,7 @@ mod tests {
                 superseded_by: None,
                 range_base: None,
                 landing: None,
+                stage_timings: None,
                 correspondence: Vec::new(),
                 event_id: "event".into(),
                 created_at: Utc::now(),

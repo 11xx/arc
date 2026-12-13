@@ -2419,11 +2419,18 @@ pub fn populate_worktree(path: &Path) -> Result<()> {
 }
 
 /// Write an allocated worktree's files and run its checkout hooks.
+pub fn populate_checkout(path: &Path) -> Result<()> {
+    populate_checkout_timed(path).map(|_| ())
+}
+
+/// Write an allocated worktree's files and run its checkout hooks, returning
+/// the monotonic `(start_ns, end_ns)` span of the `post-checkout` hook when an
+/// executable hook actually ran.
 #[allow(
     clippy::disallowed_methods,
     reason = "A Git hook runs with Git's authority, as it does when Git fires it."
 )]
-pub fn populate_checkout(path: &Path) -> Result<()> {
+pub fn populate_checkout_timed(path: &Path) -> Result<Option<(u64, u64)>> {
     git(path, &["read-tree", "--reset", "-u", "HEAD"])?;
     let format = git(path, &["rev-parse", "--show-object-format"])?;
     let null_oid = match format.as_str() {
@@ -2437,19 +2444,22 @@ pub fn populate_checkout(path: &Path) -> Result<()> {
     if fs::metadata(&hook)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
     {
+        let start_ns = crate::verification_timing::monotonic_ns();
         let output = crate::child_command::command(&hook)
             .args([&null_oid, &head, "1"])
             .current_dir(path)
             .counted_output()
             .context("cannot run post-checkout hook")?;
+        let end_ns = crate::verification_timing::monotonic_ns();
         if !output.status.success() {
             bail!(
                 "post-checkout hook failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
+        return Ok(start_ns.zip(end_ns).filter(|(start, end)| end >= start));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Remove a worktree. Fails loudly when Git refuses — uncommitted or

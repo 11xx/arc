@@ -3457,6 +3457,7 @@ fn run_attempt(
     report: &mut Attempted,
 ) -> Result<i32> {
     let started_at = chrono::Utc::now();
+    let mut stage_recorder = crate::verification_timing::LandingStageRecorder::new();
     let planned = match plan(
         ctx,
         store,
@@ -3503,7 +3504,7 @@ fn run_attempt(
     };
     store.write_landing_intent(&intent)?;
     {
-        let _repository_events = store.lock_repository_events()?;
+        let _repository_events = stage_recorder.time_lock(|| store.lock_repository_events())?;
         let mut prepared = ctx.event(
             store,
             Store::REPOSITORY_SCOPE,
@@ -3533,6 +3534,8 @@ fn run_attempt(
     // the top head so one member's combined receipt never authorizes another.
     let needs_compose = pinned.shape == Shape::Composed || any_stamping;
     let has_distinct_obligations = composed_obligations.len() != gate_declarations.len();
+    let mut verification_collector =
+        crate::verification_timing::VerificationStageCollector::new(stage_recorder.origin_ns());
     let composed_evidence = if needs_compose || has_distinct_obligations {
         if needs_compose {
             match compose(ctx, store, &mut pinned, &mut intent, &projected_trailers) {
@@ -3557,7 +3560,17 @@ fn run_attempt(
         // The gates every member requires run at the landing head, once per
         // distinct `(gate, gate_trailers)` obligation, in a checkout the
         // attempt owns, with no ledger or change lock held.
-        let gated = gate_composed(ctx, store, &pinned, &composed_obligations, &top, &attempt);
+        verification_collector.begin();
+        let gated = gate_composed(
+            ctx,
+            store,
+            &pinned,
+            &composed_obligations,
+            &top,
+            &attempt,
+            &mut verification_collector,
+        );
+        verification_collector.end();
         match gated {
             Ok((0, evidence)) => Some(evidence),
             Ok((_, evidence)) => {
@@ -3596,6 +3609,7 @@ fn run_attempt(
     } else {
         // One gate run at the top head, with no ledger or change lock held:
         // a gate command may itself run arc.
+        verification_collector.begin();
         let gated = super::gatekeeping::verify_landing_stack(
             ctx,
             &top,
@@ -3628,7 +3642,9 @@ fn run_attempt(
             },
             &pinned.target_branch,
             &gate_declarations,
+            &mut verification_collector,
         );
+        verification_collector.end();
         let gate_code = match gated {
             Ok(code) => code,
             Err(error) => {
@@ -3671,6 +3687,8 @@ fn run_attempt(
         }
         None
     };
+    stage_recorder.set_verification(verification_collector.finish_verification());
+    stage_recorder.extend_hook_intervals(verification_collector.hook_intervals());
     crash_point("gated");
     #[cfg(debug_assertions)]
     crate::import_authorization::test_rendezvous("landing-gated")?;
@@ -3685,6 +3703,7 @@ fn run_attempt(
         intent,
         started_at,
         composed_evidence,
+        stage_recorder,
     )
 }
 
@@ -3935,12 +3954,30 @@ fn gate_composed(
     gates: &[(String, crate::gates::Gate)],
     top: &str,
     attempt: &str,
+    collector: &mut crate::verification_timing::VerificationStageCollector,
 ) -> Result<(i32, super::gatekeeping::LandingEvidence)> {
     let commit = plan.after().to_string();
     let tree = plan.installed_tree().to_string();
     let confinement = crate::confinement::at(&ctx.cwd, &plan.target_before)?;
     let _confinement = crate::confinement::Scope::new(&confinement);
+    let checkout_start = crate::verification_timing::monotonic_ns();
     let checkout = gate_checkout(ctx, store, attempt, &commit)?;
+    let checkout_end = crate::verification_timing::monotonic_ns();
+    let preparation_ms = match &checkout {
+        GateCheckout::Scratch(scratch) => {
+            if let Some((start, end)) = scratch.hook_interval {
+                collector.record_hook(Some(start), Some(end));
+            }
+            if let Some((start, end)) = scratch.preparation_interval {
+                collector.record_prepare(Some(start), Some(end));
+            }
+            scratch.preparation_ms
+        }
+        GateCheckout::Slot(_, _) => {
+            collector.record_prepare(checkout_start, checkout_end);
+            0
+        }
+    };
     super::gatekeeping::verify_landing_head(
         ctx,
         store,
@@ -3951,7 +3988,9 @@ fn gate_composed(
             tree: &tree,
             checkout: checkout.path(),
             attempt,
+            preparation_ms,
         },
+        collector,
     )
 }
 
@@ -3967,9 +4006,10 @@ fn commit(
     mut intent: landing::Intent,
     started_at: chrono::DateTime<chrono::Utc>,
     composed_evidence: Option<super::gatekeeping::LandingEvidence>,
+    mut stage_recorder: crate::verification_timing::LandingStageRecorder,
 ) -> Result<i32> {
     let attempt = intent.attempt.clone();
-    let _authority = crate::replica::lock(store)?;
+    let _authority = stage_recorder.time_lock(|| crate::replica::lock(store))?;
     if let Some(refusal) = crate::replica::integration_refusal(store)? {
         abandon(
             ctx,
@@ -3980,8 +4020,8 @@ fn commit(
         eprintln!("Cannot land: {refusal}");
         return Ok(crate::replica::INTEGRATION_AUTHORITY_EXIT_CODE);
     }
-    let _target = store.lock_target(&pinned.target_branch)?;
-    let _graph = store.lock_graph()?;
+    let _target = stage_recorder.time_lock(|| store.lock_target(&pinned.target_branch))?;
+    let _graph = stage_recorder.time_lock(|| store.lock_graph())?;
     let mut sorted: Vec<&String> = pinned
         .members
         .iter()
@@ -3990,9 +4030,9 @@ fn commit(
     sorted.sort();
     let mut _transitions = Vec::new();
     for change_id in sorted {
-        _transitions.push(store.lock_transition(change_id)?);
+        _transitions.push(stage_recorder.time_lock(|| store.lock_transition(change_id))?);
     }
-    let _repository_events = store.lock_repository_events()?;
+    let _repository_events = stage_recorder.time_lock(|| store.lock_repository_events())?;
 
     let references: Vec<String> = pinned
         .members
@@ -4459,6 +4499,7 @@ fn commit(
             gate_evidence: gate_evidence.clone(),
             members: landed,
             started_at: Some(started_at),
+            stage_timings: stage_recorder.build().map(Box::new),
         };
         let mut authorized = intent.clone();
         authorized.phase = landing::Phase::Authorized;
@@ -4471,6 +4512,7 @@ fn commit(
     // Apply: the target and the applied ref move in one transaction.
     let target_ref = format!("refs/heads/{}", plan.target_branch);
     let applied = landing::applied_ref(&attempt);
+    let ref_start = crate::verification_timing::monotonic_ns();
     if let Err(error) = gitio::update_refs(
         &ctx.cwd,
         &[
@@ -4535,6 +4577,13 @@ fn commit(
                  ({rollback:#}); run `arc land --recover {attempt}`"
             ))),
         };
+    }
+    let ref_end = crate::verification_timing::monotonic_ns();
+    stage_recorder.record_ref_update(ref_start, ref_end);
+    if let Some(completion) = intent.completion.as_mut() {
+        if let Payload::LandingCompleted { stage_timings, .. } = &mut completion.payload {
+            *stage_timings = stage_recorder.build().map(Box::new);
+        }
     }
     intent.phase = landing::Phase::Applied;
     store.write_landing_intent(&intent)?;

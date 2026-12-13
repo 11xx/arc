@@ -338,6 +338,7 @@ impl Landings {
                 target_after,
                 members,
                 started_at,
+                stage_timings,
                 ..
             } = &completion.payload
             else {
@@ -373,6 +374,7 @@ impl Landings {
                 target_before,
                 target_after,
                 *started_at,
+                stage_timings.clone(),
             );
             derived.push(event);
         }
@@ -381,6 +383,7 @@ impl Landings {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn member_closure(
     member: &LandedMember,
     attempt: &str,
@@ -389,6 +392,7 @@ fn member_closure(
     target_before: &str,
     target_after: &str,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
+    stage_timings: Option<Box<crate::verification_timing::LandingStageTimings>>,
 ) -> Payload {
     Payload::ChangeIntegrated {
         authority_grant_event_id: None,
@@ -408,6 +412,7 @@ fn member_closure(
             range_base: member.range_base.clone(),
             target_after: target_after.to_string(),
         }),
+        stage_timings,
     }
 }
 

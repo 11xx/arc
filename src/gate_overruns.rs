@@ -2777,6 +2777,7 @@ mod tests {
                         })
                         .collect(),
                     started_at: Some(ts(6)),
+                    stage_timings: None,
                 },
             ),
             // Genuine publication pass (slow over-budget)
@@ -3205,6 +3206,7 @@ mod tests {
                     shape: None,
                     started_at: None,
                     landing: None,
+                    stage_timings: None,
                 },
             ),
             // ChangeIntegrated without authorization basis
@@ -3226,6 +3228,7 @@ mod tests {
                     shape: None,
                     started_at: None,
                     landing: None,
+                    stage_timings: None,
                 },
             ),
         ];
@@ -3332,6 +3335,7 @@ mod tests {
                     shape: None,
                     started_at: None,
                     landing: None,
+                    stage_timings: None,
                 },
             ));
         }
@@ -3661,6 +3665,7 @@ mod tests {
                         "unit", receipt_id, 10_000, run_ms, busy_host,
                     )),
                     landing: None,
+                    stage_timings: None,
                 },
             ));
         };
@@ -3730,6 +3735,7 @@ mod tests {
                     })
                     .collect(),
                 started_at: None,
+                stage_timings: None,
             },
         ));
         // Duplicate/reused landing on the SAME tree-1 must NOT occupy a second window slot!
@@ -3759,6 +3765,7 @@ mod tests {
                 source_head: "h-rt1".into(),
                 authorization: Some(auth1.clone()),
                 landing: None,
+                stage_timings: None,
             },
         ));
         // Two busy-host explained advisory landings on tree-2 and tree-3 -> still only 1 unexplained!

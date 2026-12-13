@@ -1764,6 +1764,11 @@ pub struct ClosureState {
     /// The landing this closure derives from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub landing: Option<ClosureLanding>,
+    /// Monotonic stage timings observed during this integration or landing.
+    /// Absent on legacy closures, asserted integrations, and records written
+    /// before arc recorded stage timings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_timings: Option<crate::verification_timing::LandingStageTimings>,
     /// For an asserted integration whose commits landed as other commits,
     /// each source commit and the commit asserted to be it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1823,6 +1828,7 @@ fn integrated_closure(
         )),
         range_base: None,
         landing: None,
+        stage_timings: None,
         correspondence: Vec::new(),
         event_id: ev.event_id.clone(),
         created_at: ev.created_at,
@@ -3660,6 +3666,7 @@ pub fn reduce_with_repository(
                         integrator: None,
                         range_base: None,
                         landing: None,
+                        stage_timings: None,
                         correspondence: Vec::new(),
                         event_id: ev.event_id.clone(),
                         created_at: ev.created_at,
@@ -4516,6 +4523,7 @@ pub fn reduce_with_repository(
                     external_reference: None,
                     range_base: None,
                     landing: None,
+                    stage_timings: None,
                     correspondence: Vec::new(),
                     event_id: ev.event_id.clone(),
                     created_at: ev.created_at,
@@ -4540,6 +4548,7 @@ pub fn reduce_with_repository(
                 shape,
                 started_at: _,
                 landing,
+                stage_timings,
             } => {
                 let mut closure = integrated_closure(
                     ev,
@@ -4605,6 +4614,7 @@ pub fn reduce_with_repository(
                     completion_event_id: landing.completion_event_id.clone(),
                     target_after: landing.target_after.clone(),
                 });
+                closure.stage_timings = stage_timings.as_deref().cloned();
                 closure.external_reference = authorization
                     .as_ref()
                     .and_then(|basis| basis.external_verdict.as_ref())
@@ -7590,6 +7600,8 @@ mod closed_cache_codec {
         range_base: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         landing: Option<ClosureLanding>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_timings: Option<crate::verification_timing::LandingStageTimings>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         correspondence: Vec<CorrespondedCommit>,
         event_id: String,
@@ -7652,6 +7664,7 @@ mod closed_cache_codec {
                 integrator,
                 range_base,
                 landing,
+                stage_timings,
                 correspondence,
                 event_id,
                 created_at,
@@ -7672,6 +7685,7 @@ mod closed_cache_codec {
                 integrator: integrator.clone(),
                 range_base: range_base.clone(),
                 landing: landing.clone(),
+                stage_timings: stage_timings.clone(),
                 correspondence: correspondence.clone(),
                 event_id: event_id.clone(),
                 created_at: *created_at,
@@ -7695,6 +7709,7 @@ mod closed_cache_codec {
                 integrator: self.integrator,
                 range_base: self.range_base,
                 landing: self.landing,
+                stage_timings: self.stage_timings,
                 correspondence: self.correspondence,
                 event_id: self.event_id,
                 created_at: self.created_at,
@@ -8566,6 +8581,7 @@ mod tests {
                     shape: None,
                     started_at: None,
                     landing: None,
+                    stage_timings: None,
                 },
             );
             let state = reduce(&[
@@ -8857,6 +8873,7 @@ mod tests {
                     shape,
                     started_at: None,
                     landing: None,
+                    stage_timings: None,
                 },
             );
             let json = serde_json::to_value(&integrated).unwrap();
@@ -8907,6 +8924,7 @@ mod tests {
                 shape: None,
                 started_at: None,
                 landing: None,
+                stage_timings: None,
             },
         )
     }
@@ -9703,6 +9721,7 @@ mod tests {
                     shape: None,
                     started_at: None,
                     landing: None,
+                    stage_timings: None,
                 },
             ));
         }
@@ -10197,6 +10216,7 @@ mod tests {
                 shape: None,
                 started_at: None,
                 landing: None,
+                stage_timings: None,
             },
         );
         vec![opened("fix"), patch, debt, integrated]
@@ -10454,6 +10474,7 @@ mod tests {
                     shape: None,
                     started_at: None,
                     landing: None,
+                    stage_timings: None,
                 },
             );
             let mut events = vec![open, patch, debt, integrated];
@@ -10653,6 +10674,7 @@ mod tests {
                     shape: None,
                     started_at: None,
                     landing: None,
+                    stage_timings: None,
                 },
             ),
         ];
@@ -10685,6 +10707,112 @@ mod tests {
                 excess_ms: Some(2_000),
                 busy_host_explained: false,
             }
+        );
+    }
+
+    /// Claim: `ClosureState.stage_timings` reduces losslessly from
+    /// `ChangeIntegrated`, round-trips through `CachedChangeState` without
+    /// altering any present or absent stage, and stays `None` on legacy
+    /// closures. Rejects dropping `stage_timings` or fabricating gaps in the
+    /// closed-change cache codec.
+    #[test]
+    fn closed_change_cache_preserves_landing_stage_timings_losslessly() {
+        use crate::verification_timing::{
+            LandingStageTimings, StageSpan, VerificationStageKind, VerificationStageTimings,
+        };
+        let timings = LandingStageTimings {
+            lock_wait: Some(StageSpan {
+                start_offset_ms: 2,
+                elapsed_ms: 17,
+            }),
+            verification: Some(VerificationStageTimings {
+                kind: Some(VerificationStageKind::Mixed),
+                span: Some(StageSpan {
+                    start_offset_ms: 20,
+                    elapsed_ms: 410,
+                }),
+                admission_ms: Some(15),
+                prepare_ms: Some(45),
+                run_ms: Some(320),
+                executed_gates: Some(1),
+                reused_gates: Some(2),
+            }),
+            ref_update: Some(StageSpan {
+                start_offset_ms: 435,
+                elapsed_ms: 12,
+            }),
+            hooks: None,
+            push: None,
+        };
+        let events = vec![
+            ev(
+                "01",
+                serde_json::from_value(serde_json::json!({
+                    "event_type": "change-opened",
+                    "slug": "stage-cache",
+                    "title": "stage cache",
+                    "profile": "local",
+                    "target_branch": "master",
+                    "branch": "arc/stage-cache",
+                    "base": "a".repeat(40),
+                    "blocked_by": [],
+                    "tags": []
+                }))
+                .unwrap(),
+            ),
+            ev(
+                "02",
+                Payload::ChangeIntegrated {
+                    authority_grant_event_id: None,
+                    provisional_resolutions: Vec::new(),
+                    integrated_commit: "b".repeat(40),
+                    source_patchset_id: "ps-1".into(),
+                    source_head: "b".repeat(40),
+                    target_branch: "master".into(),
+                    target_before: "a".repeat(40),
+                    authorization: None,
+                    already_contained: false,
+                    shape: Some(crate::model::IntegrationShape::FastForward),
+                    started_at: None,
+                    landing: None,
+                    stage_timings: Some(Box::new(timings.clone())),
+                },
+            ),
+        ];
+        let reduced = reduce(&events).unwrap();
+        assert_eq!(
+            reduced.closure.as_ref().unwrap().stage_timings.as_ref(),
+            Some(&timings)
+        );
+        let cached = CachedChangeState::from_state(&reduced).unwrap();
+        let bytes = serde_json::to_vec(&cached).unwrap();
+        let decoded: CachedChangeState = serde_json::from_slice(&bytes).unwrap();
+        let restored = decoded.into_state().unwrap();
+        assert_eq!(
+            restored.closure.as_ref().unwrap().stage_timings.as_ref(),
+            Some(&timings)
+        );
+        assert_eq!(
+            restored
+                .closure
+                .as_ref()
+                .unwrap()
+                .stage_timings
+                .as_ref()
+                .unwrap()
+                .hooks,
+            None
+        );
+        assert_eq!(
+            restored
+                .closure
+                .as_ref()
+                .unwrap()
+                .stage_timings
+                .as_ref()
+                .unwrap()
+                .push,
+            None
         );
     }
 }

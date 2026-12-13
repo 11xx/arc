@@ -32,10 +32,16 @@ pub struct AcceptanceStep {
     outcome: String,
     exit_code: Option<i32>,
     event_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_offset_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elapsed_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
 pub struct AcceptanceResult {
+    #[serde(skip)]
+    origin_ns: Option<u64>,
     schema: &'static str,
     change_id: Option<String>,
     source_replica_id: Option<String>,
@@ -170,11 +176,15 @@ fn step<T>(
     result.stopped_at = Some(name.to_string());
     let before =
         accept_effects::observation(ctx, result.change_id.as_deref(), result.worktree.as_deref());
+    let started_ns = crate::verification_timing::monotonic_ns();
     let (mut value, output) = if before.errors.is_empty() {
         crate::operation_output::capture(operation)
     } else {
         (refuse(1, before.errors.join("\n")), String::new())
     };
+    let finished_ns = crate::verification_timing::monotonic_ns();
+    let timing_span =
+        crate::verification_timing::span_from_ns(result.origin_ns, started_ns, finished_ns);
     let after =
         accept_effects::observation(ctx, result.change_id.as_deref(), result.worktree.as_deref());
     let (effects, event_ids) = accept_effects::effects(ctx, &before, after, &argv);
@@ -205,6 +215,8 @@ fn step<T>(
         outcome,
         exit_code: Some(code),
         event_ids,
+        start_offset_ms: timing_span.map(|span| span.start_offset_ms),
+        elapsed_ms: timing_span.map(|span| span.elapsed_ms),
     });
     value
 }
@@ -1073,6 +1085,8 @@ fn execute_acceptance(
                 outcome: "planned; signing and verification outcomes are conditional".into(),
                 exit_code: None,
                 event_ids: Vec::new(),
+                start_offset_ms: None,
+                elapsed_ms: None,
             });
         }
         result.stopped_at = None;
@@ -1342,6 +1356,8 @@ fn execute_acceptance(
             ),
             exit_code: Some(0),
             event_ids: Vec::new(),
+            start_offset_ms: None,
+            elapsed_ms: None,
         });
     }
     if gates
@@ -1685,6 +1701,7 @@ pub fn accept_role_refusal(
     role: &str,
 ) -> Result<i32> {
     let result = AcceptanceResult {
+        origin_ns: None,
         schema: ACCEPT_SCHEMA,
         change_id: None,
         source_replica_id: None,
@@ -1710,6 +1727,7 @@ pub fn accept_role_refusal(
 
 pub fn accept(ctx: &Ctx, args: AcceptArgs) -> Result<i32> {
     let mut result = AcceptanceResult {
+        origin_ns: crate::verification_timing::monotonic_ns(),
         schema: ACCEPT_SCHEMA,
         change_id: None,
         source_replica_id: None,
