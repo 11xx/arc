@@ -402,7 +402,7 @@ impl Drop for Lease {
             return;
         }
         self.finished = true;
-        drop(self.file.take());
+        release_flock(self.file.take());
         let _ = mark_finished(&self.state_dir, &self.lock_path, &self.request_id);
     }
 }
@@ -855,12 +855,30 @@ fn touch_wake(state_dir: &Path) {
     }
 }
 
-fn lock_meta_exclusive(state_dir: &Path) -> Result<File> {
+fn release_flock(file: Option<File>) {
+    if let Some(file) = file {
+        // Explicitly unlock the open file description before closing so a
+        // concurrent thread between fork() and exec() cannot keep the flock
+        // held until exec closes O_CLOEXEC descriptors.
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        drop(file);
+    }
+}
+
+struct MetaLock(File);
+
+impl Drop for MetaLock {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn lock_meta_exclusive(state_dir: &Path) -> Result<MetaLock> {
     let file = open_regular_rw(&meta_lock_path(state_dir))?;
     loop {
         // SAFETY: flock borrows a descriptor owned by `file`.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(file);
+            return Ok(MetaLock(file));
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
@@ -869,14 +887,14 @@ fn lock_meta_exclusive(state_dir: &Path) -> Result<File> {
     }
 }
 
-fn lock_meta_shared_if_exists(state_dir: &Path) -> Result<Option<File>> {
+fn lock_meta_shared_if_exists(state_dir: &Path) -> Result<Option<MetaLock>> {
     let Some(file) = open_existing_regular_ro(&meta_lock_path(state_dir))? else {
         return Ok(None);
     };
     loop {
         // SAFETY: flock(LOCK_SH) works on O_RDONLY descriptors on Linux.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } == 0 {
-            return Ok(Some(file));
+            return Ok(Some(MetaLock(file)));
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
@@ -1485,7 +1503,7 @@ fn is_waiter_alive(state_dir: &Path, receipt: &Receipt) -> bool {
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc == 0 {
                 // Nobody holds the waiter lock: waiter exited or crashed.
-                drop(file);
+                release_flock(Some(file));
                 false
             } else {
                 std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
@@ -1511,7 +1529,7 @@ fn probe_lock_held(lock_path: &Path) -> bool {
     // SAFETY: non-blocking flock probe on an owned fresh open file description.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
-        drop(file);
+        release_flock(Some(file));
         false
     } else {
         std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
@@ -1809,12 +1827,12 @@ impl WaitingCleanup {
                     }
                 }
             }
-            drop(self.waiter_lock.take());
+            release_flock(self.waiter_lock.take());
             let _ = fs::remove_file(waiter_lock_path(&self.state_dir, &self.request_id));
             let _ = reconcile_on_disk(&self.state_dir, &self.lock_path, LockHolderProbe::ProbeFile);
             touch_wake(&self.state_dir);
         } else {
-            drop(self.waiter_lock.take());
+            release_flock(self.waiter_lock.take());
             let _ = fs::remove_file(waiter_lock_path(&self.state_dir, &self.request_id));
         }
     }
@@ -3553,13 +3571,32 @@ mod tests {
         }
     }
 
-    fn hold_waiter_lock(state_dir: &Path, request_id: &str) -> File {
+    struct HeldWaiterLock(Option<File>);
+
+    impl HeldWaiterLock {
+        fn into_file(mut self) -> File {
+            self.0.take().expect("waiter lock still held")
+        }
+    }
+
+    impl Drop for HeldWaiterLock {
+        fn drop(&mut self) {
+            if let Some(file) = self.0.as_ref() {
+                // Explicitly unlock the open file description before closing so
+                // a concurrent test thread between fork() and exec() cannot keep
+                // the flock alive until exec closes O_CLOEXEC descriptors.
+                let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            }
+        }
+    }
+
+    fn hold_waiter_lock(state_dir: &Path, request_id: &str) -> HeldWaiterLock {
         let file = open_regular_rw(&waiter_lock_path(state_dir, request_id)).unwrap();
         assert_eq!(
             unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
-        file
+        HeldWaiterLock(Some(file))
     }
 
     #[test]
@@ -4691,7 +4728,7 @@ mod tests {
             state_dir: state_dir.clone(),
             lock_path: lock_path.clone(),
             request_id: "adm-pre".to_string(),
-            waiter_lock: Some(waiter_lock),
+            waiter_lock: Some(waiter_lock.into_file()),
             started,
             active: true,
         };
