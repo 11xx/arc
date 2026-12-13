@@ -1352,7 +1352,7 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) 
     // at its own roots, which is process-wide, so there it runs in turn.
     let discovery = (sessions > 0 && matches!(crate::config::sandbox(), Ok(None))).then(|| {
         let cwd = ctx.cwd.clone();
-        std::thread::spawn(move || crate::session_store::project_sessions(&cwd))
+        std::thread::spawn(move || crate::session_store::project_sessions(&cwd, sessions))
     });
     let intake = crate::intake::start(&ctx.cwd);
     let store = if super::workspace::has_git_repository(&ctx.cwd)? {

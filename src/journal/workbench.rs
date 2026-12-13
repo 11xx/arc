@@ -27,7 +27,7 @@ use chrono::{DateTime, Utc};
 use clap::Subcommand;
 use fsat::{Dir, Stat};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -57,12 +57,40 @@ const DRAFT_PREFIX: &str = ".WORKBENCH.md.arc-draft";
 /// workbench is stale: the threshold `journal filed` applies to open items.
 const STALE_DAYS: u64 = 14;
 
-/// The entries a listing walks in one workbench before it stops. Past it the
-/// listing's size is a lower bound and staleness is judged on what was walked.
+/// The entries a full listing (`journal workbench list`) walks in one
+/// workbench before it stops. Past it the listing's size is a lower bound,
+/// and staleness is unknown unless a recent change was already observed.
 const WALK_LIMIT: u64 = 100_000;
 
-/// The listing's entry bound; a debug build lets a test lower it.
-fn walk_limit() -> u64 {
+/// The deterministic entry budget orientation views (`catchup`,
+/// `journal catchup`, `journal open`, `workspace backlog`, `workspace report`)
+/// walk per open workbench when searching for recent activity.
+const ORIENTATION_WALK_LIMIT: u64 = 2_000;
+
+/// Entries an orientation walk counts before early-stopping once freshness
+/// (activity within `STALE_DAYS`) is established, so small workbenches keep
+/// exact file and byte counts while large active workbenches stop promptly.
+const ORIENTATION_EXACT_LIMIT: u64 = 256;
+
+/// How thoroughly a listing walks an open workbench directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalkMode {
+    /// Full bounded measurement (`journal workbench list`, `journal_holdings`):
+    /// walks up to `WALK_LIMIT` entries without early-stopping on freshness.
+    Full,
+    /// Orientation listing (`catchup`, `journal catchup`, `journal open`,
+    /// `workspace backlog`, `workspace report`): caps at
+    /// `ORIENTATION_WALK_LIMIT` and stops early once freshness is established
+    /// past `ORIENTATION_EXACT_LIMIT` entries.
+    Orientation,
+}
+
+/// The listing's entry bound for `mode`; a debug build lets a test lower it.
+fn walk_limit_for(mode: WalkMode) -> u64 {
+    let default = match mode {
+        WalkMode::Full => WALK_LIMIT,
+        WalkMode::Orientation => ORIENTATION_WALK_LIMIT,
+    };
     #[cfg(debug_assertions)]
     if let Some(limit) = std::env::var("ARC_TEST_WORKBENCH_WALK_LIMIT")
         .ok()
@@ -70,7 +98,7 @@ fn walk_limit() -> u64 {
     {
         return limit;
     }
-    WALK_LIMIT
+    default
 }
 
 #[derive(clap::Args)]
@@ -100,10 +128,13 @@ pub enum WorkbenchCmd {
     /// reports the size recorded when it was closed or last moved. An open
     /// workbench is stale once 14 days pass with no recorded act and no file
     /// in it changed. The walk of an open workbench stops after 100,000
-    /// entries: its size is then a lower bound, shown as `at least` and
-    /// marked by `size_partial`, and its staleness is unknown, `stale` null
-    /// and shown as `staleness unknown`, since what the walk did not see may
-    /// have changed.
+    /// entries in `journal workbench list` (and after 2,000 entries in
+    /// orientation views such as `catchup`, `journal catchup`, and `journal
+    /// open`, which also stop early past 256 entries once activity within 14
+    /// days proves the workbench fresh): when a walk stops short its size is a
+    /// lower bound, shown as `at least` and marked by `size_partial`, and its
+    /// staleness is `false` if recent activity was already observed or `null`
+    /// (`staleness unknown`) when none was found within the bound.
     /// Records no events; ledger reads do not require a parseable append policy.
     List {
         /// Include closed and archived workbenches
@@ -548,8 +579,10 @@ fn located(dir: &Path, workbench: &Recorded<'_>) -> (PathBuf, &'static str) {
 struct Measure {
     files: u64,
     bytes: u64,
+    entries: u64,
     newest: Option<SystemTime>,
-    /// The walk stopped at its entry limit: the counts are lower bounds.
+    /// The walk stopped at its entry limit or freshness early-stop: the counts
+    /// are lower bounds.
     partial: bool,
 }
 
@@ -557,6 +590,16 @@ impl Measure {
     fn touch(&mut self, stat: &Stat) {
         self.newest = self.newest.max(Some(stat.modified));
     }
+}
+
+/// Early-stop condition for orientation walks: stop before visiting further
+/// entries once at least `min_entries` have been counted and freshness
+/// (`last_activity >= fresh_cutoff`) is already established.
+#[derive(Clone, Copy)]
+struct FreshEarlyStop {
+    min_entries: u64,
+    fresh_cutoff: DateTime<Utc>,
+    already_fresh: bool,
 }
 
 /// Count the files and bytes under the opened directory `root`, which lies
@@ -570,21 +613,36 @@ fn walk(
     root: &Dir,
     root_path: &Path,
     limit: Option<u64>,
+    visit: impl FnMut(&Path, &Dir, &OsStr, &Stat) -> Result<()>,
+) -> Result<Measure> {
+    walk_bounded(root, root_path, limit, None, visit)
+}
+
+fn walk_bounded(
+    root: &Dir,
+    root_path: &Path,
+    limit: Option<u64>,
+    early_stop: Option<FreshEarlyStop>,
     mut visit: impl FnMut(&Path, &Dir, &OsStr, &Stat) -> Result<()>,
 ) -> Result<Measure> {
     let cannot = |path: &Path| format!("cannot read {}", path.display());
     let mut measure = Measure {
         files: 0,
         bytes: 0,
+        entries: 0,
         newest: None,
         partial: false,
     };
-    measure.touch(&root.stat().with_context(|| cannot(root_path))?);
+    let root_stat = root.stat().with_context(|| cannot(root_path))?;
+    measure.touch(&root_stat);
+    let mut fresh = early_stop.is_some_and(|stop| {
+        stop.already_fresh || DateTime::<Utc>::from(root_stat.modified) >= stop.fresh_cutoff
+    });
     let start = root
         .open_dir(OsStr::new("."))
         .with_context(|| cannot(root_path))?;
     let mut seen = 0u64;
-    let mut queue: Vec<(Rc<Dir>, std::ffi::OsString, PathBuf)> = Vec::new();
+    let mut queue: VecDeque<(Rc<Dir>, std::ffi::OsString, PathBuf)> = VecDeque::new();
     let mut current = Some((Rc::new(start), root_path.to_path_buf(), true));
     while let Some((dir, path, at_root)) = current.take() {
         for name in dir.names().with_context(|| cannot(&path))? {
@@ -592,7 +650,10 @@ fn walk(
             if at_root && name == INDEX {
                 continue;
             }
-            if limit.is_some_and(|limit| seen >= limit) {
+            if limit.is_some_and(|limit| seen >= limit)
+                || early_stop.is_some_and(|stop| fresh && seen >= stop.min_entries)
+            {
+                measure.entries = seen;
                 measure.partial = true;
                 return Ok(measure);
             }
@@ -603,8 +664,12 @@ fn walk(
             };
             visit(&entry_path, &dir, &name, &stat)?;
             measure.touch(&stat);
+            if !fresh {
+                fresh = early_stop
+                    .is_some_and(|stop| DateTime::<Utc>::from(stat.modified) >= stop.fresh_cutoff);
+            }
             if stat.is_dir() {
-                queue.push((Rc::clone(&dir), name, entry_path));
+                queue.push_back((Rc::clone(&dir), name, entry_path));
             } else {
                 measure.files += 1;
                 if stat.is_file() {
@@ -613,13 +678,14 @@ fn walk(
             }
         }
         drop(dir);
-        if let Some((parent, name, path)) = queue.pop() {
+        if let Some((parent, name, path)) = queue.pop_front() {
             let child = parent
                 .open_dir(&name)
                 .with_context(|| format!("cannot open {}", path.display()))?;
             current = Some((Rc::new(child), path, false));
         }
     }
+    measure.entries = seen;
     Ok(measure)
 }
 
@@ -662,6 +728,8 @@ pub(crate) struct WorkbenchRow {
     closed: Option<Closure>,
     #[serde(skip)]
     untouched_seconds: u64,
+    #[serde(skip)]
+    walk_limit: u64,
 }
 
 /// What closing a workbench recorded.
@@ -674,23 +742,36 @@ struct Closure {
     note: Option<String>,
 }
 
-fn rows(dir: &Path, events: &[JournalEvent], all: bool, now: DateTime<Utc>) -> Vec<WorkbenchRow> {
+fn rows(
+    dir: &Path,
+    events: &[JournalEvent],
+    all: bool,
+    now: DateTime<Utc>,
+    mode: WalkMode,
+) -> Vec<WorkbenchRow> {
     let mut rows: Vec<WorkbenchRow> = recorded(events)
         .into_iter()
         .filter(|workbench| all || workbench.is_open())
-        .map(|workbench| row(dir, &workbench, now))
+        .map(|workbench| row(dir, &workbench, now, mode))
         .collect();
     rows.reverse();
     rows
 }
 
-fn row(dir: &Path, workbench: &Recorded<'_>, now: DateTime<Utc>) -> WorkbenchRow {
+fn row(dir: &Path, workbench: &Recorded<'_>, now: DateTime<Utc>, mode: WalkMode) -> WorkbenchRow {
     let (path, storage, opened) = locate(dir, workbench);
     let seconds_since =
         |at: DateTime<Utc>| now.signed_duration_since(at).num_seconds().max(0) as u64;
+    let entry_limit = walk_limit_for(mode);
+    let fresh_cutoff = now - chrono::Duration::seconds((STALE_DAYS * 86_400) as i64);
     let mut last_activity = workbench.last_act;
     let mut size_partial = false;
     let mut walked_whole = false;
+    let early_stop = (mode == WalkMode::Orientation).then(|| FreshEarlyStop {
+        min_entries: ORIENTATION_EXACT_LIMIT.min(entry_limit),
+        fresh_cutoff,
+        already_fresh: last_activity.is_some_and(|at| seconds_since(at) <= STALE_DAYS * 86_400),
+    });
     let (files, bytes, size_error) = match (workbench.is_open(), opened) {
         (true, None) => (
             None,
@@ -698,7 +779,13 @@ fn row(dir: &Path, workbench: &Recorded<'_>, now: DateTime<Utc>) -> WorkbenchRow
             Some(format!("no directory at {}", path.display())),
         ),
         (true, Some(opened)) => {
-            match walk(&opened, &path, Some(walk_limit()), |_, _, _, _| Ok(())) {
+            match walk_bounded(
+                &opened,
+                &path,
+                Some(entry_limit),
+                early_stop,
+                |_, _, _, _| Ok(()),
+            ) {
                 Ok(measure) => {
                     last_activity = last_activity.max(measure.newest.map(DateTime::<Utc>::from));
                     size_partial = measure.partial;
@@ -718,6 +805,8 @@ fn row(dir: &Path, workbench: &Recorded<'_>, now: DateTime<Utc>) -> WorkbenchRow
         }
     };
     let untouched_seconds = last_activity.map(seconds_since).unwrap_or_default();
+    let walked_ok = size_error.is_none();
+    let is_fresh = last_activity.is_some_and(|at| seconds_since(at) <= STALE_DAYS * 86_400);
     WorkbenchRow {
         name: workbench.name.clone(),
         slug: workbench.slug.clone(),
@@ -743,10 +832,12 @@ fn row(dir: &Path, workbench: &Recorded<'_>, now: DateTime<Utc>) -> WorkbenchRow
         size_error,
         last_activity: last_activity
             .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        stale: match (workbench.is_open(), walked_whole) {
-            (false, _) => Some(false),
-            (true, true) => Some(untouched_seconds > STALE_DAYS * 86_400),
-            (true, false) => None,
+        stale: match (workbench.is_open(), walked_ok, walked_whole, is_fresh) {
+            (false, _, _, _) => Some(false),
+            (true, false, _, _) => None,
+            (true, true, _, true) => Some(false),
+            (true, true, true, false) => Some(true),
+            (true, true, false, false) => None,
         },
         changes: workbench.changes.clone(),
         artifacts: workbench.artifacts.clone(),
@@ -758,14 +849,21 @@ fn row(dir: &Path, workbench: &Recorded<'_>, now: DateTime<Utc>) -> WorkbenchRow
             note: event.note.clone(),
         }),
         untouched_seconds,
+        walk_limit: entry_limit,
     }
 }
 
 /// The open workbenches of the journal at `dir`, newest first, from the
-/// events a view has already read, for the views that list them beside the
-/// queue.
+/// events a view has already read, using the orientation walk budget and
+/// freshness early-stop.
 pub(super) fn open_rows_in(dir: &Path, events: &[JournalEvent]) -> Vec<WorkbenchRow> {
-    rows(dir, events, false, Utc::now())
+    rows(dir, events, false, Utc::now(), WalkMode::Orientation)
+}
+
+/// The open workbenches of the journal at `dir`, newest first, using the
+/// full `journal workbench list` entry budget.
+pub(super) fn open_rows_full_in(dir: &Path, events: &[JournalEvent]) -> Vec<WorkbenchRow> {
+    rows(dir, events, false, Utc::now(), WalkMode::Full)
 }
 
 impl WorkbenchRow {
@@ -794,7 +892,7 @@ impl WorkbenchRow {
             )),
             None if self.size_partial => facts.push(format!(
                 "staleness unknown: the walk stopped at {} entries",
-                walk_limit()
+                self.walk_limit
             )),
             None => facts.push("staleness unknown".to_string()),
             Some(false) => {}
@@ -878,7 +976,7 @@ pub(super) fn render_catchup(rows: &[WorkbenchRow]) {
 
 fn list(ctx: &Ctx, all: bool, json: bool) -> Result<i32> {
     let dir = resolve_dir(&ctx.cwd)?;
-    let rows = rows(&dir, &read_events(&dir)?, all, Utc::now());
+    let rows = rows(&dir, &read_events(&dir)?, all, Utc::now(), WalkMode::Full);
     if json {
         #[derive(Serialize)]
         struct Listing<'a> {
@@ -2325,5 +2423,86 @@ mod tests {
         assert!(bounded.partial && bounded.files <= 3);
         let exact = measure(Some(6));
         assert_eq!((exact.files, exact.partial), (5, false));
+    }
+
+    /// Claim: an orientation walk stops early once a fresh entry (< 14 days) is
+    /// observed past `ORIENTATION_EXACT_LIMIT`, avoiding scanning thousands of
+    /// remaining entries, and stops deterministically at
+    /// `ORIENTATION_WALK_LIMIT` when every entry is stale, while a full walk
+    /// visits the entire tree up to `WALK_LIMIT`.
+    #[test]
+    fn orientation_walk_stops_early_on_fresh_entry_and_caps_stale_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let bulk = dir.path().join("bulk");
+        std::fs::create_dir(&bulk).unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(15 * 86_400);
+        let old_times = std::fs::FileTimes::new().set_modified(old);
+        for index in 0..3_100 {
+            let file = bulk.join(format!("old-{index:04}.txt"));
+            std::fs::write(&file, "x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_times(old_times)
+                .unwrap();
+        }
+        // Age bulk dir and root dir into the past as well.
+        for path in [&bulk, dir.path()] {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_times(old_times)
+                .unwrap();
+        }
+        let now = Utc::now();
+        let fresh_cutoff = now - chrono::Duration::seconds((STALE_DAYS * 86_400) as i64);
+        let early = FreshEarlyStop {
+            min_entries: ORIENTATION_EXACT_LIMIT,
+            fresh_cutoff,
+            already_fresh: false,
+        };
+        let root = Dir::open(dir.path()).unwrap();
+
+        // All stale: orientation walk caps deterministically at 2,000 entries;
+        // full walk visits all 3,100 files.
+        let stale_orient = walk_bounded(
+            &root,
+            dir.path(),
+            Some(ORIENTATION_WALK_LIMIT),
+            Some(early),
+            |_, _, _, _| Ok(()),
+        )
+        .unwrap();
+        assert!(stale_orient.partial);
+        assert_eq!(stale_orient.entries, ORIENTATION_WALK_LIMIT);
+        assert!(DateTime::<Utc>::from(stale_orient.newest.unwrap()) < fresh_cutoff);
+
+        let stale_full = walk_bounded(&root, dir.path(), Some(WALK_LIMIT), None, |_, _, _, _| {
+            Ok(())
+        })
+        .unwrap();
+        assert!(!stale_full.partial);
+        assert_eq!(stale_full.files, 3_100);
+
+        // Add one fresh file at the root (and keep root dir aged to test
+        // entry-level freshness discovery): orientation walk stops early at
+        // ORIENTATION_EXACT_LIMIT instead of scanning all 3,100 files.
+        let fresh_file = dir.path().join("recent.txt");
+        std::fs::write(&fresh_file, "fresh").unwrap();
+        std::fs::File::open(dir.path())
+            .unwrap()
+            .set_times(old_times)
+            .unwrap();
+        let fresh_orient = walk_bounded(
+            &root,
+            dir.path(),
+            Some(ORIENTATION_WALK_LIMIT),
+            Some(early),
+            |_, _, _, _| Ok(()),
+        )
+        .unwrap();
+        assert!(fresh_orient.partial);
+        assert_eq!(fresh_orient.entries, ORIENTATION_EXACT_LIMIT);
+        assert!(DateTime::<Utc>::from(fresh_orient.newest.unwrap()) >= fresh_cutoff);
     }
 }

@@ -12,9 +12,11 @@ use agent_tapes_core::model::{Role, SourceBound, TurnKind};
 use agent_tapes_core::ResolveError;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const CLAUDE_MODEL_WAIT: Duration = Duration::from_secs(1);
 const CLAUDE_MODEL_POLL: Duration = Duration::from_millis(50);
@@ -457,10 +459,496 @@ pub(crate) fn discovery_builds() -> (usize, usize) {
     )
 }
 
+/// Read bound for recent-session discovery in `catchup`. Discovery reads only
+/// each session's id, project scope, newest activity timestamp, and latest
+/// model, so 128 KiB per file avoids decoding 4 MiB transcript tails across
+/// hundreds of recordings.
+const DISCOVERY_READ_BYTES: u64 = 128 * 1024;
+/// Default candidate cap per file-backed harness (`claude`, `codex`, `pi`) in
+/// `catchup` discovery; scales with `--sessions`. Backends report
+/// `scan_truncated` when a store holds more candidates than this ceiling.
+const FILE_DISCOVERY_CEILING_MIN: usize = 250;
+const FILE_DISCOVERY_CEILING_FACTOR: usize = 40;
+/// Default candidate cap for `antigravity` in `catchup` discovery. Each
+/// Antigravity candidate spawns `sqlite3` metadata queries and reads its
+/// transcript, so bounding the newest-mtime window avoids multi-second stalls
+/// while preserving explicit `scan_truncated` coverage reporting.
+const ANTIGRAVITY_DISCOVERY_CEILING_MIN: usize = 40;
+const ANTIGRAVITY_DISCOVERY_CEILING_FACTOR: usize = 8;
+/// Maximum entries fingerprinted per harness store before treating the store as
+/// uncacheable and falling back to a live bounded scan.
+const MAX_FINGERPRINT_ENTRIES: usize = 50_000;
+const SESSION_DISCOVERY_CACHE_SCHEMA: &str = "arc-session-discovery-cache/1";
+const SESSION_DISCOVERY_CACHE_FILE: &str = "session-discovery-v1.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedSession {
+    id: String,
+    model: Option<String>,
+    last_activity: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedBackendListing {
+    fingerprint: String,
+    scanned: usize,
+    scan_truncated: bool,
+    unavailable: Vec<String>,
+    sessions: Vec<CachedSession>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SessionDiscoveryCache {
+    schema: String,
+    entries: BTreeMap<String, CachedBackendListing>,
+}
+
+impl Default for SessionDiscoveryCache {
+    fn default() -> Self {
+        Self {
+            schema: SESSION_DISCOVERY_CACHE_SCHEMA.to_string(),
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+/// Candidate ceiling for one harness during `catchup` session discovery.
+/// Debug builds allow `ARC_TEST_SESSION_DISCOVERY_CEILING` to lower it for
+/// deterministic truncation tests.
+fn discovery_ceiling(harness: &str, limit: usize) -> usize {
+    #[cfg(debug_assertions)]
+    if let Some(ceiling) = std::env::var("ARC_TEST_SESSION_DISCOVERY_CEILING")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        return ceiling;
+    }
+    match harness {
+        "antigravity" => limit
+            .saturating_mul(ANTIGRAVITY_DISCOVERY_CEILING_FACTOR)
+            .max(ANTIGRAVITY_DISCOVERY_CEILING_MIN),
+        "claude" | "codex" | "pi" => limit
+            .saturating_mul(FILE_DISCOVERY_CEILING_FACTOR)
+            .max(FILE_DISCOVERY_CEILING_MIN),
+        _ => usize::MAX,
+    }
+}
+
+/// Resolve `.git/arc/cache/session-discovery-v1.json` without spawning `git`,
+/// returning `None` outside a Git repository.
+fn session_discovery_cache_path(cwd: &Path) -> Option<PathBuf> {
+    let mut cursor = cwd.to_path_buf();
+    loop {
+        let dot_git = cursor.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+            let common_dir = if meta.is_dir() {
+                dot_git
+            } else if meta.is_file() {
+                let raw = std::fs::read_to_string(&dot_git).ok()?;
+                let gitdir_raw = raw.lines().next()?.strip_prefix("gitdir:")?.trim();
+                let gitdir = if Path::new(gitdir_raw).is_absolute() {
+                    PathBuf::from(gitdir_raw)
+                } else {
+                    cursor.join(gitdir_raw)
+                };
+                let commondir_file = gitdir.join("commondir");
+                if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
+                    let trimmed = common_raw.trim();
+                    if Path::new(trimmed).is_absolute() {
+                        PathBuf::from(trimmed)
+                    } else {
+                        gitdir.join(trimmed)
+                    }
+                } else {
+                    gitdir
+                }
+            } else {
+                return None;
+            };
+            return Some(
+                common_dir
+                    .join("arc")
+                    .join("cache")
+                    .join(SESSION_DISCOVERY_CACHE_FILE),
+            );
+        }
+        if !cursor.pop() {
+            return None;
+        }
+    }
+}
+
+fn load_discovery_cache(path: &Path) -> SessionDiscoveryCache {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SessionDiscoveryCache>(&bytes).ok())
+        .filter(|cache| cache.schema == SESSION_DISCOVERY_CACHE_SCHEMA)
+        .unwrap_or_default()
+}
+
+/// Best-effort atomic cache write. Read-only filesystems or confinement rules
+/// that deny writes under `.git/arc/cache/` are ignored silently.
+fn save_discovery_cache(path: &Path, cache: &SessionDiscoveryCache) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        SESSION_DISCOVERY_CACHE_FILE,
+        std::process::id(),
+        nonce
+    ));
+    if std::fs::write(&tmp, &bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn scope_cache_key(scope: &agent_tapes_core::scope::Scope) -> String {
+    let mut roots: Vec<String> = scope
+        .roots()
+        .iter()
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect();
+    roots.sort();
+    let mut hasher = Sha256::new();
+    for root in roots {
+        hasher.update(root.as_bytes());
+        hasher.update(b"\0");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn meta_stamp(meta: &std::fs::Metadata) -> (u8, u64, u64, u32) {
+    let tag = if meta.is_file() {
+        b'f'
+    } else if meta.is_dir() {
+        b'd'
+    } else if meta.file_type().is_symlink() {
+        b'l'
+    } else {
+        b'o'
+    };
+    let len = if meta.is_file() { meta.len() } else { 0 };
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    (tag, len, secs, nanos)
+}
+
+fn hash_file_meta(hasher: &mut Sha256, label: &str, path: &Path) {
+    hasher.update(label.as_bytes());
+    hasher.update(b"=");
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let (tag, len, secs, nanos) = meta_stamp(&meta);
+            hasher.update([tag]);
+            hasher.update(len.to_le_bytes());
+            hasher.update(secs.to_le_bytes());
+            hasher.update(nanos.to_le_bytes());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            hasher.update(b"absent");
+        }
+        Err(_) => {
+            hasher.update(b"err");
+        }
+    }
+    hasher.update(b"\0");
+}
+
+fn fingerprint_tree(hasher: &mut Sha256, root: &Path, max_entries: usize) -> Option<()> {
+    hasher.update(root.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    let root_meta = match std::fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            hasher.update(b"absent\0");
+            return Some(());
+        }
+        Err(_) => return None,
+    };
+    let (tag, len, secs, nanos) = meta_stamp(&root_meta);
+    hasher.update([tag]);
+    hasher.update(len.to_le_bytes());
+    hasher.update(secs.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    if !root_meta.is_dir() {
+        return Some(());
+    }
+    let mut records: Vec<(String, u8, u64, u64, u32)> = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).ok()?;
+        for entry in entries {
+            let entry = entry.ok()?;
+            if records.len() >= max_entries {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            let (tag, len, secs, nanos) = meta_stamp(&meta);
+            records.push((rel.clone(), tag, len, secs, nanos));
+            if meta.is_dir() {
+                stack.push((path, rel));
+            }
+        }
+    }
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, tag, len, secs, nanos) in records {
+        hasher.update(rel.as_bytes());
+        hasher.update([0, tag]);
+        hasher.update(len.to_le_bytes());
+        hasher.update(secs.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+    }
+    Some(())
+}
+
+fn resolve_t3_home(cwd: &Path) -> Option<PathBuf> {
+    let home = || {
+        std::env::var("HOME")
+            .ok()
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+    };
+    let configured = std::env::var("T3CODE_HOME").ok();
+    let configured = configured.as_deref().map(str::trim).unwrap_or_default();
+    if configured.is_empty() {
+        return Some(home()?.join(".t3"));
+    }
+    if configured == "~" {
+        return home();
+    }
+    if let Some(rest) = configured.strip_prefix("~/") {
+        return Some(home()?.join(rest));
+    }
+    let path = Path::new(configured);
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        Some(cwd.join(path))
+    }
+}
+
+fn fingerprint_antigravity(hasher: &mut Sha256, t3_home: &Path, ceiling: usize) -> Option<()> {
+    hasher.update(t3_home.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    if let Some(path_env) = std::env::var_os("PATH") {
+        hasher.update(path_env.to_string_lossy().as_bytes());
+    }
+    hasher.update(b"\0");
+    let profiles = t3_home.join("userdata/providers/antigravity");
+    let entries = match std::fs::read_dir(&profiles) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            hasher.update(b"absent\0");
+            return Some(());
+        }
+        Err(_) => return None,
+    };
+    let mut dbs: Vec<(
+        std::time::SystemTime,
+        String,
+        PathBuf,
+        PathBuf,
+        u64,
+        u64,
+        u32,
+    )> = Vec::new();
+    let mut profile_dirs = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            profile_dirs.push((name, entry.path()));
+        }
+    }
+    profile_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (profile_name, profile_path) in profile_dirs {
+        let acp = profile_path.join("antigravity-acp");
+        let conversations = acp.join("conversations");
+        hash_file_meta(hasher, &format!("conv:{profile_name}"), &conversations);
+        let Ok(conv_entries) = std::fs::read_dir(&conversations) else {
+            continue;
+        };
+        for entry in conv_entries {
+            let entry = entry.ok()?;
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let Some(id) = file_name.strip_suffix(".db") else {
+                continue;
+            };
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            let (_, len, secs, nanos) = meta_stamp(&meta);
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            dbs.push((
+                modified,
+                id.to_string(),
+                acp.clone(),
+                path,
+                len,
+                secs,
+                nanos,
+            ));
+        }
+    }
+    dbs.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    for (_, id, _, path, len, secs, nanos) in &dbs {
+        hasher.update(id.as_bytes());
+        hasher.update(b":");
+        hasher.update(path.to_string_lossy().as_bytes());
+        hasher.update(len.to_le_bytes());
+        hasher.update(secs.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(b"\0");
+    }
+    let inspect_count = ceiling.min(1_000).min(dbs.len());
+    for (_, id, acp, _, _, _, _) in dbs.iter().take(inspect_count) {
+        let transcript = acp
+            .join("brain")
+            .join(id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        hash_file_meta(hasher, &format!("tx:{id}"), &transcript);
+    }
+    Some(())
+}
+
+fn backend_store_fingerprint(
+    harness: &str,
+    occurrence: usize,
+    ceiling: usize,
+    cwd: &Path,
+) -> Option<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(SESSION_DISCOVERY_CACHE_SCHEMA.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(harness.as_bytes());
+    hasher.update(b"\0");
+    hasher.update((occurrence as u64).to_le_bytes());
+    hasher.update((ceiling as u64).to_le_bytes());
+    hasher.update(DISCOVERY_READ_BYTES.to_le_bytes());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match harness {
+        "claude" => {
+            let root = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .map(|path| path.join("projects"))
+                .or_else(|| home.as_ref().map(|path| path.join(".claude/projects")))?;
+            fingerprint_tree(&mut hasher, &root, MAX_FINGERPRINT_ENTRIES)?;
+        }
+        "codex" => {
+            let root = std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .map(|path| path.join("sessions"))
+                .or_else(|| home.as_ref().map(|path| path.join(".codex/sessions")))?;
+            fingerprint_tree(&mut hasher, &root, MAX_FINGERPRINT_ENTRIES)?;
+        }
+        "pi" => {
+            let pi_root = std::env::var_os("PI_CODING_AGENT_SESSION_DIR")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("PI_CODING_AGENT_DIR")
+                        .map(PathBuf::from)
+                        .map(|path| path.join("sessions"))
+                })
+                .or_else(|| home.as_ref().map(|path| path.join(".pi/agent/sessions")));
+            let pi_file = std::env::var_os("PI_SESSION_FILE")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
+            if pi_root.is_none() && pi_file.is_none() {
+                return None;
+            }
+            if let Some(root) = &pi_root {
+                fingerprint_tree(&mut hasher, root, MAX_FINGERPRINT_ENTRIES)?;
+            }
+            if let Some(file) = &pi_file {
+                hash_file_meta(&mut hasher, "pi_file", file);
+            }
+        }
+        "opencode" => {
+            let data_dir = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|path| path.join(".local/share")))
+                .map(|path| path.join("opencode"))?;
+            if let Some(path_env) = std::env::var_os("PATH") {
+                hasher.update(path_env.to_string_lossy().as_bytes());
+            }
+            hasher.update(b"\0");
+            hasher.update(data_dir.to_string_lossy().as_bytes());
+            hasher.update(b"\0");
+            match std::fs::read_dir(&data_dir) {
+                Ok(entries) => {
+                    let mut names = Vec::new();
+                    for entry in entries {
+                        let entry = entry.ok()?;
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        names.push((name, entry.path()));
+                    }
+                    names.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (name, path) in names {
+                        hash_file_meta(&mut hasher, &name, &path);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    hasher.update(b"absent\0");
+                }
+                Err(_) => return None,
+            }
+        }
+        "antigravity" => {
+            let t3_home = resolve_t3_home(cwd)?;
+            fingerprint_antigravity(&mut hasher, &t3_home, ceiling)?;
+        }
+        _ => return None,
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+enum BackendDiscoveryOutcome {
+    Hit {
+        harness: &'static str,
+        cached: CachedBackendListing,
+    },
+    Miss {
+        harness: &'static str,
+        cache_key: Option<(String, String)>,
+        listing: anyhow::Result<backend::Listing>,
+    },
+}
+
 /// Discover recordings in the repository's primary checkout and worktrees.
-/// Each backend is queried once; every readable row contributes its activity.
+/// Each backend is queried at most once with a deterministic candidate ceiling
+/// and validated against a best-effort local cache under `.git/arc/cache/`.
 pub(crate) fn project_sessions(
     cwd: &std::path::Path,
+    limit: usize,
 ) -> anyhow::Result<(Vec<RecentSession>, Vec<String>)> {
     let _phase = crate::perf::phase("sessions");
     let _environment = DiscoveryEnvironment::sandboxed()?;
@@ -471,75 +959,175 @@ pub(crate) fn project_sessions(
     DISCOVERY_SCOPES.fetch_add(1, Ordering::Relaxed);
     let scope = agent_tapes_core::scope::Scope::at(cwd)?;
     DISCOVERY_BACKEND_SETS.fetch_add(1, Ordering::Relaxed);
-    let backends = backend::backends();
-    let listings: Vec<Option<(&'static str, anyhow::Result<backend::Listing>)>> =
-        std::thread::scope(|threads| {
-            let workers: Vec<_> = backends
-                .iter()
-                .map(|backend| {
-                    let scope = &scope;
-                    threads.spawn(move || {
-                        if !backend.available() {
-                            return None;
+    let backends = backend::backends_with_read_bytes(DISCOVERY_READ_BYTES)
+        .unwrap_or_else(|_| backend::backends());
+    let cache_path = session_discovery_cache_path(cwd);
+    let mut cache = cache_path
+        .as_deref()
+        .map(load_discovery_cache)
+        .unwrap_or_default();
+    let scope_key = scope_cache_key(&scope);
+    let mut occurrences: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let backend_plans: Vec<(&Box<dyn Backend>, usize, usize)> = backends
+        .iter()
+        .map(|backend| {
+            let harness = backend.harness();
+            let count = occurrences.entry(harness).or_default();
+            let occurrence = *count;
+            *count += 1;
+            let ceiling = discovery_ceiling(harness, limit);
+            (backend, occurrence, ceiling)
+        })
+        .collect();
+    let cache_snapshot = &cache;
+    let use_cache = cache_path.is_some();
+    let outcomes: Vec<Option<BackendDiscoveryOutcome>> = std::thread::scope(|threads| {
+        let workers: Vec<_> = backend_plans
+            .into_iter()
+            .map(|(backend, occurrence, ceiling)| {
+                let scope = &scope;
+                let scope_key = &scope_key;
+                threads.spawn(move || {
+                    if !backend.available() {
+                        return None;
+                    }
+                    let harness = backend.harness();
+                    let entry_key = format!("{harness}#{occurrence}|{scope_key}");
+                    let fingerprint = use_cache
+                        .then(|| backend_store_fingerprint(harness, occurrence, ceiling, cwd))
+                        .flatten();
+                    if let Some(ref fp) = fingerprint {
+                        if let Some(cached) = cache_snapshot
+                            .entries
+                            .get(&entry_key)
+                            .filter(|entry| entry.fingerprint == *fp)
+                        {
+                            crate::perf::cache("session_discovery", true);
+                            crate::perf::count("session_candidates", cached.scanned as u64);
+                            crate::perf::count("session_rows", cached.sessions.len() as u64);
+                            return Some(BackendDiscoveryOutcome::Hit {
+                                harness,
+                                cached: cached.clone(),
+                            });
                         }
-                        let mut query = backend::Query::unscoped(usize::MAX);
-                        query.scope = Some(scope);
-                        let listing = {
-                            let _phase = crate::perf::phase("listing");
-                            discovery_listing(&mut query, |query| backend.list(query))
-                        };
-                        if let Ok(listing) = &listing {
-                            crate::perf::count("session_candidates", listing.scanned as u64);
-                            crate::perf::count("session_rows", listing.sessions.len() as u64);
-                        }
-                        Some((backend.harness(), listing))
+                    }
+                    crate::perf::cache("session_discovery", false);
+                    let mut query = backend::Query::unscoped(usize::MAX);
+                    query.scope = Some(scope);
+                    let listing = {
+                        let _phase = crate::perf::phase("listing");
+                        discovery_listing(&mut query, ceiling, |query| backend.list(query))
+                    };
+                    if let Ok(listing) = &listing {
+                        crate::perf::count("session_candidates", listing.scanned as u64);
+                        crate::perf::count("session_rows", listing.sessions.len() as u64);
+                    }
+                    Some(BackendDiscoveryOutcome::Miss {
+                        harness,
+                        cache_key: fingerprint.map(|fp| (entry_key, fp)),
+                        listing,
                     })
                 })
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().unwrap_or(None))
-                .collect()
-        });
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap_or(None))
+            .collect()
+    });
     let mut sessions = Vec::new();
     let mut unavailable = Vec::new();
-    for (harness, listing) in listings.into_iter().flatten() {
-        match listing {
-            Ok(listing) => {
-                if listing.scan_truncated {
+    let mut cache_dirty = false;
+    for outcome in outcomes.into_iter().flatten() {
+        match outcome {
+            BackendDiscoveryOutcome::Hit { harness, cached } => {
+                if cached.scan_truncated {
                     unavailable.push(format!(
                         "{}: incomplete session coverage after {} candidates; ranking may omit sessions outside the backend scan bound",
-                        harness, listing.scanned
+                        harness, cached.scanned
                     ));
                 }
-                unavailable.extend(listing.unavailable);
-                for session in listing.sessions {
+                unavailable.extend(cached.unavailable);
+                for session in cached.sessions {
                     let mut row = RecentSession::new(harness, &session.id);
-                    row.observe(
-                        session.last_activity_at,
-                        session
-                            .model
-                            .as_ref()
-                            .map(|model| model_name(harness, model))
-                            .as_deref(),
-                    );
+                    row.observe(session.last_activity, session.model.as_deref());
                     sessions.push(row);
                 }
             }
-            Err(error) => unavailable.push(format!("{}: {error:#}", harness)),
+            BackendDiscoveryOutcome::Miss {
+                harness,
+                cache_key,
+                listing,
+            } => match listing {
+                Ok(listing) => {
+                    if listing.scan_truncated {
+                        unavailable.push(format!(
+                            "{}: incomplete session coverage after {} candidates; ranking may omit sessions outside the backend scan bound",
+                            harness, listing.scanned
+                        ));
+                    }
+                    let mut cached_sessions = Vec::with_capacity(listing.sessions.len());
+                    let filtered_unavailable: Vec<String> = listing
+                        .unavailable
+                        .into_iter()
+                        .filter(|line| {
+                            !(listing.scan_truncated
+                                && line.ends_with(
+                                    ": discovery bound exhausted (candidate enumeration limit)",
+                                ))
+                        })
+                        .collect();
+                    unavailable.extend(filtered_unavailable.iter().cloned());
+                    for session in listing.sessions {
+                        let normalized_model = session
+                            .model
+                            .as_ref()
+                            .map(|model| model_name(harness, model));
+                        let mut row = RecentSession::new(harness, &session.id);
+                        row.observe(session.last_activity_at, normalized_model.as_deref());
+                        sessions.push(row);
+                        cached_sessions.push(CachedSession {
+                            id: session.id,
+                            model: normalized_model,
+                            last_activity: session.last_activity_at,
+                        });
+                    }
+                    if let Some((entry_key, fingerprint)) = cache_key {
+                        cache.entries.insert(
+                            entry_key,
+                            CachedBackendListing {
+                                fingerprint,
+                                scanned: listing.scanned,
+                                scan_truncated: listing.scan_truncated,
+                                unavailable: filtered_unavailable,
+                                sessions: cached_sessions,
+                            },
+                        );
+                        cache_dirty = true;
+                    }
+                }
+                Err(error) => unavailable.push(format!("{}: {error:#}", harness)),
+            },
+        }
+    }
+    if cache_dirty {
+        if let Some(path) = cache_path.as_deref() {
+            save_discovery_cache(path, &cache);
         }
     }
     Ok((sessions, unavailable))
 }
 
-/// Request every candidate the backend permits in one scan. Backend bounds
-/// remain explicit in the listing without withholding readable rows.
+/// Request candidates up to `ceiling` in one scan with no result-count
+/// short-circuit so backend bounds remain explicit via `scan_truncated`
+/// without silently withholding readable rows.
 fn discovery_listing(
     query: &mut backend::Query<'_>,
+    ceiling: usize,
     mut list: impl FnMut(&backend::Query<'_>) -> anyhow::Result<backend::Listing>,
 ) -> anyhow::Result<backend::Listing> {
     query.limit = usize::MAX;
-    query.ceiling = usize::MAX;
+    query.ceiling = ceiling;
     list(query)
 }
 
@@ -1130,9 +1718,9 @@ mod tests {
         let mut query = backend::Query::unscoped(1);
         query.ceiling = 2;
         let mut calls = 0;
-        let listing = discovery_listing(&mut query, |window| {
+        let listing = discovery_listing(&mut query, 40, |window| {
             assert_eq!(window.limit, usize::MAX);
-            assert_eq!(window.ceiling, usize::MAX);
+            assert_eq!(window.ceiling, 40);
             calls += 1;
             Ok(backend::Listing {
                 scan_truncated: true,
@@ -1706,5 +2294,68 @@ mod tests {
             variant: Some("xhigh".to_string()),
         };
         assert_eq!(model_name("antigravity", &agy_split), "gemini-4-neon#xhigh");
+    }
+
+    #[test]
+    fn discovery_cache_round_trips_invalidates_and_tolerates_readonly_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(discovery_ceiling("antigravity", 5), 40);
+        assert_eq!(discovery_ceiling("antigravity", 20), 160);
+        assert_eq!(discovery_ceiling("claude", 5), 250);
+        assert_eq!(discovery_ceiling("codex", 10), 400);
+        assert_eq!(discovery_ceiling("opencode", 5), usize::MAX);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_file = dir.path().join("cache/session-discovery-v1.json");
+        let mut cache = SessionDiscoveryCache::default();
+        cache.entries.insert(
+            "claude#0|scope".to_string(),
+            CachedBackendListing {
+                fingerprint: "fp-1".to_string(),
+                scanned: 2,
+                scan_truncated: true,
+                unavailable: vec!["claude: sample gap".to_string()],
+                sessions: vec![CachedSession {
+                    id: SESSION.to_string(),
+                    model: Some("claude-opus-5-5#high".to_string()),
+                    last_activity: Some(chrono::Utc::now()),
+                }],
+            },
+        );
+        save_discovery_cache(&cache_file, &cache);
+        let reloaded = load_discovery_cache(&cache_file);
+        assert_eq!(reloaded.schema, SESSION_DISCOVERY_CACHE_SCHEMA);
+        let entry = reloaded.entries.get("claude#0|scope").unwrap();
+        assert_eq!(entry.fingerprint, "fp-1");
+        assert!(entry.scan_truncated);
+        assert_eq!(entry.sessions.len(), 1);
+
+        // Fingerprint changes when a recording is added or modified.
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let mut h1 = Sha256::new();
+        fingerprint_tree(&mut h1, &store_dir, 100).unwrap();
+        let fp1 = hex::encode(h1.finalize());
+        std::fs::write(store_dir.join("a.jsonl"), "{}\n").unwrap();
+        let mut h2 = Sha256::new();
+        fingerprint_tree(&mut h2, &store_dir, 100).unwrap();
+        let fp2 = hex::encode(h2.finalize());
+        assert_ne!(fp1, fp2);
+        std::fs::write(store_dir.join("a.jsonl"), "{\"x\":1}\n").unwrap();
+        let mut h3 = Sha256::new();
+        fingerprint_tree(&mut h3, &store_dir, 100).unwrap();
+        let fp3 = hex::encode(h3.finalize());
+        assert_ne!(fp2, fp3);
+
+        // Read-only parent directory (simulating confinement) never panics or
+        // corrupts behavior on save.
+        let readonly = dir.path().join("readonly");
+        std::fs::create_dir_all(&readonly).unwrap();
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked = readonly.join("cache/session-discovery-v1.json");
+        save_discovery_cache(&blocked, &cache);
+        assert!(!blocked.exists());
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

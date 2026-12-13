@@ -462,3 +462,164 @@ fn catchup_caps_journal_queue_in_default_text_and_keeps_json_full() {
         "{json}"
     );
 }
+
+/// Claim: `arc catchup` bounds per-backend session discovery deterministically,
+/// reports truncation honestly when a store exceeds the ceiling, caches
+/// validated per-backend listings under `.git/arc/cache/`, invalidates on new
+/// recordings, and falls back cleanly when `.git/arc/cache/` is read-only.
+#[test]
+fn catchup_session_discovery_bounds_caches_and_falls_back_when_readonly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let claude = repo.home.join(".claude/projects/-fixture");
+    fs::create_dir_all(&claude).unwrap();
+    let base = chrono::Utc::now() - chrono::Duration::minutes(10);
+    for index in 0..5usize {
+        let id = format!("11111111-2222-3333-4444-{index:012}");
+        let ts = (base + chrono::Duration::seconds(index as i64 * 10)).to_rfc3339();
+        let row = serde_json::json!({
+            "type": "assistant",
+            "sessionId": id,
+            "cwd": repo.root,
+            "timestamp": ts,
+            "message": {"role": "assistant", "model": "claude-opus-5-5", "content": "ok"}
+        });
+        let path = claude.join(format!("{id}.jsonl"));
+        fs::write(&path, format!("{row}\n")).unwrap();
+        let mtime = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(((5 - index) * 10) as u64);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+    }
+
+    // First run with ceiling=2: returns newest 2 candidates and reports
+    // incomplete coverage honestly while populating the local cache.
+    let first = json_stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("ARC_TEST_SESSION_DISCOVERY_CEILING", "2")
+            .args(["catchup", "--sessions", "2", "--json"]),
+    );
+    let sessions = first["recent_sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2, "{first}");
+    assert_eq!(
+        sessions[0]["session"],
+        "11111111-2222-3333-4444-000000000004"
+    );
+    assert_eq!(
+        sessions[1]["session"],
+        "11111111-2222-3333-4444-000000000003"
+    );
+    let errors = first["session_discovery_errors"].as_array().unwrap();
+    assert!(
+        errors.iter().any(|entry| {
+            entry
+                .as_str()
+                .is_some_and(|line| line.contains("incomplete session coverage after 2 candidates"))
+        }),
+        "expected honest truncation notice: {first}"
+    );
+    let cache_file = repo.root.join(".git/arc/cache/session-discovery-v1.json");
+    assert!(
+        cache_file.is_file(),
+        "expected cache at {}",
+        cache_file.display()
+    );
+
+    // Second run with unchanged store hits the validated cache without
+    // re-running backend listings, preserving the truncation error.
+    let traced = repo
+        .arc(&repo.root)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .env("ARC_TEST_SESSION_DISCOVERY_CEILING", "2")
+        .env("ARC_TRACE", "1")
+        .args(["catchup", "--sessions", "2", "--json"])
+        .output()
+        .unwrap();
+    assert!(traced.status.success(), "{traced:?}");
+    let stderr = String::from_utf8_lossy(&traced.stderr);
+    let record: serde_json::Value = stderr
+        .lines()
+        .find(|line| line.contains("\"arc-perf/1\""))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .unwrap_or_else(|| panic!("missing trace record: {stderr}"));
+    assert!(
+        record["cache"]["session_discovery"]["hits"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected session_discovery cache hit: {record}"
+    );
+    assert_eq!(
+        record["phases"]["listing"]["calls"].as_u64().unwrap_or(0),
+        0,
+        "cached run should not re-list unchanged store: {record}"
+    );
+    let cached_payload: serde_json::Value = serde_json::from_slice(&traced.stdout).unwrap();
+    assert_eq!(
+        cached_payload["recent_sessions"][0]["session"],
+        "11111111-2222-3333-4444-000000000004"
+    );
+    assert!(
+        cached_payload["session_discovery_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| {
+                entry.as_str().is_some_and(|line| {
+                    line.contains("incomplete session coverage after 2 candidates")
+                })
+            }),
+        "cached run must preserve truncation notice: {cached_payload}"
+    );
+
+    // Adding a newer recording invalidates the cache immediately.
+    let newest_id = "11111111-2222-3333-4444-000000000009";
+    let newest_ts = chrono::Utc::now().to_rfc3339();
+    let newest_row = serde_json::json!({
+        "type": "assistant",
+        "sessionId": newest_id,
+        "cwd": repo.root,
+        "timestamp": newest_ts,
+        "message": {"role": "assistant", "model": "claude-opus-5-5", "content": "fresh"}
+    });
+    fs::write(
+        claude.join(format!("{newest_id}.jsonl")),
+        format!("{newest_row}\n"),
+    )
+    .unwrap();
+    let refreshed = json_stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("ARC_TEST_SESSION_DISCOVERY_CEILING", "2")
+            .args(["catchup", "--sessions", "2", "--json"]),
+    );
+    assert_eq!(refreshed["recent_sessions"][0]["session"], newest_id);
+
+    // Read-only `.git/arc/cache` (simulating Landlock confinement) falls back
+    // cleanly to a live bounded scan without failing.
+    let cache_dir = cache_file.parent().unwrap();
+    fs::remove_file(&cache_file).unwrap();
+    fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let readonly_out = repo
+        .arc(&repo.root)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .env("ARC_TEST_SESSION_DISCOVERY_CEILING", "2")
+        .args(["catchup", "--sessions", "2", "--json"])
+        .output()
+        .unwrap();
+    fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        readonly_out.status.success(),
+        "readonly cache dir must not fail catchup: {}",
+        String::from_utf8_lossy(&readonly_out.stderr)
+    );
+    let readonly_json: serde_json::Value = serde_json::from_slice(&readonly_out.stdout).unwrap();
+    assert_eq!(readonly_json["recent_sessions"][0]["session"], newest_id);
+    assert!(!cache_file.exists());
+}

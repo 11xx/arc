@@ -2536,3 +2536,86 @@ fn an_index_rewrite_never_takes_an_inherited_acl() {
     assert!(fs::read_to_string(&index).unwrap().contains(&artifact));
     assert_eq!(getfacl(&index), before);
 }
+
+/// Claim: orientation views (`journal catchup`, `journal open`, `catchup`) cap
+/// stale walks at the deterministic 2,000-entry orientation budget (reporting
+/// `stale: null` and `staleness unknown: the walk stopped at 2000 entries`)
+/// while `journal workbench list` still walks the full 100,000-entry budget to
+/// establish `stale: true`; and once a fresh file is present in a >3,000-file
+/// workbench, orientation views stop early and mark `stale: false` cleanly.
+#[test]
+fn orientation_views_early_stop_on_large_fresh_workbench_and_cap_large_stale_workbench() {
+    let repo = Repo::new();
+    let path = open_workbench(&repo, "large-run", "a workbench with >3,000 files");
+    let bulk = path.join("bulk");
+    fs::create_dir(&bulk).unwrap();
+    for index in 0..3_100 {
+        fs::write(bulk.join(format!("item-{index:04}.txt")), "x").unwrap();
+    }
+    let fifteen_days = 15 * 86_400;
+    age_journal_events(&journal_dir(&repo), fifteen_days as i64);
+    age_files(&path, fifteen_days);
+
+    // Large stale workbench: orientation views cap at 2,000 entries and keep
+    // staleness unknown, while `journal workbench list` walks all 3,100 files.
+    let j_catchup_json = json_stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let row = &j_catchup_json["workbenches"][0];
+    assert_eq!(row["size_partial"], true, "{row}");
+    assert_eq!(row["stale"], serde_json::Value::Null, "{row}");
+    assert!(row["files"].as_u64().unwrap() <= 2_000, "{row}");
+
+    let j_catchup_text = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    assert!(
+        j_catchup_text.contains("staleness unknown: the walk stopped at 2000 entries"),
+        "{j_catchup_text}"
+    );
+    assert!(!j_catchup_text.contains("(stale)"), "{j_catchup_text}");
+
+    let j_open_json = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    let open_row = &j_open_json["workbenches"][0];
+    assert_eq!(open_row["size_partial"], true, "{open_row}");
+    assert_eq!(open_row["stale"], serde_json::Value::Null, "{open_row}");
+
+    let list_json =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "workbench", "list", "--json"]),
+        );
+    let list_row = &list_json["workbenches"][0];
+    assert_eq!(list_row["size_partial"], false, "{list_row}");
+    assert_eq!(list_row["files"], 3_100, "{list_row}");
+    assert_eq!(list_row["stale"], true, "{list_row}");
+
+    // Touch one fresh file at the root of the 3,100-file workbench (re-aging
+    // the root directory itself so freshness comes from the file entry):
+    // orientation views stop early and report `stale: false` cleanly.
+    fs::write(path.join("fresh.txt"), "recent\n").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(fifteen_days);
+    fs::File::open(&path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(old))
+        .unwrap();
+
+    for args in [
+        &["journal", "catchup", "--json"][..],
+        &["journal", "open", "--json"][..],
+        &["catchup", "--sessions", "0", "--json"][..],
+    ] {
+        let json = json_stdout(repo.arc(&repo.root).args(args));
+        let row = if args[0] == "catchup" {
+            &json["journal"]["workbenches"][0]
+        } else {
+            &json["workbenches"][0]
+        };
+        assert_eq!(row["stale"], false, "args={args:?}: {row}");
+        assert_eq!(row["size_partial"], true, "args={args:?}: {row}");
+        assert!(
+            row["files"].as_u64().unwrap() <= 260,
+            "expected early-stop on fresh large workbench for {args:?}: {row}"
+        );
+    }
+
+    let fresh_text = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    assert!(!fresh_text.contains("staleness unknown"), "{fresh_text}");
+    assert!(!fresh_text.contains("(stale)"), "{fresh_text}");
+}

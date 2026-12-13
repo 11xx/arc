@@ -8768,7 +8768,7 @@ pub(crate) fn recent_sessions(
     limit: usize,
 ) -> Result<(Vec<crate::session_store::RecentSession>, Vec<String>)> {
     recent_sessions_from(ctx, limit, || {
-        crate::session_store::project_sessions(&ctx.cwd)
+        crate::session_store::project_sessions(&ctx.cwd, limit)
     })
 }
 
@@ -14013,7 +14013,7 @@ impl JournalHoldings {
 pub(crate) fn journal_holdings(dir: &Path) -> Result<JournalHoldings> {
     let events = read_events(dir)?;
     let mut holdings = artifact_holdings(dir, &events)?;
-    holdings.workbenches = workbench::open_rows_in(dir, &events);
+    holdings.workbenches = workbench::open_rows_full_in(dir, &events);
     Ok(holdings)
 }
 
@@ -17380,8 +17380,17 @@ fn catchup(ctx: &Ctx, limit: usize, json: bool, archived: bool) -> Result<i32> {
     };
     let journal = read_events(&hot_dir)?;
     let now = Utc::now();
-    let report = project_inventory(ctx, &hot_dir, project, None, archived, None, true)?;
-    let files: Vec<_> = report.items.into_iter().take(limit).collect();
+    let report = project_inventory_bounded(
+        ctx,
+        &hot_dir,
+        project,
+        None,
+        archived,
+        None,
+        true,
+        Some(limit),
+    )?;
+    let files = report.items;
     let claims: Vec<_> = files
         .iter()
         .flat_map(|f| f.claims.iter().cloned())
@@ -18196,6 +18205,20 @@ fn project_inventory(
     kind: Option<&str>,
     all_artifacts: bool,
 ) -> Result<JournalInventory> {
+    project_inventory_bounded(ctx, hot, project, file, archived, kind, all_artifacts, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_inventory_bounded(
+    ctx: &Ctx,
+    hot: &Path,
+    project: &Path,
+    file: Option<&str>,
+    archived: bool,
+    kind: Option<&str>,
+    all_artifacts: bool,
+    max_items: Option<usize>,
+) -> Result<JournalInventory> {
     if let Some(kind) = kind {
         if !is_actionable_kind(kind) {
             bail!("--kind {kind} is not actionable; inventory accepts todo|handoff|plan|discussion|later|feature-request|feedback");
@@ -18275,7 +18298,7 @@ fn project_inventory(
         vec![file.to_string()]
     } else {
         let pinned = pins::pinned_files(&events);
-        sorted_artifact_names(&selected_dir)?
+        let mut names: Vec<String> = sorted_artifact_names(&selected_dir)?
             .into_iter()
             .filter(|name| {
                 parse_artifact_name(name).is_some_and(|(_, _, file_kind)| {
@@ -18285,7 +18308,11 @@ fn project_inventory(
                         && (all_artifacts || !pinned.contains(name))
                 })
             })
-            .collect()
+            .collect();
+        if let Some(max_items) = max_items {
+            names.truncate(max_items);
+        }
+        names
     };
     let mut items = Vec::new();
     let mut patchset_citations: BTreeMap<String, Vec<PatchsetCitation>> = BTreeMap::new();

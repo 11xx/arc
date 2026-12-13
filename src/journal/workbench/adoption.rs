@@ -508,6 +508,7 @@ pub(super) fn survey(source: &Source, in_place: bool) -> Result<Measure> {
         let mut measure = Measure {
             files: 1,
             bytes: source.stat.size,
+            entries: 1,
             newest: None,
             partial: false,
         };
