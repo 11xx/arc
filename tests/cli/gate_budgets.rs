@@ -811,3 +811,46 @@ fn a_removed_destination_gate_refusal_names_the_two_step_route() {
         assert_eq!(refusal.contains(ROUTE), routed, "{slug}: {refusal}");
     }
 }
+
+/// Claim: typed `budget_mode` and `[budget] mode` declarations parse cleanly in
+/// project and operator files and reject invalid values, while keeping live
+/// gate eligibility unchanged until consumers are wired.
+#[test]
+fn typed_budget_mode_parses_cleanly_without_changing_live_eligibility() {
+    let repo = Repo::new();
+    repo.redeclare_gates(
+        "[budget]\ntotal = '10s'\nmode = 'advisory'\n\
+         [gates.unit]\ncommand = 'true'\nbudget = '10s'\nbudget_mode = 'advisory'\n",
+    );
+    let (id, wt, _) = change_with_patchset(&repo, "advisory-inactive");
+    approve(&repo, &wt);
+    // Live eligibility stays on the existing strict path in S2: +1 ms over still refuses.
+    verify(&repo, &wt, 10_001, 1);
+    assert_eq!(
+        status(&repo, &wt, &id)["gates"][0]["budget"]["verdict"],
+        "over-budget"
+    );
+    assert_eq!(status(&repo, &wt, &id)["gates"][0]["green_at_head"], false);
+    repo.arc(&wt).args(["check", &id]).assert().code(5);
+    let before = repo.head(&repo.root);
+    repo.arc(&repo.root)
+        .args(["integrate", &id])
+        .assert()
+        .code(5);
+    assert_eq!(repo.head(&repo.root), before);
+
+    // Operator `[budget] mode = 'hard'` without `total` parses cleanly without
+    // generating spurious budget errors.
+    repo.declare_gates_locally("[budget]\nmode = 'hard'\n");
+    assert_eq!(
+        status(&repo, &wt, &id)["budget_errors"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Invalid `budget_mode` value is refused loudly.
+    repo.declare_gates_locally("[budget]\nmode = 'permissive'\n");
+    repo.arc(&wt).args(["status", &id]).assert().failure();
+}

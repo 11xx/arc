@@ -83,6 +83,20 @@ pub(crate) fn for_change_at(
         let own = gates::inspect_at(cwd, &change_head)?;
         for (name, gate) in &mut required.gates {
             gate.head_removes = !own.gates.contains_key(name);
+            if let Some(own_gate) = own.gates.get(name) {
+                let target_mode = gate.effective_budget_mode();
+                let branch_mode = own_gate.effective_budget_mode();
+                if (gate.budget.is_some() || gate.interface_budget.is_some())
+                    && branch_mode < target_mode
+                {
+                    notes.push(format!(
+                        "gate {name:?}'s budget_mode {:?} is weaker than {target}'s {:?}; {target}'s {:?} applies",
+                        branch_mode.as_str(),
+                        target_mode.as_str(),
+                        target_mode.as_str()
+                    ));
+                }
+            }
             if let Some(path) = gate.invariants.as_deref() {
                 if let Some(own_gate) = own.gates.get(name) {
                     if own_gate.invariants.as_deref() == Some(path)
@@ -175,6 +189,17 @@ fn checkout_notes(
                     "gate {name:?} runs {:?} in this checkout and {:?} on {target}; {target}'s is evaluated",
                     gate.command, other.command
                 )),
+                Some(other)
+                    if (other.budget.is_some() || other.interface_budget.is_some())
+                        && gate.effective_budget_mode() < other.effective_budget_mode() =>
+                {
+                    notes.push(format!(
+                        "gate {name:?}'s budget_mode {:?} in this checkout is weaker than {target}'s {:?}; {target}'s {:?} applies",
+                        gate.effective_budget_mode().as_str(),
+                        other.effective_budget_mode().as_str(),
+                        other.effective_budget_mode().as_str()
+                    ))
+                }
                 Some(_) => {}
             }
         }
@@ -377,6 +402,105 @@ mod ladder_tests {
                 .as_ref()
                 .map(|context| context.accepted.version_ids.clone()),
             Some(vec!["after".to_string()])
+        );
+    }
+
+    /// Claim: a proposing branch cannot relax its destination's budget_mode,
+    /// budget, timeout, or required-gate coverage, and operator policy overrides
+    /// weaker project modes.
+    #[test]
+    fn branch_cannot_relax_destination_budget_mode_and_operator_overrides_advisory() {
+        use crate::gate_budget::BudgetMode;
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        git(cwd, &["init", "-b", "master"]);
+        fs::create_dir_all(cwd.join(".arc")).unwrap();
+        fs::write(
+            cwd.join(".arc/gates.toml"),
+            "[budget]\ntotal = \"20s\"\n\
+             [gates.unit]\ncommand = \"true\"\nbudget = \"10s\"\ntimeout = \"30s\"\n\
+             [gates.perf]\ncommand = \"true\"\nbudget = \"5s\"\nbudget_mode = \"hard\"\n\
+             [gates.keep]\ncommand = \"true\"\nbudget = \"5s\"\n",
+        )
+        .unwrap();
+        git(cwd, &["add", ".arc/gates.toml"]);
+        git(cwd, &["commit", "-m", "test: target gates"]);
+        let base = git(cwd, &["rev-parse", "HEAD"]).trim().to_string();
+
+        git(cwd, &["checkout", "-b", "arc/relax"]);
+        fs::write(
+            cwd.join(".arc/gates.toml"),
+            "[budget]\ntotal = \"40s\"\nmode = \"advisory\"\n\
+             [gates.unit]\ncommand = \"true\"\nbudget = \"20s\"\ntimeout = \"60s\"\nbudget_mode = \"advisory\"\n\
+             [gates.perf]\ncommand = \"true\"\nbudget = \"10s\"\nbudget_mode = \"advisory\"\n",
+        )
+        .unwrap();
+        git(cwd, &["add", ".arc/gates.toml"]);
+        git(cwd, &["commit", "-m", "test: attempted self-relaxation"]);
+
+        let opened = event(
+            "open",
+            json!({
+                "event_type": "change-opened", "slug": "relax", "title": "Relax",
+                "profile": "local", "target_branch": "master", "branch": "arc/relax",
+                "base": base, "blocked_by": [], "tags": []
+            }),
+        );
+        let state = crate::state::reduce(&[opened]).unwrap();
+        let decl = for_change(cwd, &state).unwrap();
+        assert_eq!(
+            decl.gates.gates["unit"].effective_budget_mode(),
+            BudgetMode::Legacy
+        );
+        assert_eq!(decl.gates.gates["unit"].effective_budget(), Some(10_000));
+        assert_eq!(decl.gates.gates["unit"].timeout, Some(30));
+        assert_eq!(
+            decl.gates.gates["perf"].effective_budget_mode(),
+            BudgetMode::Hard
+        );
+        assert_eq!(decl.gates.gates["perf"].effective_budget(), Some(5_000));
+        assert!(decl.gates.gates.contains_key("keep"));
+        assert!(decl.gates.gates["keep"].head_removes);
+        assert!(decl
+            .notes
+            .iter()
+            .any(|n| n.contains("\"unit\"") && n.contains("budget_mode")));
+        assert!(decl
+            .notes
+            .iter()
+            .any(|n| n.contains("\"perf\"") && n.contains("budget_mode")));
+
+        // Now switch target to advisory and verify operator policy overrides it to Hard.
+        git(cwd, &["checkout", "master"]);
+        fs::write(
+            cwd.join(".arc/gates.toml"),
+            "[budget]\ntotal = \"10s\"\nmode = \"advisory\"\n\
+             [gates.unit]\ncommand = \"true\"\nbudget = \"10s\"\n",
+        )
+        .unwrap();
+        git(cwd, &["add", ".arc/gates.toml"]);
+        git(cwd, &["commit", "-m", "test: advisory target"]);
+        let adv_base = git(cwd, &["rev-parse", "HEAD"]).trim().to_string();
+        git(cwd, &["checkout", "-b", "arc/adv-child"]);
+        let opened_adv = event(
+            "open2",
+            json!({
+                "event_type": "change-opened", "slug": "adv-child", "title": "Adv",
+                "profile": "local", "target_branch": "master", "branch": "arc/adv-child",
+                "base": adv_base, "blocked_by": [], "tags": []
+            }),
+        );
+        let adv_state = crate::state::reduce(&[opened_adv]).unwrap();
+        assert_eq!(
+            for_change(cwd, &adv_state).unwrap().gates.gates["unit"].effective_budget_mode(),
+            BudgetMode::Advisory
+        );
+        let op_path = crate::policy::operator_path(cwd).unwrap();
+        fs::create_dir_all(op_path.parent().unwrap()).unwrap();
+        fs::write(&op_path, "[budget]\nmode = \"hard\"\n").unwrap();
+        assert_eq!(
+            for_change(cwd, &adv_state).unwrap().gates.gates["unit"].effective_budget_mode(),
+            BudgetMode::Hard
         );
     }
 }

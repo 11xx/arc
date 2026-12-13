@@ -11,6 +11,409 @@ pub struct BudgetSource {
     pub source: String,
 }
 
+/// How a destination judges a completed, measured pass whose elapsed `run_ms`
+/// exceeds its effective time budget.
+///
+/// Variant order defines strictness precedence (`Advisory < Legacy < Hard`):
+/// stricter applicable declarations and operator restrictions always win.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BudgetMode {
+    /// Advisory time target on ordinary integration: a completed, measured,
+    /// otherwise-eligible pass over budget is accepted as an `AdvisoryOverrun`
+    /// while preserving host evidence and recording the overrun. Never applies
+    /// on publication.
+    Advisory,
+    /// Unmarked / legacy budget enforcement: over budget blocks unless excused
+    /// by a valid busy-host work proof or an active local budget suspension.
+    #[default]
+    Legacy,
+    /// Explicitly hard performance limit: must fit within budget even on a
+    /// busy host or under a local budget suspension.
+    Hard,
+}
+
+#[allow(dead_code)]
+impl BudgetMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Advisory => "advisory",
+            Self::Legacy => "legacy",
+            Self::Hard => "hard",
+        }
+    }
+
+    pub fn is_legacy(self) -> bool {
+        self == Self::Legacy
+    }
+
+    /// Deterministic strictness precedence: `Hard` > `Legacy` > `Advisory`.
+    pub fn strictest(self, other: Self) -> Self {
+        self.max(other)
+    }
+
+    pub fn strictest_opt(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        match (left, right) {
+            (Some(a), Some(b)) => Some(a.strictest(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Resolve the strictest mode across multiple applicable declarations,
+    /// such as members of a mixed landing.
+    pub fn strictest_of(modes: impl IntoIterator<Item = Self>) -> Option<Self> {
+        modes.into_iter().reduce(Self::strictest)
+    }
+
+    /// Publication always resolves strict (no advisory effect); `Hard` stays
+    /// `Hard`, and `Advisory` resolves to `Legacy`.
+    pub fn effective_for_surface(self, surface: BudgetSurface) -> Self {
+        match (self, surface) {
+            (Self::Advisory, BudgetSurface::Publication) => Self::Legacy,
+            (mode, _) => mode,
+        }
+    }
+}
+
+/// Provenance naming which declaration contributed a budget mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetModeSource {
+    pub mode: BudgetMode,
+    pub source: String,
+}
+
+/// The workflow surface judging a verification receipt's time budget.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BudgetSurface {
+    /// Ordinary integration surfaces (verification, reuse, status, queue,
+    /// landing, accept, provisional, candidate).
+    Integration,
+    /// Release/publication verification. Never grants advisory overrun
+    /// acceptance or honors local budget suspensions.
+    Publication,
+}
+
+/// Raw execution correctness and completion status, independent of time target.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionOutcome {
+    pub result: crate::model::VerifyResult,
+    pub timed_out: bool,
+    pub interrupted: bool,
+}
+
+#[allow(dead_code)]
+impl ExecutionOutcome {
+    pub fn completed_pass() -> Self {
+        Self {
+            result: crate::model::VerifyResult::Pass,
+            timed_out: false,
+            interrupted: false,
+        }
+    }
+
+    pub fn from_receipt(result: crate::model::VerifyResult, timed_out: bool) -> Self {
+        Self {
+            result,
+            timed_out,
+            interrupted: false,
+        }
+    }
+
+    /// True only when the command completed cleanly with a raw pass (neither
+    /// failed, not-admitted, bypassed, timed out, nor interrupted).
+    pub fn is_completed_pass(self) -> bool {
+        self.result == crate::model::VerifyResult::Pass && !self.timed_out && !self.interrupted
+    }
+}
+
+/// Explicit typed basis explaining how a destination judged a verification
+/// receipt's time budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BudgetAcceptanceBasis {
+    /// Gate declares no effective budget; elapsed time does not gate acceptance.
+    Unbudgeted,
+    /// Completed pass with measured `run_ms <= budget_ms`.
+    WithinBudget,
+    /// Completed pass over budget, accepted under `Legacy` mode (or publication
+    /// strict path) via a valid busy-host work proof.
+    BusyHostExcused,
+    /// Completed pass over budget, accepted under `Legacy` integration mode via
+    /// an active local budget suspension covering this gate.
+    Suspended,
+    /// Completed, measured pass over budget, accepted on an ordinary
+    /// integration surface under `Advisory` mode. Never sets a target, seeds a
+    /// work reference or base pass, earns a raise, or validates an absent
+    /// measurement.
+    AdvisoryOverrun,
+    /// Refused because `run_ms > budget_ms` under the destination's effective
+    /// policy (`Hard`, `Legacy` without valid excuse/suspension, or
+    /// `Publication` without valid excuse).
+    RefusedOverBudget,
+    /// Refused because a budget is declared and `run_ms` is absent (including
+    /// under `Advisory` mode).
+    RefusedUnmeasured,
+    /// Refused because the command did not produce a completed raw pass
+    /// (failed, timed out, interrupted, not-admitted, or bypassed).
+    RefusedNotPassed,
+}
+
+#[allow(dead_code)]
+impl BudgetAcceptanceBasis {
+    pub fn accepted(self) -> bool {
+        matches!(
+            self,
+            Self::Unbudgeted
+                | Self::WithinBudget
+                | Self::BusyHostExcused
+                | Self::Suspended
+                | Self::AdvisoryOverrun
+        )
+    }
+
+    /// No budget, or a completed pass within budget: the only receipts that may
+    /// seed work references, base passes, or targets.
+    pub fn fits(self) -> bool {
+        matches!(self, Self::Unbudgeted | Self::WithinBudget)
+    }
+
+    pub fn is_advisory_overrun(self) -> bool {
+        self == Self::AdvisoryOverrun
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unbudgeted => "unbudgeted",
+            Self::WithinBudget => "within-budget",
+            Self::BusyHostExcused => "busy-host-excused",
+            Self::Suspended => "suspended",
+            Self::AdvisoryOverrun => "advisory-overrun",
+            Self::RefusedOverBudget => "refused-over-budget",
+            Self::RefusedUnmeasured => "refused-unmeasured",
+            Self::RefusedNotPassed => "refused-not-passed",
+        }
+    }
+}
+
+/// Destination policy inputs for judging a verification receipt's time budget.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct DestinationBudgetPolicy<'a> {
+    pub budget_ms: Option<u64>,
+    pub budget_sources: &'a [BudgetSource],
+    pub mode: BudgetMode,
+    pub mode_sources: &'a [BudgetModeSource],
+    pub surface: BudgetSurface,
+    pub suspension: Option<&'a Suspension>,
+}
+
+/// Canonical destination decision separating raw outcome, fit (`run_ms <=
+/// budget_ms`), execution timeout/interruption, busy-host/suspension, and
+/// destination budget mode.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestinationBudgetDecision {
+    pub raw_passed: bool,
+    pub timed_out: bool,
+    pub interrupted: bool,
+    pub declared_mode: BudgetMode,
+    pub effective_mode: BudgetMode,
+    pub surface: BudgetSurface,
+    pub basis: BudgetAcceptanceBasis,
+    pub budget_ms: Option<u64>,
+    pub run_ms: Option<u64>,
+    pub excess_ms: Option<u64>,
+    pub sources: Vec<BudgetSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mode_sources: Vec<BudgetModeSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excuse: Option<Box<crate::gate_work::Excuse>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension: Option<Box<Suspension>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raise_allowance_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raise_budget_max_ms: Option<u64>,
+}
+
+#[allow(dead_code)]
+impl DestinationBudgetDecision {
+    pub fn accepted(&self) -> bool {
+        self.basis.accepted()
+    }
+
+    pub fn fits(&self) -> bool {
+        self.basis.fits()
+    }
+
+    pub fn is_advisory_overrun(&self) -> bool {
+        self.basis.is_advisory_overrun()
+    }
+
+    pub fn has_busy_host_explanation(&self) -> bool {
+        self.excuse.is_some()
+    }
+
+    /// Project this destination decision onto a `BudgetJudgement` for durable
+    /// at-run receipt storage.
+    pub fn to_judgement(&self) -> BudgetJudgement {
+        let verdict = match self.basis {
+            BudgetAcceptanceBasis::Unbudgeted => BudgetVerdict::Undeclared,
+            BudgetAcceptanceBasis::WithinBudget => BudgetVerdict::WithinBudget,
+            BudgetAcceptanceBasis::BusyHostExcused => BudgetVerdict::Excused,
+            BudgetAcceptanceBasis::Suspended => BudgetVerdict::Suspended,
+            BudgetAcceptanceBasis::AdvisoryOverrun => BudgetVerdict::AdvisoryOverrun,
+            BudgetAcceptanceBasis::RefusedUnmeasured => BudgetVerdict::Unmeasured,
+            BudgetAcceptanceBasis::RefusedOverBudget => BudgetVerdict::OverBudget,
+            BudgetAcceptanceBasis::RefusedNotPassed => match (self.budget_ms, self.run_ms) {
+                (None, _) => BudgetVerdict::Undeclared,
+                (Some(_), None) => BudgetVerdict::Unmeasured,
+                (Some(b), Some(r)) if r > b => BudgetVerdict::OverBudget,
+                (Some(_), Some(_)) => BudgetVerdict::WithinBudget,
+            },
+        };
+        BudgetJudgement {
+            excuse: self.excuse.clone(),
+            suspension: self.suspension.clone(),
+            raise_allowance_ms: self.raise_allowance_ms,
+            raise_budget_max_ms: self.raise_budget_max_ms,
+            budget_mode: Some(self.effective_mode),
+            budget_acceptance_basis: Some(self.basis),
+            verdict,
+            budget_ms: self.budget_ms,
+            run_ms: self.run_ms,
+            excess_ms: self.excess_ms,
+            sources: self.sources.clone(),
+        }
+    }
+}
+
+/// Canonical destination decision function evaluating raw outcome, time target
+/// fit, execution timeout/interruption, busy-host/suspension, surface
+/// strictness, and effective budget mode.
+#[allow(dead_code)]
+pub fn decide_destination(
+    outcome: ExecutionOutcome,
+    policy: &DestinationBudgetPolicy<'_>,
+    timing: &crate::verification_timing::VerificationTiming,
+) -> DestinationBudgetDecision {
+    let effective_mode = policy.mode.effective_for_surface(policy.surface);
+    let run_ms = timing.run_ms;
+    let excess_ms = run_ms
+        .zip(policy.budget_ms)
+        .map(|(r, b)| r.saturating_sub(b));
+    let raw_passed = outcome.is_completed_pass();
+
+    if !raw_passed {
+        return DestinationBudgetDecision {
+            raw_passed: false,
+            timed_out: outcome.timed_out,
+            interrupted: outcome.interrupted,
+            declared_mode: policy.mode,
+            effective_mode,
+            surface: policy.surface,
+            basis: BudgetAcceptanceBasis::RefusedNotPassed,
+            budget_ms: policy.budget_ms,
+            run_ms,
+            excess_ms,
+            sources: policy.budget_sources.to_vec(),
+            mode_sources: policy.mode_sources.to_vec(),
+            excuse: None,
+            suspension: None,
+            raise_allowance_ms: None,
+            raise_budget_max_ms: None,
+        };
+    }
+
+    let (basis, excuse, suspension) = match (policy.budget_ms, run_ms) {
+        (None, _) => (BudgetAcceptanceBasis::Unbudgeted, None, None),
+        (Some(_), None) => (BudgetAcceptanceBasis::RefusedUnmeasured, None, None),
+        (Some(b), Some(r)) if r <= b => (BudgetAcceptanceBasis::WithinBudget, None, None),
+        (Some(b), Some(_)) => match effective_mode {
+            BudgetMode::Hard => (BudgetAcceptanceBasis::RefusedOverBudget, None, None),
+            BudgetMode::Legacy => {
+                let excuse = crate::gate_work::excuse(timing, b);
+                if let Some(excuse) = excuse {
+                    (
+                        BudgetAcceptanceBasis::BusyHostExcused,
+                        Some(Box::new(excuse)),
+                        None,
+                    )
+                } else if let Some(suspension) = crate::gate_suspension::applicable(
+                    effective_mode,
+                    policy.surface,
+                    policy.suspension,
+                ) {
+                    (
+                        BudgetAcceptanceBasis::Suspended,
+                        None,
+                        Some(Box::new(suspension.clone())),
+                    )
+                } else {
+                    (BudgetAcceptanceBasis::RefusedOverBudget, None, None)
+                }
+            }
+            BudgetMode::Advisory => {
+                // Preserve any valid busy-host explanation as attribution
+                // evidence without changing the acceptance basis.
+                let excuse = crate::gate_work::excuse(timing, b).map(Box::new);
+                (BudgetAcceptanceBasis::AdvisoryOverrun, excuse, None)
+            }
+        },
+    };
+
+    DestinationBudgetDecision {
+        raw_passed: true,
+        timed_out: false,
+        interrupted: false,
+        declared_mode: policy.mode,
+        effective_mode,
+        surface: policy.surface,
+        basis,
+        budget_ms: policy.budget_ms,
+        run_ms,
+        excess_ms,
+        sources: policy.budget_sources.to_vec(),
+        mode_sources: policy.mode_sources.to_vec(),
+        excuse,
+        suspension,
+        raise_allowance_ms: None,
+        raise_budget_max_ms: None,
+    }
+}
+
+/// Whether the recorded at-run budget judgement accepted an advisory overrun.
+pub fn was_advisory_overrun(timing: &crate::verification_timing::VerificationTiming) -> bool {
+    timing.budget_at_run.as_ref().is_some_and(|b| {
+        b.verdict == BudgetVerdict::AdvisoryOverrun
+            || b.budget_acceptance_basis == Some(BudgetAcceptanceBasis::AdvisoryOverrun)
+    })
+}
+
+/// Whether `payload` carries budget-mode (`advisory`/`hard`) or advisory-overrun
+/// semantics that older store readers (format <= 16) must not open.
+pub fn payload_uses_budget_mode(payload: &crate::model::Payload) -> bool {
+    use crate::model::Payload;
+    let uses = |timing: &crate::verification_timing::VerificationTiming| {
+        was_advisory_overrun(timing)
+            || timing
+                .budget_at_run
+                .as_ref()
+                .is_some_and(|judgement| judgement.uses_budget_mode())
+    };
+    match payload {
+        Payload::VerificationRecorded { timing, .. }
+        | Payload::CandidateVerified { timing, .. } => uses(timing),
+        Payload::PublicationVerified { gates, .. } => {
+            gates.values().any(|receipt| uses(&receipt.timing))
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetRules {
     #[serde(default, deserialize_with = "crate::gate_raise::percentage")]
@@ -163,6 +566,49 @@ impl Gate {
         }
     }
 
+    /// Effective destination budget mode for this gate; unmarked gates default
+    /// to `BudgetMode::Legacy`.
+    pub fn effective_budget_mode(&self) -> BudgetMode {
+        self.budget_mode.unwrap_or(BudgetMode::Legacy)
+    }
+
+    /// Effective budget mode for `surface`: publication always strips advisory
+    /// acceptance while preserving `Hard`.
+    #[allow(dead_code)]
+    pub fn effective_budget_mode_for(&self, surface: BudgetSurface) -> BudgetMode {
+        self.effective_budget_mode().effective_for_surface(surface)
+    }
+
+    #[allow(dead_code)]
+    pub fn effective_budget_mode_sources(&self) -> &[BudgetModeSource] {
+        &self.budget_mode_sources
+    }
+
+    /// Canonical destination budget decision for this gate on `surface`.
+    #[allow(dead_code)]
+    pub fn destination_budget_decision(
+        &self,
+        outcome: ExecutionOutcome,
+        surface: BudgetSurface,
+        timing: &crate::verification_timing::VerificationTiming,
+    ) -> DestinationBudgetDecision {
+        let mut decision = decide_destination(
+            outcome,
+            &DestinationBudgetPolicy {
+                budget_ms: self.effective_budget(),
+                budget_sources: self.effective_budget_sources(),
+                mode: self.effective_budget_mode(),
+                mode_sources: self.effective_budget_mode_sources(),
+                surface,
+                suspension: self.budget_suspension.as_deref(),
+            },
+            timing,
+        );
+        decision.raise_allowance_ms = self.raise_allowance_ms;
+        decision.raise_budget_max_ms = self.raise_budget_max_ms;
+        decision
+    }
+
     pub fn absorb_budget(&mut self, other: &Gate) {
         // Merge effective caps for both ordinary and interface runs so neither
         // a branch change nor an operator policy can be bypassed by an omitted
@@ -192,6 +638,12 @@ impl Gate {
         self.budget_sources
             .sort_by(|a, b| (&a.source, a.milliseconds).cmp(&(&b.source, b.milliseconds)));
         self.budget_sources.dedup();
+        self.budget_mode = BudgetMode::strictest_opt(self.budget_mode, other.budget_mode);
+        self.budget_mode_sources
+            .extend(other.budget_mode_sources.clone());
+        self.budget_mode_sources
+            .sort_by(|a, b| (&a.source, a.mode).cmp(&(&b.source, b.mode)));
+        self.budget_mode_sources.dedup();
     }
 
     pub fn budget_judgement(
@@ -244,7 +696,55 @@ impl Gate {
 }
 
 impl GatesFile {
+    /// Resolve per-gate effective budget modes within one parsed declaration
+    /// layer before layering or `owe_also`.
+    ///
+    /// Within a layer, an explicit per-gate `budget_mode` combines with the
+    /// layer's `[budget] mode` under strictest-wins (`Hard` > `Legacy` >
+    /// `Advisory`). An unmarked gate that declares a budget resolves to
+    /// `Legacy`, preventing a later layer or proposing branch from relaxing it
+    /// to `Advisory`.
+    pub(crate) fn resolve_layer_budget_modes(&mut self) {
+        let suite_mode = self.budget_mode;
+        for gate in self.gates.values_mut() {
+            let has_budget = gate.budget.is_some() || gate.interface_budget.is_some();
+            gate.budget_mode = match (gate.declared_budget_mode, suite_mode) {
+                (Some(a), Some(b)) => Some(a.strictest(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => has_budget.then_some(BudgetMode::Legacy),
+            };
+        }
+    }
+
+    /// Propagate a suite-wide `[budget] mode` strictly across every gate after
+    /// combining layers so an operator `[budget] mode = "hard"` or `"legacy"`
+    /// governs gates declared in any layer.
+    pub(crate) fn propagate_suite_budget_mode(&mut self) {
+        let Some(suite_mode) = self.budget_mode else {
+            return;
+        };
+        for gate in self.gates.values_mut() {
+            gate.budget_mode = BudgetMode::strictest_opt(gate.budget_mode, Some(suite_mode));
+            if !self.budget_mode_sources.is_empty() {
+                gate.budget_mode_sources
+                    .extend(self.budget_mode_sources.clone());
+                gate.budget_mode_sources
+                    .sort_by(|a, b| (&a.source, a.mode).cmp(&(&b.source, b.mode)));
+                gate.budget_mode_sources.dedup();
+            }
+        }
+    }
+
     pub fn name_budget_sources(&mut self, origin: &str) {
+        self.budget_mode_sources.clear();
+        if let Some(mode) = self.budget_mode {
+            self.budget_mode_sources.push(BudgetModeSource {
+                mode,
+                source: format!("{origin} [budget]"),
+            });
+        }
+        let suite_mode = self.budget_mode;
         for gate in self.gates.values_mut() {
             if let Some(milliseconds) = gate.budget {
                 gate.budget_sources.push(BudgetSource {
@@ -258,7 +758,31 @@ impl GatesFile {
                     source: origin.into(),
                 });
             }
+            gate.budget_mode_sources.clear();
+            let has_budget = gate.budget.is_some() || gate.interface_budget.is_some();
+            if let Some(mode) = gate.declared_budget_mode {
+                gate.budget_mode_sources.push(BudgetModeSource {
+                    mode,
+                    source: origin.into(),
+                });
+            }
+            if let Some(mode) = suite_mode {
+                gate.budget_mode_sources.push(BudgetModeSource {
+                    mode,
+                    source: format!("{origin} [budget]"),
+                });
+            }
+            if gate.declared_budget_mode.is_none() && suite_mode.is_none() && has_budget {
+                gate.budget_mode_sources.push(BudgetModeSource {
+                    mode: BudgetMode::Legacy,
+                    source: format!("{origin} (unmarked)"),
+                });
+            }
+            gate.budget_mode_sources
+                .sort_by(|a, b| (&a.source, a.mode).cmp(&(&b.source, b.mode)));
+            gate.budget_mode_sources.dedup();
         }
+        self.resolve_layer_budget_modes();
         if let Some(rules) = &mut self.budget {
             rules.sources.clear();
             if let Some(milliseconds) = rules.total {
@@ -404,6 +928,9 @@ pub enum BudgetVerdict {
     Excused,
     /// Over budget, accepted because a suspension covered the gate when judged.
     Suspended,
+    /// Over budget, accepted on an ordinary integration surface under advisory
+    /// budget mode while preserving the overrun for reporting.
+    AdvisoryOverrun,
     Unmeasured,
 }
 
@@ -440,6 +967,10 @@ pub struct BudgetJudgement {
     pub raise_allowance_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raise_budget_max_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_mode: Option<BudgetMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_acceptance_basis: Option<BudgetAcceptanceBasis>,
     pub verdict: BudgetVerdict,
     pub budget_ms: Option<u64>,
     pub run_ms: Option<u64>,
@@ -479,6 +1010,8 @@ pub fn judge(
             .map(Box::new),
         raise_allowance_ms: None,
         raise_budget_max_ms: None,
+        budget_mode: None,
+        budget_acceptance_basis: None,
         verdict,
         budget_ms,
         run_ms,
@@ -492,8 +1025,19 @@ impl BudgetJudgement {
         self.fits()
             || matches!(
                 self.verdict,
-                BudgetVerdict::Excused | BudgetVerdict::Suspended
+                BudgetVerdict::Excused | BudgetVerdict::Suspended | BudgetVerdict::AdvisoryOverrun
             )
+    }
+
+    /// Whether this judgement records budget-mode (`advisory`/`hard`) or
+    /// advisory-overrun semantics requiring store format 17.
+    pub fn uses_budget_mode(&self) -> bool {
+        self.verdict == BudgetVerdict::AdvisoryOverrun
+            || matches!(
+                self.budget_mode,
+                Some(BudgetMode::Advisory | BudgetMode::Hard)
+            )
+            || self.budget_acceptance_basis == Some(BudgetAcceptanceBasis::AdvisoryOverrun)
     }
 
     /// No budget, or a command time inside it: the only runs later work may
@@ -544,8 +1088,26 @@ impl BudgetJudgement {
     }
 }
 
-/// Why an over-budget pass was accepted: the suspension or the busy host.
+/// Why an over-budget pass was accepted: the advisory mode, suspension, or busy host.
 pub fn acceptance_line(judgement: &BudgetJudgement) -> Option<String> {
+    if judgement.verdict == BudgetVerdict::AdvisoryOverrun {
+        let mut line = format!(
+            "accepted over advisory budget, ran {} of {} (excess {})",
+            duration(judgement.run_ms?),
+            duration(judgement.budget_ms?),
+            duration(judgement.excess_ms.unwrap_or_default()),
+        );
+        if let Some(work) = &judgement.excuse {
+            line.push_str(&format!(
+                "; busy-host evidence: work {} instructions against reference {} ({} instructions); other processes {:.2}% of host CPU capacity",
+                work.instructions,
+                work.reference_event_id,
+                work.reference_instructions,
+                work.other_cpu_basis_points as f64 / 100.0
+            ));
+        }
+        return Some(line);
+    }
     if let Some(suspension) = &judgement.suspension {
         return Some(format!(
             "accepted over budget, ran {} of {}: budgets suspended until {} by suspension {}: {}",
@@ -797,5 +1359,560 @@ mod tests {
             change_size: Some(crate::gate_trailers::ChangeSize::Interface),
         });
         assert_eq!(target_mid.gates["unit"].effective_budget(), Some(20_000));
+    }
+
+    fn busy_host_timing(
+        run_ms: u64,
+        budget_ms: u64,
+    ) -> crate::verification_timing::VerificationTiming {
+        let host = crate::gate_work::Host {
+            logical_cpus: 4,
+            cpu_model: "fixture-cpu".into(),
+            unrestricted: true,
+        };
+        let identity = crate::gate_work::Identity {
+            gate: "unit".into(),
+            declaration: format!("sha256:{}", "a".repeat(64)),
+            hostname: "fixture-host".into(),
+            host: Some(host.clone()),
+        };
+        let tree_id = "b".repeat(40);
+        let rev_id = "c".repeat(40);
+        let work_tree = crate::gate_work::Tree {
+            tree: tree_id.clone(),
+            revision: Some(rev_id.clone()),
+            clean: true,
+            unmoved: true,
+            parallel_probe: false,
+        };
+        let conditions = crate::gate_work::Conditions {
+            rule: crate::gate_work::Rule::default(),
+            prior: Some(crate::gate_work::Window {
+                busy_ms: 800,
+                capacity_ms: 1000,
+                arc_cpu_ms: 0,
+                elapsed_ms: 250,
+            }),
+            concurrent_unattributed: false,
+            invocation_cpu_ms: Some(100),
+        };
+        let ref_timing = crate::verification_timing::VerificationTiming {
+            run_ms: Some(budget_ms),
+            cpu_user_ms: Some(100),
+            cpu_system_ms: Some(20),
+            tree_cpu_ms: Some(Box::new(120)),
+            instructions: Some(10_000_000),
+            host_busy_ms: Some(1000),
+            host_capacity_ms: Some(4000),
+            host_cpu: Some(Box::new(host.clone())),
+            work_identity: Some(Box::new(identity.clone())),
+            work_tree: Some(Box::new(work_tree.clone())),
+            work_conditions: Some(Box::new(conditions.clone())),
+            ..Default::default()
+        };
+        let ref_event: crate::model::Event = serde_json::from_value(serde_json::json!({
+            "schema_version": crate::model::SCHEMA_VERSION,
+            "event_id": "01J00000000000000000000001",
+            "repository_id": "repo",
+            "change_id": "chg",
+            "actor": "tester",
+            "created_at": "2026-10-01T00:00:00Z",
+            "event_type": "verification-recorded",
+            "gate": "unit",
+            "revision": rev_id,
+            "tree": tree_id,
+            "tested_tree": tree_id,
+            "declaration": identity.declaration,
+            "command": "true",
+            "result": "pass",
+            "exit_code": 0,
+            "attested": false,
+            "worktree_dirty": false,
+            "tree_moved": false,
+            "timed_out": false,
+            "hostname": "fixture-host",
+            "run_ms": ref_timing.run_ms,
+            "cpu_user_ms": ref_timing.cpu_user_ms,
+            "cpu_system_ms": ref_timing.cpu_system_ms,
+            "tree_cpu_ms": ref_timing.tree_cpu_ms,
+            "instructions": ref_timing.instructions,
+            "host_busy_ms": ref_timing.host_busy_ms,
+            "host_capacity_ms": ref_timing.host_capacity_ms,
+            "host_cpu": ref_timing.host_cpu,
+            "work_identity": ref_timing.work_identity,
+            "work_tree": ref_timing.work_tree,
+            "work_conditions": ref_timing.work_conditions,
+        }))
+        .unwrap();
+        let digest = crate::base_pass::digest(&serde_json::to_value(&ref_event).unwrap());
+        crate::verification_timing::VerificationTiming {
+            run_ms: Some(run_ms),
+            cpu_user_ms: Some(100),
+            cpu_system_ms: Some(20),
+            tree_cpu_ms: Some(Box::new(120)),
+            instructions: Some(10_000_000),
+            host_busy_ms: Some(3000),
+            host_capacity_ms: Some(4000),
+            host_cpu: Some(Box::new(host)),
+            work_identity: Some(Box::new(identity)),
+            work_tree: Some(Box::new(work_tree)),
+            work_conditions: Some(Box::new(conditions)),
+            work_reference: Some(Box::new(crate::gate_work::Reference {
+                execution: Box::new(ref_event),
+                digest,
+                instructions: 10_000_000,
+                run_ms: budget_ms,
+                ancestry: None,
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn active_suspension() -> Suspension {
+        let now = chrono::Utc::now();
+        Suspension {
+            event_id: "01SUSP".into(),
+            actor: "operator".into(),
+            reason: "busy host".into(),
+            since: now - chrono::Duration::hours(1),
+            until: now + chrono::Duration::hours(1),
+            gates: Vec::new(),
+        }
+    }
+
+    /// Claim: destination decision separates outcome, fit (== vs +1ms), missing
+    /// timing, timeout/interruption, busy-host/suspension, mode, and surface.
+    #[test]
+    fn destination_decision_matrix_boundaries_and_surface_strictness() {
+        let timing = |run_ms| crate::verification_timing::VerificationTiming {
+            run_ms,
+            ..Default::default()
+        };
+        let susp = active_suspension();
+        let busy = busy_host_timing(12_000, 10_000);
+        assert!(crate::gate_work::excuse(&busy, 10_000).is_some());
+
+        fn eval(
+            outcome: ExecutionOutcome,
+            mode: BudgetMode,
+            surface: BudgetSurface,
+            budget_ms: Option<u64>,
+            suspension: Option<&Suspension>,
+            t: &crate::verification_timing::VerificationTiming,
+        ) -> DestinationBudgetDecision {
+            decide_destination(
+                outcome,
+                &DestinationBudgetPolicy {
+                    budget_ms,
+                    budget_sources: &[],
+                    mode,
+                    mode_sources: &[],
+                    surface,
+                    suspension,
+                },
+                t,
+            )
+        }
+
+        // 1. Exact equality fits in every mode and surface; +1 ms is an overrun.
+        for mode in [BudgetMode::Advisory, BudgetMode::Legacy, BudgetMode::Hard] {
+            for surface in [BudgetSurface::Integration, BudgetSurface::Publication] {
+                let eq = eval(
+                    ExecutionOutcome::completed_pass(),
+                    mode,
+                    surface,
+                    Some(10_000),
+                    None,
+                    &timing(Some(10_000)),
+                );
+                assert_eq!(eq.basis, BudgetAcceptanceBasis::WithinBudget);
+                assert!(eq.accepted() && eq.fits());
+                assert_eq!(eq.excess_ms, Some(0));
+
+                let unmeasured = eval(
+                    ExecutionOutcome::completed_pass(),
+                    mode,
+                    surface,
+                    Some(10_000),
+                    Some(&susp),
+                    &timing(None),
+                );
+                assert_eq!(unmeasured.basis, BudgetAcceptanceBasis::RefusedUnmeasured);
+                assert!(!unmeasured.accepted() && !unmeasured.fits());
+
+                // Failed, timed-out, interrupted, not-admitted, and bypassed runs are ALWAYS refused.
+                for bad in [
+                    ExecutionOutcome::from_receipt(crate::model::VerifyResult::Fail, false),
+                    ExecutionOutcome::from_receipt(crate::model::VerifyResult::Fail, true),
+                    ExecutionOutcome::from_receipt(crate::model::VerifyResult::Pass, true),
+                    ExecutionOutcome {
+                        result: crate::model::VerifyResult::Pass,
+                        timed_out: false,
+                        interrupted: true,
+                    },
+                    ExecutionOutcome::from_receipt(crate::model::VerifyResult::NotAdmitted, false),
+                    ExecutionOutcome::from_receipt(crate::model::VerifyResult::Bypassed, false),
+                ] {
+                    let d = eval(
+                        bad,
+                        mode,
+                        surface,
+                        Some(10_000),
+                        Some(&susp),
+                        &timing(Some(500)),
+                    );
+                    assert_eq!(d.basis, BudgetAcceptanceBasis::RefusedNotPassed);
+                    assert!(!d.accepted() && !d.fits());
+                    let u = eval(bad, mode, surface, None, Some(&susp), &timing(Some(500)));
+                    assert_eq!(u.basis, BudgetAcceptanceBasis::RefusedNotPassed);
+                }
+
+                // Unbudgeted completed passes are always accepted & fit, even without run_ms.
+                let unbudgeted = eval(
+                    ExecutionOutcome::completed_pass(),
+                    mode,
+                    surface,
+                    None,
+                    None,
+                    &timing(None),
+                );
+                assert_eq!(unbudgeted.basis, BudgetAcceptanceBasis::Unbudgeted);
+                assert!(unbudgeted.accepted() && unbudgeted.fits());
+            }
+        }
+
+        // 2. +1 ms over budget on Integration:
+        let adv_over = eval(
+            ExecutionOutcome::completed_pass(),
+            BudgetMode::Advisory,
+            BudgetSurface::Integration,
+            Some(10_000),
+            None,
+            &timing(Some(10_001)),
+        );
+        assert_eq!(adv_over.basis, BudgetAcceptanceBasis::AdvisoryOverrun);
+        assert!(adv_over.accepted() && !adv_over.fits() && adv_over.is_advisory_overrun());
+        assert_eq!(adv_over.excess_ms, Some(1));
+        assert!(!adv_over.has_busy_host_explanation());
+        let adv_judgement = adv_over.to_judgement();
+        assert_eq!(adv_judgement.verdict, BudgetVerdict::AdvisoryOverrun);
+        assert!(adv_judgement.accepted() && !adv_judgement.fits());
+        assert!(adv_judgement.uses_budget_mode());
+
+        // Advisory + busy host still records AdvisoryOverrun while preserving host explanation.
+        let adv_busy = eval(
+            ExecutionOutcome::completed_pass(),
+            BudgetMode::Advisory,
+            BudgetSurface::Integration,
+            Some(10_000),
+            Some(&susp),
+            &busy,
+        );
+        assert_eq!(adv_busy.basis, BudgetAcceptanceBasis::AdvisoryOverrun);
+        assert!(adv_busy.has_busy_host_explanation());
+        assert!(adv_busy.suspension.is_none());
+
+        // Legacy + Integration: plain overrun refused, busy host excused, active suspension accepted.
+        let leg_over = eval(
+            ExecutionOutcome::completed_pass(),
+            BudgetMode::Legacy,
+            BudgetSurface::Integration,
+            Some(10_000),
+            None,
+            &timing(Some(10_001)),
+        );
+        assert_eq!(leg_over.basis, BudgetAcceptanceBasis::RefusedOverBudget);
+        assert!(!leg_over.accepted());
+
+        let leg_busy = eval(
+            ExecutionOutcome::completed_pass(),
+            BudgetMode::Legacy,
+            BudgetSurface::Integration,
+            Some(10_000),
+            Some(&susp),
+            &busy,
+        );
+        assert_eq!(leg_busy.basis, BudgetAcceptanceBasis::BusyHostExcused);
+        assert!(leg_busy.accepted() && !leg_busy.fits());
+
+        let leg_susp = eval(
+            ExecutionOutcome::completed_pass(),
+            BudgetMode::Legacy,
+            BudgetSurface::Integration,
+            Some(10_000),
+            Some(&susp),
+            &timing(Some(10_001)),
+        );
+        assert_eq!(leg_susp.basis, BudgetAcceptanceBasis::Suspended);
+        assert!(leg_susp.accepted() && !leg_susp.fits());
+
+        // Hard + Integration: refuses even with busy host AND active suspension.
+        let hard_busy = eval(
+            ExecutionOutcome::completed_pass(),
+            BudgetMode::Hard,
+            BudgetSurface::Integration,
+            Some(10_000),
+            Some(&susp),
+            &busy,
+        );
+        assert_eq!(hard_busy.basis, BudgetAcceptanceBasis::RefusedOverBudget);
+        assert!(
+            !hard_busy.accepted() && hard_busy.excuse.is_none() && hard_busy.suspension.is_none()
+        );
+
+        // 3. Publication strictness: Advisory resolves to Legacy (no advisory, no suspension);
+        // Hard stays Hard (no busy-host excuse, no suspension).
+        let pub_adv = eval(
+            ExecutionOutcome::completed_pass(),
+            BudgetMode::Advisory,
+            BudgetSurface::Publication,
+            Some(10_000),
+            Some(&susp),
+            &timing(Some(10_001)),
+        );
+        assert_eq!(pub_adv.declared_mode, BudgetMode::Advisory);
+        assert_eq!(pub_adv.effective_mode, BudgetMode::Legacy);
+        assert_eq!(pub_adv.basis, BudgetAcceptanceBasis::RefusedOverBudget);
+        assert!(!pub_adv.accepted());
+
+        let pub_adv_busy = eval(
+            ExecutionOutcome::completed_pass(),
+            BudgetMode::Advisory,
+            BudgetSurface::Publication,
+            Some(10_000),
+            Some(&susp),
+            &busy,
+        );
+        assert_eq!(pub_adv_busy.effective_mode, BudgetMode::Legacy);
+        assert_eq!(pub_adv_busy.basis, BudgetAcceptanceBasis::BusyHostExcused);
+        assert!(pub_adv_busy.accepted() && !pub_adv_busy.fits());
+
+        let pub_hard_busy = eval(
+            ExecutionOutcome::completed_pass(),
+            BudgetMode::Hard,
+            BudgetSurface::Publication,
+            Some(10_000),
+            Some(&susp),
+            &busy,
+        );
+        assert_eq!(pub_hard_busy.effective_mode, BudgetMode::Hard);
+        assert_eq!(
+            pub_hard_busy.basis,
+            BudgetAcceptanceBasis::RefusedOverBudget
+        );
+        assert!(!pub_hard_busy.accepted());
+    }
+
+    /// Claim: strict precedence (Hard > Legacy > Advisory) governs layering,
+    /// operator overrides, mixed landings, and branch self-relaxation refusal,
+    /// while preserving execution limits, interface budgets, concurrent totals,
+    /// and structural declaration identity.
+    #[test]
+    fn budget_mode_precedence_negative_control_and_batch_compatibility() {
+        assert_eq!(
+            BudgetMode::strictest_of([BudgetMode::Advisory, BudgetMode::Legacy]),
+            Some(BudgetMode::Legacy)
+        );
+        assert_eq!(
+            BudgetMode::strictest_of([BudgetMode::Advisory, BudgetMode::Hard, BudgetMode::Legacy]),
+            Some(BudgetMode::Hard)
+        );
+        assert_eq!(
+            BudgetMode::strictest_of([BudgetMode::Advisory, BudgetMode::Advisory]),
+            Some(BudgetMode::Advisory)
+        );
+
+        // Negative control: unmarked target (Legacy) cannot be weakened by branch advisory.
+        let mut target: GatesFile =
+            toml::from_str("[gates.unit]\ncommand='true'\nbudget='10s'\n").unwrap();
+        target.name_budget_sources("target");
+        assert_eq!(
+            target.gates["unit"].effective_budget_mode(),
+            BudgetMode::Legacy
+        );
+        let mut branch: GatesFile = toml::from_str(
+            "[budget]\nmode='advisory'\n[gates.unit]\ncommand='true'\nbudget='20s'\nbudget_mode='advisory'\n",
+        )
+        .unwrap();
+        branch.name_budget_sources("branch");
+        target.owe_also(branch, "target", "branch");
+        assert_eq!(
+            target.gates["unit"].effective_budget_mode(),
+            BudgetMode::Legacy
+        );
+        assert_eq!(target.gates["unit"].effective_budget(), Some(10_000));
+        assert_eq!(
+            target.gates["unit"].execution_limit().unwrap().0,
+            Some(100_000)
+        );
+
+        // Negative control: Hard target cannot be weakened by branch legacy or advisory,
+        // even when branch changes the command (divergent gate).
+        let mut hard_target: GatesFile =
+            toml::from_str("[gates.perf]\ncommand='true'\nbudget='5s'\nbudget_mode='hard'\n")
+                .unwrap();
+        hard_target.name_budget_sources("target");
+        let mut branch_div: GatesFile =
+            toml::from_str("[gates.perf]\ncommand='false'\nbudget='5s'\nbudget_mode='advisory'\n")
+                .unwrap();
+        branch_div.name_budget_sources("branch");
+        let divergences = hard_target.owe_also(branch_div, "target", "branch");
+        assert_eq!(divergences.len(), 1);
+        assert_eq!(hard_target.gates["perf"].command, "true");
+        assert_eq!(
+            hard_target.gates["perf"].effective_budget_mode(),
+            BudgetMode::Hard
+        );
+
+        // Operator suite-wide mode = "hard" overrides project advisory without
+        // falsely forcing budgets on unbudgeted gates.
+        let mut proj: GatesFile = toml::from_str(
+            "[gates.unit]\ncommand='true'\nbudget='10s'\nbudget_mode='advisory'\n\
+             [gates.unbudgeted]\ncommand='true'\n",
+        )
+        .unwrap();
+        proj.name_budget_sources("project");
+        let mut op_hard: GatesFile =
+            crate::gates::parse_operator_text("[budget]\nmode='hard'\n").unwrap();
+        op_hard.name_budget_sources("operator");
+        assert!(op_hard.budget.is_none());
+        proj.owe_also(op_hard, "project", "operator");
+        assert!(proj.budget_errors().is_empty());
+        assert_eq!(proj.gates["unit"].effective_budget_mode(), BudgetMode::Hard);
+        let unbudgeted_decision = proj.gates["unbudgeted"].destination_budget_decision(
+            ExecutionOutcome::completed_pass(),
+            BudgetSurface::Integration,
+            &Default::default(),
+        );
+        assert_eq!(unbudgeted_decision.basis, BudgetAcceptanceBasis::Unbudgeted);
+
+        // Operator unbudgeted lock does not override project advisory mode;
+        // operator unmarked budget DOES override project advisory mode to Legacy.
+        let mut proj_lock: GatesFile =
+            toml::from_str("[gates.unit]\ncommand='true'\nbudget='10s'\nbudget_mode='advisory'\n")
+                .unwrap();
+        proj_lock.name_budget_sources("project");
+        let mut op_lock: GatesFile =
+            crate::gates::parse_operator_text("[gates.unit]\ncommand='true'\nexclusive='cargo'\n")
+                .unwrap();
+        op_lock.name_budget_sources("operator");
+        proj_lock.owe_also(op_lock, "project", "operator");
+        assert_eq!(
+            proj_lock.gates["unit"].effective_budget_mode(),
+            BudgetMode::Advisory
+        );
+
+        let mut op_cap: GatesFile =
+            crate::gates::parse_operator_text("[gates.unit]\ncommand='true'\nbudget='8s'\n")
+                .unwrap();
+        op_cap.name_budget_sources("operator");
+        proj_lock.owe_also(op_cap, "project", "operator");
+        assert_eq!(
+            proj_lock.gates["unit"].effective_budget_mode(),
+            BudgetMode::Legacy
+        );
+        assert_eq!(proj_lock.gates["unit"].effective_budget(), Some(8_000));
+
+        // Interface budget + changed budgets + concurrent batch independence + identity stability.
+        let mut suite: GatesFile = toml::from_str(
+            "[budget]\ntotal='20s'\n\
+             [gates.a]\ncommand='true'\nconcurrent=true\nbudget='10s'\ninterface_budget='30s'\nbudget_mode='advisory'\n\
+             [gates.b]\ncommand='true'\nconcurrent=true\nbudget='10s'\nbudget_mode='hard'\n",
+        )
+        .unwrap();
+        assert!(suite.budget_errors().is_empty());
+        let id_before = crate::gates::declaration_identity(&suite.gates["a"]);
+        suite.gates.get_mut("a").unwrap().budget_mode = Some(BudgetMode::Hard);
+        assert_eq!(
+            id_before,
+            crate::gates::declaration_identity(&suite.gates["a"])
+        );
+        suite.gates.get_mut("a").unwrap().budget_mode = Some(BudgetMode::Advisory);
+
+        let run_15s = crate::verification_timing::VerificationTiming {
+            run_ms: Some(15_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            suite.gates["a"]
+                .destination_budget_decision(
+                    ExecutionOutcome::completed_pass(),
+                    BudgetSurface::Integration,
+                    &run_15s,
+                )
+                .basis,
+            BudgetAcceptanceBasis::AdvisoryOverrun
+        );
+        assert_eq!(
+            suite.gates["b"]
+                .destination_budget_decision(
+                    ExecutionOutcome::completed_pass(),
+                    BudgetSurface::Integration,
+                    &run_15s,
+                )
+                .basis,
+            BudgetAcceptanceBasis::RefusedOverBudget
+        );
+        suite.set_gate_trailers(crate::gate_trailers::GateTrailers {
+            witnesses: None,
+            change_size: Some(crate::gate_trailers::ChangeSize::Interface),
+        });
+        assert_eq!(
+            suite.gates["a"]
+                .destination_budget_decision(
+                    ExecutionOutcome::completed_pass(),
+                    BudgetSurface::Integration,
+                    &run_15s,
+                )
+                .basis,
+            BudgetAcceptanceBasis::WithinBudget
+        );
+        // Re-evaluating the same 15s receipt after raising budget to 20s fits;
+        // rolling back mode to Legacy refuses at 10s.
+        suite.set_gate_trailers(Default::default());
+        suite.gates.get_mut("a").unwrap().budget = Some(20_000);
+        assert_eq!(
+            suite.gates["a"]
+                .destination_budget_decision(
+                    ExecutionOutcome::completed_pass(),
+                    BudgetSurface::Integration,
+                    &run_15s,
+                )
+                .basis,
+            BudgetAcceptanceBasis::WithinBudget
+        );
+        suite.gates.get_mut("a").unwrap().budget = Some(10_000);
+        suite.gates.get_mut("a").unwrap().budget_mode = Some(BudgetMode::Legacy);
+        assert_eq!(
+            suite.gates["a"]
+                .destination_budget_decision(
+                    ExecutionOutcome::completed_pass(),
+                    BudgetSurface::Integration,
+                    &run_15s,
+                )
+                .basis,
+            BudgetAcceptanceBasis::RefusedOverBudget
+        );
+
+        // Legacy reader rejection: pre-S2 declarations schema denies unknown keys.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LegacyGate {
+            #[allow(dead_code)]
+            command: String,
+            #[allow(dead_code)]
+            budget: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LegacyBudget {
+            #[allow(dead_code)]
+            total: Option<String>,
+        }
+        assert!(toml::from_str::<LegacyGate>(
+            "command='true'\nbudget='10s'\nbudget_mode='advisory'\n"
+        )
+        .is_err());
+        assert!(toml::from_str::<LegacyBudget>("total='10s'\nmode='advisory'\n").is_err());
     }
 }

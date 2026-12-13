@@ -2433,7 +2433,15 @@ impl Store {
         self.stamp_format(Some(9))
     }
 
+    pub(crate) fn adopt_budget_modes(&self) -> Result<()> {
+        self.refuse_read_only()?;
+        self.stamp_format(Some(17))
+    }
+
     fn stamp_format_for(&self, payload: &Payload) -> Result<()> {
+        if crate::gate_budget::payload_uses_budget_mode(payload) {
+            self.adopt_budget_modes()?;
+        }
         if crate::gate_work::payload_uses_work(payload) {
             self.stamp_format(Some(12))?;
         }
@@ -2552,6 +2560,9 @@ impl Store {
     /// share their classification with typed records.
     #[cfg(test)]
     fn stamp_format_for_value(&self, value: Option<&serde_json::Value>) -> Result<()> {
+        if value.is_some_and(has_budget_mode_semantics) {
+            self.adopt_budget_modes()?;
+        }
         if value.is_some_and(has_final_round_max_lines_semantics) {
             self.stamp_format(Some(16))?;
         }
@@ -3817,6 +3828,14 @@ impl Store {
         {
             self.stamp_format_locked(16)?;
         }
+        if batch
+            .events
+            .iter()
+            .chain(&batch.repository_events)
+            .any(has_budget_mode_semantics)
+        {
+            self.stamp_format_locked(17)?;
+        }
         let dir = self.root.join("imports");
         create_private_dir_all(&dir).map_err(|error| crate::model::OperationFailure {
             published: false,
@@ -3968,6 +3987,20 @@ fn payload_uses_final_round_max_lines(payload: &Payload) -> bool {
             .as_ref()
             .is_some_and(|plan| plan.final_round_max_lines.is_some()),
         Payload::ReviewRoundsSet { .. } => true,
+        _ => false,
+    }
+}
+
+fn has_budget_mode_semantics(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+            (key == "verdict" && value == "advisory-overrun")
+                || (matches!(key.as_str(), "budget_mode" | "effective_mode")
+                    && matches!(value.as_str(), Some("advisory" | "hard")))
+                || (key == "budget_acceptance_basis" && value == "advisory-overrun")
+                || has_budget_mode_semantics(value)
+        }),
+        serde_json::Value::Array(values) => values.iter().any(has_budget_mode_semantics),
         _ => false,
     }
 }
@@ -6449,5 +6482,290 @@ mod budget_format_tests {
                 budgeted
             );
         }
+    }
+
+    /// Claim: budget-mode (`advisory`/`hard`) and `advisory-overrun` receipts
+    /// stamp store format 17 locally and on import, fencing format <= 16
+    /// readers, while legacy-only receipts keep their prior format and closed-
+    /// change caching round-trips the typed fields intact.
+    #[test]
+    fn budget_mode_adoption_fences_format_16_readers_and_preserves_closed_cache() {
+        use crate::gate_budget::{
+            BudgetAcceptanceBasis, BudgetJudgement, BudgetMode, BudgetVerdict,
+        };
+
+        // 1. Typed payload & imported JSON stamping for advisory-overrun, advisory, and hard.
+        for case in [
+            "typed-advisory-overrun",
+            "typed-hard",
+            "import-advisory-overrun",
+            "import-budget-mode-advisory",
+            "import-budget-mode-hard",
+            "import-batch-advisory",
+            "legacy-within-budget",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            fs::write(
+                root.path().join("config.json"),
+                serde_json::to_vec(&StoreConfig {
+                    schema_version: 16,
+                    repository_id: "fixture".into(),
+                    created_at: chrono::Utc::now(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let store = Store::open_at(root.path()).unwrap().unwrap();
+            let expect_17 = case != "legacy-within-budget";
+            match case {
+                "typed-advisory-overrun" => {
+                    let event: Event = serde_json::from_value(serde_json::json!({
+                        "schema_version": crate::model::SCHEMA_VERSION,
+                        "event_id": "01J00000000000000000000001",
+                        "repository_id": "fixture",
+                        "change_id": "chg",
+                        "actor": "tester",
+                        "created_at": "2026-10-01T00:00:00Z",
+                        "event_type": "verification-recorded",
+                        "gate": "unit",
+                        "revision": "a".repeat(40),
+                        "tree": "b".repeat(40),
+                        "tested_tree": "b".repeat(40),
+                        "command": "true",
+                        "result": "pass",
+                        "exit_code": 0,
+                        "attested": false,
+                        "worktree_dirty": false,
+                        "tree_moved": false,
+                        "timed_out": false,
+                        "hostname": "host",
+                        "run_ms": 12000,
+                        "budget_at_run": BudgetJudgement {
+                            excuse: None,
+                            suspension: None,
+                            raise_allowance_ms: None,
+                            raise_budget_max_ms: None,
+                            budget_mode: Some(BudgetMode::Advisory),
+                            budget_acceptance_basis: Some(
+                                BudgetAcceptanceBasis::AdvisoryOverrun,
+                            ),
+                            verdict: BudgetVerdict::AdvisoryOverrun,
+                            budget_ms: Some(10_000),
+                            run_ms: Some(12_000),
+                            excess_ms: Some(2_000),
+                            sources: Vec::new(),
+                        }
+                    }))
+                    .unwrap();
+                    store.stamp_format_for(&event.payload).unwrap();
+                }
+                "typed-hard" => {
+                    let event: Event = serde_json::from_value(serde_json::json!({
+                        "schema_version": crate::model::SCHEMA_VERSION,
+                        "event_id": "01J00000000000000000000001",
+                        "repository_id": "fixture",
+                        "change_id": "chg",
+                        "actor": "tester",
+                        "created_at": "2026-10-01T00:00:00Z",
+                        "event_type": "verification-recorded",
+                        "gate": "unit",
+                        "revision": "a".repeat(40),
+                        "tree": "b".repeat(40),
+                        "tested_tree": "b".repeat(40),
+                        "command": "true",
+                        "result": "pass",
+                        "exit_code": 0,
+                        "attested": false,
+                        "worktree_dirty": false,
+                        "tree_moved": false,
+                        "timed_out": false,
+                        "hostname": "host",
+                        "run_ms": 9000,
+                        "budget_at_run": BudgetJudgement {
+                            excuse: None,
+                            suspension: None,
+                            raise_allowance_ms: None,
+                            raise_budget_max_ms: None,
+                            budget_mode: Some(BudgetMode::Hard),
+                            budget_acceptance_basis: Some(BudgetAcceptanceBasis::WithinBudget),
+                            verdict: BudgetVerdict::WithinBudget,
+                            budget_ms: Some(10_000),
+                            run_ms: Some(9_000),
+                            excess_ms: Some(0),
+                            sources: Vec::new(),
+                        }
+                    }))
+                    .unwrap();
+                    store.stamp_format_for(&event.payload).unwrap();
+                }
+                "import-advisory-overrun" => {
+                    store
+                        .stamp_format_for_value(Some(&serde_json::json!({
+                            "event_type": "verification-recorded",
+                            "budget_at_run": { "verdict": "advisory-overrun" }
+                        })))
+                        .unwrap();
+                }
+                "import-budget-mode-advisory" => {
+                    store
+                        .stamp_format_for_value(Some(&serde_json::json!({
+                            "event_type": "change-integrated",
+                            "authorization": { "gates": { "unit": { "budget_mode": "advisory" } } }
+                        })))
+                        .unwrap();
+                }
+                "import-budget-mode-hard" => {
+                    store
+                        .stamp_format_for_value(Some(&serde_json::json!({
+                            "event_type": "change-integrated",
+                            "authorization": { "gates": { "unit": { "budget_mode": "hard" } } }
+                        })))
+                        .unwrap();
+                }
+                "import-batch-advisory" => {
+                    let batch = ImportBatch {
+                        schema: "arc-import-batch/1".into(),
+                        change_id: "chg-1".into(),
+                        events: vec![serde_json::json!({
+                            "schema_version": crate::model::SCHEMA_VERSION,
+                            "event_id": "01J00000000000000000000001",
+                            "repository_id": "foreign",
+                            "change_id": "chg-1",
+                            "actor": "tester",
+                            "created_at": "2026-10-01T00:00:00Z",
+                            "event_type": "verification-recorded",
+                            "budget_at_run": {
+                                "verdict": "advisory-overrun",
+                                "budget_mode": "advisory",
+                                "budget_acceptance_basis": "advisory-overrun"
+                            }
+                        })],
+                        repository_events: Vec::new(),
+                        authorization: None,
+                    };
+                    store.publish_import(&batch).unwrap();
+                }
+                "legacy-within-budget" => {
+                    store
+                        .stamp_format_for_value(Some(&serde_json::json!({
+                            "event_type": "verification-recorded",
+                            "budget_at_run": { "verdict": "within-budget", "budget_ms": 10000 }
+                        })))
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let config: StoreConfig =
+                serde_json::from_slice(&fs::read(root.path().join("config.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                config.schema_version,
+                if expect_17 { 17 } else { 16 },
+                "{case}"
+            );
+            assert_eq!(
+                ensure_readable_format_at(config.schema_version, 16).is_err(),
+                expect_17,
+                "{case}"
+            );
+            assert!(ensure_readable_format_at(config.schema_version, 17).is_ok());
+        }
+
+        // 2. Closed-change cache round-trips BudgetJudgement with AdvisoryOverrun + mode + basis.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&StoreConfig {
+                schema_version: 1,
+                repository_id: "cache-repo".into(),
+                created_at: chrono::Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let store = Store::open_at(dir.path()).unwrap().unwrap();
+        let change_id = "closed-advisory-1";
+        let events_dir = dir.path().join("changes").join(change_id).join("events");
+        fs::create_dir_all(&events_dir).unwrap();
+        let mut seq = 1u32;
+        let mut write_ev = |payload: serde_json::Value| {
+            let id = format!("01J0000000000000000000{:04}", seq);
+            seq += 1;
+            let mut obj = serde_json::json!({
+                "schema_version": crate::model::SCHEMA_VERSION,
+                "event_id": id,
+                "repository_id": "cache-repo",
+                "change_id": change_id,
+                "actor": "tester",
+                "created_at": "2026-10-01T00:00:00Z",
+            });
+            obj.as_object_mut()
+                .unwrap()
+                .extend(payload.as_object().unwrap().clone());
+            fs::write(
+                events_dir.join(format!("{id}.json")),
+                serde_json::to_vec(&obj).unwrap(),
+            )
+            .unwrap();
+        };
+        write_ev(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "closed-advisory",
+            "title": "Closed Advisory",
+            "profile": "local",
+            "target_branch": "master",
+            "branch": "arc/closed-advisory",
+            "base": "a".repeat(40),
+            "blocked_by": [],
+            "tags": []
+        }));
+        write_ev(serde_json::json!({
+            "event_type": "verification-recorded",
+            "gate": "unit",
+            "revision": "a".repeat(40),
+            "tree": "b".repeat(40),
+            "tested_tree": "b".repeat(40),
+            "command": "true",
+            "result": "pass",
+            "exit_code": 0,
+            "attested": false,
+            "worktree_dirty": false,
+            "tree_moved": false,
+            "timed_out": false,
+            "hostname": "host",
+            "run_ms": 12000,
+            "budget_at_run": {
+                "verdict": "advisory-overrun",
+                "budget_mode": "advisory",
+                "budget_acceptance_basis": "advisory-overrun",
+                "budget_ms": 10000,
+                "run_ms": 12000,
+                "excess_ms": 2000,
+                "sources": []
+            }
+        }));
+        write_ev(serde_json::json!({
+            "event_type": "change-closed",
+            "outcome": "abandoned"
+        }));
+        let cold = store.state(change_id).unwrap();
+        let warm = store.state(change_id).unwrap();
+        let cold_b = cold.verifications[0]
+            .timing
+            .budget_at_run
+            .as_deref()
+            .unwrap();
+        let warm_b = warm.verifications[0]
+            .timing
+            .budget_at_run
+            .as_deref()
+            .unwrap();
+        assert_eq!(cold_b, warm_b);
+        assert_eq!(warm_b.verdict, BudgetVerdict::AdvisoryOverrun);
+        assert_eq!(warm_b.budget_mode, Some(BudgetMode::Advisory));
+        assert_eq!(
+            warm_b.budget_acceptance_basis,
+            Some(BudgetAcceptanceBasis::AdvisoryOverrun)
+        );
     }
 }

@@ -428,6 +428,7 @@ fn reference_timing<'a>(event: &'a Event, identity: &Identity) -> Option<&'a Ver
             && timing.work_identity.as_deref() == Some(identity)
             && !was_excused(timing)
             && !crate::gate_suspension::was_suspended(timing)
+            && !crate::gate_budget::was_advisory_overrun(timing)
             && !timing.work_copied
             && (identity.host.is_none()
                 || timing
@@ -700,8 +701,36 @@ pub fn validate_timing(
                 }),
             "invalid recorded budget suspension"
         );
+        if judgement.verdict == crate::gate_budget::BudgetVerdict::AdvisoryOverrun
+            || judgement.budget_acceptance_basis
+                == Some(crate::gate_budget::BudgetAcceptanceBasis::AdvisoryOverrun)
+        {
+            ensure!(
+                gate.is_some()
+                    && judgement.verdict == crate::gate_budget::BudgetVerdict::AdvisoryOverrun
+                    && judgement.suspension.is_none()
+                    && judgement.run_ms == timing.run_ms
+                    && judgement
+                        .run_ms
+                        .zip(judgement.budget_ms)
+                        .is_some_and(|(run, budget)| run > budget),
+                "invalid recorded advisory overrun judgement"
+            );
+            if has_excuse {
+                let expected = judgement
+                    .budget_ms
+                    .and_then(|budget| excuse(timing, budget))
+                    .map(Box::new);
+                ensure!(
+                    judgement.excuse == expected,
+                    "invalid recorded busy-host evidence on advisory overrun"
+                );
+            }
+        }
     }
-    if timing.work_reference.is_some() || was_excused(timing) || has_excuse {
+    if (timing.work_reference.is_some() || was_excused(timing) || has_excuse)
+        && !crate::gate_budget::was_advisory_overrun(timing)
+    {
         let judgement = timing
             .budget_at_run
             .as_ref()
@@ -803,6 +832,10 @@ pub fn validate_event(event: &Event) -> Result<()> {
                 ensure!(
                     !crate::gate_suspension::was_suspended(&receipt.timing),
                     "publication receipt rests on a budget suspension"
+                );
+                ensure!(
+                    !crate::gate_budget::was_advisory_overrun(&receipt.timing),
+                    "publication receipt rests on an advisory budget overrun"
                 );
                 validate(
                     Some(gate),
@@ -1113,5 +1146,134 @@ mod tests {
         assert_eq!(super::within_capacity(2420, 2420, 220), Some(2420));
         assert_eq!(super::within_capacity(2640, 2420, 220), Some(2420));
         assert_eq!(super::within_capacity(2641, 2420, 220), None);
+    }
+
+    /// Claim: an AdvisoryOverrun receipt never seeds a work reference, validates
+    /// only with measured run_ms > budget_ms on a named gate, and is rejected on
+    /// publication receipts.
+    #[test]
+    fn advisory_overrun_cannot_seed_work_reference_or_appear_on_publication() {
+        use super::*;
+        use crate::gate_budget::{BudgetAcceptanceBasis, BudgetMode, BudgetVerdict};
+
+        let identity = Identity {
+            gate: "unit".into(),
+            declaration: format!("sha256:{}", "a".repeat(64)),
+            hostname: "host".into(),
+            host: None,
+        };
+        let adv_judgement = crate::gate_budget::BudgetJudgement {
+            excuse: None,
+            suspension: None,
+            raise_allowance_ms: None,
+            raise_budget_max_ms: None,
+            budget_mode: Some(BudgetMode::Advisory),
+            budget_acceptance_basis: Some(BudgetAcceptanceBasis::AdvisoryOverrun),
+            verdict: BudgetVerdict::AdvisoryOverrun,
+            budget_ms: Some(10_000),
+            run_ms: Some(12_000),
+            excess_ms: Some(2_000),
+            sources: Vec::new(),
+        };
+        let adv_event: Event = serde_json::from_value(serde_json::json!({
+            "schema_version": crate::model::SCHEMA_VERSION,
+            "event_id": "01J00000000000000000000001",
+            "repository_id": "repo",
+            "change_id": "chg",
+            "actor": "tester",
+            "created_at": "2026-10-01T00:00:00Z",
+            "event_type": "verification-recorded",
+            "gate": "unit",
+            "revision": "c".repeat(40),
+            "tree": "b".repeat(40),
+            "tested_tree": "b".repeat(40),
+            "declaration": identity.declaration,
+            "command": "true",
+            "result": "pass",
+            "exit_code": 0,
+            "attested": false,
+            "worktree_dirty": false,
+            "tree_moved": false,
+            "timed_out": false,
+            "hostname": "host",
+            "run_ms": 12000,
+            "instructions": 1000000,
+            "work_identity": identity,
+            "budget_at_run": adv_judgement,
+        }))
+        .unwrap();
+
+        // 1. Valid measured AdvisoryOverrun passes validate_event, but CANNOT seed a work reference.
+        validate_event(&adv_event).unwrap();
+        assert!(reference_timing(&adv_event, &identity).is_none());
+
+        // 2. Unmeasured or in-budget AdvisoryOverrun is refused by validate_timing.
+        let mut unmeasured = adv_judgement.clone();
+        unmeasured.run_ms = None;
+        unmeasured.excess_ms = None;
+        let bad_unmeasured = VerificationTiming {
+            run_ms: None,
+            budget_at_run: Some(Box::new(unmeasured)),
+            ..Default::default()
+        };
+        assert!(validate_timing(
+            "01J00000000000000000000002",
+            chrono::Utc::now(),
+            Some("unit"),
+            None,
+            None,
+            Some("host"),
+            &bad_unmeasured,
+        )
+        .is_err());
+
+        let mut in_budget = adv_judgement.clone();
+        in_budget.run_ms = Some(10_000);
+        in_budget.excess_ms = Some(0);
+        let bad_fit = VerificationTiming {
+            run_ms: Some(10_000),
+            budget_at_run: Some(Box::new(in_budget)),
+            ..Default::default()
+        };
+        assert!(validate_timing(
+            "01J00000000000000000000003",
+            chrono::Utc::now(),
+            Some("unit"),
+            None,
+            None,
+            Some("host"),
+            &bad_fit,
+        )
+        .is_err());
+
+        // 3. PublicationVerified carrying AdvisoryOverrun is rejected.
+        let pub_event: Event = serde_json::from_value(serde_json::json!({
+            "schema_version": crate::model::SCHEMA_VERSION,
+            "event_id": "01J00000000000000000000004",
+            "repository_id": "repo",
+            "change_id": "repository",
+            "actor": "tester",
+            "created_at": "2026-10-01T00:00:00Z",
+            "event_type": "publication-verified",
+            "target": "master",
+            "revision": "c".repeat(40),
+            "tree": "b".repeat(40),
+            "profile": "local",
+            "declarations": format!("sha256:{}", "d".repeat(64)),
+            "configuration": format!("sha256:{}", "e".repeat(64)),
+            "retention_ref": "refs/arc/publication/fixture",
+            "result": "pass",
+            "gates": {
+                "unit": {
+                    "command": "true",
+                    "result": "pass",
+                    "hostname": "host",
+                    "run_ms": 12000,
+                    "budget_at_run": adv_judgement,
+                }
+            }
+        }))
+        .unwrap();
+        assert!(validate_event(&pub_event).is_err());
     }
 }

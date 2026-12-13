@@ -574,26 +574,7 @@ pub fn propose(
                 .timing
                 .run_ms
                 .context("budget raise needs observed run_ms")?;
-            if crate::gate_work::was_excused(&entry.timing)
-                || crate::gate_suspension::was_suspended(&entry.timing)
-                || entry.result != VerifyResult::Pass
-                || entry.attested
-                || st.direct_executions.get(&entry.event_id) != Some(&Some(0))
-                || (gate.environment.is_some() && entry.environment.is_none())
-                || entry.probe.is_some()
-                || !entry.green_at_head(None)
-                || entry.worktree_dirty != Some(false)
-                || entry.tested_tree.as_deref() != Some(&tree)
-                || entry.against_target.is_some()
-                || (!gate.events.is_empty()
-                    && !gate
-                        .events
-                        .contains(&crate::state::verification_event(st, entry)))
-                || !crate::status::matches_declaration(entry, gate)
-                || entry.declaration.as_ref() != Some(&gates::declaration_identity(gate))
-                || run <= *old
-                || run > new
-            {
+            if !execution_qualifies_for_raise(st, gate, entry, &tree, *old, new, run) {
                 bail!("{name}: newest direct execution must be clean, passing, over the target budget and inside the raised budget under the target declaration");
             }
             execution = Some(entry.event_id.clone());
@@ -650,6 +631,37 @@ pub fn propose(
         increases,
         reason: reason.trim().into(),
     })
+}
+
+fn execution_qualifies_for_raise(
+    st: &ChangeState,
+    gate: &gates::Gate,
+    entry: &crate::state::VerificationEntry,
+    tree: &str,
+    old_ms: u64,
+    new_ms: u64,
+    run_ms: u64,
+) -> bool {
+    !(crate::gate_work::was_excused(&entry.timing)
+        || crate::gate_suspension::was_suspended(&entry.timing)
+        || crate::gate_budget::was_advisory_overrun(&entry.timing)
+        || entry.result != VerifyResult::Pass
+        || entry.attested
+        || st.direct_executions.get(&entry.event_id) != Some(&Some(0))
+        || (gate.environment.is_some() && entry.environment.is_none())
+        || entry.probe.is_some()
+        || !entry.green_at_head(None)
+        || entry.worktree_dirty != Some(false)
+        || entry.tested_tree.as_deref() != Some(tree)
+        || entry.against_target.is_some()
+        || (!gate.events.is_empty()
+            && !gate
+                .events
+                .contains(&crate::state::verification_event(st, entry)))
+        || !crate::status::matches_declaration(entry, gate)
+        || entry.declaration.as_ref() != Some(&gates::declaration_identity(gate))
+        || run_ms <= old_ms
+        || run_ms > new_ms)
 }
 
 fn substitute(
@@ -901,4 +913,150 @@ pub fn require_records(
             .map(|(gate, _, _)| gate),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gate_budget::{BudgetAcceptanceBasis, BudgetMode, BudgetVerdict};
+    use std::fs;
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let mut options = vec![
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ];
+        options.extend(args);
+        gitio::git(cwd, &options).unwrap()
+    }
+
+    /// Claim: an AdvisoryOverrun execution never earns a budget raise (D7),
+    /// even when its run_ms exceeds the old target and fits inside the raised budget.
+    #[test]
+    fn advisory_overrun_execution_cannot_earn_a_budget_raise() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        git(cwd, &["init", "-b", "master"]);
+        fs::create_dir_all(cwd.join(".arc")).unwrap();
+        fs::write(
+            cwd.join(".arc/gates.toml"),
+            "[budget]\ntotal = \"10s\"\n[gates.unit]\ncommand = \"true\"\nbudget = \"10s\"\nbudget_mode = \"advisory\"\n",
+        )
+        .unwrap();
+        fs::write(cwd.join("code.rs"), "fn a() {}\n").unwrap();
+        git(cwd, &["add", "."]);
+        git(cwd, &["commit", "-m", "test: base"]);
+        let target_rev = git(cwd, &["rev-parse", "HEAD"]).trim().to_string();
+
+        git(cwd, &["checkout", "-b", "arc/raise-test"]);
+        // Add plenty of lines so growth allowance easily covers +1s.
+        let added_lines: String = (0..600).map(|i| format!("fn f{i}() {{}}\n")).collect();
+        fs::write(cwd.join("code.rs"), added_lines).unwrap();
+        fs::write(
+            cwd.join(".arc/gates.toml"),
+            "[budget]\ntotal = \"11s\"\n[gates.unit]\ncommand = \"true\"\nbudget = \"11s\"\nbudget_mode = \"advisory\"\n",
+        )
+        .unwrap();
+        git(cwd, &["add", "."]);
+        git(cwd, &["commit", "-m", "test: raise budget"]);
+        let head = git(cwd, &["rev-parse", "HEAD"]).trim().to_string();
+        let tree = git(cwd, &["rev-parse", "HEAD^{tree}"]).trim().to_string();
+
+        let effective = gates::load_at(cwd, &target_rev).unwrap();
+        let decl_id = gates::declaration_identity(&effective.gates["unit"]);
+
+        let make_state = |verdict: BudgetVerdict, basis: Option<BudgetAcceptanceBasis>| {
+            let opened: Event = serde_json::from_value(serde_json::json!({
+                "schema_version": crate::model::SCHEMA_VERSION,
+                "event_id": "01J00000000000000000000001",
+                "repository_id": "repo",
+                "change_id": "chg",
+                "actor": "tester",
+                "created_at": "2026-10-01T00:00:00Z",
+                "event_type": "change-opened",
+                "slug": "raise-test",
+                "title": "Raise Test",
+                "profile": "local",
+                "target_branch": "master",
+                "branch": "arc/raise-test",
+                "base": target_rev,
+                "blocked_by": [],
+                "tags": []
+            }))
+            .unwrap();
+            let judgement = gate_budget::BudgetJudgement {
+                excuse: None,
+                suspension: None,
+                raise_allowance_ms: None,
+                raise_budget_max_ms: None,
+                budget_mode: basis.map(|_| BudgetMode::Advisory),
+                budget_acceptance_basis: basis,
+                verdict,
+                budget_ms: Some(10_000),
+                run_ms: Some(10_500),
+                excess_ms: Some(500),
+                sources: Vec::new(),
+            };
+            let verified: Event = serde_json::from_value(serde_json::json!({
+                "schema_version": crate::model::SCHEMA_VERSION,
+                "event_id": "01J00000000000000000000002",
+                "repository_id": "repo",
+                "change_id": "chg",
+                "actor": "tester",
+                "created_at": "2026-10-01T00:00:01Z",
+                "event_type": "verification-recorded",
+                "gate": "unit",
+                "revision": head,
+                "tree": tree,
+                "tested_tree": tree,
+                "declaration": decl_id,
+                "command": "true",
+                "result": "pass",
+                "exit_code": 0,
+                "attested": false,
+                "worktree_dirty": false,
+                "tree_moved": false,
+                "timed_out": false,
+                "hostname": "host",
+                "run_ms": 10500,
+                "budget_at_run": judgement,
+            }))
+            .unwrap();
+            crate::state::reduce(&[opened, verified]).unwrap()
+        };
+
+        // Ordinary refused OverBudget execution qualifies to earn the raise;
+        // AdvisoryOverrun (and Excused/Suspended) are refused (D7).
+        let gate = &effective.gates["unit"];
+        let ok_state = make_state(BudgetVerdict::OverBudget, None);
+        assert!(execution_qualifies_for_raise(
+            &ok_state,
+            gate,
+            &ok_state.verifications[0],
+            &tree,
+            10_000,
+            11_000,
+            10_500,
+        ));
+
+        let adv_state = make_state(
+            BudgetVerdict::AdvisoryOverrun,
+            Some(BudgetAcceptanceBasis::AdvisoryOverrun),
+        );
+        assert!(!execution_qualifies_for_raise(
+            &adv_state,
+            gate,
+            &adv_state.verifications[0],
+            &tree,
+            10_000,
+            11_000,
+            10_500,
+        ));
+    }
 }

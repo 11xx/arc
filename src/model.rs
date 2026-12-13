@@ -75,7 +75,7 @@ impl std::str::FromStr for ReviewRoundsArg {
 pub const SCHEMA_VERSION: u32 = 7;
 
 /// The newest ledger format this build understands.
-pub const STORE_FORMAT: u32 = 16;
+pub const STORE_FORMAT: u32 = 17;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DisplacedClaim {
@@ -3664,6 +3664,58 @@ pub enum DangerRule {
     Undetermined,
 }
 
+/// Explicit destination budget-policy evaluation captured alongside an
+/// authorizing verification receipt.
+///
+/// Records declared and surface-effective `BudgetMode`, mode provenance,
+/// effective budget, observed command time, excess, and the resulting typed
+/// `BudgetAcceptanceBasis` so downstream reporting and replay never infer
+/// acceptance policy from elapsed time alone.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateBudgetAuthorization {
+    pub budget_mode: crate::gate_budget::BudgetMode,
+    pub effective_mode: crate::gate_budget::BudgetMode,
+    pub surface: crate::gate_budget::BudgetSurface,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub budget_mode_sources: Vec<crate::gate_budget::BudgetModeSource>,
+    pub budget_acceptance_basis: crate::gate_budget::BudgetAcceptanceBasis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_budget_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excess_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub busy_host_explained: bool,
+}
+
+#[allow(dead_code)]
+impl GateBudgetAuthorization {
+    pub fn from_decision(decision: &crate::gate_budget::DestinationBudgetDecision) -> Self {
+        Self {
+            budget_mode: decision.declared_mode,
+            effective_mode: decision.effective_mode,
+            surface: decision.surface,
+            budget_mode_sources: decision.mode_sources.clone(),
+            budget_acceptance_basis: decision.basis,
+            effective_budget_ms: decision.budget_ms,
+            run_ms: decision.run_ms,
+            excess_ms: decision.excess_ms,
+            busy_host_explained: decision.has_busy_host_explanation(),
+        }
+    }
+
+    /// Whether this record carries budget-mode (`advisory`/`hard`) or
+    /// advisory-overrun semantics requiring store format 17.
+    pub fn uses_budget_mode_format(&self) -> bool {
+        !self.budget_mode.is_legacy()
+            || !self.effective_mode.is_legacy()
+            || self.budget_acceptance_basis.is_advisory_overrun()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedGate {
     #[serde(default, skip_serializing_if = "is_false")]
@@ -5694,6 +5746,70 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn gate_budget_authorization_round_trips_and_classifies_store_format() {
+        use crate::gate_budget::{
+            decide_destination, BudgetAcceptanceBasis, BudgetMode, BudgetModeSource, BudgetSurface,
+            DestinationBudgetPolicy, ExecutionOutcome,
+        };
+        let timing = crate::verification_timing::VerificationTiming {
+            run_ms: Some(12_000),
+            ..Default::default()
+        };
+        let mode_sources = vec![BudgetModeSource {
+            mode: BudgetMode::Advisory,
+            source: ".arc/gates.toml".into(),
+        }];
+        let decision = decide_destination(
+            ExecutionOutcome::completed_pass(),
+            &DestinationBudgetPolicy {
+                budget_ms: Some(10_000),
+                budget_sources: &[],
+                mode: BudgetMode::Advisory,
+                mode_sources: &mode_sources,
+                surface: BudgetSurface::Integration,
+                suspension: None,
+            },
+            &timing,
+        );
+        let auth = GateBudgetAuthorization::from_decision(&decision);
+        assert_eq!(auth.budget_mode, BudgetMode::Advisory);
+        assert_eq!(auth.effective_mode, BudgetMode::Advisory);
+        assert_eq!(
+            auth.budget_acceptance_basis,
+            BudgetAcceptanceBasis::AdvisoryOverrun
+        );
+        assert_eq!(auth.effective_budget_ms, Some(10_000));
+        assert_eq!(auth.run_ms, Some(12_000));
+        assert_eq!(auth.excess_ms, Some(2_000));
+        assert!(auth.uses_budget_mode_format());
+
+        let json = serde_json::to_value(&auth).unwrap();
+        let parsed: GateBudgetAuthorization = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(parsed, auth);
+
+        let mut bad = json;
+        bad["extra_unknown"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<GateBudgetAuthorization>(bad).is_err());
+
+        let legacy_fit = decide_destination(
+            ExecutionOutcome::completed_pass(),
+            &DestinationBudgetPolicy {
+                budget_ms: Some(10_000),
+                budget_sources: &[],
+                mode: BudgetMode::Legacy,
+                mode_sources: &[],
+                surface: BudgetSurface::Integration,
+                suspension: None,
+            },
+            &crate::verification_timing::VerificationTiming {
+                run_ms: Some(9_000),
+                ..Default::default()
+            },
+        );
+        assert!(!GateBudgetAuthorization::from_decision(&legacy_fit).uses_budget_mode_format());
     }
 }
 

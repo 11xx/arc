@@ -297,6 +297,7 @@ impl Baseline {
                 || execution.worktree_dirty != Some(false)
                 || crate::gate_work::was_excused(&execution.timing)
                 || crate::gate_suspension::was_suspended(&execution.timing)
+                || crate::gate_budget::was_advisory_overrun(&execution.timing)
                 || execution.timing.run_ms.is_none()
                 || !crate::gate_budget::judge(entry.budget_ms, &[], None, &execution.timing).fits()
                 || !valid_digest(&execution.digest)
@@ -543,6 +544,7 @@ pub fn select(
         gate,
         entry.execution.timing.concurrent_batch.as_ref(),
     ) || entry.identity != gates::declaration_identity(gate)
+        || crate::gate_budget::was_advisory_overrun(&entry.execution.timing)
         || !gate.budget_judgement(&entry.execution.timing).accepted()
     {
         return None;
@@ -653,6 +655,7 @@ pub fn record(
         };
         if crate::gate_work::was_excused(timing)
             || crate::gate_suspension::was_suspended(timing)
+            || crate::gate_budget::was_advisory_overrun(timing)
             || declaration.as_deref() != Some(gates::declaration_identity(gate).as_str())
             || !crate::gate_concurrency::accepted_here(gate, timing.concurrent_batch.as_ref())
             || !gate.budget_judgement(timing).fits()
@@ -1074,5 +1077,142 @@ pub fn cited_commits(payload: &Payload) -> Vec<&str> {
             vec![&witness.revision, &witness.target_revision]
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gate_budget::{BudgetAcceptanceBasis, BudgetJudgement, BudgetMode, BudgetVerdict};
+
+    /// Claim: an AdvisoryOverrun execution cannot seed or validate a base-pass
+    /// baseline, even when entry.budget_ms is absent or widened above run_ms.
+    #[test]
+    fn baseline_validate_rejects_advisory_overrun_execution() {
+        let rev = "a".repeat(40);
+        let tree = "b".repeat(40);
+        let gate: Gate = toml::from_str("command = \"true\"\npaths = [\"src/\"]\n").unwrap();
+        let mut gate = gate;
+        gate.coverage.base_passes = true;
+        gate.coverage
+            .gates
+            .insert("unit".into(), vec!["src/".into()]);
+        let declaration = gates::declaration_value(&gate);
+        let identity = gates::declaration_identity(&gate);
+
+        let build_baseline = |budget_at_run: Option<BudgetJudgement>,
+                              entry_budget_ms: Option<u64>| {
+            let execution = Execution {
+                event_id: "01J00000000000000000000002".into(),
+                digest: format!("sha256:{}", "1".repeat(64)),
+                repository_id: "repo".into(),
+                change_id: "chg".into(),
+                created_at: chrono::Utc::now(),
+                gate: Some("unit".into()),
+                run_id: Some("01J00000000000000000000001".into()),
+                revision: rev.clone(),
+                tree: Some(tree.clone()),
+                tested_tree: Some(tree.clone()),
+                declaration: Some(identity.clone()),
+                command: "true".into(),
+                timeout_seconds: None,
+                result: VerifyResult::Pass,
+                exit_code: Some(0),
+                attested: false,
+                worktree_dirty: Some(false),
+                tree_moved: false,
+                timed_out: false,
+                environment: None,
+                hostname: "host".into(),
+                timing: crate::verification_timing::VerificationTiming {
+                    run_ms: Some(12_000),
+                    budget_at_run: budget_at_run.map(Box::new),
+                    ..Default::default()
+                },
+            };
+            let run = Run {
+                event_id: "01J00000000000000000000001".into(),
+                digest: format!("sha256:{}", "2".repeat(64)),
+                repository_id: "repo".into(),
+                change_id: "chg".into(),
+                revision: rev.clone(),
+                profile: Some("local".into()),
+                event: GateEvent::Integration,
+                gate: crate::model::VerificationRunGate {
+                    name: "unit".into(),
+                    command: "true".into(),
+                    timeout_seconds: None,
+                },
+            };
+            Baseline {
+                project_id: "proj".into(),
+                repository_id: "repo".into(),
+                target: "master".into(),
+                revision: rev.clone(),
+                tree: tree.clone(),
+                profile: "local".into(),
+                completion: Completion {
+                    event_id: "01J00000000000000000000003".into(),
+                    repository_id: "repo".into(),
+                    digest: format!("sha256:{}", "3".repeat(64)),
+                    event_type: "change-integrated".into(),
+                    target: "master".into(),
+                    revision: rev.clone(),
+                    gate_evidence: BTreeMap::from([(
+                        "unit".into(),
+                        "01J00000000000000000000002".into(),
+                    )]),
+                },
+                gates: BTreeMap::from([(
+                    "unit".into(),
+                    Entry {
+                        declaration: declaration.clone(),
+                        identity: identity.clone(),
+                        authorized_identity: identity.clone(),
+                        budget_ms: entry_budget_ms,
+                        execution,
+                        run,
+                    },
+                )]),
+            }
+        };
+
+        // Positive control: fitting execution passes validation.
+        let fit = BudgetJudgement {
+            excuse: None,
+            suspension: None,
+            raise_allowance_ms: None,
+            raise_budget_max_ms: None,
+            budget_mode: Some(BudgetMode::Advisory),
+            budget_acceptance_basis: Some(BudgetAcceptanceBasis::WithinBudget),
+            verdict: BudgetVerdict::WithinBudget,
+            budget_ms: Some(15_000),
+            run_ms: Some(12_000),
+            excess_ms: Some(0),
+            sources: Vec::new(),
+        };
+        assert!(build_baseline(Some(fit), Some(15_000)).validate().is_ok());
+
+        // Negative control: AdvisoryOverrun is rejected even when entry_budget_ms is None or raised.
+        let adv = BudgetJudgement {
+            excuse: None,
+            suspension: None,
+            raise_allowance_ms: None,
+            raise_budget_max_ms: None,
+            budget_mode: Some(BudgetMode::Advisory),
+            budget_acceptance_basis: Some(BudgetAcceptanceBasis::AdvisoryOverrun),
+            verdict: BudgetVerdict::AdvisoryOverrun,
+            budget_ms: Some(10_000),
+            run_ms: Some(12_000),
+            excess_ms: Some(2_000),
+            sources: Vec::new(),
+        };
+        assert!(build_baseline(Some(adv.clone()), Some(10_000))
+            .validate()
+            .is_err());
+        assert!(build_baseline(Some(adv.clone()), Some(20_000))
+            .validate()
+            .is_err());
+        assert!(build_baseline(Some(adv), None).validate().is_err());
     }
 }

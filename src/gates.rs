@@ -56,6 +56,10 @@ pub struct GatesFile {
     pub probes: Option<ProbeDefaults>,
     #[serde(skip)]
     pub landing_budget_ms: Option<u64>,
+    #[serde(skip)]
+    pub budget_mode: Option<crate::gate_budget::BudgetMode>,
+    #[serde(skip)]
+    pub budget_mode_sources: Vec<crate::gate_budget::BudgetModeSource>,
     /// The budget suspensions in force for judgements made with these
     /// declarations. Empty judges every budget strictly.
     #[serde(skip)]
@@ -153,6 +157,8 @@ struct OperatorGateDeclarations {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BudgetDeclaration {
+    #[serde(default)]
+    mode: Option<crate::gate_budget::BudgetMode>,
     #[serde(default, deserialize_with = "crate::gate_raise::percentage")]
     raise: Option<u64>,
     #[serde(default, deserialize_with = "crate::gate_raise::positive")]
@@ -166,7 +172,13 @@ struct BudgetDeclaration {
 }
 
 impl BudgetDeclaration {
-    fn into_parts(self) -> (Option<crate::gate_budget::BudgetRules>, Option<u64>) {
+    fn into_parts(
+        self,
+    ) -> (
+        Option<crate::gate_budget::BudgetRules>,
+        Option<u64>,
+        Option<crate::gate_budget::BudgetMode>,
+    ) {
         let rules = crate::gate_budget::BudgetRules {
             raise: self.raise,
             raise_per: self.raise_per,
@@ -174,42 +186,57 @@ impl BudgetDeclaration {
             total: self.total,
             sources: Vec::new(),
         };
-        let enforced = self.landing.is_none() || rules != Default::default();
-        (enforced.then_some(rules), self.landing)
+        let enforced =
+            (self.landing.is_none() && self.mode.is_none()) || rules != Default::default();
+        (enforced.then_some(rules), self.landing, self.mode)
     }
 }
 
 impl From<GateDeclarations> for GatesFile {
     fn from(declared: GateDeclarations) -> Self {
-        let (budget, landing_budget_ms) = declared
+        let (budget, landing_budget_ms, budget_mode) = declared
             .budget
-            .map_or((None, None), BudgetDeclaration::into_parts);
-        Self {
+            .map_or((None, None, None), BudgetDeclaration::into_parts);
+        let mut gates = declared.gates;
+        for gate in gates.values_mut() {
+            gate.declared_budget_mode = gate.budget_mode;
+        }
+        let mut file = Self {
             selection: declared.selection,
             confine: declared.confine,
-            gates: declared.gates,
+            gates,
             budget,
             probes: declared.probes,
             landing_budget_ms,
+            budget_mode,
             ..Default::default()
-        }
+        };
+        file.resolve_layer_budget_modes();
+        file
     }
 }
 
 impl From<OperatorGateDeclarations> for GatesFile {
     fn from(declared: OperatorGateDeclarations) -> Self {
-        let (budget, landing_budget_ms) = declared
+        let (budget, landing_budget_ms, budget_mode) = declared
             .budget
-            .map_or((None, None), BudgetDeclaration::into_parts);
-        Self {
+            .map_or((None, None, None), BudgetDeclaration::into_parts);
+        let mut gates = declared.gates;
+        for gate in gates.values_mut() {
+            gate.declared_budget_mode = gate.budget_mode;
+        }
+        let mut file = Self {
             selection: declared.selection,
             confine: declared.confine,
-            gates: declared.gates,
+            gates,
             budget,
             probes: declared.probes,
             landing_budget_ms,
+            budget_mode,
             ..Default::default()
-        }
+        };
+        file.resolve_layer_budget_modes();
+        file
     }
 }
 
@@ -336,6 +363,16 @@ pub struct Gate {
     pub interface_budget: Option<u64>,
     #[serde(skip)]
     pub interface_budget_sources: Vec<crate::gate_budget::BudgetSource>,
+    /// Budget enforcement mode for this gate (`advisory`, `legacy`, or `hard`).
+    /// Omitted declarations default to `legacy` when budgeted.
+    #[serde(default)]
+    pub budget_mode: Option<crate::gate_budget::BudgetMode>,
+    /// Explicit per-gate `budget_mode` as written in the layer before suite
+    /// propagation or unmarked defaulting.
+    #[serde(skip)]
+    pub(crate) declared_budget_mode: Option<crate::gate_budget::BudgetMode>,
+    #[serde(skip)]
+    pub budget_mode_sources: Vec<crate::gate_budget::BudgetModeSource>,
     /// Repository-relative invariant list file read from the target branch
     /// and passed to the gate command via `ARC_INVARIANTS`.
     #[serde(default, deserialize_with = "deserialize_invariants")]
@@ -864,6 +901,13 @@ fn layered(repo: &Path, project: Option<(String, String)>) -> Result<GatesFile> 
             .into_iter()
             .chain(layer.landing_budget_ms)
             .min();
+        merged.budget_mode =
+            crate::gate_budget::BudgetMode::strictest_opt(merged.budget_mode, layer.budget_mode);
+        merged.budget_mode_sources.extend(layer.budget_mode_sources);
+        merged
+            .budget_mode_sources
+            .sort_by(|a, b| (&a.source, a.mode).cmp(&(&b.source, b.mode)));
+        merged.budget_mode_sources.dedup();
         crate::gate_budget::merge_rules(&mut merged.budget, layer.budget.take());
         crate::gate_budget::merge_probes(&mut merged.probes, layer.probes.take());
 
@@ -916,6 +960,7 @@ fn layered(repo: &Path, project: Option<(String, String)>) -> Result<GatesFile> 
 
     merged.selection.inert.sort();
     merged.selection.inert.dedup();
+    merged.propagate_suite_budget_mode();
     for gate in merged.gates.values_mut() {
         gate.coverage.inert = merged.selection.inert.clone();
     }
@@ -1205,6 +1250,12 @@ impl GatesFile {
         if self.concurrent_measurement.is_none() {
             self.concurrent_measurement = own.concurrent_measurement;
         }
+        self.budget_mode =
+            crate::gate_budget::BudgetMode::strictest_opt(self.budget_mode, own.budget_mode);
+        self.budget_mode_sources.extend(own.budget_mode_sources);
+        self.budget_mode_sources
+            .sort_by(|a, b| (&a.source, a.mode).cmp(&(&b.source, b.mode)));
+        self.budget_mode_sources.dedup();
         crate::gate_budget::merge_rules(&mut self.budget, own.budget);
         crate::gate_budget::merge_probes(&mut self.probes, own.probes);
         let mut divergences = Vec::new();
@@ -1228,6 +1279,7 @@ impl GatesFile {
                 }
             }
         }
+        self.propagate_suite_budget_mode();
         self.set_danger(self.dangerous.clone());
         self.refresh_coverage();
         self.refresh_concurrency();

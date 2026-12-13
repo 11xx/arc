@@ -805,7 +805,7 @@ fn arc_command(repo: &Repo, cwd: &Path, args: &[&str], session: &str, stderr: St
 /// exported history alone would need a lower format. The next format must
 /// be refused before any of that history can be admitted.
 pub(crate) fn assert_export_format(bundle: &serde_json::Value) {
-    const WRITER_FORMAT: u32 = 16;
+    const WRITER_FORMAT: u32 = 17;
     let receiver = Repo::new();
     let file = receiver.home.join("newer.json");
     let mut newer = bundle.clone();

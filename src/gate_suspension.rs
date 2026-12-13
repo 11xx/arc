@@ -130,6 +130,24 @@ pub fn current(suspension: Option<&Suspension>) -> Option<&Suspension> {
     suspension.filter(|suspension| suspension.in_force(Utc::now()))
 }
 
+/// Suspensions excuse budget overruns only for `Legacy` integration gates.
+/// `Hard` gates, `Advisory` gates, and `Publication` never rely on a local
+/// suspension.
+#[allow(dead_code)]
+pub fn applicable(
+    mode: crate::gate_budget::BudgetMode,
+    surface: crate::gate_budget::BudgetSurface,
+    suspension: Option<&Suspension>,
+) -> Option<&Suspension> {
+    if mode == crate::gate_budget::BudgetMode::Legacy
+        && surface == crate::gate_budget::BudgetSurface::Integration
+    {
+        current(suspension)
+    } else {
+        None
+    }
+}
+
 /// Whether the run was accepted over its budget under a suspension when recorded.
 pub fn was_suspended(timing: &VerificationTiming) -> bool {
     timing
@@ -214,5 +232,60 @@ mod tests {
         assert!(covering(&now, "lint").is_none());
         assert!(in_force(&held, start + hour).is_empty());
         assert!(in_force(&held, start - Duration::seconds(1)).is_empty());
+    }
+
+    /// Claim: suspensions apply only to Legacy integration gates while in force,
+    /// never to Hard, Advisory, Publication, or expired windows.
+    #[test]
+    fn suspension_applicability_respects_budget_mode_and_surface() {
+        use crate::gate_budget::{BudgetMode, BudgetSurface};
+        let now = Utc::now();
+        let active = Suspension {
+            event_id: "01".into(),
+            actor: "operator".into(),
+            reason: "busy".into(),
+            since: now - Duration::minutes(10),
+            until: now + Duration::minutes(50),
+            gates: Vec::new(),
+        };
+        let expired = Suspension {
+            until: now - Duration::minutes(1),
+            ..active.clone()
+        };
+        assert!(applicable(
+            BudgetMode::Legacy,
+            BudgetSurface::Integration,
+            Some(&active)
+        )
+        .is_some());
+        for (mode, surface, susp) in [
+            (
+                BudgetMode::Legacy,
+                BudgetSurface::Integration,
+                Some(&expired),
+            ),
+            (
+                BudgetMode::Legacy,
+                BudgetSurface::Publication,
+                Some(&active),
+            ),
+            (
+                BudgetMode::Advisory,
+                BudgetSurface::Integration,
+                Some(&active),
+            ),
+            (
+                BudgetMode::Advisory,
+                BudgetSurface::Publication,
+                Some(&active),
+            ),
+            (BudgetMode::Hard, BudgetSurface::Integration, Some(&active)),
+            (BudgetMode::Hard, BudgetSurface::Publication, Some(&active)),
+        ] {
+            assert!(
+                applicable(mode, surface, susp).is_none(),
+                "{mode:?} {surface:?}"
+            );
+        }
     }
 }

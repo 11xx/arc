@@ -359,3 +359,80 @@ fn a_change_whose_target_branch_is_gone_is_blocked_and_refused() {
             .stderr(predicates::str::contains("\"staging\""));
     }
 }
+
+/// Claim: a proposing branch attempting to weaken its destination's budget_mode
+/// (from unmarked Legacy or explicit Hard to Advisory) or raise its budget
+/// cannot relax the destination's declarations or authorize integration.
+#[test]
+fn proposing_branch_cannot_weaken_destination_budget_mode_or_budget() {
+    let repo = repo_declaring(
+        "[budget]\ntotal = \"15s\"\n\
+         [gates.unit]\ncommand = \"true\"\nbudget = \"10s\"\n\
+         [gates.perf]\ncommand = \"true\"\nbudget = \"5s\"\nbudget_mode = \"hard\"\n",
+    );
+    let (id, wt, _) = change_with_patchset(&repo, "relax-mode");
+    repo.commit(
+        &wt,
+        ".arc/gates.toml",
+        "[budget]\ntotal = \"30s\"\nmode = \"advisory\"\n\
+         [gates.unit]\ncommand = \"true\"\nbudget = \"20s\"\nbudget_mode = \"advisory\"\n\
+         [gates.perf]\ncommand = \"true\"\nbudget = \"10s\"\nbudget_mode = \"advisory\"\n",
+        "test: attempt to relax destination budget mode and budgets",
+    );
+    stdout(repo.arc(&wt).args(["snapshot", "relax-mode"]));
+    repo.arc(&wt)
+        .args(["review", "--verdict", "approved"])
+        .assert()
+        .success();
+
+    let status = json_stdout(repo.arc(&wt).args(["status", &id]));
+    let notes: Vec<&str> = status["declaration_notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("\"unit\"") && n.contains("budget_mode")),
+        "missing unit budget_mode note: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("\"perf\"") && n.contains("budget_mode")),
+        "missing perf budget_mode note: {notes:?}"
+    );
+    let budget_errors: Vec<&str> = status["budget_errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        budget_errors
+            .iter()
+            .any(|e| e.contains("unit") && e.contains("raise record")),
+        "expected pending raise error for unit: {budget_errors:?}"
+    );
+    assert!(
+        budget_errors
+            .iter()
+            .any(|e| e.contains("perf") && e.contains("raise record")),
+        "expected pending raise error for perf: {budget_errors:?}"
+    );
+
+    // Even if verification passes within destination budgets, integration is refused.
+    repo.arc(&wt)
+        .env("ARC_TEST_COMMAND_RUN_MS", "1000")
+        .args(["verify", "--all"])
+        .assert()
+        .success();
+    let before = repo.head(&repo.root);
+    repo.arc(&repo.root)
+        .args(["integrate", &id])
+        .assert()
+        .code(5);
+    assert_eq!(repo.head(&repo.root), before);
+}
