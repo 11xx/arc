@@ -13,6 +13,9 @@ fn ledger(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     let mut result = std::collections::BTreeMap::new();
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
+        if path.file_name().and_then(|n| n.to_str()) == Some("cache") && path.is_dir() {
+            continue;
+        }
         if path.is_dir() {
             result.extend(ledger(&path));
             result.insert(path, vec![]);

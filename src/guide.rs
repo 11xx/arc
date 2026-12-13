@@ -1920,39 +1920,25 @@ RUN A CHANGE
   the next step names the re-authoring and `arc snapshot`. A project's
   identity-health exception does not permit reserved commit addresses.
 
-  `arc rebase` is what `check` names when the selected integration shape
-  requires replay onto the target. Where Git can, arc performs the replay
-  itself with `git replay`, which runs no hooks and leaves the worktree alone.
-  The replay runs in a temporary bare repository that shares the project's
-  object store and inherits none of its configuration, so a merge driver or
-  filter the project configures has no definition to run. arc reads the result
-  from the ref Git itself updated there, moves the branch by a compare-and-swap
-  against the old head, and brings the worktree to it without discarding a
-  local change. The commits it creates carry no signature, whatever the
-  repository configures for commits it makes; `arc rewrite sign` signs a
-  replayed range. Such a replay carries the matching patchset's author
-  coordinates, or completed bound-run attribution established at the original
-  head before replay when no matching patchset exists, under the evidence rule
-  in `arc guide debt-review`. It retains every contributor's coordinate,
-  model included; the replaying session is not its implementer, and the
-  patchset names exactly the tip that replay wrote. A `post-rewrite` hook, a reflog entry, a merge
-  driver, or an inherited `GIT_REFLOG_ACTION` cannot make ordinary work look
-  replayed.
-  `--contributors` and `--solo` decide the replayed patchset's contributor
-  set; a declared member the replay carries over keeps its recorded
-  coordinate, and one it does not carry is credited as declared. Where Git
-  cannot replay — a Git without the command, a refusal, or a conflict — the
-  replay falls back to `git rebase`; approval carry follows `arc guide repair`.
-  A conflict stops it and leaves the rebase in progress — the partial
-  resolution is yours, and aborting would throw it away — with the conflicting
-  files and the commands that finish the replay. Resolve,
-  `git rebase --continue`, then `arc snapshot --verify`, which records the
-  resolved head under the attribution rules in `arc guide debt-review`.
-  Over another actor's live claim
-  an unattributed rebase refuses before the branch moves, and the change stays
-  locked from that check until the replayed head is recorded. The gates the
-  replayed head owes are named after it is recorded; a failure to evaluate
-  them is a warning, and the rebase still succeeds. `--parent <change>`
+  `arc rebase` replays onto the target when the selected integration shape
+  requires it. Where Git can, arc runs `git replay` in a temporary bare
+  repository sharing the object store without project configuration (no hooks,
+  merge drivers, or filters), moves the branch via compare-and-swap, and
+  updates the worktree without discarding local edits. Replayed commits carry
+  no signature regardless of repository config; use `arc rewrite sign` to sign
+  them. A clean replay retains the matching patchset's author coordinates, or
+  completed bound-run attribution from before replay when no matching patchset
+  exists (`arc guide debt-review`), keeping every contributor's model so the
+  replaying session is not credited as implementer. Hooks, reflog entries,
+  merge drivers, or `GIT_REFLOG_ACTION` cannot forge replay provenance.
+  `--contributors` and `--solo` set the contributor list (carried members keep
+  recorded coordinates; others use declared values). Without `git replay`, or
+  on refusal/conflict, arc falls back to `git rebase`; approval carry follows
+  `arc guide repair`. On conflict, the partial resolution stays in progress
+  with conflicting files and next steps: resolve, `git rebase --continue`, then
+  `arc snapshot --verify`. Over another actor's live claim, an unattributed
+  rebase refuses before moving the branch, staying locked until recorded. Owed
+  gates are named afterward (evaluation failure warns only). `--parent <change>`
   (with `--continue`/`--abort`) replays onto an open parent while keeping the
   target unchanged (`arc rebase --help`).
 

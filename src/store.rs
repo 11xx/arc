@@ -5251,7 +5251,7 @@ mod closed_cache {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    const CACHE_VERSION: u32 = 1;
+    const CACHE_VERSION: u32 = 2;
     const SUBDIR: &str = "closed-states";
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 

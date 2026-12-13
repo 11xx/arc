@@ -6236,8 +6236,13 @@ impl ChangeState {
             let cleared = discharged_by.as_ref().map(|(id, _)| id.as_str());
             DebtRead {
                 record: read.record.clone(),
-                reviewer: reviewer.as_ref().map(|(reviewer, _)| reviewer.to_string()),
-                reviewer_model: reviewer.and_then(|(_, model)| model),
+                reviewer: reviewer
+                    .as_ref()
+                    .map(|(reviewer, _)| reviewer.to_string())
+                    .or_else(|| read.reviewer.clone()),
+                reviewer_model: reviewer
+                    .and_then(|(_, model)| model)
+                    .or_else(|| read.reviewer_model.clone()),
                 later_reads: self
                     .audit_verdicts
                     .iter()
@@ -7505,6 +7510,10 @@ mod closed_cache_codec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ineligible_record: Option<IneligibleRead>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        ineligible_reviewer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ineligible_reviewer_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         replayed: Option<ReplayedRead>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reviewed_with_findings: Option<ReviewedWithFindings>,
@@ -7558,6 +7567,10 @@ mod closed_cache_codec {
                 coverage: coverage.clone(),
                 production: production.clone(),
                 ineligible_record: ineligible.as_ref().map(|r| r.record.clone()),
+                ineligible_reviewer: ineligible.as_ref().and_then(|r| r.reviewer.clone()),
+                ineligible_reviewer_model: ineligible
+                    .as_ref()
+                    .and_then(|r| r.reviewer_model.clone()),
                 replayed: replayed.clone(),
                 reviewed_with_findings: reviewed_with_findings.clone(),
                 extent: extent.clone(),
@@ -7582,8 +7595,8 @@ mod closed_cache_codec {
                 production: self.production,
                 ineligible: self.ineligible_record.map(|record| DebtRead {
                     record,
-                    reviewer: None,
-                    reviewer_model: None,
+                    reviewer: self.ineligible_reviewer,
+                    reviewer_model: self.ineligible_reviewer_model,
                     later_reads: Vec::new(),
                 }),
                 replayed: self.replayed,
