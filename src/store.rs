@@ -210,9 +210,10 @@ pub struct LedgerRead<'a> {
     store: &'a Store,
     batches: Vec<ImportBatch>,
     scope: std::sync::OnceLock<Arc<PrivilegeScope>>,
-    rewrites: std::sync::OnceLock<crate::rewrite::RewriteMap>,
+    rewrites: std::sync::OnceLock<Arc<crate::rewrite::RewriteMap>>,
     repository_events: std::sync::OnceLock<Arc<Vec<Event>>>,
     landings: std::sync::OnceLock<crate::landing::Landings>,
+    closed_cache: closed_cache::ReadMemo,
 }
 
 impl LedgerRead<'_> {
@@ -238,12 +239,17 @@ impl LedgerRead<'_> {
     }
 
     pub fn rewrites(&self) -> Result<&crate::rewrite::RewriteMap> {
+        Ok(self.rewrites_shared()?.as_ref())
+    }
+
+    pub(crate) fn rewrites_shared(&self) -> Result<&Arc<crate::rewrite::RewriteMap>> {
         if let Some(held) = self.rewrites.get() {
             return Ok(held);
         }
-        let loaded = self
-            .load_rewrites()
-            .context("cannot read the recorded history rewrites; `arc doctor` reports which")?;
+        let loaded = Arc::new(
+            self.load_rewrites()
+                .context("cannot read the recorded history rewrites; `arc doctor` reports which")?,
+        );
         Ok(self.rewrites.get_or_init(|| loaded))
     }
 
@@ -293,16 +299,16 @@ impl LedgerRead<'_> {
 
     /// A change's events reduced under this read's rewrites and scope.
     pub fn project(&self, events: &[Event]) -> Result<crate::state::ChangeState> {
-        self.project_with_rewrites(events, self.rewrites()?)
+        self.project_with_shared_rewrites(events, self.rewrites_shared()?)
     }
 
     /// Reduce held events under a supplied map, sharing this read's repository facts.
-    pub fn project_with_rewrites(
+    pub(crate) fn project_with_shared_rewrites(
         &self,
         events: &[Event],
-        rewrites: &crate::rewrite::RewriteMap,
+        rewrites: &Arc<crate::rewrite::RewriteMap>,
     ) -> Result<crate::state::ChangeState> {
-        self.store.project_state_with_landings(
+        self.store.project_state_with_shared_rewrites(
             self.scope()?,
             events,
             rewrites,
@@ -332,11 +338,48 @@ impl LedgerRead<'_> {
 
     /// One change's state reduced from its events, shared with nobody.
     fn reduce(&self, change_id: &str) -> Result<crate::state::ChangeState> {
+        let mut stale_cache = false;
+        if let Some(cached) = self.try_read_closed_cache(change_id, &mut stale_cache) {
+            return Ok(cached);
+        }
         let events = self.held_events(change_id)?;
-        self.store
-            .hold_writers(change_id, || SessionWriter::of(&events));
+        let writers = SessionWriter::of(&events);
+        self.store.hold_writers(change_id, || writers.clone());
         self.rewrites()?;
-        self.project(&events)
+        let state = self.project(&events)?;
+        if state.is_closed() {
+            crate::perf::cache("closed_change_states", false);
+            let has_base_reuse = events
+                .iter()
+                .any(|event| matches!(event.payload, Payload::VerificationBaseReused { .. }));
+            if !has_base_reuse {
+                if !self.write_closed_cache(change_id, &state, &writers) && stale_cache {
+                    closed_cache::remove_stale(self.store, change_id);
+                }
+            } else if stale_cache {
+                closed_cache::remove_stale(self.store, change_id);
+            }
+        } else if stale_cache {
+            closed_cache::remove_stale(self.store, change_id);
+        }
+        Ok(state)
+    }
+
+    fn try_read_closed_cache(
+        &self,
+        change_id: &str,
+        stale_cache: &mut bool,
+    ) -> Option<crate::state::ChangeState> {
+        closed_cache::read(self, change_id, stale_cache)
+    }
+
+    fn write_closed_cache(
+        &self,
+        change_id: &str,
+        state: &crate::state::ChangeState,
+        writers: &[SessionWriter],
+    ) -> bool {
+        closed_cache::write(self, change_id, state, writers)
     }
 
     /// What `state` answers for each change, in the order given. A ledger
@@ -357,6 +400,8 @@ impl LedgerRead<'_> {
         // A scope that cannot be derived fails each change that asks, as it
         // does read one at a time.
         let _ = self.scope();
+        let _ = self.rewrites();
+        let _ = self.landings();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let states: Vec<std::sync::Mutex<Option<Result<crate::state::ChangeState>>>> =
             change_ids.iter().map(|_| Default::default()).collect();
@@ -552,6 +597,20 @@ mod shared {
             }
         }
         most
+    }
+
+    /// Already-held bytes of `path` if read sharing holds them, without
+    /// touching disk or perf counters.
+    pub(super) fn cached_file(path: &std::path::Path) -> Option<Arc<Vec<u8>>> {
+        if !enabled() {
+            return None;
+        }
+        FILES
+            .get()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .cloned()
     }
 
     /// A ledger file's bytes, read once while sharing is on.
@@ -2838,6 +2897,22 @@ impl Store {
         repository_events: &[Event],
         landings: &crate::landing::Landings,
     ) -> Result<crate::state::ChangeState> {
+        let shared = if rewrites.is_empty() {
+            crate::state::empty_rewrites()
+        } else {
+            Arc::new(rewrites.clone())
+        };
+        self.project_state_with_shared_rewrites(scope, events, &shared, repository_events, landings)
+    }
+
+    fn project_state_with_shared_rewrites(
+        &self,
+        scope: &Arc<PrivilegeScope>,
+        events: &[Event],
+        rewrites: &Arc<crate::rewrite::RewriteMap>,
+        repository_events: &[Event],
+        landings: &crate::landing::Landings,
+    ) -> Result<crate::state::ChangeState> {
         let reduce = crate::perf::phase("reduce");
         crate::perf::count("changes_reduced", 1);
         let change_id = events.first().map(|event| event.change_id.clone());
@@ -2864,19 +2939,16 @@ impl Store {
                 .context("base-pass replay needs the retained Git object store")?;
             crate::base_pass::validate_events(cwd, events, repository_events, scope)?;
         }
-        let mut state =
-            crate::state::reduce_following_with_repository(events, rewrites, repository_events)?;
+        let mut state = crate::state::reduce_following_with_shared_rewrites(
+            events,
+            rewrites,
+            repository_events,
+        )?;
         state.review_clearance = self.review_clearance;
         state.budget_suspensions =
             crate::gate_suspension::recorded(repository_events, &self.repository_id);
         state.privilege_scope = Some(Arc::clone(scope));
-        if let Some(git_dir) = self
-            .operator_policy_path
-            .as_deref()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .filter(|directory| directory.join("HEAD").is_file())
-        {
+        if let Some(git_dir) = self.review_context_git_dir() {
             state.review_context = crate::review_context::load(git_dir, &state, None);
         }
         if let Some(change_id) = change_id.as_deref() {
@@ -3052,7 +3124,16 @@ impl Store {
             rewrites: Default::default(),
             repository_events: Default::default(),
             landings: Default::default(),
+            closed_cache: Default::default(),
         })
+    }
+
+    pub(crate) fn review_context_git_dir(&self) -> Option<&Path> {
+        self.operator_policy_path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .filter(|directory| directory.join("HEAD").is_file())
     }
 
     /// Readable changes for an aggregate view. A per-change failure is named
@@ -4126,6 +4207,599 @@ fn exchange_event_dirs(staging: &Path, live: &Path) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn exchange_event_dirs(_: &Path, _: &Path) -> Result<()> {
     bail!("atomic event directory exchange requires Linux")
+}
+
+/// Local, non-authoritative derived read cache for closed `ChangeState` values
+/// under `<ledger>/cache/closed-states/<change_id>.json`.
+///
+/// Every entry is validated against `CACHE_VERSION`, the read's repository
+/// context (repository ID, clearance mode, privilege scope, admitted rewrites,
+/// matching import batches, derived landing events, and review-ladder absence),
+/// and the exact sorted event-directory listing (filenames, sizes, inodes, and
+/// timestamps, with a racy-timestamp SHA-256 content fallback).
+///
+/// All reads and writes are strictly best-effort and atomic (temp file +
+/// rename). Any missing, corrupt, symlinked, stale, or unwritable cache path
+/// silently falls back to full event replay without error or diagnostics.
+mod closed_cache {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    const CACHE_VERSION: u32 = 1;
+    const SUBDIR: &str = "closed-states";
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Default)]
+    pub(super) struct ReadMemo {
+        shared_context: OnceLock<Option<String>>,
+        budget_suspensions: OnceLock<Vec<crate::gate_suspension::Suspension>>,
+        candidate_destinations: OnceLock<BTreeSet<String>>,
+        cache_dir_safe: OnceLock<bool>,
+        no_ladder_targets: Mutex<BTreeMap<String, bool>>,
+    }
+
+    impl ReadMemo {
+        fn dir_safe(&self, store: &Store) -> bool {
+            *self
+                .cache_dir_safe
+                .get_or_init(|| path_chain_without_symlinks(&store.root))
+        }
+
+        fn shared_context(&self, read: &LedgerRead<'_>) -> Option<&str> {
+            self.shared_context
+                .get_or_init(|| compute_shared_context(read))
+                .as_deref()
+        }
+
+        fn budget_suspensions(
+            &self,
+            read: &LedgerRead<'_>,
+        ) -> Option<&[crate::gate_suspension::Suspension]> {
+            if let Some(held) = self.budget_suspensions.get() {
+                return Some(held.as_slice());
+            }
+            let repository_events = read.repository_events().ok()?;
+            let recorded =
+                crate::gate_suspension::recorded(repository_events, &read.store.repository_id);
+            Some(self.budget_suspensions.get_or_init(|| recorded).as_slice())
+        }
+
+        fn candidate_destinations(&self, read: &LedgerRead<'_>) -> Option<&BTreeSet<String>> {
+            if let Some(held) = self.candidate_destinations.get() {
+                return Some(held);
+            }
+            let repository_events = read.repository_events().ok()?;
+            let mut destinations = BTreeSet::new();
+            for event in repository_events {
+                if let Payload::CandidateSelected { destination, .. } = &event.payload {
+                    destinations.insert(destination.clone());
+                }
+            }
+            Some(self.candidate_destinations.get_or_init(|| destinations))
+        }
+
+        fn accepted_target_has_no_ladder(&self, git_dir: &Path, target_branch: &str) -> bool {
+            if let Some(&cached) = self
+                .no_ladder_targets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(target_branch)
+            {
+                return cached;
+            }
+            let no_ladder = matches!(
+                crate::declarations::accepted_ladder(git_dir, target_branch),
+                Ok(None)
+            );
+            self.no_ladder_targets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(target_branch.to_string(), no_ladder);
+            no_ladder
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct CachedEventFile {
+        stem: String,
+        len: u64,
+        ino: u64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+        ctime_sec: i64,
+        ctime_nsec: i64,
+        sha256: String,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct CachedSessionWriter {
+        harness: String,
+        session: String,
+        created_at: chrono::DateTime<chrono::Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Entry {
+        version: u32,
+        change_id: String,
+        context_digest: String,
+        accepted_target: String,
+        events_dir_present: bool,
+        event_files: Vec<CachedEventFile>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        writers: Vec<CachedSessionWriter>,
+        state: crate::state::CachedChangeState,
+    }
+
+    struct ScannedEventFile {
+        stem: String,
+        len: u64,
+        ino: u64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+        ctime_sec: i64,
+        ctime_nsec: i64,
+    }
+
+    fn cache_dir(store: &Store) -> PathBuf {
+        store.root.join("cache").join(SUBDIR)
+    }
+
+    fn cache_path(store: &Store, change_id: &str) -> PathBuf {
+        cache_dir(store).join(format!("{change_id}.json"))
+    }
+
+    fn not_symlink(path: &Path) -> bool {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => !meta.file_type().is_symlink() && meta.is_dir(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+
+    fn path_chain_without_symlinks(root: &Path) -> bool {
+        let cache = root.join("cache");
+        let closed = cache.join(SUBDIR);
+        not_symlink(root) && not_symlink(&cache) && not_symlink(&closed)
+    }
+
+    fn hash_str(hasher: &mut Sha256, tag: &[u8], value: &str) {
+        hasher.update(tag);
+        hasher.update((value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+
+    fn hash_opt_str(hasher: &mut Sha256, tag: &[u8], value: Option<&str>) {
+        match value {
+            Some(v) => {
+                hasher.update(tag);
+                hasher.update([1u8]);
+                hash_str(hasher, b"v", v);
+            }
+            None => {
+                hasher.update(tag);
+                hasher.update([0u8]);
+            }
+        }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn compute_shared_context(read: &LedgerRead<'_>) -> Option<String> {
+        let scope = read.scope().ok()?;
+        let repository_events = read.repository_events().ok()?;
+        let _rewrites = read.rewrites().ok()?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"arc-closed-cache-shared/1");
+        hasher.update(CACHE_VERSION.to_le_bytes());
+        hash_str(&mut hasher, b"repo", &read.store.repository_id);
+        hash_str(
+            &mut hasher,
+            b"clearance",
+            read.store.review_clearance.as_str(),
+        );
+        hasher.update([u8::from(read.store.review_context_git_dir().is_some())]);
+
+        // Bind every field of `PrivilegeScope`.
+        hash_str(&mut hasher, b"local_origin", &scope.local_origin);
+        hash_opt_str(
+            &mut hasher,
+            b"authority_holder",
+            scope.authority_holder.as_deref(),
+        );
+        hasher.update((scope.authority_grant_holders.len() as u64).to_le_bytes());
+        for (k, v) in &scope.authority_grant_holders {
+            hash_str(&mut hasher, b"gk", k);
+            hash_str(&mut hasher, b"gv", v);
+        }
+        hasher.update((scope.origin_names.len() as u64).to_le_bytes());
+        for (k, v) in &scope.origin_names {
+            hash_str(&mut hasher, b"ok", k);
+            hash_str(&mut hasher, b"ov", v);
+        }
+        hasher.update((scope.trusted_review_replicas.len() as u64).to_le_bytes());
+        for replica in &scope.trusted_review_replicas {
+            hash_str(&mut hasher, b"tr", replica);
+        }
+        hasher.update((scope.admissions.len() as u64).to_le_bytes());
+        for (k, v) in &scope.admissions {
+            hash_str(&mut hasher, b"ak", k);
+            let encoded = serde_json::to_vec(v).ok()?;
+            hasher.update((encoded.len() as u64).to_le_bytes());
+            hasher.update(&encoded);
+        }
+        hasher.update((scope.imported_event_ids.len() as u64).to_le_bytes());
+        for id in &scope.imported_event_ids {
+            hash_str(&mut hasher, b"ie", id);
+        }
+        hasher.update((scope.bound_events.len() as u64).to_le_bytes());
+        for (id, (sc, orig, hash)) in &scope.bound_events {
+            hash_str(&mut hasher, b"bk", id);
+            hash_str(&mut hasher, b"bs", sc);
+            hash_str(&mut hasher, b"bo", orig);
+            hash_str(&mut hasher, b"bh", hash);
+        }
+        hasher.update((scope.ambiguous_event_ids.len() as u64).to_le_bytes());
+        for id in &scope.ambiguous_event_ids {
+            hash_str(&mut hasher, b"am", id);
+        }
+
+        // Bind all history rewrite events in the repository stream.
+        for event in repository_events {
+            if matches!(
+                event.payload,
+                Payload::HistoryRewritten { .. } | Payload::HistoryRewriteWithdrawn { .. }
+            ) {
+                let encoded = serde_json::to_vec(event).ok()?;
+                hasher.update(b"rw");
+                hasher.update((encoded.len() as u64).to_le_bytes());
+                hasher.update(&encoded);
+            }
+        }
+
+        Some(hex::encode(hasher.finalize()))
+    }
+
+    fn compute_change_context(read: &LedgerRead<'_>, change_id: &str) -> Option<String> {
+        let shared = read.closed_cache.shared_context(read)?;
+        let landings = read.landings().ok()?;
+        let derived = landings.derived_events(change_id);
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"arc-closed-cache-change/1");
+        hash_str(&mut hasher, b"shared", shared);
+        hash_str(&mut hasher, b"change", change_id);
+
+        for batch in &read.batches {
+            if batch.change_id == change_id {
+                let encoded = serde_json::to_vec(&batch.events).ok()?;
+                hasher.update(b"batch");
+                hasher.update((encoded.len() as u64).to_le_bytes());
+                hasher.update(&encoded);
+            }
+        }
+        for event in &derived {
+            let encoded = serde_json::to_vec(event).ok()?;
+            hasher.update(b"derived");
+            hasher.update((encoded.len() as u64).to_le_bytes());
+            hasher.update(&encoded);
+        }
+
+        Some(hex::encode(hasher.finalize()))
+    }
+
+    fn scan_event_dir(store: &Store, change_id: &str) -> Option<(bool, Vec<ScannedEventFile>)> {
+        let dir = store.events_dir(change_id);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Some((false, Vec::new()));
+            }
+            Err(_) => return None,
+        }
+        let entries = event_entries(&dir).ok()?;
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry.ok()?;
+            let ft = entry.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_str()?;
+            let Some(stem) = name_str.strip_suffix(".json") else {
+                continue;
+            };
+            if ids::validate_id_component(stem).is_err() {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            files.push(ScannedEventFile {
+                stem: stem.to_string(),
+                len: meta.len(),
+                ino: meta.ino(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            });
+        }
+        files.sort_by(|a, b| a.stem.cmp(&b.stem));
+        Some((true, files))
+    }
+
+    fn open_cache_file_nofollow(path: &Path) -> Option<(Vec<u8>, (i64, i64))> {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mtime = (meta.mtime(), meta.mtime_nsec());
+        let mut bytes = Vec::with_capacity(meta.len().min(4 * 1024 * 1024) as usize);
+        file.read_to_end(&mut bytes).ok()?;
+        Some((bytes, mtime))
+    }
+
+    fn event_files_match(
+        store: &Store,
+        change_id: &str,
+        expected_dir_present: bool,
+        expected: &[CachedEventFile],
+        cache_mtime: (i64, i64),
+    ) -> bool {
+        let Some((dir_present, actual)) = scan_event_dir(store, change_id) else {
+            return false;
+        };
+        if dir_present != expected_dir_present || actual.len() != expected.len() {
+            return false;
+        }
+        for (act, exp) in actual.iter().zip(expected.iter()) {
+            if act.stem != exp.stem
+                || act.len != exp.len
+                || act.ino != exp.ino
+                || act.mtime_sec != exp.mtime_sec
+                || act.mtime_nsec != exp.mtime_nsec
+                || act.ctime_sec != exp.ctime_sec
+                || act.ctime_nsec != exp.ctime_nsec
+            {
+                return false;
+            }
+            // Racy-timestamp guard: if the event file's mtime or ctime is at or
+            // after the cache file's mtime, verify its content digest directly
+            // so same-tick in-place rewrites never produce a stale hit.
+            if (act.mtime_sec, act.mtime_nsec) >= cache_mtime
+                || (act.ctime_sec, act.ctime_nsec) >= cache_mtime
+            {
+                let path = store
+                    .events_dir(change_id)
+                    .join(format!("{}.json", act.stem));
+                let Ok(bytes) = fs::read(&path) else {
+                    return false;
+                };
+                if sha256_hex(&bytes) != exp.sha256 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn read(
+        read: &LedgerRead<'_>,
+        change_id: &str,
+        stale_cache: &mut bool,
+    ) -> Option<crate::state::ChangeState> {
+        if ids::validate_id_component(change_id).is_err() {
+            return None;
+        }
+        if !read.closed_cache.dir_safe(read.store) {
+            return None;
+        }
+        let path = cache_path(read.store, change_id);
+        let (bytes, cache_mtime) = open_cache_file_nofollow(&path)?;
+        *stale_cache = true;
+
+        let entry: Entry = serde_json::from_slice(&bytes).ok()?;
+        if entry.version != CACHE_VERSION || entry.change_id != change_id {
+            return None;
+        }
+        let expected_context = compute_change_context(read, change_id)?;
+        if entry.context_digest != expected_context {
+            return None;
+        }
+        if let Some(git_dir) = read.store.review_context_git_dir() {
+            if !read
+                .closed_cache
+                .accepted_target_has_no_ladder(git_dir, &entry.accepted_target)
+            {
+                return None;
+            }
+        }
+        if !event_files_match(
+            read.store,
+            change_id,
+            entry.events_dir_present,
+            &entry.event_files,
+            cache_mtime,
+        ) {
+            return None;
+        }
+
+        let scope = read.scope().ok()?;
+        let rewrites = read.rewrites_shared().ok()?;
+        let landings = read.landings().ok()?;
+        let budget_suspensions = read.closed_cache.budget_suspensions(read)?;
+        let candidate_destinations = read.closed_cache.candidate_destinations(read)?;
+
+        let mut state = entry.state.into_state()?;
+        state.review_clearance = read.store.review_clearance;
+        state.budget_suspensions = budget_suspensions.to_vec();
+        state.privilege_scope = Some(Arc::clone(scope));
+        if !rewrites.is_empty() {
+            state.rewrites = Arc::clone(rewrites);
+        }
+        state.lands_with = landings.partners(change_id);
+        state.cross_repo_lands_with = landings.cross_repo_partners(change_id);
+        state.pending_landing = landings.pending(change_id).map(str::to_string);
+        state.settle_debt();
+
+        if candidate_destinations.contains(change_id) {
+            let repository_events = read.repository_events().ok()?;
+            let mut round_trip = std::mem::take(&mut state.round_trip);
+            round_trip.join(
+                &state,
+                repository_events,
+                &crate::custody::Custody::at(&read.store.root),
+            );
+            state.round_trip = round_trip;
+        }
+
+        if !state.review_round_origin.0.is_empty() {
+            OPENING_IDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    (read.store.root.clone(), change_id.to_string()),
+                    state.review_round_origin.0.clone(),
+                );
+        }
+
+        let writers: Vec<SessionWriter> = entry
+            .writers
+            .into_iter()
+            .map(|w| SessionWriter {
+                harness: w.harness,
+                session: w.session,
+                created_at: w.created_at,
+                model: w.model,
+            })
+            .collect();
+        read.store.hold_writers(change_id, || writers);
+
+        *stale_cache = false;
+        crate::perf::cache("closed_change_states", true);
+        Some(state)
+    }
+
+    /// Best-effort atomic write of a closed change's cache entry. Returns true
+    /// when the state was cacheable (even if the filesystem refused the write),
+    /// and false when the state is not cacheable so callers can drop any stale
+    /// file.
+    pub(super) fn write(
+        read: &LedgerRead<'_>,
+        change_id: &str,
+        state: &crate::state::ChangeState,
+        writers: &[SessionWriter],
+    ) -> bool {
+        let Some(cached_state) = crate::state::CachedChangeState::from_state(state) else {
+            return false;
+        };
+        if ids::validate_id_component(change_id).is_err() || !read.closed_cache.dir_safe(read.store)
+        {
+            return true;
+        }
+        let Some(context_digest) = compute_change_context(read, change_id) else {
+            return true;
+        };
+        let Some((events_dir_present, scanned)) = scan_event_dir(read.store, change_id) else {
+            return true;
+        };
+        let events_dir = read.store.events_dir(change_id);
+        let mut event_files = Vec::with_capacity(scanned.len());
+        for file in scanned {
+            let path = events_dir.join(format!("{}.json", file.stem));
+            let sha256 = if let Some(bytes) = shared::cached_file(&path) {
+                sha256_hex(&bytes)
+            } else if let Ok(bytes) = fs::read(&path) {
+                sha256_hex(&bytes)
+            } else {
+                return true;
+            };
+            event_files.push(CachedEventFile {
+                stem: file.stem,
+                len: file.len,
+                ino: file.ino,
+                mtime_sec: file.mtime_sec,
+                mtime_nsec: file.mtime_nsec,
+                ctime_sec: file.ctime_sec,
+                ctime_nsec: file.ctime_nsec,
+                sha256,
+            });
+        }
+        let entry = Entry {
+            version: CACHE_VERSION,
+            change_id: change_id.to_string(),
+            context_digest,
+            accepted_target: crate::declarations::accepted_target(state).to_string(),
+            events_dir_present,
+            event_files,
+            writers: writers
+                .iter()
+                .map(|w| CachedSessionWriter {
+                    harness: w.harness.clone(),
+                    session: w.session.clone(),
+                    created_at: w.created_at,
+                    model: w.model.clone(),
+                })
+                .collect(),
+            state: cached_state,
+        };
+        let Ok(bytes) = serde_json::to_vec(&entry) else {
+            return true;
+        };
+        let dir = cache_dir(read.store);
+        if create_private_dir_all(&dir).is_err() || !path_chain_without_symlinks(&read.store.root) {
+            return true;
+        }
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let staged = dir.join(format!(".{change_id}.{}.{seq}.tmp", std::process::id()));
+        let wrote = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staged)
+            .and_then(|mut file| file.write_all(&bytes))
+            .is_ok();
+        if wrote {
+            if fs::rename(&staged, cache_path(read.store, change_id)).is_err() {
+                let _ = fs::remove_file(&staged);
+            }
+        } else {
+            let _ = fs::remove_file(&staged);
+        }
+        true
+    }
+
+    pub(super) fn remove_stale(store: &Store, change_id: &str) {
+        if ids::validate_id_component(change_id).is_err()
+            || !path_chain_without_symlinks(&store.root)
+        {
+            return;
+        }
+        let _ = fs::remove_file(cache_path(store, change_id));
+    }
 }
 
 fn create_private_dir_all(path: &Path) -> Result<()> {
@@ -5301,6 +5975,378 @@ mod tests {
         assert_eq!(
             fs::read(dir.path().join("config.json")).unwrap_or_default(),
             before
+        );
+    }
+
+    #[test]
+    fn closed_change_cache_matches_uncached_replay_and_invalidates_on_post_integration_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let open_id = "open-change-aaaaaa";
+        let closed_id = "closed-change-bbbbbb";
+        let next_ulid = std::cell::Cell::new(ulid::Ulid::from_parts(1_700_000_000_000, 1));
+        let next_id = || {
+            let id = next_ulid.get();
+            next_ulid.set(ids::after_floor(id, id).unwrap());
+            id.to_string()
+        };
+        let append_change = |change_id: &str, mut body: serde_json::Value| {
+            let id = next_id();
+            body["schema_version"] = serde_json::json!(1);
+            body["event_id"] = serde_json::json!(id);
+            body["repository_id"] = serde_json::json!(store.repository_id);
+            body["change_id"] = serde_json::json!(change_id);
+            body["actor"] = serde_json::json!("tester");
+            body["harness"] = serde_json::json!("codex");
+            body["session"] = serde_json::json!("sess-1");
+            body["created_at"] = serde_json::json!(chrono::Utc::now());
+            let event: Event = serde_json::from_value(body).unwrap();
+            store.append_event(&event).unwrap();
+            id
+        };
+
+        append_change(
+            open_id,
+            serde_json::json!({
+                "event_type": "change-opened",
+                "slug": "open-change",
+                "title": "Open",
+                "profile": "default",
+                "target_branch": "master",
+                "branch": "arc/open-change",
+                "base": "1111111111111111111111111111111111111111"
+            }),
+        );
+
+        let open_ev = append_change(
+            closed_id,
+            serde_json::json!({
+                "event_type": "change-opened",
+                "slug": "closed-change",
+                "title": "Closed",
+                "profile": "default",
+                "target_branch": "master",
+                "branch": "arc/closed-change",
+                "base": "1111111111111111111111111111111111111111"
+            }),
+        );
+        append_change(
+            closed_id,
+            serde_json::json!({
+                "event_type": "brief-recorded",
+                "title": "Closed brief",
+                "body": "Body text",
+                "caused_by": [],
+                "acceptance_probes": []
+            }),
+        );
+        append_change(
+            closed_id,
+            serde_json::json!({
+                "event_type": "patchset-added",
+                "patchset_id": "ps1",
+                "base": "1111111111111111111111111111111111111111",
+                "head": "2222222222222222222222222222222222222222"
+            }),
+        );
+        append_change(
+            closed_id,
+            serde_json::json!({
+                "event_type": "verification-recorded",
+                "gate": "unit",
+                "command": "cargo test",
+                "revision": "2222222222222222222222222222222222222222",
+                "result": "pass",
+                "attested": false,
+                "timed_out": false,
+                "hostname": "host",
+                "exit_code": 0,
+                "tested_tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "worktree_dirty": false
+            }),
+        );
+        append_change(
+            closed_id,
+            serde_json::json!({
+                "event_type": "context-kept",
+                "kind": "constraint",
+                "body": "remember this choice"
+            }),
+        );
+        append_change(
+            closed_id,
+            serde_json::json!({
+                "event_type": "finding-added",
+                "finding_id": "f1",
+                "blocking": false,
+                "severity": "minor",
+                "summary": "minor note"
+            }),
+        );
+        let debt_id = append_change(
+            closed_id,
+            serde_json::json!({
+                "event_type": "debt-declared",
+                "reason": "defer independent audit",
+                "patchset_id": "ps1",
+                "missing": "nothing-read",
+                "coverage": []
+            }),
+        );
+        append_change(
+            closed_id,
+            serde_json::json!({
+                "event_type": "change-integrated",
+                "integrated_commit": "3333333333333333333333333333333333333333",
+                "source_patchset_id": "ps1",
+                "source_head": "2222222222222222222222222222222222222222",
+                "target_branch": "master",
+                "target_before": "1111111111111111111111111111111111111111"
+            }),
+        );
+
+        let cache_dir = dir.path().join("cache/closed-states");
+        let closed_cache_file = cache_dir.join(format!("{closed_id}.json"));
+        let open_cache_file = cache_dir.join(format!("{open_id}.json"));
+
+        // First read populates cache for closed change only.
+        let (first_states, warnings) = store.read_states().unwrap();
+        assert!(warnings.is_empty());
+        assert!(
+            closed_cache_file.is_file(),
+            "closed change should be cached"
+        );
+        assert!(
+            !open_cache_file.exists(),
+            "open change must never be cached"
+        );
+
+        // Second read serves the closed change from the on-disk cache.
+        let cached = store.state(closed_id).unwrap();
+        let uncached = &first_states[closed_id];
+        assert_eq!(
+            serde_json::to_value(&cached).unwrap(),
+            serde_json::to_value(uncached).unwrap()
+        );
+        // Verify internal #[serde(skip)] fields round-trip identically.
+        assert_eq!(
+            cached.review_round_origin,
+            (open_ev, store.repository_id.clone())
+        );
+        assert_eq!(
+            cached.patchsets[0].approved_head,
+            uncached.patchsets[0].approved_head
+        );
+        assert_eq!(cached.briefs[0].origin, uncached.briefs[0].origin);
+        assert_eq!(
+            cached.verifications[0].recorded_revision,
+            uncached.verifications[0].recorded_revision
+        );
+        assert_eq!(
+            cached.verifications[0].approved_revision,
+            uncached.verifications[0].approved_revision
+        );
+        assert_eq!(cached.direct_executions, uncached.direct_executions);
+        assert_eq!(
+            cached.closure.as_ref().unwrap().created_at,
+            uncached.closure.as_ref().unwrap().created_at
+        );
+        assert_eq!(cached.debt, uncached.debt);
+
+        // Post-integration debt-importance-declared invalidates immediately.
+        append_change(
+            closed_id,
+            serde_json::json!({
+                "event_type": "debt-importance-declared",
+                "rank": "critical",
+                "debt_event_id": debt_id,
+                "note": "security boundary"
+            }),
+        );
+        let after_imp = store.state(closed_id).unwrap();
+        assert_eq!(
+            after_imp.debt.as_ref().unwrap().importance.rank,
+            crate::model::DebtImportance::Critical
+        );
+
+        // Post-integration changelog invalidates immediately.
+        append_change(
+            closed_id,
+            serde_json::json!({
+                "event_type": "changelog-recorded",
+                "category": "Performance",
+                "body": "Cache closed change states"
+            }),
+        );
+        let after_cl = store.state(closed_id).unwrap();
+        assert_eq!(
+            after_cl.changelog.as_ref().unwrap().body,
+            "Cache closed change states"
+        );
+
+        // Post-integration audit verdict invalidates immediately.
+        append_change(
+            closed_id,
+            serde_json::json!({
+                "event_type": "audit-verdict-recorded",
+                "revision": "3333333333333333333333333333333333333333",
+                "verdict": "approved",
+                "body": "looks good",
+                "actor": "reviewer"
+            }),
+        );
+        let after_audit = store.state(closed_id).unwrap();
+        assert_eq!(after_audit.audit_verdicts.len(), 1);
+
+        // Repository history rewrite invalidates immediately.
+        let rw_id = next_id();
+        let rewrite_event: Event = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "event_id": rw_id,
+            "repository_id": store.repository_id,
+            "change_id": "",
+            "actor": "tester",
+            "created_at": chrono::Utc::now(),
+            "event_type": "history-rewritten",
+            "reason": "sign commits",
+            "mapping": {
+                "3333333333333333333333333333333333333333": "4444444444444444444444444444444444444444"
+            },
+            "signature_only": ["3333333333333333333333333333333333333333"]
+        }))
+        .unwrap();
+        let rw_bytes = serde_json::to_vec(&rewrite_event).unwrap();
+        store
+            .append_raw_repository_event(&rw_id, &rw_bytes)
+            .unwrap();
+        let after_rw = store.state(closed_id).unwrap();
+        assert_eq!(
+            after_rw
+                .closure
+                .as_ref()
+                .unwrap()
+                .integrated_commit
+                .as_deref(),
+            Some("4444444444444444444444444444444444444444")
+        );
+
+        // Same-tick in-place edit of an event file with identical byte length
+        // invalidates via the racy-timestamp SHA-256 fallback.
+        let mut open_files: Vec<_> = fs::read_dir(store.events_dir(closed_id))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        open_files.sort();
+        let first_event_path = open_files.remove(0);
+        let original_bytes = fs::read(&first_event_path).unwrap();
+        let mutated = String::from_utf8(original_bytes)
+            .unwrap()
+            .replace("\"Closed\"", "\"Edited\"");
+        fs::write(&first_event_path, mutated.as_bytes()).unwrap();
+        let after_edit = store.state(closed_id).unwrap();
+        assert_eq!(after_edit.title, "Edited");
+
+        // Post-integration forge event invalidates and drops stale cache file.
+        append_change(
+            closed_id,
+            serde_json::json!({
+                "event_type": "forge-link",
+                "pr_number": 42,
+                "url": "https://github.com/owner/repo/pull/42",
+                "base_repo": "owner/repo",
+                "base_ref": "master",
+                "head_repo": "owner/repo",
+                "head_ref": "arc/closed-change",
+                "head_sha": "4444444444444444444444444444444444444444"
+            }),
+        );
+        let after_forge = store.state(closed_id).unwrap();
+        assert_eq!(after_forge.forge.links.len(), 1);
+        assert!(
+            !closed_cache_file.exists(),
+            "stale cache entry should be removed when change gains uncached forge state"
+        );
+    }
+
+    #[test]
+    fn closed_change_cache_falls_back_cleanly_on_corrupt_unwritable_and_symlinked_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let closed_id = "fallback-change-cccccc";
+        let mut next_ulid = ulid::Ulid::from_parts(1_700_000_000_000, 1);
+        let mut append = |mut body: serde_json::Value| {
+            let id = next_ulid;
+            next_ulid = ids::after_floor(next_ulid, next_ulid).unwrap();
+            body["schema_version"] = serde_json::json!(1);
+            body["event_id"] = serde_json::json!(id.to_string());
+            body["repository_id"] = serde_json::json!(store.repository_id);
+            body["change_id"] = serde_json::json!(closed_id);
+            body["actor"] = serde_json::json!("tester");
+            body["created_at"] = serde_json::json!(chrono::Utc::now());
+            let event: Event = serde_json::from_value(body).unwrap();
+            store.append_event(&event).unwrap();
+        };
+        append(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "fallback-change",
+            "title": "Fallback",
+            "profile": "default",
+            "target_branch": "master",
+            "branch": "arc/fallback-change",
+            "base": "1111111111111111111111111111111111111111"
+        }));
+        append(serde_json::json!({
+            "event_type": "change-closed",
+            "outcome": "abandoned"
+        }));
+
+        let expected = serde_json::to_value(store.state(closed_id).unwrap()).unwrap();
+        let cache_dir = dir.path().join("cache/closed-states");
+        let cache_file = cache_dir.join(format!("{closed_id}.json"));
+        assert!(cache_file.is_file());
+
+        // 1. Corrupt cache JSON falls back silently and self-heals.
+        fs::write(&cache_file, b"{corrupt json").unwrap();
+        assert_eq!(
+            serde_json::to_value(store.state(closed_id).unwrap()).unwrap(),
+            expected
+        );
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&cache_file).unwrap()).is_ok()
+        );
+
+        // 2. Wrong cache version falls back silently and self-heals.
+        let mut wrong: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cache_file).unwrap()).unwrap();
+        wrong["version"] = serde_json::json!(999);
+        fs::write(&cache_file, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(store.state(closed_id).unwrap()).unwrap(),
+            expected
+        );
+
+        // 3. Symlinked cache file is never followed and never overwrites target.
+        let decoy = dir.path().join("decoy.txt");
+        fs::write(&decoy, b"untouched").unwrap();
+        fs::remove_file(&cache_file).unwrap();
+        std::os::unix::fs::symlink(&decoy, &cache_file).unwrap();
+        assert_eq!(
+            serde_json::to_value(store.state(closed_id).unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(fs::read(&decoy).unwrap(), b"untouched");
+
+        // 4. Read-only cache directory (simulating Landlock confinement) falls back silently.
+        fs::remove_file(&cache_file).unwrap();
+        fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let ro_result = store.state(closed_id);
+        fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(serde_json::to_value(ro_result.unwrap()).unwrap(), expected);
+        assert!(
+            !cache_file.exists(),
+            "read-only cache dir should skip write without failing"
         );
     }
 }

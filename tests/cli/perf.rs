@@ -238,3 +238,140 @@ fn git_launches_have_source_attribution() {
         assert!(!site.contains(repo.root.to_str().unwrap()), "{site}");
     }
 }
+
+/// Claim: closed changes populate a validated derived read cache under
+/// `.git/arc/cache/closed-states/` so warm aggregate reads reduce only open
+/// changes, produce identical output, invalidate immediately on
+/// post-integration writes, and fall back silently when the cache is corrupt
+/// or read-only.
+#[test]
+fn closed_change_cache_accelerates_warm_reads_invalidates_and_falls_back_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let mut closed_ids = Vec::new();
+    for index in 0..8 {
+        let slug = format!("closed-{index}");
+        let (id, _, _) = change_with_patchset(&repo, &slug);
+        repo.arc(&repo.root)
+            .args(["integrate", &id, "--debt", "defer audit"])
+            .assert()
+            .success();
+        closed_ids.push(id);
+    }
+    let (open_id, _, _) = change_with_patchset(&repo, "still-open");
+    let cache_dir = repo.root.join(".git/arc/cache/closed-states");
+    let _ = fs::remove_dir_all(&cache_dir);
+
+    // Cold read: reduces every change and populates closed-change cache files.
+    let (cold_list, cold_trace) = traced(&repo, &["list", "--open", "--json"]);
+    assert_eq!(cold_trace["counts"]["changes_reduced"], 9, "{cold_trace}");
+    assert_eq!(
+        cold_trace["cache"]["closed_change_states"]["misses"], 8,
+        "{cold_trace}"
+    );
+    for id in &closed_ids {
+        assert!(
+            cache_dir.join(format!("{id}.json")).is_file(),
+            "missing cache for {id}"
+        );
+    }
+    assert!(
+        !cache_dir.join(format!("{open_id}.json")).exists(),
+        "open change must not be cached"
+    );
+
+    // Warm read: reduces only the 1 open change and serves all 8 closed changes from cache.
+    let (warm_list, warm_trace) = traced(&repo, &["list", "--open", "--json"]);
+    assert_eq!(warm_list.stdout, cold_list.stdout);
+    assert_eq!(warm_trace["counts"]["changes_reduced"], 1, "{warm_trace}");
+    assert_eq!(
+        warm_trace["cache"]["closed_change_states"]["hits"], 8,
+        "{warm_trace}"
+    );
+    assert!(
+        warm_trace["ledger"]["change"]["opened"].as_u64().unwrap()
+            < cold_trace["ledger"]["change"]["opened"].as_u64().unwrap(),
+        "warm read should open fewer change event files: cold={cold_trace} warm={warm_trace}"
+    );
+
+    // `debt-list` also hits cache for every closed change and matches uncached output.
+    let (warm_debt, debt_trace) = traced(&repo, &["debt-list", "--json"]);
+    assert_eq!(debt_trace["counts"]["changes_reduced"], 1, "{debt_trace}");
+    assert_eq!(
+        debt_trace["cache"]["closed_change_states"]["hits"], 8,
+        "{debt_trace}"
+    );
+
+    // Post-integration debt importance declaration invalidates that change immediately
+    // even if a stale pre-write cache entry remains on disk.
+    let target = &closed_ids[0];
+    let target_cache = cache_dir.join(format!("{target}.json"));
+    let pre_imp_cache = fs::read(&target_cache).unwrap();
+    repo.arc(&repo.root)
+        .args([
+            "debt",
+            target,
+            "--importance",
+            "high",
+            "--note",
+            "escalated",
+        ])
+        .assert()
+        .success();
+    fs::write(&target_cache, &pre_imp_cache).unwrap();
+    let (after_imp, after_imp_trace) = traced(&repo, &["debt-list", "--json"]);
+    assert_ne!(after_imp.stdout, warm_debt.stdout);
+    let after_imp_stdout = String::from_utf8_lossy(&after_imp.stdout);
+    assert!(after_imp_stdout.contains("\"high\""), "{after_imp_stdout}");
+    assert_eq!(
+        after_imp_trace["counts"]["changes_reduced"], 2,
+        "{after_imp_trace}"
+    );
+    assert_eq!(
+        after_imp_trace["cache"]["closed_change_states"]["hits"], 7,
+        "{after_imp_trace}"
+    );
+
+    // Post-integration changelog invalidates that change immediately.
+    let pre_cl_cache = fs::read(&target_cache).unwrap();
+    repo.arc(&repo.root)
+        .args([
+            "changelog",
+            target,
+            "--category",
+            "Fixed",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("cache check\n")
+        .assert()
+        .success();
+    fs::write(&target_cache, &pre_cl_cache).unwrap();
+    let (_, after_cl_trace) = traced(&repo, &["list", "--open", "--json"]);
+    assert_eq!(
+        after_cl_trace["counts"]["changes_reduced"], 2,
+        "{after_cl_trace}"
+    );
+    assert_eq!(
+        after_cl_trace["cache"]["closed_change_states"]["hits"], 7,
+        "{after_cl_trace}"
+    );
+
+    // Corrupt + read-only cache falls back cleanly with zero stderr noise and identical stdout.
+    fs::write(cache_dir.join(format!("{target}.json")), b"not-json").unwrap();
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let ro_out = repo
+        .arc(&repo.root)
+        .args(["list", "--open", "--json"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(ro_out.status.success(), "{ro_out:?}");
+    assert!(
+        ro_out.stderr.is_empty(),
+        "fallback must not emit noisy warnings: {}",
+        String::from_utf8_lossy(&ro_out.stderr)
+    );
+    assert_eq!(ro_out.stdout, cold_list.stdout);
+}

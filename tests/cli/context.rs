@@ -2623,11 +2623,11 @@ fn inspected(repo: &Repo, id: &str, reductions: u64) -> serde_json::Value {
         assert!(!String::from_utf8_lossy(stream).contains("CANARY"));
     }
     let trace: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
-    assert_eq!(
-        trace["counts"]["changes_reduced"].as_u64().unwrap_or(0),
-        reductions,
-        "{trace}"
-    );
+    let materialized = trace["counts"]["changes_reduced"].as_u64().unwrap_or(0)
+        + trace["cache"]["closed_change_states"]["hits"]
+            .as_u64()
+            .unwrap_or(0);
+    assert_eq!(materialized, reductions, "{trace}");
     // Without admissions, at most one extra listing distinguishes missing
     // IDs from damaged directories, regardless of how many edges are absent.
     assert!(
