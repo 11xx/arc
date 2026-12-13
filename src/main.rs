@@ -86,6 +86,7 @@ mod state;
 mod status;
 mod store;
 mod style;
+mod t3_advisory;
 mod terminal;
 mod trailers;
 mod verification_output;
@@ -3021,6 +3022,12 @@ enum Cmd {
         fields: Option<String>,
     },
     /// Recover work abandoned by another session
+    ///
+    /// When a local T3 host projection holds delegates for the change's thread,
+    /// prints a non-authoritative `T3 Delegates` section (`t3_delegates` in
+    /// `--json`, `basis: "t3-projection"`, `authoritative: false`) with
+    /// recorded status counts and a `tapes exchange --delegates` drill-down
+    /// command. Absent or unreadable T3 stores are omitted silently.
     Rescue {
         /// A bare `.md` filename held only by another known journal is refused,
         /// naming its owning journal and project.
@@ -4179,6 +4186,12 @@ enum Cmd {
     /// pointer; pass `--all` to render the full queue.
     /// JSON retains full lists and adds optional `debt_summary` with `age_buckets` and
     /// full `surfaces`.
+    /// When `--sessions` is non-zero and a local T3 host projection holds delegates
+    /// for a shown recent session's thread, adds a compact non-authoritative
+    /// `t3 delegates` line (`recent_sessions[].t3_delegates` in JSON,
+    /// `basis: "t3-projection"`, `authoritative: false`) with recorded status counts
+    /// and a `tapes exchange --delegates` drill-down command; `--sessions 0` skips
+    /// T3 reads entirely, and absent or unreadable T3 stores are omitted silently.
     /// A journal project outside Git reports its journal without a ledger;
     /// ledger, replica and worktrees are null in JSON.
     ///

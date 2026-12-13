@@ -1366,6 +1366,14 @@ fn render_waiting_spools(ctx: &Ctx, states: &BTreeMap<String, crate::state::Chan
 /// `arc catchup` text output before pointing to `arc journal open`.
 const CATCHUP_JOURNAL_PREVIEW_LIMIT: usize = 3;
 
+#[derive(Serialize)]
+struct CatchupSession<'a> {
+    #[serde(flatten)]
+    session: &'a crate::session_store::RecentSession,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    t3_delegates: Option<&'a crate::t3_advisory::T3DelegateAdvisory>,
+}
+
 /// Orient a session in one call: the ledger's actionable buckets, then the
 /// journal's lanes, memories, and backlog. `inbox` answers what is already
 /// open; this answers what is waiting, which is the larger question and the
@@ -1463,6 +1471,11 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) 
         })?,
         None => crate::journal::recent_sessions(ctx, sessions)?,
     };
+    let t3_delegates = if sessions > 0 && !recent_sessions.is_empty() {
+        crate::t3_advisory::catchup_delegates(&recent_sessions, &states)
+    } else {
+        BTreeMap::new()
+    };
     let provisional_integrations: Vec<_> = states
         .values()
         .flat_map(|state| crate::provisional::unresolved_at(state, chrono::Utc::now()))
@@ -1475,6 +1488,13 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) 
     let intake = intake.finish();
 
     if json {
+        let json_sessions: Vec<CatchupSession<'_>> = recent_sessions
+            .iter()
+            .map(|row| CatchupSession {
+                t3_delegates: t3_delegates.get(&(row.harness.clone(), row.session.clone())),
+                session: row,
+            })
+            .collect();
         let mut payload = serde_json::json!({
             "schema": "arc-catchup/12",
             "git_health": git_health,
@@ -1483,7 +1503,7 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) 
             "replica": replica,
             "provisional_integrations": provisional_integrations,
             "budget_suspensions": budget_suspensions,
-            "recent_sessions": recent_sessions,
+            "recent_sessions": json_sessions,
             "session_discovery_errors": session_discovery_errors,
             "stale_filed_count": filed.as_ref().ok().map(|report| report.stale_count),
             "filed_error": filed.as_ref().err().map(|error| format!("{error:#}")),
@@ -1621,6 +1641,9 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) 
             row.conclusions.len()
         );
         println!("    session: {}", row.session);
+        if let Some(advisory) = t3_delegates.get(&(row.harness.clone(), row.session.clone())) {
+            println!("    {}", advisory.catchup_line());
+        }
         for file in row.handoffs.iter().chain(&row.conclusions) {
             println!("    {file}");
         }

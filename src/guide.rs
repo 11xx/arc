@@ -548,6 +548,10 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          sessions may rank inside --sessions. Failures are reported.
                          Pending transitions carry diagnostics and supply neither
                          filings nor naming handoffs/conclusions.
+                         When --sessions > 0 and T3 records delegates for a shown
+                         session, advisory `t3-projection` counts and a
+                         `tapes exchange --delegates` hint appear (`--sessions 0`
+                         skips T3 reads).
   arc journal reconcile --help   Local filing cohorts, overlap and gaps. Pickup and landing leave acceptance open.
   arc journal reconcile FILE --history   Prior reasoning, typed evidence and withdrawals.
   arc journal filed [--session ID] [--stale 14] [--json]
@@ -5551,7 +5555,13 @@ RULES THAT CHANGE WHAT YOU DO
     latest operator turns through the linked tapes library, taking the newest
     4 MiB of a recording file as its window. It names the reader and the read
     bound, or the cause and reason when lookup or reading cannot finish; the
-    reason is one bounded line, as an identity lookup's is.
+    reason is one bounded line, as an identity lookup's is. When a local T3
+    host projection holds delegates for the change's thread, `arc rescue`
+    adds a non-authoritative `t3_delegates` summary (`basis: "t3-projection"`,
+    `authoritative: false`) with recorded status counts and a fixed
+    `tapes exchange --delegates` drill-down command; absent or unreadable T3
+    stores are omitted silently, and T3 projections never supply attribution
+    or stop evidence.
   - `arc watch <file.md> --until stalled` arms the wait over an artifact
     claim, whose stages carry no budget, so it stalls when its lease runs out,
     and `arc rescue <file.md> [--take]` reports where the work stopped and
@@ -8630,7 +8640,7 @@ SCHEMAS
     `arc-audit-packet/1`             arc debt-list --packet
     `arc-check/4`                    arc check --json
     `arc-inbox/11`                   arc inbox --json
-    `arc-catchup/12`                 arc catchup --json; git_health config problems
+    `arc-catchup/12`                 arc catchup --json; git_health, opt. t3_delegates
     `arc-journal-catchup/9`          arc journal catchup --json
     `arc-resume/8`                   arc resume --json
     `arc-startup/1` + `arc-observation/1`  arc resume --startup --json
@@ -8660,7 +8670,7 @@ SCHEMAS
     `arc-journal-workbenches/1`      arc journal workbench list --json
     `arc-journal-render/1`           arc journal render --json
     `arc-journal-inventory/6`        arc journal inventory --json
-    `arc-rescue/5`                   arc rescue --json
+    `arc-rescue/5`                   arc rescue --json (opt. `t3_delegates`)
     `arc-review/5`                   arc review --json
     `arc-receipt-result/1`           arc review|audit --receipt --json (optional item `dropped_causes`, `warnings`)
     `arc-findings/3`                 arc findings --format json

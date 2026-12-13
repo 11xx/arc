@@ -23,6 +23,8 @@ struct RescueOutput<'a> {
     claim: Option<RescueClaim<'a>>,
     abandoned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    t3_delegates: Option<crate::t3_advisory::T3DelegateAdvisory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     transcript: Option<RescueTranscript>,
     #[serde(skip)]
     base_drift: Option<BriefBaseDrift>,
@@ -349,6 +351,7 @@ pub fn rescue(
     let transcript_owner = rescued_owner
         .as_ref()
         .or_else(|| state.claim.as_ref().map(|claim| &claim.owner));
+    let t3_delegates = crate::t3_advisory::rescue_delegates(&state, transcript_owner);
     let transcript = include_transcript
         .then(|| read_transcript(transcript_owner, tail))
         .transpose()?;
@@ -373,6 +376,7 @@ pub fn rescue(
         head_state,
         claim,
         abandoned,
+        t3_delegates,
         transcript,
         base_drift,
     };
@@ -435,6 +439,12 @@ fn render(output: &RescueOutput<'_>) {
             println!("- Last activity: {}s ago", claim.age_seconds);
         }
         None => println!("- (unclaimed)"),
+    }
+    if let Some(t3_delegates) = &output.t3_delegates {
+        println!("\n## T3 Delegates (advisory, {})\n", t3_delegates.basis);
+        for line in t3_delegates.rescue_lines() {
+            println!("- {line}");
+        }
     }
     if let Some(transcript) = &output.transcript {
         println!("\n## Transcript\n");

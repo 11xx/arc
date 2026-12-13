@@ -728,3 +728,340 @@ fn unreadable_rescue_with_long_non_ascii_path_bounds_reason_cleanly() {
     );
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
 }
+
+#[test]
+fn rescue_surfaces_advisory_t3_delegates_and_drill_down() {
+    let repo = Repo::new();
+    let env_id = "11111111-2222-4333-8444-555555555555";
+    let native_session = "019f0000-0000-7000-8000-000000000010";
+    let thread_id = "t3-lead-rescue-1";
+    let empty_thread_id = "t3-lead-empty-0";
+    let t3_home = repo.home.join(".t3");
+    write_t3_delegate_fixture(
+        &t3_home,
+        Some(env_id),
+        &[
+            (thread_id, "Lead Thread", "codex", native_session),
+            (
+                empty_thread_id,
+                "Empty Thread",
+                "codex",
+                "019f0000-0000-7000-8000-000000000011",
+            ),
+        ],
+        &[
+            T3FixtureDelegate {
+                subagent_id: "sub-1",
+                thread_id,
+                child_thread_id: Some("t3-child-1"),
+                origin: "app_owned",
+                status: "running",
+                driver: "codex",
+            },
+            T3FixtureDelegate {
+                subagent_id: "sub-2",
+                thread_id,
+                child_thread_id: Some("t3-child-2"),
+                origin: "app_owned",
+                status: "completed",
+                driver: "claudeAgent",
+            },
+            T3FixtureDelegate {
+                subagent_id: "sub-3",
+                thread_id,
+                child_thread_id: Some("t3-child-3"),
+                origin: "app_owned",
+                status: "failed",
+                driver: "antigravity",
+            },
+            T3FixtureDelegate {
+                subagent_id: "sub-4",
+                thread_id,
+                child_thread_id: None,
+                origin: "provider_native",
+                status: "cancelled",
+                driver: "claudeAgent",
+            },
+            T3FixtureDelegate {
+                subagent_id: "sub-5",
+                thread_id,
+                child_thread_id: None,
+                origin: "custom_host",
+                status: "waiting",
+                driver: "codex",
+            },
+        ],
+    );
+
+    let (change_id, worktree) = begin(&repo, "t3-rescue-delegates");
+    claim_from_session(&repo, "t3-rescue-delegates", "codex", native_session);
+    age_event(&repo, &change_id, "claim-set", 5);
+
+    let json_out = stdout(repo.arc(&worktree).args(["rescue", "--json"]));
+    let value: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(value["schema"], "arc-rescue/5");
+    let expected_cmd = format!("tapes exchange --delegates t3-thread://v2/{env_id}/{thread_id}");
+    let delegates = &value["t3_delegates"];
+    assert_eq!(delegates["thread_id"], thread_id, "{value}");
+    assert_eq!(delegates["basis"], "t3-projection", "{value}");
+    assert_eq!(delegates["authoritative"], false, "{value}");
+    assert_eq!(delegates["total"], 5, "{value}");
+    assert_eq!(delegates["by_status"]["running"], 1, "{value}");
+    assert_eq!(delegates["by_status"]["completed"], 1, "{value}");
+    assert_eq!(delegates["by_status"]["failed"], 1, "{value}");
+    assert_eq!(delegates["by_status"]["cancelled"], 1, "{value}");
+    assert_eq!(delegates["by_status"]["waiting"], 1, "{value}");
+    assert_eq!(delegates["app_owned"], 3, "{value}");
+    assert_eq!(delegates["provider_native"], 1, "{value}");
+    assert_eq!(delegates["other_origin"], 1, "{value}");
+    assert_eq!(delegates["drill_down_command"], expected_cmd, "{value}");
+    // Message projection text must never leak into arc rescue.
+    assert!(!json_out.contains("CANARY-T3-MSG"), "{json_out}");
+
+    // Text output surfaces the advisory section and fixed drill-down command.
+    let text_out = stdout(repo.arc(&worktree).arg("rescue"));
+    assert!(
+        text_out.contains("## T3 Delegates (advisory, t3-projection)"),
+        "{text_out}"
+    );
+    assert!(text_out.contains("authoritative: false"), "{text_out}");
+    assert!(
+        text_out.contains(
+            "Recorded counts: 5 total (cancelled: 1, completed: 1, failed: 1, running: 1, waiting: 1; app_owned: 3, provider_native: 1, other: 1)"
+        ),
+        "{text_out}"
+    );
+    assert!(text_out.contains(&expected_cmd), "{text_out}");
+    assert!(!text_out.contains("CANARY-T3-MSG"), "{text_out}");
+
+    // `--take` preserves the abandoned owner's T3 delegates rather than the rescuer's.
+    let take_json = stdout(repo.arc(&worktree).args(["rescue", "--take", "--json"]));
+    let take_val: serde_json::Value = serde_json::from_str(&take_json).unwrap();
+    assert_eq!(
+        take_val["t3_delegates"]["thread_id"], thread_id,
+        "{take_val}"
+    );
+    assert_eq!(take_val["t3_delegates"]["total"], 5, "{take_val}");
+
+    // An unclaimed change with a recorded T3 `session_link` also resolves its T3 thread.
+    let link = format!("t3-thread://v2/{env_id}/{thread_id}");
+    let out = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_SESSION_LINK", &link)
+            .args(["begin", "t3-link-rescue"]),
+    );
+    let link_change = opened_change_id(&out);
+    let link_json: serde_json::Value = serde_json::from_str(&stdout(repo.arc(&repo.root).args([
+        "rescue",
+        &link_change,
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(
+        link_json["t3_delegates"]["thread_id"], thread_id,
+        "{link_json}"
+    );
+    assert_eq!(link_json["t3_delegates"]["total"], 5, "{link_json}");
+
+    // A matching T3 thread with zero delegates omits `t3_delegates` cleanly.
+    let (_, empty_wt) = begin(&repo, "t3-empty-delegates");
+    claim_from_session(
+        &repo,
+        "t3-empty-delegates",
+        "codex",
+        "019f0000-0000-7000-8000-000000000011",
+    );
+    let empty_val: serde_json::Value =
+        serde_json::from_str(&stdout(repo.arc(&empty_wt).args(["rescue", "--json"]))).unwrap();
+    assert!(empty_val.get("t3_delegates").is_none(), "{empty_val}");
+}
+
+#[test]
+fn rescue_omits_t3_delegates_cleanly_when_store_is_missing_unreadable_or_mismatched() {
+    let repo = Repo::new();
+    let native_session = "019f0000-0000-7000-8000-000000000020";
+    let (_, worktree) = begin(&repo, "t3-broken-store");
+    claim_from_session(&repo, "t3-broken-store", "codex", native_session);
+
+    // 1. Missing T3 store.
+    let out = repo
+        .arc(&worktree)
+        .args(["rescue", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        out.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(val.get("t3_delegates").is_none(), "{val}");
+
+    // 2. Corrupt / unreadable SQLite file.
+    let userdata = repo.home.join(".t3/userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    let db = userdata.join("statev2.sqlite");
+    fs::write(&db, b"not a valid sqlite database\x00\xff").unwrap();
+    let out = repo
+        .arc(&worktree)
+        .args(["rescue", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        out.stderr.is_empty(),
+        "unexpected stderr on corrupt T3 db: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(val.get("t3_delegates").is_none(), "{val}");
+
+    // 3. Schema-mismatched SQLite DB (missing `orchestration_v2_projection_subagents`).
+    let _ = fs::remove_file(&db);
+    let created = Command::new("sqlite3")
+        .arg(&db)
+        .arg(
+            "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, updated_at TEXT);
+             CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, thread_id TEXT, payload_json TEXT);
+             INSERT INTO orchestration_v2_projection_threads VALUES ('t-mismatch', 'Mismatch', '2026-12-13T00:00:00Z');
+             INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-1', 't-mismatch', '{\"nativeThreadRef\":{\"driver\":\"codex\",\"nativeId\":\"019f0000-0000-7000-8000-000000000020\"}}');",
+        )
+        .status()
+        .unwrap();
+    assert!(created.success());
+    let out = repo
+        .arc(&worktree)
+        .args(["rescue", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        out.stderr.is_empty(),
+        "unexpected stderr on schema-mismatched T3 db: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(val.get("t3_delegates").is_none(), "{val}");
+}
+
+/// Negative control: `arc env` and ledger/journal writes must NEVER consult
+/// T3 projection delegate status for identity attribution or child stop
+/// evidence, even when the active native session has running `app_owned` T3
+/// delegates in `statev2.sqlite`.
+#[test]
+fn env_and_writes_never_use_t3_delegates_as_attribution_or_stop_evidence() {
+    let repo = Repo::new();
+    let session = "11111111-2222-3333-4444-000000000099";
+    let env_id = "22222222-2222-4333-8444-555555555555";
+    let thread_id = "t3-lead-neg-control";
+
+    // Native Claude recording with NO native subagents.
+    let claude_dir = repo.home.join(".claude/projects/-fixture");
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::write(
+        claude_dir.join(format!("{session}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": session,
+                "cwd": repo.root,
+                "timestamp": "2026-12-13T00:00:00Z",
+                "message": { "role": "user", "content": "work" }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": session,
+                "cwd": repo.root,
+                "timestamp": "2026-12-13T00:00:05Z",
+                "message": {
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "model": "claude-opus-4-6",
+                    "content": [{ "type": "text", "text": "done" }]
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    // T3 projection maps this Claude session to a thread with a RUNNING app_owned delegate.
+    write_t3_delegate_fixture(
+        &repo.home.join(".t3"),
+        Some(env_id),
+        &[(thread_id, "Lead Claude Thread", "claudeAgent", session)],
+        &[T3FixtureDelegate {
+            subagent_id: "sub-running-app-owned",
+            thread_id,
+            child_thread_id: Some("t3-child-running"),
+            origin: "app_owned",
+            status: "running",
+            driver: "codex",
+        }],
+    );
+
+    // 1. `arc env` must resolve native Claude identity cleanly with zero T3 advisory reads.
+    let env_out = repo
+        .arc(&repo.root)
+        .env_remove("ARC_HARNESS")
+        .env_remove("ARC_SESSION")
+        .env_remove("ARC_TEST_FIXTURE_IDENTITY")
+        .env("CLAUDE_SESSION_ID", session)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .env("ARC_TRACE", "1")
+        .arg("env")
+        .output()
+        .unwrap();
+    assert!(env_out.status.success(), "{env_out:?}");
+    let env_stdout = String::from_utf8_lossy(&env_out.stdout);
+    let env_stderr = String::from_utf8_lossy(&env_out.stderr);
+    assert!(
+        env_stdout.contains(&format!("ARC_HARNESS='claude' ARC_SESSION='{session}'")),
+        "{env_stdout}"
+    );
+    assert!(
+        !env_stdout.contains("stop evidence") && !env_stdout.contains("unfinished"),
+        "T3 app_owned delegates must never trigger stop-evidence warnings in arc env: {env_stdout}"
+    );
+    assert!(
+        !env_stderr.contains("t3_advisory_reads"),
+        "arc env must make zero T3 advisory reads: {env_stderr}"
+    );
+
+    // 2. Ledger snapshot and journal write under that session succeed without T3 reads or attribution interference.
+    let (_, wt) = begin(&repo, "t3-neg-write");
+    repo.commit(&wt, "work.txt", "content\n", "feat: work");
+    let snap_out = repo
+        .arc(&wt)
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", session)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .env("ARC_TRACE", "1")
+        .args(["snapshot", "t3-neg-write"])
+        .output()
+        .unwrap();
+    assert!(snap_out.status.success(), "{snap_out:?}");
+    assert!(
+        !String::from_utf8_lossy(&snap_out.stderr).contains("t3_advisory_reads"),
+        "arc snapshot must make zero T3 advisory reads: {}",
+        String::from_utf8_lossy(&snap_out.stderr)
+    );
+
+    let note_out = repo
+        .arc(&repo.root)
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", session)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .env("ARC_TRACE", "1")
+        .args(["journal", "note", "t3-neg-note", "--body-file", "-"])
+        .write_stdin("# Note\n\nBody.\n")
+        .output()
+        .unwrap();
+    assert!(note_out.status.success(), "{note_out:?}");
+    assert!(
+        !String::from_utf8_lossy(&note_out.stderr).contains("t3_advisory_reads"),
+        "arc journal note must make zero T3 advisory reads: {}",
+        String::from_utf8_lossy(&note_out.stderr)
+    );
+}

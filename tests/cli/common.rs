@@ -1345,3 +1345,120 @@ pub(crate) fn remove_with_sealed_cache(
     assert_eq!(fs::read(evidence).unwrap(), SEALED_BYTES);
     result.unwrap()
 }
+
+/// One delegate row for [`write_t3_delegate_fixture`].
+pub(crate) struct T3FixtureDelegate<'a> {
+    pub(crate) subagent_id: &'a str,
+    pub(crate) thread_id: &'a str,
+    pub(crate) child_thread_id: Option<&'a str>,
+    pub(crate) origin: &'a str,
+    pub(crate) status: &'a str,
+    pub(crate) driver: &'a str,
+}
+
+/// Create a disposable T3 Code SQLite projection fixture under `t3_home/userdata/`
+/// holding `orchestration_v2_projection_threads`, `provider_threads`, `messages`,
+/// and `subagents`, plus an optional `environment-id` file.
+pub(crate) fn write_t3_delegate_fixture(
+    t3_home: &Path,
+    environment_id: Option<&str>,
+    threads: &[(&str, &str, &str, &str)], // (thread_id, title, driver, native_id)
+    delegates: &[T3FixtureDelegate<'_>],
+) -> PathBuf {
+    let userdata = t3_home.join("userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    if let Some(env_id) = environment_id {
+        fs::write(userdata.join("environment-id"), format!("{env_id}\n")).unwrap();
+    }
+    let db = userdata.join("statev2.sqlite");
+    let _ = fs::remove_file(&db);
+
+    let mut sql = String::from(
+        "CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            default_provider TEXT,
+            active_provider_thread_id TEXT,
+            deleted_at TEXT,
+            updated_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_provider_threads (
+            provider_thread_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            last_run_ordinal INTEGER,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_messages (
+            message_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            run_id TEXT,
+            provider_thread_id TEXT,
+            child_thread_id TEXT,
+            origin TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL,
+            driver TEXT,
+            provider_instance_id TEXT,
+            completion_delivery_state TEXT
+         );\n",
+    );
+    for (index, (thread_id, title, driver, native_id)) in threads.iter().enumerate() {
+        let pt_id = format!("pt-{index}");
+        let pt_payload = serde_json::json!({
+            "nativeThreadRef": { "driver": driver, "nativeId": native_id }
+        })
+        .to_string()
+        .replace('\'', "''");
+        let thread_sql = thread_id.replace('\'', "''");
+        let title_sql = title.replace('\'', "''");
+        let driver_sql = driver.replace('\'', "''");
+        sql.push_str(&format!(
+            "INSERT INTO orchestration_v2_projection_threads
+               (thread_id, title, default_provider, active_provider_thread_id, deleted_at, updated_at, payload_json)
+             VALUES ('{thread_sql}', '{title_sql}', '{driver_sql}', '{pt_id}', NULL, '2026-12-13T00:00:00Z', '{{}}');
+             INSERT INTO orchestration_v2_projection_provider_threads
+               (provider_thread_id, thread_id, last_run_ordinal, payload_json)
+             VALUES ('{pt_id}', '{thread_sql}', 1, '{pt_payload}');
+             INSERT INTO orchestration_v2_projection_messages
+               (message_id, thread_id, role, created_at, payload_json)
+             VALUES ('msg-{index}', '{thread_sql}', 'user', '2026-12-13T00:00:00Z', '{{\"text\":\"CANARY-T3-MSG\"}}');\n"
+        ));
+    }
+    for delegate in delegates {
+        let sub_sql = delegate.subagent_id.replace('\'', "''");
+        let thread_sql = delegate.thread_id.replace('\'', "''");
+        let child_sql = match delegate.child_thread_id {
+            Some(cid) => format!("'{}'", cid.replace('\'', "''")),
+            None => "NULL".to_string(),
+        };
+        let origin_sql = delegate.origin.replace('\'', "''");
+        let status_sql = delegate.status.replace('\'', "''");
+        let driver_sql = delegate.driver.replace('\'', "''");
+        sql.push_str(&format!(
+            "INSERT INTO orchestration_v2_projection_subagents
+               (subagent_id, thread_id, run_id, provider_thread_id, child_thread_id, origin, status, started_at, completed_at, updated_at, driver, provider_instance_id, completion_delivery_state)
+             VALUES ('{sub_sql}', '{thread_sql}', 'run-1', 'pt-0', {child_sql}, '{origin_sql}', '{status_sql}', '2026-12-13T00:01:00Z', NULL, '2026-12-13T00:02:00Z', '{driver_sql}', 'inst-1', 'pending');\n"
+        ));
+    }
+    let output = Command::new("sqlite3")
+        .arg(&db)
+        .arg(&sql)
+        .output()
+        .expect("sqlite3 must be installed for T3 fixture tests");
+    assert!(
+        output.status.success(),
+        "failed to create T3 SQLite fixture: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    db
+}

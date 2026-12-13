@@ -5241,3 +5241,100 @@ fn startup_surfaces_compact_privacy_safe_decision_basis_and_tracks_corrections()
         "{legacy_view}"
     );
 }
+
+/// Negative control: `arc resume --startup` must make ZERO T3 projection reads
+/// and emit NO `t3_delegates` or T3 host projection data, even when a populated
+/// T3 SQLite database matches the active session and change `session_link`.
+#[test]
+fn startup_makes_zero_t3_projection_reads_and_emits_no_t3_delegates() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let env_id = "44444444-2222-4333-8444-555555555555";
+    let native_session = "019f0000-0000-7000-8000-000000000044";
+    let thread_id = "t3-startup-forbidden-thread";
+    write_t3_delegate_fixture(
+        &repo.home.join(".t3"),
+        Some(env_id),
+        &[(thread_id, "Startup Forbidden", "codex", native_session)],
+        &[T3FixtureDelegate {
+            subagent_id: "sub-startup-1",
+            thread_id,
+            child_thread_id: Some("t3-child-startup-1"),
+            origin: "app_owned",
+            status: "running",
+            driver: "codex",
+        }],
+    );
+
+    let link = format!("t3-thread://v2/{env_id}/{thread_id}");
+    let out = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", native_session)
+            .env("ARC_SESSION_LINK", &link)
+            .args(["begin", "startup-t3-boundary"]),
+    );
+    let change_id = opened_change_id(&out);
+    let wt = repo.home.join(".worktrees/repo-startup-t3-boundary");
+
+    // Place a sentinel `sqlite3` earlier on PATH so any unexpected SQLite read fails visibly.
+    let trap_bin = repo.home.join("trap-bin");
+    fs::create_dir_all(&trap_bin).unwrap();
+    let marker = repo.home.join("sqlite3-invoked");
+    let trap_script = trap_bin.join("sqlite3");
+    fs::write(
+        &trap_script,
+        format!(
+            "#!/bin/sh\necho called > \"{}\"\nexit 99\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&trap_script, fs::Permissions::from_mode(0o755)).unwrap();
+    let trap_path = format!(
+        "{}:{}",
+        trap_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    for args in [
+        vec!["resume", "--startup", "--json"],
+        vec!["resume", "--startup", &change_id, "--json"],
+        vec!["resume", "--startup"],
+    ] {
+        let output = repo
+            .arc(&wt)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", native_session)
+            .env("ARC_SESSION_LINK", &link)
+            .env("ARC_TRACE", "1")
+            .env("PATH", &trap_path)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "arc {args:?}: {output:?}");
+        let out_text = String::from_utf8_lossy(&output.stdout);
+        let err_text = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !marker.exists(),
+            "arc {args:?} unexpectedly invoked sqlite3 against T3 projection"
+        );
+        assert!(
+            !err_text.contains("t3_advisory_reads"),
+            "arc {args:?} recorded T3 advisory reads: {err_text}"
+        );
+        for forbidden in [
+            "t3_delegates",
+            "t3-projection",
+            "tapes exchange",
+            thread_id,
+            "CANARY-T3-MSG",
+        ] {
+            assert!(
+                !out_text.contains(forbidden),
+                "arc {args:?} leaked `{forbidden}`:\n{out_text}"
+            );
+        }
+    }
+}

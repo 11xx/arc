@@ -334,3 +334,163 @@ fn catchup_trace_separates_scanned_recordings_from_kept_rows() {
     assert_eq!(record["counts"]["session_rows"], 4, "{record}");
     assert_eq!(record["phases"]["listing"]["calls"], 2, "{record}");
 }
+
+/// Claim: `arc catchup` surfaces compact non-authoritative advisory T3 delegate
+/// status counts and a fixed `tapes exchange --delegates` drill-down command
+/// when `--sessions` is non-zero and a T3 projection holds delegates for a shown
+/// session, skips T3 reads completely when `--sessions 0`, and omits cleanly
+/// when no T3 store exists or the store is corrupt/schema-mismatched.
+#[test]
+fn catchup_surfaces_advisory_t3_delegates_for_shown_sessions_and_skips_when_sessions_zero() {
+    let repo = Repo::new();
+    record_sessions(&repo, 0);
+    let codex_session = "019f0000-0000-7000-8000-000000000000";
+    let env_id = "33333333-2222-4333-8444-555555555555";
+    let thread_id = "t3-catchup-lead-1";
+    let expected_cmd = format!("tapes exchange --delegates t3-thread://v2/{env_id}/{thread_id}");
+
+    // 1. Without a T3 store, `t3_delegates` is omitted and zero T3 reads occur.
+    let no_db = repo
+        .arc(&repo.root)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .env("CODEX_HOME", repo.home.join(".codex"))
+        .env("ARC_TRACE", "1")
+        .args(["catchup", "--json"])
+        .output()
+        .unwrap();
+    assert!(no_db.status.success(), "{no_db:?}");
+    let no_db_json: Value = serde_json::from_slice(&no_db.stdout).unwrap();
+    assert_eq!(no_db_json["schema"], "arc-catchup/12");
+    for row in no_db_json["recent_sessions"].as_array().unwrap() {
+        assert!(row.get("t3_delegates").is_none(), "{row}");
+    }
+    assert!(
+        !String::from_utf8_lossy(&no_db.stderr).contains("t3_advisory_reads"),
+        "missing T3 DB must perform zero T3 reads: {}",
+        String::from_utf8_lossy(&no_db.stderr)
+    );
+
+    // 2. With a populated T3 SQLite fixture, `--sessions > 0` surfaces advisory counts & drill-down.
+    let db_path = write_t3_delegate_fixture(
+        &repo.home.join(".t3"),
+        Some(env_id),
+        &[(thread_id, "Catchup Lead", "codex", codex_session)],
+        &[
+            T3FixtureDelegate {
+                subagent_id: "sub-c1",
+                thread_id,
+                child_thread_id: Some("t3-child-c1"),
+                origin: "app_owned",
+                status: "running",
+                driver: "codex",
+            },
+            T3FixtureDelegate {
+                subagent_id: "sub-c2",
+                thread_id,
+                child_thread_id: Some("t3-child-c2"),
+                origin: "app_owned",
+                status: "completed",
+                driver: "claudeAgent",
+            },
+            T3FixtureDelegate {
+                subagent_id: "sub-c3",
+                thread_id,
+                child_thread_id: None,
+                origin: "provider_native",
+                status: "failed",
+                driver: "codex",
+            },
+        ],
+    );
+
+    let json_run = repo
+        .arc(&repo.root)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .env("CODEX_HOME", repo.home.join(".codex"))
+        .args(["catchup", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_run.status.success(), "{json_run:?}");
+    let val: Value = serde_json::from_slice(&json_run.stdout).unwrap();
+    let codex_row = val["recent_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["harness"] == "codex" && row["session"] == codex_session)
+        .unwrap_or_else(|| panic!("expected codex session row: {val}"));
+    let advisory = &codex_row["t3_delegates"];
+    assert_eq!(advisory["thread_id"], thread_id, "{codex_row}");
+    assert_eq!(advisory["basis"], "t3-projection", "{codex_row}");
+    assert_eq!(advisory["authoritative"], false, "{codex_row}");
+    assert_eq!(advisory["total"], 3, "{codex_row}");
+    assert_eq!(advisory["by_status"]["running"], 1, "{codex_row}");
+    assert_eq!(advisory["by_status"]["completed"], 1, "{codex_row}");
+    assert_eq!(advisory["by_status"]["failed"], 1, "{codex_row}");
+    assert_eq!(advisory["app_owned"], 2, "{codex_row}");
+    assert_eq!(advisory["provider_native"], 1, "{codex_row}");
+    assert_eq!(advisory["drill_down_command"], expected_cmd, "{codex_row}");
+    assert!(
+        !String::from_utf8_lossy(&json_run.stdout).contains("CANARY-T3-MSG"),
+        "projection message bodies must not leak into catchup"
+    );
+
+    let text_run = stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("CODEX_HOME", repo.home.join(".codex"))
+            .arg("catchup"),
+    );
+    assert!(
+        text_run.len() < 8192,
+        "default catchup text must remain compact (<8 KB), got {} bytes:\n{text_run}",
+        text_run.len()
+    );
+    assert!(
+        text_run.contains(&format!(
+            "t3 delegates (advisory, t3-projection): 3 total (completed: 1, failed: 1, running: 1) — {expected_cmd}"
+        )),
+        "{text_run}"
+    );
+    assert!(!text_run.contains("CANARY-T3-MSG"), "{text_run}");
+
+    // 3. `--sessions 0` performs ZERO T3 reads and omits all T3 advisory output.
+    let zero_run = repo
+        .arc(&repo.root)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .env("CODEX_HOME", repo.home.join(".codex"))
+        .env("ARC_TRACE", "1")
+        .args(["catchup", "--sessions", "0", "--json"])
+        .output()
+        .unwrap();
+    assert!(zero_run.status.success(), "{zero_run:?}");
+    let zero_stdout = String::from_utf8_lossy(&zero_run.stdout);
+    let zero_stderr = String::from_utf8_lossy(&zero_run.stderr);
+    let zero_val: Value = serde_json::from_str(&zero_stdout).unwrap();
+    assert!(zero_val["recent_sessions"].as_array().unwrap().is_empty());
+    assert!(!zero_stdout.contains("t3_delegates"), "{zero_stdout}");
+    assert!(!zero_stdout.contains("tapes exchange"), "{zero_stdout}");
+    assert!(
+        !zero_stderr.contains("t3_advisory_reads"),
+        "catchup --sessions 0 must perform zero T3 reads: {zero_stderr}"
+    );
+
+    // 4. Corrupt / unreadable T3 store never breaks `arc catchup`.
+    fs::write(&db_path, b"corrupted sqlite bytes").unwrap();
+    let corrupt_run = repo
+        .arc(&repo.root)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .env("CODEX_HOME", repo.home.join(".codex"))
+        .args(["catchup", "--json"])
+        .output()
+        .unwrap();
+    assert!(corrupt_run.status.success(), "{corrupt_run:?}");
+    assert!(
+        corrupt_run.stderr.is_empty(),
+        "corrupt T3 db must not spam stderr: {}",
+        String::from_utf8_lossy(&corrupt_run.stderr)
+    );
+    let corrupt_val: Value = serde_json::from_slice(&corrupt_run.stdout).unwrap();
+    for row in corrupt_val["recent_sessions"].as_array().unwrap() {
+        assert!(row.get("t3_delegates").is_none(), "{row}");
+    }
+}

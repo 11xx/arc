@@ -480,6 +480,10 @@ acknowledged_safe = [
   # arc hook exits 0 unconditionally so it can never block a commit.
   "src/commands/rescue.rs",
   "src/commands/hooks.rs",
+  # Read-only non-authoritative T3 host-projection delegate summaries for
+  # `arc rescue` and `arc catchup`; never writes state, attributes identity,
+  # or supplies stop evidence.
+  "src/t3_advisory.rs",
   # Captures printed text so a coordinator can render one document. Callers
   # embed the captured string in their own output; it is written to no event
   # and read by no gate.
