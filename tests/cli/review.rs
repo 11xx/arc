@@ -3163,3 +3163,123 @@ fn single_store_modern_legacy_sv1_pre_a2_relationless_and_closed_historical_cont
         "{explain}"
     );
 }
+
+#[test]
+fn contested_request_still_blocks_external_approval_after_reword() {
+    let (source, _change_id, head, snap) = setup_subject_source();
+    let (sib_req, _) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap,
+        "req-reword",
+        "changes-requested",
+        "reader",
+        &[],
+    );
+    let (sib_app, _) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap,
+        "app-reword",
+        "approved",
+        "reader2",
+        &[],
+    );
+    let r = prepare_receiver(&source, &head, &snap, &[&sib_req, &sib_app], None, &[]);
+    let master_before = r.head(&r.root);
+
+    // Reword the commit on the change branch and record the rewrite mapping so
+    // `approved_head` falls behind `head` while `ps-01` remains the latest patchset.
+    git(&r.root, &["checkout", "arc/subject"]);
+    git(&r.root, &["commit", "--amend", "-m", "reworded subject"]);
+    let reworded_head = r.head(&r.root);
+    assert_ne!(reworded_head, head);
+    git(&r.root, &["checkout", "master"]);
+
+    let map_path = r.home.join("rewrite.map");
+    fs::write(&map_path, format!("{head} {reworded_head}\n")).unwrap();
+    r.arc(&r.root)
+        .args([
+            "history",
+            "rewrite",
+            "--map",
+            map_path.to_str().unwrap(),
+            "--reason",
+            "reword subject commit",
+            "--actor",
+            "maintainer",
+        ])
+        .assert()
+        .success();
+
+    // Record an external approval on the reworded head.
+    r.arc(&r.root)
+        .args([
+            "external",
+            "verdict",
+            "subject",
+            "--revision",
+            &reworded_head,
+            "--verdict",
+            "approved",
+            "--decided-by",
+            "ci-reviewer",
+            "--reference",
+            "pr-reword-1",
+            "--actor",
+            "recorder",
+        ])
+        .assert()
+        .success();
+
+    // A standing contested request on the latest patchset must still block both
+    // `check` and `integrate` even after a non-signature rewrite.
+    r.arc(&r.root).args(["check", "subject"]).assert().code(3);
+    r.arc(&r.root)
+        .args(["integrate", "subject"])
+        .assert()
+        .code(3);
+    assert_eq!(r.head(&r.root), master_before);
+}
+
+#[test]
+fn review_snapshot_corroborates_refuses_without_writing_patchset() {
+    let repo = Repo::new();
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "author")
+        .args(["begin", "subject"])
+        .assert()
+        .success();
+    let wt = repo.home.join(".worktrees/repo-subject");
+    repo.commit(&wt, "work.txt", "one\n", "first commit");
+    repo.arc(&wt)
+        .args(["snapshot", "subject", "--solo", "--actor", "author"])
+        .assert()
+        .success();
+
+    repo.commit(&wt, "work.txt", "two\n", "second commit");
+
+    repo.arc(&wt)
+        .args([
+            "review",
+            "subject",
+            "--snapshot",
+            "--verdict",
+            "approved",
+            "--relation",
+            "corroborates",
+            "--actor",
+            "reader",
+            "--contributors",
+            "author",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "--relation corroborates requires a standing eligible verdict to corroborate",
+        ));
+
+    let shown = json_stdout(repo.arc(&wt).args(["show", "subject", "--json"]));
+    assert_eq!(shown["patchsets"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["patchsets"][0]["id"], "ps-01");
+}

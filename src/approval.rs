@@ -294,13 +294,9 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
     // even when another tip competes with it.
     let verdict_contested = facts.verdict_tips.len() > 1;
     let contested_request = verdict_contested
-        && facts.head_matches
-        && facts.approved_head_matches
-        && facts.latest_patchset.is_some_and(|latest| {
-            facts
-                .verdict_tips
-                .iter()
-                .any(|tip| tip.verdict == Verdict::ChangesRequested && tip.patchset_id == latest.id)
+        && facts.verdict_tips.iter().any(|tip| {
+            tip.verdict == Verdict::ChangesRequested
+                && names_latest_patchset(&tip.patchset_id).is_some()
         });
 
     let latest_for_revision = |external: &ExternalVerdictEntry| {

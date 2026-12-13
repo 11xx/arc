@@ -1914,6 +1914,14 @@ pub(super) fn record_verdict(
     if snapshot_first {
         crate::review_clearance::enforce_coordinate(ctx, &source_state, false, chrono::Utc::now())?;
     }
+    if relation == VerdictRelationKind::Corroborates {
+        let pre_events = store.load_events(&change_id)?;
+        let mut pre_state = store.project_state(&pre_events, &store.rewrites()?)?;
+        crate::replica::localize_change(&store.repository_id, &pre_events, &mut pre_state);
+        if pre_state.eligible_verdict_tips().is_empty() {
+            bail!("--relation corroborates requires a standing eligible verdict to corroborate");
+        }
+    }
     let snapshot_patchset = if snapshot_first {
         let st = store.state(&change_id)?;
         if gitio::fresh_read(|| gitio::current_branch(&ctx.cwd))?.as_deref()
