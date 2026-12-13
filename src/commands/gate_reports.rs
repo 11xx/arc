@@ -1597,8 +1597,13 @@ pub fn gate_admission(name: Option<&str>, json: bool) -> Result<i32> {
     }
     for status in &locks {
         if let Some(holder) = &status.holder {
+            let cancelling = if holder.cancel_requested == Some(true) {
+                ", cancelling"
+            } else {
+                ""
+            };
             println!(
-                "exclusive {:?}: held by {} (role {}, project {}, change {}, gate {}, pid {}, held {})",
+                "exclusive {:?}: held by {} (role {}, project {}, change {}, gate {}, pid {}, held {}{})",
                 status.name,
                 holder.request_id,
                 holder.role.as_str(),
@@ -1607,6 +1612,7 @@ pub fn gate_admission(name: Option<&str>, json: bool) -> Result<i32> {
                 holder.owner.gate,
                 holder.owner.pid,
                 ms(status.held_ms),
+                cancelling,
             );
         } else if status.held {
             println!("exclusive {:?}: held (holder details pending)", status.name);
@@ -1654,6 +1660,69 @@ pub fn gate_admission(name: Option<&str>, json: bool) -> Result<i32> {
                 );
             }
         }
+    }
+    Ok(0)
+}
+
+#[derive(Serialize)]
+struct GateAdmissionCancelReport {
+    schema: &'static str,
+    action: &'static str,
+    #[serde(flatten)]
+    report: crate::exclusive::CancelReport,
+}
+
+/// Safely cancel an owned waiting or running exclusive gate admission request.
+#[allow(clippy::too_many_arguments)]
+pub fn gate_admission_cancel(
+    ctx: &Ctx,
+    name: &str,
+    request_id: &str,
+    token: &str,
+    project: Option<&str>,
+    reason: Option<&str>,
+    wait: bool,
+    json: bool,
+) -> Result<i32> {
+    let resolved_project = match project {
+        Some(explicit) => Some(explicit.to_string()),
+        None => gitio::primary_worktree(&ctx.cwd)
+            .ok()
+            .map(|p| p.display().to_string()),
+    };
+    let report = crate::exclusive::cancel(
+        name,
+        request_id,
+        token,
+        &crate::exclusive::CancelOptions {
+            project: resolved_project,
+            reason: reason.map(str::to_owned),
+            wait,
+        },
+    )?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&GateAdmissionCancelReport {
+                schema: "arc-gate-admission/1",
+                action: "cancel",
+                report,
+            })?
+        );
+    } else {
+        let held_note = if report.held {
+            "; lock remains held until descendants exit"
+        } else {
+            ""
+        };
+        println!(
+            "exclusive {:?} ({}): {} (state={}){}",
+            report.name,
+            report.request_id,
+            report.outcome.as_str(),
+            report.state.as_str(),
+            held_note,
+        );
     }
     Ok(0)
 }

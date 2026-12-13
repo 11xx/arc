@@ -100,6 +100,7 @@ pub(crate) struct OwnedGroup {
     pub(crate) observation: crate::verification_timing::CommandReport,
     confinement: Option<crate::confinement::Receipt>,
     exclusive_finish: Option<crate::exclusive::FinishHandle>,
+    exclusive_cancel_check: Option<crate::exclusive::CancelCheck>,
 }
 
 impl OwnedGroup {
@@ -127,6 +128,7 @@ impl OwnedGroup {
             observation: Default::default(),
             confinement: None,
             exclusive_finish: None,
+            exclusive_cancel_check: None,
         };
         let receipt = command.confinement();
         group.set_confinement(receipt.clone());
@@ -148,6 +150,7 @@ impl OwnedGroup {
             observation: Default::default(),
             confinement: None,
             exclusive_finish: None,
+            exclusive_cancel_check: None,
         }
     }
 
@@ -156,7 +159,21 @@ impl OwnedGroup {
     }
 
     pub(crate) fn finish_exclusive(&mut self, handle: crate::exclusive::FinishHandle) {
+        self.exclusive_cancel_check = Some(handle.cancel_check());
         self.exclusive_finish = Some(handle);
+    }
+
+    pub(crate) fn is_exclusive_cancelled_fast(&self) -> bool {
+        self.exclusive_cancel_check
+            .as_ref()
+            .is_some_and(crate::exclusive::CancelCheck::is_cancelled_fast)
+    }
+
+    pub(crate) fn check_exclusive_cancelled(&self) -> anyhow::Result<()> {
+        if let Some(check) = &self.exclusive_cancel_check {
+            check.check_cancelled()?;
+        }
+        Ok(())
     }
 
     fn report_confinement(&mut self, status: ExitStatus) {
@@ -211,6 +228,11 @@ impl OwnedGroup {
                     self.observation = serde_json::from_slice(&self.report_bytes[..end])?;
                     self.observation.timing.confinement = confinement;
                     self.report_bytes.drain(..=end);
+                    if let Some(pgid) = self.observation.command_pgid {
+                        if let Some(handle) = self.exclusive_finish.as_mut() {
+                            handle.record_command_pgid(pgid, self.observation.command_start_ticks);
+                        }
+                    }
                     if let Some(raw) = self.observation.status {
                         self.reported = Some(ExitStatus::from_raw(raw));
                     }

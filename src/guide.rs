@@ -6925,32 +6925,30 @@ GATES
   records as `not-admitted`. Both are described in `arc guide change-gates`.
 
   An exclusive name admits one command at a time across checkouts and projects
-  in the account. `host` conventionally reserves the machine; another name
-  can reserve a browser or port. Locks and durable admission receipts live
-  under `~/.local/ai/arc/exclusive`, independently of repository, ledger,
-  integration queue and slot leasing; a sandbox prefix supplies that home
-  when sandboxing. A holder retains the lock until the command's last
-  descendant exits, including detached children and after the launching arc
-  exits. Each request gets a `request_id`, role (`landing`, `acceptance`,
-  `implementation`), monotonic arrival sequence, owner identity (PID, start
-  ticks, project, change, gate), scheduled position, deadline and durable
-  `waiting`/`admitted`/`expired`/`cancelled`/`finished` receipt. Scheduling
-  prefers `landing`, then `acceptance`, then `implementation` (FIFO within
-  each class); after two consecutive priority bypasses while an older waiter
-  remains, the next turn admits the oldest eligible waiter and resets the
-  counter. Waiters follow queue changes via OS events without polling, recover
-  interrupted waiters, and emit flushed progress lines. `arc gates admission
-  [NAME] [--json]` inspects holders, waiters, fairness state and recent
-  receipts read-only (`arc-gate-admission/1`).
-  Admission expiry starts no command, leaves execution timeout untouched,
-  records `not-admitted` (exit 75 on the admission receipt), not a gate
-  failure. `wait_ms` includes exclusive admission and is separate from `run_ms`.
-  Admission accepts positive durations such as `500ms`, `2.5s`, `2m` or `1h`.
-  Both keys are outside evidence identity: they govern admission, not the check.
-  Either declaration may require a lock; an omitted key cannot remove one.
-  Matching lock names take the shortest admission limit, including the default.
-  Different names conflict between project and operator policy; between target
-  and change they report a divergence and the target's lock stays in force.
+  in the account (`host` conventionally reserves the machine; another name can
+  reserve a browser or port). Locks and durable receipts live under
+  `~/.local/ai/arc/exclusive` (or sandbox home), apart from ledger, queue and
+  slot leasing. A holder keeps the lock until its last descendant exits,
+  including detached children and after the launching arc exits. Requests record
+  `request_id`, role (`landing` > `acceptance` > `implementation`, FIFO in
+  class), monotonic `arrival_seq`, owner (PID, start ticks, project, change,
+  gate), work fingerprint, private ownership token (hash only on disk),
+  position, deadline and `waiting`/`admitted`/`expired`/`cancelled`/`finished`
+  state. After two priority bypasses with an older waiter, the next turn admits
+  the oldest waiter and resets the counter. Rebind preserves `arrival_seq` only
+  when token, owner, resource, work fingerprint and role match a live waiter;
+  changing work, owner or priority requires fresh admission. Waiters follow OS
+  events without polling, recover dead waiters and emit flushed progress.
+  `arc gates admission [NAME] [--json]` inspects read-only; `arc gates admission
+  cancel <NAME> <ID> --token <TOK> [--wait]` verifies token, project and live
+  PID start ticks/process group before cancelling an owned wait or command
+  group, keeps the lock until the last descendant exits and never records a pass
+  (`arc-gate-admission/1`). Expiry starts no command, leaves timeout untouched
+  and records `not-admitted` (exit 75 on the receipt), not failure. `wait_ms`
+  separates wait from `run_ms`. Positive durations (`500ms`, `2.5s`, `2m`, `1h`)
+  are accepted. Both keys stay outside evidence identity; either declaration may
+  require a lock, matching names take the shortest limit, project/operator name
+  differences conflict, and between target and change the target's lock holds.
 
   `arc verify --all --event integration|publication` selects the event's
   gates. Evidence identifies its event, tree, command and environment;
@@ -8657,7 +8655,7 @@ SCHEMAS
     `arc-chain/5`                    arc chain --json
     `arc-candidate/1`                arc candidate show|list --json
     `arc-gates/1` arc gates --json
-    `arc-gate-admission/1` arc gates admission --json
+    `arc-gate-admission/1` arc gates admission [cancel] --json
     `arc-gate-paths/1` arc gates paths --json
     `arc-gate-comparison/1` arc gates compare --json
     `arc-gate-pair/1` arc gates pair --json

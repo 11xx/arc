@@ -6945,6 +6945,9 @@ fn run_gate_in_shell(
     let mut deadline = timeout.and_then(|limit| Instant::now().checked_add(limit));
     let _watch = crate::interruption::Watch::start().context("cannot watch for interruption")?;
     crate::interruption::check()?;
+    #[cfg(debug_assertions)]
+    crate::import_authorization::test_rendezvous("gate-before-launch")?;
+    shell.check_exclusive_cancelled()?;
     let mut work_conditions = crate::gate_work::conditions_before_spawn();
     let arc_cpu_before = crate::gate_work::arc_cpu();
     let mut child = shell.spawn().context("failed to run gate command")?;
@@ -6991,7 +6994,10 @@ fn run_gate_in_shell(
                 Err(TryRecvError::Empty) => false,
             };
         }
-        if (exited && reader_done) || crate::interruption::check().is_err() {
+        if (exited && reader_done)
+            || crate::interruption::check().is_err()
+            || child.is_exclusive_cancelled_fast()
+        {
             break false;
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -7004,6 +7010,7 @@ fn run_gate_in_shell(
         .context("failed to stop the gate's process group")?;
     let finished_ns = crate::verification_timing::monotonic_ns();
     crate::interruption::check()?;
+    child.check_exclusive_cancelled()?;
 
     let (output, output_artifact) = join_before_deadline(reader, deadline, "gate output reader")?
         .transpose()

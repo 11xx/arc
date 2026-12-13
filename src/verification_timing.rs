@@ -63,6 +63,10 @@ pub(crate) struct CommandReport {
     pub stopped: bool,
     #[serde(default)]
     pub exiting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_pgid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_start_ticks: Option<u64>,
     pub started_ns: Option<u64>,
     pub status: Option<i32>,
     pub timing: VerificationTiming,

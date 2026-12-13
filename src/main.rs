@@ -4654,13 +4654,48 @@ enum ExternalCmd {
 }
 
 #[derive(Subcommand)]
+enum AdmissionCmd {
+    /// Safely cancel an owned waiting or running exclusive admission request
+    ///
+    /// Verifies the ownership capability token, owner project, and live process
+    /// identity (PID start ticks and process-group leadership) at the point of
+    /// action. Kills only the owned command process group and keeps the exclusive
+    /// lock held until the last owned descendant exits.
+    Cancel {
+        /// Exclusive resource name
+        name: String,
+        /// Admission request ID to cancel
+        request_id: String,
+        /// Ownership capability token for the request
+        #[arg(long)]
+        token: String,
+        /// Owner project path (defaults to the current repository when inside one)
+        #[arg(long)]
+        project: Option<String>,
+        /// Optional cancellation reason recorded on the admission receipt
+        #[arg(long)]
+        reason: Option<String>,
+        /// Wait until the cancelled holder and all owned descendants exit
+        #[arg(long)]
+        wait: bool,
+        /// Emit arc-gate-admission/1 JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum GatesCmd {
     /// Inspect active holders, queued waiters, and recent receipts for exclusive gate admission
     ///
-    /// Strictly read-only: probes live lock and waiter state without acquiring or mutating
-    /// admission queues. Pass NAME to inspect one named exclusive resource or omit it to list
-    /// every resource in the active exclusive namespace. JSON is `arc-gate-admission/1`.
+    /// Strictly read-only when called without a subcommand: probes live lock and waiter state
+    /// without acquiring or mutating admission queues. Pass NAME to inspect one named exclusive
+    /// resource or omit it to list every resource in the active exclusive namespace. Use
+    /// `arc gates admission cancel` to safely cancel an owned waiting or running request using
+    /// its ownership token. JSON is `arc-gate-admission/1`.
     Admission {
+        #[command(subcommand)]
+        action: Option<AdmissionCmd>,
         /// Optional exclusive resource name (omitted: list all resources)
         name: Option<String>,
         /// Emit arc-gate-admission/1 JSON
@@ -7753,9 +7788,33 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             }
             match cmd {
                 None => commands::gate_report(&ctx, json, since.as_deref(), gate.as_deref()),
-                Some(GatesCmd::Admission { name, json: local }) => {
-                    commands::gate_admission(name.as_deref(), json || local)
-                }
+                Some(GatesCmd::Admission {
+                    action:
+                        Some(AdmissionCmd::Cancel {
+                            name,
+                            request_id,
+                            token,
+                            project,
+                            reason,
+                            wait,
+                            json: local,
+                        }),
+                    ..
+                }) => commands::gate_admission_cancel(
+                    &ctx,
+                    &name,
+                    &request_id,
+                    &token,
+                    project.as_deref(),
+                    reason.as_deref(),
+                    wait,
+                    json || local,
+                ),
+                Some(GatesCmd::Admission {
+                    action: None,
+                    name,
+                    json: local,
+                }) => commands::gate_admission(name.as_deref(), json || local),
                 Some(GatesCmd::Pair {
                     change,
                     gate,

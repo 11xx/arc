@@ -37,6 +37,7 @@ fn every_leaf_command_has_an_io_classification() {
         "gates pair",
         "gates raise",
         "gates suspend",
+        "gates admission cancel",
         "gates resume",
         "verify",
         "done",

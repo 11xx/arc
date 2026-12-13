@@ -954,11 +954,22 @@ fn held_shell(
 }
 
 impl Shell {
+    /// Refuse launch if this shell's exclusive admission lease was cancelled
+    /// before the command process spawned.
+    pub fn check_exclusive_cancelled(&self) -> Result<()> {
+        if let Some(lease) = &self.exclusive {
+            lease.check_cancelled()?;
+        }
+        Ok(())
+    }
+
     /// Spawn the shell as the leader of its own process group.
     pub fn spawn(&mut self) -> std::io::Result<OwnedGroup> {
         let mut group = OwnedGroup::spawn(&mut self.command)?;
         if let Some(lease) = self.exclusive.take() {
-            group.finish_exclusive(lease.into_finish_handle());
+            let holder_pid = group.child().id();
+            let holder_ticks = crate::exclusive::proc_start_ticks(holder_pid);
+            group.finish_exclusive(lease.into_finish_handle(Some(holder_pid), holder_ticks));
         }
         if let Some((read, write)) = self.report.take() {
             drop(write);
@@ -1097,6 +1108,11 @@ pub fn holder_main() -> ! {
     let host_sample = crate::gate_work::HostSample::start();
     let pending_counter = crate::instruction_counter::prepare(&mut command);
     let spawned = command.spawn();
+    if let Ok(child) = &spawned {
+        let pgid = child.id();
+        observation.command_pgid = Some(pgid);
+        observation.command_start_ticks = crate::exclusive::proc_start_ticks(pgid);
+    }
     let counter = if spawned.is_ok() {
         pending_counter.and_then(|pending| pending.receive())
     } else {

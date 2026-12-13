@@ -1,6 +1,7 @@
 use crate::common::*;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
 
 struct Signal(fs::File);
 
@@ -1940,4 +1941,1197 @@ os.unlink(marker)
         .find(|r| r["request_id"] == "adm-stale-owner")
         .expect("stale owner should be finalized in recent");
     assert_eq!(stale_after["state"], "finished", "{stale_after}");
+}
+
+fn shared_spawn_env(repo: &Repo, home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Child {
+    let mut command = Command::new(arc_binary());
+    let fixture = repo.fixture_env(AssertCommand::new("true"), &repo.root);
+    command
+        .current_dir(&repo.root)
+        .args(args)
+        .envs(
+            fixture
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        )
+        .env("ARC_SANDBOX", home)
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in fixture.get_envs() {
+        if value.is_none() {
+            command.env_remove(key);
+        }
+    }
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    command.spawn().unwrap()
+}
+
+fn shared_arc(repo: &Repo, home: &Path) -> AssertCommand {
+    let mut cmd = repo.arc(&repo.root);
+    cmd.env("ARC_SANDBOX", home).env("HOME", home);
+    cmd
+}
+
+fn wait_for_json_file(path: &Path) -> serde_json::Value {
+    let deadline = Instant::now() + HANG_BOUND;
+    loop {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                return value;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for JSON file {}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_pid_file(path: &Path) -> u32 {
+    let deadline = Instant::now() + HANG_BOUND;
+    loop {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for PID file {}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn proc_state(pid: u32) -> Option<char> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(") ")?.1.chars().next()
+}
+
+fn wait_proc_dead(pid: u32) -> bool {
+    let deadline = Instant::now() + HANG_BOUND;
+    loop {
+        if matches!(proc_state(pid), None | Some('Z' | 'X')) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn proc_start_ticks_for_test(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+fn verifications(repo: &Repo, name: &str) -> Vec<serde_json::Value> {
+    let view = json_stdout(repo.arc(&repo.root).args(["show", name, "--json"]));
+    view["verifications"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Claim: equivalent rebind preserves the original `arrival_seq` and queue place
+/// when token, owner, resource, work fingerprint, and role all match; changing
+/// work, owner, or priority/role (or passing a wrong token) is refused in strict
+/// mode and requires fresh admission (new `arrival_seq`) in fresh mode.
+#[test]
+fn rebind_preserves_queue_place_for_equivalent_work_and_refuses_changed_work_owner_or_priority() {
+    let name = lock_name();
+    let holder_repo = Repo::new();
+    let a_repo = Repo::new();
+    let b_repo = Repo::new();
+    let shared_home = holder_repo.home.clone();
+
+    let ready_path = shared_home.join("rebind-ready");
+    let release_path = shared_home.join("rebind-release");
+    let order_log = shared_home.join("rebind-order.log");
+    let mut ready = Signal::new(&ready_path);
+    let mut release = Signal::new(&release_path);
+
+    let script = shared_home.join("rebind-gate.py");
+    fs::write(
+        &script,
+        format!(
+            r#"import sys, time
+tag = sys.argv[1]
+with open({order_log:?}, 'a') as f:
+    f.write(tag + '\n')
+    f.flush()
+if tag == 'holder':
+    with open({ready_path:?}, 'wb', buffering=0) as f: f.write(b'x')
+    with open({release_path:?}, 'rb', buffering=0) as f: f.read(1)
+else:
+    time.sleep(0.03)
+"#
+        ),
+    )
+    .unwrap();
+
+    let extra = format!("exclusive={name:?}\nadmission='30s'\n");
+    declare(
+        &holder_repo,
+        &format!("python3 {} holder", script.display()),
+        &extra,
+    );
+    // Repo A declares two gates sharing the same exclusive lock: `unit` (the work being rebound)
+    // and `alt` (different gate/command/work) plus we also test changing priority via `publication`.
+    a_repo.redeclare_gates(&format!(
+        "[gates.unit]\ncommand = {:?}\n{extra}\n[gates.alt]\ncommand = {:?}\n{extra}",
+        format!("python3 {} a", script.display()),
+        format!("python3 {} a-alt", script.display()),
+    ));
+    declare(&b_repo, &format!("python3 {} b", script.display()), &extra);
+    begin(&holder_repo, "holder");
+    begin(&a_repo, "chg-a");
+    begin(&b_repo, "chg-b");
+
+    let one = holder_repo.spawn_arc_piped(&holder_repo.root, &["verify", "--gate", "unit"]);
+    ready.wait();
+
+    // Waiter A1 arrives at seq 2 and records its private ownership ticket.
+    let tok_a1_path = shared_home.join("tok-a1.json");
+    let mut w_a1 = shared_spawn_env(
+        &a_repo,
+        &shared_home,
+        &["verify", "--gate", "unit"],
+        &[("ARC_ADMISSION_TOKEN_FILE", tok_a1_path.to_str().unwrap())],
+    );
+    let (rx_a1, h_a1) = spawn_stderr_channel(&mut w_a1);
+    recv_line_matching(
+        &rx_a1,
+        |line| line.contains("waiting for exclusive") && line.contains("position 1"),
+        "a1 position 1",
+    );
+    let tok_a1 = wait_for_json_file(&tok_a1_path);
+    assert_eq!(tok_a1["arrival_seq"], 2, "{tok_a1}");
+    let a1_id = tok_a1["request_id"].as_str().unwrap().to_owned();
+    let a1_secret = tok_a1["ownership_token"].as_str().unwrap().to_owned();
+    assert!(a1_secret.starts_with("tok-"), "{tok_a1}");
+
+    // Waiter B arrives at seq 3 behind A1.
+    let mut w_b = shared_spawn(&b_repo, &shared_home, &["verify", "--gate", "unit"]);
+    let (rx_b, h_b) = spawn_stderr_channel(&mut w_b);
+    recv_line_matching(
+        &rx_b,
+        |line| line.contains("waiting for exclusive") && line.contains("position 2"),
+        "b position 2",
+    );
+
+    // Public `arc gates admission --json` MUST NOT expose the raw secret token.
+    let pub_view = json_stdout(shared_arc(&a_repo, &shared_home).args([
+        "gates",
+        "admission",
+        &name,
+        "--json",
+    ]));
+    assert!(
+        !pub_view.to_string().contains(&a1_secret),
+        "public admission view leaked raw ownership_token!"
+    );
+
+    // Negative control 1: wrong token is refused and leaves A1 intact.
+    let bad_tok_path = shared_home.join("bad-tok.json");
+    fs::write(
+        &bad_tok_path,
+        serde_json::json!({
+            "request_id": a1_id,
+            "ownership_token": "tok-00000000000000000000000000000000",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    shared_arc(&a_repo, &shared_home)
+        .env("ARC_ADMISSION_REBIND_FILE", &bad_tok_path)
+        .args(["verify", "--gate", "unit"])
+        .assert()
+        .failure();
+
+    // Negative control 2: different owner (project B) trying to steal A1's place is refused.
+    shared_arc(&b_repo, &shared_home)
+        .env("ARC_ADMISSION_REBIND_FILE", &tok_a1_path)
+        .args(["verify", "--gate", "unit"])
+        .assert()
+        .failure();
+
+    // Negative control 3: different gate / work (`alt` vs `unit`) is refused.
+    shared_arc(&a_repo, &shared_home)
+        .env("ARC_ADMISSION_REBIND_FILE", &tok_a1_path)
+        .args(["verify", "--gate", "alt"])
+        .assert()
+        .failure();
+
+    // Negative control 4: upgraded priority (`publication` = `landing` vs `implementation`) is refused.
+    shared_arc(&a_repo, &shared_home)
+        .env("ARC_ADMISSION_REBIND_FILE", &tok_a1_path)
+        .args(["publication", "--target", "master"])
+        .assert()
+        .failure();
+
+    // Negative control 5: changing gate command (work fingerprint) on the same gate/change/owner
+    // is refused in strict mode, and in `fresh` mode allocates a fresh arrival_seq > 3 instead of
+    // inheriting seq 2.
+    a_repo.redeclare_gates(&format!(
+        "[gates.unit]\ncommand = {:?}\n{extra}\n[gates.alt]\ncommand = {:?}\n{extra}",
+        format!("python3 {} a-changed-work", script.display()),
+        format!("python3 {} a-alt", script.display()),
+    ));
+    let changed_err = shared_arc(&a_repo, &shared_home)
+        .env("ARC_ADMISSION_REBIND_FILE", &tok_a1_path)
+        .args(["verify", "--gate", "unit"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    assert!(
+        String::from_utf8_lossy(&changed_err.stderr).contains("work fingerprint changed"),
+        "{}",
+        String::from_utf8_lossy(&changed_err.stderr)
+    );
+
+    let tok_fresh_path = shared_home.join("tok-fresh.json");
+    let mut w_fresh = shared_spawn_env(
+        &a_repo,
+        &shared_home,
+        &["verify", "--gate", "unit"],
+        &[
+            ("ARC_ADMISSION_REBIND_FILE", tok_a1_path.to_str().unwrap()),
+            ("ARC_ADMISSION_REBIND_MODE", "fresh"),
+            ("ARC_ADMISSION_TOKEN_FILE", tok_fresh_path.to_str().unwrap()),
+        ],
+    );
+    let (rx_fresh, h_fresh) = spawn_stderr_channel(&mut w_fresh);
+    recv_line_matching(
+        &rx_fresh,
+        |line| line.contains("waiting for exclusive") && line.contains("position 3"),
+        "changed work fresh admission placed at position 3 behind B",
+    );
+    let tok_fresh = wait_for_json_file(&tok_fresh_path);
+    assert!(
+        tok_fresh["arrival_seq"].as_u64().unwrap() > 3,
+        "changed work stole old arrival_seq: {tok_fresh}"
+    );
+    // Cancel the extra fresh-admission waiter cleanly so the main queue stays clean.
+    shared_arc(&a_repo, &shared_home)
+        .args([
+            "gates",
+            "admission",
+            "cancel",
+            &name,
+            tok_fresh["request_id"].as_str().unwrap(),
+            "--token",
+            tok_fresh["ownership_token"].as_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let fresh_out = w_fresh.wait_with_output().unwrap();
+    let _ = h_fresh.join().unwrap();
+    assert!(!fresh_out.status.success());
+
+    // Restore original equivalent gate command on repo A, then rebind A1 -> A2!
+    a_repo.redeclare_gates(&format!(
+        "[gates.unit]\ncommand = {:?}\n{extra}\n[gates.alt]\ncommand = {:?}\n{extra}",
+        format!("python3 {} a", script.display()),
+        format!("python3 {} a-alt", script.display()),
+    ));
+    let tok_a2_path = shared_home.join("tok-a2.json");
+    let mut w_a2 = shared_spawn_env(
+        &a_repo,
+        &shared_home,
+        &["verify", "--gate", "unit"],
+        &[
+            ("ARC_ADMISSION_REBIND_FILE", tok_a1_path.to_str().unwrap()),
+            ("ARC_ADMISSION_TOKEN_FILE", tok_a2_path.to_str().unwrap()),
+        ],
+    );
+    let (rx_a2, h_a2) = spawn_stderr_channel(&mut w_a2);
+    recv_line_matching(
+        &rx_a2,
+        |line| line.contains("waiting for exclusive") && line.contains("position 1"),
+        "rebound a2 keeps position 1 ahead of b",
+    );
+    let tok_a2 = wait_for_json_file(&tok_a2_path);
+    assert_eq!(
+        tok_a2["arrival_seq"], 2,
+        "equivalent rebind must preserve arrival_seq=2: {tok_a2}"
+    );
+    assert_ne!(tok_a2["request_id"], tok_a1["request_id"]);
+    assert_ne!(tok_a2["ownership_token"], tok_a1["ownership_token"]);
+
+    // Superseded waiter A1 wakes via inotify and exits non-zero without running or recording a pass.
+    let a1_out = w_a1.wait_with_output().unwrap();
+    let s_a1 = h_a1.join().unwrap();
+    assert!(
+        !a1_out.status.success(),
+        "superseded A1 must not succeed: {s_a1}"
+    );
+    assert!(s_a1.contains("cancelled (rebound)"), "{s_a1}");
+
+    let mid = json_stdout(shared_arc(&a_repo, &shared_home).args([
+        "gates",
+        "admission",
+        &name,
+        "--json",
+    ]));
+    let waiters = mid["locks"][0]["waiters"].as_array().unwrap();
+    assert_eq!(waiters.len(), 2, "{mid}");
+    assert_eq!(waiters[0]["request_id"], tok_a2["request_id"], "{mid}");
+    assert_eq!(waiters[0]["arrival_seq"], 2, "{mid}");
+    assert_eq!(waiters[0]["rebound_from"], a1_id, "{mid}");
+    assert_eq!(waiters[0]["position"], 1, "{mid}");
+    assert_eq!(waiters[1]["arrival_seq"], 3, "{mid}");
+    assert_eq!(waiters[1]["position"], 2, "{mid}");
+
+    // Release holder and prove A2 runs BEFORE B!
+    release.send();
+    assert!(one.wait_with_output().unwrap().status.success());
+    let a2_out = w_a2.wait_with_output().unwrap();
+    let b_out = w_b.wait_with_output().unwrap();
+    let s_a2 = h_a2.join().unwrap();
+    let s_b = h_b.join().unwrap();
+    assert!(a2_out.status.success(), "{s_a2}");
+    assert!(b_out.status.success(), "{s_b}");
+
+    let order: Vec<String> = fs::read_to_string(&order_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        order,
+        vec!["holder", "a", "b"],
+        "equivalent rebind must preserve queue place ahead of later waiter B"
+    );
+}
+
+/// Claim: cancelling an owned request during admission wait or right before
+/// command launch transitions the receipt to `cancelled`, releases the waiter or
+/// exclusive lock, advances queued waiters cleanly, never launches the command,
+/// and never records a green verification receipt.
+#[test]
+fn cancel_before_launch_and_during_admission_wait_never_starts_command_or_records_pass() {
+    // Part 1: Cancel during admission wait.
+    let name = lock_name();
+    let holder_repo = Repo::new();
+    let w1_repo = Repo::new();
+    let w2_repo = Repo::new();
+    let shared_home = holder_repo.home.clone();
+    let ready_path = shared_home.join("wait-ready");
+    let release_path = shared_home.join("wait-release");
+    let w1_ran = shared_home.join("w1-should-not-run");
+    let mut ready = Signal::new(&ready_path);
+    let mut release = Signal::new(&release_path);
+
+    let script = shared_home.join("hold.py");
+    fs::write(
+        &script,
+        format!(
+            r#"with open({ready_path:?}, 'wb', buffering=0) as f: f.write(b'x')
+with open({release_path:?}, 'rb', buffering=0) as f: f.read(1)
+"#
+        ),
+    )
+    .unwrap();
+    let extra = format!("exclusive={name:?}\nadmission='30s'\n");
+    declare(
+        &holder_repo,
+        &format!("python3 {}", script.display()),
+        &extra,
+    );
+    declare(&w1_repo, &format!("touch {}", w1_ran.display()), &extra);
+    declare(&w2_repo, "true", &extra);
+    begin(&holder_repo, "holder");
+    begin(&w1_repo, "w1");
+    begin(&w2_repo, "w2");
+
+    let one = holder_repo.spawn_arc_piped(&holder_repo.root, &["verify", "--gate", "unit"]);
+    ready.wait();
+
+    let tok_w1_path = shared_home.join("tok-w1.json");
+    let mut w1 = shared_spawn_env(
+        &w1_repo,
+        &shared_home,
+        &["verify", "--gate", "unit"],
+        &[("ARC_ADMISSION_TOKEN_FILE", tok_w1_path.to_str().unwrap())],
+    );
+    let (rx1, h1) = spawn_stderr_channel(&mut w1);
+    recv_line_matching(
+        &rx1,
+        |line| line.contains("waiting for exclusive") && line.contains("position 1"),
+        "w1 enters queue at position 1",
+    );
+    let tok_w1 = wait_for_json_file(&tok_w1_path);
+
+    let mut w2 = shared_spawn(&w2_repo, &shared_home, &["verify", "--gate", "unit"]);
+    let (rx2, h2) = spawn_stderr_channel(&mut w2);
+    recv_line_matching(
+        &rx2,
+        |line| line.contains("waiting for exclusive") && line.contains("position 2"),
+        "w2 enters queue at position 2",
+    );
+
+    let cancel_json = json_stdout(shared_arc(&w1_repo, &shared_home).args([
+        "gates",
+        "admission",
+        "cancel",
+        &name,
+        tok_w1["request_id"].as_str().unwrap(),
+        "--token",
+        tok_w1["ownership_token"].as_str().unwrap(),
+        "--reason",
+        "superseded-head",
+        "--json",
+    ]));
+    assert_eq!(
+        cancel_json["schema"], "arc-gate-admission/1",
+        "{cancel_json}"
+    );
+    assert_eq!(cancel_json["outcome"], "cancelled", "{cancel_json}");
+    assert_eq!(cancel_json["state"], "cancelled", "{cancel_json}");
+
+    // W1 exits non-zero, never launches its command, and records ZERO pass receipts.
+    let w1_out = w1.wait_with_output().unwrap();
+    let s1 = h1.join().unwrap();
+    assert!(!w1_out.status.success(), "cancelled waiter succeeded: {s1}");
+    assert!(!w1_ran.exists(), "cancelled waiter launched its command!");
+    assert!(
+        verifications(&w1_repo, "w1").is_empty(),
+        "cancelled waiter recorded verification evidence: {:?}",
+        verifications(&w1_repo, "w1")
+    );
+
+    // W2 promotes immediately to position 1 while holder still holds.
+    recv_line_matching(
+        &rx2,
+        |line| line.contains("position 1, deadline "),
+        "w2 promoted to position 1 after w1 cancel",
+    );
+
+    release.send();
+    assert!(one.wait_with_output().unwrap().status.success());
+    let w2_out = w2.wait_with_output().unwrap();
+    let s2 = h2.join().unwrap();
+    assert!(w2_out.status.success(), "{s2}");
+
+    // Part 2: Cancel before launch (after admission, right before command spawn).
+    #[cfg(debug_assertions)]
+    {
+        let name2 = lock_name();
+        let pre_repo = Repo::new();
+        let pre_ran = pre_repo.home.join("pre-launch-should-not-run");
+        declare(
+            &pre_repo,
+            &format!("touch {}", pre_ran.display()),
+            &format!("exclusive={name2:?}\nadmission='30s'\n"),
+        );
+        begin(&pre_repo, "pre-launch");
+        let tok_pre_path = pre_repo.home.join("tok-pre.json");
+        let mut pre = spawn_arc_at_rendezvous(
+            &pre_repo,
+            &pre_repo.root,
+            &["verify", "--gate", "unit"],
+            "gate-before-launch",
+            &[("ARC_ADMISSION_TOKEN_FILE", tok_pre_path.to_str().unwrap())],
+        );
+        let tok_pre = wait_for_json_file(&tok_pre_path);
+        let cancel_pre = json_stdout(pre_repo.arc(&pre_repo.root).args([
+            "gates",
+            "admission",
+            "cancel",
+            &name2,
+            tok_pre["request_id"].as_str().unwrap(),
+            "--token",
+            tok_pre["ownership_token"].as_str().unwrap(),
+            "--reason",
+            "cancelled-before-launch",
+            "--json",
+        ]));
+        assert_eq!(cancel_pre["outcome"], "cancelling", "{cancel_pre}");
+        release_lock_wait(&mut pre);
+        let pre_out = pre.wait_with_output().unwrap();
+        assert!(
+            !pre_out.status.success(),
+            "cancel before launch must fail: {}",
+            String::from_utf8_lossy(&pre_out.stderr)
+        );
+        assert!(
+            !pre_ran.exists(),
+            "command was spawned despite cancellation before launch!"
+        );
+        assert!(
+            verifications(&pre_repo, "pre-launch").is_empty(),
+            "cancel before launch recorded verification evidence"
+        );
+        let after = json_stdout(pre_repo.arc(&pre_repo.root).args([
+            "gates",
+            "admission",
+            &name2,
+            "--json",
+        ]));
+        assert_eq!(after["locks"][0]["held"], false, "{after}");
+        assert_eq!(
+            after["locks"][0]["recent"][0]["state"], "cancelled",
+            "{after}"
+        );
+        // Lock is cleanly available to a subsequent run.
+        pre_repo
+            .arc(&pre_repo.root)
+            .args(["verify", "--gate", "unit"])
+            .assert()
+            .success();
+        assert!(pre_ran.exists());
+    }
+}
+
+/// Claim: cancelling an actively running exclusive command kills ONLY its
+/// verified owned process group while retaining the exclusive lock until the
+/// last detached descendant exits, waking another project sharing the lock only
+/// after that descendant exits, and never recording a green pass.
+#[test]
+fn cancel_after_spawn_kills_owned_group_and_keeps_lock_until_detached_descendant_exits() {
+    let name = lock_name();
+    let proj_a = Repo::new();
+    let proj_b = Repo::new();
+    let shared_home = proj_a.home.clone();
+
+    let desc_ready_path = shared_home.join("desc-ready");
+    let desc_release_path = shared_home.join("desc-release");
+    let cmd_release_path = shared_home.join("cmd-release");
+    let cmd_pid_path = shared_home.join("cmd.pid");
+    let desc_pid_path = shared_home.join("desc.pid");
+    let mut desc_ready = Signal::new(&desc_ready_path);
+    let mut desc_release = Signal::new(&desc_release_path);
+    let _cmd_release = Signal::new(&cmd_release_path);
+
+    let script = shared_home.join("detached-runner.py");
+    fs::write(
+        &script,
+        format!(
+            r#"import os
+if os.fork() == 0:
+    os.setsid()
+    with open({desc_pid_path:?}, 'w') as f:
+        f.write(str(os.getpid()))
+    os.closerange(0, 65536)
+    with open({desc_ready_path:?}, 'wb', buffering=0) as f:
+        f.write(b'x')
+    with open({desc_release_path:?}, 'rb', buffering=0) as f:
+        f.read(1)
+    os._exit(0)
+with open({cmd_pid_path:?}, 'w') as f:
+    f.write(str(os.getpid()))
+with open({cmd_release_path:?}, 'rb', buffering=0) as f:
+    f.read(1)
+"#
+        ),
+    )
+    .unwrap();
+
+    declare(
+        &proj_a,
+        &format!("python3 {}", script.display()),
+        &format!("exclusive={name:?}\nadmission='30s'\n"),
+    );
+    declare(
+        &proj_b,
+        "true",
+        &format!("exclusive={name:?}\nadmission='200ms'\n"),
+    );
+    begin(&proj_a, "proj-a");
+    begin(&proj_b, "proj-b");
+
+    let tok_a_path = shared_home.join("tok-a.json");
+    let a_child = shared_spawn_env(
+        &proj_a,
+        &shared_home,
+        &["verify", "--gate", "unit"],
+        &[("ARC_ADMISSION_TOKEN_FILE", tok_a_path.to_str().unwrap())],
+    );
+    desc_ready.wait();
+    let cmd_pid = wait_for_pid_file(&cmd_pid_path);
+    let desc_pid = wait_for_pid_file(&desc_pid_path);
+    let tok_a = wait_for_json_file(&tok_a_path);
+    let a_req_id = tok_a["request_id"].as_str().unwrap().to_owned();
+    let a_token = tok_a["ownership_token"].as_str().unwrap().to_owned();
+
+    // Wait briefly until the parent has recorded `command_pgid` onto the durable receipt.
+    let deadline = Instant::now() + HANG_BOUND;
+    loop {
+        let view = json_stdout(shared_arc(&proj_a, &shared_home).args([
+            "gates",
+            "admission",
+            &name,
+            "--json",
+        ]));
+        if view["locks"][0]["holder"]["holder_process"]["command_pgid"]
+            .as_u64()
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "command_pgid never recorded: {view}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Cross-project refusal: Project B cannot cancel Project A's lock even with wrong or real token!
+    shared_arc(&proj_b, &shared_home)
+        .args([
+            "gates",
+            "admission",
+            "cancel",
+            &name,
+            &a_req_id,
+            "--token",
+            "tok-wrong",
+        ])
+        .assert()
+        .failure();
+    shared_arc(&proj_b, &shared_home)
+        .args([
+            "gates",
+            "admission",
+            "cancel",
+            &name,
+            &a_req_id,
+            "--token",
+            &a_token,
+        ])
+        .assert()
+        .failure();
+
+    // Project A cancels its own running request with its real token.
+    let cancel_out = json_stdout(shared_arc(&proj_a, &shared_home).args([
+        "gates",
+        "admission",
+        "cancel",
+        &name,
+        &a_req_id,
+        "--token",
+        &a_token,
+        "--reason",
+        "superseded-run",
+        "--json",
+    ]));
+    assert_eq!(cancel_out["outcome"], "cancelling", "{cancel_out}");
+    assert_eq!(cancel_out["held"], true, "{cancel_out}");
+    assert!(
+        cancel_out["signalled_pgid"].as_u64().is_some(),
+        "cancel must signal the verified command process group: {cancel_out}"
+    );
+
+    // Command leader is killed, while the detached descendant stays alive and keeps the lock held!
+    assert!(wait_proc_dead(cmd_pid), "command leader was not killed");
+    assert!(
+        !matches!(proc_state(desc_pid), None | Some('Z' | 'X')),
+        "detached descendant should still be alive"
+    );
+
+    // Project A's `arc verify` exits non-zero and records NO green verification receipt.
+    let a_out = a_child.wait_with_output().unwrap();
+    assert!(
+        !a_out.status.success(),
+        "cancelled run must exit non-zero: {}",
+        String::from_utf8_lossy(&a_out.stderr)
+    );
+    assert!(
+        verifications(&proj_a, "proj-a").is_empty(),
+        "cancelled run recorded verification evidence: {:?}",
+        verifications(&proj_a, "proj-a")
+    );
+
+    // While detached descendant lives, lock stays HELD and Project B (200ms admission) CANNOT enter.
+    let mid = json_stdout(shared_arc(&proj_a, &shared_home).args([
+        "gates",
+        "admission",
+        &name,
+        "--json",
+    ]));
+    assert_eq!(mid["locks"][0]["held"], true, "{mid}");
+    assert_eq!(mid["locks"][0]["holder"]["request_id"], a_req_id, "{mid}");
+    assert_eq!(mid["locks"][0]["holder"]["cancel_requested"], true, "{mid}");
+
+    shared_arc(&proj_b, &shared_home)
+        .args(["verify", "--gate", "unit"])
+        .assert()
+        .code(1);
+    assert_eq!(evidence(&proj_b, "proj-b")["result"], "not-admitted");
+
+    // Now start Project B with a generous admission window so it queues behind the draining descendant.
+    declare(
+        &proj_b,
+        "true",
+        &format!("exclusive={name:?}\nadmission='30s'\n"),
+    );
+    let mut b_waiter = shared_spawn(&proj_b, &shared_home, &["verify", "--gate", "unit"]);
+    let (rx_b, h_b) = spawn_stderr_channel(&mut b_waiter);
+    recv_line_matching(
+        &rx_b,
+        |line| line.contains("waiting for exclusive") && line.contains("position 1"),
+        "project B waiting while detached descendant holds lock",
+    );
+
+    // Release the detached descendant -> holder exits -> lock releases -> Project B wakes and passes!
+    desc_release.send();
+    assert!(wait_proc_dead(desc_pid), "detached descendant did not exit");
+    let b_out = b_waiter.wait_with_output().unwrap();
+    let s_b = h_b.join().unwrap();
+    assert!(
+        b_out.status.success(),
+        "project B failed after drain: {s_b}"
+    );
+    assert_eq!(evidence(&proj_b, "proj-b")["result"], "pass");
+
+    let final_view = json_stdout(shared_arc(&proj_a, &shared_home).args([
+        "gates",
+        "admission",
+        &name,
+        "--json",
+    ]));
+    assert_eq!(final_view["locks"][0]["held"], false, "{final_view}");
+    let a_final = final_view["locks"][0]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["request_id"] == a_req_id)
+        .expect("cancelled holder must appear in recent receipts");
+    assert_eq!(
+        a_final["state"], "cancelled",
+        "cancelled holder must finalize as cancelled, not finished: {a_final}"
+    );
+    assert_eq!(a_final["reason"], "superseded-run", "{a_final}");
+}
+
+/// Claim: wrong tokens, public token hashes, double cancellation against a live
+/// successor, recycled PIDs, and lost callers (both waiting and running with
+/// detached descendants) never reclaim live work, signal unrelated processes,
+/// unlock another owner's resource, or wedge the queue.
+#[test]
+fn cancel_security_wrong_token_double_cancel_recycled_pid_and_lost_caller() {
+    // Part 1: Wrong token, public hash, and double cancellation while successor holds lock.
+    let name = lock_name();
+    let r1 = Repo::new();
+    let r2 = Repo::new();
+    let shared_home = r1.home.clone();
+    let r1_ready_path = shared_home.join("sec-r1-ready");
+    let r2_ready_path = shared_home.join("sec-r2-ready");
+    let r2_release_path = shared_home.join("sec-r2-release");
+    let r1_block_path = shared_home.join("sec-r1-block");
+    let mut r1_ready = Signal::new(&r1_ready_path);
+    let mut r2_ready = Signal::new(&r2_ready_path);
+    let mut r2_release = Signal::new(&r2_release_path);
+    let _r1_block = Signal::new(&r1_block_path);
+
+    let script = shared_home.join("sec.py");
+    fs::write(
+        &script,
+        format!(
+            r#"import sys
+tag = sys.argv[1]
+if tag == 'r1':
+    with open({r1_ready_path:?}, 'wb', buffering=0) as f: f.write(b'x')
+    with open({r1_block_path:?}, 'rb', buffering=0) as f: f.read(1)
+else:
+    with open({r2_ready_path:?}, 'wb', buffering=0) as f: f.write(b'x')
+    with open({r2_release_path:?}, 'rb', buffering=0) as f: f.read(1)
+"#
+        ),
+    )
+    .unwrap();
+    let extra = format!("exclusive={name:?}\nadmission='30s'\n");
+    declare(&r1, &format!("python3 {} r1", script.display()), &extra);
+    declare(&r2, &format!("python3 {} r2", script.display()), &extra);
+    begin(&r1, "r1");
+    begin(&r2, "r2");
+
+    let tok_r1_path = shared_home.join("tok-r1.json");
+    let c1 = shared_spawn_env(
+        &r1,
+        &shared_home,
+        &["verify", "--gate", "unit"],
+        &[("ARC_ADMISSION_TOKEN_FILE", tok_r1_path.to_str().unwrap())],
+    );
+    r1_ready.wait();
+    let tok_r1 = wait_for_json_file(&tok_r1_path);
+    let r1_id = tok_r1["request_id"].as_str().unwrap().to_owned();
+    let r1_tok = tok_r1["ownership_token"].as_str().unwrap().to_owned();
+
+    // Read public token hash from `arc gates admission --json`.
+    let view =
+        json_stdout(shared_arc(&r1, &shared_home).args(["gates", "admission", &name, "--json"]));
+    let r1_hash = view["locks"][0]["holder"]["ownership_token_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Both bogus token and public hash are refused, leaving r1 running untouched.
+    for bad in ["tok-bogus", r1_hash.as_str()] {
+        shared_arc(&r1, &shared_home)
+            .args([
+                "gates",
+                "admission",
+                "cancel",
+                &name,
+                &r1_id,
+                "--token",
+                bad,
+            ])
+            .assert()
+            .failure();
+    }
+
+    // Queue r2 behind r1.
+    let mut c2 = shared_spawn(&r2, &shared_home, &["verify", "--gate", "unit"]);
+    let (rx2, h2) = spawn_stderr_channel(&mut c2);
+    recv_line_matching(
+        &rx2,
+        |line| line.contains("waiting for exclusive") && line.contains("position 1"),
+        "r2 queued behind r1",
+    );
+
+    // Cancel r1 with --wait so r1 drains cleanly and r2 acquires the lock.
+    let first_cancel = json_stdout(shared_arc(&r1, &shared_home).args([
+        "gates",
+        "admission",
+        "cancel",
+        &name,
+        &r1_id,
+        "--token",
+        &r1_tok,
+        "--wait",
+        "--json",
+    ]));
+    assert_eq!(first_cancel["outcome"], "cancelled", "{first_cancel}");
+    assert!(!c1.wait_with_output().unwrap().status.success());
+
+    // Wait for successor r2 to actively hold the exclusive lock.
+    r2_ready.wait();
+
+    // Double cancellation on r1 while r2 holds the lock is idempotent and leaves r2 untouched!
+    let second_cancel = json_stdout(shared_arc(&r1, &shared_home).args([
+        "gates",
+        "admission",
+        "cancel",
+        &name,
+        &r1_id,
+        "--token",
+        &r1_tok,
+        "--json",
+    ]));
+    assert_eq!(
+        second_cancel["outcome"], "already-cancelled",
+        "{second_cancel}"
+    );
+    assert_eq!(second_cancel["held"], true, "{second_cancel}");
+    assert!(second_cancel["signalled_pgid"].is_null(), "{second_cancel}");
+
+    let during_r2 =
+        json_stdout(shared_arc(&r2, &shared_home).args(["gates", "admission", &name, "--json"]));
+    assert_eq!(during_r2["locks"][0]["held"], true, "{during_r2}");
+    assert_ne!(during_r2["locks"][0]["holder"]["request_id"], r1_id);
+    assert!(during_r2["locks"][0]["holder"]["cancel_requested"].is_null());
+
+    r2_release.send();
+    let c2_out = c2.wait_with_output().unwrap();
+    let s2 = h2.join().unwrap();
+    assert!(
+        c2_out.status.success(),
+        "double cancel harmed successor r2: {s2}"
+    );
+
+    // Part 2: Recycled PID refused via CLI without killing unrelated canary process.
+    let name_rec = lock_name();
+    let rec_repo = Repo::new();
+    let key_rec = hex::encode(Sha256::digest(name_rec.as_bytes()));
+    let state_rec = rec_repo
+        .home
+        .join(format!(".local/ai/arc/exclusive/{key_rec}.d"));
+    fs::create_dir_all(state_rec.join("receipts")).unwrap();
+    fs::create_dir_all(state_rec.join("waiters")).unwrap();
+    fs::create_dir_all(state_rec.join("cancels")).unwrap();
+    fs::write(state_rec.join("name"), name_rec.as_bytes()).unwrap();
+    let lock_rec = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path(&rec_repo, &name_rec))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock_rec.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+
+    let mut canary = Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let canary_pid = canary.id();
+    let canary_ticks = proc_start_ticks_for_test(canary_pid).unwrap();
+    let rec_tok = "tok-recycled-pid-cli-test-secret";
+    let rec_tok_hash = hex::encode(Sha256::digest(rec_tok.as_bytes()));
+    let primary = fs::canonicalize(&rec_repo.root)
+        .unwrap()
+        .display()
+        .to_string();
+    fs::write(
+        lock_path(&rec_repo, &name_rec),
+        serde_json::json!({
+            "request_id": "adm-recycled-cli",
+            "name": name_rec,
+            "role": "implementation",
+            "pid": std::process::id(),
+            "pid_start_ticks": proc_start_ticks_for_test(std::process::id()),
+            "project": primary,
+            "change": "rec",
+            "gate": "unit",
+            "started_ns": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        state_rec.join("receipts/adm-recycled-cli.json"),
+        serde_json::json!({
+            "schema": "arc-exclusive-admission/1",
+            "request_id": "adm-recycled-cli",
+            "name": name_rec,
+            "role": "implementation",
+            "arrival_seq": 1,
+            "arrival_ns": 1,
+            "arrived_at": "2026-01-01T00:00:00.000Z",
+            "owner": {
+                "pid": std::process::id(),
+                "pid_start_ticks": proc_start_ticks_for_test(std::process::id()),
+                "project": primary,
+                "change": "rec",
+                "gate": "unit"
+            },
+            "state": "admitted",
+            "position": 0,
+            "admission_ms": 5000,
+            "deadline_at": "2026-01-01T00:00:05.000Z",
+            "waited_ms": 0,
+            "admitted_at": "2026-01-01T00:00:00.000Z",
+            "ownership_token_hash": rec_tok_hash,
+            "holder_process": {
+                "holder_pid": std::process::id(),
+                "holder_start_ticks": proc_start_ticks_for_test(std::process::id()),
+                "command_pgid": canary_pid,
+                "command_start_ticks": canary_ticks.wrapping_add(1)
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let rec_err = rec_repo
+        .arc(&rec_repo.root)
+        .args([
+            "gates",
+            "admission",
+            "cancel",
+            &name_rec,
+            "adm-recycled-cli",
+            "--token",
+            rec_tok,
+        ])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    assert!(
+        String::from_utf8_lossy(&rec_err.stderr).contains("start ticks mismatch"),
+        "{}",
+        String::from_utf8_lossy(&rec_err.stderr)
+    );
+    assert!(
+        canary.try_wait().unwrap().is_none(),
+        "recycled PID cancellation killed unrelated canary!"
+    );
+    let _ = canary.kill();
+    let _ = canary.wait();
+    drop(lock_rec);
+
+    // Part 3: Lost caller (running with detached descendant + lost waiter).
+    let name_lost = lock_name();
+    let lost_a = Repo::new();
+    let lost_b = Repo::new();
+    let lost_home = lost_a.home.clone();
+    let ld_ready_path = lost_home.join("ld-ready");
+    let ld_release_path = lost_home.join("ld-release");
+    let ld_block_path = lost_home.join("ld-block");
+    let mut ld_ready = Signal::new(&ld_ready_path);
+    let mut ld_release = Signal::new(&ld_release_path);
+    let _ld_block = Signal::new(&ld_block_path);
+
+    let ld_script = lost_home.join("lost-desc.py");
+    fs::write(
+        &ld_script,
+        format!(
+            r#"import os
+if os.fork() == 0:
+    os.setsid()
+    os.closerange(0, 65536)
+    with open({ld_ready_path:?}, 'wb', buffering=0) as f: f.write(b'x')
+    with open({ld_release_path:?}, 'rb', buffering=0) as f: f.read(1)
+    os._exit(0)
+with open({ld_block_path:?}, 'rb', buffering=0) as f: f.read(1)
+"#
+        ),
+    )
+    .unwrap();
+    let extra_lost = format!("exclusive={name_lost:?}\nadmission='30s'\n");
+    declare(
+        &lost_a,
+        &format!("python3 {}", ld_script.display()),
+        &extra_lost,
+    );
+    declare(&lost_b, "true", &extra_lost);
+    begin(&lost_a, "lost-a");
+    begin(&lost_b, "lost-b");
+
+    let tok_lost_path = lost_home.join("tok-lost.json");
+    let mut lost_child = shared_spawn_env(
+        &lost_a,
+        &lost_home,
+        &["verify", "--gate", "unit"],
+        &[("ARC_ADMISSION_TOKEN_FILE", tok_lost_path.to_str().unwrap())],
+    );
+    ld_ready.wait();
+    let tok_lost = wait_for_json_file(&tok_lost_path);
+    let lost_id = tok_lost["request_id"].as_str().unwrap().to_owned();
+    let lost_tok = tok_lost["ownership_token"].as_str().unwrap().to_owned();
+
+    // Kill the original requester `arc verify` process (lost caller!) while detached descendant lives.
+    lost_child.kill().unwrap();
+    lost_child.wait().unwrap();
+
+    // Queue Project B behind the surviving detached descendant.
+    let mut lost_b_waiter = shared_spawn(&lost_b, &lost_home, &["verify", "--gate", "unit"]);
+    let (rx_lb, h_lb) = spawn_stderr_channel(&mut lost_b_waiter);
+    recv_line_matching(
+        &rx_lb,
+        |line| line.contains("waiting for exclusive") && line.contains("position 1"),
+        "lost-b queued while lost-a detached descendant holds lock",
+    );
+
+    // Calling cancel after caller died must NOT unlock live detached descendant prematurely!
+    let lost_cancel = json_stdout(shared_arc(&lost_a, &lost_home).args([
+        "gates",
+        "admission",
+        "cancel",
+        &name_lost,
+        &lost_id,
+        "--token",
+        &lost_tok,
+        "--json",
+    ]));
+    assert_eq!(lost_cancel["outcome"], "cancelling", "{lost_cancel}");
+    assert_eq!(lost_cancel["held"], true, "{lost_cancel}");
+
+    // Release detached descendant -> lock releases cleanly -> Project B succeeds!
+    ld_release.send();
+    let lb_out = lost_b_waiter.wait_with_output().unwrap();
+    let s_lb = h_lb.join().unwrap();
+    assert!(lb_out.status.success(), "lost caller wedged queue: {s_lb}");
+
+    let lost_after = json_stdout(shared_arc(&lost_a, &lost_home).args([
+        "gates",
+        "admission",
+        &name_lost,
+        "--json",
+    ]));
+    assert_eq!(lost_after["locks"][0]["held"], false, "{lost_after}");
+    let lost_rec = lost_after["locks"][0]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["request_id"] == lost_id)
+        .unwrap();
+    assert_eq!(lost_rec["state"], "cancelled", "{lost_rec}");
+}
+
+/// Claim: even if a running gate command catches signals or exits 0 right as
+/// cancellation is recorded, `arc verify` must abort and never record a green
+/// pass verification receipt.
+#[test]
+fn cancelled_run_never_records_green_receipt_even_if_command_exits_zero() {
+    let name = lock_name();
+    let repo = Repo::new();
+    let ready_path = repo.home.join("trap-ready");
+    let release_path = repo.home.join("trap-release");
+    let mut ready = Signal::new(&ready_path);
+    let mut release = Signal::new(&release_path);
+
+    let script = repo.home.join("exit-zero.py");
+    fs::write(
+        &script,
+        format!(
+            r#"import signal
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open({ready_path:?}, 'wb', buffering=0) as f: f.write(b'x')
+with open({release_path:?}, 'rb', buffering=0) as f: f.read(1)
+"#
+        ),
+    )
+    .unwrap();
+    declare(
+        &repo,
+        &format!("python3 {}", script.display()),
+        &format!("exclusive={name:?}\nadmission='30s'\n"),
+    );
+    begin(&repo, "no-green");
+
+    let tok_path = repo.home.join("tok-no-green.json");
+    let child = shared_spawn_env(
+        &repo,
+        &repo.home,
+        &["verify", "--gate", "unit"],
+        &[("ARC_ADMISSION_TOKEN_FILE", tok_path.to_str().unwrap())],
+    );
+    ready.wait();
+    let tok = wait_for_json_file(&tok_path);
+
+    let cancel = json_stdout(repo.arc(&repo.root).args([
+        "gates",
+        "admission",
+        "cancel",
+        &name,
+        tok["request_id"].as_str().unwrap(),
+        "--token",
+        tok["ownership_token"].as_str().unwrap(),
+        "--json",
+    ]));
+    assert!(
+        matches!(cancel["outcome"].as_str(), Some("cancelling" | "cancelled")),
+        "{cancel}"
+    );
+    // Even if release arrives concurrently, the cancelled run must NEVER record a green pass.
+    let _ = release.0.write_all(b"x");
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "cancelled command must never exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded = verifications(&repo, "no-green");
+    assert!(
+        recorded.iter().all(|v| v["result"] != "pass"),
+        "cancelled run recorded a green pass receipt: {recorded:?}"
+    );
 }

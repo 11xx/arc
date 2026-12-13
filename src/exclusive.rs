@@ -17,7 +17,32 @@ use std::time::{Duration, Instant};
 pub const WAITER: &str = "--arc-exclusive-wait";
 pub const RECEIPT_SCHEMA: &str = "arc-exclusive-admission/1";
 pub const MAX_PRIORITY_BYPASSES: u32 = 2;
+pub const ENV_TOKEN_FILE: &str = "ARC_ADMISSION_TOKEN_FILE";
+pub const ENV_REBIND_FILE: &str = "ARC_ADMISSION_REBIND_FILE";
+pub const ENV_REBIND_MODE: &str = "ARC_ADMISSION_REBIND_MODE";
 const RECENT_RECEIPT_LIMIT: usize = 64;
+
+/// An exclusive admission request was explicitly cancelled or superseded before
+/// completion. Callers must treat this as an aborted run and never record a
+/// passing verification receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cancelled {
+    pub name: String,
+    pub request_id: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "exclusive admission {:?} (request {}) was cancelled ({}); no passing result was recorded",
+            self.name, self.request_id, self.reason
+        )
+    }
+}
+
+impl std::error::Error for Cancelled {}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -82,6 +107,18 @@ pub struct OwnerIdentity {
     pub gate: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderProcess {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_start_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_pgid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_start_ticks: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Receipt {
     pub schema: String,
@@ -118,6 +155,94 @@ pub struct Receipt {
     pub priority_bypass: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anti_starvation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership_token_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_process: Option<HolderProcess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_requested: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebound_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebound_to: Option<String>,
+}
+
+/// Private capability written only to the owning caller (never stored in public
+/// admission receipts or queue views).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnershipTicket {
+    pub schema: String,
+    pub request_id: String,
+    pub name: String,
+    pub ownership_token: String,
+    pub work_key: String,
+    pub role: Role,
+    pub arrival_seq: u64,
+    pub owner: OwnerIdentity,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RebindMode {
+    /// Refuse rebind unless owner, resource, work fingerprint, role, and token all match.
+    #[default]
+    RequireEquivalent,
+    /// Preserve place when equivalent; if work or priority changed (with valid token and owner),
+    /// require fresh admission with a new arrival sequence instead of inheriting the old place.
+    FreshOnChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebindToken {
+    pub request_id: String,
+    pub ownership_token: String,
+    #[serde(default)]
+    pub mode: RebindMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CancelOutcome {
+    Cancelled,
+    Cancelling,
+    AlreadyCancelled,
+    AlreadyCancelling,
+}
+
+impl CancelOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Cancelling => "cancelling",
+            Self::AlreadyCancelled => "already-cancelled",
+            Self::AlreadyCancelling => "already-cancelling",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CancelOptions {
+    pub project: Option<String>,
+    pub reason: Option<String>,
+    pub wait: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelReport {
+    pub name: String,
+    pub request_id: String,
+    pub outcome: CancelOutcome,
+    pub state: State,
+    pub held: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signalled_pgid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub receipt: Receipt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +274,9 @@ pub struct Request {
     pub name: String,
     pub admission: Duration,
     pub role: Role,
+    pub work_key: Option<String>,
+    pub rebind: Option<RebindToken>,
+    pub token_file: Option<PathBuf>,
 }
 
 impl Request {
@@ -157,6 +285,9 @@ impl Request {
             name: name.clone(),
             admission: gate.admission.unwrap_or(Duration::from_secs(60)),
             role: Role::Implementation,
+            work_key: Some(crate::gates::declaration_identity(gate)),
+            rebind: None,
+            token_file: None,
         })
     }
 
@@ -164,16 +295,39 @@ impl Request {
         self.role = role;
         self
     }
+
+    #[allow(dead_code)]
+    pub fn with_work_key(mut self, work_key: impl Into<String>) -> Self {
+        self.work_key = Some(work_key.into());
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_rebind(mut self, rebind: RebindToken) -> Self {
+        self.rebind = Some(rebind);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_token_file(mut self, path: PathBuf) -> Self {
+        self.token_file = Some(path);
+        self
+    }
 }
 
 /// Active exclusive admission lease. Dropping it releases the lock and records
-/// the durable `finished` transition unless ownership was transferred to the
-/// command holder via [`Lease::into_finish_handle`].
+/// the durable `finished` (or `cancelled` if cancel was requested) transition
+/// unless ownership was transferred to the command holder via
+/// [`Lease::into_finish_handle`].
 pub struct Lease {
     file: Option<File>,
     state_dir: PathBuf,
     lock_path: PathBuf,
+    name: String,
     request_id: String,
+    ownership_token: String,
+    work_key: String,
+    arrival_seq: u64,
     finished: bool,
 }
 
@@ -185,16 +339,58 @@ impl Lease {
             .as_raw_fd()
     }
 
+    #[allow(dead_code)]
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    #[allow(dead_code)]
+    pub fn ownership_token(&self) -> &str {
+        &self.ownership_token
+    }
+
+    #[allow(dead_code)]
+    pub fn work_key(&self) -> &str {
+        &self.work_key
+    }
+
+    #[allow(dead_code)]
+    pub fn arrival_seq(&self) -> u64 {
+        self.arrival_seq
+    }
+
+    /// Authoritatively check whether this lease has been cancelled before launch.
+    pub(crate) fn check_cancelled(&self) -> std::result::Result<(), Cancelled> {
+        check_receipt_cancelled(&self.state_dir, &self.name, &self.request_id)
+    }
+
     /// Release the parent's copy of the lock descriptor after a child holder
-    /// process has inherited it, returning a handle that marks the durable
-    /// receipt finished once that holder exits.
-    pub(crate) fn into_finish_handle(mut self) -> FinishHandle {
+    /// process has inherited it, recording the holder's verified PID and start
+    /// ticks and returning a handle that finalizes the durable receipt once
+    /// that holder exits.
+    pub(crate) fn into_finish_handle(
+        mut self,
+        holder_pid: Option<u32>,
+        holder_start_ticks: Option<u64>,
+    ) -> FinishHandle {
         self.finished = true;
+        if holder_pid.is_some() {
+            let _ = record_holder_process(
+                &self.state_dir,
+                &self.request_id,
+                holder_pid,
+                holder_start_ticks,
+                None,
+                None,
+            );
+        }
         drop(self.file.take());
         FinishHandle {
             state_dir: self.state_dir.clone(),
             lock_path: self.lock_path.clone(),
+            name: self.name.clone(),
             request_id: self.request_id.clone(),
+            command_pgid_recorded: false,
             done: false,
         }
     }
@@ -211,16 +407,60 @@ impl Drop for Lease {
     }
 }
 
+/// Lightweight cloneable handle for checking whether an active admission
+/// request was cancelled, retained across holder stop/reap handoffs.
+#[derive(Clone)]
+pub(crate) struct CancelCheck {
+    state_dir: PathBuf,
+    name: String,
+    request_id: String,
+}
+
+impl CancelCheck {
+    pub(crate) fn is_cancelled_fast(&self) -> bool {
+        cancel_marker_path(&self.state_dir, &self.request_id).exists()
+    }
+
+    pub(crate) fn check_cancelled(&self) -> std::result::Result<(), Cancelled> {
+        check_receipt_cancelled(&self.state_dir, &self.name, &self.request_id)
+    }
+}
+
 /// Finalizes a durable admission receipt after the command holder owning the
 /// inherited exclusive lock descriptor has exited.
 pub(crate) struct FinishHandle {
     state_dir: PathBuf,
     lock_path: PathBuf,
+    name: String,
     request_id: String,
+    command_pgid_recorded: bool,
     done: bool,
 }
 
 impl FinishHandle {
+    pub(crate) fn cancel_check(&self) -> CancelCheck {
+        CancelCheck {
+            state_dir: self.state_dir.clone(),
+            name: self.name.clone(),
+            request_id: self.request_id.clone(),
+        }
+    }
+
+    pub(crate) fn record_command_pgid(&mut self, pgid: u32, start_ticks: Option<u64>) {
+        if self.command_pgid_recorded {
+            return;
+        }
+        self.command_pgid_recorded = true;
+        let _ = record_holder_process(
+            &self.state_dir,
+            &self.request_id,
+            None,
+            None,
+            Some(pgid),
+            start_ticks,
+        );
+    }
+
     pub(crate) fn finish(mut self) {
         if self.done {
             return;
@@ -329,6 +569,10 @@ impl WatchSet {
         watch.add(
             &waiters_dir(state_dir),
             libc::IN_CLOSE_WRITE | libc::IN_DELETE | libc::IN_DONT_FOLLOW,
+        )?;
+        watch.add(
+            &cancels_dir(state_dir),
+            libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_DONT_FOLLOW,
         )?;
         watch.add(
             lock_path,
@@ -451,6 +695,10 @@ fn waiters_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("waiters")
 }
 
+fn cancels_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("cancels")
+}
+
 fn meta_lock_path(state_dir: &Path) -> PathBuf {
     state_dir.join("meta.lock")
 }
@@ -473,6 +721,10 @@ fn fairness_path(state_dir: &Path) -> PathBuf {
 
 fn waiter_lock_path(state_dir: &Path, request_id: &str) -> PathBuf {
     waiters_dir(state_dir).join(format!("{request_id}.lock"))
+}
+
+fn cancel_marker_path(state_dir: &Path, request_id: &str) -> PathBuf {
+    cancels_dir(state_dir).join(format!("{request_id}.cancel"))
 }
 
 fn receipt_path(state_dir: &Path, request_id: &str) -> PathBuf {
@@ -517,6 +769,7 @@ fn ensure_state_layout(root: &Path, key: &str, name: &str) -> Result<(PathBuf, P
     ensure_safe_dir(&state_dir)?;
     ensure_safe_dir(&receipts_dir(&state_dir))?;
     ensure_safe_dir(&waiters_dir(&state_dir))?;
+    ensure_safe_dir(&cancels_dir(&state_dir))?;
     let name_file = name_path(&state_dir);
     if !name_file.exists() {
         let _ = write_atomic_file(&name_file, name.as_bytes());
@@ -944,13 +1197,274 @@ fn prune_terminal_receipts(state_dir: &Path, receipts: &[Receipt]) {
     }
 }
 
-/// Read field 22 (`starttime` in clock ticks since boot) from `/proc/<pid>/stat`.
-pub(crate) fn proc_start_ticks(pid: u32) -> Option<u64> {
+/// Parsed Linux `/proc/<pid>/stat` identity fields used to verify process
+/// liveness, process-group leadership, and recycled-PID protection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProcStat {
+    pub state: char,
+    pub ppid: i32,
+    pub pgrp: i32,
+    pub start_ticks: u64,
+}
+
+pub(crate) fn read_proc_stat(pid: u32) -> Option<ProcStat> {
     let contents = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let comm_end = contents.rfind(')')?;
     let after_comm = contents.get(comm_end + 1..)?;
-    // Field 3 (`state`) is index 0 after `')'`, so field 22 (`starttime`) is index 19.
-    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+    let mut fields = after_comm.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<i32>().ok()?;
+    let pgrp = fields.next()?.parse::<i32>().ok()?;
+    // After consuming indices 0..=2 (fields 3..=5), field 22 (`starttime`) is index 19 (16 further).
+    let start_ticks = fields.nth(16)?.parse::<u64>().ok()?;
+    Some(ProcStat {
+        state,
+        ppid,
+        pgrp,
+        start_ticks,
+    })
+}
+
+/// Read field 22 (`starttime` in clock ticks since boot) from `/proc/<pid>/stat`.
+pub(crate) fn proc_start_ticks(pid: u32) -> Option<u64> {
+    read_proc_stat(pid).map(|stat| stat.start_ticks)
+}
+
+fn generate_ownership_token() -> Result<String> {
+    let mut bytes = [0_u8; 32];
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        // SAFETY: `getrandom` fills the remaining slice of `bytes` from the kernel CSPRNG.
+        let n = unsafe {
+            libc::getrandom(bytes[offset..].as_mut_ptr().cast(), bytes.len() - offset, 0)
+        };
+        if n > 0 {
+            offset += n as usize;
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).context("cannot generate exclusive ownership token");
+    }
+    Ok(format!("tok-{}", hex::encode(bytes)))
+}
+
+pub(crate) fn hash_ownership_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn verify_ownership_token(receipt: &Receipt, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let Some(expected) = receipt.ownership_token_hash.as_deref() else {
+        return false;
+    };
+    let actual = hash_ownership_token(token);
+    constant_time_eq(actual.as_bytes(), expected.as_bytes())
+}
+
+fn default_work_key(project: &str, change: &str, gate: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"arc-exclusive-work-default/1\0");
+    digest.update(project.as_bytes());
+    digest.update([0]);
+    digest.update(change.as_bytes());
+    digest.update([0]);
+    digest.update(gate.as_bytes());
+    hex::encode(digest.finalize())
+}
+
+fn write_cancel_marker(state_dir: &Path, request_id: &str) {
+    let dir = cancels_dir(state_dir);
+    let _ = ensure_safe_dir(&dir);
+    let _ = write_atomic_file(&cancel_marker_path(state_dir, request_id), b"1");
+}
+
+fn remove_cancel_marker(state_dir: &Path, request_id: &str) {
+    let _ = fs::remove_file(cancel_marker_path(state_dir, request_id));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProcessVerify {
+    AliveOwnedGroup { pgid: u32 },
+    AliveMatchingPid,
+    Gone,
+    Mismatch(String),
+}
+
+fn verify_owned_process_group(pgid: u32, expected_start_ticks: Option<u64>) -> ProcessVerify {
+    let Some(recorded) = expected_start_ticks else {
+        return ProcessVerify::Mismatch(format!(
+            "pid {pgid} has no recorded start ticks; refusing to signal unverified process group"
+        ));
+    };
+    let Some(stat) = read_proc_stat(pgid) else {
+        return ProcessVerify::Gone;
+    };
+    if stat.start_ticks != recorded {
+        return ProcessVerify::Mismatch(format!(
+            "pid {pgid} start ticks mismatch (recorded {recorded}, live {}); refusing to signal recycled process",
+            stat.start_ticks
+        ));
+    }
+    if stat.pgrp != pgid as i32 {
+        return ProcessVerify::Mismatch(format!(
+            "pid {pgid} does not lead process group {pgid} (pgrp {}); refusing to signal",
+            stat.pgrp
+        ));
+    }
+    ProcessVerify::AliveOwnedGroup { pgid }
+}
+
+fn verify_live_pid(pid: u32, expected_start_ticks: Option<u64>) -> ProcessVerify {
+    let Some(recorded) = expected_start_ticks else {
+        return ProcessVerify::Mismatch(format!(
+            "pid {pid} has no recorded start ticks; refusing to act on unverified process"
+        ));
+    };
+    let Some(stat) = read_proc_stat(pid) else {
+        return ProcessVerify::Gone;
+    };
+    if stat.start_ticks != recorded {
+        return ProcessVerify::Mismatch(format!(
+            "pid {pid} start ticks mismatch (recorded {recorded}, live {}); refusing to act on recycled process",
+            stat.start_ticks
+        ));
+    }
+    ProcessVerify::AliveMatchingPid
+}
+
+fn read_single_receipt(state_dir: &Path, request_id: &str) -> Option<Receipt> {
+    let file = open_existing_regular_ro(&receipt_path(state_dir, request_id)).ok()??;
+    let mut bytes = Vec::new();
+    file.take(65536).read_to_end(&mut bytes).ok()?;
+    serde_json::from_slice::<Receipt>(&bytes).ok()
+}
+
+fn check_receipt_cancelled(
+    state_dir: &Path,
+    name: &str,
+    request_id: &str,
+) -> std::result::Result<(), Cancelled> {
+    let Ok(_meta) = lock_meta_exclusive(state_dir) else {
+        if cancel_marker_path(state_dir, request_id).exists() {
+            return Err(Cancelled {
+                name: name.to_string(),
+                request_id: request_id.to_string(),
+                reason: "cancelled".to_string(),
+            });
+        }
+        return Ok(());
+    };
+    if let Some(receipt) = read_single_receipt(state_dir, request_id) {
+        if receipt.state == State::Cancelled || receipt.cancel_requested == Some(true) {
+            return Err(Cancelled {
+                name: name.to_string(),
+                request_id: request_id.to_string(),
+                reason: receipt.reason.unwrap_or_else(|| "cancelled".to_string()),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn record_holder_process(
+    state_dir: &Path,
+    request_id: &str,
+    holder_pid: Option<u32>,
+    holder_start_ticks: Option<u64>,
+    command_pgid: Option<u32>,
+    command_start_ticks: Option<u64>,
+) -> Result<()> {
+    let _meta = lock_meta_exclusive(state_dir)?;
+    let Some(mut receipt) = read_single_receipt(state_dir, request_id) else {
+        return Ok(());
+    };
+    if receipt.state != State::Admitted {
+        return Ok(());
+    }
+    let hp = receipt.holder_process.get_or_insert(HolderProcess {
+        holder_pid: None,
+        holder_start_ticks: None,
+        command_pgid: None,
+        command_start_ticks: None,
+    });
+    if let Some(pid) = holder_pid {
+        hp.holder_pid = Some(pid);
+        hp.holder_start_ticks = holder_start_ticks;
+    }
+    if let Some(pgid) = command_pgid {
+        hp.command_pgid = Some(pgid);
+        hp.command_start_ticks = command_start_ticks;
+    }
+    write_receipt(state_dir, &receipt)?;
+    Ok(())
+}
+
+fn write_ownership_ticket(path: &Path, ticket: &OwnershipTicket) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(ticket)?;
+    write_atomic_file(path, &bytes)
+}
+
+fn resolve_token_file_path(explicit: Option<&PathBuf>) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path.clone());
+    }
+    std::env::var_os(ENV_TOKEN_FILE)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_rebind_request(explicit: Option<&RebindToken>) -> Result<Option<RebindToken>> {
+    if let Some(rebind) = explicit {
+        return Ok(Some(rebind.clone()));
+    }
+    let Some(raw_path) = std::env::var_os(ENV_REBIND_FILE).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(raw_path);
+    let file = open_existing_regular_ro(&path)?
+        .with_context(|| format!("admission rebind file {} does not exist", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(65536).read_to_end(&mut bytes)?;
+    #[derive(Deserialize)]
+    struct RawRebind {
+        request_id: String,
+        ownership_token: String,
+        #[serde(default)]
+        mode: Option<RebindMode>,
+    }
+    let parsed: RawRebind = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid admission rebind file {}", path.display()))?;
+    let mode = match std::env::var(ENV_REBIND_MODE).ok().as_deref() {
+        Some("fresh") => RebindMode::FreshOnChange,
+        Some("strict") | Some("") | None => parsed.mode.unwrap_or(RebindMode::RequireEquivalent),
+        Some(other) => anyhow::bail!("invalid {ENV_REBIND_MODE} value {other:?}"),
+    };
+    Ok(Some(RebindToken {
+        request_id: parsed.request_id,
+        ownership_token: parsed.ownership_token,
+        mode,
+    }))
 }
 
 fn is_process_alive(pid: u32, expected_start_ticks: Option<u64>) -> bool {
@@ -1055,11 +1569,19 @@ fn reconcile_on_disk(
         match receipt.state {
             State::Admitted => {
                 if active_holder_id.as_deref() != Some(receipt.request_id.as_str()) {
-                    receipt.state = State::Finished;
+                    if receipt.cancel_requested == Some(true) {
+                        receipt.state = State::Cancelled;
+                        receipt
+                            .reason
+                            .get_or_insert_with(|| "cancelled".to_string());
+                    } else {
+                        receipt.state = State::Finished;
+                    }
                     receipt.position = None;
                     receipt.finished_at.get_or_insert_with(|| now_wall.clone());
                     receipt.finished_ns = receipt.finished_ns.or(now_ns);
                     write_receipt(state_dir, receipt)?;
+                    remove_cancel_marker(state_dir, &receipt.request_id);
                     mutated = true;
                 }
             }
@@ -1070,9 +1592,12 @@ fn reconcile_on_disk(
                     receipt.waited_ms = waited_ms_since(receipt.arrival_ns, now_ns);
                     receipt.finished_at = Some(now_wall.clone());
                     receipt.finished_ns = now_ns;
-                    receipt.reason = Some("interrupted-waiter".to_string());
+                    receipt
+                        .reason
+                        .get_or_insert_with(|| "interrupted-waiter".to_string());
                     write_receipt(state_dir, receipt)?;
                     let _ = fs::remove_file(waiter_lock_path(state_dir, &receipt.request_id));
+                    remove_cancel_marker(state_dir, &receipt.request_id);
                     mutated = true;
                 }
             }
@@ -1176,11 +1701,19 @@ fn mark_finished(state_dir: &Path, lock_path: &Path, request_id: &str) -> Result
         if file.take(65536).read_to_end(&mut bytes).is_ok() {
             if let Ok(mut receipt) = serde_json::from_slice::<Receipt>(&bytes) {
                 if receipt.state == State::Admitted {
-                    receipt.state = State::Finished;
+                    if receipt.cancel_requested == Some(true) {
+                        receipt.state = State::Cancelled;
+                        receipt
+                            .reason
+                            .get_or_insert_with(|| "cancelled".to_string());
+                    } else {
+                        receipt.state = State::Finished;
+                    }
                     receipt.position = None;
                     receipt.finished_at = Some(rfc3339_now());
                     receipt.finished_ns = crate::verification_timing::monotonic_ns();
                     write_receipt(state_dir, &receipt)?;
+                    remove_cancel_marker(state_dir, request_id);
                 }
             }
         }
@@ -1249,6 +1782,7 @@ impl WaitingCleanup {
         self.active = false;
         drop(self.waiter_lock.take());
         let _ = fs::remove_file(waiter_lock_path(&self.state_dir, &self.request_id));
+        remove_cancel_marker(&self.state_dir, &self.request_id);
     }
 
     fn cancel(&mut self, reason: &str) {
@@ -1294,6 +1828,334 @@ impl Drop for WaitingCleanup {
     }
 }
 
+/// Validate and apply an owned equivalent rebind under `meta.lock`.
+///
+/// Preserves `(arrival_seq, bypass_count)` ONLY when the ownership token,
+/// resource name, owner identity `(project, change, gate)`, work fingerprint,
+/// and priority role all match a live `Waiting` request that has not been
+/// cancelled. Changing work, owner, or priority never inherits the old
+/// `arrival_seq`.
+fn apply_rebind_under_meta(
+    state_dir: &Path,
+    existing: &mut [Receipt],
+    request: &Request,
+    new_request_id: &str,
+    owner: &OwnerIdentity,
+    work_key: &str,
+    rebind: &RebindToken,
+) -> Result<Option<(u64, Option<u32>, String)>> {
+    crate::ids::validate_id_component(&rebind.request_id).context("invalid rebind request_id")?;
+    let Some(prev) = existing
+        .iter_mut()
+        .find(|other| other.request_id == rebind.request_id)
+    else {
+        anyhow::bail!(
+            "cannot rebind unknown admission request {} on {:?}",
+            rebind.request_id,
+            request.name
+        );
+    };
+    if !verify_ownership_token(prev, &rebind.ownership_token) {
+        anyhow::bail!(
+            "cannot rebind {} on {:?}: invalid ownership token",
+            rebind.request_id,
+            request.name
+        );
+    }
+    if prev.name != request.name {
+        anyhow::bail!(
+            "cannot rebind {}: resource mismatch ({:?} != {:?}); fresh admission required",
+            rebind.request_id,
+            prev.name,
+            request.name
+        );
+    }
+    if prev.owner.project != owner.project
+        || prev.owner.change != owner.change
+        || prev.owner.gate != owner.gate
+    {
+        anyhow::bail!(
+            "cannot rebind {} on {:?}: owner identity mismatch (expected {}/{}/{}, got {}/{}/{}); fresh admission required",
+            rebind.request_id,
+            request.name,
+            prev.owner.project,
+            prev.owner.change,
+            prev.owner.gate,
+            owner.project,
+            owner.change,
+            owner.gate
+        );
+    }
+    if prev.state != State::Waiting || prev.cancel_requested == Some(true) {
+        anyhow::bail!(
+            "cannot rebind {} on {:?}: request is not waiting (state {}); fresh admission required",
+            rebind.request_id,
+            request.name,
+            prev.state.as_str()
+        );
+    }
+    let work_matches = prev.work_key.as_deref() == Some(work_key);
+    let role_matches = prev.role == request.role;
+    if !work_matches || !role_matches {
+        let mut reasons = Vec::new();
+        if !work_matches {
+            reasons.push("work fingerprint changed");
+        }
+        if !role_matches {
+            reasons.push("priority role changed");
+        }
+        let summary = reasons.join(" and ");
+        return match rebind.mode {
+            RebindMode::RequireEquivalent => anyhow::bail!(
+                "cannot rebind {} on {:?}: {summary}; fresh admission required",
+                rebind.request_id,
+                request.name
+            ),
+            RebindMode::FreshOnChange => Ok(None),
+        };
+    }
+
+    let preserved_seq = prev.arrival_seq;
+    let preserved_bypass = prev.bypass_count;
+    let prev_id = prev.request_id.clone();
+    let now_ns = crate::verification_timing::monotonic_ns();
+    let now_wall = rfc3339_now();
+    prev.state = State::Cancelled;
+    prev.position = None;
+    prev.waited_ms = waited_ms_since(prev.arrival_ns, now_ns);
+    prev.finished_at = Some(now_wall.clone());
+    prev.finished_ns = now_ns;
+    prev.cancel_requested = Some(true);
+    prev.cancel_requested_at = Some(now_wall);
+    prev.reason = Some("rebound".to_string());
+    prev.rebound_to = Some(new_request_id.to_string());
+    write_receipt(state_dir, prev)?;
+    write_cancel_marker(state_dir, &prev_id);
+    Ok(Some((preserved_seq, preserved_bypass, prev_id)))
+}
+
+/// A pre-registered admission ticket that can be inspected or safely cancelled
+/// before launch (before acquiring the exclusive lock or starting a command).
+#[allow(dead_code)]
+pub struct PreparedAdmission {
+    lock_path: PathBuf,
+    state_dir: PathBuf,
+    request: Request,
+    receipt: Receipt,
+    ownership_token: String,
+    work_key: String,
+    started: Instant,
+    deadline: Instant,
+    cleanup: WaitingCleanup,
+}
+
+#[allow(dead_code)]
+impl PreparedAdmission {
+    pub fn request_id(&self) -> &str {
+        &self.receipt.request_id
+    }
+
+    pub fn ownership_token(&self) -> &str {
+        &self.ownership_token
+    }
+
+    pub fn arrival_seq(&self) -> u64 {
+        self.receipt.arrival_seq
+    }
+
+    pub fn work_key(&self) -> &str {
+        &self.work_key
+    }
+
+    pub fn ticket(&self) -> OwnershipTicket {
+        OwnershipTicket {
+            schema: RECEIPT_SCHEMA.to_string(),
+            request_id: self.receipt.request_id.clone(),
+            name: self.receipt.name.clone(),
+            ownership_token: self.ownership_token.clone(),
+            work_key: self.work_key.clone(),
+            role: self.receipt.role,
+            arrival_seq: self.receipt.arrival_seq,
+            owner: self.receipt.owner.clone(),
+        }
+    }
+
+    /// Proceed from a prepared ticket to exclusive lock acquisition. If the
+    /// ticket was cancelled before launch, refuses cleanly without acquiring
+    /// the lock or running a command.
+    pub fn acquire(self) -> Result<(Option<Lease>, u64)> {
+        let lock_file = open_regular_rw(&self.lock_path)?;
+        acquire_wait_loop(
+            self.request,
+            self.state_dir,
+            self.lock_path,
+            lock_file,
+            self.receipt,
+            self.ownership_token,
+            self.work_key,
+            self.started,
+            self.deadline,
+            self.cleanup,
+            true,
+        )
+    }
+}
+
+/// Pre-register an owned admission request in the queue before launching or
+/// entering the lock-acquisition wait loop, allowing clean cancellation before
+/// launch.
+#[allow(dead_code)]
+pub fn prepare(
+    request: &Request,
+    cwd: &Path,
+    change: &str,
+    gate: &str,
+) -> Result<PreparedAdmission> {
+    let root = exclusive_root()?;
+    let key = lock_key(&request.name);
+    let (lock_path, state_dir) = ensure_state_layout(&root, &key, &request.name)?;
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(request.admission)
+        .context("admission duration is too large")?;
+    let arrival_ns = crate::verification_timing::monotonic_ns().unwrap_or(0);
+    let admission_ms = request.admission.as_millis() as u64;
+    let deadline_ns =
+        arrival_ns.checked_add(u64::try_from(request.admission.as_nanos()).unwrap_or(u64::MAX));
+    let arrived_at = rfc3339_now();
+    let deadline_at = rfc3339_after(request.admission);
+    let pid = std::process::id();
+    let pid_start_ticks = proc_start_ticks(pid);
+    let project = crate::gitio::primary_worktree(cwd)?.display().to_string();
+    let request_id = format!("adm-{}", ulid::Ulid::new());
+    let ownership_token = generate_ownership_token()?;
+    let ownership_token_hash = hash_ownership_token(&ownership_token);
+    let work_key = request
+        .work_key
+        .clone()
+        .unwrap_or_else(|| default_work_key(&project, change, gate));
+    let rebind = resolve_rebind_request(request.rebind.as_ref())?;
+
+    let owner = OwnerIdentity {
+        pid,
+        pid_start_ticks,
+        project,
+        change: change.to_string(),
+        gate: gate.to_string(),
+    };
+    let mut receipt = Receipt {
+        schema: RECEIPT_SCHEMA.to_string(),
+        request_id: request_id.clone(),
+        name: request.name.clone(),
+        role: request.role,
+        arrival_seq: 0,
+        arrival_ns,
+        arrived_at,
+        owner: owner.clone(),
+        state: State::Waiting,
+        position: None,
+        admission_ms,
+        deadline_ns,
+        deadline_at,
+        waited_ms: 0,
+        admitted_at: None,
+        admitted_ns: None,
+        finished_at: None,
+        finished_ns: None,
+        exit_code: None,
+        reason: None,
+        bypass_count: None,
+        priority_bypass: None,
+        anti_starvation: None,
+        work_key: Some(work_key.clone()),
+        ownership_token_hash: Some(ownership_token_hash),
+        holder_process: None,
+        cancel_requested: None,
+        cancel_requested_at: None,
+        rebound_from: None,
+        rebound_to: None,
+    };
+
+    let waiter_lock = {
+        let _meta = lock_meta_exclusive(&state_dir)?;
+        let (mut existing, _, _) =
+            reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile)?;
+        if let Some(rebind) = rebind.as_ref() {
+            if let Some((seq, bypass, prev_id)) = apply_rebind_under_meta(
+                &state_dir,
+                &mut existing,
+                request,
+                &receipt.request_id,
+                &owner,
+                &work_key,
+                rebind,
+            )? {
+                receipt.arrival_seq = seq;
+                receipt.bypass_count = bypass;
+                receipt.rebound_from = Some(prev_id);
+            } else {
+                receipt.arrival_seq = next_arrival_seq(&state_dir)?;
+            }
+        } else {
+            receipt.arrival_seq = next_arrival_seq(&state_dir)?;
+        }
+
+        let waiter_file = open_regular_rw(&waiter_lock_path(&state_dir, &receipt.request_id))?;
+        // SAFETY: exclusive non-blocking flock on our brand-new per-waiter lock file.
+        if unsafe { libc::flock(waiter_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("cannot acquire exclusive waiter liveness lock");
+        }
+        receipt.state = State::Waiting;
+        write_receipt(&state_dir, &receipt)?;
+        let (reconciled, _, _) =
+            reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile)?;
+        receipt.position = reconciled
+            .iter()
+            .find(|r| r.request_id == receipt.request_id)
+            .and_then(|r| r.position);
+        touch_wake(&state_dir);
+        waiter_file
+    };
+
+    if let Some(token_path) = resolve_token_file_path(request.token_file.as_ref()) {
+        write_ownership_ticket(
+            &token_path,
+            &OwnershipTicket {
+                schema: RECEIPT_SCHEMA.to_string(),
+                request_id: receipt.request_id.clone(),
+                name: receipt.name.clone(),
+                ownership_token: ownership_token.clone(),
+                work_key: work_key.clone(),
+                role: receipt.role,
+                arrival_seq: receipt.arrival_seq,
+                owner: receipt.owner.clone(),
+            },
+        )?;
+    }
+
+    let cleanup = WaitingCleanup {
+        state_dir: state_dir.clone(),
+        lock_path: lock_path.clone(),
+        request_id,
+        waiter_lock: Some(waiter_lock),
+        started,
+        active: true,
+    };
+
+    Ok(PreparedAdmission {
+        lock_path,
+        state_dir,
+        request: request.clone(),
+        receipt,
+        ownership_token,
+        work_key,
+        started,
+        deadline,
+        cleanup,
+    })
+}
+
 /// Acquire one name, or return without running a command at the deadline.
 pub fn acquire(
     request: &Request,
@@ -1320,6 +2182,22 @@ pub fn acquire(
     let pid_start_ticks = proc_start_ticks(pid);
     let project = crate::gitio::primary_worktree(cwd)?.display().to_string();
     let request_id = format!("adm-{}", ulid::Ulid::new());
+    let ownership_token = generate_ownership_token()?;
+    let ownership_token_hash = hash_ownership_token(&ownership_token);
+    let work_key = request
+        .work_key
+        .clone()
+        .unwrap_or_else(|| default_work_key(&project, change, gate));
+    let rebind = resolve_rebind_request(request.rebind.as_ref())?;
+    let token_path = resolve_token_file_path(request.token_file.as_ref());
+
+    let owner = OwnerIdentity {
+        pid,
+        pid_start_ticks,
+        project,
+        change: change.to_string(),
+        gate: gate.to_string(),
+    };
 
     let mut receipt = Receipt {
         schema: RECEIPT_SCHEMA.to_string(),
@@ -1329,13 +2207,7 @@ pub fn acquire(
         arrival_seq: 0,
         arrival_ns,
         arrived_at,
-        owner: OwnerIdentity {
-            pid,
-            pid_start_ticks,
-            project,
-            change: change.to_string(),
-            gate: gate.to_string(),
-        },
+        owner: owner.clone(),
         state: State::Waiting,
         position: None,
         admission_ms,
@@ -1351,6 +2223,13 @@ pub fn acquire(
         bypass_count: None,
         priority_bypass: None,
         anti_starvation: None,
+        work_key: Some(work_key.clone()),
+        ownership_token_hash: Some(ownership_token_hash),
+        holder_process: None,
+        cancel_requested: None,
+        cancel_requested_at: None,
+        rebound_from: None,
+        rebound_to: None,
     };
 
     // Fast path and atomic queue registration under `meta.lock`.
@@ -1358,7 +2237,25 @@ pub fn acquire(
         let _meta = lock_meta_exclusive(&state_dir)?;
         let (mut existing, _, mut fairness) =
             reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile)?;
-        receipt.arrival_seq = next_arrival_seq(&state_dir)?;
+        if let Some(rebind) = rebind.as_ref() {
+            if let Some((seq, bypass, prev_id)) = apply_rebind_under_meta(
+                &state_dir,
+                &mut existing,
+                request,
+                &receipt.request_id,
+                &owner,
+                &work_key,
+                rebind,
+            )? {
+                receipt.arrival_seq = seq;
+                receipt.bypass_count = bypass;
+                receipt.rebound_from = Some(prev_id);
+            } else {
+                receipt.arrival_seq = next_arrival_seq(&state_dir)?;
+            }
+        } else {
+            receipt.arrival_seq = next_arrival_seq(&state_dir)?;
+        }
 
         let mut candidate_entries: Vec<ScheduleEntry> = existing
             .iter()
@@ -1428,6 +2325,22 @@ pub fn acquire(
         }
     };
 
+    if let Some(token_path) = token_path {
+        write_ownership_ticket(
+            &token_path,
+            &OwnershipTicket {
+                schema: RECEIPT_SCHEMA.to_string(),
+                request_id: receipt.request_id.clone(),
+                name: receipt.name.clone(),
+                ownership_token: ownership_token.clone(),
+                work_key: work_key.clone(),
+                role: receipt.role,
+                arrival_seq: receipt.arrival_seq,
+                owner: receipt.owner.clone(),
+            },
+        )?;
+    }
+
     if admitted_immediately {
         crate::gitio::forget_answers();
         return Ok((
@@ -1435,34 +2348,71 @@ pub fn acquire(
                 file: Some(lock_file),
                 state_dir,
                 lock_path,
+                name: request.name.clone(),
                 request_id,
+                ownership_token,
+                work_key,
+                arrival_seq: receipt.arrival_seq,
                 finished: false,
             }),
             receipt.waited_ms,
         ));
     }
 
-    let mut cleanup = WaitingCleanup {
+    receipt.position = Some(initial_position);
+    let cleanup = WaitingCleanup {
         state_dir: state_dir.clone(),
         lock_path: lock_path.clone(),
-        request_id: request_id.clone(),
+        request_id,
         waiter_lock,
         started,
         active: true,
     };
 
+    acquire_wait_loop(
+        request.clone(),
+        state_dir,
+        lock_path,
+        lock_file,
+        receipt,
+        ownership_token,
+        work_key,
+        started,
+        deadline,
+        cleanup,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_wait_loop(
+    request: Request,
+    state_dir: PathBuf,
+    lock_path: PathBuf,
+    mut owned_lock_file: File,
+    mut receipt: Receipt,
+    ownership_token: String,
+    work_key: String,
+    started: Instant,
+    deadline: Instant,
+    mut cleanup: WaitingCleanup,
+    from_prepared: bool,
+) -> Result<(Option<Lease>, u64)> {
     // Arm inotify before inspecting queue state so no state transition can be missed.
     let watch = WatchSet::arm(&state_dir, &lock_path)?;
+    let initial_position = receipt.position.unwrap_or(1);
     let initial_owner = read_lock_owner(&lock_path);
-    emit_stderr_line(&format!(
-        "waiting for exclusive {:?} (request {}, role {}, position {}, deadline {}): {}",
-        request.name,
-        receipt.request_id,
-        receipt.role.as_str(),
-        initial_position,
-        receipt.deadline_at,
-        format_holder_summary(initial_owner.as_ref()),
-    ));
+    if !from_prepared {
+        emit_stderr_line(&format!(
+            "waiting for exclusive {:?} (request {}, role {}, position {}, deadline {}): {}",
+            request.name,
+            receipt.request_id,
+            receipt.role.as_str(),
+            initial_position,
+            receipt.deadline_at,
+            format_holder_summary(initial_owner.as_ref()),
+        ));
+    }
 
     let mut last_announced: (usize, Option<String>) = (
         initial_position,
@@ -1476,69 +2426,111 @@ pub fn acquire(
         // Drain queued notifications BEFORE checking state under `meta.lock`.
         watch.drain();
 
-        let (position, acquired_now) = {
+        enum LoopStep {
+            Admitted(u64),
+            Cancelled(String),
+            Wait(usize),
+        }
+
+        let step = {
             let _meta = lock_meta_exclusive(&state_dir)?;
             let (mut all, _, mut fairness) =
                 reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile)?;
-            let pos = all
-                .iter()
-                .find(|r| r.request_id == receipt.request_id)
-                .and_then(|r| r.position)
-                .unwrap_or(1);
-
-            let acquired = if pos == 1 {
-                // SAFETY: non-blocking flock check on our own lock file descriptor.
-                if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0
-                {
-                    true
-                } else {
-                    let error = std::io::Error::last_os_error();
-                    if error.kind() != std::io::ErrorKind::WouldBlock {
-                        return Err(error).context("cannot take exclusive lock");
-                    }
-                    false
+            let my_receipt = all.iter().find(|r| r.request_id == receipt.request_id);
+            let cancelled_reason = match my_receipt {
+                None => Some("cancelled".to_string()),
+                Some(r) if r.state != State::Waiting || r.cancel_requested == Some(true) => {
+                    Some(r.reason.clone().unwrap_or_else(|| "cancelled".to_string()))
                 }
-            } else {
-                false
+                Some(_) => None,
             };
-
-            if acquired {
-                complete_admission_under_meta(
-                    &state_dir,
-                    &lock_path,
-                    &mut lock_file,
-                    &mut receipt,
-                    started,
-                    &mut all,
-                    &mut fairness,
-                    Some(&mut cleanup),
-                )?;
-                (0usize, true)
+            if let Some(reason) = cancelled_reason {
+                cleanup.disarm();
+                touch_wake(&state_dir);
+                LoopStep::Cancelled(reason)
             } else {
-                (pos, false)
+                let pos = my_receipt.and_then(|r| r.position).unwrap_or(1);
+                let acquired = if pos == 1 {
+                    // SAFETY: non-blocking flock check on our own lock file descriptor.
+                    if unsafe {
+                        libc::flock(owned_lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+                    } == 0
+                    {
+                        true
+                    } else {
+                        let error = std::io::Error::last_os_error();
+                        if error.kind() != std::io::ErrorKind::WouldBlock {
+                            return Err(error).context("cannot take exclusive lock");
+                        }
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if acquired {
+                    let waited_ms = complete_admission_under_meta(
+                        &state_dir,
+                        &lock_path,
+                        &mut owned_lock_file,
+                        &mut receipt,
+                        started,
+                        &mut all,
+                        &mut fairness,
+                        Some(&mut cleanup),
+                    )?;
+                    LoopStep::Admitted(waited_ms)
+                } else {
+                    LoopStep::Wait(pos)
+                }
             }
         };
 
-        if acquired_now {
-            drop(lock_waiter);
-            crate::gitio::forget_answers();
-            emit_stderr_line(&format!(
-                "exclusive {:?} (request {}): admitted after {:.3}s",
-                request.name,
-                receipt.request_id,
-                receipt.waited_ms as f64 / 1000.0
-            ));
-            return Ok((
-                Some(Lease {
-                    file: Some(lock_file),
-                    state_dir,
-                    lock_path,
-                    request_id,
-                    finished: false,
-                }),
-                receipt.waited_ms,
-            ));
-        }
+        let position = match step {
+            LoopStep::Admitted(waited_ms) => {
+                drop(lock_waiter);
+                crate::gitio::forget_answers();
+                emit_stderr_line(&format!(
+                    "exclusive {:?} (request {}): admitted after {:.3}s",
+                    request.name,
+                    receipt.request_id,
+                    waited_ms as f64 / 1000.0
+                ));
+                return Ok((
+                    Some(Lease {
+                        file: Some(owned_lock_file),
+                        state_dir,
+                        lock_path,
+                        name: request.name,
+                        request_id: receipt.request_id,
+                        ownership_token,
+                        work_key,
+                        arrival_seq: receipt.arrival_seq,
+                        finished: false,
+                    }),
+                    waited_ms,
+                ));
+            }
+            LoopStep::Cancelled(reason) => {
+                drop(lock_waiter);
+                // SAFETY: ensure no transient flock remains on our open file description.
+                unsafe {
+                    libc::flock(owned_lock_file.as_raw_fd(), libc::LOCK_UN);
+                }
+                drop(owned_lock_file);
+                emit_stderr_line(&format!(
+                    "exclusive {:?} (request {}): cancelled ({})",
+                    request.name, receipt.request_id, reason
+                ));
+                return Err(Cancelled {
+                    name: request.name,
+                    request_id: receipt.request_id,
+                    reason,
+                }
+                .into());
+            }
+            LoopStep::Wait(pos) => pos,
+        };
 
         // Emit flushed progress whenever our queue position or the holder changes.
         let holder_owner = read_lock_owner(&lock_path);
@@ -1562,19 +2554,26 @@ pub fn acquire(
 
         if Instant::now() >= deadline {
             drop(lock_waiter);
-            // Drop lock_file before marking expired so a racing waiter cannot retain flock.
-            drop(lock_file);
+            // Drop lock files before marking expired so a racing waiter cannot retain flock.
+            // SAFETY: release any transient flock on our shared open file description.
+            unsafe {
+                libc::flock(owned_lock_file.as_raw_fd(), libc::LOCK_UN);
+            }
+            drop(owned_lock_file);
             let waited_ms = started.elapsed().as_millis() as u64;
             let _meta = lock_meta_exclusive(&state_dir)?;
-            if let Ok(Some(file)) =
-                open_existing_regular_ro(&receipt_path(&state_dir, &receipt.request_id))
-            {
-                let mut bytes = Vec::new();
-                if file.take(65536).read_to_end(&mut bytes).is_ok() {
-                    if let Ok(disk) = serde_json::from_slice::<Receipt>(&bytes) {
-                        receipt.bypass_count = disk.bypass_count;
+            if let Some(disk) = read_single_receipt(&state_dir, &receipt.request_id) {
+                if disk.state == State::Cancelled || disk.cancel_requested == Some(true) {
+                    cleanup.disarm();
+                    let reason = disk.reason.unwrap_or_else(|| "cancelled".to_string());
+                    return Err(Cancelled {
+                        name: request.name,
+                        request_id: receipt.request_id,
+                        reason,
                     }
+                    .into());
                 }
+                receipt.bypass_count = disk.bypass_count;
             }
             receipt.state = State::Expired;
             receipt.position = None;
@@ -1601,13 +2600,13 @@ pub fn acquire(
         // helper. If a higher-priority waiter demotes us past position 1, stop
         // the helper and release any flock it may have raced into acquiring.
         if position == 1 && lock_waiter.is_none() {
-            lock_waiter = Some(WaiterChild::spawn(lock_file.as_raw_fd())?);
+            lock_waiter = Some(WaiterChild::spawn(owned_lock_file.as_raw_fd())?);
         } else if position > 1 && lock_waiter.is_some() {
             drop(lock_waiter.take());
             // SAFETY: unlocks only our own open file description after the
             // helper child has been killed and reaped.
             unsafe {
-                libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+                libc::flock(owned_lock_file.as_raw_fd(), libc::LOCK_UN);
             }
             touch_wake(&state_dir);
         }
@@ -1623,60 +2622,451 @@ pub fn acquire(
                     waiter.wait_success()?;
                 }
                 // Our open file description now holds the exclusive flock.
-                // Confirm under `meta.lock` that we are still scheduled at
-                // position 1; if a higher-priority waiter arrived concurrently,
-                // yield the lock cleanly so it takes the turn.
-                let admitted_waited_ms = {
+                // Confirm under `meta.lock` that we are still waiting, not
+                // cancelled, and still scheduled at position 1; otherwise yield
+                // the lock cleanly so the rightful waiter takes the turn.
+                enum ReadyStep {
+                    Admitted(u64),
+                    Cancelled(String),
+                    Yield,
+                }
+                let ready_step = {
                     let _meta = lock_meta_exclusive(&state_dir)?;
                     let (mut all, _, mut fairness) =
                         reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::Unclaimed)?;
-                    let pos = all
-                        .iter()
-                        .find(|r| r.request_id == receipt.request_id)
-                        .and_then(|r| r.position)
-                        .unwrap_or(1);
-                    if pos == 1 {
-                        Some(complete_admission_under_meta(
+                    let my_receipt = all.iter().find(|r| r.request_id == receipt.request_id);
+                    let cancelled_reason = match my_receipt {
+                        None => Some("cancelled".to_string()),
+                        Some(r)
+                            if r.state != State::Waiting || r.cancel_requested == Some(true) =>
+                        {
+                            Some(r.reason.clone().unwrap_or_else(|| "cancelled".to_string()))
+                        }
+                        Some(_) => None,
+                    };
+                    if let Some(reason) = cancelled_reason {
+                        // SAFETY: releases our transient exclusive flock immediately.
+                        unsafe {
+                            libc::flock(owned_lock_file.as_raw_fd(), libc::LOCK_UN);
+                        }
+                        cleanup.disarm();
+                        touch_wake(&state_dir);
+                        ReadyStep::Cancelled(reason)
+                    } else if my_receipt.and_then(|r| r.position) == Some(1) {
+                        let waited_ms = complete_admission_under_meta(
                             &state_dir,
                             &lock_path,
-                            &mut lock_file,
+                            &mut owned_lock_file,
                             &mut receipt,
                             started,
                             &mut all,
                             &mut fairness,
                             Some(&mut cleanup),
-                        )?)
+                        )?;
+                        ReadyStep::Admitted(waited_ms)
                     } else {
                         // SAFETY: releases our transient exclusive flock so the
                         // newly scheduled position-1 waiter can take it.
                         unsafe {
-                            libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+                            libc::flock(owned_lock_file.as_raw_fd(), libc::LOCK_UN);
                         }
                         touch_wake(&state_dir);
-                        None
+                        ReadyStep::Yield
                     }
                 };
-                if let Some(waited_ms) = admitted_waited_ms {
-                    crate::gitio::forget_answers();
-                    emit_stderr_line(&format!(
-                        "exclusive {:?} (request {}): admitted after {:.3}s",
-                        request.name,
-                        receipt.request_id,
-                        waited_ms as f64 / 1000.0
-                    ));
-                    return Ok((
-                        Some(Lease {
-                            file: Some(lock_file),
-                            state_dir,
-                            lock_path,
-                            request_id,
-                            finished: false,
-                        }),
-                        waited_ms,
-                    ));
+                match ready_step {
+                    ReadyStep::Admitted(waited_ms) => {
+                        crate::gitio::forget_answers();
+                        emit_stderr_line(&format!(
+                            "exclusive {:?} (request {}): admitted after {:.3}s",
+                            request.name,
+                            receipt.request_id,
+                            waited_ms as f64 / 1000.0
+                        ));
+                        return Ok((
+                            Some(Lease {
+                                file: Some(owned_lock_file),
+                                state_dir,
+                                lock_path,
+                                name: request.name,
+                                request_id: receipt.request_id,
+                                ownership_token,
+                                work_key,
+                                arrival_seq: receipt.arrival_seq,
+                                finished: false,
+                            }),
+                            waited_ms,
+                        ));
+                    }
+                    ReadyStep::Cancelled(reason) => {
+                        drop(owned_lock_file);
+                        emit_stderr_line(&format!(
+                            "exclusive {:?} (request {}): cancelled ({})",
+                            request.name, receipt.request_id, reason
+                        ));
+                        return Err(Cancelled {
+                            name: request.name,
+                            request_id: receipt.request_id,
+                            reason,
+                        }
+                        .into());
+                    }
+                    ReadyStep::Yield => {}
                 }
             }
             PollOutcome::StateChanged | PollOutcome::Timeout => {}
+        }
+    }
+}
+
+/// Safely cancel an owned waiting or running admission request.
+///
+/// Verifies the ownership capability token, optional owner project, and live
+/// `(pid, pid_start_ticks)` / process-group leadership at the exact point of
+/// action before mutating state or signalling. Never kills the lock holder
+/// subreaper or unlocks `<key>.lock` while any owned descendant remains alive,
+/// and never disturbs another owner or successor.
+pub fn cancel(
+    name: &str,
+    request_id: &str,
+    token: &str,
+    opts: &CancelOptions,
+) -> Result<CancelReport> {
+    let root = exclusive_root()?;
+    cancel_under_root(&root, name, request_id, token, opts)
+}
+
+fn cancel_under_root(
+    root: &Path,
+    name: &str,
+    request_id: &str,
+    token: &str,
+    opts: &CancelOptions,
+) -> Result<CancelReport> {
+    crate::ids::validate_id_component(request_id).context("invalid admission request_id")?;
+    let key = lock_key(name);
+    let state_dir = state_dir_for(root, &key);
+    let lock_path = lock_path_for(root, &key);
+    anyhow::ensure!(
+        state_dir.is_dir(),
+        "unknown exclusive admission request {request_id} on {name:?}"
+    );
+    ensure_safe_dir(&state_dir)?;
+
+    enum Action {
+        Done(Box<CancelReport>),
+        WaitForDrain {
+            signalled_pgid: Option<u32>,
+            already_cancelling: bool,
+        },
+    }
+
+    let action = {
+        let _meta = lock_meta_exclusive(&state_dir)?;
+        let Some(mut receipt) = read_single_receipt(&state_dir, request_id) else {
+            anyhow::bail!("unknown exclusive admission request {request_id} on {name:?}");
+        };
+
+        // Always verify ownership token FIRST before exposing or mutating state.
+        if !verify_ownership_token(&receipt, token) {
+            anyhow::bail!("refusing to cancel {request_id} on {name:?}: invalid ownership token");
+        }
+        if receipt.name != name {
+            anyhow::bail!(
+                "refusing to cancel {request_id}: resource mismatch ({:?} != {:?})",
+                receipt.name,
+                name
+            );
+        }
+        if let Some(expected_project) = opts.project.as_deref() {
+            let expected = fs::canonicalize(expected_project)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| expected_project.to_string());
+            let recorded = fs::canonicalize(&receipt.owner.project)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| receipt.owner.project.clone());
+            if expected != recorded {
+                anyhow::bail!(
+                    "refusing to cancel {request_id} on {name:?}: owner project mismatch (request belongs to {}, caller is {})",
+                    receipt.owner.project,
+                    expected_project
+                );
+            }
+        }
+
+        match receipt.state {
+            State::Cancelled => Action::Done(Box::new(CancelReport {
+                name: name.to_string(),
+                request_id: request_id.to_string(),
+                outcome: CancelOutcome::AlreadyCancelled,
+                state: receipt.state,
+                held: probe_lock_held(&lock_path),
+                signalled_pgid: None,
+                reason: receipt.reason.clone(),
+                receipt,
+            })),
+            State::Finished | State::Expired => {
+                anyhow::bail!(
+                    "cannot cancel {request_id} on {name:?}: request already {}",
+                    receipt.state.as_str()
+                );
+            }
+            State::Waiting => {
+                let waiter_alive = is_waiter_alive(&state_dir, &receipt);
+                if waiter_alive {
+                    if let ProcessVerify::Mismatch(msg) =
+                        verify_live_pid(receipt.owner.pid, receipt.owner.pid_start_ticks)
+                    {
+                        anyhow::bail!("refusing to cancel {request_id} on {name:?}: {msg}");
+                    }
+                }
+                let now_ns = crate::verification_timing::monotonic_ns();
+                let now_wall = rfc3339_now();
+                let reason = opts.reason.clone().unwrap_or_else(|| {
+                    if waiter_alive {
+                        "cancelled".to_string()
+                    } else {
+                        "cancelled-lost-caller".to_string()
+                    }
+                });
+                receipt.state = State::Cancelled;
+                receipt.position = None;
+                receipt.cancel_requested = Some(true);
+                receipt.cancel_requested_at = Some(now_wall.clone());
+                receipt.waited_ms = waited_ms_since(receipt.arrival_ns, now_ns);
+                receipt.finished_at = Some(now_wall);
+                receipt.finished_ns = now_ns;
+                receipt.reason = Some(reason.clone());
+                write_receipt(&state_dir, &receipt)?;
+                write_cancel_marker(&state_dir, request_id);
+                if !waiter_alive {
+                    let _ = fs::remove_file(waiter_lock_path(&state_dir, request_id));
+                    remove_cancel_marker(&state_dir, request_id);
+                }
+                let _ = reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile)?;
+                touch_wake(&state_dir);
+                Action::Done(Box::new(CancelReport {
+                    name: name.to_string(),
+                    request_id: request_id.to_string(),
+                    outcome: CancelOutcome::Cancelled,
+                    state: receipt.state,
+                    held: probe_lock_held(&lock_path),
+                    signalled_pgid: None,
+                    reason: Some(reason),
+                    receipt,
+                }))
+            }
+            State::Admitted => {
+                let held_by_this = probe_lock_held(&lock_path)
+                    && read_lock_owner(&lock_path)
+                        .and_then(|owner| owner.request_id)
+                        .as_deref()
+                        == Some(request_id);
+                if !held_by_this {
+                    // Holder already exited; finalize stale receipt without touching any successor.
+                    let (reconciled, _, _) =
+                        reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile)?;
+                    let updated = reconciled
+                        .into_iter()
+                        .find(|r| r.request_id == request_id)
+                        .unwrap_or(receipt);
+                    if updated.state == State::Cancelled {
+                        return Ok(CancelReport {
+                            name: name.to_string(),
+                            request_id: request_id.to_string(),
+                            outcome: CancelOutcome::AlreadyCancelled,
+                            state: updated.state,
+                            held: probe_lock_held(&lock_path),
+                            signalled_pgid: None,
+                            reason: updated.reason.clone(),
+                            receipt: updated,
+                        });
+                    }
+                    anyhow::bail!(
+                        "cannot cancel {request_id} on {name:?}: holder already finished"
+                    );
+                }
+
+                if receipt.cancel_requested == Some(true) {
+                    if opts.wait {
+                        Action::WaitForDrain {
+                            signalled_pgid: None,
+                            already_cancelling: true,
+                        }
+                    } else {
+                        Action::Done(Box::new(CancelReport {
+                            name: name.to_string(),
+                            request_id: request_id.to_string(),
+                            outcome: CancelOutcome::AlreadyCancelling,
+                            state: receipt.state,
+                            held: true,
+                            signalled_pgid: None,
+                            reason: receipt.reason.clone(),
+                            receipt,
+                        }))
+                    }
+                } else {
+                    // Verify live process identity BEFORE mutating state or signalling.
+                    let mut signal_target: Option<(u32, Option<u64>)> = None;
+                    if let Some(hp) = &receipt.holder_process {
+                        if let Some(pgid) = hp.command_pgid {
+                            match verify_owned_process_group(pgid, hp.command_start_ticks) {
+                                ProcessVerify::Mismatch(msg) => {
+                                    anyhow::bail!(
+                                        "refusing to cancel {request_id} on {name:?}: {msg}"
+                                    );
+                                }
+                                ProcessVerify::AliveOwnedGroup { pgid } => {
+                                    signal_target = Some((pgid, hp.command_start_ticks));
+                                }
+                                ProcessVerify::Gone | ProcessVerify::AliveMatchingPid => {
+                                    if let Some(hpid) = hp.holder_pid {
+                                        if let ProcessVerify::Mismatch(msg) =
+                                            verify_live_pid(hpid, hp.holder_start_ticks)
+                                        {
+                                            anyhow::bail!(
+                                                "refusing to cancel {request_id} on {name:?}: {msg}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(hpid) = hp.holder_pid {
+                            if let ProcessVerify::Mismatch(msg) =
+                                verify_live_pid(hpid, hp.holder_start_ticks)
+                            {
+                                anyhow::bail!("refusing to cancel {request_id} on {name:?}: {msg}");
+                            }
+                        }
+                    } else {
+                        // Admitted before spawn (or direct lease): verify owner PID start ticks.
+                        if let ProcessVerify::Mismatch(msg) =
+                            verify_live_pid(receipt.owner.pid, receipt.owner.pid_start_ticks)
+                        {
+                            anyhow::bail!("refusing to cancel {request_id} on {name:?}: {msg}");
+                        }
+                    }
+
+                    let reason = opts
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "cancelled".to_string());
+                    receipt.cancel_requested = Some(true);
+                    receipt.cancel_requested_at = Some(rfc3339_now());
+                    receipt.reason = Some(reason.clone());
+                    write_receipt(&state_dir, &receipt)?;
+                    write_cancel_marker(&state_dir, request_id);
+                    touch_wake(&state_dir);
+
+                    // Signal ONLY the verified owned command process group — NEVER the
+                    // subreaper holder, so the exclusive lock stays held until the last
+                    // owned descendant exits.
+                    let mut signalled_pgid = None;
+                    if let Some((pgid, expected_ticks)) = signal_target {
+                        match verify_owned_process_group(pgid, expected_ticks) {
+                            ProcessVerify::AliveOwnedGroup { pgid } => {
+                                crate::process_group::kill_process_group(pgid).with_context(
+                                    || format!("cannot signal owned process group {pgid}"),
+                                )?;
+                                signalled_pgid = Some(pgid);
+                            }
+                            ProcessVerify::Gone => {}
+                            ProcessVerify::Mismatch(msg) => {
+                                anyhow::bail!("refusing to cancel {request_id} on {name:?}: {msg}");
+                            }
+                            ProcessVerify::AliveMatchingPid => {}
+                        }
+                    }
+
+                    if opts.wait {
+                        Action::WaitForDrain {
+                            signalled_pgid,
+                            already_cancelling: false,
+                        }
+                    } else {
+                        let still_held = probe_lock_held(&lock_path)
+                            && read_lock_owner(&lock_path)
+                                .and_then(|owner| owner.request_id)
+                                .as_deref()
+                                == Some(request_id);
+                        if !still_held {
+                            let (reconciled, _, _) = reconcile_on_disk(
+                                &state_dir,
+                                &lock_path,
+                                LockHolderProbe::ProbeFile,
+                            )?;
+                            let updated = reconciled
+                                .into_iter()
+                                .find(|r| r.request_id == request_id)
+                                .unwrap_or(receipt);
+                            Action::Done(Box::new(CancelReport {
+                                name: name.to_string(),
+                                request_id: request_id.to_string(),
+                                outcome: CancelOutcome::Cancelled,
+                                state: updated.state,
+                                held: probe_lock_held(&lock_path),
+                                signalled_pgid,
+                                reason: updated.reason.clone(),
+                                receipt: updated,
+                            }))
+                        } else {
+                            Action::Done(Box::new(CancelReport {
+                                name: name.to_string(),
+                                request_id: request_id.to_string(),
+                                outcome: CancelOutcome::Cancelling,
+                                state: receipt.state,
+                                held: true,
+                                signalled_pgid,
+                                reason: Some(reason),
+                                receipt,
+                            }))
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    match action {
+        Action::Done(report) => Ok(*report),
+        Action::WaitForDrain {
+            signalled_pgid,
+            already_cancelling,
+        } => {
+            let watch = WatchSet::arm(&state_dir, &lock_path)?;
+            loop {
+                watch.drain();
+                let still_held_by_this = probe_lock_held(&lock_path)
+                    && read_lock_owner(&lock_path)
+                        .and_then(|owner| owner.request_id)
+                        .as_deref()
+                        == Some(request_id);
+                if !still_held_by_this {
+                    let _meta = lock_meta_exclusive(&state_dir)?;
+                    let (reconciled, _, _) =
+                        reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile)?;
+                    let updated = reconciled
+                        .into_iter()
+                        .find(|r| r.request_id == request_id)
+                        .context("cancelled admission receipt disappeared during drain")?;
+                    return Ok(CancelReport {
+                        name: name.to_string(),
+                        request_id: request_id.to_string(),
+                        outcome: if already_cancelling {
+                            CancelOutcome::AlreadyCancelled
+                        } else {
+                            CancelOutcome::Cancelled
+                        },
+                        state: updated.state,
+                        held: probe_lock_held(&lock_path),
+                        signalled_pgid,
+                        reason: updated.reason.clone(),
+                        receipt: updated,
+                    });
+                }
+                let next_wake = Instant::now() + Duration::from_millis(50);
+                let _ = poll_event_or_lock(watch.as_raw_fd(), None, next_wake)?;
+            }
         }
     }
 }
@@ -1801,7 +3191,11 @@ fn inspect_key(root: &Path, key: &str, known_name: Option<&str>) -> Result<LockS
                     holder = Some(receipt);
                 } else {
                     // Holder exited before receipt finalized; report accurately without mutating disk.
-                    receipt.state = State::Finished;
+                    receipt.state = if receipt.cancel_requested == Some(true) {
+                        State::Cancelled
+                    } else {
+                        State::Finished
+                    };
                     receipt.position = None;
                     recent.push(receipt);
                 }
@@ -1883,6 +3277,13 @@ fn inspect_key(root: &Path, key: &str, known_name: Option<&str>) -> Result<LockS
                 bypass_count: None,
                 priority_bypass: None,
                 anti_starvation: None,
+                work_key: None,
+                ownership_token_hash: None,
+                holder_process: None,
+                cancel_requested: None,
+                cancel_requested_at: None,
+                rebound_from: None,
+                rebound_to: None,
             });
         }
     }
@@ -2055,6 +3456,13 @@ mod tests {
             bypass_count: None,
             priority_bypass: None,
             anti_starvation: None,
+            work_key: None,
+            ownership_token_hash: None,
+            holder_process: None,
+            cancel_requested: None,
+            cancel_requested_at: None,
+            rebound_from: None,
+            rebound_to: None,
         };
         write_receipt(&state_dir, &dead_receipt).unwrap();
 
@@ -2135,6 +3543,13 @@ mod tests {
             bypass_count: None,
             priority_bypass: None,
             anti_starvation: None,
+            work_key: None,
+            ownership_token_hash: None,
+            holder_process: None,
+            cancel_requested: None,
+            cancel_requested_at: None,
+            rebound_from: None,
+            rebound_to: None,
         }
     }
 
@@ -2913,5 +4328,525 @@ mod tests {
             fair.idle_ms, 0,
             "backlogged single-slot resource must not waste idle capacity"
         );
+    }
+
+    #[test]
+    fn proc_stat_reports_current_pgrp_and_start_ticks_and_rejects_recycled_pid() {
+        let pid = std::process::id();
+        let stat = read_proc_stat(pid).expect("current process has /proc/<pid>/stat");
+        assert_eq!(Some(stat.start_ticks), proc_start_ticks(pid));
+        // SAFETY: getpgrp has no memory arguments.
+        let pgrp = unsafe { libc::getpgrp() };
+        assert_eq!(stat.pgrp, pgrp);
+
+        assert_eq!(
+            verify_live_pid(pid, Some(stat.start_ticks)),
+            ProcessVerify::AliveMatchingPid
+        );
+        assert!(matches!(
+            verify_live_pid(pid, Some(stat.start_ticks.wrapping_add(1))),
+            ProcessVerify::Mismatch(_)
+        ));
+        assert!(matches!(
+            verify_live_pid(pid, None),
+            ProcessVerify::Mismatch(_)
+        ));
+        assert_eq!(verify_live_pid(u32::MAX, Some(1)), ProcessVerify::Gone);
+
+        // Spawn a child in its own process group to verify owned-group check.
+        let mut group_child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let child_pid = group_child.id();
+        let child_ticks = proc_start_ticks(child_pid).expect("child start ticks");
+        assert_eq!(
+            verify_owned_process_group(child_pid, Some(child_ticks)),
+            ProcessVerify::AliveOwnedGroup { pgid: child_pid }
+        );
+        assert!(matches!(
+            verify_owned_process_group(child_pid, Some(child_ticks.wrapping_add(7))),
+            ProcessVerify::Mismatch(_)
+        ));
+        assert!(matches!(
+            verify_owned_process_group(child_pid, None),
+            ProcessVerify::Mismatch(_)
+        ));
+        let _ = group_child.kill();
+        let _ = group_child.wait();
+    }
+
+    #[test]
+    fn equivalent_rebind_preserves_arrival_seq_and_bypass_credit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("exclusive");
+        let name = "unit-rebind-ok";
+        let key = lock_key(name);
+        let (lock_path, state_dir) = ensure_state_layout(&root, &key, name).unwrap();
+        let _lock = open_regular_rw(&lock_path).unwrap();
+
+        let tok1 = generate_ownership_token().unwrap();
+        let work = "work-fingerprint-alpha".to_string();
+        let mut r1 = synthetic_receipt(name, "adm-r1", Role::Implementation, 2);
+        r1.owner.project = "/proj/alpha".to_string();
+        r1.owner.change = "chg-1".to_string();
+        r1.owner.gate = "unit".to_string();
+        r1.work_key = Some(work.clone());
+        r1.ownership_token_hash = Some(hash_ownership_token(&tok1));
+        r1.bypass_count = Some(2);
+        let r1_waiter_lock = hold_waiter_lock(&state_dir, "adm-r1");
+        write_receipt(&state_dir, &r1).unwrap();
+
+        let mut r_other = synthetic_receipt(name, "adm-other", Role::Implementation, 3);
+        r_other.owner.project = "/proj/beta".to_string();
+        r_other.owner.change = "chg-2".to_string();
+        r_other.work_key = Some("work-other".to_string());
+        let other_waiter_lock = hold_waiter_lock(&state_dir, "adm-other");
+        write_receipt(&state_dir, &r_other).unwrap();
+
+        let req = Request {
+            name: name.to_string(),
+            admission: Duration::from_secs(5),
+            role: Role::Implementation,
+            work_key: Some(work.clone()),
+            rebind: Some(RebindToken {
+                request_id: "adm-r1".to_string(),
+                ownership_token: tok1.clone(),
+                mode: RebindMode::RequireEquivalent,
+            }),
+            token_file: None,
+        };
+        let mut existing = read_all_receipts(&state_dir).unwrap();
+        let preserved = apply_rebind_under_meta(
+            &state_dir,
+            &mut existing,
+            &req,
+            "adm-r2",
+            &r1.owner,
+            &work,
+            req.rebind.as_ref().unwrap(),
+        )
+        .unwrap()
+        .expect("equivalent rebind must preserve queue place");
+        assert_eq!(preserved, (2, Some(2), "adm-r1".to_string()));
+
+        // Previous receipt is superseded as cancelled("rebound"); old token cannot rebind again.
+        let prev_disk = read_single_receipt(&state_dir, "adm-r1").unwrap();
+        assert_eq!(prev_disk.state, State::Cancelled);
+        assert_eq!(prev_disk.reason.as_deref(), Some("rebound"));
+        assert_eq!(prev_disk.rebound_to.as_deref(), Some("adm-r2"));
+        assert!(cancel_marker_path(&state_dir, "adm-r1").exists());
+
+        let mut existing2 = read_all_receipts(&state_dir).unwrap();
+        let replay_err = apply_rebind_under_meta(
+            &state_dir,
+            &mut existing2,
+            &req,
+            "adm-r3",
+            &r1.owner,
+            &work,
+            req.rebind.as_ref().unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            replay_err.to_string().contains("not waiting"),
+            "{replay_err:#}"
+        );
+
+        // Register R2 with preserved arrival_seq=2 and confirm it schedules ahead of adm-other (seq 3).
+        let tok2 = generate_ownership_token().unwrap();
+        let mut r2 = synthetic_receipt(name, "adm-r2", Role::Implementation, preserved.0);
+        r2.owner = r1.owner.clone();
+        r2.work_key = Some(work);
+        r2.ownership_token_hash = Some(hash_ownership_token(&tok2));
+        r2.bypass_count = preserved.1;
+        r2.rebound_from = Some(preserved.2);
+        let r2_waiter_lock = hold_waiter_lock(&state_dir, "adm-r2");
+        write_receipt(&state_dir, &r2).unwrap();
+
+        let (reconciled, _, _) =
+            reconcile_on_disk(&state_dir, &lock_path, LockHolderProbe::ProbeFile).unwrap();
+        let r2_pos = reconciled
+            .iter()
+            .find(|r| r.request_id == "adm-r2")
+            .unwrap()
+            .position;
+        let other_pos = reconciled
+            .iter()
+            .find(|r| r.request_id == "adm-other")
+            .unwrap()
+            .position;
+        assert_eq!(r2_pos, Some(1));
+        assert_eq!(other_pos, Some(2));
+
+        // Old token from R1 cannot cancel R2.
+        let wrong_cancel =
+            cancel_under_root(&root, name, "adm-r2", &tok1, &CancelOptions::default()).unwrap_err();
+        assert!(
+            wrong_cancel.to_string().contains("invalid ownership token"),
+            "{wrong_cancel:#}"
+        );
+
+        drop(r1_waiter_lock);
+        drop(r2_waiter_lock);
+        drop(other_waiter_lock);
+    }
+
+    #[test]
+    fn rebind_rejects_changed_work_owner_priority_and_wrong_token() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("exclusive");
+        let name = "unit-rebind-reject";
+        let key = lock_key(name);
+        let (lock_path, state_dir) = ensure_state_layout(&root, &key, name).unwrap();
+        let _lock = open_regular_rw(&lock_path).unwrap();
+
+        let tok = generate_ownership_token().unwrap();
+        let tok_hash = hash_ownership_token(&tok);
+        let work = "work-v1".to_string();
+        let mut r1 = synthetic_receipt(name, "adm-orig", Role::Implementation, 2);
+        r1.owner.project = "/proj/a".to_string();
+        r1.owner.change = "chg-a".to_string();
+        r1.owner.gate = "unit".to_string();
+        r1.work_key = Some(work.clone());
+        r1.ownership_token_hash = Some(tok_hash.clone());
+        let r1_lock = hold_waiter_lock(&state_dir, "adm-orig");
+        write_receipt(&state_dir, &r1).unwrap();
+
+        let base_req = |role: Role, mode: RebindMode, token: String| Request {
+            name: name.to_string(),
+            admission: Duration::from_secs(5),
+            role,
+            work_key: Some(work.clone()),
+            rebind: Some(RebindToken {
+                request_id: "adm-orig".to_string(),
+                ownership_token: token,
+                mode,
+            }),
+            token_file: None,
+        };
+
+        // 1. Wrong token and public hash both refused.
+        for bad_tok in ["tok-wrong".to_string(), tok_hash] {
+            let req = base_req(Role::Implementation, RebindMode::RequireEquivalent, bad_tok);
+            let mut existing = read_all_receipts(&state_dir).unwrap();
+            let err = apply_rebind_under_meta(
+                &state_dir,
+                &mut existing,
+                &req,
+                "adm-new",
+                &r1.owner,
+                &work,
+                req.rebind.as_ref().unwrap(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid ownership token"),
+                "{err:#}"
+            );
+        }
+
+        // 2. Different project, change, or gate -> refused even in FreshOnChange mode.
+        for mut bad_owner in [r1.owner.clone(), r1.owner.clone(), r1.owner.clone()] {
+            if bad_owner.project == "/proj/a" {
+                static STEP: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                match STEP.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => bad_owner.project = "/proj/b".to_string(),
+                    1 => bad_owner.change = "chg-b".to_string(),
+                    _ => bad_owner.gate = "other".to_string(),
+                }
+            }
+            for mode in [RebindMode::RequireEquivalent, RebindMode::FreshOnChange] {
+                let req = base_req(Role::Implementation, mode, tok.clone());
+                let mut existing = read_all_receipts(&state_dir).unwrap();
+                let err = apply_rebind_under_meta(
+                    &state_dir,
+                    &mut existing,
+                    &req,
+                    "adm-new",
+                    &bad_owner,
+                    &work,
+                    req.rebind.as_ref().unwrap(),
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("owner identity mismatch"),
+                    "{err:#}"
+                );
+            }
+        }
+
+        // 3. Changed work fingerprint -> refused in strict mode, returns None (fresh admission) in FreshOnChange.
+        let req_work_strict = base_req(
+            Role::Implementation,
+            RebindMode::RequireEquivalent,
+            tok.clone(),
+        );
+        let mut existing = read_all_receipts(&state_dir).unwrap();
+        let err = apply_rebind_under_meta(
+            &state_dir,
+            &mut existing,
+            &req_work_strict,
+            "adm-new",
+            &r1.owner,
+            "work-v2",
+            req_work_strict.rebind.as_ref().unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("work fingerprint changed"),
+            "{err:#}"
+        );
+
+        let req_work_fresh = base_req(Role::Implementation, RebindMode::FreshOnChange, tok.clone());
+        let mut existing = read_all_receipts(&state_dir).unwrap();
+        let res = apply_rebind_under_meta(
+            &state_dir,
+            &mut existing,
+            &req_work_fresh,
+            "adm-new",
+            &r1.owner,
+            "work-v2",
+            req_work_fresh.rebind.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res, None, "changed work must require fresh admission");
+
+        // 4. Changed priority/role (upgrade Implementation -> Landing or Acceptance) -> refused / fresh admission.
+        for new_role in [Role::Landing, Role::Acceptance] {
+            let req_prio_strict = base_req(new_role, RebindMode::RequireEquivalent, tok.clone());
+            let mut existing = read_all_receipts(&state_dir).unwrap();
+            let err = apply_rebind_under_meta(
+                &state_dir,
+                &mut existing,
+                &req_prio_strict,
+                "adm-new",
+                &r1.owner,
+                &work,
+                req_prio_strict.rebind.as_ref().unwrap(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("priority role changed"), "{err:#}");
+
+            let req_prio_fresh = base_req(new_role, RebindMode::FreshOnChange, tok.clone());
+            let mut existing = read_all_receipts(&state_dir).unwrap();
+            let res = apply_rebind_under_meta(
+                &state_dir,
+                &mut existing,
+                &req_prio_fresh,
+                "adm-new",
+                &r1.owner,
+                &work,
+                req_prio_fresh.rebind.as_ref().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(res, None, "changed priority must require fresh admission");
+        }
+
+        // Original waiting receipt must remain completely untouched after every refusal.
+        let orig_after = read_single_receipt(&state_dir, "adm-orig").unwrap();
+        assert_eq!(orig_after.state, State::Waiting);
+        assert_eq!(orig_after.arrival_seq, 2);
+        assert!(orig_after.cancel_requested.is_none());
+        drop(r1_lock);
+    }
+
+    #[test]
+    fn cancel_before_launch_prepared_waiter_never_acquires_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("exclusive");
+        let name = "unit-cancel-before-launch";
+        let key = lock_key(name);
+        let (lock_path, state_dir) = ensure_state_layout(&root, &key, name).unwrap();
+        let lock_file = open_regular_rw(&lock_path).unwrap();
+
+        let tok = generate_ownership_token().unwrap();
+        let mut r1 = synthetic_receipt(name, "adm-pre", Role::Implementation, 1);
+        r1.ownership_token_hash = Some(hash_ownership_token(&tok));
+        r1.work_key = Some("work-pre".to_string());
+        let waiter_lock = hold_waiter_lock(&state_dir, "adm-pre");
+        write_receipt(&state_dir, &r1).unwrap();
+
+        // Cancel BEFORE entering acquire_wait_loop (even though the exclusive lock is completely free!).
+        let report = cancel_under_root(
+            &root,
+            name,
+            "adm-pre",
+            &tok,
+            &CancelOptions {
+                project: Some(r1.owner.project.clone()),
+                reason: Some("cancelled-before-launch".to_string()),
+                wait: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.outcome, CancelOutcome::Cancelled);
+        assert_eq!(report.state, State::Cancelled);
+        assert!(!report.held);
+
+        let started = Instant::now();
+        let cleanup = WaitingCleanup {
+            state_dir: state_dir.clone(),
+            lock_path: lock_path.clone(),
+            request_id: "adm-pre".to_string(),
+            waiter_lock: Some(waiter_lock),
+            started,
+            active: true,
+        };
+        let req = Request {
+            name: name.to_string(),
+            admission: Duration::from_secs(5),
+            role: Role::Implementation,
+            work_key: Some("work-pre".to_string()),
+            rebind: None,
+            token_file: None,
+        };
+        let err = acquire_wait_loop(
+            req,
+            state_dir.clone(),
+            lock_path.clone(),
+            lock_file,
+            r1,
+            tok,
+            "work-pre".to_string(),
+            started,
+            started + Duration::from_secs(5),
+            cleanup,
+            true,
+        )
+        .err()
+        .expect("pre-cancelled request must never acquire the lock");
+        let cancelled = err
+            .downcast_ref::<Cancelled>()
+            .expect("error must downcast to exclusive::Cancelled");
+        assert_eq!(cancelled.request_id, "adm-pre");
+        assert_eq!(cancelled.reason, "cancelled-before-launch");
+        assert!(!probe_lock_held(&lock_path), "lock must remain unlocked");
+    }
+
+    #[test]
+    fn cancel_refuses_recycled_pid_and_leaves_unrelated_process_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("exclusive");
+        let name = "unit-recycled-pid";
+        let key = lock_key(name);
+        let (lock_path, state_dir) = ensure_state_layout(&root, &key, name).unwrap();
+        let mut lock_file = open_regular_rw(&lock_path).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+
+        // Spawn an unrelated live process leading its own process group.
+        let mut canary = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let canary_pid = canary.id();
+        let canary_ticks = proc_start_ticks(canary_pid).expect("canary ticks");
+
+        let tok = generate_ownership_token().unwrap();
+        let mut r1 = synthetic_receipt(name, "adm-recycled", Role::Implementation, 1);
+        r1.state = State::Admitted;
+        r1.position = Some(0);
+        r1.admitted_at = Some(rfc3339_now());
+        r1.ownership_token_hash = Some(hash_ownership_token(&tok));
+        r1.holder_process = Some(HolderProcess {
+            holder_pid: Some(std::process::id()),
+            holder_start_ticks: proc_start_ticks(std::process::id()),
+            command_pgid: Some(canary_pid),
+            command_start_ticks: Some(canary_ticks.wrapping_add(1)),
+        });
+        write_lock_owner(&mut lock_file, &r1).unwrap();
+        write_receipt(&state_dir, &r1).unwrap();
+
+        let err = cancel_under_root(&root, name, "adm-recycled", &tok, &CancelOptions::default())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("start ticks mismatch")
+                && err.to_string().contains("recycled"),
+            "{err:#}"
+        );
+
+        // Canary process MUST still be alive and untouched, and lock MUST remain held.
+        assert!(
+            canary.try_wait().unwrap().is_none(),
+            "unrelated canary was killed!"
+        );
+        assert!(
+            probe_lock_held(&lock_path),
+            "lock must not be broken on refusal"
+        );
+        let after = read_single_receipt(&state_dir, "adm-recycled").unwrap();
+        assert_eq!(after.state, State::Admitted);
+        assert!(after.cancel_requested.is_none());
+
+        let _ = canary.kill();
+        let _ = canary.wait();
+        drop(lock_file);
+    }
+
+    #[test]
+    fn cancel_refuses_wrong_token_and_double_cancel_leaves_successor_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("exclusive");
+        let name = "unit-double-cancel";
+        let key = lock_key(name);
+        let (lock_path, state_dir) = ensure_state_layout(&root, &key, name).unwrap();
+        let mut lock_file = open_regular_rw(&lock_path).unwrap();
+
+        let tok1 = generate_ownership_token().unwrap();
+        let mut r1 = synthetic_receipt(name, "adm-1", Role::Implementation, 1);
+        r1.ownership_token_hash = Some(hash_ownership_token(&tok1));
+        let r1_lock = hold_waiter_lock(&state_dir, "adm-1");
+        write_receipt(&state_dir, &r1).unwrap();
+
+        // Wrong token and public hash are refused.
+        for bad in ["tok-bogus".to_string(), hash_ownership_token(&tok1)] {
+            let err = cancel_under_root(&root, name, "adm-1", &bad, &CancelOptions::default())
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid ownership token"),
+                "{err:#}"
+            );
+        }
+
+        // First cancel succeeds.
+        let first =
+            cancel_under_root(&root, name, "adm-1", &tok1, &CancelOptions::default()).unwrap();
+        assert_eq!(first.outcome, CancelOutcome::Cancelled);
+        assert_eq!(first.state, State::Cancelled);
+        drop(r1_lock);
+
+        // Now successor adm-2 acquires and holds the exclusive lock.
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let tok2 = generate_ownership_token().unwrap();
+        let mut r2 = synthetic_receipt(name, "adm-2", Role::Implementation, 2);
+        r2.state = State::Admitted;
+        r2.position = Some(0);
+        r2.admitted_at = Some(rfc3339_now());
+        r2.ownership_token_hash = Some(hash_ownership_token(&tok2));
+        write_lock_owner(&mut lock_file, &r2).unwrap();
+        write_receipt(&state_dir, &r2).unwrap();
+
+        // Double cancel on adm-1 is idempotent and leaves adm-2 completely untouched.
+        let second =
+            cancel_under_root(&root, name, "adm-1", &tok1, &CancelOptions::default()).unwrap();
+        assert_eq!(second.outcome, CancelOutcome::AlreadyCancelled);
+        assert_eq!(second.state, State::Cancelled);
+        assert!(second.held);
+        assert!(second.signalled_pgid.is_none());
+
+        let r2_after = read_single_receipt(&state_dir, "adm-2").unwrap();
+        assert_eq!(r2_after.state, State::Admitted);
+        assert!(r2_after.cancel_requested.is_none());
+        assert!(probe_lock_held(&lock_path));
+        drop(lock_file);
     }
 }
