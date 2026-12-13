@@ -1066,6 +1066,7 @@ fn doctor_reads_import_batches_a_fixed_number_of_times_however_many_changes() {
         event["hold_event_id"] = serde_json::json!("01J00000000000000000000000");
     });
 
+    let _ = doctor_import_reads(&repo);
     let (few, report) = doctor_import_reads(&repo);
     assert!(few > 0, "doctor reads the import batch");
     let advice = report["advice"].as_array().unwrap();

@@ -2382,9 +2382,80 @@ pub fn commit_tree(cwd: &Path, rev: &str) -> Result<String> {
 /// (`status.showUntrackedFiles = no`), when `cwd` is bound to a bare repository
 /// through an explicit external `GIT_WORK_TREE`, or when the checkout root has
 /// no colocated `.git` entry (external work tree such as a dotfiles home).
+fn config_file_may_set_show_untracked(path: &Path) -> bool {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let lower: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+            let text = String::from_utf8_lossy(&lower);
+            text.contains("showuntrackedfiles") || text.contains("[include")
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+fn git_config_may_set_show_untracked(repo: &answers::Repository) -> bool {
+    if [
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_SYSTEM",
+    ]
+    .iter()
+    .any(|var| std::env::var_os(var).is_some())
+    {
+        return true;
+    }
+    let common = fs::read_to_string(repo.admin.join("commondir"))
+        .ok()
+        .map(|rel| repo.admin.join(rel.trim()))
+        .unwrap_or_else(|| repo.admin.clone());
+    let mut candidates = vec![common.join("config"), repo.admin.join("config.worktree")];
+    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        if !global.is_empty() {
+            candidates.push(PathBuf::from(global));
+        }
+    } else {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            candidates.push(home.join(".gitconfig"));
+            if std::env::var_os("XDG_CONFIG_HOME").is_none() {
+                candidates.push(home.join(".config/git/config"));
+            }
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                candidates.push(PathBuf::from(xdg).join("git/config"));
+            }
+        }
+    }
+    if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
+        candidates.push(PathBuf::from("/etc/gitconfig"));
+    }
+    candidates
+        .iter()
+        .any(|path| config_file_may_set_show_untracked(path))
+}
+
 pub fn tracked_only_worktree(cwd: &Path) -> bool {
     if explicit_bare_checkout(cwd).is_some() {
         return true;
+    }
+    if let Some(repo) = answers::repository(cwd) {
+        if fs::symlink_metadata(repo.directory.join(".git")).is_err() {
+            return true;
+        }
+        if !git_config_may_set_show_untracked(&repo) {
+            return false;
+        }
+        return answers::optional_text(
+            cwd,
+            &["config_value", "status.showUntrackedFiles"],
+            false,
+            || config_value(cwd, "status.showUntrackedFiles"),
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|value| value.eq_ignore_ascii_case("no"));
     }
     if toplevel(cwd).is_ok_and(|top| fs::symlink_metadata(top.join(".git")).is_err()) {
         return true;

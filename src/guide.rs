@@ -7054,7 +7054,7 @@ GATES
   when token, owner, resource, work fingerprint and role match a live waiter;
   changing work, owner or priority requires fresh admission. Waiters follow OS
   events without polling, recover dead waiters and emit flushed progress.
-  `arc gates admission [NAME] [--json]` inspects read-only; `arc gates admission
+  `arc gates admission [<name>] [--json]` inspects read-only; `arc gates admission
   cancel <NAME> <ID> --token <TOK> [--wait]` verifies token, project and live
   PID start ticks/process group before cancelling an owned wait or command
   group, keeps the lock until the last descendant exits and never records a pass
@@ -9801,6 +9801,7 @@ mod route_tests {
                             "batch-command",
                             "no-renames",
                             "numstat",
+                            "delegates",
                         ]
                         .contains(&flag.as_str())
                     {

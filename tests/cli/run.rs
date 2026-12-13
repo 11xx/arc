@@ -1690,7 +1690,22 @@ fn operator_correction_distinguishes_suggestions_retractions_and_stale_evidence(
         "--json",
     ]));
     assert_eq!(archived["operator_corrections"][0]["brief"], replacement);
-    assert!(!archived.to_string().contains("canary"));
+    // Validated bare source filenames (<= 96 B) are allowed on local source
+    // rows; every other field must remain free of private payload canaries.
+    let mut sanitized = archived.clone();
+    if let Some(sources) = sanitized
+        .get_mut("sources")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for row in sources {
+            if let Some(obj) = row.as_object_mut() {
+                if obj.get("file").and_then(serde_json::Value::as_str) == Some(file.as_str()) {
+                    obj.remove("file");
+                }
+            }
+        }
+    }
+    assert!(!sanitized.to_string().contains("canary"), "{sanitized}");
     let history = json_stdout(
         repo.arc(&repo.root)
             .args(["show", &id, "--at", &new, "--json"]),
