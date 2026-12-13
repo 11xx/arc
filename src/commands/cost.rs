@@ -86,8 +86,16 @@ enum WorkKey {
     Change(String),
     /// Canonical journal directory and newest filename in the transition chain.
     Journal(ArtifactIdentity),
-    /// Work this view does not select: a fork, a range, an unselected
-    /// artifact, or a dispatch with no subject.
+    /// A dispatch for a journal artifact no selected item holds: keyed by its
+    /// dispatch identity so distinct dispatches keep separate membership and
+    /// spans, while carrying a portable bare filename for presentation when
+    /// one can be extracted.
+    UnselectedJournal {
+        identity: String,
+        file: Option<String>,
+    },
+    /// Work this view does not select: a fork, a range, or a dispatch with
+    /// no subject.
     Other(String),
 }
 
@@ -96,6 +104,7 @@ impl WorkKey {
         match self {
             WorkKey::Change(id) => format!("change:{id}"),
             WorkKey::Journal((_, file)) => format!("journal:{file}"),
+            WorkKey::UnselectedJournal { identity, .. } => format!("other:{identity}"),
             WorkKey::Other(label) => format!("other:{label}"),
         }
     }
@@ -188,6 +197,11 @@ struct Measured {
     /// When the facts the view uses were retained, for a retained source.
     retained_at: Option<chrono::DateTime<chrono::Utc>>,
 }
+
+/// Role name for a divided participant whose events on the selected work carry
+/// no acting role, so its share is shown without inventing an acting or
+/// executor role.
+const NON_ACTING_ROLE: &str = "non-acting";
 
 /// What a session's events show it did. The variants are the fixed role
 /// names, in the order the view lists them.
@@ -353,14 +367,41 @@ impl SessionLiveness {
 }
 
 /// A session no dispatch binds, measured because its ledger events act on
-/// the selected work.
+/// the selected work or because it is a divided participant elsewhere in this
+/// ledger whose own events place a share on the selected work.
 #[derive(Clone)]
 struct Participation {
     roles: BTreeSet<Role>,
+    /// The acting roles its events gave it on each selected work item.
+    roles_by_work: BTreeMap<WorkKey, BTreeSet<Role>>,
     /// The ledger read had no gap, so the membership names every change the
     /// session acted on. Otherwise a record that could name another one is
     /// unreadable and the session is never counted as the work's alone.
     membership_complete: bool,
+}
+
+impl Participation {
+    fn role_names(&self) -> Vec<&'static str> {
+        if self.roles.is_empty() {
+            vec![NON_ACTING_ROLE]
+        } else {
+            self.roles.iter().map(|role| role.name()).collect()
+        }
+    }
+
+    fn role_names_for(&self, keys: &[&WorkKey]) -> Vec<&'static str> {
+        let roles: BTreeSet<&'static str> = keys
+            .iter()
+            .flat_map(|key| self.roles_by_work.get(*key))
+            .flatten()
+            .map(|role| role.name())
+            .collect();
+        if roles.is_empty() {
+            vec![NON_ACTING_ROLE]
+        } else {
+            roles.into_iter().collect()
+        }
+    }
 }
 
 /// Whether a session's figure is divided among the work its spans cover.
@@ -474,7 +515,9 @@ impl SessionRow {
     }
 
     /// The roles its bindings name and the roles its events give it, by one
-    /// rule for an executor and a participant alike.
+    /// rule for an executor and a participant alike. A divided participant
+    /// with only non-acting events on the selected work carries `non-acting`
+    /// rather than an executor role.
     fn roles(&self) -> Vec<&'static str> {
         let mut roles: BTreeSet<&'static str> = self
             .spans
@@ -483,7 +526,11 @@ impl SessionRow {
             .collect();
         roles.extend(self.acted.iter().map(|role| role.name()));
         if roles.is_empty() {
-            vec!["implementer"]
+            if self.participation.is_some() {
+                vec![NON_ACTING_ROLE]
+            } else {
+                vec!["implementer"]
+            }
         } else {
             roles.into_iter().collect()
         }
@@ -819,6 +866,7 @@ fn assemble(ctx: &Ctx, query: &CostQuery, backends: &Backends) -> Result<Assembl
             overlap: BTreeSet::new(),
             participation: Some(Participation {
                 roles: person.roles.clone(),
+                roles_by_work: person.roles_by_work.clone(),
                 membership_complete: ledger.complete,
             }),
             acted: person.roles.clone(),
@@ -1441,6 +1489,17 @@ fn reference_file(reference: &str) -> &str {
     crate::journal::split_qualified(reference).map_or(reference, |(_, file)| file)
 }
 
+/// The bare filename of a journal artifact reference for portable
+/// presentation, stripped of any journal qualifier or path prefix.
+fn portable_journal_file(reference: &str) -> Option<String> {
+    let name = reference
+        .rsplit_once(crate::journal::REFERENCE_SEPARATOR)
+        .map_or(reference, |(_, file)| file);
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    (!name.is_empty() && !matches!(name, "." | "..") && portable_cost_metadata(name))
+        .then(|| name.to_string())
+}
+
 fn selection_gap(gaps: &mut Vec<Value>, record: &str, reason: &str, keys: &[WorkKey]) {
     gaps.push(json!({"record": record, "reason": reason, "work": keys.iter().map(WorkKey::label).collect::<Vec<_>>()}));
 }
@@ -1938,19 +1997,29 @@ fn assign(ctx: &Ctx, selection: &mut Selection, events: &[Event]) -> Assigned {
                                     .filter(|item| !item.complete)
                                     .map(|item| item.key.clone()),
                             );
-                            WorkKey::Other(format!("journal dispatch {}", round.dispatch.event_id))
+                            WorkKey::UnselectedJournal {
+                                identity: format!("journal dispatch {}", round.dispatch.event_id),
+                                file: portable_journal_file(&identity.1)
+                                    .or_else(|| portable_journal_file(file)),
+                            }
                         }),
                     Some(Err(_)) => {
                         uncertain.extend(candidates.iter().map(|item| item.key.clone()));
-                        WorkKey::Other(format!(
-                            "unresolved journal dispatch {}",
-                            round.dispatch.event_id
-                        ))
+                        WorkKey::UnselectedJournal {
+                            identity: format!(
+                                "unresolved journal dispatch {}",
+                                round.dispatch.event_id
+                            ),
+                            file: portable_journal_file(file),
+                        }
                     }
-                    None => WorkKey::Other(format!(
-                        "unselected journal dispatch {}",
-                        round.dispatch.event_id
-                    )),
+                    None => WorkKey::UnselectedJournal {
+                        identity: format!(
+                            "unselected journal dispatch {}",
+                            round.dispatch.event_id
+                        ),
+                        file: portable_journal_file(file),
+                    },
                 }
             }
             Some(subject) => WorkKey::Other(subject.label()),
@@ -2675,8 +2744,6 @@ fn read_lineage(
     }
 }
 
-/// The session's figure in each segment of `plan`, read in one pass. The
-/// segments and the remainder add up to the whole in the segments' basis.
 /// A participant's working stretches, which with its own events estimate
 /// the segments no item covers, or why they cannot.
 struct Estimating {
@@ -2686,6 +2753,8 @@ struct Estimating {
     withheld: Option<String>,
 }
 
+/// The session's figure in each segment of `plan`, read in one pass. The
+/// segments and the remainder add up to the whole in the segments' basis.
 #[allow(clippy::too_many_arguments)]
 fn read_spans(
     backend: &dyn agent_tapes_core::backend::Backend,
@@ -4532,6 +4601,8 @@ struct Person {
     events: Vec<(agent_tapes_core::attribution::Event<WorkKey>, Option<Role>)>,
     /// What its events on the selected work show it did.
     roles: BTreeSet<Role>,
+    /// What its events on each selected work item show it did.
+    roles_by_work: BTreeMap<WorkKey, BTreeSet<Role>>,
     /// The models its own events, or the subjects recorded on its behalf,
     /// declared in each role on the selected work, effort dropped.
     models: BTreeMap<Role, BTreeSet<String>>,
@@ -4542,6 +4613,8 @@ struct Person {
     selected_events: usize,
     /// It has an event of a role-bearing kind on the selected work.
     acts: bool,
+    /// It has an event of a role-bearing kind on any work item in this ledger.
+    acted_anywhere: bool,
     /// A dispatch binds it, so it is an executor and no participant.
     bound: bool,
 }
@@ -4563,15 +4636,26 @@ impl Person {
     fn spanless(&self) -> bool {
         self.membership.len() > 1 && self.membership.len() > self.spanned.len()
     }
+
+    fn role_names(&self) -> Vec<&'static str> {
+        if self.roles.is_empty() {
+            vec![NON_ACTING_ROLE]
+        } else {
+            self.roles.iter().map(|role| role.name()).collect()
+        }
+    }
 }
 
 impl Ledger {
-    /// The sessions measured as participants: unbound, and acting on the
-    /// selected work.
+    /// The sessions measured as participants: unbound, and either acting on
+    /// the selected work or a divided participant elsewhere in this ledger
+    /// whose own events place a share on the selected work.
     fn participants(&self) -> impl Iterator<Item = (&(String, String), &Person)> {
-        self.people
-            .iter()
-            .filter(|(_, person)| person.acts && !person.bound)
+        self.people.iter().filter(|(_, person)| {
+            !person.bound
+                && (person.acts
+                    || (person.acted_anywhere && person.selected_events > 0 && person.divided()))
+        })
     }
 }
 
@@ -4607,6 +4691,9 @@ fn read_ledger(
             let role = acting_role(&event.payload, assigned.bound.contains(&key));
             let harness = key.0.clone();
             let person = ledger.people.entry(key).or_default();
+            if role.is_some() {
+                person.acted_anywhere = true;
+            }
             if own {
                 person.spanned.insert(work.clone());
                 person.events.push((
@@ -4634,6 +4721,11 @@ fn read_ledger(
             if let Some(role) = role {
                 person.acts = true;
                 person.roles.insert(role);
+                person
+                    .roles_by_work
+                    .entry(work.clone())
+                    .or_default()
+                    .insert(role);
                 if let Some(model) = model.as_deref().and_then(model_of) {
                     let model = on_harness(&harness, model);
                     person.models.entry(role).or_default().insert(model);
@@ -4726,11 +4818,7 @@ fn outside_sessions(
             let ((harness, session), events) = (key, person.selected_events);
             let mut row = json!({"harness": harness, "session": session, "events": events});
             if let Some(reason) = unmeasured.get(key) {
-                row["roles"] = json!(person
-                    .roles
-                    .iter()
-                    .map(|role| role.name())
-                    .collect::<Vec<_>>());
+                row["roles"] = json!(person.role_names());
                 row["reason"] = json!(reason);
             }
             row
@@ -5957,7 +6045,7 @@ impl<'a> Render<'a> {
                 }
                 Some(json!({
                     "key": row.key(),
-                    "roles": participation.roles.iter().map(|role| role.name()).collect::<Vec<_>>(),
+                    "roles": participation.role_names_for(keys),
                     "spans": row.membership.len(),
                     "counted": counted(row, keys),
                     "share": !counted(row, keys) && row.split == Split::Divided,
@@ -6030,7 +6118,7 @@ impl<'a> Render<'a> {
                 entry["file"] = json!(item.lineage.last().unwrap_or(file));
                 entry["lineage"] = json!(item.lineage);
             }
-            WorkKey::Other(_) => {}
+            WorkKey::UnselectedJournal { .. } | WorkKey::Other(_) => {}
         }
         if let Some(source) = &item.source {
             let keys = [&item.key, source];
@@ -6170,7 +6258,7 @@ impl<'a> Render<'a> {
                     "unbound": unbound,
                     "reasons": assignment_gaps,
                     "participants": {
-                        "statement": "a participant is a session no dispatch binds whose ledger events act on the selected work; its span on each work item runs from its first to its last event there, and it may also act in other repositories' ledgers, which this ledger cannot see",
+                        "statement": "a participant is a session no dispatch binds whose ledger events act on the selected work, or a divided participant whose own events place a share on it; its span on each work item runs from its first to its last event there, and it may also act in other repositories' ledgers, which this ledger cannot see",
                         "sessions": sessions
                             .iter()
                             .filter(|row| row.participation.is_some())
@@ -6876,7 +6964,7 @@ fn session_json(row: &SessionRow, table: Option<&agent_tapes_core::pricing::Pric
     });
     if let Some(participation) = &row.participation {
         value["participant"] = json!({
-            "roles": participation.roles.iter().map(|role| role.name()).collect::<Vec<_>>(),
+            "roles": participation.role_names(),
             "spans": row.membership.len(),
         });
     }
@@ -8837,5 +8925,42 @@ per_million = { uncached_input = 2.0, cache_read = 0.2, cache_write_5m = 2.5, ou
         assert_eq!(facts_rewritten.digest, facts_a.digest);
         assert_eq!(facts_rewritten.quantity_gaps, facts_a.quantity_gaps);
         assert_eq!(facts_rewritten.disjoint, facts_a.disjoint);
+    }
+
+    #[test]
+    fn portable_journal_file_strips_qualifiers_and_paths_and_rejects_unsafe_names() {
+        assert_eq!(
+            portable_journal_file("20260101T000000Z-topic-plan.md").as_deref(),
+            Some("20260101T000000Z-topic-plan.md")
+        );
+        assert_eq!(
+            portable_journal_file(
+                "/home/user/.local/ai/journals/-home-user-code-other::20260101T000000Z-topic-plan.md"
+            )
+            .as_deref(),
+            Some("20260101T000000Z-topic-plan.md")
+        );
+        assert_eq!(
+            portable_journal_file(
+                "/home/user/.local/ai/journals/-home-user-code-other/20260101T000000Z-topic-plan.md"
+            )
+            .as_deref(),
+            Some("20260101T000000Z-topic-plan.md")
+        );
+        assert_eq!(
+            portable_journal_file("C:\\Users\\user\\20260101T000000Z-topic-plan.md").as_deref(),
+            Some("20260101T000000Z-topic-plan.md")
+        );
+        assert_eq!(
+            portable_journal_file("~/20260101T000000Z-topic-plan.md").as_deref(),
+            Some("20260101T000000Z-topic-plan.md")
+        );
+        for bad in ["", ".", "..", "/tmp/dir/", "~tilde.md", "bad\nname.md"] {
+            assert_eq!(
+                portable_journal_file(bad),
+                None,
+                "expected None for {bad:?}"
+            );
+        }
     }
 }

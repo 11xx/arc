@@ -1261,3 +1261,235 @@ fn an_occupied_output_directory_is_refused_before_the_read() {
     assert!(before == (tree(&occupied), names(&repo.home)));
     assert_eq!(fs::read_to_string(&file).unwrap(), "kept\n");
 }
+
+/// Dispatch a run for journal reference `journal_ref` at `start`, recorded by
+/// `caller`, bind it to `executor`, and end it at `end`.
+fn run_journal(
+    repo: &Repo,
+    journal_ref: &str,
+    executor: &str,
+    start: &str,
+    end: &str,
+    caller: Option<&str>,
+) -> String {
+    let mut dispatch = match caller {
+        Some(caller) => {
+            let mut command = repo.arc(&repo.root);
+            command
+                .env("ARC_HARNESS", "claude")
+                .env("ARC_SESSION", caller);
+            command
+        }
+        None => anonymous(repo, &repo.root),
+    };
+    let dispatched = event_id(&stdout(dispatch.args([
+        "run",
+        "dispatch",
+        "--route",
+        "fixture-route",
+        "--worktree",
+        "/work/run",
+        "--journal",
+        journal_ref,
+    ])));
+    retime(repo, &dispatched, &at(start));
+    stdout(anonymous(repo, &repo.root).args([
+        "run",
+        "bind",
+        &dispatched,
+        "--executor-harness",
+        "pi",
+        "--executor-session",
+        executor,
+    ]));
+    let ended = event_id(&stdout(anonymous(repo, &repo.root).args([
+        "run",
+        "end",
+        &dispatched,
+        "--outcome",
+        "completed",
+    ])));
+    retime(repo, &ended, &at(end));
+    dispatched
+}
+
+// Claim: unselected journal dispatches retain distinct dispatch identities in
+// cost show membership and spans — including two distinct dispatches against
+// the same journal file — while evidence export labels them by their portable
+// bare filename without ever exposing a local filesystem path. Rejects
+// collapsing distinct dispatches into one membership key, leaving opaque
+// `unselected journal dispatch <id>` labels in the export, or leaking local
+// journal paths.
+#[test]
+fn unselected_journal_dispatches_keep_distinct_identities_and_export_portable_filenames() {
+    let repo = Repo::new();
+    pi_session(
+        &repo,
+        EXECUTOR,
+        &[
+            ("10:05:00", 1),
+            ("10:35:00", 10),
+            ("11:05:00", 100),
+            ("11:35:00", 1000),
+        ],
+    );
+    let selected_change = change(&repo, "selected-change");
+    let (_, selected_file) = journal_artifact(&repo, "selected-plan", "plan", "Selected plan.\n");
+    let (unselected_dir, unselected_file) =
+        journal_artifact(&repo, "unselected-plan", "plan", "Unselected plan.\n");
+    // Qualify with the absolute local journal directory so the dispatch event
+    // itself carries a local path prefix.
+    let qualified_unselected = format!("{}::{unselected_file}", unselected_dir.display());
+    assert!(qualified_unselected.contains('/'));
+
+    let d_selected = run_journal(
+        &repo,
+        &selected_file,
+        EXECUTOR,
+        "10:00:00",
+        "10:20:00",
+        None,
+    );
+    let d_unselected_1 = run_journal(
+        &repo,
+        &qualified_unselected,
+        EXECUTOR,
+        "10:30:00",
+        "10:50:00",
+        Some(CALLER),
+    );
+    let d_unselected_2 = run_journal(
+        &repo,
+        &qualified_unselected,
+        EXECUTOR,
+        "11:00:00",
+        "11:20:00",
+        Some(CALLER),
+    );
+    assert_ne!(d_unselected_1, d_unselected_2);
+    run(
+        &repo,
+        &selected_change,
+        EXECUTOR,
+        "11:30:00",
+        Some("11:50:00"),
+        None,
+        None,
+    );
+
+    // 1. `cost show --json` with selected change + selected journal artifact:
+    //    exact dispatch identities stay distinct and membership is unchanged.
+    let show = json_stdout(repo.arc(&repo.root).args([
+        "cost",
+        "show",
+        "--json",
+        &selected_change,
+        &selected_file,
+    ]));
+    let exec_row = show["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == format!("pi:{EXECUTOR}"))
+        .unwrap_or_else(|| panic!("no executor row: {show:#}"));
+    let mut expected_membership = vec![
+        format!("change:{selected_change}"),
+        format!("journal:{selected_file}"),
+        format!("other:unselected journal dispatch {d_unselected_1}"),
+        format!("other:unselected journal dispatch {d_unselected_2}"),
+    ];
+    expected_membership.sort();
+    assert_eq!(
+        exec_row["membership"],
+        json!(expected_membership),
+        "{exec_row:#}"
+    );
+    let share_works: Vec<&str> = exec_row["split"]["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|share| share["work"].as_str().unwrap())
+        .collect();
+    assert!(
+        share_works
+            .contains(&format!("other:unselected journal dispatch {d_unselected_1}").as_str()),
+        "{share_works:?}"
+    );
+    assert!(
+        share_works
+            .contains(&format!("other:unselected journal dispatch {d_unselected_2}").as_str()),
+        "{share_works:?}"
+    );
+    let show_text = serde_json::to_string(&show).unwrap();
+    assert!(
+        !show_text.contains(&unselected_dir.to_string_lossy().to_string()),
+        "cost show leaked local journal directory: {show_text}"
+    );
+
+    // 2. `cost evidence` selecting both the change and the selected journal
+    //    artifact exports selected and unselected journal dispatches alike by
+    //    their portable bare filename, with zero local path exposure.
+    let (out, _) = export(&repo, &[&selected_change, &selected_file]);
+    assert!(
+        !out.contains(&unselected_dir.to_string_lossy().to_string())
+            && !out.contains(&repo.home.to_string_lossy().to_string())
+            && !out.contains("unselected journal dispatch")
+            && !out.contains(&d_selected),
+        "evidence leaked path or dispatch id:\n{out}"
+    );
+    let file = lines(&out);
+    let bindings = records(&file, "binding", EXECUTOR);
+    assert_eq!(bindings.len(), 4, "{out}");
+    let labels_and_starts: Vec<(&str, &str)> = bindings
+        .iter()
+        .map(|binding| {
+            (
+                binding["work"]["label"].as_str().unwrap(),
+                binding["span"]["from"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        labels_and_starts,
+        vec![
+            (selected_file.as_str(), "2026-01-01T10:00:00Z"),
+            (unselected_file.as_str(), "2026-01-01T10:30:00Z"),
+            (unselected_file.as_str(), "2026-01-01T11:00:00Z"),
+            (selected_change.as_str(), "2026-01-01T11:30:00Z"),
+        ],
+        "{out}"
+    );
+    // Lineage from the earliest caller dispatch (on the unselected journal
+    // artifact) also carries the portable bare filename as subject.
+    let launches = records(&file, "lineage", EXECUTOR);
+    assert_eq!(launches.len(), 1, "{out}");
+    assert_eq!(launches[0]["subject"], unselected_file.as_str(), "{out}");
+
+    // 3. `cost evidence --all` (where every journal artifact is unselected)
+    //    exports all three journal dispatches with their portable bare
+    //    filenames and zero local path exposure.
+    let (out_all, _) = export(&repo, &["--all"]);
+    assert!(
+        !out_all.contains(&unselected_dir.to_string_lossy().to_string())
+            && !out_all.contains(&repo.home.to_string_lossy().to_string())
+            && !out_all.contains("unselected journal dispatch"),
+        "evidence --all leaked path or dispatch id:\n{out_all}"
+    );
+    let all_file = lines(&out_all);
+    let all_bindings = records(&all_file, "binding", EXECUTOR);
+    assert_eq!(all_bindings.len(), 4, "{out_all}");
+    let all_labels: Vec<&str> = all_bindings
+        .iter()
+        .map(|binding| binding["work"]["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        all_labels,
+        vec![
+            selected_file.as_str(),
+            unselected_file.as_str(),
+            unselected_file.as_str(),
+            selected_change.as_str(),
+        ],
+        "{out_all}"
+    );
+}

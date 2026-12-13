@@ -341,6 +341,9 @@ impl Works {
             let (label, commits) = match key {
                 WorkKey::Change(id) => (id.clone(), self.commits(id)),
                 WorkKey::Journal((_, file)) => (file.clone(), Vec::new()),
+                WorkKey::UnselectedJournal { identity, file } => {
+                    (file.clone().unwrap_or_else(|| identity.clone()), Vec::new())
+                }
                 WorkKey::Other(label) => (label.clone(), Vec::new()),
             };
             let work = Work {
@@ -446,7 +449,7 @@ pub(super) fn render(
     launches.sort_by(|a, b| (a.at, &a.parent, &a.child).cmp(&(b.at, &b.parent, &b.child)));
     for launch in launches {
         let subject = match &launch.work {
-            WorkKey::Other(_) => None,
+            WorkKey::Other(_) | WorkKey::UnselectedJournal { file: None, .. } => None,
             key => Some(works.of(key).label.clone()),
         };
         let line = Line::Lineage {

@@ -6073,16 +6073,21 @@ RULES THAT CHANGE WHAT YOU DO
     known recorded amounts.
     Per-session figures remain available. The top-level identity status
     summarizes the figures. A participant is a session no dispatch binds
-    whose ledger events act on the selected work; a session a dispatch binds
-    is an executor and never a participant. One rule gives every session
-    its roles: those its bindings name (an executor's `--executor-role`),
-    and those the kinds of its events name. A snapshot or a verdict makes
-    the session a reviewer, an integration, a debt or a closure an
-    integrator, and a dispatch an orchestrator; any other kind names no
-    role and makes no participant, and prose and trailers name none. A
-    bound session's snapshot is the work its binding gave it and names no
-    role, while its own verdicts, integrations and dispatches give it those
-    roles beside its binding's. An event recorded `--on-behalf-of` a
+    whose ledger events act on the selected work, or a divided participant
+    that acted elsewhere in this ledger whose own events place a share on
+    the selected work; a session a dispatch binds is an executor and never
+    a participant. One rule gives every session its roles: those its
+    bindings name (an executor's `--executor-role`), and those the kinds of
+    its events name. A snapshot or a verdict makes the session a reviewer,
+    an integration, a debt or a closure an integrator, and a dispatch an
+    orchestrator; any other kind names no acting role, and prose and
+    trailers name none. A divided participant whose events on the selected
+    work carry no acting role carries the role `non-acting`, so its share
+    appears without inventing an acting or executor role; a session with no
+    acting event anywhere in the ledger makes no participant. A bound
+    session's snapshot is the work its binding gave it and names no role,
+    while its own verdicts, integrations and dispatches give it those roles
+    beside its binding's. An event recorded `--on-behalf-of` a
     `harness:<id>` subject that names a session is the subject's event too:
     it gives the subject the kind's role and membership while the invoker
     keeps its own roles for the event it ran. A subject
@@ -6148,9 +6153,9 @@ RULES THAT CHANGE WHAT YOU DO
     incomplete. A bound executor whose read fails with nothing retained
     likewise leaves its totals without an amount. An unmeasured session has
     no accounting basis, so it qualifies every partition it could belong
-    to. Another session with events on the selected work but no acting
-    kind is named outside assignment coverage with its event count, never
-    zero. A Claude session's recorded total is
+    to. Another session with events on the selected work that is neither
+    a participant nor an executor here is named outside assignment coverage
+    with its event count, never zero. A Claude session's recorded total is
     reconciled per counter with the requests its recording family
     identifies against the measured recording's frontier and SHA-256 digest.
     The residual is the signed difference, never clamped, with
@@ -6220,7 +6225,7 @@ RULES THAT CHANGE WHAT YOU DO
     once; one whose prefix names another harness tapes reads establishes
     none and is shown beside the agent with its source, as in
     `claude:claude-opus-5-5 (route codex:gpt-6.1-sol#high)`, and in
-    `agent_conflict`), roles (impl, review, orch, integ), the shortest
+    `agent_conflict`), roles (impl, review, orch, integ, non-acting), the shortest
     session id prefix of at least eight characters no other row
     shares, runs and spans, the disjoint token total, the money columns, and a
     status: `complete`, `subtotal`, `split ×N` (divided among N work items,
@@ -6381,7 +6386,10 @@ RULES THAT CHANGE WHAT YOU DO
     on its behalf names an item, or because a ledger record could not be
     read, writes nothing, as does a session `cost show` names without a
     figure; standard error counts both. Each record's work is `label`, the
-    change id or journal artifact as `cost show` names it; `commits`, the
+    change id or journal artifact as `cost show` names it (a dispatch for an
+    unselected journal artifact carries its portable bare filename when
+    available, never a local path, falling back to its dispatch identity
+    otherwise); `commits`, the
     commits the change made itself, in full, left out for a change that has
     none and for an artifact; and `repository`, the `origin` remote URL
     without its user information, query or fragment, left out when there is

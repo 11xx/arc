@@ -472,3 +472,295 @@ fn the_estimate_equals_exact_run_shares_for_sequential_work() {
         .collect();
     assert_eq!(estimated, truth, "{view:#}");
 }
+
+/// Record a brief on `change` as `session` at `clock`.
+fn brief(
+    repo: &Repo,
+    session: &str,
+    change: &str,
+    body: &str,
+    cause_note: Option<&str>,
+    clock: &str,
+) {
+    let mut cmd = as_pi(repo, session);
+    cmd.args(["brief", change, "--body", body]);
+    if let Some(cause) = cause_note {
+        cmd.args(["--cause-note", cause]);
+    }
+    let id = event_id(&stdout(&mut cmd));
+    retime(repo, &id, &at(clock));
+}
+
+fn usd(totals: &Value) -> Option<f64> {
+    let quantity = totals["quantities"].as_array()?.iter().find(|quantity| {
+        quantity.get("partition").is_none() && quantity["kind"] == "harness-calculated-estimate"
+    })?;
+    quantity["amount"]
+        .as_f64()
+        .or_else(|| quantity["known_subtotal"].as_f64())
+}
+
+fn table_row<'a>(report: &'a Value, key: &str) -> &'a Value {
+    report["table"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == key)
+        .unwrap_or_else(|| panic!("no table row {key}: {report:#}"))
+}
+
+fn participant_row<'a>(container: &'a Value, key: &str) -> &'a Value {
+    container["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == key)
+        .unwrap_or_else(|| panic!("no participant {key}: {container:#}"))
+}
+
+fn evidence_events(repo: &Repo, args: &[&str], session: &str) -> Vec<Value> {
+    let out = stdout(repo.arc(&repo.root).args(["cost", "evidence"]).args(args));
+    out.lines()
+        .skip(1)
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["kind"] == "event" && record["session"]["id"] == session)
+        .collect()
+}
+
+/// Claim: a divided participant that acted on change A and recorded only
+/// non-acting brief events on change B appears in change B's view as a
+/// `non-acting` participant with its exact share, never inventing an
+/// `implementer` role, and conserves every token, cost quantity, and
+/// remainder identically across single change A, single change B, union A+B,
+/// `--footprint`, and `cost evidence`. Rejects dropping the share from B's
+/// view or assigning an invented `implementer` role.
+#[test]
+fn a_divided_participant_with_only_brief_events_on_one_change_shows_non_acting_share_and_conserves()
+{
+    let repo = Repo::new();
+    pi_session(
+        &repo.home,
+        REVIEWER,
+        &[
+            ("10:05:00", 10),
+            ("10:15:00", 100),
+            ("10:25:00", 3),
+            ("10:35:00", 1000),
+            ("10:45:00", 7),
+        ],
+    );
+    let (a, b) = (change(&repo, "acting"), change(&repo, "brief-only"));
+    start(&repo, REVIEWER, &a, "10:00:00");
+    verdict(&repo, REVIEWER, &a, "10:20:00");
+    brief(&repo, REVIEWER, &b, "Initial contract.", None, "10:30:00");
+    brief(
+        &repo,
+        REVIEWER,
+        &b,
+        "Refined contract.",
+        Some("tighten scope"),
+        "10:50:00",
+    );
+
+    let key = format!("pi:{REVIEWER}");
+    let view_a = report(&repo, &[&a]);
+    let view_b = report(&repo, &[&b]);
+    let view_union = report(&repo, &[&a, &b]);
+    let view_footprint = report(&repo, &["--footprint", &key]);
+
+    // The session's split is identical across every view and conserves the whole (1120 = 110 + 1007 + 3).
+    let split_a = &session(&view_a, &key)["split"];
+    for (name, view) in [
+        ("single B", &view_b),
+        ("union A+B", &view_union),
+        ("footprint", &view_footprint),
+    ] {
+        let row = session(view, &key);
+        assert_eq!(row["kind"], "participant", "{name}: {row:#}");
+        assert_eq!(&row["split"], split_a, "{name} split differs");
+        assert_eq!(
+            row["split"]["conservation"]["status"], "conserved",
+            "{name}: {row:#}"
+        );
+        // Never invent an implementer role in any surface.
+        assert!(
+            !row["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|role| role == "implementer"),
+            "{name} invented implementer: {row:#}"
+        );
+        assert!(
+            !table_row(view, &key)["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|role| role == "implementer"),
+            "{name} table invented implementer: {view:#}"
+        );
+    }
+
+    // Single change B shows the non-acting participant row and its exact share.
+    let row_b = session(&view_b, &key);
+    assert_eq!(row_b["roles"], json!(["non-acting"]), "{row_b:#}");
+    assert_eq!(
+        row_b["participant"]["roles"],
+        json!(["non-acting"]),
+        "{row_b:#}"
+    );
+    assert_eq!(row_b["participant"]["spans"], 2, "{row_b:#}");
+    let trow_b = table_row(&view_b, &key);
+    assert_eq!(trow_b["roles"], json!(["non-acting"]), "{trow_b:#}");
+    assert_eq!(trow_b["status"], "split ×2", "{trow_b:#}");
+    assert_eq!(trow_b["counted"], false, "{trow_b:#}");
+    assert_eq!(trow_b["share"], true, "{trow_b:#}");
+    let part_b = participant_row(work(&view_b, &b), &key);
+    assert_eq!(part_b["roles"], json!(["non-acting"]), "{part_b:#}");
+    assert_eq!(part_b["counted"], false, "{part_b:#}");
+    assert_eq!(part_b["share"], true, "{part_b:#}");
+    assert_eq!(
+        participant_row(&view_b["union"], &key)["roles"],
+        json!(["non-acting"]),
+        "{view_b:#}"
+    );
+    assert!(
+        view_b["coverage"]["assignment"]["outside"]["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "measured non-acting participant is not outside: {view_b:#}"
+    );
+
+    // Exact token, cost, and remainder conservation across single A, single B, union A+B, and footprint.
+    let direct_a = &work(&view_a, &a)["direct"];
+    let direct_b = &work(&view_b, &b)["direct"];
+    assert_eq!(uncached(direct_a), Some(110), "{direct_a:#}");
+    assert_eq!(usd(direct_a), Some(0.11), "{direct_a:#}");
+    assert_eq!(uncached(direct_b), Some(1007), "{direct_b:#}");
+    assert_eq!(usd(direct_b), Some(1.007), "{direct_b:#}");
+    assert_eq!(uncached(&view_a["union"]), Some(110));
+    assert_eq!(uncached(&view_b["union"]), Some(1007));
+    let cell_tokens = |cell: &Value| {
+        cell["amount"]
+            .as_u64()
+            .or_else(|| cell["known_subtotal"].as_u64())
+    };
+    let cell_usd = |cell: &Value| {
+        cell["amount"]
+            .as_f64()
+            .or_else(|| cell["known_subtotal"].as_f64())
+    };
+    assert_eq!(
+        cell_tokens(&view_a["table"]["unattributed"]["tokens"]),
+        Some(1010),
+        "{view_a:#}"
+    );
+    assert_eq!(
+        cell_tokens(&view_b["table"]["unattributed"]["tokens"]),
+        Some(113),
+        "{view_b:#}"
+    );
+
+    for (name, view) in [("union A+B", &view_union), ("footprint", &view_footprint)] {
+        assert_eq!(
+            uncached(&work(view, &a)["direct"]),
+            Some(110),
+            "{name} work A"
+        );
+        assert_eq!(usd(&work(view, &a)["direct"]), Some(0.11), "{name} work A");
+        assert_eq!(
+            uncached(&work(view, &b)["direct"]),
+            Some(1007),
+            "{name} work B"
+        );
+        assert_eq!(usd(&work(view, &b)["direct"]), Some(1.007), "{name} work B");
+        assert_eq!(uncached(&view["union"]), Some(1117), "{name} union");
+        assert_eq!(usd(&view["union"]), Some(1.117), "{name} union");
+        assert_eq!(
+            cell_tokens(&view["table"]["unattributed"]["tokens"]),
+            Some(3),
+            "{name} remainder"
+        );
+        assert_eq!(
+            cell_usd(&view["table"]["unattributed"]["usd"]),
+            Some(0.003),
+            "{name} remainder usd"
+        );
+        assert_eq!(
+            participant_row(work(view, &a), &key)["roles"],
+            json!(["reviewer"]),
+            "{name} A participant role"
+        );
+        assert_eq!(
+            participant_row(work(view, &b), &key)["roles"],
+            json!(["non-acting"]),
+            "{name} B participant role"
+        );
+        assert_eq!(
+            participant_row(&view["union"], &key)["roles"],
+            json!(["reviewer"]),
+            "{name} union participant role"
+        );
+    }
+
+    // Compact table, `--detail`, and `--by role` on single B show `non-acting` and never `implementer`.
+    for args in [
+        vec!["cost", "show", &b],
+        vec!["cost", "show", "--detail", &b],
+        vec!["cost", "show", "--by", "role", &b],
+    ] {
+        let text = stdout(repo.arc(&repo.root).args(&args));
+        assert!(text.contains("non-acting"), "{args:?}:\n{text}");
+        assert!(
+            !text.contains("implementer") && !text.contains("impl"),
+            "{args:?} invented implementer:\n{text}"
+        );
+    }
+
+    // Evidence export for single B matches single A and `--all` event-for-event.
+    let ev_a = evidence_events(&repo, &[&a], REVIEWER);
+    let ev_b = evidence_events(&repo, &[&b], REVIEWER);
+    let ev_all = evidence_events(&repo, &["--all"], REVIEWER);
+    assert_eq!(ev_b.len(), 4, "{ev_b:#?}");
+    assert_eq!(ev_b, ev_a, "single B evidence differs from single A");
+    assert_eq!(ev_b, ev_all, "single B evidence differs from --all");
+    let b_events: Vec<&Value> = ev_b
+        .iter()
+        .filter(|event| event["work"]["label"] == b.as_str())
+        .collect();
+    assert_eq!(b_events.len(), 2, "{ev_b:#?}");
+    assert!(
+        b_events.iter().all(|event| event.get("role").is_none()),
+        "non-acting brief events carry no acting role in evidence: {b_events:#?}"
+    );
+}
+
+/// Claim: an unbound session whose only events in the entire ledger are
+/// non-acting stays outside assignment coverage and never becomes a
+/// participant row. Rejects turning every session that opens or briefs a
+/// change into a participant when it never acted anywhere.
+#[test]
+fn a_session_with_only_non_acting_events_everywhere_stays_outside_assignment_coverage() {
+    let repo = Repo::new();
+    let observer = "019a0000-0000-7000-8000-0000000000e9";
+    pi_session(&repo.home, observer, &[("10:05:00", 50), ("10:35:00", 60)]);
+    let (a, b) = (change(&repo, "obs-a"), change(&repo, "obs-b"));
+    brief(&repo, observer, &a, "Contract A.", None, "10:10:00");
+    brief(&repo, observer, &b, "Contract B.", None, "10:40:00");
+
+    let view = report(&repo, &[&a, &b]);
+    assert!(
+        view["sessions"].as_array().unwrap().is_empty(),
+        "non-acting-only session must not become a participant row: {view:#}"
+    );
+    let outside = view["coverage"]["assignment"]["outside"]["sessions"]
+        .as_array()
+        .unwrap();
+    assert!(
+        outside
+            .iter()
+            .any(|row| row["harness"] == "pi" && row["session"] == observer && row["events"] == 2),
+        "non-acting-only session stays outside with its event count: {view:#}"
+    );
+}
