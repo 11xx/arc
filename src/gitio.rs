@@ -4215,6 +4215,40 @@ struct ReplayRepository {
     committer_email: String,
 }
 
+fn env_nonempty(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Resolve and validate the Git committer identity that commit replay will
+/// stamp before moving any branch ref. Refuses missing identity or a
+/// reserved-domain email (outside debug test fixtures) so replay never
+/// advances a branch onto commits `arc snapshot` would immediately reject.
+pub fn replay_committer_identity(cwd: &Path) -> Result<(String, String)> {
+    let name = env_nonempty("GIT_COMMITTER_NAME")
+        .or_else(|| git_config_value(cwd, "user.name"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot replay commits without a Git committer name; set user.name (for example `git config user.name '<name>'`) or GIT_COMMITTER_NAME"
+            )
+        })?;
+    let email = env_nonempty("GIT_COMMITTER_EMAIL")
+        .or_else(|| git_config_value(cwd, "user.email"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot replay commits without a Git committer email; set user.email (for example `git config user.email '<email>'`) or GIT_COMMITTER_EMAIL"
+            )
+        })?;
+    if !crate::git_health::fixture_identity(cwd) && crate::git_health::reserved_domain(&email) {
+        bail!(
+            "cannot replay commits with reserved-domain committer email {email:?}; set a real user.email (for example `git config user.email '<email>'`) or GIT_COMMITTER_EMAIL"
+        );
+    }
+    Ok((name, email))
+}
+
 impl ReplayRepository {
     fn create(cwd: &Path) -> Result<Self> {
         let parent = match preview::directory() {
@@ -4222,10 +4256,12 @@ impl ReplayRepository {
             None => crate::config::temp_dir()?,
         };
         let mut repository = Self::create_in(cwd, &parent)?;
-        repository.committer_name =
-            git_config_value(cwd, "user.name").unwrap_or_else(|| "arc replay".into());
-        repository.committer_email =
-            git_config_value(cwd, "user.email").unwrap_or_else(|| "arc-replay@invalid".into());
+        repository.committer_name = env_nonempty("GIT_COMMITTER_NAME")
+            .or_else(|| git_config_value(cwd, "user.name"))
+            .unwrap_or_else(|| "arc replay".into());
+        repository.committer_email = env_nonempty("GIT_COMMITTER_EMAIL")
+            .or_else(|| git_config_value(cwd, "user.email"))
+            .unwrap_or_else(|| "arc-replay@invalid".into());
         Ok(repository)
     }
 

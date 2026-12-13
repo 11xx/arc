@@ -169,7 +169,7 @@ impl std::fmt::Display for ReservedCommit {
     }
 }
 
-fn reserved_domain(email: &str) -> bool {
+pub(crate) fn reserved_domain(email: &str) -> bool {
     let domain = email
         .rsplit_once('@')
         .map(|(_, domain)| domain.trim_end_matches('.').to_ascii_lowercase())

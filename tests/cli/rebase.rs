@@ -1691,3 +1691,95 @@ fn stacked_rebase_removed_worktree_abort_head_name_check_and_slot_detach_guard()
         "{close_out}"
     );
 }
+
+#[test]
+fn rebase_refuses_missing_or_reserved_committer_identity_before_moving_branch() {
+    let repo = Repo::new();
+    // Seed commits with a real non-reserved author/committer identity so the
+    // only identity condition under test is the replay committer guard.
+    git(&repo.root, &["config", "user.name", "Real Author"]);
+    git(&repo.root, &["config", "user.email", "author@real.org"]);
+    let p_id = change_id_of(&stdout(repo.arc(&repo.root).args(["begin", "id-parent"])));
+    let p_wt = repo.home.join(".worktrees/repo-id-parent");
+    repo.commit(&p_wt, "p.txt", "p1\n", "feat: p1");
+    let p_rev1 = repo.head(&p_wt);
+    stdout(repo.arc(&p_wt).args(["snapshot", &p_id]));
+
+    let c_id =
+        change_id_of(&stdout(repo.arc(&repo.root).args([
+            "begin", "id-child", "--base", &p_rev1, "--target", "master",
+        ])));
+    let c_wt = repo.home.join(".worktrees/repo-id-child");
+    repo.commit(&c_wt, "c.txt", "c1\n", "feat: c1");
+    let c_rev_before = repo.head(&c_wt);
+    stdout(repo.arc(&c_wt).args(["snapshot", &c_id]));
+
+    // Advance both master and parent so both target and --parent rebases have work to do.
+    repo.commit(&repo.root, "m.txt", "m1\n", "feat: master move");
+    repo.commit(&p_wt, "p2.txt", "p2\n", "feat: p2");
+    stdout(repo.arc(&p_wt).args(["snapshot", &p_id]));
+
+    // Remove the local git identity and test-fixture override so the committer
+    // email is genuinely absent.
+    git(&repo.root, &["config", "--unset-all", "user.email"]);
+    let before_events = event_count(&repo, &c_id);
+
+    let mut target_missing = repo.arc(&c_wt);
+    target_missing
+        .env_remove("ARC_TEST_FIXTURE_IDENTITY")
+        .env_remove("GIT_COMMITTER_EMAIL")
+        .args(["rebase", &c_id]);
+    let target_missing_out = target_missing.assert().failure().get_output().clone();
+    let target_missing_err = String::from_utf8_lossy(&target_missing_out.stderr);
+    assert!(
+        target_missing_err.contains("cannot replay commits without a Git committer email"),
+        "{target_missing_err}"
+    );
+    assert_eq!(repo.head(&c_wt), c_rev_before);
+    assert_eq!(event_count(&repo, &c_id), before_events);
+
+    let mut stacked_missing = repo.arc(&c_wt);
+    stacked_missing
+        .env_remove("ARC_TEST_FIXTURE_IDENTITY")
+        .env_remove("GIT_COMMITTER_EMAIL")
+        .args(["rebase", &c_id, "--parent", &p_id]);
+    let stacked_missing_out = stacked_missing.assert().failure().get_output().clone();
+    let stacked_missing_err = String::from_utf8_lossy(&stacked_missing_out.stderr);
+    assert!(
+        stacked_missing_err.contains("cannot replay commits without a Git committer email"),
+        "{stacked_missing_err}"
+    );
+    assert_eq!(repo.head(&c_wt), c_rev_before);
+    assert_eq!(event_count(&repo, &c_id), before_events);
+
+    // Reserved-domain user.email without the debug fixture override must also
+    // refuse before moving the branch.
+    git(
+        &repo.root,
+        &["config", "user.email", "nobody@example.invalid"],
+    );
+    let mut reserved_cmd = repo.arc(&c_wt);
+    reserved_cmd
+        .env_remove("ARC_TEST_FIXTURE_IDENTITY")
+        .env_remove("GIT_COMMITTER_EMAIL")
+        .args(["rebase", &c_id]);
+    let reserved_out = reserved_cmd.assert().failure().get_output().clone();
+    let reserved_err = String::from_utf8_lossy(&reserved_out.stderr);
+    assert!(
+        reserved_err.contains("reserved-domain committer email"),
+        "{reserved_err}"
+    );
+    assert_eq!(repo.head(&c_wt), c_rev_before);
+    assert_eq!(event_count(&repo, &c_id), before_events);
+
+    // Supplying a real committer identity via GIT_COMMITTER_* succeeds cleanly
+    // even when git config carries the reserved email.
+    let mut env_id_cmd = repo.arc(&c_wt);
+    env_id_cmd
+        .env_remove("ARC_TEST_FIXTURE_IDENTITY")
+        .env("GIT_COMMITTER_NAME", "Real Replayer")
+        .env("GIT_COMMITTER_EMAIL", "replayer@real.org")
+        .args(["rebase", &c_id, "--parent", &p_id]);
+    env_id_cmd.assert().success();
+    assert_ne!(repo.head(&c_wt), c_rev_before);
+}

@@ -3612,6 +3612,10 @@ pub fn rebase(ctx: &Ctx, reference: &str, options: RebaseOptions) -> Result<i32>
         requested_contributors.is_some(),
         chrono::Utc::now(),
     )?;
+    // Replayed commits take the repository's committer identity; refuse a
+    // missing or reserved-domain committer before moving the branch or writing
+    // retention refs so snapshot cannot fail after the branch has moved.
+    gitio::replay_committer_identity(&wt)?;
 
     let carry_approval = replay_of.is_some()
         && requested_contributors.is_none()
@@ -4621,8 +4625,11 @@ fn rebase_onto_parent(
     ensure_no_conflicting_rewrites(&store, &old_commits)?;
 
     // Authority, claim, and commit-health checks before branch mutation.
-    // Check both parent commits on the integration target and the child's
-    // replayed range so post-move snapshot_holding cannot fail on reserved
+    // Validate the committer identity that replay will stamp before moving the
+    // branch, alongside both parent commits on the integration target and the
+    // child's replayed range so post-move snapshot_holding cannot fail on
+    // reserved addresses.
+    gitio::replay_committer_identity(&wt)?;
     // identities carried by either range.
     ensure_target_declared_actor_if_readable(ctx, &store, &child_st)?;
     super::review::ensure_attribution_over_claim(
