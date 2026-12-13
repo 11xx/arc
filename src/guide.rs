@@ -689,6 +689,13 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     arc journal consume --kind KIND --disposition FILE --dry-run
                          Preview an exact local selection. See journal consume
                          --help for evidence, claims and explicit --apply.
+    arc journal park FILE [--reason TEXT] [--dry-run]
+    arc journal unpark FILE [--reason TEXT] [--park-id ID] [--dry-run]
+                         Move any live actionable artifact to the later tier and
+                         back without changing its file, kind, IDs, claims, or
+                         history. `later` filings start parked and unpark to
+                         primary. Consumed items are refused; `--park-id` rejects
+                         stale concurrent transitions. Supports `--global`.
   Pending
   storage moves appear in journal doctor and must be retried before other
   writes; the retry validates the operation's paths and body digest.
@@ -3060,8 +3067,9 @@ END A SESSION (what the next one reads)
   still supply session activity.
 
   `arc journal --global` selects that journal from any directory for all
-  kinds and their positions and corrections, including `memory`,
-  `show`, `list`, `memories`, `consume`, `reopen`, `position`, `export` and `import`.
+  kinds and their positions and corrections, including `memory`, `show`,
+  `list`, `memories`, `consume`, `reopen`, `park`, `unpark`, `position`,
+  `export` and `import`.
   Project directory mappings and `ARC_JOURNAL_DIR` do not redirect this scope.
   Promotion takes a live project memory, preserves its body in the global
   journal, links the journals in both directions and consumes the project
@@ -8893,7 +8901,8 @@ SCHEMAS
 
   Optional fields in `journal-events/2` preserve older inputs:
   - `pinned` `guide`; `consumed` `promoted_to_global`; `reopened` `reopens`;
-    `position` `accepts`, `accepts_revision`; `note`/`consumed` `decision_basis`.
+    `parked` `park_id`; `unparked` `unparks`; `position` `accepts`,
+    `accepts_revision`; `note`/`consumed` `decision_basis`.
   - `note`/`evidence` `feedback_key`, `feedback_route`; `evidence` `relation`,
     `relation_scope`, `evidence_payload_digest`, `digest`.
   - Writes/appends `attachments` (`path`, `sha256`, `media_type`, `bytes`),
@@ -8902,8 +8911,8 @@ SCHEMAS
   `journal-events/2` omits unestablished harness or session keys.
   Owned claim and lane events need complete identities. An incomplete
   event is unsupported and cannot change ownership. Other kinds include
-  `evidence`, `reopened`, `relocated`, `redacted`, `pinned`, `unpinned` and
-  `published`. The `workbench-opened`, `-adopted`, `-linked`, `-closed`,
+  `evidence`, `reopened`, `parked`, `unparked`, `relocated`, `redacted`,
+  `pinned`, `unpinned` and `published`. The `workbench-opened`, `-adopted`, `-linked`, `-closed`,
   `-archived` and `-unarchived` events name a workbench without a `file`.
   Readers also accept `journal-events/1` with both keys. Either key set
   to `unknown` reads as absent. Journal bundles and spools (including

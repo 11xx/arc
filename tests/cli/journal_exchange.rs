@@ -2917,3 +2917,132 @@ fn journal_exchange_round_trips_decision_basis_and_refuses_dangling_position() {
     let res = import(&b, &tampered, false);
     assert!(!res.status.success());
 }
+
+/// Claim: `parked` and `unparked` events round-trip cleanly through journal
+/// exchange, and bound `unparks` targets ensure independent concurrent parks
+/// (including historical `-later.md` artifacts) converge deterministically on
+/// both replicas regardless of import order.
+#[test]
+fn park_and_unpark_exchange_round_trip_and_concurrent_replica_convergence() {
+    let a = Repo::new();
+    let b = Repo::new();
+    pair(&a, &b, "alpha", "beta");
+
+    let disc = write_artifact(
+        &a,
+        "arch-debate",
+        "discussion",
+        "# Arch debate\n\nOpen architecture question.\n",
+    );
+    let legacy_later = write_artifact(
+        &a,
+        "legacy-deferred",
+        "later",
+        "# Legacy deferred\n\nStarted as later.\n",
+    );
+
+    // Seed both artifacts onto replica B first.
+    let seed = bundle_file(&a, "seed");
+    export(&a, &[&disc, &legacy_later], &seed);
+    assert!(import(&b, &seed, false).status.success());
+
+    // Replica A parks `disc`, exports to B, then unparks `disc` (`unparks: prk-A`).
+    a.arc(&a.root)
+        .args(["journal", "park", &disc, "--reason", "alpha hold"])
+        .assert()
+        .success();
+    let b_parked_bundle = bundle_file(&a, "a-parked");
+    export(&a, &[&disc], &b_parked_bundle);
+    assert!(import(&b, &b_parked_bundle, false).status.success());
+
+    let b_open_parked = json_stdout(b.arc(&b.root).args(["journal", "open", "--json"]));
+    assert!(
+        b_open_parked["later"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["file"] == disc && r["parked"]["reason"] == "alpha hold"),
+        "{b_open_parked}"
+    );
+
+    // Now A unparks `disc` and B independently unparks and re-parks `disc` (`prk-B`).
+    a.arc(&a.root)
+        .args(["journal", "unpark", &disc, "--reason", "alpha done waiting"])
+        .assert()
+        .success();
+    b.arc(&b.root)
+        .args(["journal", "unpark", &disc])
+        .assert()
+        .success();
+    b.arc(&b.root)
+        .args(["journal", "park", &disc, "--reason", "beta fresh hold"])
+        .assert()
+        .success();
+
+    // Exchange both directions: A's `unparked(prk-A)` must NOT clear B's newer `prk-B`.
+    let a_to_b = bundle_file(&a, "a-unparked");
+    export(&a, &[&disc], &a_to_b);
+    let b_to_a = bundle_file(&b, "b-reparked");
+    export(&b, &[&disc], &b_to_a);
+    assert!(import(&b, &a_to_b, false).status.success());
+    assert!(import(&a, &b_to_a, false).status.success());
+
+    for (name, repo) in [("alpha", &a), ("beta", &b)] {
+        let open = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+        let row = open["later"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["file"] == disc)
+            .unwrap_or_else(|| panic!("{name} lost concurrent park: {open}"));
+        assert_eq!(row["parked"]["reason"], "beta fresh hold", "{name}: {row}");
+    }
+
+    // Historical `-later.md` convergence: A unparks (`kind:later`) and re-parks (`prk-1`);
+    // B independently unparks (`kind:later`). Importing B's `unparked(kind:later)` into A
+    // must NOT clear A's subsequent `prk-1`.
+    a.arc(&a.root)
+        .args(["journal", "unpark", &legacy_later])
+        .assert()
+        .success();
+    a.arc(&a.root)
+        .args([
+            "journal",
+            "park",
+            &legacy_later,
+            "--reason",
+            "reparked on alpha",
+        ])
+        .assert()
+        .success();
+    b.arc(&b.root)
+        .args(["journal", "unpark", &legacy_later])
+        .assert()
+        .success();
+
+    let a_later_bundle = bundle_file(&a, "a-later");
+    export(&a, &[&legacy_later], &a_later_bundle);
+    let b_later_bundle = bundle_file(&b, "b-later");
+    export(&b, &[&legacy_later], &b_later_bundle);
+    assert!(import(&b, &a_later_bundle, false).status.success());
+    assert!(import(&a, &b_later_bundle, false).status.success());
+
+    for (name, repo) in [("alpha", &a), ("beta", &b)] {
+        let open = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+        let row = open["later"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["file"] == legacy_later)
+            .unwrap_or_else(|| panic!("{name} lost reparked later item: {open}"));
+        assert_eq!(
+            row["parked"]["reason"], "reparked on alpha",
+            "{name}: {row}"
+        );
+        let doc = json_stdout(repo.arc(&repo.root).args(["journal", "doctor", "--json"]));
+        assert!(
+            doc["problems"].as_array().unwrap().is_empty(),
+            "{name}: {doc}"
+        );
+    }
+}

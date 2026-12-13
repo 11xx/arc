@@ -141,6 +141,9 @@ impl Observation<'_> {
     fn records(&mut self, own: &[JournalEvent], file: &str, entry: Option<&str>) -> Value {
         let amendments = Amendments::collect(own, file);
         let active = active_consumptions(own, file);
+        let active_park_list = parse_artifact_name(file)
+            .map(|(_, _, kind)| active_parks(own, file, &kind))
+            .unwrap_or_default();
         let mut records = Vec::new();
         let mut count = 0;
         for e in own.iter().rev().filter(|e| e.file.as_deref() == Some(file)) {
@@ -151,6 +154,8 @@ impl Observation<'_> {
                     | "transition"
                     | "consumed"
                     | "reopened"
+                    | "parked"
+                    | "unparked"
                     | "answer"
                     | "question"
                     | "retraction"
@@ -202,6 +207,15 @@ impl Observation<'_> {
                 disposition::history(e, &amendments, &mut row);
                 row["id"] = json!(e.consumption_id());
                 row["active"] = json!(active.iter().any(|a| std::ptr::eq(a.event, e)));
+            }
+            if e.event == "parked" {
+                row["id"] = json!(e.effective_park_id());
+                row["active"] = json!(active_park_list
+                    .iter()
+                    .any(|p| p.event.is_some_and(|ev| std::ptr::eq(ev, e))));
+            }
+            if e.event == "unparked" {
+                row["unparks"] = json!(e.unparks);
             }
             records.push(row);
         }

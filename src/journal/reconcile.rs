@@ -967,7 +967,7 @@ pub(super) fn run(ctx: &Ctx, global: bool, options: Options) -> Result<i32> {
             || (!global
                 && !ledger_known
                 && ids.is_empty()
-                && matches!(fate.as_str(), "open" | "superseded"))
+                && matches!(fate.as_str(), "open" | "parked" | "superseded"))
         {
             fate = "unknown".into();
         } else if filing_is_stale(

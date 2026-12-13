@@ -2199,6 +2199,48 @@ pub enum JournalCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Park a live actionable artifact in the later tier without changing its
+    /// filename, kind, entry IDs, claims, positions, evidence, or history.
+    ///
+    /// Appends a typed `parked` event under the transition lock. Consumed,
+    /// archived, relocated, pending-transition, non-actionable, and
+    /// already-parked artifacts are refused without writing. `--dry-run`
+    /// validates and previews without writing. `--global` targets the operator
+    /// journal.
+    Park {
+        /// Artifact filename inside the journal dir (a name, not a path)
+        filename: String,
+        /// Optional single-line reason recorded on the `parked` event
+        #[arg(long, visible_alias = "note")]
+        reason: Option<String>,
+        /// Validate and preview without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Restore a parked artifact to its home queue tier without changing its
+    /// filename, kind, entry IDs, claims, positions, evidence, or history.
+    ///
+    /// Appends typed `unparked` event(s) bound to each active park state under
+    /// the transition lock (including historical `later`-kind filings).
+    /// Consumed artifacts are refused so closed work is never revived; use
+    /// `journal reopen` to reverse a consumption. Passing `--park-id` rejects
+    /// stale or concurrent transitions whose active park state no longer
+    /// matches. `--dry-run` validates and previews without writing. `--global`
+    /// targets the operator journal.
+    Unpark {
+        /// Artifact filename inside the journal dir (a name, not a path)
+        filename: String,
+        /// Optional single-line reason recorded on each `unparked` event
+        #[arg(long, visible_alias = "note")]
+        reason: Option<String>,
+        /// Require and reverse only this exact active park ID (or `kind:later`),
+        /// refusing if the standing park state changed concurrently
+        #[arg(long = "park-id", value_name = "ID")]
+        park_id: Option<String>,
+        /// Validate and preview without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Change a live artifact's workflow kind without rewriting history: a
     /// typed successor is written, linked back with `supersedes`, and the
     /// source is retired as superseded. The safe manual sequence, performed
@@ -2504,6 +2546,8 @@ impl JournalCmd {
             JournalCmd::Consume { dry_run, .. }
             | JournalCmd::Transition { dry_run, .. }
             | JournalCmd::Reopen { dry_run, .. }
+            | JournalCmd::Park { dry_run, .. }
+            | JournalCmd::Unpark { dry_run, .. }
             | JournalCmd::Relocate { dry_run, .. }
             | JournalCmd::Redact { dry_run, .. } => !dry_run,
             _ => true,
@@ -2995,6 +3039,23 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             &reason,
             dry_run,
         ),
+        JournalCmd::Park {
+            filename,
+            reason,
+            dry_run,
+        } => park(ctx, &filename, reason.as_deref(), dry_run),
+        JournalCmd::Unpark {
+            filename,
+            reason,
+            park_id,
+            dry_run,
+        } => unpark(
+            ctx,
+            &filename,
+            reason.as_deref(),
+            park_id.as_deref(),
+            dry_run,
+        ),
         JournalCmd::Transition {
             filename,
             to,
@@ -3445,6 +3506,17 @@ impl JournalEvent {
     /// artifact differ in it, so a `reopened` event carrying `reopens` reverses
     /// only the exact consumption it targets.
     pub(crate) fn consumption_id(&self) -> Option<String> {
+        let bytes = serde_json::to_vec(self).ok()?;
+        Some(hex::encode(Sha256::digest(bytes)))
+    }
+
+    /// The identity of one `parked` event: its explicit `park_id` when
+    /// recorded, or the hex SHA-256 digest of its canonical serialized record
+    /// for hand-written events that omit `park_id`.
+    pub(crate) fn effective_park_id(&self) -> Option<String> {
+        if let Some(id) = self.park_id.as_deref() {
+            return Some(id.to_string());
+        }
         let bytes = serde_json::to_vec(self).ok()?;
         Some(hex::encode(Sha256::digest(bytes)))
     }
@@ -6257,7 +6329,9 @@ fn doctor(ctx: &Ctx, json: bool) -> Result<i32> {
         });
     }
     for event in &events {
-        if ["consumed", "reopened", "archived"].contains(&event.event.as_str()) {
+        if ["consumed", "reopened", "parked", "unparked", "archived"]
+            .contains(&event.event.as_str())
+        {
             if let Some(file) = &event.file {
                 // Only artifact-shaped names are references; legacy or
                 // hand-written prose in the file field is not a dangle.
@@ -9005,6 +9079,8 @@ pub(crate) struct FiledItem {
     supersedes_relocated: bool,
     last_activity: String,
     pub(crate) fate: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parked: Option<ParkInfo>,
     untouched_days: Option<i64>,
     changes: Vec<String>,
     /// Evidence blocks appended to the item.
@@ -9130,6 +9206,9 @@ fn filing_fate(related: &[JournalEvent], file: &str, promotions: &[String]) -> S
         "taken".to_string()
     } else if let Some(outcome) = consumption(related, file) {
         outcome
+    } else if parse_artifact_name(file).is_some_and(|(_, _, kind)| is_parked(related, file, &kind))
+    {
+        "parked".to_string()
     } else {
         "open".to_string()
     }
@@ -9260,6 +9339,7 @@ fn filed_report_in_with_states(
         promotions.sort();
         promotions.dedup();
         let fate = filing_fate(related, file, &promotions);
+        let parked = park_info(related, file, &kind);
         let evidence = related
             .iter()
             .filter(|event| event.event == "evidence" && event.file.as_deref() == Some(file))
@@ -9306,6 +9386,7 @@ fn filed_report_in_with_states(
                 .is_some_and(|origin| relocation(index.of(origin), origin).is_some()),
             last_activity: activity.to_rfc3339(),
             fate,
+            parked,
             untouched_days,
             changes: promotions,
             evidence,
@@ -13689,6 +13770,16 @@ pub(crate) struct JournalEvent {
     /// consumption stands before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reopens: Option<String>,
+    /// Stable ID of a `parked` lifecycle event (`prk-...`), keeping repeated
+    /// park cycles on the same artifact distinct even within one second and
+    /// across replica exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) park_id: Option<String>,
+    /// The park state an `unparked` event reverses: a `park_id` (`prk-...`),
+    /// a 64-hex event digest, or `"kind:later"` for a `later`-kind artifact's
+    /// initial parked state. Absent on an unbound hand-written reversal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unparks: Option<String>,
     /// The recorded session or intake item this entry was distilled out of,
     /// when it was distilled rather than authored. Absent means the entry was
     /// authored here, which is what every event written without the field
@@ -14140,6 +14231,8 @@ impl JournalEvent {
             amendment_id: None,
             settlement: None,
             reopens: None,
+            park_id: None,
+            unparks: None,
             source: None,
             item_key: None,
             promoted_by: None,
@@ -14466,6 +14559,22 @@ impl JournalEvent {
                         id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
                     })
             }
+            "parked" => {
+                self.artifact_file()
+                    && self.park_id.as_deref().is_none_or(valid_park_id)
+                    && self
+                        .note
+                        .as_deref()
+                        .is_none_or(|note| !note.trim().is_empty() && !note.contains(['\n', '\r']))
+            }
+            "unparked" => {
+                self.artifact_file()
+                    && self.unparks.as_deref().is_none_or(valid_unparks_target)
+                    && self
+                        .note
+                        .as_deref()
+                        .is_none_or(|note| !note.trim().is_empty() && !note.contains(['\n', '\r']))
+            }
             "archived" => self.file.is_some(),
             "unarchived" => self.artifact_file(),
             "relocated" => {
@@ -14769,6 +14878,22 @@ fn parse_claim_stage(value: &str) -> Option<ClaimStage> {
 
 fn valid_evidence_id(value: &str) -> bool {
     prefixed_id(value, "evd-")
+}
+
+const INITIAL_LATER_PARK_ID: &str = "kind:later";
+
+fn new_park_id() -> String {
+    format!("prk-{}", ulid::Ulid::new().to_string().to_ascii_lowercase())
+}
+
+fn valid_park_id(value: &str) -> bool {
+    prefixed_id(value, "prk-")
+}
+
+fn valid_unparks_target(value: &str) -> bool {
+    value == INITIAL_LATER_PARK_ID
+        || valid_park_id(value)
+        || (value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn valid_position_id(value: &str) -> bool {
@@ -15683,6 +15808,8 @@ fn is_recognized_event_name(kind: &str) -> bool {
             | "evidence"
             | "consumed"
             | "reopened"
+            | "parked"
+            | "unparked"
             | "archived"
             | "unarchived"
             | "relocated"
@@ -16008,6 +16135,24 @@ fn event_message(event: &JournalEvent) -> String {
             "reopened {}: {}",
             event.file.as_deref().unwrap_or_default(),
             event.note.as_deref().unwrap_or_default()
+        ),
+        "parked" => format!(
+            "parked {}{}",
+            event.file.as_deref().unwrap_or_default(),
+            event
+                .note
+                .as_deref()
+                .map(|v| format!(": {v}"))
+                .unwrap_or_default()
+        ),
+        "unparked" => format!(
+            "unparked {}{}",
+            event.file.as_deref().unwrap_or_default(),
+            event
+                .note
+                .as_deref()
+                .map(|v| format!(": {v}"))
+                .unwrap_or_default()
         ),
         "transition" => format!(
             "transitioned {} -> {}{}",
@@ -17869,8 +18014,29 @@ pub(crate) struct ArtifactEntry {
     /// `upstream`, `operator`, or `delegate`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) route: Option<String>,
+    /// Standing park state when the live artifact is parked in the later tier,
+    /// either by a `parked` event or by its initial `later` kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) parked: Option<ParkInfo>,
     #[serde(flatten)]
     pub(super) facts: InventoryFacts,
+}
+
+/// Standing park metadata for a live artifact currently in the later tier.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ParkInfo {
+    /// Standing park ID (`prk-...` or event digest), or `"kind:later"` when
+    /// parked by its initial `later` kind.
+    pub(crate) park_id: String,
+    /// `"event"` when parked via `journal park`, `"kind"` when parked by its
+    /// initial `later` kind.
+    pub(crate) basis: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) parked_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) parked_by: Option<RecordedIdentity>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -18345,6 +18511,7 @@ fn live_memories_from(dir: &Path, journal: &[JournalEvent]) -> Result<Vec<Artifa
                 promotion_state: None,
                 feedback_key: None,
                 route: None,
+                parked: None,
                 facts: InventoryFacts::default(),
             })
         })
@@ -18755,6 +18922,141 @@ pub(crate) fn is_consumed(events: &[JournalEvent], filename: &str) -> bool {
     consumption(events, filename).is_some()
 }
 
+/// One currently unreversed park state on an artifact: either an explicit
+/// `parked` event or the implicit initial park state of a `later`-kind filing.
+#[derive(Clone)]
+pub(super) struct ActivePark<'a> {
+    index: usize,
+    pub(super) id: String,
+    pub(super) event: Option<&'a JournalEvent>,
+}
+
+/// Every unreversed park state currently active on `filename`, combining the
+/// initial `later` kind (until reversed) with explicit `parked`/`unparked`
+/// events. Bound `unparked` events remove only their matching park target so
+/// concurrent or later parks survive replica exchange regardless of import
+/// order.
+pub(super) fn active_parks<'a>(
+    events: &'a [JournalEvent],
+    filename: &str,
+    kind: &str,
+) -> Vec<ActivePark<'a>> {
+    let mut initial_later = kind == LATER_KIND;
+    let mut revoked_bound: HashSet<&str> = HashSet::new();
+    for event in events {
+        if event.file.as_deref() != Some(filename) || !event.known() {
+            continue;
+        }
+        if event.event == "unparked" {
+            if let Some(target) = event.unparks.as_deref() {
+                revoked_bound.insert(target);
+            }
+        }
+    }
+    if revoked_bound.contains(INITIAL_LATER_PARK_ID) {
+        initial_later = false;
+    }
+    let mut active: Vec<ActivePark<'a>> = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        if event.file.as_deref() != Some(filename) || !event.known() {
+            continue;
+        }
+        match event.event.as_str() {
+            "parked" => {
+                let Some(id) = event.effective_park_id() else {
+                    continue;
+                };
+                if revoked_bound.contains(id.as_str()) {
+                    continue;
+                }
+                if let Some(existing) = active.iter_mut().find(|entry| entry.id == id) {
+                    existing.index = index;
+                    existing.event = Some(event);
+                } else {
+                    active.push(ActivePark {
+                        index,
+                        id,
+                        event: Some(event),
+                    });
+                }
+            }
+            "unparked" if event.unparks.is_none() => {
+                initial_later = false;
+                active.clear();
+            }
+            _ => {}
+        }
+    }
+    if initial_later {
+        active.push(ActivePark {
+            index: 0,
+            id: INITIAL_LATER_PARK_ID.to_string(),
+            event: None,
+        });
+    }
+    active
+}
+
+/// Deterministic standing park state across replicas: explicit `parked` events
+/// take precedence over the implicit `later` kind, then latest timestamp,
+/// highest `park_id`, and latest log index.
+fn select_standing_park<'a, 'b>(active: &'b [ActivePark<'a>]) -> Option<&'b ActivePark<'a>> {
+    active.iter().max_by(|left, right| {
+        left.event
+            .is_some()
+            .cmp(&right.event.is_some())
+            .then_with(|| {
+                left.event
+                    .and_then(JournalEvent::timestamp)
+                    .cmp(&right.event.and_then(JournalEvent::timestamp))
+            })
+            .then_with(|| left.id.cmp(&right.id))
+            .then_with(|| left.index.cmp(&right.index))
+    })
+}
+
+pub(super) fn park_info(events: &[JournalEvent], filename: &str, kind: &str) -> Option<ParkInfo> {
+    if is_consumed(events, filename) {
+        return None;
+    }
+    let active = active_parks(events, filename, kind);
+    let standing = select_standing_park(&active)?;
+    Some(match standing.event {
+        Some(event) => ParkInfo {
+            park_id: standing.id.clone(),
+            basis: "event".to_string(),
+            reason: event.note.clone(),
+            parked_at: Some(event.ts.clone()),
+            parked_by: Some(RecordedIdentity::from(event)),
+        },
+        None => ParkInfo {
+            park_id: standing.id.clone(),
+            basis: "kind".to_string(),
+            reason: None,
+            parked_at: None,
+            parked_by: None,
+        },
+    })
+}
+
+pub(super) fn is_parked(events: &[JournalEvent], filename: &str, kind: &str) -> bool {
+    !is_consumed(events, filename) && !active_parks(events, filename, kind).is_empty()
+}
+
+/// Queue tier derived from orthogonal park state first, then the artifact's
+/// home kind. Unparking a `later`-kind artifact promotes it to `primary`.
+pub(super) fn effective_tier(kind: &str, parked: bool) -> &'static str {
+    if parked {
+        "later"
+    } else {
+        match kind {
+            FEATURE_REQUEST_KIND => "feature-request",
+            FEEDBACK_KIND => "feedback",
+            _ => "primary",
+        }
+    }
+}
+
 /// One todo of a project's journal, live or consumed, hot or archived.
 pub(crate) struct TodoRecord {
     pub(crate) file: String,
@@ -19160,10 +19462,10 @@ fn open_items_from_cached(
             result.pending.push(entry);
             continue;
         }
-        match entry.kind.as_deref() {
-            Some(LATER_KIND) => result.later.push(entry),
-            Some(FEATURE_REQUEST_KIND) => result.feature_requests.push(entry),
-            Some(FEEDBACK_KIND) => result.feedback.push(entry),
+        match entry.facts.tier {
+            Some("later") => result.later.push(entry),
+            Some("feature-request") => result.feature_requests.push(entry),
+            Some("feedback") => result.feedback.push(entry),
             _ => result.open.push(entry),
         }
     }
@@ -19361,10 +19663,10 @@ fn collect_open_in_with_states(
             result.pending.push(item);
             continue;
         }
-        match item.kind.as_deref() {
-            Some(LATER_KIND) => result.later.push(item),
-            Some(FEATURE_REQUEST_KIND) => result.feature_requests.push(item),
-            Some(FEEDBACK_KIND) => result.feedback.push(item),
+        match item.facts.tier {
+            Some("later") => result.later.push(item),
+            Some("feature-request") => result.feature_requests.push(item),
+            Some("feedback") => result.feedback.push(item),
             _ => result.open.push(item),
         }
     }
@@ -19840,6 +20142,10 @@ fn project_one_inventory_item(
         (standing > 0).then_some(standing)
     };
     let verified_event = verified_event_for(related, name);
+    let parked = (!env.archived)
+        .then(|| park_info(related, name, &file_kind))
+        .flatten();
+    let tier = effective_tier(&file_kind, parked.is_some());
     let entry = ArtifactEntry {
         file: name.to_string(),
         timestamp: ts.clone(),
@@ -19873,14 +20179,10 @@ fn project_one_inventory_item(
         promotion_state,
         feedback_key: artifact_feedback_key(related, name),
         route: artifact_feedback_route(related, name),
+        parked,
         facts: InventoryFacts {
             observed_at: Some(env.observed),
-            tier: Some(match file_kind.as_str() {
-                LATER_KIND => "later",
-                FEATURE_REQUEST_KIND => "feature-request",
-                FEEDBACK_KIND => "feedback",
-                _ => "primary",
-            }),
+            tier: Some(tier),
             ledger: Some(env.ledger.clone()),
             checkpoint_tips,
             blockers,
@@ -20359,6 +20661,8 @@ pub(crate) struct LibraryEntry {
     status: &'static str,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pinned: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    parked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     resolution: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -20425,6 +20729,7 @@ pub(crate) fn library_artifacts(hot: &Path) -> Result<Vec<LibraryEntry>> {
         rows.push(LibraryEntry {
             filed_at: filed_at_of(&timestamp),
             pinned: pins::is_pinned(related, &file),
+            parked: storage == "hot" && is_parked(related, &file, &kind),
             changed_at: related
                 .iter()
                 .filter(|event| event.known())
@@ -20680,6 +20985,9 @@ pub(crate) fn render_open_entry_at(f: &ArtifactEntry, prefix: &str) {
         if let Some(state) = f.promotion_state {
             println!("    promotions: {}", state.label());
         }
+        if let Some(reason) = f.parked.as_ref().and_then(|p| p.reason.as_deref()) {
+            println!("    parked: {reason}");
+        }
         if !f.facts.blockers.is_empty() || !f.facts.checkpoint_tips.is_empty() {
             println!(
                 "    recorded blockers: {} · checkpoint tips: {}",
@@ -20819,6 +21127,8 @@ struct ListEntry {
     consumed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parked: Option<ParkInfo>,
 }
 
 #[derive(Serialize)]
@@ -20847,6 +21157,7 @@ fn list(ctx: &Ctx, kind: Option<String>, json: bool) -> Result<i32> {
         let heading = amended_heading(&events, &dir, &name);
         let consumed = consumption(&events, &name);
         let route = artifact_feedback_route(&events, &name);
+        let parked = park_info(&events, &name, &file_kind);
         artifacts.push(ListEntry {
             file: name,
             timestamp: ts,
@@ -20855,6 +21166,7 @@ fn list(ctx: &Ctx, kind: Option<String>, json: bool) -> Result<i32> {
             heading,
             consumed,
             route,
+            parked,
         });
     }
 
@@ -20878,7 +21190,18 @@ fn list(ctx: &Ctx, kind: Option<String>, json: bool) -> Result<i32> {
                 .as_deref()
                 .map(|outcome| format!("  [consumed: {outcome}]"))
                 .unwrap_or_default();
-            println!("  {}  {}{}{}", entry.file, heading, route, consumed);
+            let parked = entry
+                .parked
+                .as_ref()
+                .map(|park| match park.reason.as_deref() {
+                    Some(reason) => format!("  [parked: {reason}]"),
+                    None => "  [parked]".to_string(),
+                })
+                .unwrap_or_default();
+            println!(
+                "  {}  {}{}{}{}",
+                entry.file, heading, route, parked, consumed
+            );
         }
     }
     Ok(0)
@@ -21685,6 +22008,14 @@ fn show_artifact(location: &ArtifactLocation, json: bool) -> Result<i32> {
         });
         if let Some(basis) = decision_basis {
             payload["decision_basis"] = serde_json::to_value(basis)?;
+        }
+        let is_hot = location.hot.join(filename).is_file();
+        if is_hot {
+            if let Some((_, _, kind)) = parse_artifact_name(filename) {
+                if let Some(park) = park_info(&events, filename, &kind) {
+                    payload["parked"] = serde_json::to_value(park)?;
+                }
+            }
         }
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(0);
@@ -23436,6 +23767,8 @@ struct DiscussionSummary {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cited_by: Vec<serde_json::Value>,
     storage: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parked: Option<ParkInfo>,
     resolution_status: Option<String>,
     resolution_basis: Option<String>,
     last_position_at: Option<String>,
@@ -24681,7 +25014,7 @@ fn stance_tally(blocks: &[PositionBlock], amendments: &Amendments) -> (usize, St
 /// resolver-participation flag come from the consumed event correlated against
 /// those position events. Read-only.
 fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
-    let Some((ts, topic, _kind)) = parse_artifact_name(filename) else {
+    let Some((ts, topic, kind)) = parse_artifact_name(filename) else {
         bail!("{filename:?} is not a journal artifact name (<timestamp>-<topic>-<kind>.md)");
     };
     // The view reads what the write allows: `journal position` accepts any
@@ -24808,13 +25141,18 @@ fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
         &indexed_positions,
         unplaced,
     );
+    let storage = if dir.join(filename).try_exists()? {
+        "hot"
+    } else {
+        "archived"
+    };
+    let parked = (storage == "hot")
+        .then(|| park_info(&events, filename, &kind))
+        .flatten();
     let summary = DiscussionSummary {
         cited_by: relations::backlinks(&events, filename, None),
-        storage: if dir.join(filename).try_exists()? {
-            "hot"
-        } else {
-            "archived"
-        },
+        storage,
+        parked,
         resolution_status,
         resolution_basis,
         last_position_at,
@@ -24845,6 +25183,12 @@ fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
     }
 
     println!("discussion: {} (topic {})", summary.file, summary.topic);
+    if let Some(park) = &summary.parked {
+        match park.reason.as_deref() {
+            Some(reason) => println!("parked: {reason} ({})", park.park_id),
+            None => println!("parked: {} ({})", park.basis, park.park_id),
+        }
+    }
     if let Some(age) = summary.age_seconds {
         println!("age: {} old", format_age(age));
     }
@@ -25675,17 +26019,20 @@ fn non_consumed_state(
         }
         return "archived";
     }
+    let parked = is_parked(events, filename, kind);
     let previously_reopened = events
         .iter()
         .rev()
         .filter(|event| event.file.as_deref() == Some(filename) && event.known())
         .find(|event| matches!(event.event.as_str(), "consumed" | "reopened"))
         .is_some_and(|event| event.event == "reopened");
-    match (is_actionable_kind(kind), previously_reopened) {
-        (true, true) => "open (already reopened)",
-        (true, false) => "open",
-        (false, true) => "live (already reopened)",
-        (false, false) => "live",
+    match (parked, is_actionable_kind(kind), previously_reopened) {
+        (true, _, true) => "parked (already reopened)",
+        (true, _, false) => "parked",
+        (false, true, true) => "open (already reopened)",
+        (false, true, false) => "open",
+        (false, false, true) => "live (already reopened)",
+        (false, false, false) => "live",
     }
 }
 
@@ -25943,6 +26290,161 @@ fn reopen(
             );
         }
     }
+    Ok(0)
+}
+
+fn park_reason(reason: Option<&str>) -> Result<Option<String>> {
+    let Some(reason) = reason else {
+        return Ok(None);
+    };
+    if reason.contains(['\n', '\r']) {
+        bail!("--reason must be a single line");
+    }
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        bail!("--reason must not be empty");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn park(ctx: &Ctx, filename: &str, reason: Option<&str>, dry_run: bool) -> Result<i32> {
+    let (topic, kind) = check_artifact_name(ctx, filename)?;
+    let reason = park_reason(reason)?;
+    if !is_actionable_kind(&kind) {
+        bail!(
+            "{filename} is a {kind} artifact, not an actionable item ({}|{}|{}|{})",
+            PRIMARY_ACTIONABLE_KINDS.join("|"),
+            LATER_KIND,
+            FEATURE_REQUEST_KIND,
+            FEEDBACK_KIND
+        );
+    }
+    let dir = resolve_dir(&ctx.cwd)?;
+    let _transition = (!dry_run)
+        .then(|| lock_journal_transition(&dir))
+        .transpose()?;
+    let events = read_events(&dir)?;
+    if let Some(refusal) = relocated_refusal(&dir, filename) {
+        return Err(refusal);
+    }
+    ensure_storage_settled(&dir, &events, filename)?;
+    if let Some(outcome) = consumption(&events, filename) {
+        bail!("{filename} is consumed [{outcome}] and cannot be parked");
+    }
+    if !dir.join(filename).is_file() {
+        if archive_dir(&dir).join(filename).is_file() {
+            bail!("{filename} is archived; `arc journal unarchive {filename}` before parking it");
+        }
+        return Err(missing_write_target(&dir, filename));
+    }
+    refuse_pending_successor(&dir, &events, filename)?;
+    if let Some(existing) = park_info(&events, filename, &kind) {
+        let detail = match existing.reason.as_deref() {
+            Some(note) => format!(" ({}: {note})", existing.park_id),
+            None => format!(" ({})", existing.park_id),
+        };
+        bail!("{filename} is already parked{detail}");
+    }
+    if dry_run {
+        match reason.as_deref() {
+            Some(note) => println!("would park: {filename} ({note})"),
+            None => println!("would park: {filename}"),
+        }
+        println!("dry run: nothing written");
+        return Ok(0);
+    }
+    let park_id = new_park_id();
+    let mut event = JournalEvent::base(ctx, Utc::now(), &topic, "parked");
+    event.file = Some(filename.to_string());
+    event.park_id = Some(park_id.clone());
+    event.note = reason;
+    append_event(ctx, &dir, &event)?;
+    println!("parked: {filename} ({park_id})");
+    Ok(0)
+}
+
+fn unpark(
+    ctx: &Ctx,
+    filename: &str,
+    reason: Option<&str>,
+    park_id: Option<&str>,
+    dry_run: bool,
+) -> Result<i32> {
+    let (topic, kind) = check_artifact_name(ctx, filename)?;
+    let reason = park_reason(reason)?;
+    if let Some(id) = park_id {
+        if !valid_unparks_target(id) {
+            bail!("invalid --park-id {id:?}");
+        }
+    }
+    let dir = resolve_dir(&ctx.cwd)?;
+    let _transition = (!dry_run)
+        .then(|| lock_journal_transition(&dir))
+        .transpose()?;
+    let events = read_events(&dir)?;
+    if let Some(refusal) = relocated_refusal(&dir, filename) {
+        return Err(refusal);
+    }
+    ensure_storage_settled(&dir, &events, filename)?;
+    if let Some(outcome) = consumption(&events, filename) {
+        bail!(
+            "{filename} is consumed [{outcome}] and cannot be unparked; \
+             use `arc journal reopen` to reverse a consumption"
+        );
+    }
+    if !dir.join(filename).is_file() {
+        if archive_dir(&dir).join(filename).is_file() {
+            bail!("{filename} is archived; `arc journal unarchive {filename}` before unparking it");
+        }
+        return Err(missing_write_target(&dir, filename));
+    }
+    refuse_pending_successor(&dir, &events, filename)?;
+    if !is_actionable_kind(&kind) {
+        bail!(
+            "{filename} is a {kind} artifact, not an actionable item ({}|{}|{}|{})",
+            PRIMARY_ACTIONABLE_KINDS.join("|"),
+            LATER_KIND,
+            FEATURE_REQUEST_KIND,
+            FEEDBACK_KIND
+        );
+    }
+    let active = active_parks(&events, filename, &kind);
+    if active.is_empty() {
+        bail!("{filename} is not parked");
+    }
+    let targets: Vec<String> = if let Some(expected_id) = park_id {
+        if !active.iter().any(|entry| entry.id == expected_id) {
+            let current = active
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("stale --park-id {expected_id} for {filename}: active park state is {current}");
+        }
+        vec![expected_id.to_string()]
+    } else {
+        active.iter().map(|entry| entry.id.clone()).collect()
+    };
+    let home_tier = effective_tier(&kind, false);
+    if dry_run {
+        println!(
+            "would unpark: {filename} -> {home_tier} (reversing {})",
+            targets.join(", ")
+        );
+        println!("dry run: nothing written");
+        return Ok(0);
+    }
+    let now = Utc::now();
+    let mut records = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let mut event = JournalEvent::base(ctx, now, &topic, "unparked");
+        event.file = Some(filename.to_string());
+        event.unparks = Some(target.clone());
+        event.note = reason.clone();
+        records.push(event);
+    }
+    append_events(ctx, &dir, &records)?;
+    println!("unparked: {filename} -> {home_tier}");
     Ok(0)
 }
 

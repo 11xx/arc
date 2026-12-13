@@ -178,6 +178,8 @@ fn every_leaf_command_has_an_io_classification() {
         "journal workbench adopt",
         "journal consume",
         "journal reopen",
+        "journal park",
+        "journal unpark",
         "journal transition",
         "journal promote",
         "journal archive",

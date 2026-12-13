@@ -17,12 +17,12 @@
 //! to uncached projection without error or diagnostics.
 
 use super::{
-    artifact_age_seconds, filed_at_of, lane_for_topic, parse_artifact_name, pins,
+    artifact_age_seconds, effective_tier, filed_at_of, lane_for_topic, parse_artifact_name, pins,
     promotion_state_of, stage_label, ArtifactCheckpoint, ArtifactClaim, ArtifactEntry,
     ArtifactSource, Availability, ChangeRef, ClaimClosure, ClaimHistory, ForeignPromotion,
     InventoryFacts, InventoryLedger, InventoryPromotion, JournalEvent, LaneEntry, LaneItem,
-    LaneOwner, OpenQuestion, PatchsetCitation, TimestampStatus, VerificationStamp,
-    WorkspaceQuestion, FEATURE_REQUEST_KIND, FEEDBACK_KIND, LATER_KIND,
+    LaneOwner, OpenQuestion, ParkInfo, PatchsetCitation, RecordedIdentity, TimestampStatus,
+    VerificationStamp, WorkspaceQuestion,
 };
 use crate::model::{JournalRefVia, PlanSource};
 use crate::rewrite::{CachedRewriteMap, RewriteMap};
@@ -38,7 +38,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 const CACHE_FILENAME: &str = "journal-projection-v1.json";
 const MAX_ENTRIES: usize = 4;
 const RACY_WRITE_WINDOW_SECS: i64 = 2;
@@ -510,6 +510,86 @@ impl CachedVerifiedEvent {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct CachedParkInfo {
+    park_id: String,
+    basis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked_by_actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked_by_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked_by_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked_by_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked_by_model_unavailable: Option<crate::model::ModelUnavailable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked_by_session_resolution: Option<crate::model::SessionResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked_by_session_resolution_reason: Option<String>,
+    #[serde(default)]
+    has_parked_by: bool,
+}
+
+impl CachedParkInfo {
+    fn from_info(info: &ParkInfo) -> Self {
+        match &info.parked_by {
+            Some(by) => Self {
+                park_id: info.park_id.clone(),
+                basis: info.basis.clone(),
+                reason: info.reason.clone(),
+                parked_at: info.parked_at.clone(),
+                parked_by_actor: by.actor.clone(),
+                parked_by_harness: by.harness.clone(),
+                parked_by_session: by.session.clone(),
+                parked_by_model: by.model.clone(),
+                parked_by_model_unavailable: by.model_unavailable.clone(),
+                parked_by_session_resolution: by.session_resolution,
+                parked_by_session_resolution_reason: by.session_resolution_reason.clone(),
+                has_parked_by: true,
+            },
+            None => Self {
+                park_id: info.park_id.clone(),
+                basis: info.basis.clone(),
+                reason: info.reason.clone(),
+                parked_at: info.parked_at.clone(),
+                parked_by_actor: None,
+                parked_by_harness: None,
+                parked_by_session: None,
+                parked_by_model: None,
+                parked_by_model_unavailable: None,
+                parked_by_session_resolution: None,
+                parked_by_session_resolution_reason: None,
+                has_parked_by: false,
+            },
+        }
+    }
+
+    fn into_info(self) -> ParkInfo {
+        let parked_by = self.has_parked_by.then_some(RecordedIdentity {
+            actor: self.parked_by_actor,
+            harness: self.parked_by_harness,
+            session: self.parked_by_session,
+            model: self.parked_by_model,
+            model_unavailable: self.parked_by_model_unavailable,
+            session_resolution: self.parked_by_session_resolution,
+            session_resolution_reason: self.parked_by_session_resolution_reason,
+        });
+        ParkInfo {
+            park_id: self.park_id,
+            basis: self.basis,
+            reason: self.reason,
+            parked_at: self.parked_at,
+            parked_by,
+        }
+    }
+}
+
 /// Time-, caller-, and HEAD-independent base of an inventory [`ArtifactEntry`].
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct CachedInventoryItem {
@@ -546,6 +626,8 @@ pub(super) struct CachedInventoryItem {
     pub(super) feedback_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) route: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) parked: Option<CachedParkInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) checkpoint_tips: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -588,6 +670,7 @@ impl CachedInventoryItem {
             questions: entry.questions.clone(),
             feedback_key: entry.feedback_key.clone(),
             route: entry.route.clone(),
+            parked: entry.parked.as_ref().map(CachedParkInfo::from_info),
             checkpoint_tips: entry.facts.checkpoint_tips.clone(),
             blockers: entry.facts.blockers.clone(),
             question_history: entry.facts.question_history.clone(),
@@ -683,14 +766,10 @@ impl CachedInventoryItem {
             promotion_state,
             feedback_key: self.feedback_key.clone(),
             route: self.route.clone(),
+            parked: self.parked.clone().map(CachedParkInfo::into_info),
             facts: InventoryFacts {
                 observed_at: Some(observed),
-                tier: Some(match self.kind.as_str() {
-                    LATER_KIND => "later",
-                    FEATURE_REQUEST_KIND => "feature-request",
-                    FEEDBACK_KIND => "feedback",
-                    _ => "primary",
-                }),
+                tier: Some(effective_tier(&self.kind, self.parked.is_some())),
                 ledger: Some(ledger.clone()),
                 checkpoint_tips: self.checkpoint_tips.clone(),
                 blockers: self.blockers.clone(),
@@ -760,6 +839,7 @@ impl CachedMemoryEntry {
             promotion_state: None,
             feedback_key: None,
             route: None,
+            parked: None,
             facts: InventoryFacts::default(),
         }
     }

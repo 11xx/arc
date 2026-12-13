@@ -155,6 +155,8 @@ pub(crate) struct PinRow {
     /// `hot`, `archived`, `relocated`, or `missing`: where the body is now.
     storage: &'static str,
     consumed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parked: bool,
     /// Sections appended to the body: positions, evidence, questions,
     /// answers, and checkpoints. Corrections and retractions amend those
     /// and are not counted.
@@ -212,6 +214,8 @@ pub(super) struct CachedPinRow {
     pinned_by_model: Option<String>,
     storage: String,
     consumed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parked: bool,
     blocks: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_block_kind: Option<String>,
@@ -241,6 +245,7 @@ impl CachedPinRow {
             pinned_by_model: row.pinned_by.model.clone(),
             storage: row.storage.to_string(),
             consumed: row.consumed,
+            parked: row.parked,
             blocks: row.blocks,
             last_block_kind: row.last_block.as_ref().map(|b| b.kind.to_string()),
             last_block_id: row.last_block.as_ref().map(|b| b.id.clone()),
@@ -298,6 +303,7 @@ impl CachedPinRow {
             },
             storage,
             consumed: self.consumed,
+            parked: self.parked,
             blocks: self.blocks,
             last_block,
             published: self.published,
@@ -356,6 +362,7 @@ fn pin_row(dir: &Path, events: &[JournalEvent], file: &str, pin: &JournalEvent) 
         .map(|(_, _, event)| *event)
         .unwrap_or(pin)
         .timestamp();
+    let parked = storage == "hot" && super::is_parked(events, file, &kind);
     Some(PinRow {
         file: file.to_string(),
         kind,
@@ -365,6 +372,7 @@ fn pin_row(dir: &Path, events: &[JournalEvent], file: &str, pin: &JournalEvent) 
         pinned_by: RecordedIdentity::from(pin),
         storage,
         consumed: is_consumed(events, file),
+        parked,
         blocks: appended.len(),
         last_block,
         published: super::page::published_url(events, file).map(str::to_string),
@@ -419,6 +427,9 @@ pub(crate) fn render_pin_row(row: &PinRow, now: DateTime<Utc>) {
     }
     if row.consumed {
         facts.push("consumed".to_string());
+    }
+    if row.parked {
+        facts.push("parked".to_string());
     }
     if let Some(url) = &row.published {
         facts.push(url.clone());

@@ -24254,3 +24254,1082 @@ fn position_author_stays_visible_when_model_is_missing_and_never_uses_planned_ro
         "{closed_json}"
     );
 }
+
+/// Claim: `journal park` and `journal unpark` move amended discussions,
+/// feature-requests, and todos between their home queue tiers and the later
+/// tier over the same file, kind, entry IDs, claims, positions, evidence, and
+/// history, while interpreting historical `-later.md` artifacts consistently
+/// across open, filed, list, catchup, workspace, pins, archive, show,
+/// discussion, reconcile, and doctor views.
+#[test]
+fn park_and_unpark_preserve_file_kind_ids_claims_and_history_across_all_views() {
+    use std::collections::BTreeSet;
+    let repo = Repo::new();
+    // Register the repository in the workspace registry so `workspace backlog`
+    // and `workspace report --library` include it.
+    repo.arc(&repo.root)
+        .args(["begin", "seed-workspace"])
+        .assert()
+        .success();
+
+    let disc_out = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "note",
+                "ui-stack",
+                "--kind",
+                "discussion",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Reusable UI stack\n\nShould we unify the stack?\n"),
+    );
+    let disc = Path::new(disc_out.lines().last().unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let fr = filed_artifact(
+        &repo,
+        "feature-request",
+        "fast-search",
+        "# Fast search\n\nAdd indexed search.\n",
+    );
+    let todo = filed_artifact(
+        &repo,
+        "todo",
+        "trim-logs",
+        "# Trim logs\n\nBound log retention.\n",
+    );
+    let legacy_later = filed_artifact(
+        &repo,
+        "later",
+        "old-sketch",
+        "# Old sketch\n\nFiled as later.\n",
+    );
+
+    // Amend the discussion with a position and evidence.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Unifying saves maintenance.\n")
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["journal", "evidence", &disc, "--body-file", "-"])
+        .write_stdin("Measured 3 duplicated modules.\n")
+        .assert()
+        .success();
+    let show_disc_before = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &disc, "--json"]),
+    );
+    let disc_pos_id = show_disc_before["positions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let disc_evd_id = show_disc_before["evidence"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(disc_pos_id.starts_with("pos-"), "{show_disc_before}");
+    assert!(disc_evd_id.starts_with("evd-"), "{show_disc_before}");
+
+    // Amend the feature-request with a position and evidence.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &fr,
+            "--stance",
+            "amend",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Start with prefix index.\n")
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["journal", "evidence", &fr, "--body-file", "-"])
+        .write_stdin("Corpus has 2k files.\n")
+        .assert()
+        .success();
+    let show_fr_before = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &fr, "--json"]),
+    );
+    let fr_pos_id = show_fr_before["positions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fr_evd_id = show_fr_before["evidence"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Claim the todo and attach evidence.
+    repo.arc(&repo.root)
+        .args(["claim", &todo, "--ttl", "1h"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["journal", "evidence", &todo, "--body-file", "-"])
+        .write_stdin("Current logs take 400 MB.\n")
+        .assert()
+        .success();
+    let show_todo_before = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &todo, "--json"]),
+    );
+    let todo_evd_id = show_todo_before["evidence"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let jdir = journal_dir(&repo);
+    let log_path = jdir.join("events.jsonl");
+    let before_park_log = fs::read_to_string(&log_path).unwrap();
+    let files_before: BTreeSet<String> = fs::read_dir(&jdir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+
+    // Dry-run park validates and writes nothing.
+    let dry_park = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "park",
+        &disc,
+        "--reason",
+        "wait for Q4",
+        "--dry-run",
+    ]));
+    assert!(dry_park.contains("would park:"), "{dry_park}");
+    assert!(dry_park.contains("nothing written"), "{dry_park}");
+    assert_eq!(fs::read_to_string(&log_path).unwrap(), before_park_log);
+
+    // Park discussion (--reason), feature-request (--note alias), and todo (no reason).
+    let park_disc_out =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "park", &disc, "--reason", "wait for Q4"]),
+        );
+    assert!(
+        park_disc_out.contains(&format!("parked: {disc} (prk-")),
+        "{park_disc_out}"
+    );
+    let park_fr_out = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "park",
+        &fr,
+        "--note",
+        "after indexing refactor",
+    ]));
+    assert!(
+        park_fr_out.contains(&format!("parked: {fr} (prk-")),
+        "{park_fr_out}"
+    );
+    let park_todo_out = stdout(repo.arc(&repo.root).args(["journal", "park", &todo]));
+    assert!(
+        park_todo_out.contains(&format!("parked: {todo} (prk-")),
+        "{park_todo_out}"
+    );
+
+    // Strict append-only log, no successor `-later.md` files created.
+    let after_park_log = fs::read_to_string(&log_path).unwrap();
+    assert!(after_park_log.starts_with(&before_park_log));
+    let files_after: BTreeSet<String> = fs::read_dir(&jdir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        files_before, files_after,
+        "parking must not create or rename files"
+    );
+
+    // 1. `journal open --json` and text: all parked items move to `later`, keeping original kind.
+    let open_parked = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert!(
+        open_parked["open"].as_array().unwrap().is_empty(),
+        "{open_parked}"
+    );
+    assert!(
+        open_parked["feature_requests"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{open_parked}"
+    );
+    let later_rows = open_parked["later"].as_array().unwrap();
+    assert_eq!(later_rows.len(), 4, "{open_parked}");
+    let find_later = |file: &str| {
+        later_rows
+            .iter()
+            .find(|r| r["file"] == file)
+            .unwrap_or_else(|| panic!("missing {file} in later: {open_parked}"))
+    };
+    assert_eq!(find_later(&disc)["kind"], "discussion");
+    assert_eq!(find_later(&disc)["tier"], "later");
+    assert_eq!(find_later(&disc)["parked"]["basis"], "event");
+    assert_eq!(find_later(&disc)["parked"]["reason"], "wait for Q4");
+    assert_eq!(find_later(&fr)["kind"], "feature-request");
+    assert_eq!(find_later(&fr)["amendments"], 1);
+    assert_eq!(
+        find_later(&fr)["parked"]["reason"],
+        "after indexing refactor"
+    );
+    assert_eq!(find_later(&todo)["kind"], "todo");
+    assert_eq!(find_later(&todo)["availability"], "occupied");
+    assert_eq!(find_later(&todo)["claims"].as_array().unwrap().len(), 1);
+    assert_eq!(find_later(&legacy_later)["kind"], "later");
+    assert_eq!(find_later(&legacy_later)["parked"]["basis"], "kind");
+    assert_eq!(find_later(&legacy_later)["parked"]["park_id"], "kind:later");
+
+    // `--kind` still selects by original kind while preserving the later tier.
+    let open_disc_only = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "open",
+        "--kind",
+        "discussion",
+        "--json",
+    ]));
+    assert!(open_disc_only["open"].as_array().unwrap().is_empty());
+    assert_eq!(open_disc_only["later"].as_array().unwrap().len(), 1);
+    assert_eq!(open_disc_only["later"][0]["file"], disc);
+
+    let open_text = stdout(repo.arc(&repo.root).args(["journal", "open"]));
+    assert!(open_text.contains("parked: wait for Q4"), "{open_text}");
+
+    // 2. `journal filed --json`: all four show `fate: "parked"` and are never stale.
+    let filed_parked = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "filed", "--stale", "0", "--json"]),
+    );
+    assert_eq!(filed_parked["stale_count"], 0, "{filed_parked}");
+    assert_eq!(filed_parked["counts"]["parked"], 4, "{filed_parked}");
+    let filed_items: Vec<&serde_json::Value> = filed_parked["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["items"].as_array().unwrap())
+        .collect();
+    for file in [&disc, &fr, &todo, &legacy_later] {
+        let row = filed_items
+            .iter()
+            .find(|i| i["file"] == file.as_str())
+            .unwrap();
+        assert_eq!(row["fate"], "parked", "{row}");
+        assert!(row["parked"]["park_id"].is_string(), "{row}");
+    }
+
+    // 3. `journal list` and `journal catchup`: surface parked state cleanly.
+    let list_text = stdout(repo.arc(&repo.root).args(["journal", "list"]));
+    assert!(list_text.contains("[parked: wait for Q4]"), "{list_text}");
+    let catchup = json_stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    assert!(catchup["journal_tail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|line| line.as_str().unwrap_or_default().contains("parked")));
+
+    // 4. `workspace backlog` and `workspace report --library`: parked items appear in later/parked.
+    let backlog =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["workspace", "backlog", "--items", "--json"]),
+        );
+    assert_eq!(backlog["summary"]["open_items"], 0, "{backlog}");
+    assert_eq!(backlog["summary"]["later_items"], 4, "{backlog}");
+    assert_eq!(backlog["summary"]["feature_requests"], 0, "{backlog}");
+
+    let report =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["workspace", "report", "--library", "--json"]),
+        );
+    let parked_section = report["sections"]["parked"].as_array().unwrap();
+    assert_eq!(parked_section.len(), 4, "{report}");
+    assert_eq!(
+        parked_section.iter().find(|r| r["file"] == disc).unwrap()["kind"],
+        "discussion"
+    );
+    assert_eq!(
+        parked_section.iter().find(|r| r["file"] == disc).unwrap()["status"],
+        "parked"
+    );
+    assert_eq!(
+        parked_section.iter().find(|r| r["file"] == todo).unwrap()["status"],
+        "claimed"
+    );
+    let lib_rows = report["projects"][0]["library"].as_array().unwrap();
+    for file in [&disc, &fr, &todo, &legacy_later] {
+        let row = lib_rows
+            .iter()
+            .find(|r| r["file"] == file.as_str())
+            .unwrap();
+        assert_eq!(row["parked"], true, "{row}");
+    }
+
+    // 5. `journal show --json` and `journal discussion --json`: retain IDs, positions, evidence, and parked info.
+    let show_disc = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &disc, "--json"]),
+    );
+    assert_eq!(show_disc["file"], disc);
+    assert_eq!(show_disc["parked"]["reason"], "wait for Q4");
+    assert_eq!(show_disc["positions"][0]["id"], disc_pos_id);
+    assert_eq!(show_disc["evidence"][0]["id"], disc_evd_id);
+
+    // Argue on the parked discussion while parked (must still work!).
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "amend",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Keep theme tokens separate.\n")
+        .assert()
+        .success();
+    let show_disc_mid = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &disc, "--json"]),
+    );
+    let disc_pos2_id = show_disc_mid["positions"][1]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let disc_view =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &disc, "--json"]),
+        );
+    assert_eq!(disc_view["positions"], 2, "{disc_view}");
+    assert_eq!(disc_view["parked"]["reason"], "wait for Q4", "{disc_view}");
+    let disc_text = stdout(repo.arc(&repo.root).args(["journal", "discussion", &disc]));
+    assert!(disc_text.contains("parked: wait for Q4"), "{disc_text}");
+
+    // 6. `pins` interaction: pin a parked item -> leaves `open.later`, shows `parked: true` in `pins`;
+    // unpin returns it to `open.later`.
+    repo.arc(&repo.root)
+        .args(["journal", "pin", &fr, "--reason", "reference proposal"])
+        .assert()
+        .success();
+    let pins_json = json_stdout(repo.arc(&repo.root).args(["journal", "pins", "--json"]));
+    assert_eq!(pins_json["pins"][0]["file"], fr, "{pins_json}");
+    assert_eq!(pins_json["pins"][0]["parked"], true, "{pins_json}");
+    let pins_text = stdout(repo.arc(&repo.root).args(["journal", "pins"]));
+    assert!(pins_text.contains("parked"), "{pins_text}");
+    let open_while_pinned = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert!(
+        !open_while_pinned["later"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["file"] == fr),
+        "pinned parked item must stay out of open.later: {open_while_pinned}"
+    );
+    repo.arc(&repo.root)
+        .args(["journal", "unpin", &fr])
+        .assert()
+        .success();
+    let open_after_unpin = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert!(
+        open_after_unpin["later"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["file"] == fr),
+        "unpinned parked item must return to open.later: {open_after_unpin}"
+    );
+
+    // 7. `archive` interaction: ordinary archive refuses unconsumed parked item;
+    // `archive --unresolved` works on the parked discussion (kind is still `discussion`!);
+    // while archived, `park`/`unpark` refuse; `unarchive` restores it still parked!
+    repo.arc(&repo.root)
+        .args(["journal", "archive", &todo])
+        .assert()
+        .failure();
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "archive",
+            &disc,
+            "--unresolved",
+            "--note",
+            "shelving temporarily",
+        ])
+        .assert()
+        .success();
+    let unpark_archived = repo
+        .arc(&repo.root)
+        .args(["journal", "unpark", &disc])
+        .output()
+        .unwrap();
+    assert!(!unpark_archived.status.success());
+    assert!(
+        String::from_utf8_lossy(&unpark_archived.stderr).contains("is archived"),
+        "{unpark_archived:?}"
+    );
+    repo.arc(&repo.root)
+        .args(["journal", "unarchive", &disc])
+        .assert()
+        .success();
+    let open_after_unarchive =
+        json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert!(
+        open_after_unarchive["later"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["file"] == disc),
+        "unarchived parked discussion must remain parked in later tier"
+    );
+
+    // 8. `reconcile --history`: shows parked event as active.
+    let hist_parked = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "reconcile",
+        &disc,
+        "--history",
+        "--json",
+    ]));
+    assert!(
+        hist_parked["history"]["artifacts"][&disc]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["event"] == "parked" && r["active"] == true),
+        "{hist_parked}"
+    );
+
+    // 9. `journal doctor`: zero problems while parked.
+    let doc_parked = json_stdout(repo.arc(&repo.root).args(["journal", "doctor", "--json"]));
+    assert!(
+        doc_parked["problems"].as_array().unwrap().is_empty(),
+        "{doc_parked}"
+    );
+
+    // 10. Unpark all four (including historical `-later.md`!).
+    let dry_unpark = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "unpark", &disc, "--dry-run"]),
+    );
+    assert!(dry_unpark.contains("would unpark:"), "{dry_unpark}");
+    assert!(dry_unpark.contains("nothing written"), "{dry_unpark}");
+
+    for (file, expected_tier) in [
+        (&disc, "primary"),
+        (&fr, "feature-request"),
+        (&todo, "primary"),
+        (&legacy_later, "primary"),
+    ] {
+        let out =
+            stdout(
+                repo.arc(&repo.root)
+                    .args(["journal", "unpark", file, "--reason", "ready now"]),
+            );
+        assert!(
+            out.contains(&format!("unparked: {file} -> {expected_tier}")),
+            "{out}"
+        );
+    }
+
+    // Verify restored to exact home tiers (`open` and `feature_requests`), `later` now empty.
+    let open_restored = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert!(
+        open_restored["later"].as_array().unwrap().is_empty(),
+        "{open_restored}"
+    );
+    let open_files: BTreeSet<&str> = open_restored["open"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        open_files,
+        BTreeSet::from([disc.as_str(), todo.as_str(), legacy_later.as_str()]),
+        "{open_restored}"
+    );
+    assert_eq!(
+        open_restored["feature_requests"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(open_restored["feature_requests"][0]["file"], fr);
+    assert!(open_restored["feature_requests"][0]["parked"].is_null());
+
+    // Original file, kind, entry IDs, positions, evidence, and claims are 100% intact.
+    let todo_row = open_restored["open"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["file"] == todo)
+        .unwrap();
+    assert_eq!(todo_row["kind"], "todo");
+    assert_eq!(todo_row["availability"], "occupied");
+    assert_eq!(todo_row["claims"].as_array().unwrap().len(), 1);
+    assert!(todo_row["parked"].is_null());
+
+    let show_disc_after = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &disc, "--json"]),
+    );
+    assert!(show_disc_after["parked"].is_null(), "{show_disc_after}");
+    assert_eq!(show_disc_after["positions"][0]["id"], disc_pos_id);
+    assert_eq!(show_disc_after["positions"][1]["id"], disc_pos2_id);
+    assert_eq!(show_disc_after["evidence"][0]["id"], disc_evd_id);
+
+    let show_fr_after = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &fr, "--json"]),
+    );
+    assert!(show_fr_after["parked"].is_null());
+    assert_eq!(show_fr_after["positions"][0]["id"], fr_pos_id);
+    assert_eq!(show_fr_after["evidence"][0]["id"], fr_evd_id);
+
+    let show_todo_after = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &todo, "--json"]),
+    );
+    assert!(show_todo_after["parked"].is_null());
+    assert_eq!(show_todo_after["evidence"][0]["id"], todo_evd_id);
+
+    let disc_after =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &disc, "--json"]),
+        );
+    assert!(disc_after["parked"].is_null(), "{disc_after}");
+    assert_eq!(disc_after["positions"], 2);
+
+    let hist_unparked = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "reconcile",
+        &disc,
+        "--history",
+        "--json",
+    ]));
+    let hist_records = hist_unparked["history"]["artifacts"][&disc]["records"]
+        .as_array()
+        .unwrap();
+    assert!(
+        hist_records
+            .iter()
+            .any(|r| r["event"] == "parked" && r["active"] == false),
+        "{hist_unparked}"
+    );
+    assert!(
+        hist_records.iter().any(|r| r["event"] == "unparked"
+            && r["unparks"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("prk-"))),
+        "{hist_unparked}"
+    );
+
+    // Re-park and unpark the historical `-later.md` in rapid succession (same second)
+    // and verify distinct `prk-` IDs and clean state transitions.
+    let repark_1 = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "park", &legacy_later]),
+    );
+    assert!(repark_1.contains("prk-"), "{repark_1}");
+    repo.arc(&repo.root)
+        .args(["journal", "unpark", &legacy_later])
+        .assert()
+        .success();
+    let repark_2 = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "park", &legacy_later]),
+    );
+    assert!(repark_2.contains("prk-"), "{repark_2}");
+    assert_ne!(
+        repark_1, repark_2,
+        "repeated parks within one second must get distinct IDs"
+    );
+    let open_reparked = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert_eq!(open_reparked["later"].as_array().unwrap().len(), 1);
+    assert_eq!(open_reparked["later"][0]["file"], legacy_later);
+    assert_eq!(open_reparked["later"][0]["parked"]["basis"], "event");
+
+    // Global operator journal supports park and unpark too.
+    let global_todo = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "--global",
+                "todo",
+                "global-park-test",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Global todo\n\nWork.\n"),
+    );
+    let global_file = Path::new(global_todo.lines().last().unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "--global",
+            "park",
+            &global_file,
+            "--reason",
+            "later globally",
+        ])
+        .assert()
+        .success();
+    let global_open = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "--global", "open", "--json"]),
+    );
+    assert!(global_open["later"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["file"] == global_file));
+    repo.arc(&repo.root)
+        .args(["journal", "--global", "unpark", &global_file])
+        .assert()
+        .success();
+    let global_open_after = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "--global", "open", "--json"]),
+    );
+    assert!(global_open_after["open"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["file"] == global_file));
+
+    let doc_final = json_stdout(repo.arc(&repo.root).args(["journal", "doctor", "--json"]));
+    assert!(
+        doc_final["problems"].as_array().unwrap().is_empty(),
+        "{doc_final}"
+    );
+}
+
+/// Claim: lifecycle guards prevent reviving consumed items via `unpark`, refuse
+/// double `park` / `unpark` on active items / non-actionable kinds, reject stale
+/// `--park-id` and concurrent racing transitions cleanly with unchanged state,
+/// invalidate the journal projection cache immediately on `park` and `unpark`,
+/// and surface dangling/malformed park events in `journal doctor`.
+#[test]
+fn park_and_unpark_negative_controls_concurrency_and_cache_invalidation() {
+    let repo = Repo::new();
+    repo.arc(&repo.root)
+        .args(["begin", "seed-cache"])
+        .assert()
+        .success();
+
+    let todo_done = filed_artifact(&repo, "todo", "done-item", "# Done\n\nWork.\n");
+    let todo_discarded = filed_artifact(&repo, "todo", "drop-item", "# Drop\n\nWork.\n");
+    let later_superseded = filed_artifact(&repo, "later", "old-later", "# Old later\n\nWork.\n");
+    let parked_then_done = filed_artifact(
+        &repo,
+        "todo",
+        "park-then-done",
+        "# Parked then done\n\nWork.\n",
+    );
+    let active_todo = filed_artifact(&repo, "todo", "active-item", "# Active\n\nWork.\n");
+    let note_file = filed_artifact(&repo, "note", "plain-note", "# Note\n\nReference.\n");
+    let jdir = journal_dir(&repo);
+    let log_path = jdir.join("events.jsonl");
+
+    // Park `parked_then_done`, then consume all closed test fixtures under distinct outcomes.
+    repo.arc(&repo.root)
+        .args(["journal", "park", &parked_then_done, "--reason", "hold"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &todo_done, "--outcome", "done"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "consume",
+            &todo_discarded,
+            "--outcome",
+            "discarded",
+        ])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "consume",
+            &later_superseded,
+            "--outcome",
+            "superseded",
+        ])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &parked_then_done, "--outcome", "done"])
+        .assert()
+        .success();
+    // Also archive one consumed item to verify consumed check fires even in cold archive.
+    repo.arc(&repo.root)
+        .args(["journal", "archive", &todo_done])
+        .assert()
+        .success();
+
+    let snapshot_log = fs::read_to_string(&log_path).unwrap();
+
+    // 1. Prevent revival of consumed items (`done`, `discarded`, `superseded`, parked+done, archived+done).
+    for (file, outcome) in [
+        (&todo_done, "done"),
+        (&todo_discarded, "discarded"),
+        (&later_superseded, "superseded"),
+        (&parked_then_done, "done"),
+    ] {
+        let out = repo
+            .arc(&repo.root)
+            .args(["journal", "unpark", file])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "unpark must refuse consumed {file}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(&format!("is consumed [{outcome}]")) && err.contains("cannot be unparked"),
+            "{file}: {err}"
+        );
+
+        let park_out = repo
+            .arc(&repo.root)
+            .args(["journal", "park", file])
+            .output()
+            .unwrap();
+        assert!(
+            !park_out.status.success(),
+            "park must refuse consumed {file}"
+        );
+        let park_err = String::from_utf8_lossy(&park_out.stderr);
+        assert!(
+            park_err.contains(&format!("is consumed [{outcome}]")),
+            "{file}: {park_err}"
+        );
+    }
+
+    // 2. Refuse unpark on non-parked active item, park on non-actionable note, empty/multiline reason.
+    let unpark_active = repo
+        .arc(&repo.root)
+        .args(["journal", "unpark", &active_todo])
+        .output()
+        .unwrap();
+    assert!(!unpark_active.status.success());
+    assert!(
+        String::from_utf8_lossy(&unpark_active.stderr).contains("is not parked"),
+        "{unpark_active:?}"
+    );
+
+    let park_note = repo
+        .arc(&repo.root)
+        .args(["journal", "park", &note_file])
+        .output()
+        .unwrap();
+    assert!(!park_note.status.success());
+    assert!(
+        String::from_utf8_lossy(&park_note.stderr).contains("not an actionable item"),
+        "{park_note:?}"
+    );
+
+    for bad_reason in ["   ", "line1\nline2"] {
+        let bad = repo
+            .arc(&repo.root)
+            .args(["journal", "park", &active_todo, "--reason", bad_reason])
+            .output()
+            .unwrap();
+        assert!(
+            !bad.status.success(),
+            "reason {bad_reason:?} must be refused"
+        );
+    }
+
+    // Every refusal above must have left `events.jsonl` byte-identical.
+    assert_eq!(fs::read_to_string(&log_path).unwrap(), snapshot_log);
+
+    // 3. Reopening a consumed-while-parked item returns it to the parked (`later`) tier, not `open`.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "reopen",
+            &parked_then_done,
+            "--reason",
+            "reopen parked item",
+        ])
+        .assert()
+        .success();
+    let open_reopened = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert!(
+        open_reopened["later"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["file"] == parked_then_done),
+        "reopened item that was parked before consumption stays parked: {open_reopened}"
+    );
+    repo.arc(&repo.root)
+        .args(["journal", "unpark", &parked_then_done])
+        .assert()
+        .success();
+
+    // 4. Double park refused, and stale `--park-id` rejected cleanly.
+    let p1_out = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "park",
+        &active_todo,
+        "--reason",
+        "first park",
+    ]));
+    let p1_id = p1_out
+        .split('(')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .trim_end_matches(')')
+        .to_string();
+    assert!(p1_id.starts_with("prk-"), "{p1_out}");
+
+    let before_double = fs::read_to_string(&log_path).unwrap();
+    let double_park = repo
+        .arc(&repo.root)
+        .args(["journal", "park", &active_todo])
+        .output()
+        .unwrap();
+    assert!(!double_park.status.success());
+    assert!(
+        String::from_utf8_lossy(&double_park.stderr).contains("is already parked"),
+        "{double_park:?}"
+    );
+    assert_eq!(fs::read_to_string(&log_path).unwrap(), before_double);
+
+    // Unpark p1, re-park as p2, then attempt stale `unpark --park-id p1`.
+    repo.arc(&repo.root)
+        .args(["journal", "unpark", &active_todo, "--park-id", &p1_id])
+        .assert()
+        .success();
+    let p2_out = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "park",
+        &active_todo,
+        "--reason",
+        "second park",
+    ]));
+    let p2_id = p2_out
+        .split('(')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .trim_end_matches(')')
+        .to_string();
+    assert_ne!(p1_id, p2_id);
+
+    let before_stale = fs::read_to_string(&log_path).unwrap();
+    let stale_unpark = repo
+        .arc(&repo.root)
+        .args(["journal", "unpark", &active_todo, "--park-id", &p1_id])
+        .output()
+        .unwrap();
+    assert!(!stale_unpark.status.success());
+    assert!(
+        String::from_utf8_lossy(&stale_unpark.stderr).contains("stale --park-id"),
+        "{stale_unpark:?}"
+    );
+    assert_eq!(fs::read_to_string(&log_path).unwrap(), before_stale);
+    repo.arc(&repo.root)
+        .args(["journal", "unpark", &active_todo, "--park-id", &p2_id])
+        .assert()
+        .success();
+
+    // 5. Concurrent racing `park` and concurrent racing `unpark` under `lock_journal_transition`:
+    // exactly one racer wins and the other is refused cleanly with zero corruption.
+    let race_todo = filed_artifact(&repo, "todo", "race-item", "# Race\n\nWork.\n");
+    let barrier = std::sync::Barrier::new(2);
+    let park_results: Vec<std::process::Output> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|i| {
+                let repo_ref = &repo;
+                let file_ref = &race_todo;
+                let barrier_ref = &barrier;
+                scope.spawn(move || {
+                    let mut cmd = repo_ref.arc(&repo_ref.root);
+                    cmd.args([
+                        "journal",
+                        "park",
+                        file_ref,
+                        "--reason",
+                        &format!("racer-{i}"),
+                    ]);
+                    barrier_ref.wait();
+                    cmd.output().unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let park_wins = park_results.iter().filter(|o| o.status.success()).count();
+    let park_losses = park_results.iter().filter(|o| !o.status.success()).count();
+    assert_eq!((park_wins, park_losses), (1, 1), "{park_results:?}");
+    let park_loser_err = park_results
+        .iter()
+        .find(|o| !o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+        .unwrap();
+    assert!(
+        park_loser_err.contains("is already parked"),
+        "{park_loser_err}"
+    );
+
+    let unpark_barrier = std::sync::Barrier::new(2);
+    let unpark_results: Vec<std::process::Output> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let repo_ref = &repo;
+                let file_ref = &race_todo;
+                let barrier_ref = &unpark_barrier;
+                scope.spawn(move || {
+                    let mut cmd = repo_ref.arc(&repo_ref.root);
+                    cmd.args(["journal", "unpark", file_ref]);
+                    barrier_ref.wait();
+                    cmd.output().unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let unpark_wins = unpark_results.iter().filter(|o| o.status.success()).count();
+    let unpark_losses = unpark_results
+        .iter()
+        .filter(|o| !o.status.success())
+        .count();
+    assert_eq!((unpark_wins, unpark_losses), (1, 1), "{unpark_results:?}");
+    let unpark_loser_err = unpark_results
+        .iter()
+        .find(|o| !o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+        .unwrap();
+    assert!(
+        unpark_loser_err.contains("is not parked"),
+        "{unpark_loser_err}"
+    );
+
+    // 6. Projection cache invalidates immediately on `park` and `unpark` (even within one second),
+    // and cold vs warm reads match.
+    let cache_file = repo.root.join(".git/arc/cache/journal-projection-v1.json");
+    let _ = fs::remove_file(&cache_file);
+    let open_before_cache = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert!(
+        cache_file.is_file(),
+        "expected projection cache to be populated"
+    );
+    assert!(open_before_cache["open"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["file"] == active_todo));
+
+    repo.arc(&repo.root)
+        .args(["journal", "park", &active_todo, "--reason", "cache-check"])
+        .assert()
+        .success();
+    let open_after_park_1 = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    let open_after_park_2 = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert!(
+        !open_after_park_1["open"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["file"] == active_todo),
+        "cache must invalidate immediately on park: {open_after_park_1}"
+    );
+    assert!(
+        open_after_park_1["later"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["file"] == active_todo && r["parked"]["reason"] == "cache-check"),
+        "{open_after_park_1}"
+    );
+    assert_eq!(
+        open_after_park_1["later"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["file"] == active_todo)
+            .unwrap()["parked"],
+        open_after_park_2["later"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["file"] == active_todo)
+            .unwrap()["parked"],
+        "warm cached read must preserve parked metadata"
+    );
+
+    repo.arc(&repo.root)
+        .args(["journal", "unpark", &active_todo])
+        .assert()
+        .success();
+    let open_after_unpark = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert!(
+        open_after_unpark["open"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["file"] == active_todo && r["parked"].is_null()),
+        "cache must invalidate immediately on unpark: {open_after_unpark}"
+    );
+    assert!(!open_after_unpark["later"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["file"] == active_todo));
+
+    let doc_clean = json_stdout(repo.arc(&repo.root).args(["journal", "doctor", "--json"]));
+    assert!(
+        doc_clean["problems"].as_array().unwrap().is_empty(),
+        "{doc_clean}"
+    );
+
+    // 7. Doctor catches dangling `parked` reference and malformed `parked` event.
+    let mut raw_log = fs::read_to_string(&log_path).unwrap();
+    raw_log.push_str(
+        "{\"schema\":\"journal-events/2\",\"ts\":\"2026-10-20T08:00:00Z\",\"topic\":\"ghost\",\"event\":\"parked\",\"file\":\"20261020T080000Z-ghost-todo.md\",\"park_id\":\"prk-01j90000000000000000000000\"}\n",
+    );
+    raw_log.push_str(
+        "{\"schema\":\"journal-events/2\",\"ts\":\"2026-10-20T08:00:01Z\",\"topic\":\"bad\",\"event\":\"parked\",\"file\":\"20261020T080000Z-ghost-todo.md\",\"park_id\":\"not-a-valid-id\"}\n",
+    );
+    fs::write(&log_path, raw_log).unwrap();
+    let doc_bad_out = repo
+        .arc(&repo.root)
+        .args(["journal", "doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(!doc_bad_out.status.success(), "{doc_bad_out:?}");
+    let doc_bad: serde_json::Value = serde_json::from_slice(&doc_bad_out.stdout).unwrap();
+    let codes: Vec<&str> = doc_bad["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"dangling-artifact-reference"), "{doc_bad}");
+    assert!(codes.contains(&"unknown-jsonl-event"), "{doc_bad}");
+}
