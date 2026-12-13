@@ -61,6 +61,8 @@ pub struct VerificationTiming {
 pub(crate) struct CommandReport {
     #[serde(default)]
     pub stopped: bool,
+    #[serde(default)]
+    pub exiting: bool,
     pub started_ns: Option<u64>,
     pub status: Option<i32>,
     pub timing: VerificationTiming,

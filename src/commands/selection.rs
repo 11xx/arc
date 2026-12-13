@@ -287,6 +287,7 @@ pub fn verify(ctx: &Ctx, candidate_id: &str, only: Option<&str>) -> Result<i32> 
             &store.root,
             &store.repository_id,
             crate::exclusive::Request::for_gate(gate)
+                .map(|request| request.with_role(crate::exclusive::Role::Acceptance))
                 .as_ref()
                 .map(|request| (request, st.change_id.as_str(), name.as_str())),
             &env,

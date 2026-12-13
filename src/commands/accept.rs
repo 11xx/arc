@@ -1376,7 +1376,12 @@ fn execute_acceptance(
                 let mut verify = verify_args();
                 verify.all = true;
                 verify.rerun = true;
-                let code = gatekeeping::verify(&run, &plan.state.change_id, verify)?;
+                let code = gatekeeping::verify_with_role(
+                    &run,
+                    &plan.state.change_id,
+                    verify,
+                    crate::exclusive::Role::Acceptance,
+                )?;
                 for (name, gate) in gates.required_for(&plan.state.profile) {
                     check_execution(&plan.store, &plan.state.change_id, &before, name, gate)?;
                 }
@@ -1402,7 +1407,12 @@ fn execute_acceptance(
                     verify.gate = Some(name.clone());
                     verify.rerun = true;
                     let before = event_ids(&plan.store, Some(&plan.state.change_id))?;
-                    let code = gatekeeping::verify(&run, &plan.state.change_id, verify)?;
+                    let code = gatekeeping::verify_with_role(
+                        &run,
+                        &plan.state.change_id,
+                        verify,
+                        crate::exclusive::Role::Acceptance,
+                    )?;
                     check_execution(&plan.store, &plan.state.change_id, &before, name, gate)?;
                     revalidate(&run, plan, &prepared)?;
                     if code != 0 {
@@ -1445,7 +1455,12 @@ fn execute_acceptance(
                 {
                     let mut verify = verify_args();
                     verify.against = Some(plan.state.target_branch.clone());
-                    let code = gatekeeping::verify(&run, &plan.state.change_id, verify)?;
+                    let code = gatekeeping::verify_with_role(
+                        &run,
+                        &plan.state.change_id,
+                        verify,
+                        crate::exclusive::Role::Acceptance,
+                    )?;
                     if code != 0 {
                         return refuse(5, "required target-tree gates failed; inspect recorded evidence and rerun arc verify --against");
                     }
@@ -1480,7 +1495,12 @@ fn execute_acceptance(
                     verify.probe = Some(probe.name.clone());
                     verify.brief_version = plan.brief_version;
                     verify.probe_phase = Some(phase);
-                    let code = gatekeeping::verify(&run, &plan.state.change_id, verify)?;
+                    let code = gatekeeping::verify_with_role(
+                        &run,
+                        &plan.state.change_id,
+                        verify,
+                        crate::exclusive::Role::Acceptance,
+                    )?;
                     let events = plan.store.load_events(&plan.state.change_id)?;
                     let evidence = events
                         .iter()

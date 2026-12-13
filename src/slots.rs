@@ -839,7 +839,7 @@ pub struct Shell {
     report: Option<(OwnedFd, OwnedFd)>,
     control: Option<(OwnedFd, OwnedFd)>,
     _lease: Option<UseLease>,
-    _exclusive: Option<File>,
+    exclusive: Option<crate::exclusive::Lease>,
 }
 
 pub fn shell(cwd: &Path) -> Result<Shell> {
@@ -849,7 +849,7 @@ pub fn shell(cwd: &Path) -> Result<Shell> {
             report: None,
             control: None,
             _lease: None,
-            _exclusive: None,
+            exclusive: None,
         });
     };
     held_shell(cwd, Some(UseLease::shared(&checkout)?), None, false)
@@ -860,7 +860,10 @@ pub fn measured_shell(cwd: &Path) -> Result<(Shell, u64)> {
     measured_shell_with_lock(cwd, None)
 }
 
-pub fn measured_shell_with_lock(cwd: &Path, exclusive: Option<File>) -> Result<(Shell, u64)> {
+pub fn measured_shell_with_lock(
+    cwd: &Path,
+    exclusive: Option<crate::exclusive::Lease>,
+) -> Result<(Shell, u64)> {
     let (lease, wait_ms) = match slot_checkout(cwd) {
         Some(checkout) => {
             let waiting = Instant::now();
@@ -894,7 +897,7 @@ const STOP_ON_DISCONNECT: &str = "ARC_COMMAND_STOP_ON_DISCONNECT";
 fn held_shell(
     cwd: &Path,
     lease: Option<UseLease>,
-    exclusive: Option<File>,
+    exclusive: Option<crate::exclusive::Lease>,
     measured: bool,
 ) -> Result<Shell> {
     let (read, write) = pipe_pair()?;
@@ -946,7 +949,7 @@ fn held_shell(
         report: Some((read, write)),
         control,
         _lease: lease,
-        _exclusive: exclusive,
+        exclusive,
     })
 }
 
@@ -954,6 +957,9 @@ impl Shell {
     /// Spawn the shell as the leader of its own process group.
     pub fn spawn(&mut self) -> std::io::Result<OwnedGroup> {
         let mut group = OwnedGroup::spawn(&mut self.command)?;
+        if let Some(lease) = self.exclusive.take() {
+            group.finish_exclusive(lease.into_finish_handle());
+        }
         if let Some((read, write)) = self.report.take() {
             drop(write);
             group.report_through(read)?;
@@ -1244,6 +1250,7 @@ pub fn holder_main() -> ! {
         }
     }
     observation.stopped = control.is_some();
+    observation.exiting = true;
     send(&observation);
     let code = if libc::WIFEXITED(raw) {
         libc::WEXITSTATUS(raw)
@@ -1317,7 +1324,7 @@ pub fn identity(checkout: &Path, declaration: &Declaration) -> Result<String> {
         report: None,
         control: None,
         _lease: None,
-        _exclusive: None,
+        exclusive: None,
     };
     let (code, out, err) = captured(&mut shell, checkout, script, IDENTITY_TIMEOUT)
         .context("slot identity command failed")?;

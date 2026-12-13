@@ -4625,6 +4625,18 @@ enum ExternalCmd {
 
 #[derive(Subcommand)]
 enum GatesCmd {
+    /// Inspect active holders, queued waiters, and recent receipts for exclusive gate admission
+    ///
+    /// Strictly read-only: probes live lock and waiter state without acquiring or mutating
+    /// admission queues. Pass NAME to inspect one named exclusive resource or omit it to list
+    /// every resource in the active exclusive namespace. JSON is `arc-gate-admission/1`.
+    Admission {
+        /// Optional exclusive resource name (omitted: list all resources)
+        name: Option<String>,
+        /// Emit arc-gate-admission/1 JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Preview or explicitly run a private diagnostic on a patchset's base and head
     ///
     /// Run with --preview first. Review both local commits, the destination
@@ -7695,6 +7707,9 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         }
         Cmd::Gates { cmd, json } => match cmd {
             None => commands::gate_report(&ctx, json),
+            Some(GatesCmd::Admission { name, json: local }) => {
+                commands::gate_admission(name.as_deref(), json || local)
+            }
             Some(GatesCmd::Pair {
                 change,
                 gate,

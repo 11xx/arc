@@ -197,7 +197,17 @@ struct CompletedVerification {
 }
 
 pub fn verify(ctx: &Ctx, reference: &str, args: VerifyArgs) -> Result<i32> {
-    verify_with_landing(ctx, reference, args, None, None)
+    verify_with_landing_and_role(ctx, reference, args, None, None, None)
+}
+
+/// Verify a change with an explicit exclusive-admission role (e.g. acceptance).
+pub(crate) fn verify_with_role(
+    ctx: &Ctx,
+    reference: &str,
+    args: VerifyArgs,
+    role: crate::exclusive::Role,
+) -> Result<i32> {
+    verify_with_landing_and_role(ctx, reference, args, None, None, Some(role))
 }
 
 /// Verify a stack against the destination and gate union pinned by its plan.
@@ -209,15 +219,23 @@ pub(crate) fn verify_landing_stack(
     gates: &[(String, gates::Gate)],
     collector: &mut crate::verification_timing::VerificationStageCollector,
 ) -> Result<i32> {
-    verify_with_landing(ctx, reference, args, Some((target, gates)), Some(collector))
+    verify_with_landing_and_role(
+        ctx,
+        reference,
+        args,
+        Some((target, gates)),
+        Some(collector),
+        Some(crate::exclusive::Role::Landing),
+    )
 }
 
-fn verify_with_landing(
+fn verify_with_landing_and_role(
     ctx: &Ctx,
     reference: &str,
     args: VerifyArgs,
     landing_gates: Option<(&str, &[(String, gates::Gate)])>,
     mut collector: Option<&mut crate::verification_timing::VerificationStageCollector>,
+    explicit_role: Option<crate::exclusive::Role>,
 ) -> Result<i32> {
     let VerifyArgs {
         event,
@@ -246,6 +264,13 @@ fn verify_with_landing(
         bypass,
         landing,
     } = args;
+    let admission_role = explicit_role.unwrap_or_else(|| {
+        if landing.is_some() || landing_gates.is_some() {
+            crate::exclusive::Role::Landing
+        } else {
+            crate::exclusive::Role::Implementation
+        }
+    });
     if bypass.is_some() {
         bail!("{}", gates::BYPASS_RETIRED);
     }
@@ -803,7 +828,16 @@ fn verify_with_landing(
     // head, so the head check below is not the question this path answers.
     if let Some(target) = against {
         return verify_against(
-            ctx, &store, &change_id, &st, &target, note, reuse, event, None,
+            ctx,
+            &store,
+            &change_id,
+            &st,
+            &target,
+            note,
+            reuse,
+            event,
+            None,
+            admission_role,
         );
     }
     // The remaining paths record evidence for the selected event at the
@@ -972,6 +1006,7 @@ fn verify_with_landing(
                 target_head.as_deref(),
                 landing,
                 collector,
+                admission_role,
             );
         }
         let passed = reused.len() - budget_refused
@@ -985,7 +1020,8 @@ fn verify_with_landing(
                     confine: gate.confine.clone(),
                     timings: gate.timings.clone(),
                     budget: Some(gate.declared_budget()),
-                    exclusive: crate::exclusive::Request::for_gate(gate),
+                    exclusive: crate::exclusive::Request::for_gate(gate)
+                        .map(|request| request.with_role(admission_role)),
                     env: crate::gate_trailers::GateCommandEnv::for_gate(gate),
                     preparation_ms: std::mem::take(&mut preparation_ms),
                     run_id: Some(run_id.clone()),
@@ -1023,6 +1059,7 @@ fn verify_with_landing(
         profiled_gate,
         timings,
     } = declared_check(ctx, &st, gate.as_deref(), command)?;
+    let exclusive = exclusive.map(|request| request.with_role(admission_role));
     if adopt_budget_format {
         store.adopt_budgets()?;
     }
@@ -2040,6 +2077,7 @@ fn verify_against(
     reuse: bool,
     event: GateEvent,
     mut collector: Option<&mut crate::verification_timing::VerificationStageCollector>,
+    admission_role: crate::exclusive::Role,
 ) -> Result<i32> {
     let mut selected = st.clone();
     selected.target_branch = target.to_string();
@@ -2236,7 +2274,8 @@ fn verify_against(
                 confine: gate.confine.clone(),
                 timings: gate.timings.clone(),
                 budget: Some(gate.declared_budget()),
-                exclusive: crate::exclusive::Request::for_gate(gate),
+                exclusive: crate::exclusive::Request::for_gate(gate)
+                    .map(|request| request.with_role(admission_role)),
                 env: crate::gate_trailers::GateCommandEnv::for_gate(gate),
                 preparation_ms: std::mem::take(&mut preparation_ms),
                 run_id: Some(run_id.clone()),
@@ -2405,7 +2444,8 @@ pub(crate) fn verify_landing_head(
                 confine: gate.confine.clone(),
                 timings: gate.timings.clone(),
                 budget: Some(gate.declared_budget()),
-                exclusive: crate::exclusive::Request::for_gate(gate),
+                exclusive: crate::exclusive::Request::for_gate(gate)
+                    .map(|request| request.with_role(crate::exclusive::Role::Landing)),
                 env: crate::gate_trailers::GateCommandEnv::for_gate(gate),
                 preparation_ms: std::mem::take(&mut preparation_ms),
                 run_id: Some(run_id.clone()),
@@ -4897,6 +4937,7 @@ fn verify_all_parallel(
     target_revision: Option<&str>,
     landing: Option<String>,
     mut collector: Option<&mut crate::verification_timing::VerificationStageCollector>,
+    admission_role: crate::exclusive::Role,
 ) -> Result<i32> {
     if required.is_empty() {
         println!("gates: {skipped_green}/{total} pass");
@@ -5027,7 +5068,8 @@ fn verify_all_parallel(
                                 confine: gate.confine.clone(),
                                 timings: gate.timings.clone(),
                                 budget: Some(gate.declared_budget()),
-                                exclusive: crate::exclusive::Request::for_gate(gate),
+                                exclusive: crate::exclusive::Request::for_gate(gate)
+                                    .map(|request| request.with_role(admission_role)),
                                 env: crate::gate_trailers::GateCommandEnv::for_gate(gate),
                                 preparation_ms: gate_preparation_ms,
                                 run_id: Some(run_id.to_owned()),
@@ -7532,6 +7574,7 @@ fn queue_step(
             true,
             GateEvent::Integration,
             Some(&mut verification),
+            crate::exclusive::Role::Landing,
         )?;
         verification.end();
         stage_recorder.set_verification(verification.finish_verification());

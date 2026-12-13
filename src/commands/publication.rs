@@ -177,6 +177,7 @@ pub fn publication(
                 &store.root,
                 &store.repository_id,
                 crate::exclusive::Request::for_gate(gate)
+                    .map(|request| request.with_role(crate::exclusive::Role::Landing))
                     .as_ref()
                     .map(|request| (request, "publication", name.as_str())),
                 &env,

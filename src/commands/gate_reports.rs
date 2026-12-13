@@ -1302,6 +1302,96 @@ pub fn over_budgets(ctx: &Ctx, reference: Option<&str>, selected: Option<&str>) 
     Ok(if report.failures.is_empty() { 0 } else { 16 })
 }
 
+#[derive(Serialize)]
+struct GateAdmissionReport {
+    schema: &'static str,
+    locks: Vec<crate::exclusive::LockStatus>,
+}
+
+/// Strictly read-only view of exclusive gate admission holders, queued waiters,
+/// and recent terminal receipts.
+pub fn gate_admission(name: Option<&str>, json: bool) -> Result<i32> {
+    let locks = match name {
+        Some(name) => vec![crate::exclusive::inspect(name)?],
+        None => crate::exclusive::inspect_all()?,
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&GateAdmissionReport {
+                schema: "arc-gate-admission/1",
+                locks,
+            })?
+        );
+        return Ok(0);
+    }
+    if locks.is_empty() {
+        println!("exclusive admission: idle");
+        return Ok(0);
+    }
+    for status in &locks {
+        if let Some(holder) = &status.holder {
+            println!(
+                "exclusive {:?}: held by {} (role {}, project {}, change {}, gate {}, pid {}, held {})",
+                status.name,
+                holder.request_id,
+                holder.role.as_str(),
+                holder.owner.project,
+                holder.owner.change,
+                holder.owner.gate,
+                holder.owner.pid,
+                ms(status.held_ms),
+            );
+        } else if status.held {
+            println!("exclusive {:?}: held (holder details pending)", status.name);
+        } else {
+            println!("exclusive {:?}: idle", status.name);
+        }
+        if !status.waiters.is_empty() {
+            println!("  waiting ({}):", status.waiters.len());
+            for waiter in &status.waiters {
+                println!(
+                    "    #{} {} role={} change={} gate={} pid={} waited={} deadline={}",
+                    waiter.position.unwrap_or(0),
+                    waiter.request_id,
+                    waiter.role.as_str(),
+                    waiter.owner.change,
+                    waiter.owner.gate,
+                    waiter.owner.pid,
+                    ms(Some(waiter.waited_ms)),
+                    waiter.deadline_at,
+                );
+            }
+        }
+        if !status.recent.is_empty() {
+            println!("  recent ({}):", status.recent.len());
+            for item in status.recent.iter().take(5) {
+                let reason = item
+                    .reason
+                    .as_deref()
+                    .map(|r| format!(" reason={r}"))
+                    .unwrap_or_default();
+                let exit = item
+                    .exit_code
+                    .map(|code| format!(" exit={code}"))
+                    .unwrap_or_default();
+                println!(
+                    "    {} state={} role={} change={} gate={} waited={}{}{}",
+                    item.request_id,
+                    item.state.as_str(),
+                    item.role.as_str(),
+                    item.owner.change,
+                    item.owner.gate,
+                    ms(Some(item.waited_ms)),
+                    exit,
+                    reason,
+                );
+            }
+        }
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 mod init_tests {
     use super::initial_budget_ms;

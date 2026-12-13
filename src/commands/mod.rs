@@ -108,8 +108,8 @@ pub use forge_cmd::{
     forge_pr_state, ForgeIngestArgs,
 };
 pub use gate_reports::{
-    compare_gates, gate_pair, gate_paths, gate_report, init_budgets, measure_gates, over_budgets,
-    PairSelection,
+    compare_gates, gate_admission, gate_pair, gate_paths, gate_report, init_budgets, measure_gates,
+    over_budgets, PairSelection,
 };
 pub(crate) use gatekeeping::dependency_order;
 pub use gatekeeping::{
@@ -180,6 +180,7 @@ pub(crate) const SHARED_READ_COMMANDS: &[&str] = &[
     "catchup",
     "stats",
     "gates",
+    "gates admission",
     "gates compare",
     "workspace gates",
     "resume",
@@ -224,6 +225,7 @@ pub(crate) const READ_ONLY_COMMANDS: &[&str] = &[
     "catchup",
     "stats",
     "gates",
+    "gates admission",
     "gates compare",
     "gates measure",
     "gates paths",

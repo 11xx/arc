@@ -6880,13 +6880,21 @@ GATES
 
   An exclusive name admits one command at a time across checkouts and projects
   in the account. `host` conventionally reserves the machine; another name
-  can reserve a browser or port. Locks live under
-  `~/.local/ai/arc/exclusive`, independently of repository and ledger paths;
-  a sandbox prefix supplies that home when sandboxing. A holder retains the
-  lock until the command's last descendant exits, including detached children
-  and after the launching arc exits. There is no queue order or role queue.
-  A waiter prints the holding project, change, gate and elapsed hold time.
-  Admission expiry starts no command and records `not-admitted`, not a gate
+  can reserve a browser or port. Locks and durable admission receipts live
+  under `~/.local/ai/arc/exclusive`, independently of repository, ledger,
+  integration queue and slot leasing; a sandbox prefix supplies that home
+  when sandboxing. A holder retains the lock until the command's last
+  descendant exits, including detached children and after the launching arc
+  exits. Each request gets a stable `request_id`, role (`landing`,
+  `acceptance`, `implementation`), monotonic arrival sequence, owner identity
+  (PID, start ticks, project, change, gate), queue position, deadline and
+  durable `waiting`/`admitted`/`expired`/`cancelled`/`finished` receipt.
+  Waiters follow queue changes through OS events without polling, recover
+  interrupted waiters, and print flushed progress lines with holder, position
+  and deadline. `arc gates admission [NAME] [--json]` inspects live holders,
+  waiters and recent receipts read-only (`arc-gate-admission/1`).
+  Admission expiry starts no command, leaves execution timeout untouched,
+  records `not-admitted` (exit 75 on the admission receipt), not a gate
   failure. `wait_ms` includes exclusive admission and is separate from `run_ms`.
   Admission accepts positive durations such as `500ms`, `2.5s`, `2m` or `1h`.
   Both keys are outside evidence identity: they govern admission, not the check.
@@ -8602,7 +8610,8 @@ SCHEMAS
     `arc-metadata/1`                 arc metadata --json
     `arc-chain/5`                    arc chain --json
     `arc-candidate/1`                arc candidate show|list --json
-    `arc-gates/1`                    arc gates --json
+    `arc-gates/1` arc gates --json
+    `arc-gate-admission/1` arc gates admission --json
     `arc-gate-paths/1` arc gates paths --json
     `arc-gate-comparison/1` arc gates compare --json
     `arc-gate-pair/1` arc gates pair --json
@@ -8785,10 +8794,11 @@ SCHEMAS
     `arc-replica-import/3`           receipt of an imported replica bundle
     `arc-journal-exchange-import/1`  receipt of an imported journal bundle
     `arc-sandbox/2`                  .arc-sandbox.json
-    `arc-slot-pool/1`, `arc-slot/1`  a slot pool's pool.json and slot-NN.json
-    assurance blame cache            <ledger>/cache/assurance/<change>.json
-    Codex model checkpoint format 1  <ai-home>/arc/cache/model-lookups/<key>.json
-    `journal-binding/1`              bindings.jsonl
+    `arc-slot-pool/1`, `arc-slot/1` slot pool.json, slot-NN.json
+    `arc-exclusive-admission/1` exclusive receipts
+    assurance blame cache <ledger>/cache/assurance/<change>.json
+    Codex model checkpoint format 1 <ai-home>/arc/cache/model-lookups/<key>.json
+    `journal-binding/1` bindings.jsonl
 
 WHAT ARC WILL NOT DO
   Ledger and repository:

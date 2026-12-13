@@ -99,6 +99,7 @@ pub(crate) struct OwnedGroup {
     report_bytes: Vec<u8>,
     pub(crate) observation: crate::verification_timing::CommandReport,
     confinement: Option<crate::confinement::Receipt>,
+    exclusive_finish: Option<crate::exclusive::FinishHandle>,
 }
 
 impl OwnedGroup {
@@ -125,6 +126,7 @@ impl OwnedGroup {
             report_bytes: Vec::new(),
             observation: Default::default(),
             confinement: None,
+            exclusive_finish: None,
         };
         let receipt = command.confinement();
         group.set_confinement(receipt.clone());
@@ -145,11 +147,16 @@ impl OwnedGroup {
             report_bytes: Vec::new(),
             observation: Default::default(),
             confinement: None,
+            exclusive_finish: None,
         }
     }
 
     pub(crate) fn set_confinement(&mut self, receipt: Option<crate::confinement::Receipt>) {
         self.confinement = receipt;
+    }
+
+    pub(crate) fn finish_exclusive(&mut self, handle: crate::exclusive::FinishHandle) {
+        self.exclusive_finish = Some(handle);
     }
 
     fn report_confinement(&mut self, status: ExitStatus) {
@@ -289,18 +296,36 @@ impl OwnedGroup {
             self.status = Some(status);
             self.report_confinement(status);
             let pid = self.child.id() as i32;
-            std::thread::spawn(move || {
-                // SAFETY: this unreaped child belongs to the holder guard.
+            let exclusive_finish = self.exclusive_finish.take();
+            if self.observation.exiting {
+                // SAFETY: this unreaped holder has already reaped its tree and is exiting now.
                 while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0
                     && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
                 {
                 }
-            });
+                if let Some(handle) = exclusive_finish {
+                    handle.finish();
+                }
+            } else {
+                std::thread::spawn(move || {
+                    // SAFETY: this unreaped child belongs to the holder guard.
+                    while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                    }
+                    if let Some(handle) = exclusive_finish {
+                        handle.finish();
+                    }
+                });
+            }
             stopped?;
             return Ok(status);
         }
         kill_process_group(self.child.id())?;
         let status = self.child.wait()?;
+        if let Some(handle) = self.exclusive_finish.take() {
+            handle.finish();
+        }
         let status = self.reported.unwrap_or(status);
         self.status = Some(status);
         self.report_confinement(status);
