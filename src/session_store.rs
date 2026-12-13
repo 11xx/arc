@@ -9,7 +9,7 @@
 use crate::model::{ModelObservation, ModelTurnRelation};
 use agent_tapes_core::backend::{self, Backend};
 use agent_tapes_core::model::{Role, SourceBound, TurnKind};
-use agent_tapes_core::ResolveError;
+use agent_tapes_core::{LookupCoverage, ResolveError};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -69,16 +69,30 @@ pub enum SessionAnswer {
     /// bounded line.
     Ambiguous(String),
     /// The store could not establish or read a recording for the exact id,
-    /// with the reason as one bounded line.
-    Unreadable(String),
+    /// with the reason as one bounded line and any structured store coverage
+    /// tapes reported.
+    Unreadable {
+        reason: String,
+        coverage: Vec<LookupCoverage>,
+    },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum LookupIssue {
-    /// No recording answers for the id, with what was asked.
-    Missing(String),
-    Ambiguous(String),
-    /// No recording could be established for the exact id, with the reason.
-    Unreadable(String),
+    /// No recording answers for the id, with what was asked and the complete
+    /// store coverage that established absence.
+    Missing {
+        reason: String,
+        coverage: Vec<LookupCoverage>,
+    },
+    /// More than one recording matched the claimed id.
+    Ambiguous { reason: String },
+    /// No recording could be established for the exact id, with the bounded
+    /// cause and any structured store coverage tapes reported separately.
+    Unreadable {
+        reason: String,
+        coverage: Vec<LookupCoverage>,
+    },
 }
 
 /// A lookup reason omits tapes' debug-quoted native-query failure prefix.
@@ -135,6 +149,9 @@ fn without_query_failure_prefix(text: &str) -> Option<&str> {
 /// `text` as one line of at most `limit` characters, with the elision
 /// `bounded_reason` describes.
 fn bounded_line(text: &str, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
     let line = text
         .split(char::is_control)
         .flat_map(str::split_whitespace)
@@ -161,30 +178,176 @@ fn harness_backends(harness: &str) -> Vec<Box<dyn Backend>> {
         .collect()
 }
 
-/// The lines tapes appends to a failed lookup to say how much of the store
-/// set it covered. They describe the search, not the failure, and would push
-/// the failure's cause out of a bounded reason.
-const COVERAGE_PREFIXES: [&str; 3] = [
-    "incomplete harness stores: ",
-    "completely searched harness stores: ",
-    "use the full ID or --harness",
-];
+/// Format structured store coverage from tapes as one bounded, portable line.
+/// Returns `None` when tapes reported no store coverage.
+pub(crate) fn format_lookup_coverage(coverage: &[LookupCoverage]) -> Option<String> {
+    if coverage.is_empty() {
+        return None;
+    }
+    let mut incomplete = Vec::new();
+    let mut complete = Vec::new();
+    for entry in coverage {
+        let shared_harness = coverage
+            .iter()
+            .filter(|other| other.harness == entry.harness)
+            .count()
+            > 1;
+        let label = coverage_store_label(entry, shared_harness);
+        if entry.complete {
+            complete.push(label);
+        } else {
+            incomplete.push(label);
+        }
+    }
+    let mut parts = Vec::new();
+    if !incomplete.is_empty() {
+        parts.push(format!("incomplete stores: {}", incomplete.join(", ")));
+    }
+    if !complete.is_empty() {
+        parts.push(format!("complete stores: {}", complete.join(", ")));
+    }
+    Some(bounded_line(&parts.join("; "), REASON_LIMIT))
+}
 
-/// `failures` without tapes' coverage lines, unless nothing else is left.
-fn without_coverage(failures: Vec<String>) -> Vec<String> {
-    let causes: Vec<String> = failures
-        .iter()
-        .filter(|line| {
-            !COVERAGE_PREFIXES
-                .iter()
-                .any(|prefix| line.starts_with(prefix))
-        })
-        .cloned()
-        .collect();
-    if causes.is_empty() {
-        failures
+fn coverage_store_label(entry: &LookupCoverage, shared_harness: bool) -> String {
+    let harness = bounded_line(&entry.harness, CHILD_FIELD_LIMIT);
+    let harness = if harness.is_empty() {
+        "(unknown)"
     } else {
-        causes
+        harness.as_str()
+    };
+    let store = entry
+        .store
+        .as_deref()
+        .map(|label| bounded_line(label, CHILD_FIELD_LIMIT))
+        .filter(|label| !label.is_empty());
+    match store {
+        Some(label) if shared_harness || !label.eq_ignore_ascii_case(harness) => {
+            format!("{harness} ({label})")
+        }
+        _ => harness.to_string(),
+    }
+}
+
+fn non_empty_causes(causes: &[String]) -> Vec<&str> {
+    causes
+        .iter()
+        .map(|cause| cause.trim())
+        .filter(|cause| !cause.is_empty())
+        .collect()
+}
+
+/// Format a bounded single-line reason directly from tapes' cause vectors
+/// without wording-based filtering, falling back to structured coverage only
+/// when no cause text was reported.
+fn reason_from_causes_or_coverage(
+    causes: &[String],
+    fallback: &str,
+    coverage: &[LookupCoverage],
+) -> String {
+    let causes = non_empty_causes(causes);
+    if !causes.is_empty() {
+        return bounded_line(&causes.join("; "), REASON_LIMIT);
+    }
+    let summary = match format_lookup_coverage(coverage) {
+        Some(summary) => format!("{fallback} ({summary})"),
+        None => fallback.to_string(),
+    };
+    bounded_line(&summary, REASON_LIMIT)
+}
+
+/// Map a structured `ResolveError` into a bounded lookup outcome, preserving
+/// tapes' cause vectors verbatim and keeping `coverage` separate.
+fn classify_resolve_error(error: ResolveError) -> LookupIssue {
+    match error {
+        ResolveError::NotFound {
+            truncated,
+            diagnostics,
+            coverage,
+            ..
+        } => {
+            let complete = !truncated
+                && non_empty_causes(&diagnostics).is_empty()
+                && coverage.iter().all(|store| store.complete);
+            if complete {
+                LookupIssue::Missing {
+                    reason: "no recording for this session in the configured store".to_string(),
+                    coverage,
+                }
+            } else {
+                LookupIssue::Unreadable {
+                    reason: reason_from_causes_or_coverage(
+                        &diagnostics,
+                        "candidate coverage is incomplete",
+                        &coverage,
+                    ),
+                    coverage,
+                }
+            }
+        }
+        ResolveError::Incomplete {
+            diagnostics,
+            coverage,
+            ..
+        } => LookupIssue::Unreadable {
+            reason: reason_from_causes_or_coverage(
+                &diagnostics,
+                "cannot prove a unique session; candidate coverage is incomplete",
+                &coverage,
+            ),
+            coverage,
+        },
+        error @ ResolveError::Ambiguous { .. } => LookupIssue::Ambiguous {
+            reason: bounded_line(&error.to_string(), REASON_LIMIT),
+        },
+        ResolveError::BackendFailed {
+            failures, coverage, ..
+        } => LookupIssue::Unreadable {
+            reason: reason_from_causes_or_coverage(
+                &failures,
+                "session lookup could not complete",
+                &coverage,
+            ),
+            coverage,
+        },
+        ResolveError::StoreFailed {
+            answered_by,
+            failures,
+            ..
+        } => {
+            let causes = non_empty_causes(&failures);
+            let reason = if causes.is_empty() {
+                format!("preceding store failed before {answered_by}")
+            } else {
+                format!(
+                    "preceding store failed before {answered_by}: {}",
+                    causes.join("; ")
+                )
+            };
+            LookupIssue::Unreadable {
+                reason: bounded_line(&reason, REASON_LIMIT),
+                coverage: Vec::new(),
+            }
+        }
+        ResolveError::Transient { failures, .. } => {
+            let causes = non_empty_causes(&failures);
+            let reason = if causes.is_empty() {
+                "store lookup failed transiently; a later read may succeed".to_string()
+            } else {
+                format!(
+                    "store lookup failed transiently; a later read may succeed: {}",
+                    causes.join("; ")
+                )
+            };
+            LookupIssue::Unreadable {
+                reason: bounded_line(&reason, REASON_LIMIT),
+                coverage: Vec::new(),
+            }
+        }
+        error @ ResolveError::InvalidQuery => LookupIssue::Unreadable {
+            reason: bounded_line(&error.to_string(), REASON_LIMIT),
+            coverage: Vec::new(),
+        },
     }
 }
 
@@ -198,39 +361,27 @@ fn resolve_exact(
     session: &str,
 ) -> Result<agent_tapes_core::ResolvedSession, LookupIssue> {
     if backends.is_empty() {
-        return Err(LookupIssue::Missing(format!(
-            "arc reads no session store for the {harness} harness"
-        )));
+        return Err(LookupIssue::Missing {
+            reason: bounded_line(
+                &format!("arc reads no session store for the {harness} harness"),
+                REASON_LIMIT,
+            ),
+            coverage: Vec::new(),
+        });
     }
-    let resolved = match agent_tapes_core::resolve_session(backends, session) {
-        Ok(resolved) => resolved,
-        Err(ResolveError::NotFound {
-            truncated: false, ..
-        }) => {
-            return Err(LookupIssue::Missing(
-                "no recording for this session in the configured store".to_string(),
-            ))
-        }
-        Err(error @ ResolveError::Ambiguous { .. }) => {
-            return Err(LookupIssue::Ambiguous(error.to_string()));
-        }
-        Err(ResolveError::BackendFailed {
-            query, failures, ..
-        }) => {
-            let error = ResolveError::BackendFailed {
-                query,
-                failures: without_coverage(failures),
-                coverage: Vec::new(),
-            };
-            return Err(LookupIssue::Unreadable(error.to_string()));
-        }
-        Err(error) => return Err(LookupIssue::Unreadable(error.to_string())),
-    };
+    let resolved =
+        agent_tapes_core::resolve_session(backends, session).map_err(classify_resolve_error)?;
     if resolved.session.id != session {
-        return Err(LookupIssue::Unreadable(format!(
-            "session {session} resolves to the recording of a different id, {}",
-            resolved.session.id
-        )));
+        return Err(LookupIssue::Unreadable {
+            reason: bounded_line(
+                &format!(
+                    "session {session} resolves to the recording of a different id, {}",
+                    resolved.session.id
+                ),
+                REASON_LIMIT,
+            ),
+            coverage: Vec::new(),
+        });
     }
     Ok(resolved)
 }
@@ -248,18 +399,21 @@ fn read_session_with_backends(
 ) -> SessionAnswer {
     let resolved = match resolve_exact(harness, backends, session) {
         Ok(resolved) => resolved,
-        Err(LookupIssue::Missing(_)) => return SessionAnswer::NoRecording,
-        Err(LookupIssue::Ambiguous(reason)) => {
-            return SessionAnswer::Ambiguous(bounded_reason(&reason))
-        }
-        Err(LookupIssue::Unreadable(reason)) => {
-            return SessionAnswer::Unreadable(bounded_reason(&reason))
+        Err(LookupIssue::Missing { .. }) => return SessionAnswer::NoRecording,
+        Err(LookupIssue::Ambiguous { reason }) => return SessionAnswer::Ambiguous(reason),
+        Err(LookupIssue::Unreadable { reason, coverage }) => {
+            return SessionAnswer::Unreadable { reason, coverage }
         }
     };
     let backend = &backends[resolved.backend_index];
     let transcript = match backend.transcript(&resolved.session, usize::MAX) {
         Ok(transcript) => transcript,
-        Err(error) => return SessionAnswer::Unreadable(bounded_reason(&format!("{error:#}"))),
+        Err(error) => {
+            return SessionAnswer::Unreadable {
+                reason: bounded_reason(&format!("{error:#}")),
+                coverage: Vec::new(),
+            }
+        }
     };
     let turns = transcript
         .turns
@@ -1496,11 +1650,18 @@ pub enum SessionIdentity {
     /// reason.
     Unnamed(ModelUnavailable),
     /// No store of the harness holds a recording for the id, with what was
-    /// asked.
-    NoRecording(String),
+    /// asked and the complete store coverage that established absence.
+    NoRecording {
+        reason: String,
+        coverage: Vec<LookupCoverage>,
+    },
     /// Store resolution, transcript reading, or the subagent lineage read
-    /// could not establish identity, with the reason as one bounded line.
-    Unresolved(String),
+    /// could not establish identity, with the reason as one bounded line and
+    /// any structured store coverage tapes reported.
+    Unresolved {
+        reason: String,
+        coverage: Vec<LookupCoverage>,
+    },
 }
 
 /// Why a recording arc found names no model it may report.
@@ -1629,11 +1790,17 @@ fn session_identity_with_retry(
 ) -> SessionIdentity {
     let resolved = match resolve_exact(harness, backends, session) {
         Ok(resolved) => resolved,
-        Err(LookupIssue::Missing(reason)) => {
-            return SessionIdentity::NoRecording(bounded_reason(&reason));
+        Err(LookupIssue::Missing { reason, coverage }) => {
+            return SessionIdentity::NoRecording { reason, coverage };
         }
-        Err(LookupIssue::Ambiguous(reason) | LookupIssue::Unreadable(reason)) => {
-            return SessionIdentity::Unresolved(bounded_reason(&reason));
+        Err(LookupIssue::Ambiguous { reason }) => {
+            return SessionIdentity::Unresolved {
+                reason,
+                coverage: Vec::new(),
+            };
+        }
+        Err(LookupIssue::Unreadable { reason, coverage }) => {
+            return SessionIdentity::Unresolved { reason, coverage };
         }
     };
     let backend = backends[resolved.backend_index].as_ref();
@@ -1669,9 +1836,10 @@ fn recording_identity(
     let transcript = match backend.transcript(session, turns) {
         Ok(transcript) => transcript,
         Err(error) => {
-            return SessionIdentity::Unresolved(bounded_reason(&format!(
-                "cannot read the recording: {error:#}"
-            )))
+            return SessionIdentity::Unresolved {
+                reason: bounded_reason(&format!("cannot read the recording: {error:#}")),
+                coverage: Vec::new(),
+            }
         }
     };
     if harness == "claude" {
@@ -1683,9 +1851,12 @@ fn recording_identity(
             // An unread lineage cannot rule out the subagent whose shell
             // this may be, so it names no model rather than the parent's.
             Err(error) => {
-                return SessionIdentity::Unresolved(bounded_reason(&format!(
-                    "cannot read the recording's subagent lineage: {error:#}"
-                )))
+                return SessionIdentity::Unresolved {
+                    reason: bounded_reason(&format!(
+                        "cannot read the recording's subagent lineage: {error:#}"
+                    )),
+                    coverage: Vec::new(),
+                }
             }
         }
     }
@@ -1944,9 +2115,12 @@ fn codex_model_identity_at(
     })();
     match result {
         Ok(identity) => identity,
-        Err(error) => SessionIdentity::Unresolved(bounded_reason(&format!(
-            "cannot establish the Codex model selection: {error:#}"
-        ))),
+        Err(error) => SessionIdentity::Unresolved {
+            reason: bounded_reason(&format!(
+                "cannot establish the Codex model selection: {error:#}"
+            )),
+            coverage: Vec::new(),
+        },
     }
 }
 
@@ -2129,7 +2303,7 @@ mod tests {
                     assert_ne!(held.cursor, previous_cursor);
                     previous_cursor = held.cursor;
                 }
-                SessionIdentity::Unresolved(reason) => panic!("{reason}"),
+                SessionIdentity::Unresolved { reason, .. } => panic!("{reason}"),
                 _ => panic!("lookup must be explicitly bounded or named"),
             }
         }
@@ -2159,7 +2333,7 @@ mod tests {
         let transcript = backend.transcript(&session, usize::MAX).unwrap();
         let identity =
             codex_model_identity_at(&backend, &session, &transcript, 16, 1024, Some(&checkpoint));
-        assert!(matches!(identity, SessionIdentity::Unresolved(_)));
+        assert!(matches!(identity, SessionIdentity::Unresolved { .. }));
     }
 
     fn claude_fixture() -> (tempfile::TempDir, PathBuf, Vec<Box<dyn Backend>>) {
@@ -2307,7 +2481,7 @@ mod tests {
         ));
         assert!(matches!(
             session_identity_with_backends("claude", "missing", &backends),
-            SessionIdentity::NoRecording(_)
+            SessionIdentity::NoRecording { .. }
         ));
         assert!(start.elapsed() < Duration::from_millis(500));
     }
@@ -2360,7 +2534,7 @@ mod tests {
         let backends: Vec<Box<dyn Backend>> = vec![Box::new(LineageFails(ClaudeBackend::new(
             root.path().join("projects"),
         )))];
-        let SessionIdentity::Unresolved(reason) =
+        let SessionIdentity::Unresolved { reason, .. } =
             session_identity_with_backends("claude", SESSION, &backends)
         else {
             panic!("a lineage read failure must not name the parent's model");
@@ -2408,7 +2582,7 @@ mod tests {
         let backends: Vec<Box<dyn Backend>> = vec![Box::new(TranscriptFails(ClaudeBackend::new(
             root.path().join("projects"),
         )))];
-        let SessionAnswer::Unreadable(reason) =
+        let SessionAnswer::Unreadable { reason, .. } =
             read_session_with_backends("claude", SESSION, &backends)
         else {
             panic!("a failed transcript read is unreadable");
@@ -2423,7 +2597,7 @@ mod tests {
     fn a_prefix_resolution_is_unreadable_to_a_reader_and_names_both_ids() {
         let (_root, path, backends) = claude_fixture();
         with_model(&path);
-        let SessionAnswer::Unreadable(reason) =
+        let SessionAnswer::Unreadable { reason, .. } =
             read_session_with_backends("claude", "11111111", &backends)
         else {
             panic!("a prefix of a recorded id is not that recording");
@@ -2438,7 +2612,7 @@ mod tests {
     fn a_prefix_resolution_names_the_claimed_and_resolved_ids() {
         let (_root, path, backends) = claude_fixture();
         with_model(&path);
-        let SessionIdentity::Unresolved(reason) =
+        let SessionIdentity::Unresolved { reason, .. } =
             session_identity_with_backends("claude", "11111111", &backends)
         else {
             panic!("a prefix of a recorded id is not that recording");
@@ -2451,7 +2625,8 @@ mod tests {
 
     #[test]
     fn a_storeless_harness_is_named_as_such() {
-        let SessionIdentity::NoRecording(reason) = session_identity("fixture-harness", SESSION)
+        let SessionIdentity::NoRecording { reason, coverage } =
+            session_identity("fixture-harness", SESSION)
         else {
             panic!("no store answers for an unknown harness");
         };
@@ -2459,22 +2634,499 @@ mod tests {
             reason,
             "arc reads no session store for the fixture-harness harness"
         );
+        assert!(coverage.is_empty(), "{coverage:?}");
+    }
+
+    /// Minimal synthetic session for testing `resolve_exact` across multiple
+    /// stores without touching the filesystem.
+    fn synthetic_session(harness: &str, id: &str) -> agent_tapes_core::model::Session {
+        serde_json::from_value(json!({
+            "id": id,
+            "source": {
+                "kind": "installed-recording",
+                "origin": harness,
+                "representation": "fixture"
+            }
+        }))
+        .unwrap()
+    }
+
+    type StubLocateFn =
+        Box<dyn Fn(&str) -> anyhow::Result<Option<agent_tapes_core::model::Session>> + Send + Sync>;
+    type StubListFn =
+        Box<dyn Fn(&backend::Query) -> anyhow::Result<backend::Listing> + Send + Sync>;
+
+    struct StubBackend {
+        harness: &'static str,
+        store: Option<&'static str>,
+        shares_ids: bool,
+        locate_result: StubLocateFn,
+        list_result: StubListFn,
+    }
+
+    impl Backend for StubBackend {
+        fn harness(&self) -> &'static str {
+            self.harness
+        }
+        fn store_label(&self) -> Option<&str> {
+            self.store
+        }
+        fn shares_session_ids(&self) -> bool {
+            self.shares_ids
+        }
+        fn available(&self) -> bool {
+            true
+        }
+        fn list(&self, query: &backend::Query) -> anyhow::Result<backend::Listing> {
+            (self.list_result)(query)
+        }
+        fn locate(&self, id: &str) -> anyhow::Result<Option<agent_tapes_core::model::Session>> {
+            (self.locate_result)(id)
+        }
+        fn transcript(
+            &self,
+            _session: &agent_tapes_core::model::Session,
+            _tail: usize,
+        ) -> anyhow::Result<agent_tapes_core::model::Transcript> {
+            anyhow::bail!("stub transcript unused")
+        }
+        fn kinds(&self) -> agent_tapes_core::model::KindDeclaration {
+            agent_tapes_core::model::KindDeclaration {
+                recordable: agent_tapes_core::model::TurnSelection::EXCHANGE,
+                user_default: None,
+            }
+        }
     }
 
     #[test]
-    fn coverage_lines_do_not_displace_the_failure() {
-        let cause = "codex: /store/file.jsonl: open file failed (PermissionDenied)".to_string();
-        let coverage = [
-            "completely searched harness stores: none",
-            "incomplete harness stores: codex",
-            "use the full ID or --harness <h> to scope native lookup",
+    fn classify_resolve_error_preserves_structured_coverage_for_not_found_incomplete_and_backend_failed(
+    ) {
+        let complete_codex = vec![LookupCoverage {
+            harness: "codex".to_string(),
+            store: None,
+            complete: true,
+        }];
+        let mixed_opencode = vec![
+            LookupCoverage {
+                harness: "opencode".to_string(),
+                store: Some("stable".to_string()),
+                complete: true,
+            },
+            LookupCoverage {
+                harness: "opencode".to_string(),
+                store: Some("v2".to_string()),
+                complete: false,
+            },
         ];
-        let mixed: Vec<String> = std::iter::once(cause.clone())
-            .chain(coverage.map(String::from))
-            .collect();
-        assert_eq!(without_coverage(mixed), vec![cause]);
-        let only: Vec<String> = coverage.map(String::from).to_vec();
-        assert_eq!(without_coverage(only.clone()), only);
+
+        assert_eq!(
+            classify_resolve_error(ResolveError::NotFound {
+                query: SESSION.to_string(),
+                truncated: false,
+                diagnostics: Vec::new(),
+                coverage: complete_codex.clone(),
+            }),
+            LookupIssue::Missing {
+                reason: "no recording for this session in the configured store".to_string(),
+                coverage: complete_codex.clone(),
+            }
+        );
+
+        let truncated_not_found = classify_resolve_error(ResolveError::NotFound {
+            query: SESSION.to_string(),
+            truncated: true,
+            diagnostics: Vec::new(),
+            coverage: mixed_opencode.clone(),
+        });
+        assert_eq!(
+            truncated_not_found,
+            LookupIssue::Unreadable {
+                reason: "candidate coverage is incomplete (incomplete stores: opencode (v2); complete stores: opencode (stable))".to_string(),
+                coverage: mixed_opencode.clone(),
+            }
+        );
+
+        // Even if `truncated` is false, an incomplete coverage entry must never
+        // report absence as Missing.
+        let incomplete_coverage_not_found = classify_resolve_error(ResolveError::NotFound {
+            query: SESSION.to_string(),
+            truncated: false,
+            diagnostics: Vec::new(),
+            coverage: mixed_opencode.clone(),
+        });
+        assert!(matches!(
+            incomplete_coverage_not_found,
+            LookupIssue::Unreadable { ref coverage, .. } if *coverage == mixed_opencode
+        ));
+
+        let incomplete_with_cause = classify_resolve_error(ResolveError::Incomplete {
+            query: "ses_123".to_string(),
+            diagnostics: vec!["opencode: database locked while scanning".to_string()],
+            coverage: mixed_opencode.clone(),
+        });
+        assert_eq!(
+            incomplete_with_cause,
+            LookupIssue::Unreadable {
+                reason: "opencode: database locked while scanning".to_string(),
+                coverage: mixed_opencode.clone(),
+            }
+        );
+
+        let incomplete_without_cause = classify_resolve_error(ResolveError::Incomplete {
+            query: "ses_123".to_string(),
+            diagnostics: Vec::new(),
+            coverage: mixed_opencode.clone(),
+        });
+        assert_eq!(
+            incomplete_without_cause,
+            LookupIssue::Unreadable {
+                reason: "cannot prove a unique session; candidate coverage is incomplete (incomplete stores: opencode (v2); complete stores: opencode (stable))".to_string(),
+                coverage: mixed_opencode.clone(),
+            }
+        );
+
+        let backend_failed = classify_resolve_error(ResolveError::BackendFailed {
+            query: SESSION.to_string(),
+            failures: vec![
+                "codex: /store/file.jsonl: open file failed (PermissionDenied)".to_string(),
+            ],
+            coverage: vec![LookupCoverage {
+                harness: "codex".to_string(),
+                store: None,
+                complete: false,
+            }],
+        });
+        assert_eq!(
+            backend_failed,
+            LookupIssue::Unreadable {
+                reason: "codex: /store/file.jsonl: open file failed (PermissionDenied)".to_string(),
+                coverage: vec![LookupCoverage {
+                    harness: "codex".to_string(),
+                    store: None,
+                    complete: false,
+                }],
+            }
+        );
+
+        let backend_failed_empty = classify_resolve_error(ResolveError::BackendFailed {
+            query: SESSION.to_string(),
+            failures: Vec::new(),
+            coverage: mixed_opencode.clone(),
+        });
+        assert_eq!(
+            backend_failed_empty,
+            LookupIssue::Unreadable {
+                reason: "session lookup could not complete (incomplete stores: opencode (v2); complete stores: opencode (stable))".to_string(),
+                coverage: mixed_opencode,
+            }
+        );
+    }
+
+    #[test]
+    fn real_causes_with_former_coverage_prefixes_and_reworded_messages_are_preserved_verbatim() {
+        let coverage = vec![LookupCoverage {
+            harness: "codex".to_string(),
+            store: None,
+            complete: false,
+        }];
+        for cause in [
+            "incomplete harness stores: disk I/O failure on partition 2",
+            "completely searched harness stores: metadata schema mismatch",
+            "use the full ID or --harness token rejected by store parser",
+            "upstream wording changed: store lookup halted on checksum error",
+        ] {
+            let backend_issue = classify_resolve_error(ResolveError::BackendFailed {
+                query: SESSION.to_string(),
+                failures: vec![cause.to_string()],
+                coverage: coverage.clone(),
+            });
+            assert_eq!(
+                backend_issue,
+                LookupIssue::Unreadable {
+                    reason: cause.to_string(),
+                    coverage: coverage.clone(),
+                }
+            );
+
+            let incomplete_issue = classify_resolve_error(ResolveError::Incomplete {
+                query: SESSION.to_string(),
+                diagnostics: vec![cause.to_string()],
+                coverage: coverage.clone(),
+            });
+            assert_eq!(
+                incomplete_issue,
+                LookupIssue::Unreadable {
+                    reason: cause.to_string(),
+                    coverage: coverage.clone(),
+                }
+            );
+
+            let not_found_issue = classify_resolve_error(ResolveError::NotFound {
+                query: SESSION.to_string(),
+                truncated: true,
+                diagnostics: vec![cause.to_string()],
+                coverage: coverage.clone(),
+            });
+            assert_eq!(
+                not_found_issue,
+                LookupIssue::Unreadable {
+                    reason: cause.to_string(),
+                    coverage: coverage.clone(),
+                }
+            );
+        }
+
+        // End-to-end through `resolve_exact`: a backend failure starting with a
+        // former prefix is preserved alongside structured coverage.
+        let backends: Vec<Box<dyn Backend>> = vec![Box::new(StubBackend {
+            harness: "codex",
+            store: None,
+            shares_ids: false,
+            locate_result: Box::new(|_| {
+                anyhow::bail!("incomplete harness stores: real permission error")
+            }),
+            list_result: Box::new(|_| {
+                Ok(backend::Listing {
+                    scan_truncated: true,
+                    ..Default::default()
+                })
+            }),
+        })];
+        let issue = resolve_exact("codex", &backends, SESSION).unwrap_err();
+        assert_eq!(
+            issue,
+            LookupIssue::Unreadable {
+                reason: "codex: incomplete harness stores: real permission error".to_string(),
+                coverage,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_exact_preserves_multi_source_coverage_and_exact_id_mismatches() {
+        let expected_mixed_coverage = vec![
+            LookupCoverage {
+                harness: "opencode".to_string(),
+                store: Some("stable".to_string()),
+                complete: true,
+            },
+            LookupCoverage {
+                harness: "opencode".to_string(),
+                store: Some("v2".to_string()),
+                complete: false,
+            },
+        ];
+
+        // Multi-source BackendFailed: stable store complete, v2 store fails.
+        let failing_backends: Vec<Box<dyn Backend>> = vec![
+            Box::new(StubBackend {
+                harness: "opencode",
+                store: Some("stable"),
+                shares_ids: true,
+                locate_result: Box::new(|_| Ok(None)),
+                list_result: Box::new(|_| Ok(backend::Listing::default())),
+            }),
+            Box::new(StubBackend {
+                harness: "opencode",
+                store: Some("v2"),
+                shares_ids: true,
+                locate_result: Box::new(|_| anyhow::bail!("v2 sqlite table unreadable")),
+                list_result: Box::new(|_| anyhow::bail!("v2 directory unreadable")),
+            }),
+        ];
+        let SessionIdentity::Unresolved { reason, coverage } =
+            session_identity_with_backends("opencode", "ses_missing", &failing_backends)
+        else {
+            panic!("a failing secondary store must leave lookup unresolved");
+        };
+        assert!(reason.contains("v2 sqlite table unreadable"), "{reason}");
+        assert!(reason.contains("v2 directory unreadable"), "{reason}");
+        assert_eq!(coverage, expected_mixed_coverage);
+        assert_eq!(
+            format_lookup_coverage(&coverage).as_deref(),
+            Some("incomplete stores: opencode (v2); complete stores: opencode (stable)")
+        );
+
+        let SessionAnswer::Unreadable {
+            reason: answer_reason,
+            coverage: answer_coverage,
+        } = read_session_with_backends("opencode", "ses_missing", &failing_backends)
+        else {
+            panic!("read_session must preserve failure cause and coverage");
+        };
+        assert_eq!(answer_reason, reason);
+        assert_eq!(answer_coverage, expected_mixed_coverage);
+
+        // Multi-source Incomplete: stable store finds a prefix match while v2 is truncated.
+        let incomplete_backends: Vec<Box<dyn Backend>> = vec![
+            Box::new(StubBackend {
+                harness: "opencode",
+                store: Some("stable"),
+                shares_ids: true,
+                locate_result: Box::new(|_| Ok(None)),
+                list_result: Box::new(|_| {
+                    Ok(backend::Listing {
+                        sessions: vec![synthetic_session("opencode", "ses_prefix_full")],
+                        ..Default::default()
+                    })
+                }),
+            }),
+            Box::new(StubBackend {
+                harness: "opencode",
+                store: Some("v2"),
+                shares_ids: true,
+                locate_result: Box::new(|_| Ok(None)),
+                list_result: Box::new(|_| {
+                    Ok(backend::Listing {
+                        scan_truncated: true,
+                        ..Default::default()
+                    })
+                }),
+            }),
+        ];
+        let incomplete_issue =
+            resolve_exact("opencode", &incomplete_backends, "ses_prefix").unwrap_err();
+        assert_eq!(
+            incomplete_issue,
+            LookupIssue::Unreadable {
+                reason: "cannot prove a unique session; candidate coverage is incomplete (incomplete stores: opencode (v2); complete stores: opencode (stable))".to_string(),
+                coverage: expected_mixed_coverage.clone(),
+            }
+        );
+
+        // Multi-source NotFound: both stores complete.
+        let complete_absent: Vec<Box<dyn Backend>> = vec![
+            Box::new(StubBackend {
+                harness: "opencode",
+                store: Some("stable"),
+                shares_ids: true,
+                locate_result: Box::new(|_| Ok(None)),
+                list_result: Box::new(|_| Ok(backend::Listing::default())),
+            }),
+            Box::new(StubBackend {
+                harness: "opencode",
+                store: Some("v2"),
+                shares_ids: true,
+                locate_result: Box::new(|_| Ok(None)),
+                list_result: Box::new(|_| Ok(backend::Listing::default())),
+            }),
+        ];
+        let SessionIdentity::NoRecording { reason, coverage } =
+            session_identity_with_backends("opencode", "ses_absent", &complete_absent)
+        else {
+            panic!("complete absence across all stores is NoRecording");
+        };
+        assert_eq!(
+            reason,
+            "no recording for this session in the configured store"
+        );
+        assert_eq!(
+            coverage,
+            vec![
+                LookupCoverage {
+                    harness: "opencode".to_string(),
+                    store: Some("stable".to_string()),
+                    complete: true,
+                },
+                LookupCoverage {
+                    harness: "opencode".to_string(),
+                    store: Some("v2".to_string()),
+                    complete: true,
+                },
+            ]
+        );
+
+        // Exact ID mismatch: backend `locate()` returns a record with a different canonical ID.
+        let mismatch_backends: Vec<Box<dyn Backend>> = vec![
+            Box::new(StubBackend {
+                harness: "opencode",
+                store: Some("stable"),
+                shares_ids: true,
+                locate_result: Box::new(|_| Ok(Some(synthetic_session("opencode", "ses_other")))),
+                list_result: Box::new(|_| Ok(backend::Listing::default())),
+            }),
+            Box::new(StubBackend {
+                harness: "opencode",
+                store: Some("v2"),
+                shares_ids: true,
+                locate_result: Box::new(|_| Ok(None)),
+                list_result: Box::new(|_| {
+                    Ok(backend::Listing {
+                        scan_truncated: true,
+                        ..Default::default()
+                    })
+                }),
+            }),
+        ];
+        let mismatch_issue =
+            resolve_exact("opencode", &mismatch_backends, "ses_requested").unwrap_err();
+        assert_eq!(
+            mismatch_issue,
+            LookupIssue::Unreadable {
+                reason: "opencode: exact lookup returned a nonmatching canonical ID".to_string(),
+                coverage: expected_mixed_coverage,
+            }
+        );
+    }
+
+    #[test]
+    fn long_and_non_ascii_reasons_and_coverage_bound_safely_on_char_boundaries() {
+        // Multi-byte UTF-8: 2-byte (é), 3-byte (日本語), 4-byte (🦀🚀), plus control chars.
+        let head_tag = "開始café🦀";
+        let tail_tag = "末尾🚀終了";
+        let non_ascii_cause = format!("{head_tag}\n\t{}\r\u{7}{tail_tag}", "日本語é🦀".repeat(80));
+        let long_coverage = vec![
+            LookupCoverage {
+                harness: format!("ハーネス{}", "あ".repeat(120)),
+                store: Some(format!("店舗\n{}", "🚀".repeat(120))),
+                complete: false,
+            },
+            LookupCoverage {
+                harness: "codex".to_string(),
+                store: None,
+                complete: true,
+            },
+        ];
+
+        let issue = classify_resolve_error(ResolveError::BackendFailed {
+            query: "クエリ🦀".to_string(),
+            failures: vec![non_ascii_cause.clone()],
+            coverage: long_coverage.clone(),
+        });
+        let LookupIssue::Unreadable { reason, coverage } = issue else {
+            panic!("BackendFailed must classify as Unreadable");
+        };
+        assert_eq!(coverage, long_coverage);
+        assert_eq!(reason.chars().count(), REASON_LIMIT, "{reason}");
+        assert!(!reason.chars().any(char::is_control), "{reason}");
+        assert!(reason.starts_with("開始café🦀 "), "{reason}");
+        assert!(reason.ends_with(tail_tag), "{reason}");
+        assert_eq!(reason.matches('…').count(), 1, "{reason}");
+
+        // Exact boundary lengths for multi-byte UTF-8 input.
+        let exact_non_ascii = "🦀".repeat(REASON_LIMIT);
+        assert_eq!(bounded_reason(&exact_non_ascii), exact_non_ascii);
+        let over_by_one = "🦀".repeat(REASON_LIMIT + 1);
+        let bounded = bounded_reason(&over_by_one);
+        assert_eq!(bounded.chars().count(), REASON_LIMIT, "{bounded}");
+        assert_eq!(bounded.matches('…').count(), 1, "{bounded}");
+
+        // `bounded_reason` with a non-ASCII debug-quoted query prefix.
+        let prefixed = format!(
+            "native session query {:?} could not be completed: {non_ascii_cause}",
+            "café\"日本語\\🦀\n"
+        );
+        assert_eq!(bounded_reason(&prefixed), reason);
+
+        // Structured coverage summary bounds long non-ASCII harness/store labels safely.
+        let summary = format_lookup_coverage(&long_coverage).unwrap();
+        assert!(summary.chars().count() <= REASON_LIMIT, "{summary}");
+        assert!(!summary.chars().any(char::is_control), "{summary}");
+        assert!(summary.contains("incomplete stores:"), "{summary}");
+        assert!(summary.contains("complete stores: codex"), "{summary}");
+
+        // Defensive zero-limit check.
+        assert_eq!(bounded_line("🦀abc", 0), "");
     }
 
     #[test]

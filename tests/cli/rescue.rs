@@ -418,7 +418,10 @@ fn unreadable_codex_rescue_has_a_cause_and_reason() {
     assert_eq!(value["transcript"]["count"], 0, "{value}");
     assert_eq!(value["transcript"]["cause"], "unreadable", "{value}");
     let reason = value["transcript"]["reason"].as_str().unwrap();
-    assert!(!reason.is_empty());
+    assert!(
+        reason.ends_with("open file failed (PermissionDenied)"),
+        "{reason}"
+    );
     assert!(!output.contains("private full-id prompt"));
     repo.arc(&worktree)
         .env("CODEX_HOME", &codex_home)
@@ -426,7 +429,10 @@ fn unreadable_codex_rescue_has_a_cause_and_reason() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Unreadable"))
-        .stdout(predicate::str::contains(reason));
+        .stdout(predicate::str::contains(reason))
+        .stdout(predicate::str::contains(
+            "- Coverage: incomplete stores: codex",
+        ));
 }
 
 #[test]

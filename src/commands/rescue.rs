@@ -198,18 +198,24 @@ fn read_transcript(owner: Option<&ClaimIdentity>, tail: usize) -> Result<RescueT
         });
     };
 
-    let (read, lookup_cause, reason) =
+    let (read, lookup_cause, reason, lookup_coverage) =
         match session_store::read_session(&owner.harness, &owner.session) {
-            session_store::SessionAnswer::Read(read) => (Some(read), None, None),
+            session_store::SessionAnswer::Read(read) => (Some(read), None, None, Vec::new()),
             session_store::SessionAnswer::NoRecording => {
-                (None, Some(TranscriptCause::NoRecording), None)
+                (None, Some(TranscriptCause::NoRecording), None, Vec::new())
             }
-            session_store::SessionAnswer::Ambiguous(reason) => {
-                (None, Some(TranscriptCause::Ambiguous), Some(reason))
-            }
-            session_store::SessionAnswer::Unreadable(reason) => {
-                (None, Some(TranscriptCause::Unreadable), Some(reason))
-            }
+            session_store::SessionAnswer::Ambiguous(reason) => (
+                None,
+                Some(TranscriptCause::Ambiguous),
+                Some(reason),
+                Vec::new(),
+            ),
+            session_store::SessionAnswer::Unreadable { reason, coverage } => (
+                None,
+                Some(TranscriptCause::Unreadable),
+                Some(reason),
+                coverage,
+            ),
         };
     let (turns, bound, path) = match read {
         Some(read) => (read.turns, read.bound, read.path),
@@ -226,6 +232,9 @@ fn read_transcript(owner: Option<&ClaimIdentity>, tail: usize) -> Result<RescueT
         (None, Some(reason)) => format!("Source: none (tapes could not read it: {reason})"),
         (None, None) => "Source: none".to_string(),
     }];
+    if let Some(summary) = session_store::format_lookup_coverage(&lookup_coverage) {
+        lines.push(format!("Coverage: {summary}"));
+    }
     if let Some(path) = &path {
         lines.push(format!("Path: `{}`", path.display()));
     }

@@ -87,7 +87,15 @@ fn an_unreadable_recording_names_its_permission_error_in_env_and_on_events() {
         reason.ends_with("open file failed (PermissionDenied)"),
         "{unreadable}"
     );
+    assert!(
+        !reason.contains("incomplete harness stores:"),
+        "coverage must stay separate from the bounded cause: {unreadable}"
+    );
     assert_eq!(reason_after(&unreadable, UNRESOLVED_MODEL), reason);
+    assert_eq!(
+        reason_after(&unreadable, "# lookup coverage: "),
+        "incomplete stores: codex"
+    );
     assert!(!unreadable.contains("gpt-fixture"), "{unreadable}");
     for event in [
         begin_declared_codex(&repo, "unreadable-declared", CODEX_SESSION),
@@ -137,6 +145,10 @@ fn a_recording_named_for_another_session_is_unresolved_and_names_both_ids() {
         "{output}"
     );
     assert_eq!(reason_after(&output, UNRESOLVED_MODEL), reason);
+    assert_eq!(
+        reason_after(&output, "# lookup coverage: "),
+        "complete stores: codex"
+    );
     assert!(!output.contains("no recording"), "{output}");
     assert!(!output.contains("gpt-fixture"), "{output}");
 
@@ -435,4 +447,61 @@ fn fifo_child_transcript_does_not_block_identity_resolution() {
     assert!(!output.contains("# model: m#high"), "{output}");
     assert!(output.contains("subagent lineage"), "{output}");
     assert!(output.contains("regular file"), "{output}");
+}
+
+#[test]
+fn an_unreadable_recording_with_long_non_ascii_path_bounds_the_reason_and_keeps_coverage_separate()
+{
+    let repo = Repo::new();
+    let non_ascii_home = repo
+        .home
+        .join("日本語-café-🦀")
+        .join("セッション記録-".repeat(10))
+        .join("保管庫-é-🚀".repeat(8));
+    let day = non_ascii_home.join("sessions/2026/07/20");
+    fs::create_dir_all(&day).unwrap();
+    let path = day.join(format!("rollout-2026-07-20T00-00-00-{CODEX_SESSION}.jsonl"));
+    fs::write(
+        &path,
+        format!(
+            "{}\n{}\n",
+            json!({"type":"session_meta","payload":{"id":CODEX_SESSION}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-fixture","effort":"high"}}),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let output = stdout(
+        repo.arc(&repo.root)
+            .arg("env")
+            .env("CODEX_HOME", &non_ascii_home)
+            .env("CODEX_THREAD_ID", CODEX_SESSION),
+    );
+    let reason = reason_after(&output, UNRESOLVED_SESSION);
+    assert_eq!(reason.chars().count(), 240, "{reason}");
+    assert!(reason.contains('…'), "{reason}");
+    assert!(
+        reason.ends_with("open file failed (PermissionDenied)"),
+        "{reason}"
+    );
+    assert_eq!(reason_after(&output, UNRESOLVED_MODEL), reason);
+    assert_eq!(
+        reason_after(&output, "# lookup coverage: "),
+        "incomplete stores: codex"
+    );
+
+    stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", CODEX_SESSION)
+            .env("CODEX_HOME", &non_ascii_home)
+            .args(["begin", "long-non-ascii-unreadable"]),
+    );
+    let event = opened(&repo, "long-non-ascii-unreadable");
+    assert_eq!(event["session_resolution"], "unresolved", "{event}");
+    assert_eq!(event["session_resolution_reason"], reason, "{event}");
+    assert!(event.get("model").is_none(), "{event}");
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
 }

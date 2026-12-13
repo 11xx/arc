@@ -285,6 +285,8 @@ pub struct DetectedIdentity {
     /// Why no model is named, where the store answered without one. `None`
     /// beside an absent model means the model was never asked for.
     pub model_unavailable: Option<String>,
+    /// Structured store coverage reported by tapes during session lookup.
+    pub lookup_coverage: Vec<agent_tapes_core::LookupCoverage>,
 }
 
 /// One harness's session variable, as this process carries it.
@@ -406,6 +408,7 @@ fn opencode_witness() -> Detection {
             model: None,
             model_observation: None,
             model_unavailable: None,
+            lookup_coverage: Vec::new(),
         }));
     }
     Detection::None
@@ -415,30 +418,37 @@ fn opencode_witness() -> Detection {
 /// that is a placeholder or a session id names no model, so it is reported
 /// unavailable with the value it names, and no observation carries it.
 fn resolved(harness: &str, session: &str) -> DetectedIdentity {
-    let (verdict, mut model, mut model_observation, mut model_unavailable) =
+    let (verdict, mut model, mut model_observation, mut model_unavailable, lookup_coverage) =
         match session_store::session_identity(harness, session) {
-            session_store::SessionIdentity::Named { model, observation } => {
-                (SessionVerdict::Corroborated, Some(model), observation, None)
-            }
+            session_store::SessionIdentity::Named { model, observation } => (
+                SessionVerdict::Corroborated,
+                Some(model),
+                observation,
+                None,
+                Vec::new(),
+            ),
             session_store::SessionIdentity::Unnamed(reason) => (
                 SessionVerdict::Corroborated,
                 None,
                 None,
                 Some(reason.line()),
+                Vec::new(),
             ),
-            session_store::SessionIdentity::NoRecording(reason) => (
+            session_store::SessionIdentity::NoRecording { reason, coverage } => (
                 SessionVerdict::Uncorroborated(reason.clone()),
                 None,
                 None,
                 Some(reason),
+                coverage,
             ),
-            session_store::SessionIdentity::Unresolved(reason) => (
+            session_store::SessionIdentity::Unresolved { reason, coverage } => (
                 SessionVerdict::Unresolved(reason.clone()),
                 None,
                 None,
                 Some(format!(
                     "the session store could not resolve or read this id: {reason}"
                 )),
+                coverage,
             ),
         };
     if let Some(recorded) = model.take() {
@@ -481,6 +491,7 @@ fn resolved(harness: &str, session: &str) -> DetectedIdentity {
         model,
         model_observation,
         model_unavailable,
+        lookup_coverage,
     }
 }
 
@@ -683,6 +694,11 @@ pub fn print_env() -> i32 {
         "# {}",
         session_resolution_line(&identity.harness, &session.verdict)
     );
+    if matches!(session.verdict, SessionVerdict::Unresolved(_)) {
+        if let Some(summary) = session_store::format_lookup_coverage(&identity.lookup_coverage) {
+            println!("# lookup coverage: {summary}");
+        }
+    }
     0
 }
 
