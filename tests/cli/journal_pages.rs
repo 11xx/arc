@@ -1607,3 +1607,131 @@ fn journal_page_renders_decision_basis_on_decision_and_consumed_discussion() {
         "{legacy_html}"
     );
 }
+
+#[test]
+fn rendered_position_pages_preserve_missing_model_authors_delegation_and_bare_headings() {
+    let repo = Repo::new();
+    // Plan with a planned route (negative control) that also collects positions.
+    let plan = Path::new(
+        stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    "plan",
+                    "page-author-plan",
+                    "--planned-by",
+                    r#"{"harness":"codex","model":"gpt-planned-only#xhigh"}"#,
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin(
+                    "# Page Author Plan\n\nPlanned route: codex:gpt-planned-only#xhigh.\n",
+                ),
+        )
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .to_string();
+
+    // 1. Lead position with missing model (no-recording).
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "lead-carol")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-carol")
+        .args([
+            "journal",
+            "position",
+            &plan,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Lead argument without model.\n")
+        .assert()
+        .success();
+
+    // 2. Delegated position with missing model.
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "lead-carol")
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-lead")
+        .args([
+            "journal",
+            "position",
+            &plan,
+            "--on-behalf-of",
+            "claude:sess-delegated",
+            "--stance",
+            "amend",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Delegated argument without model.\n")
+        .assert()
+        .success();
+
+    // 3. Historical position whose Markdown heading carried ONLY a bare timestamp,
+    //    while events.jsonl recorded actor, harness, session, and unresolved verdict.
+    let dir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+    let bare_id = "pos-01m55h7bxagggdkbcph8zwvweg";
+    let mut body = fs::read_to_string(dir.join(&plan)).unwrap();
+    body.push_str(&format!(
+        "\n### Position {bare_id} (2026-10-17T18:15:43Z)\n\nPosition: against\nHistorical bare heading.\n"
+    ));
+    fs::write(dir.join(&plan), body).unwrap();
+    let mut log = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    log.push_str(&format!(
+        "{}\n",
+        serde_json::json!({
+            "schema": "journal-events/2",
+            "ts": "2026-10-17T18:15:43Z",
+            "harness": "claude",
+            "session": "sess-historical",
+            "actor": "hist-dave",
+            "session_resolution": "unresolved",
+            "session_resolution_reason": "subagent lineage unreadable",
+            "topic": "page-author-plan",
+            "event": "position",
+            "file": plan,
+            "position_id": bare_id,
+            "stance": "against"
+        })
+    ));
+    fs::write(dir.join("events.jsonl"), log).unwrap();
+
+    // Consume/close the artifact into cold archive and render it from cold archive too.
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &plan, "--outcome", "done"])
+        .assert()
+        .success();
+
+    let (output, page_path) = render(&repo, &repo.root, &plan, &[]);
+    assert!(output.status.success(), "{output:?}");
+    let html = fs::read_to_string(page_path).unwrap();
+
+    assert!(
+        html.contains("lead-carol via codex/sess-carol") && html.contains("no-recording"),
+        "{html}"
+    );
+    assert!(
+        html.contains("claude:sess-delegated (filed by lead-carol via claude/sess-lead)"),
+        "{html}"
+    );
+    assert!(
+        html.contains("hist-dave via claude/sess-historical")
+            && html.contains("session unresolved: subagent lineage unreadable")
+            && html.contains("2026-10-17T18:15:43Z"),
+        "bare timestamp heading must recover proven author from events.jsonl: {html}"
+    );
+    // Negative control: every block-stamp must NOT show the planned route as author.
+    for chunk in html.split("<span class=\"block-stamp\">").skip(1) {
+        let stamp = chunk.split("</span>").next().unwrap_or("");
+        assert!(
+            !stamp.contains("gpt-planned-only"),
+            "planned route leaked into position author stamp: {stamp}"
+        );
+    }
+}

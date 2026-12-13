@@ -530,11 +530,15 @@ fn identity_from_subject(subject: &str, flag_model: Option<&str>) -> IdentityKey
     }
     // A bare session subject paired with an explicit `--model` flag records
     // that subject's model coordinate without borrowing an invoker's model.
+    // Placeholder harness or session segments (such as historical `codex:unknown`)
+    // remain non-coordinate labels rather than bare sessions.
     if let (Some((harness, sid, None)), Some(model)) =
         (crate::coordinate::session_subject(subject), flag_model)
     {
-        if let Some(coord) = canonical_coordinate(harness, model, Some(sid)) {
-            return IdentityKey::coordinate(coord);
+        if !crate::coordinate::is_placeholder(harness) && !crate::coordinate::is_placeholder(sid) {
+            if let Some(coord) = canonical_coordinate(harness, model, Some(sid)) {
+                return IdentityKey::coordinate(coord);
+            }
         }
     }
     IdentityKey::label(subject)
@@ -1171,6 +1175,42 @@ fn summarize_by_model_windowed(
         .collect()
 }
 
+const BY_MODEL_IDENTITY_WIDTH: usize = 36;
+const HISTORICAL_LABEL_SUFFIX: &str = " (historical label)";
+
+/// Whether a `label` row in `arc stats --by-model` is a historical placeholder
+/// or non-coordinate colon-form subject that could otherwise be mistaken for a
+/// real `harness:model[#effort]` coordinate in text output.
+fn is_historical_placeholder_label(identity: &str, identity_kind: &str) -> bool {
+    if identity_kind != "label" {
+        return false;
+    }
+    let trimmed = identity.trim();
+    if trimmed.is_empty() || crate::coordinate::is_person(trimmed) {
+        return false;
+    }
+    crate::coordinate::is_placeholder(trimmed) || trimmed.contains(':')
+}
+
+/// Format an identity cell for `arc stats --by-model` text output within
+/// `width` characters. Historical placeholder labels reserve room for their
+/// `(historical label)` marker before truncating the raw label, so a long
+/// defective subject never loses its distinction from a real coordinate.
+fn format_by_model_identity(identity: &str, identity_kind: &str, width: usize) -> String {
+    if !is_historical_placeholder_label(identity, identity_kind) {
+        return truncate(identity, width);
+    }
+    let suffix_len = HISTORICAL_LABEL_SUFFIX.chars().count();
+    let head_width = width.saturating_sub(suffix_len);
+    if head_width == 0 {
+        return truncate(&format!("{identity}{HISTORICAL_LABEL_SUFFIX}"), width);
+    }
+    format!(
+        "{}{HISTORICAL_LABEL_SUFFIX}",
+        truncate(identity, head_width)
+    )
+}
+
 fn format_rate(rate: &Rate) -> String {
     match rate.rate {
         Some(value) => format!("{:>5.1}% ({}/{})", value * 100.0, rate.count, rate.of),
@@ -1222,7 +1262,11 @@ fn by_model(store: &Store, change_ids: &[String], json: bool, window: &StatsWind
         let s = &model.changes_by_state;
         println!(
             "{:<36} {:>7} {:>4} {:>4} {:>4} {:>4} {:>4} {:>16} {:>16} {:>4} {:>9} {:>8}",
-            truncate(&model.identity, 36),
+            format_by_model_identity(
+                &model.identity,
+                model.identity_kind,
+                BY_MODEL_IDENTITY_WIDTH,
+            ),
             model.changes,
             s.integrated,
             s.abandoned,
@@ -5392,5 +5436,109 @@ mod tests {
         assert_eq!(by_id["codex:gpt-alpha#high"].patchsets, 1);
         assert_eq!(by_id[bare.as_str()].identity_kind, "label");
         assert_eq!(by_id[bare.as_str()].patchsets, 2);
+    }
+
+    #[test]
+    fn by_model_marks_historical_placeholder_labels_and_keeps_recorder_separate() {
+        // Historical placeholder subjects and colon-form non-coordinates get marked
+        // `(historical label)` in text output, even when truncated.
+        assert_eq!(
+            format_by_model_identity("codex:unknown", "label", BY_MODEL_IDENTITY_WIDTH),
+            "codex:unknown (historical label)"
+        );
+        assert_eq!(
+            format_by_model_identity("unknown", "label", BY_MODEL_IDENTITY_WIDTH),
+            "unknown (historical label)"
+        );
+        let long_placeholder = "codex:019f0000-0000-7000-8000-000000000002:unknown";
+        let formatted_long =
+            format_by_model_identity(long_placeholder, "label", BY_MODEL_IDENTITY_WIDTH);
+        assert!(
+            formatted_long.ends_with(" (historical label)")
+                && formatted_long.chars().count() <= BY_MODEL_IDENTITY_WIDTH,
+            "{formatted_long}"
+        );
+
+        // Same-looking prefix: real coordinate stays unmarked while placeholder
+        // label keeps its `(historical label)` marker.
+        let real_long = "codex:very-long-model-name-0123456789#high";
+        let bad_long = "codex:very-long-model-name-0123456789#unknown";
+        let formatted_real =
+            format_by_model_identity(real_long, "coordinate", BY_MODEL_IDENTITY_WIDTH);
+        let formatted_bad = format_by_model_identity(bad_long, "label", BY_MODEL_IDENTITY_WIDTH);
+        assert!(
+            !formatted_real.contains("(historical label)"),
+            "{formatted_real}"
+        );
+        assert!(
+            formatted_bad.ends_with(" (historical label)"),
+            "{formatted_bad}"
+        );
+
+        // Normal free-form labels, persons, and `(unattributed)` stay unmarked.
+        assert_eq!(
+            format_by_model_identity("codex-sol", "label", BY_MODEL_IDENTITY_WIDTH),
+            "codex-sol"
+        );
+        assert_eq!(
+            format_by_model_identity(
+                "Alice <alice@example.com>",
+                "label",
+                BY_MODEL_IDENTITY_WIDTH
+            ),
+            "Alice <alice@example.com>"
+        );
+        assert_eq!(
+            format_by_model_identity("(unattributed)", "unattributed", BY_MODEL_IDENTITY_WIDTH),
+            "(unattributed)"
+        );
+
+        // A placeholder subject paired with `--model` must NEVER be promoted as
+        // a bare session id into a canonical coordinate.
+        let key = identity_from_subject("codex:unknown", Some("gpt-5#high"));
+        assert_eq!(key.kind, IdentityKind::Label);
+        assert_eq!(key.identity, "codex:unknown");
+
+        // Delegated historical placeholder keeps recorder evidence completely separate.
+        let mut ps = with_identity(
+            ps_event("2", 10, "ps-01", "h1"),
+            "lead",
+            Some("codex:unknown"),
+            Some("claude"),
+            Some("claude-opus-5-5#high"),
+            Some(ModelSource::Resolved),
+        );
+        ps.model_provenance.recorder_model = Some("claude-opus-5-5#high".into());
+        if let Payload::PatchsetAdded {
+            ref mut contributors,
+            ..
+        } = ps.payload
+        {
+            contributors.push("codex:unknown".into());
+            contributors.push("lead".into());
+        }
+        let rows = summarize_by_model(&[change_tuple(
+            "c1",
+            vec![
+                with_identity(
+                    opened_event("1", "c1"),
+                    "lead",
+                    Some("codex:unknown"),
+                    Some("claude"),
+                    Some("claude-opus-5-5#high"),
+                    Some(ModelSource::Resolved),
+                ),
+                ps,
+            ],
+        )]);
+        let by_id: BTreeMap<&str, &ModelStats> =
+            rows.iter().map(|r| (r.identity.as_str(), r)).collect();
+        assert_eq!(by_id["codex:unknown"].identity_kind, "label");
+        assert_eq!(by_id["codex:unknown"].patchsets, 1);
+        assert_eq!(
+            by_id["claude:claude-opus-5-5#high"].identity_kind,
+            "coordinate"
+        );
+        assert_eq!(by_id["claude:claude-opus-5-5#high"].patchsets, 1);
     }
 }

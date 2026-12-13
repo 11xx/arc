@@ -1525,3 +1525,191 @@ fn stats_since_until_windows_filter_changes_by_model_and_reviews() {
         .assert()
         .failure();
 }
+
+#[test]
+fn stats_by_model_marks_historical_placeholder_labels_in_text_and_preserves_json() {
+    let repo = Repo::new();
+    let real_long = "codex:very-long-model-name-0123456789#high";
+    let bad_long = "codex:very-long-model-name-0123456789#unknown";
+    let long_session_placeholder = "codex:019f0000-0000-7000-8000-000000000002:unknown";
+    let recorder_coord = "claude:claude-opus-5-5#high";
+
+    // Change 1: real long coordinate + real contributing recorder.
+    let (c1, wt1) = begin_with_worktree(&repo, "real-long-coord", |cmd| {
+        cmd.args(["--actor", "lead", "--on-behalf-of", real_long]);
+    });
+    commit_file(&repo, &wt1, "a.txt", "v1\n", "feat: a");
+    repo.arc(&wt1)
+        .args(["--actor", "lead", "--on-behalf-of", real_long, "snapshot"])
+        .assert()
+        .success();
+    repo.arc(&wt1)
+        .args([
+            "--actor",
+            "rev",
+            "--harness",
+            "claude",
+            "--model",
+            "claude-opus-5-5#high",
+            "review",
+            "--verdict",
+            "approved",
+        ])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "--actor",
+            "lead",
+            "--on-behalf-of",
+            real_long,
+            "integrate",
+            &c1,
+        ])
+        .assert()
+        .success();
+
+    // Change 2: created normally, then rewritten in the ledger to simulate
+    // historical delegated placeholder subjects (`codex:unknown`, `bad_long`,
+    // `long_session_placeholder`) while the recorder carried its own real model.
+    let (c2, wt2) = begin_with_worktree(&repo, "hist-placeholder", |cmd| {
+        cmd.args([
+            "--actor",
+            "lead",
+            "--harness",
+            "claude",
+            "--model",
+            "claude-opus-5-5#high",
+        ]);
+    });
+    commit_file(&repo, &wt2, "b.txt", "v1\n", "feat: b");
+    repo.arc(&wt2)
+        .args([
+            "--actor",
+            "lead",
+            "--harness",
+            "claude",
+            "--model",
+            "claude-opus-5-5#high",
+            "snapshot",
+        ])
+        .assert()
+        .success();
+    repo.arc(&wt2)
+        .args([
+            "--actor",
+            "lead",
+            "--on-behalf-of",
+            "placeholder-rev-1",
+            "review",
+            "--verdict",
+            "comment-only",
+        ])
+        .assert()
+        .success();
+    repo.arc(&wt2)
+        .args([
+            "--actor",
+            "lead",
+            "--on-behalf-of",
+            "placeholder-rev-2",
+            "review",
+            "--verdict",
+            "approved",
+        ])
+        .assert()
+        .success();
+
+    let events_dir = repo.root.join(".git/arc/changes").join(&c2).join("events");
+    for entry in fs::read_dir(&events_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let mut ev: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        match ev["event_type"].as_str() {
+            Some("change-opened") => {
+                ev["on_behalf_of"] = serde_json::json!("codex:unknown");
+                ev["model_source"] = serde_json::json!("resolved");
+            }
+            Some("patchset-added") => {
+                ev["on_behalf_of"] = serde_json::json!("codex:unknown");
+                ev["model_source"] = serde_json::json!("resolved");
+                ev["recorder_model"] = serde_json::json!("claude-opus-5-5#high");
+                ev["contributors"] = serde_json::json!(["codex:unknown", "lead"]);
+            }
+            Some("verdict-recorded") => {
+                if ev["on_behalf_of"] == "placeholder-rev-1" {
+                    ev["on_behalf_of"] = serde_json::json!(bad_long);
+                } else if ev["on_behalf_of"] == "placeholder-rev-2" {
+                    ev["on_behalf_of"] = serde_json::json!(long_session_placeholder);
+                }
+            }
+            _ => {}
+        }
+        fs::write(&path, serde_json::to_vec_pretty(&ev).unwrap()).unwrap();
+    }
+
+    // JSON preserves raw `identity`, `identity_kind`, schema, and exact counts.
+    let stats = json_stdout(repo.arc(&repo.root).args(["stats", "--by-model", "--json"]));
+    assert_eq!(stats["schema"], "arc-stats-by-model/2", "{stats}");
+
+    let hist_row = find_row(&stats, "codex:unknown");
+    assert_eq!(hist_row["identity"], "codex:unknown");
+    assert_eq!(hist_row["identity_kind"], "label");
+    assert_eq!(hist_row["changes"], 1);
+    assert_eq!(hist_row["patchsets"], 1);
+
+    let bad_long_row = find_row(&stats, bad_long);
+    assert_eq!(bad_long_row["identity_kind"], "label");
+    assert_eq!(bad_long_row["verdicts"], 1);
+
+    let long_sess_row = find_row(&stats, long_session_placeholder);
+    assert_eq!(long_sess_row["identity_kind"], "label");
+    assert_eq!(long_sess_row["verdicts"], 1);
+
+    let real_row = find_row(&stats, real_long);
+    assert_eq!(real_row["identity_kind"], "coordinate");
+    assert_eq!(real_row["changes"], 1);
+
+    // Recorder row stays cleanly separated with its own coordinate and counts.
+    let rec_row = find_row(&stats, recorder_coord);
+    assert_eq!(rec_row["identity_kind"], "coordinate");
+    assert_eq!(rec_row["patchsets"], 1);
+    assert_eq!(rec_row["verdicts"], 1);
+
+    // Text output clearly marks historical placeholders (including truncated ones)
+    // while leaving real coordinates unmarked.
+    let text = stdout(repo.arc(&repo.root).args(["stats", "--by-model"]));
+    assert!(text.contains("codex:unknown (historical label)"), "{text}");
+    let mut saw_real_long = false;
+    let mut saw_truncated_bad_long = false;
+    let mut saw_truncated_session_placeholder = false;
+    for line in text.lines() {
+        if line.starts_with("codex:very-long-model-name-01234567…") {
+            assert!(!line.contains("(historical label)"), "{line}");
+            saw_real_long = true;
+        }
+        if line.starts_with("codex:very-long-… (historical label)") {
+            saw_truncated_bad_long = true;
+        }
+        if line.starts_with("codex:019f0000-0… (historical label)") {
+            saw_truncated_session_placeholder = true;
+        }
+        if line.starts_with(recorder_coord) {
+            assert!(!line.contains("(historical label)"), "{line}");
+        }
+    }
+    assert!(
+        saw_real_long,
+        "missing unmarked real long coordinate row:\n{text}"
+    );
+    assert!(
+        saw_truncated_bad_long,
+        "missing marked truncated same-prefix placeholder:\n{text}"
+    );
+    assert!(
+        saw_truncated_session_placeholder,
+        "missing marked truncated session placeholder:\n{text}"
+    );
+}

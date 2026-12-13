@@ -69,7 +69,15 @@ SAY WHO YOU ARE (before the first write)
 
   Text views validate recorded producer models. A missing model, a placeholder
   or a session id prints as `<harness> (model not recorded)`, or
-  `model not recorded` when no harness is established. Valid model and effort
+  `model not recorded` when no harness is established. Discussion position
+  headings, `arc journal discussion`, and `arc journal render` keep the proven
+  actor, represented subject, or harness/session visible alongside any bounded
+  unavailable cause (`model_unavailable` or `session_resolution`) when no model
+  was recorded, and never substitute a planned route for an observed executor.
+  In `arc stats --by-model` text output, historical placeholder and
+  non-coordinate colon-form labels are marked `(historical label)` (preserved
+  under truncation) beside real coordinates while JSON preserves raw `identity`,
+  `identity_kind`, and counts unchanged. Valid model and effort
   spellings retain their coordinates. JSON production identities, journal
   artifact and entry writers, filed and recent sessions, suggestions,
   verification stamps, review coverage, and audit and verdict details retain
@@ -187,9 +195,13 @@ SAY WHO YOU ARE (before the first write)
   without waiting for a writer. A plugin child's ending must name the
   parent's native session; a foreign or absent identity leaves lineage
   unresolved and reports the identity failure.
-  Every event naming a harness and session records the store's verdict,
-  with its reason unless corroborated, whether detection supplied that
-  identity or the caller declared it. An unreadable arc configuration leaves ambient detection off
+  Every ledger, journal, and replica event naming a harness and session records
+  the store's verdict (`session_resolution`, with bounded
+  `session_resolution_reason` unless corroborated), kept separate from `model`
+  and `model_unavailable`, whether detection supplied that identity or the
+  caller declared it; `arc journal show --json` surfaces it under `recorded_by`,
+  and journal and replica exports/imports preserve it while leaving older events
+  without one unknown. An unreadable arc configuration leaves ambient detection off
   and says why on stderr. It exports the
   harness, session, and session link it establishes and explicitly unsets
   each it does not; the model is a comment and ARC_MODEL is always unset. Pi re-sets its

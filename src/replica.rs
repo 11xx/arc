@@ -42,6 +42,16 @@ pub struct ReplicaEvent {
     pub harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// What the harness's own store said about `session` when the event was
+    /// written, whether detection supplied the session or the caller declared
+    /// it. Absent when the event names no harness and session, and on events
+    /// written without store verdicts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_resolution: Option<crate::model::SessionResolution>,
+    /// Why the store did not corroborate `session`, as one bounded line.
+    /// Present beside an `uncorroborated` or `unresolved` verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_resolution_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(flatten)]
@@ -1082,6 +1092,22 @@ fn make_event(
 ) -> ReplicaEvent {
     let attribution = ctx.resolve_model();
     ctx.announce_model_unavailable(&attribution);
+    let (session_resolution, session_resolution_reason) =
+        if ctx.harness.is_some() && ctx.session.is_some() {
+            (
+                attribution
+                    .session_verdict
+                    .as_ref()
+                    .map(crate::model::SessionVerdict::resolution),
+                attribution
+                    .session_verdict
+                    .as_ref()
+                    .and_then(crate::model::SessionVerdict::reason)
+                    .map(str::to_string),
+            )
+        } else {
+            (None, None)
+        };
     ReplicaEvent {
         schema: EVENT_SCHEMA.to_string(),
         event_id: String::new(),
@@ -1091,6 +1117,8 @@ fn make_event(
         recorded_by: ctx.actor.clone(),
         harness: ctx.harness.clone(),
         session: ctx.session.clone(),
+        session_resolution,
+        session_resolution_reason,
         model: attribution.model,
         model_provenance: attribution.provenance,
         created_at: Utc::now(),
@@ -1843,6 +1871,8 @@ mod authority_tests {
             recorded_by: "operator".to_string(),
             harness: None,
             session: None,
+            session_resolution: None,
+            session_resolution_reason: None,
             model: None,
             model_provenance: Default::default(),
             created_at: Utc::now(),
@@ -1919,6 +1949,8 @@ mod authority_tests {
         let parsed = parse_bundle(&bytes).unwrap();
         assert_eq!(parsed.events[0].model.as_deref(), Some("legacy-model#low"));
         assert_eq!(parsed.events[0].model_provenance, Default::default());
+        assert_eq!(parsed.events[0].session_resolution, None);
+        assert_eq!(parsed.events[0].session_resolution_reason, None);
         assert_eq!(BUNDLE_SCHEMA, "arc-replica-bundle/3");
     }
 

@@ -5817,18 +5817,12 @@ impl Amendments {
         }
     }
 
-    /// The identity a position is attributed to, after corrections: its model,
-    /// qualified by its harness. Missing models are marked as unrecorded.
+    /// The identity a position is attributed to, after corrections: its model
+    /// qualified by harness when established, or the proven represented
+    /// subject, actor, and harness/session alongside any bounded unavailable
+    /// cause when the model was not recorded.
     fn identity_label(&self, event: &JournalEvent) -> String {
-        let Some(id) = event.position_id.as_deref() else {
-            return event_identity_label(event);
-        };
-        crate::coordinate::display_model(
-            event.harness(),
-            self.field(id, "model", event.model.as_deref()),
-            event.session(),
-            crate::coordinate::ModelStyle::Via,
-        )
+        position_author_label(event, Some(self))
     }
 }
 
@@ -9853,10 +9847,12 @@ fn position(
 
     let ts = now.to_rfc3339_opts(SecondsFormat::Secs, true);
     let position_id = format!("pos-{}", ulid::Ulid::new().to_string().to_ascii_lowercase());
-    let (harness, _) = identity(ctx);
     // The heading is tool-computed so the position timestamp is never authored
     // by hand. The model, when known, is the primary attribution — the whole
     // reason positions carry `### Position <id> (<model> via <harness>, <ts>)`.
+    // When no model was established, keep the proven actor or harness/session
+    // and any bounded unavailable cause visible rather than emitting a bare
+    // timestamp.
     let under = match &branch {
         Some((question, option)) => format!(" under {question}={option}"),
         None => String::new(),
@@ -9865,9 +9861,13 @@ fn position(
         Some(target_id) => format!(" accepts {target_id}"),
         None => String::new(),
     };
+    let local_roots = [dir.clone(), archive_dir(&dir)];
     let heading = format!(
         "### Position {position_id} ({}){under}{accepts_suffix}{}",
-        heading_stamp(attribution(ctx, harness.as_deref()), &ts),
+        heading_stamp(
+            Some(position_heading_who(&prospective, ctx, &local_roots)),
+            &ts,
+        ),
         if archived { " [archived]" } else { "" }
     );
     let body = attachments::append_markdown_references(&body, &loaded_attachments);
@@ -13447,6 +13447,17 @@ pub(crate) struct JournalEvent {
     model_provenance: crate::model::ModelProvenance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_link: Option<String>,
+    /// What the harness's own store said about `session` when the event was
+    /// written, whether detection supplied the session or the caller declared
+    /// it. Absent when the event names no harness and session, and on events
+    /// written without store verdicts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session_resolution: Option<crate::model::SessionResolution>,
+    /// Why the store did not corroborate `session`, as one bounded line.
+    /// Present beside an `uncorroborated` or `unresolved` verdict, keeping
+    /// failed lookups distinct from a store that lacks a recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session_resolution_reason: Option<String>,
     /// Planner identities asserted for a plan artifact. Optional so older
     /// journal events remain valid and headerless legacy plans stay distinct
     /// from explicitly attributed ones.
@@ -14045,6 +14056,22 @@ impl JournalEvent {
         let (harness, session) = identity(ctx);
         let attribution = ctx.resolve_model();
         ctx.announce_model_unavailable(&attribution);
+        let (session_resolution, session_resolution_reason) =
+            if harness.is_some() && session.is_some() {
+                (
+                    attribution
+                        .session_verdict
+                        .as_ref()
+                        .map(crate::model::SessionVerdict::resolution),
+                    attribution
+                        .session_verdict
+                        .as_ref()
+                        .and_then(crate::model::SessionVerdict::reason)
+                        .map(str::to_string),
+                )
+            } else {
+                (None, None)
+            };
         Self {
             schema: JOURNAL_SCHEMA.to_string(),
             ts: now.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -14053,6 +14080,8 @@ impl JournalEvent {
             actor: declared_actor(ctx),
             on_behalf_of: ctx.on_behalf_of.clone(),
             session_link: ctx.session_link.clone(),
+            session_resolution,
+            session_resolution_reason,
             model: attribution.model,
             model_provenance: attribution.provenance,
             planners: None,
@@ -18810,6 +18839,8 @@ pub(crate) struct RecordedIdentity {
     pub(crate) actor: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) model_unavailable: Option<crate::model::ModelUnavailable>,
+    pub(crate) session_resolution: Option<crate::model::SessionResolution>,
+    pub(crate) session_resolution_reason: Option<String>,
 }
 
 impl From<&JournalEvent> for RecordedIdentity {
@@ -18820,6 +18851,8 @@ impl From<&JournalEvent> for RecordedIdentity {
             actor: event.actor.clone(),
             model: event.model.clone(),
             model_unavailable: event.model_provenance.model_unavailable.clone(),
+            session_resolution: event.session_resolution,
+            session_resolution_reason: event.session_resolution_reason.clone(),
         }
     }
 }
@@ -18837,6 +18870,12 @@ impl Serialize for RecordedIdentity {
         }
         if let Some(unavailable) = &self.model_unavailable {
             map.serialize_entry("model_unavailable", unavailable)?;
+        }
+        if let Some(resolution) = &self.session_resolution {
+            map.serialize_entry("session_resolution", resolution)?;
+        }
+        if let Some(reason) = &self.session_resolution_reason {
+            map.serialize_entry("session_resolution_reason", reason)?;
         }
         map.end()
     }
@@ -23299,7 +23338,7 @@ struct DiscussionAnswer {
     pub(crate) on_behalf_of: Option<String>,
 }
 
-/// One position in a round: its stable id, identity pair, and optional
+/// One position in a round: its stable id, identity provenance, and optional
 /// exact acceptance binding.
 #[derive(Serialize)]
 struct DiscussionPosition {
@@ -23308,6 +23347,16 @@ struct DiscussionPosition {
     pub(crate) actor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) on_behalf_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_unavailable: Option<crate::model::ModelUnavailable>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_resolution: Option<crate::model::SessionResolution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_resolution_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     accepts: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23521,6 +23570,250 @@ struct DiscussionRound {
     participants: Vec<String>,
 }
 
+/// Maximum character count for a bounded unavailable-model cause inline inside
+/// a position heading or discussion participant label.
+const POSITION_UNAVAILABLE_CAUSE_LIMIT: usize = 96;
+
+/// Collapse newlines and repeated whitespace and bound a cause string to
+/// `max_chars` characters, preserving single-line readability.
+fn compact_unavailable_cause(reason: &str, max_chars: usize) -> String {
+    let normalized = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        normalized
+    } else {
+        let prefix: String = normalized
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        format!("{prefix}…")
+    }
+}
+
+/// Bounded cause explaining why a recorded event carries no model, derived from
+/// `model_unavailable` first and `session_resolution` second.
+fn position_unavailable_cause(event: &JournalEvent, include_no_store: bool) -> Option<String> {
+    if let Some(unavailable) = &event.model_provenance.model_unavailable {
+        if !include_no_store && unavailable.kind == crate::model::ModelUnavailableKind::NoStore {
+            return None;
+        }
+        return Some(format!(
+            "{}: {}",
+            unavailable.kind.as_str(),
+            compact_unavailable_cause(&unavailable.reason, POSITION_UNAVAILABLE_CAUSE_LIMIT)
+        ));
+    }
+    match event.session_resolution {
+        Some(crate::model::SessionResolution::Unresolved) => {
+            Some(match event.session_resolution_reason.as_deref() {
+                Some(reason) if !reason.trim().is_empty() => format!(
+                    "session unresolved: {}",
+                    compact_unavailable_cause(reason, POSITION_UNAVAILABLE_CAUSE_LIMIT)
+                ),
+                _ => "session unresolved".to_string(),
+            })
+        }
+        Some(crate::model::SessionResolution::Uncorroborated) => {
+            let reason = event
+                .session_resolution_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            if !include_no_store
+                && reason.is_some_and(|value| value.starts_with("arc reads no session store"))
+            {
+                return None;
+            }
+            Some(match reason {
+                Some(reason) => format!(
+                    "session uncorroborated: {}",
+                    compact_unavailable_cause(reason, POSITION_UNAVAILABLE_CAUSE_LIMIT)
+                ),
+                None => "session uncorroborated".to_string(),
+            })
+        }
+        Some(crate::model::SessionResolution::Corroborated) | None => None,
+    }
+}
+
+/// Proven non-model identity established by an event's actor, harness, and
+/// session without inventing a model or reading any planned route.
+fn proven_filer_label(
+    actor: Option<&str>,
+    harness: Option<&str>,
+    session: Option<&str>,
+) -> Option<String> {
+    let actor = actor
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !crate::coordinate::is_placeholder(value));
+    let harness = harness
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !crate::coordinate::is_placeholder(value));
+    let session = session
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !crate::coordinate::is_placeholder(value));
+    let session_ref = match (harness, session) {
+        (Some(harness), Some(session)) => Some(format!("{harness}/{session}")),
+        (Some(harness), None) => Some(harness.to_string()),
+        (None, Some(session)) => Some(format!("session {session}")),
+        (None, None) => None,
+    };
+    match (actor, session_ref) {
+        (Some(actor), Some(sref)) => {
+            if harness
+                .zip(session)
+                .is_some_and(|(h, s)| actor == format!("{h}:{s}"))
+            {
+                Some(actor.to_string())
+            } else {
+                Some(format!("{actor} via {sref}"))
+            }
+        }
+        (Some(actor), None) => Some(actor.to_string()),
+        (None, Some(sref)) => Some(sref),
+        (None, None) => None,
+    }
+}
+
+/// Author label for a position or resolution in derived views (`journal
+/// discussion` and `journal render`). Keeps the proven actor, represented
+/// subject, or harness/session visible alongside any bounded unavailable cause
+/// when no model was recorded, and never substitutes a planned route.
+fn position_author_label(event: &JournalEvent, amendments: Option<&Amendments>) -> String {
+    let id = event.position_id.as_deref();
+    let model = match (amendments, id) {
+        (Some(amendments), Some(id)) => amendments.field(id, "model", event.model.as_deref()),
+        _ => event.model.as_deref(),
+    };
+    let actor = match (amendments, id) {
+        (Some(amendments), Some(id)) => amendments.field(id, "actor", event.actor.as_deref()),
+        _ => event.actor.as_deref(),
+    };
+    let harness = event.harness();
+    let session = event.session();
+    let on_behalf_of = event
+        .on_behalf_of
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    if let Some(subject) = on_behalf_of {
+        if let Some(parsed) = crate::coordinate::ModelSubject::parse(subject) {
+            let subject_session = parsed.session.or(session);
+            if crate::coordinate::model_recorded(model, subject_session) {
+                return crate::coordinate::display_model(
+                    Some(parsed.harness),
+                    model,
+                    subject_session,
+                    crate::coordinate::ModelStyle::Via,
+                );
+            }
+            let filer = proven_filer_label(actor, harness, session);
+            let author = match filer {
+                Some(filer) if filer != subject => format!("{subject} (filed by {filer})"),
+                _ => subject.to_string(),
+            };
+            return match position_unavailable_cause(event, true) {
+                Some(cause) => format!("{author} [model unavailable: {cause}]"),
+                None => format!("{author} (model not recorded)"),
+            };
+        }
+        let has_model = crate::coordinate::model_recorded(model, session);
+        let filer = if has_model {
+            Some(crate::coordinate::display_model(
+                harness,
+                model,
+                session,
+                crate::coordinate::ModelStyle::Via,
+            ))
+        } else {
+            proven_filer_label(actor, harness, session)
+        };
+        let author = match filer {
+            Some(filer) if filer != subject => format!("{subject} (filed by {filer})"),
+            _ => subject.to_string(),
+        };
+        return if has_model {
+            author
+        } else {
+            match position_unavailable_cause(event, true) {
+                Some(cause) => format!("{author} [model unavailable: {cause}]"),
+                None => format!("{author} (model not recorded)"),
+            }
+        };
+    }
+
+    if crate::coordinate::model_recorded(model, session) {
+        return crate::coordinate::display_model(
+            harness,
+            model,
+            session,
+            crate::coordinate::ModelStyle::Via,
+        );
+    }
+
+    let filer = proven_filer_label(actor, harness, session);
+    let cause = position_unavailable_cause(event, true);
+    match (filer, cause) {
+        (Some(who), Some(cause)) => format!("{who} [model unavailable: {cause}]"),
+        (Some(who), None) => format!("{who} (model not recorded)"),
+        (None, Some(cause)) => format!("{UNATTRIBUTED} [model unavailable: {cause}]"),
+        (None, None) => format!("{UNATTRIBUTED} (model not recorded)"),
+    }
+}
+
+/// Filer attribution for a Markdown `### Position` heading.
+///
+/// Answers who filed the block (never substituting `--on-behalf-of` or a
+/// planned route). When no model was established for the filer, keeps the
+/// proven actor or harness/session visible and attaches any non-storeless
+/// bounded unavailable cause with local paths stripped so the heading stays
+/// publishable and never collapses to a bare timestamp.
+fn position_heading_who(event: &JournalEvent, ctx: &Ctx, local_roots: &[PathBuf]) -> String {
+    let filer_model = if event
+        .on_behalf_of
+        .as_deref()
+        .and_then(crate::coordinate::ModelSubject::parse)
+        .is_some()
+    {
+        ctx.invoker_attribution
+            .get()
+            .and_then(|invoker| invoker.model.as_deref())
+    } else {
+        event.model.as_deref()
+    };
+    if crate::coordinate::model_recorded(filer_model, event.session()) {
+        return crate::coordinate::display_model(
+            event.harness(),
+            filer_model,
+            event.session(),
+            crate::coordinate::ModelStyle::Via,
+        );
+    }
+    let raw_cause = position_unavailable_cause(event, false);
+    let cause = raw_cause.map(|cause| {
+        let scanner = private_text::Scanner::new(local_roots.iter().cloned());
+        scanner.strip(&cause)
+    });
+    if let Some(actor) = event
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !crate::coordinate::is_placeholder(value))
+    {
+        if cause.is_none()
+            && event.session_resolution != Some(crate::model::SessionResolution::Unresolved)
+        {
+            return actor.to_string();
+        }
+    }
+    let who = proven_filer_label(event.actor.as_deref(), event.harness(), event.session())
+        .unwrap_or_else(|| UNATTRIBUTED.to_string());
+    match cause {
+        Some(cause) => format!("{who} [model unavailable: {cause}]"),
+        None => who,
+    }
+}
+
 /// The identity label a position or resolution carries: `<model> via <harness>`
 /// when the model is established; missing models name the harness when present.
 fn event_identity_label(event: &JournalEvent) -> String {
@@ -23671,12 +23964,21 @@ fn discussion_rounds(
             .iter_mut()
             .find(|round| round.depth == depth)
             .expect("round was inserted");
+        let effective_model = amendments.field(position_id, "model", event.model.as_deref());
+        let has_model = crate::coordinate::model_recorded(effective_model, event.session());
         round.positions.push(DiscussionPosition {
             actor: amendments
                 .field(position_id, "actor", event.actor.as_deref())
                 .map(str::to_string),
             id: position_id.clone(),
             on_behalf_of: event.on_behalf_of.clone(),
+            harness: event.harness().map(str::to_string),
+            session: event.session().map(str::to_string),
+            model_unavailable: (!has_model)
+                .then(|| event.model_provenance.model_unavailable.clone())
+                .flatten(),
+            session_resolution: event.session_resolution,
+            session_resolution_reason: event.session_resolution_reason.clone(),
             accepts: event.accepts.clone(),
             accepts_revision: event.accepts_revision.clone(),
         });
@@ -23753,14 +24055,18 @@ fn position_party(event: &JournalEvent, amendments: &Amendments) -> Option<Strin
             None => actor.to_string(),
         });
     }
-    if event.harness().is_some() {
-        return Some(amendments.identity_label(event));
+    match (
+        event.harness(),
+        event
+            .session()
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
+    ) {
+        (Some(harness), Some(session)) => Some(format!("{harness}/{session}")),
+        (Some(harness), None) => Some(harness.to_string()),
+        (None, Some(session)) => Some(session.to_string()),
+        (None, None) => None,
     }
-    event
-        .session()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
 }
 
 /// Effective stance of a recorded position after amendments and block parsing.
@@ -24480,7 +24786,7 @@ fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
     // session.
     let resolution = standing_consumption(&events, filename).map(|event| Resolution {
         outcome: event.outcome.clone().unwrap_or_default(),
-        resolver: event_identity_label(event),
+        resolver: position_author_label(event, None),
         decision: event.decision.clone(),
         resolver_participated: position_events.iter().any(|position| {
             event.harness().is_some()
@@ -27394,6 +27700,8 @@ mod tests {
                 session: Some("fixture-recording".into()),
                 model: model.map(str::to_string),
                 model_unavailable: None,
+                session_resolution: None,
+                session_resolution_reason: None,
             };
             let value = serde_json::to_value(identity).unwrap();
             assert_eq!(value["model"].as_str(), model);

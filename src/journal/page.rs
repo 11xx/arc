@@ -568,6 +568,21 @@ fn block_heading(line: &str) -> Option<(&'static str, &str, &str)> {
     })
 }
 
+/// Strip one balanced outer pair of parentheses from `text`, preserving inner
+/// parenthesized clauses (for example `(filed by ...)` or `(PermissionDenied)`).
+fn strip_outer_parens(text: &str) -> Option<&str> {
+    let inner = text.strip_prefix('(')?.strip_suffix(')')?;
+    let mut depth = 0usize;
+    for ch in inner.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(inner)
+}
+
 /// The text a page shows beside a block's title: its writer and time, from
 /// the heading, without the title or trailing structural qualifiers the
 /// heading repeats.
@@ -580,11 +595,40 @@ fn block_stamp(rest: &str, title: Option<&str>) -> String {
         Some((before, id)) if super::valid_position_id(id) => before,
         _ => rest,
     };
-    rest.strip_prefix('(')
-        .and_then(|inner| inner.strip_suffix(')'))
-        .filter(|inner| !inner.contains(['(', ')']))
-        .unwrap_or(rest)
-        .to_string()
+    strip_outer_parens(rest).unwrap_or(rest).to_string()
+}
+
+/// Whether `text` begins with an RFC 3339 timestamp (as bare timestamp-only
+/// headings or the tail of `who, <ts>` do).
+fn starts_with_rfc3339(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    chrono::DateTime::parse_from_rfc3339(first).is_ok()
+}
+
+/// Enrich a position block's rendered stamp from its recorded `position` event
+/// so a missing model or a bare timestamp heading never collapses a proven
+/// author, represented subject, or bounded unavailable cause into blank text.
+fn position_block_stamp(
+    heading_stamp: &str,
+    event: &JournalEvent,
+    amendments: &Amendments,
+    privacy: &mut PagePrivacy,
+) -> String {
+    let raw_author = amendments.identity_label(event);
+    let author = privacy.text(Some("position author"), &raw_author);
+    let trimmed = heading_stamp.trim();
+    if trimmed.is_empty() {
+        return format!("{author}, {}", event.ts);
+    }
+    if starts_with_rfc3339(trimmed) {
+        return format!("{author}, {trimmed}");
+    }
+    if let Some((_, tail)) = trimmed.rsplit_once(", ") {
+        if starts_with_rfc3339(tail.trim()) {
+            return format!("{author}, {}", tail.trim());
+        }
+    }
+    format!("{author} · {trimmed}")
 }
 
 /// The writer and the date of a stamp, for a contents entry: `who, time`
@@ -864,7 +908,22 @@ impl Page<'_> {
                     .find(|event| event.evidence_id.as_deref() == Some(id))
                     .and_then(|event| event.title.as_deref())
             });
-            let stamp = block_stamp(section.rest, recorded_title);
+            let pos_event = (section.label == "Position")
+                .then(|| {
+                    id.and_then(|id| {
+                        self.events.iter().find(|event| {
+                            event.event == "position" && event.position_id.as_deref() == Some(id)
+                        })
+                    })
+                })
+                .flatten();
+            let raw_stamp = block_stamp(section.rest, recorded_title);
+            let stamp = match pos_event {
+                Some(event) => {
+                    position_block_stamp(&raw_stamp, event, self.amendments, self.privacy)
+                }
+                None => raw_stamp,
+            };
             let (block_title, text) = match id.and_then(|id| self.block_titles.get(id)).cloned() {
                 Some(title) => (title, section.body),
                 None => self.untitled(section, id),

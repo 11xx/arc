@@ -4484,10 +4484,12 @@ fn journal_position_writes_position_block_and_typed_event() {
             && body.contains("Because reasons."),
         "{body}"
     );
-    // Without a model, the declared actor is who acted; the harness is the
-    // tool it was typed into and names nobody.
-    assert!(body.contains("(tester, 20"), "{body}");
-    assert!(!body.contains("via codex"), "{body}");
+    // Without a model on a store-backed harness, keep the declared actor,
+    // harness/session, and bounded unavailable cause visible in the heading.
+    assert!(
+        body.contains("(tester via codex/session-a [model unavailable: no-recording:"),
+        "{body}"
+    );
 
     // The typed events are the machine-readable half; ref and model are
     // recorded only when present.
@@ -6168,16 +6170,24 @@ fn journal_discussion_reports_participants_per_round() {
             repo.arc(&repo.root)
                 .args(["journal", "discussion", &file, "--json"]),
         );
+    let round0 = summary["rounds"][0]["participants"].as_array().unwrap();
+    assert_eq!(round0.len(), 1, "{summary}");
     assert_eq!(
-        summary["rounds"][0]["participants"],
-        serde_json::json!(["claude (model not recorded)"])
+        round0[0].as_str().unwrap(),
+        "tester via claude/session-a [model unavailable: no-recording: no recording for this session in the configured store]"
     );
+    let round1 = summary["rounds"][1]["participants"].as_array().unwrap();
+    assert_eq!(round1.len(), 2, "{summary}");
     assert_eq!(
-        summary["rounds"][1]["participants"],
-        serde_json::json!([
-            "codex (model not recorded)",
-            "opencode (model not recorded)"
-        ])
+        round1[0].as_str().unwrap(),
+        "tester via codex/session-a [model unavailable: no-recording: no recording for this session in the configured store]"
+    );
+    assert!(
+        round1[1]
+            .as_str()
+            .unwrap()
+            .starts_with("tester via opencode/session-a [model unavailable: "),
+        "{summary}"
     );
 }
 
@@ -23931,5 +23941,316 @@ fn inherited_position_can_be_accepted_and_agrees_across_surfaces() {
     assert_eq!(
         disc["convergence"]["accepted_position"]["id"], pos1,
         "{disc}"
+    );
+}
+
+#[test]
+fn position_author_stays_visible_when_model_is_missing_and_never_uses_planned_route() {
+    use crate::model_resolution::{acting, assistant, prompt, recording};
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    // Negative control: a plan artifact naming an explicit planned route.
+    let plan_path = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "plan",
+                "routed-plan",
+                "--planned-by",
+                r#"{"harness":"codex","model":"gpt-planned-route#xhigh"}"#,
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Routed Plan\n\nPlanned executor: codex:gpt-planned-route#xhigh.\n"),
+    );
+    let plan_file = PathBuf::from(plan_path.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    // Unfinished Claude subagent withholds lead model attribution.
+    let claude_path = recording(
+        &repo,
+        &[
+            prompt("u1", "2026-01-01T10:00:00Z"),
+            assistant("a1", "2026-01-01T10:00:01Z", "high"),
+        ],
+    );
+    let subagents = claude_path.with_extension("").join("subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    fs::write(
+        subagents.join("agent-child1.meta.json"),
+        serde_json::json!({"agentType": "Explore"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        subagents.join("agent-child1.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "child-a1",
+                "timestamp": "2026-01-01T10:00:02Z",
+                "message": {"role": "assistant", "model": "child-m", "content": "working"}
+            })
+        ),
+    )
+    .unwrap();
+
+    // 1. Lead position on the plan with missing model due to subagent-activity
+    //    and NO declared actor: must show claude/<session> + subagent-activity
+    //    and NEVER show the planned route `gpt-planned-route#xhigh`.
+    acting(&repo)
+        .env_remove("ARC_ACTOR")
+        .args([
+            "journal",
+            "position",
+            &plan_file,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Lead position while subagent is active.\n")
+        .assert()
+        .success();
+
+    let plan_body = artifact_body(&repo, &plan_file);
+    let plan_heading = plan_body
+        .lines()
+        .find(|line| line.starts_with("### Position "))
+        .expect("position heading written");
+    assert!(
+        plan_heading.contains("claude/") && plan_heading.contains("subagent-activity"),
+        "{plan_heading}"
+    );
+    assert!(
+        !plan_heading.contains("gpt-planned-route"),
+        "{plan_heading}"
+    );
+
+    let plan_disc_json = discussion_summary_json(&repo, &plan_file);
+    let plan_participant = plan_disc_json["participants"][0].as_str().unwrap();
+    assert!(
+        plan_participant.contains("claude/") && plan_participant.contains("subagent-activity"),
+        "{plan_disc_json}"
+    );
+    assert!(
+        !plan_participant.contains("gpt-planned-route"),
+        "{plan_disc_json}"
+    );
+    assert_eq!(
+        plan_disc_json["rounds"][0]["positions"][0]["model_unavailable"]["kind"],
+        "subagent-activity",
+        "{plan_disc_json}"
+    );
+    assert_eq!(
+        plan_disc_json["rounds"][0]["positions"][0]["session_resolution"], "corroborated",
+        "{plan_disc_json}"
+    );
+
+    // 2. Full discussion exercising:
+    //    - lead with unreadable recording (lookup-unresolved, path sanitized in heading)
+    //    - delegated `--on-behalf-of claude:sess-worker` with missing model
+    //    - delegated `--on-behalf-of codex:sess-sub:gpt-6.1-sol#xhigh` (model present;
+    //      heading keeps filer identity without mixing harnesses)
+    //    - genuinely absent identity (no actor, no harness, no session, no model)
+    //    - parked then closed/archived discussion + archived position
+    let disc = discussion_fixture(&repo, "missing-model-authors");
+    let codex_session = "019f0000-0000-7000-8000-000000000002";
+    let codex_home = repo.home.join("codex-state");
+    let codex_path = codex_recording(&repo, codex_session, "gpt-fixture");
+    fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "lead-alice")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", codex_session)
+        .env("CODEX_HOME", &codex_home)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Lead with unreadable recording.\n")
+        .assert()
+        .success();
+    fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Delegated missing-model position.
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "lead-alice")
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-lead")
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--on-behalf-of",
+            "claude:sess-worker",
+            "--stance",
+            "amend",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Delegated worker whose recording is absent.\n")
+        .assert()
+        .success();
+
+    // Delegated position WITH valid model coordinate; lead is on `claude` while
+    // subject is on `codex` — heading must never write `gpt-6.1-sol#xhigh via claude`.
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "lead-alice")
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-lead")
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--on-behalf-of",
+            "codex:sess-sub:gpt-6.1-sol#xhigh",
+            "--stance",
+            "against",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Delegated codex model.\n")
+        .assert()
+        .success();
+
+    // Genuinely absent identity (no actor, no harness, no session, no model).
+    repo.arc(&repo.root)
+        .env_remove("ARC_ACTOR")
+        .env_remove("ARC_HARNESS")
+        .env_remove("ARC_SESSION")
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Genuinely absent identity.\n")
+        .assert()
+        .success();
+
+    let disc_body = artifact_body(&repo, &disc);
+    let headings: Vec<&str> = disc_body
+        .lines()
+        .filter(|line| line.starts_with("### Position "))
+        .collect();
+    assert_eq!(headings.len(), 4, "{disc_body}");
+    assert!(
+        headings[0].contains("lead-alice via codex/") && headings[0].contains("lookup-unresolved"),
+        "{}",
+        headings[0]
+    );
+    assert!(
+        !headings[1].contains("sess-worker") && headings[1].contains("lead-alice"),
+        "heading names filer without erasing it: {}",
+        headings[1]
+    );
+    assert!(
+        !headings[2].contains("gpt-6.1-sol#xhigh via claude"),
+        "heading must never pair subject model with lead harness: {}",
+        headings[2]
+    );
+    assert!(
+        headings[3].contains("(unattributed, 20"),
+        "absent identity must never collapse to a bare timestamp: {}",
+        headings[3]
+    );
+
+    // Park/shelve the discussion in cold archive first and verify `journal discussion`
+    // keeps all authors visible on a parked discussion.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "archive",
+            &disc,
+            "--unresolved",
+            "--note",
+            "parked for review",
+        ])
+        .assert()
+        .success();
+
+    let parked_text = stdout(repo.arc(&repo.root).args(["journal", "discussion", &disc]));
+    assert!(
+        parked_text.contains("lead-alice via codex/"),
+        "{parked_text}"
+    );
+    assert!(parked_text.contains("lookup-unresolved"), "{parked_text}");
+    assert!(
+        parked_text.contains("claude:sess-worker (filed by lead-alice via claude/sess-lead)"),
+        "{parked_text}"
+    );
+    assert!(
+        parked_text.contains("gpt-6.1-sol#xhigh via codex"),
+        "{parked_text}"
+    );
+    assert!(
+        parked_text.contains("unattributed (model not recorded)"),
+        "{parked_text}"
+    );
+
+    // Add an archived position on the parked discussion, then unarchive and close
+    // (`consume --outcome done`) to verify closed discussions and resolver identity.
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "archivist")
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-arch")
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--archived",
+            "--stance",
+            "amend",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Post-park note.\n")
+        .assert()
+        .success();
+
+    repo.arc(&repo.root)
+        .args(["journal", "unarchive", &disc])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "resolver-bob")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-resolver")
+        .env("CODEX_HOME", &codex_home)
+        .args(["journal", "consume", &disc, "--outcome", "done"])
+        .assert()
+        .success();
+
+    let closed_text = stdout(repo.arc(&repo.root).args(["journal", "discussion", &disc]));
+    assert!(
+        closed_text.contains("resolution: done by resolver-bob via codex/sess-resolver"),
+        "{closed_text}"
+    );
+    let closed_json = discussion_summary_json(&repo, &disc);
+    let participants: Vec<&str> = closed_json["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        participants
+            .iter()
+            .any(|p| p.contains("archivist via claude/sess-arch") && p.contains("no-recording")),
+        "{closed_json}"
     );
 }

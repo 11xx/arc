@@ -215,6 +215,8 @@ pub(super) fn reattribute(
         object.remove("model_disagreement");
         object.remove("model_source");
         object.remove("model_unavailable");
+        object.remove("session_resolution");
+        object.remove("session_resolution_reason");
     }
     if changed.iter().any(|(field, _)| *field == "model") {
         object.remove("model_unavailable");

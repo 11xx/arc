@@ -293,6 +293,8 @@ impl CachedPinRow {
                 session: self.pinned_by_session,
                 model: self.pinned_by_model,
                 model_unavailable: None,
+                session_resolution: None,
+                session_resolution_reason: None,
             },
             storage,
             consumed: self.consumed,
