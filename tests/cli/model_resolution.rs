@@ -768,3 +768,950 @@ fn sessionless_snapshot_keeps_worker_and_recorder_coordinates_distinct() {
     assert_eq!(attribution["recorder_model"], "recorder.2#low");
     assert_eq!(shown["patchsets"][0]["model"], "recorder.2#low");
 }
+
+fn write_subagent_files(
+    repo: &Repo,
+    agent_id: &str,
+    rows: &[Value],
+    meta: Option<&Value>,
+) -> (PathBuf, PathBuf) {
+    let dir = repo
+        .home
+        .join(".claude/projects/-fixture")
+        .join(SESSION)
+        .join("subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join(format!("agent-{agent_id}.jsonl"));
+    fs::write(
+        &transcript,
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let meta_path = dir.join(format!("agent-{agent_id}.meta.json"));
+    if let Some(meta) = meta {
+        fs::write(&meta_path, meta.to_string()).unwrap();
+    }
+    (transcript, meta_path)
+}
+
+fn agent_call_rows(call_id: &str, agent_id: &str, role: &str, status: &str) -> [Value; 2] {
+    [
+        json!({
+            "type": "assistant",
+            "sessionId": SESSION,
+            "uuid": format!("{call_id}-call"),
+            "timestamp": "2026-10-14T01:00:02Z",
+            "perTurnEffort": "high",
+            "message": {
+                "role": "assistant",
+                "model": "m",
+                "content": [{
+                    "type": "tool_use",
+                    "id": call_id,
+                    "name": "Agent",
+                    "input": {"subagent_type": role, "run_in_background": status == "async_launched"}
+                }]
+            }
+        }),
+        json!({
+            "type": "user",
+            "sessionId": SESSION,
+            "uuid": format!("{call_id}-result"),
+            "timestamp": "2026-10-14T01:00:03Z",
+            "toolUseResult": {
+                "isAsync": status == "async_launched",
+                "status": status,
+                "agentId": agent_id,
+                "agentType": role
+            },
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "content": "Agent response."
+                }]
+            }
+        }),
+    ]
+}
+
+fn task_notification_user(
+    session: &str,
+    task_id: &str,
+    call_id: &str,
+    status: &str,
+    uuid: &str,
+    at: &str,
+) -> Value {
+    let content = format!(
+        "<task-notification>\n<task-id>{task_id}</task-id>\n<tool-use-id>{call_id}</tool-use-id>\n<status>{status}</status>\n<summary>Agent stopped</summary>\n</task-notification>"
+    );
+    json!({
+        "type": "user",
+        "sessionId": session,
+        "uuid": uuid,
+        "timestamp": at,
+        "origin": {"kind": "task-notification", "producer": "session-task"},
+        "message": {"role": "user", "content": content}
+    })
+}
+
+fn task_notification_attachment(
+    session: &str,
+    task_id: &str,
+    call_id: &str,
+    status: &str,
+    uuid: &str,
+    at: &str,
+) -> Value {
+    let prompt = format!(
+        "<task-notification>\n<task-id>{task_id}</task-id>\n<tool-use-id>{call_id}</tool-use-id>\n<status>{status}</status>\n<summary>Agent stopped</summary>\n</task-notification>"
+    );
+    json!({
+        "type": "attachment",
+        "sessionId": session,
+        "uuid": uuid,
+        "timestamp": at,
+        "isSidechain": false,
+        "attachment": {
+            "type": "queued_command",
+            "commandMode": "task-notification",
+            "prompt": prompt,
+            "timestamp": at
+        }
+    })
+}
+
+/// Claim `change` under the fixture Claude session so `arc rescue --transcript`
+/// inspects its parent recording and subagent lineage.
+fn claim_under_claude_session(repo: &Repo, change: &str) {
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "claimed-claude")
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", SESSION)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .args(["claim", change, "--stage-budget", "launch=1s"])
+        .assert()
+        .success();
+}
+
+fn latest_change_event(repo: &Repo, change: &str, kind: &str) -> Value {
+    let raw = stdout(
+        repo.arc(&repo.root)
+            .args(["events", "--change", change, "--type", kind]),
+    );
+    serde_json::from_str(raw.lines().last().unwrap()).unwrap()
+}
+
+fn latest_journal_event(repo: &Repo, topic: &str) -> Value {
+    let raw = stdout(repo.arc(&repo.root).args(["journal", "events"]));
+    raw.lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .rfind(|event| event["topic"] == topic)
+        .unwrap()
+}
+
+fn assert_matrix_ambiguous(
+    repo: &Repo,
+    slug: &str,
+    expected_child: &str,
+    expected_evidence: &str,
+    extra_env: &[(&str, &str)],
+) {
+    // 1. arc env
+    let mut env_cmd = acting(repo);
+    env_cmd.arg("env");
+    for (k, v) in extra_env {
+        env_cmd.env(k, v);
+    }
+    let env_out = stdout(&mut env_cmd);
+    assert!(
+        !env_out.contains("# model:"),
+        "{slug}: env must withhold model:\n{env_out}"
+    );
+    assert!(env_out.contains("unset ARC_MODEL"), "{slug}: {env_out}");
+    assert!(
+        env_out.contains(expected_child),
+        "{slug}: env must name child:\n{env_out}"
+    );
+    assert!(
+        env_out.contains(expected_evidence),
+        "{slug}: env must name missing stop evidence:\n{env_out}"
+    );
+    assert!(
+        env_out.contains("declare explicitly with --model <model[#effort]> (or ARC_MODEL) and --actor <name> (recorded as declared, not observed)"),
+        "{slug}: env must name explicit declaration route:\n{env_out}"
+    );
+    assert!(
+        env_out.contains("# session corroborated:"),
+        "{slug}: {env_out}"
+    );
+
+    // 2. Ledger write (arc begin)
+    let mut begin_cmd = acting(repo);
+    for (k, v) in extra_env {
+        begin_cmd.env(k, v);
+    }
+    let begin_out = begin_cmd.args(["begin", slug]).output().unwrap();
+    assert!(begin_out.status.success(), "{slug}: {begin_out:?}");
+    let begin_stderr = String::from_utf8_lossy(&begin_out.stderr);
+    assert_eq!(
+        begin_stderr
+            .matches("warning: model attribution withheld:")
+            .count(),
+        1,
+        "{slug}: expected one withheld warning on stderr:\n{begin_stderr}"
+    );
+    assert!(
+        begin_stderr.contains(expected_child),
+        "{slug}: {begin_stderr}"
+    );
+    assert!(
+        begin_stderr.contains(expected_evidence),
+        "{slug}: {begin_stderr}"
+    );
+    assert!(
+        begin_stderr.contains("--model <model[#effort]>"),
+        "{slug}: {begin_stderr}"
+    );
+    let change = opened_change_id(&String::from_utf8_lossy(&begin_out.stdout));
+    let ledger_event = latest_change_event(repo, &change, "change-opened");
+    assert_eq!(
+        ledger_event["session_resolution"], "corroborated",
+        "{ledger_event}"
+    );
+    assert!(
+        ledger_event.get("model").is_none(),
+        "{slug}: {ledger_event}"
+    );
+    assert!(
+        ledger_event.get("model_source").is_none(),
+        "{slug}: {ledger_event}"
+    );
+    assert!(
+        ledger_event.get("model_observation").is_none(),
+        "{slug}: {ledger_event}"
+    );
+
+    // 3. Journal write (arc journal note)
+    let body = repo.home.join(format!("{slug}-note.md"));
+    fs::write(&body, format!("note for {slug}")).unwrap();
+    let mut j_cmd = acting(repo);
+    for (k, v) in extra_env {
+        j_cmd.env(k, v);
+    }
+    let j_out = j_cmd
+        .args([
+            "journal",
+            "note",
+            slug,
+            "--body-file",
+            body.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(j_out.status.success(), "{slug}: {j_out:?}");
+    let j_stderr = String::from_utf8_lossy(&j_out.stderr);
+    assert_eq!(
+        j_stderr
+            .matches("warning: model attribution withheld:")
+            .count(),
+        1,
+        "{slug}: journal write must warn once on stderr:\n{j_stderr}"
+    );
+    assert!(j_stderr.contains(expected_evidence), "{slug}: {j_stderr}");
+    let journal_event = latest_journal_event(repo, slug);
+    assert!(
+        journal_event.get("model").is_none(),
+        "{slug}: {journal_event}"
+    );
+    assert!(
+        journal_event.get("model_source").is_none(),
+        "{slug}: {journal_event}"
+    );
+    assert!(
+        journal_event.get("model_observation").is_none(),
+        "{slug}: {journal_event}"
+    );
+
+    // 4. arc rescue --transcript (text and JSON)
+    claim_under_claude_session(repo, &change);
+    let rescue_text = stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .args(["rescue", &change, "--transcript"]),
+    );
+    assert!(
+        rescue_text.contains("Source: tapes"),
+        "{slug}: {rescue_text}"
+    );
+    assert!(
+        rescue_text.contains("- Subagents:")
+            && rescue_text.contains(expected_child)
+            && rescue_text.contains(expected_evidence)
+            && rescue_text.contains("recorded as declared, not observed"),
+        "{slug}: rescue text must report missing stop evidence:\n{rescue_text}"
+    );
+    let rescue_json: Value = serde_json::from_str(&stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .args(["rescue", &change, "--transcript", "--json"]),
+    ))
+    .unwrap();
+    let diag = rescue_json["transcript"]["lineage_diagnostic"]
+        .as_str()
+        .expect("rescue JSON must carry lineage_diagnostic");
+    assert!(diag.contains(expected_child), "{slug}: {diag}");
+    assert!(diag.contains(expected_evidence), "{slug}: {diag}");
+    assert!(
+        rescue_json["transcript"]["count"].as_u64().unwrap() >= 1,
+        "{slug}: parent transcript turns remain readable: {rescue_json}"
+    );
+}
+
+fn assert_matrix_permitted(repo: &Repo, slug: &str) {
+    // 1. arc env
+    let env_out = stdout(acting(repo).arg("env"));
+    assert!(env_out.contains("# model: m#high"), "{slug}: {env_out}");
+    assert!(!env_out.contains("unavailable:"), "{slug}: {env_out}");
+
+    // 2. Ledger write
+    let begin_out = acting(repo).args(["begin", slug]).output().unwrap();
+    assert!(begin_out.status.success(), "{slug}: {begin_out:?}");
+    let begin_stderr = String::from_utf8_lossy(&begin_out.stderr);
+    assert!(
+        !begin_stderr.contains("model attribution withheld"),
+        "{slug}: unexpected warning:\n{begin_stderr}"
+    );
+    let change = opened_change_id(&String::from_utf8_lossy(&begin_out.stdout));
+    let ledger_event = latest_change_event(repo, &change, "change-opened");
+    assert_eq!(ledger_event["model"], "m#high", "{slug}: {ledger_event}");
+    assert_eq!(
+        ledger_event["model_source"], "resolved",
+        "{slug}: {ledger_event}"
+    );
+    assert_eq!(
+        ledger_event["model_observation"]["observed"], "m#high",
+        "{slug}: {ledger_event}"
+    );
+
+    // 3. Journal write
+    let body = repo.home.join(format!("{slug}-note.md"));
+    fs::write(&body, format!("note for {slug}")).unwrap();
+    let j_out = acting(repo)
+        .args([
+            "journal",
+            "note",
+            slug,
+            "--body-file",
+            body.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(j_out.status.success(), "{slug}: {j_out:?}");
+    let j_stderr = String::from_utf8_lossy(&j_out.stderr);
+    assert!(
+        !j_stderr.contains("model attribution withheld"),
+        "{slug}: unexpected journal warning:\n{j_stderr}"
+    );
+    let journal_event = latest_journal_event(repo, slug);
+    assert_eq!(journal_event["model"], "m#high", "{slug}: {journal_event}");
+    assert_eq!(
+        journal_event["model_source"], "resolved",
+        "{slug}: {journal_event}"
+    );
+    assert_eq!(
+        journal_event["model_observation"]["observed"], "m#high",
+        "{slug}: {journal_event}"
+    );
+
+    // 4. arc rescue --transcript
+    claim_under_claude_session(repo, &change);
+    let rescue_text = stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .args(["rescue", &change, "--transcript"]),
+    );
+    assert!(
+        !rescue_text.contains("- Subagents:"),
+        "{slug}: {rescue_text}"
+    );
+    let rescue_json: Value = serde_json::from_str(&stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .args(["rescue", &change, "--transcript", "--json"]),
+    ))
+    .unwrap();
+    assert!(
+        rescue_json["transcript"]
+            .get("lineage_diagnostic")
+            .is_none(),
+        "{slug}: {rescue_json}"
+    );
+}
+
+#[test]
+fn stopped_children_matrix_quiet_completed_killed_and_newer_parent() {
+    // A. Quiet live child (including ARC_ROLE=lead) and later parent activity stay ambiguous.
+    {
+        let repo = Repo::new();
+        let mut parent = vec![
+            prompt("u1", "2026-10-14T01:00:00Z"),
+            assistant("a1", "2026-10-14T01:00:01Z", "high"),
+        ];
+        parent.extend(agent_call_rows(
+            "toolu_live_1",
+            "alive1",
+            "Explore",
+            "async_launched",
+        ));
+        let parent_path = recording(&repo, &parent);
+        let (child_path, meta_path) = write_subagent_files(
+            &repo,
+            "alive1",
+            &[json!({
+                "type": "assistant",
+                "sessionId": SESSION,
+                "agentId": "alive1",
+                "uuid": "live-a1",
+                "timestamp": "2026-10-14T01:00:04Z",
+                "message": {"role": "assistant", "model": "child-model", "stop_reason": "tool_use", "content": "working"}
+            })],
+            Some(&json!({"agentType": "Explore", "toolUseId": "toolu_live_1"})),
+        );
+        let parent_before = fs::read(&parent_path).unwrap();
+        let child_before = fs::read(&child_path).unwrap();
+        let meta_before = fs::read(&meta_path).unwrap();
+
+        assert_matrix_ambiguous(
+            &repo,
+            "quiet-live-lead",
+            "agent alive1, role Explore",
+            "missing stop evidence: no completion timestamp",
+            &[("ARC_ROLE", "lead")],
+        );
+
+        // Newer parent activity after the unfinished child still stays ambiguous.
+        parent.push(assistant("a2", "2026-10-14T06:00:00Z", "high"));
+        recording(&repo, &parent);
+        assert_matrix_ambiguous(
+            &repo,
+            "newer-parent-activity",
+            "agent alive1, role Explore",
+            "missing stop evidence: no completion timestamp",
+            &[],
+        );
+
+        // Recordings are never rewritten by Arc.
+        assert_eq!(fs::read(&child_path).unwrap(), child_before);
+        assert_eq!(fs::read(&meta_path).unwrap(), meta_before);
+        assert_ne!(parent_before.len(), 0);
+    }
+
+    // B. Verified completed child (parent result) permits parent attribution cleanly.
+    {
+        let repo = Repo::new();
+        let mut parent = vec![
+            prompt("u1", "2026-10-14T01:00:00Z"),
+            assistant("a1", "2026-10-14T01:00:01Z", "high"),
+        ];
+        parent.extend(agent_call_rows(
+            "toolu_done_1",
+            "adone1",
+            "Explore",
+            "completed",
+        ));
+        recording(&repo, &parent);
+        write_subagent_files(
+            &repo,
+            "adone1",
+            &[json!({
+                "type": "assistant",
+                "sessionId": SESSION,
+                "agentId": "adone1",
+                "uuid": "done-a1",
+                "timestamp": "2026-10-14T01:00:04Z",
+                "message": {"role": "assistant", "model": "child-model", "content": "done"}
+            })],
+            Some(&json!({"agentType": "Explore", "toolUseId": "toolu_done_1"})),
+        );
+        assert_matrix_permitted(&repo, "verified-completed");
+    }
+
+    // C. Killed-task notification: mismatched child or mismatched parent stays ambiguous;
+    //    exact matching killed notification (user or attachment) permits parent attribution.
+    {
+        let repo = Repo::new();
+        let mut parent = vec![
+            prompt("u1", "2026-10-14T01:00:00Z"),
+            assistant("a1", "2026-10-14T01:00:01Z", "high"),
+        ];
+        parent.extend(agent_call_rows(
+            "toolu_kill_1",
+            "akill1",
+            "Explore",
+            "async_launched",
+        ));
+        parent.push(task_notification_user(
+            SESSION,
+            "aother",
+            "toolu_other_call",
+            "killed",
+            "kill-mismatch",
+            "2026-10-14T01:01:00Z",
+        ));
+        recording(&repo, &parent);
+        // Also write a matching tool-use-id notification into a different parent session.
+        let other_parent = "22222222-2222-3333-4444-555555555555";
+        fs::write(
+            repo.home
+                .join(".claude/projects/-fixture")
+                .join(format!("{other_parent}.jsonl")),
+            format!(
+                "{}\n",
+                task_notification_user(
+                    other_parent,
+                    "akill1",
+                    "toolu_kill_1",
+                    "killed",
+                    "kill-other-parent",
+                    "2026-10-14T01:01:05Z",
+                )
+            ),
+        )
+        .unwrap();
+        write_subagent_files(
+            &repo,
+            "akill1",
+            &[json!({
+                "type": "assistant",
+                "sessionId": SESSION,
+                "agentId": "akill1",
+                "uuid": "kill-a1",
+                "timestamp": "2026-10-14T01:00:04Z",
+                "message": {"role": "assistant", "model": "child-model", "stop_reason": "tool_use", "content": "working"}
+            })],
+            Some(&json!({"agentType": "Explore", "toolUseId": "toolu_kill_1"})),
+        );
+        assert_matrix_ambiguous(
+            &repo,
+            "mismatched-killed",
+            "agent akill1, role Explore",
+            "missing stop evidence: no completion timestamp",
+            &[],
+        );
+
+        // Matching killed notification on user record permits attribution.
+        parent.push(task_notification_user(
+            SESSION,
+            "akill1",
+            "toolu_kill_1",
+            "killed",
+            "kill-match-user",
+            "2026-10-14T01:02:00Z",
+        ));
+        recording(&repo, &parent);
+        assert_matrix_permitted(&repo, "matched-killed-user");
+
+        // Matching killed notification on queued_command attachment record permits attribution.
+        let mut parent_att = vec![
+            prompt("u1", "2026-10-14T01:00:00Z"),
+            assistant("a1", "2026-10-14T01:00:01Z", "high"),
+        ];
+        parent_att.extend(agent_call_rows(
+            "toolu_kill_1",
+            "akill1",
+            "Explore",
+            "async_launched",
+        ));
+        parent_att.push(task_notification_attachment(
+            SESSION,
+            "akill1",
+            "toolu_kill_1",
+            "killed",
+            "kill-match-att",
+            "2026-10-14T01:03:00Z",
+        ));
+        recording(&repo, &parent_att);
+        assert_matrix_permitted(&repo, "matched-killed-attachment");
+    }
+}
+
+#[test]
+fn stopped_children_matrix_truncated_legacy_mirror_unreadable_and_explicit_declaration() {
+    // D. Truncated / out-of-tail notification history (> 4 MiB parent recording) stays ambiguous.
+    {
+        let repo = Repo::new();
+        let mut parent = vec![
+            prompt("u1", "2026-10-14T01:00:00Z"),
+            assistant("a1", "2026-10-14T01:00:01Z", "high"),
+        ];
+        parent.extend(agent_call_rows(
+            "toolu_trunc_1",
+            "atrunc1",
+            "Explore",
+            "async_launched",
+        ));
+        parent.push(task_notification_user(
+            SESSION,
+            "atrunc1",
+            "toolu_trunc_1",
+            "completed",
+            "trunc-stop",
+            "2026-10-14T01:01:00Z",
+        ));
+        parent.push(json!({
+            "type": "progress",
+            "sessionId": SESSION,
+            "uuid": "big-pad",
+            "timestamp": "2026-10-14T01:02:00Z",
+            "padding": "x".repeat(5 * 1024 * 1024)
+        }));
+        parent.push(assistant("a2", "2026-10-14T01:03:00Z", "high"));
+        recording(&repo, &parent);
+        write_subagent_files(
+            &repo,
+            "atrunc1",
+            &[json!({
+                "type": "assistant",
+                "sessionId": SESSION,
+                "agentId": "atrunc1",
+                "uuid": "trunc-a1",
+                "timestamp": "2026-10-14T01:00:04Z",
+                "message": {"role": "assistant", "model": "child-model", "stop_reason": "tool_use", "content": "working"}
+            })],
+            Some(&json!({"agentType": "Explore", "toolUseId": "toolu_trunc_1"})),
+        );
+        assert_matrix_ambiguous(
+            &repo,
+            "truncated-history",
+            "agent atrunc1, role Explore",
+            "parent notification history truncated outside the bounded read window",
+            &[],
+        );
+    }
+
+    // E. Legacy delegated-agents:run mirror (B105):
+    //    - Attachment-ending WITH finished:true + usable timestamp permits parent attribution.
+    //    - Attachment-ending WITH finished:true WITHOUT timestamp stays ambiguous.
+    //    - Expired attachment-ending WITHOUT finished metadata stays ambiguous (even with ARC_ROLE=lead).
+    {
+        let repo = Repo::new();
+        recording(
+            &repo,
+            &[
+                prompt("u1", "2026-10-14T01:00:00Z"),
+                assistant("a1", "2026-10-14T01:00:01Z", "high"),
+                assistant("a2", "2026-10-14T06:30:00Z", "high"),
+            ],
+        );
+        let brief = json!({
+            "type": "user",
+            "sessionId": SESSION,
+            "agentId": "amirror1",
+            "uuid": "mirror-brief",
+            "timestamp": "2026-10-14T01:00:05Z",
+            "isSidechain": true,
+            "message": {"role": "user", "content": "Mirror delegated run"}
+        });
+        let att_with_ts = json!({
+            "type": "attachment",
+            "sessionId": SESSION,
+            "agentId": "amirror1",
+            "uuid": "mirror-att",
+            "timestamp": "2026-10-14T01:05:00Z",
+            "isSidechain": true,
+            "attachment": {"type": "delegated_run_status", "status": "completed"}
+        });
+        let att_no_ts = json!({
+            "type": "attachment",
+            "sessionId": SESSION,
+            "agentId": "amirror1",
+            "uuid": "mirror-att-nots",
+            "isSidechain": true,
+            "attachment": {"type": "delegated_run_status", "status": "completed"}
+        });
+
+        // E1: finished:true + usable timestamp -> permitted.
+        write_subagent_files(
+            &repo,
+            "amirror1",
+            &[brief.clone(), att_with_ts.clone()],
+            Some(&json!({
+                "agentType": "delegated-agents:run",
+                "pluginSteered": true,
+                "requestNonInteractive": true,
+                "finished": true
+            })),
+        );
+        assert_matrix_permitted(&repo, "mirror-finished-ts");
+
+        // E2: finished:true WITHOUT timestamp -> ambiguous.
+        write_subagent_files(
+            &repo,
+            "amirror1",
+            &[brief.clone(), att_no_ts],
+            Some(&json!({
+                "agentType": "delegated-agents:run",
+                "pluginSteered": true,
+                "requestNonInteractive": true,
+                "finished": true
+            })),
+        );
+        assert_matrix_ambiguous(
+            &repo,
+            "mirror-finished-no-ts",
+            "agent amirror1, role delegated-agents:run",
+            "legacy delegated-agents:run mirror has no recorded completion metadata or timestamped ending",
+            &[],
+        );
+
+        // E3: expired stale attachment-ending WITHOUT finished metadata (even with ARC_ROLE=lead) -> ambiguous.
+        let (child_path, meta_path) = write_subagent_files(
+            &repo,
+            "amirror1",
+            &[brief, att_with_ts],
+            Some(&json!({
+                "agentType": "delegated-agents:run",
+                "pluginSteered": true,
+                "requestNonInteractive": true
+            })),
+        );
+        let child_before = fs::read(&child_path).unwrap();
+        let meta_before = fs::read(&meta_path).unwrap();
+        assert_matrix_ambiguous(
+            &repo,
+            "mirror-expired-stale",
+            "agent amirror1, role delegated-agents:run",
+            "legacy delegated-agents:run mirror has no recorded completion metadata or timestamped ending",
+            &[("ARC_ROLE", "lead")],
+        );
+
+        // F. Explicit declaration route under ambiguous legacy mirror:
+        //    Preserved strictly as declared (flag / env), NEVER as observed (no model_observation)!
+        let body = repo.home.join("explicit-route.md");
+        fs::write(&body, "explicit declaration note").unwrap();
+
+        // F1: --actor + --model (flag) on ledger write, journal write, and rescue --take.
+        let declared_begin = acting(&repo)
+            .args([
+                "--actor",
+                "Lead Operator",
+                "--model",
+                "m#high",
+                "begin",
+                "explicit-flag-declared",
+            ])
+            .output()
+            .unwrap();
+        assert!(declared_begin.status.success(), "{declared_begin:?}");
+        let declared_stderr = String::from_utf8_lossy(&declared_begin.stderr);
+        assert!(
+            !declared_stderr.contains("model attribution withheld"),
+            "explicit --model needs no withheld warning:\n{declared_stderr}"
+        );
+        let declared_change = opened_change_id(&String::from_utf8_lossy(&declared_begin.stdout));
+        let declared_event = latest_change_event(&repo, &declared_change, "change-opened");
+        assert_eq!(declared_event["actor"], "Lead Operator", "{declared_event}");
+        assert_eq!(declared_event["actor_source"], "flag", "{declared_event}");
+        assert_eq!(declared_event["model"], "m#high", "{declared_event}");
+        assert_eq!(declared_event["model_source"], "flag", "{declared_event}");
+        assert!(
+            declared_event.get("model_observation").is_none(),
+            "declared model must never be recorded as store observed: {declared_event}"
+        );
+        assert!(
+            declared_event.get("model_disagreement").is_none(),
+            "{declared_event}"
+        );
+
+        let declared_journal = acting(&repo)
+            .env("ARC_ACTOR", "Lead Operator")
+            .env("ARC_MODEL", "m#high")
+            .args([
+                "journal",
+                "note",
+                "explicit-env-declared",
+                "--body-file",
+                body.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(declared_journal.status.success(), "{declared_journal:?}");
+        let je = latest_journal_event(&repo, "explicit-env-declared");
+        assert_eq!(je["actor"], "Lead Operator", "{je}");
+        assert_eq!(je["model"], "m#high", "{je}");
+        assert_eq!(je["model_source"], "env", "{je}");
+        assert!(
+            je.get("model_observation").is_none(),
+            "journal declaration must never be recorded as observed: {je}"
+        );
+
+        // F2: --actor alone (without --model) still withholds model and warns on stderr.
+        let actor_only = acting(&repo)
+            .args([
+                "--actor",
+                "Lead Operator",
+                "comment",
+                &declared_change,
+                "--body",
+                "actor only without model",
+            ])
+            .output()
+            .unwrap();
+        assert!(actor_only.status.success(), "{actor_only:?}");
+        let actor_only_stderr = String::from_utf8_lossy(&actor_only.stderr);
+        assert!(
+            actor_only_stderr.contains("warning: model attribution withheld:")
+                && actor_only_stderr.contains("agent amirror1, role delegated-agents:run"),
+            "{actor_only_stderr}"
+        );
+        let comment_event = latest_change_event(&repo, &declared_change, "comment-added");
+        assert_eq!(comment_event["actor"], "Lead Operator", "{comment_event}");
+        assert!(comment_event.get("model").is_none(), "{comment_event}");
+        assert!(
+            comment_event.get("model_source").is_none(),
+            "{comment_event}"
+        );
+
+        // F3: arc rescue --take under ambiguous session withholds model and warns, while
+        //     --model records strictly as flag without observation.
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "stale-worker")
+            .env("ARC_HARNESS", "dead-harness")
+            .env("ARC_SESSION", "dead-session")
+            .args(["claim", &declared_change, "--stage-budget", "launch=1s"])
+            .assert()
+            .success();
+        age_event(&repo, &declared_change, "claim-set", 5);
+        let rescue_take = acting(&repo)
+            .args(["rescue", &declared_change, "--take"])
+            .output()
+            .unwrap();
+        assert!(rescue_take.status.success(), "{rescue_take:?}");
+        let take_stderr = String::from_utf8_lossy(&rescue_take.stderr);
+        assert_eq!(
+            take_stderr
+                .matches("warning: model attribution withheld:")
+                .count(),
+            1,
+            "rescue --take writes both claim-set and auto-log but warns once:\n{take_stderr}"
+        );
+        let take_event = latest_change_event(&repo, &declared_change, "claim-set");
+        assert!(take_event.get("model").is_none(), "{take_event}");
+        assert!(
+            take_event.get("model_observation").is_none(),
+            "{take_event}"
+        );
+
+        // Child recordings stay byte-identical throughout.
+        assert_eq!(fs::read(&child_path).unwrap(), child_before);
+        assert_eq!(fs::read(&meta_path).unwrap(), meta_before);
+    }
+
+    // G. Unreadable lineage (unreadable subagents directory & corrupt child metadata):
+    //    env, rescue --transcript, ledger write, and journal write stay unresolved/ambiguous.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repo::new();
+        let parent_path = recording(
+            &repo,
+            &[
+                prompt("u1", "2026-10-14T01:00:00Z"),
+                assistant("a1", "2026-10-14T01:00:01Z", "high"),
+            ],
+        );
+        let (child_path, meta_path) = write_subagent_files(
+            &repo,
+            "abadmeta",
+            &[json!({
+                "type": "assistant",
+                "sessionId": SESSION,
+                "agentId": "abadmeta",
+                "uuid": "bm-1",
+                "timestamp": "2026-10-14T01:00:05Z",
+                "message": {"role": "assistant", "model": "child-model", "stop_reason": "end_turn", "content": "done"}
+            })],
+            None,
+        );
+        fs::write(&meta_path, "{corrupt json").unwrap();
+        assert_matrix_ambiguous(
+            &repo,
+            "corrupt-child-meta",
+            "agent abadmeta",
+            "child metadata unreadable",
+            &[],
+        );
+
+        // Now make the subagents directory unreadable to test full unreadable lineage across all surfaces.
+        let subagents_dir = parent_path.with_extension("").join("subagents");
+        let uid = Command::new("id").arg("-u").output().unwrap();
+        if String::from_utf8_lossy(&uid.stdout).trim() != "0" {
+            let change_for_rescue = opened_change_id(&stdout(
+                repo.arc(&repo.root)
+                    .args(["begin", "unreadable-rescue-target"]),
+            ));
+            claim_under_claude_session(&repo, &change_for_rescue);
+
+            fs::set_permissions(&subagents_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let env_out = acting(&repo).arg("env").output().unwrap();
+            let begin_out = acting(&repo)
+                .args(["begin", "unreadable-lineage-matrix"])
+                .output()
+                .unwrap();
+            let rescue_json_out = repo
+                .arc(&repo.root)
+                .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+                .args(["rescue", &change_for_rescue, "--transcript", "--json"])
+                .output()
+                .unwrap();
+            let rescue_text_out = repo
+                .arc(&repo.root)
+                .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+                .args(["rescue", &change_for_rescue, "--transcript"])
+                .output()
+                .unwrap();
+            fs::set_permissions(&subagents_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert!(env_out.status.success(), "{env_out:?}");
+            let env_stdout = String::from_utf8_lossy(&env_out.stdout);
+            assert!(!env_stdout.contains("# model:"), "{env_stdout}");
+            assert!(
+                env_stdout.contains("cannot read the recording's subagent lineage:"),
+                "{env_stdout}"
+            );
+
+            assert!(begin_out.status.success(), "{begin_out:?}");
+            let begin_stderr = String::from_utf8_lossy(&begin_out.stderr);
+            assert!(
+                begin_stderr.contains("warning: model attribution withheld:")
+                    && begin_stderr.contains("cannot read the recording's subagent lineage:")
+                    && begin_stderr.contains("--model <model[#effort]>"),
+                "{begin_stderr}"
+            );
+            let change = opened_change_id(&String::from_utf8_lossy(&begin_out.stdout));
+            let event = latest_change_event(&repo, &change, "change-opened");
+            assert_eq!(event["session_resolution"], "unresolved", "{event}");
+            assert!(event.get("model").is_none(), "{event}");
+
+            assert!(rescue_json_out.status.success(), "{rescue_json_out:?}");
+            let rj: Value = serde_json::from_slice(&rescue_json_out.stdout).unwrap();
+            let diag = rj["transcript"]["lineage_diagnostic"]
+                .as_str()
+                .expect("unreadable lineage must appear in rescue JSON");
+            assert!(
+                diag.contains("cannot read the recording's subagent lineage:"),
+                "{diag}"
+            );
+            let rt = String::from_utf8_lossy(&rescue_text_out.stdout);
+            assert!(
+                rt.contains("- Subagents: cannot read the recording's subagent lineage:"),
+                "{rt}"
+            );
+        }
+        assert!(child_path.is_file());
+    }
+}

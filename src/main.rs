@@ -2864,12 +2864,22 @@ enum Cmd {
     /// call, so those answer in preference to the recording while
     /// `PI_SESSION_ID` is the acting session, and a Claude subagent shares
     /// its parent's session id. An unfinished child recording leaves the
-    /// invoking shell's owner ambiguous even if the parent's recording is newer,
-    /// so no model is named, and no other model stands in for it; the reason
-    /// names each unfinished child by the agent id and role its store records,
-    /// three at most and then a count. Claude Code exposes no evidence that
-    /// distinguishes a subagent's tool shell from its parent's. Completed
-    /// children permit the parent's recorded model. For a corroborated Claude recording without a
+    /// invoking shell's owner ambiguous even if the parent's recording is newer
+    /// or `ARC_ROLE=lead` is set, so no model is named, and no other model
+    /// stands in for it; the reason names each blocking child by the agent id
+    /// and role its store records (three at most and then a count), names which
+    /// stop evidence is missing (no completion timestamp, truncated parent
+    /// notification history, legacy `delegated-agents:run` mirror without
+    /// completion metadata/timestamp, or unreadable child metadata), and gives
+    /// the explicit declaration route (`--model` or `ARC_MODEL` and `--actor`,
+    /// recorded strictly as declared rather than observed). Claude Code exposes
+    /// no evidence that distinguishes a subagent's tool shell from its parent's.
+    /// Parent attribution is permitted only when every resolved child carries
+    /// an authoritative stop event bound to the exact parent and child (a
+    /// parent result, a matching task notification including killed tasks, or
+    /// finished metadata with a usable timestamped ending). Writes emit this
+    /// diagnostic once on stderr when model attribution is withheld. For a
+    /// corroborated Claude recording without a
     /// model selection, `arc env` and write-time model resolution re-read every
     /// 50 ms for up to 1 second to allow the model-bearing record to reach disk.
     /// Other store answers return immediately. A missing recording and a
@@ -2985,7 +2995,10 @@ enum Cmd {
         json: bool,
         /// Include an exact claimed session's sensitive transcript, or a
         /// cause and reason (one bounded line) when its recording cannot be
-        /// read; file reads take the newest 4 MiB
+        /// read; file reads take the newest 4 MiB. For Claude sessions with
+        /// unfinished children lacking stop evidence or unreadable lineage,
+        /// reports the diagnostic under `Subagents:` and
+        /// `transcript.lineage_diagnostic`
         #[arg(long)]
         transcript: bool,
         /// Maximum operator turns to include from the operator projection
@@ -7453,6 +7466,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         _ => (None, None),
     };
     let invoker_attribution = std::sync::Arc::new(std::sync::OnceLock::new());
+    let subagent_diagnostic = std::sync::Arc::new(std::sync::OnceLock::new());
     // `arc env` detects for itself. Startup uses only supplied identity so
     // an automatic read never opens recordings or prints detection errors.
     // Other commands report configuration failures and leave detection off.
@@ -7490,6 +7504,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     // the invocation records. A declared session that differs
                     // gets its own store answer at the first write.
                     if session.as_deref() == Some(detected_session.id.as_str()) {
+                        let _ = subagent_diagnostic.set(detected.subagent_diagnostic.clone());
                         let _ = invoker_attribution.set(context::model_attribution(
                             model.as_deref(),
                             model_source,
@@ -7524,6 +7539,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         model,
         model_source,
         invoker_attribution,
+        subagent_diagnostic,
+        subagent_warning_announced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         model_attribution: Default::default(),
         // An empty --on-behalf-of is the same as absent: today's behavior.
         on_behalf_of: cli.on_behalf_of.filter(|value| !value.trim().is_empty()),

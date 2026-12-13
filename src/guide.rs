@@ -181,12 +181,22 @@ SAY WHO YOU ARE (before the first write)
   live recording file, model, and reasoning level for each tool call, so those
   answer while `PI_SESSION_ID` is the acting session, and a Claude subagent
   shares its parent's session id. An unfinished child recording leaves the
-  invoking shell's owner ambiguous even if the parent's recording is newer,
-  so no model is named, and no other model stands in for it; the reason names
-  each unfinished child by the agent id and role its store records, three at
-  most and then a count. Claude Code exposes no evidence that distinguishes a
-  subagent's tool shell from its parent's. Completed children permit the
-  parent's recorded model. For a corroborated Claude recording without a
+  invoking shell's owner ambiguous even if the parent's recording is newer or
+  `ARC_ROLE=lead` is set, so no model is named, and no other model stands in
+  for it; the reason names each blocking child by the agent id and role its
+  store records (three at most and then a count), names which stop evidence is
+  missing (no completion timestamp, truncated parent notification history,
+  legacy `delegated-agents:run` mirror without completion metadata/timestamp,
+  or unreadable child metadata), and gives the explicit declaration route
+  (`--model` or `ARC_MODEL` and `--actor`, recorded strictly as declared rather
+  than observed). Claude Code exposes no evidence that distinguishes a
+  subagent's tool shell from its parent's. Parent attribution is permitted only
+  when every resolved child carries an authoritative stop event bound to the
+  exact parent and child (a parent result, a matching task notification
+  including killed tasks, or finished metadata with a usable timestamped
+  ending). Writes emit this diagnostic once on stderr when model attribution is
+  withheld, and `arc rescue --transcript` reports it under `Subagents:` and
+  `transcript.lineage_diagnostic`. For a corroborated Claude recording without a
   model selection, `arc env` and write-time model resolution re-read every
   50 ms for up to 1 second to allow the model-bearing record to reach disk.
   Other store answers return immediately. A missing recording and a

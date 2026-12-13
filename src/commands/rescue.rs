@@ -58,6 +58,11 @@ struct RescueTranscript {
     /// The reader's diagnostic when lookup or reading could not finish.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// Why a Claude session's subagent lineage withholds unambiguous parent
+    /// attribution, when present (unfinished children missing stop evidence or
+    /// unreadable subagent lineage).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lineage_diagnostic: Option<String>,
     /// The human rendering's lines, composed where the readers are known.
     #[serde(skip)]
     lines: Vec<String>,
@@ -191,6 +196,7 @@ fn read_transcript(owner: Option<&ClaimIdentity>, tail: usize) -> Result<RescueT
             bound: None,
             cause: Some(TranscriptCause::UnknownIdentity),
             reason: None,
+            lineage_diagnostic: None,
             lines: vec![
                 "Source: none (the claim names no session a reader can read)".to_string(),
                 TranscriptCause::UnknownIdentity.line(),
@@ -217,9 +223,9 @@ fn read_transcript(owner: Option<&ClaimIdentity>, tail: usize) -> Result<RescueT
                 coverage,
             ),
         };
-    let (turns, bound, path) = match read {
-        Some(read) => (read.turns, read.bound, read.path),
-        None => (Vec::new(), None, None),
+    let (turns, bound, path, lineage_diagnostic) = match read {
+        Some(read) => (read.turns, read.bound, read.path, read.lineage_diagnostic),
+        None => (Vec::new(), None, None, None),
     };
     let withheld = bound.as_ref().is_some_and(|bound| bound.withholds_turns());
     let bound: Option<TranscriptBound> = bound.map(Into::into);
@@ -241,6 +247,9 @@ fn read_transcript(owner: Option<&ClaimIdentity>, tail: usize) -> Result<RescueT
     if let Some(bound) = &bound {
         lines.push(format!("Bound: {}", bound.line(&owner.session)));
     }
+    if let Some(diagnostic) = &lineage_diagnostic {
+        lines.push(format!("Subagents: {diagnostic}"));
+    }
     match cause {
         Some(cause) => lines.push(cause.line()),
         None => lines.push(format!("Turns: {}", turns.len())),
@@ -253,6 +262,7 @@ fn read_transcript(owner: Option<&ClaimIdentity>, tail: usize) -> Result<RescueT
         bound,
         cause,
         reason,
+        lineage_diagnostic,
         lines,
     })
 }

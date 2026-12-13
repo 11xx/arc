@@ -332,6 +332,11 @@ pub struct Ctx {
     /// Detection can supply the recorder's store answer before the represented
     /// subject is resolved. Only the recorder's session verdict travels with it.
     pub invoker_attribution: std::sync::Arc<std::sync::OnceLock<ModelAttribution>>,
+    /// Subagent lineage diagnostic from the invoker's session store when parent
+    /// model attribution was withheld, announced once on stderr by a write.
+    pub subagent_diagnostic: std::sync::Arc<std::sync::OnceLock<Option<String>>>,
+    /// Set once the withheld-model subagent warning has been printed on stderr.
+    pub subagent_warning_announced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Attribution shared by every event and checkout view of this invocation.
     pub model_attribution: std::sync::Arc<std::sync::OnceLock<ModelAttribution>>,
     /// Subject a lead runs delegated ceremony for (`--on-behalf-of`). The
@@ -502,14 +507,22 @@ impl Ctx {
 
     pub(crate) fn resolve_model(&self) -> ModelAttribution {
         let invoker = self.invoker_attribution.get_or_init(|| {
-            crate::context::resolve_model(
+            let (attribution, diagnostic) = crate::context::resolve_model_with_subagent_diagnostic(
                 self.model.as_deref(),
                 self.model_source,
                 self.harness.as_deref(),
                 self.session.as_deref(),
-            )
+            );
+            let _ = self.subagent_diagnostic.set(diagnostic);
+            attribution
         });
         let Some(subject) = self.on_behalf_of.as_deref().and_then(ModelSubject::parse) else {
+            if !self.reads_only && self.model.is_none() {
+                if let Some(diagnostic) = self.subagent_diagnostic.get().and_then(Option::as_deref)
+                {
+                    self.announce_subagent_diagnostic(diagnostic);
+                }
+            }
             return invoker.clone();
         };
         self.model_attribution
@@ -521,17 +534,33 @@ impl Ctx {
                 } else {
                     subject.model
                 };
-                ModelAttribution {
-                    session_verdict: invoker.session_verdict.clone(),
-                    ..crate::context::resolve_model(
+                let (attribution, diagnostic) =
+                    crate::context::resolve_model_with_subagent_diagnostic(
                         declared,
                         declared.map(|_| ModelSource::Flag),
                         Some(subject.harness),
                         subject.session,
-                    )
+                    );
+                if !self.reads_only && declared.is_none() {
+                    if let Some(diagnostic) = diagnostic.as_deref() {
+                        self.announce_subagent_diagnostic(diagnostic);
+                    }
+                }
+                ModelAttribution {
+                    session_verdict: invoker.session_verdict.clone(),
+                    ..attribution
                 }
             })
             .clone()
+    }
+
+    fn announce_subagent_diagnostic(&self, diagnostic: &str) {
+        if !self
+            .subagent_warning_announced
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            eprintln!("warning: model attribution withheld: {diagnostic}");
+        }
     }
 
     /// Refuse an identity no write may record: a placeholder harness,
@@ -627,6 +656,8 @@ impl Ctx {
             model: self.model.clone(),
             model_source: self.model_source,
             invoker_attribution: self.invoker_attribution.clone(),
+            subagent_diagnostic: self.subagent_diagnostic.clone(),
+            subagent_warning_announced: self.subagent_warning_announced.clone(),
             model_attribution: Default::default(),
             on_behalf_of: Some(subject),
             for_partner_repo: self.for_partner_repo,
@@ -658,6 +689,8 @@ impl Ctx {
             model: self.model.clone(),
             model_source: self.model_source,
             invoker_attribution: self.invoker_attribution.clone(),
+            subagent_diagnostic: self.subagent_diagnostic.clone(),
+            subagent_warning_announced: self.subagent_warning_announced.clone(),
             model_attribution: self.model_attribution.clone(),
             on_behalf_of: self.on_behalf_of.clone(),
             for_partner_repo: self.for_partner_repo,

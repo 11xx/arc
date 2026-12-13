@@ -58,6 +58,9 @@ pub struct SessionRead {
     pub bound: Option<ReadBound>,
     /// Where the recording lives, when its store is a file.
     pub path: Option<PathBuf>,
+    /// Why a Claude session's subagent lineage withholds unambiguous parent
+    /// attribution, when present.
+    pub lineage_diagnostic: Option<String>,
 }
 
 /// How the store answered for one session.
@@ -454,7 +457,17 @@ fn read_session_with_backends(
         .filter(|location| !location.locator.is_empty())
         .map(|location| PathBuf::from(&location.locator))
         .filter(|path| path.is_file());
-    SessionAnswer::Read(SessionRead { turns, bound, path })
+    let lineage_diagnostic = if harness == "claude" {
+        claude_lineage_diagnostic(backend.as_ref(), &resolved.session)
+    } else {
+        None
+    };
+    SessionAnswer::Read(SessionRead {
+        turns,
+        bound,
+        path,
+        lineage_diagnostic,
+    })
 }
 
 /// Find an already-recorded visible judgment of this exact receipt item.
@@ -1685,21 +1698,60 @@ const CHILDREN_NAMED: usize = 3;
 /// The most characters of one child's id or role a reason keeps.
 const CHILD_FIELD_LIMIT: usize = 64;
 
+/// Why a resolved subagent recording lacks authoritative stop evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingStopEvidence {
+    /// A legacy `delegated-agents:run` mirror with no recorded finished
+    /// metadata or timestamped completion.
+    LegacyMirror,
+    /// The child's metadata file was unreadable, so finished metadata or call
+    /// binding could not be established.
+    UnreadableMetadata,
+    /// The parent recording exceeded the bounded tail read, so a completion
+    /// result or task notification may lie outside the read window.
+    TruncatedHistory,
+    /// No parent result, matching task notification, or finished metadata with
+    /// a usable timestamp was recorded.
+    NoCompletionTimestamp,
+}
+
+impl MissingStopEvidence {
+    fn description(self) -> &'static str {
+        match self {
+            MissingStopEvidence::LegacyMirror => {
+                "legacy delegated-agents:run mirror has no recorded completion metadata or timestamped ending"
+            }
+            MissingStopEvidence::UnreadableMetadata => {
+                "child metadata unreadable (cannot read finished metadata or call binding)"
+            }
+            MissingStopEvidence::TruncatedHistory => {
+                "parent notification history truncated outside the bounded read window (no stop event in tail or finished metadata with timestamp)"
+            }
+            MissingStopEvidence::NoCompletionTimestamp => {
+                "no completion timestamp (no parent result, matching task notification, or finished metadata with timestamp)"
+            }
+        }
+    }
+}
+
 /// A subagent the store holds that the session has not recorded as finished.
 /// Both fields come from the recording, so they are cleaned to one short line
 /// before anything prints them.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnfinishedChild {
     reference: String,
     role: Option<String>,
+    missing_evidence: MissingStopEvidence,
 }
 
 impl UnfinishedChild {
-    fn new(reference: &str, role: Option<&str>) -> Self {
+    fn new(reference: &str, role: Option<&str>, missing_evidence: MissingStopEvidence) -> Self {
         Self {
             reference: bounded_line(reference, CHILD_FIELD_LIMIT),
             role: role
                 .map(|role| bounded_line(role, CHILD_FIELD_LIMIT))
                 .filter(|role| !role.is_empty()),
+            missing_evidence,
         }
     }
 
@@ -1736,6 +1788,14 @@ impl ModelUnavailable {
                 if more > 0 {
                     named.push_str(&format!("; and {more} more"));
                 }
+                let mut missing = Vec::new();
+                for child in children {
+                    let description = child.missing_evidence.description();
+                    if !missing.contains(&description) {
+                        missing.push(description);
+                    }
+                }
+                let evidence = missing.join("; ");
                 let (subject, owner) = match children.len() {
                     1 => (
                         "an unfinished subagent shares".to_string(),
@@ -1747,7 +1807,7 @@ impl ModelUnavailable {
                     ),
                 };
                 format!(
-                    "{subject} this session id ({named}); the store does not identify whether this shell belongs to the session or {owner}"
+                    "{subject} this session id ({named}); missing stop evidence: {evidence}; the store does not identify whether this shell belongs to the session or {owner}; declare explicitly with --model <model[#effort]> (or ARC_MODEL) and --actor <name> (recorded as declared, not observed)"
                 )
             }
         }
@@ -2178,6 +2238,34 @@ fn model_name(harness: &str, model: &agent_tapes_core::model::Model) -> String {
     }
 }
 
+/// Whether tapes recorded an unreadable metadata note for `reference` without
+/// echoing local filesystem paths into caller diagnostics.
+fn has_unreadable_metadata_note(reference: &str, notes: &[String]) -> bool {
+    let suffix = format!("agent-{reference}.meta.json unavailable:");
+    notes.iter().any(|note| {
+        note.starts_with("Subagent metadata ")
+            && note.find(&suffix).is_some_and(|offset| {
+                offset == 0 || matches!(note.as_bytes()[offset - 1], b'/' | b'\\' | b' ')
+            })
+    })
+}
+
+fn missing_stop_evidence(
+    child: &agent_tapes_core::lineage::ChildRef,
+    notes: &[String],
+    parent_truncated: bool,
+) -> MissingStopEvidence {
+    if has_unreadable_metadata_note(&child.reference, notes) {
+        MissingStopEvidence::UnreadableMetadata
+    } else if child.role.as_deref() == Some(crate::model::MIRROR_AGENT_TYPE) {
+        MissingStopEvidence::LegacyMirror
+    } else if parent_truncated {
+        MissingStopEvidence::TruncatedHistory
+    } else {
+        MissingStopEvidence::NoCompletionTimestamp
+    }
+}
+
 /// The subagent recordings the store holds that the session has not recorded
 /// as finished. Any of them may be the process whose shell is asking, and
 /// reading its parent's model would answer for the wrong agent.
@@ -2185,13 +2273,33 @@ fn unfinished_subagents(
     backend: &dyn Backend,
     session: &agent_tapes_core::model::Session,
 ) -> anyhow::Result<Vec<UnfinishedChild>> {
-    Ok(backend
-        .lineage(session)?
+    let lineage = backend.lineage(session)?;
+    let parent_truncated = !lineage.truncation.is_empty();
+    Ok(lineage
         .children
         .iter()
         .filter(|child| child.resolved && child.completed_at.is_none())
-        .map(|child| UnfinishedChild::new(&child.reference, child.role.as_deref()))
+        .map(|child| {
+            let evidence = missing_stop_evidence(child, &lineage.notes, parent_truncated);
+            UnfinishedChild::new(&child.reference, child.role.as_deref(), evidence)
+        })
         .collect())
+}
+
+/// Diagnostic explaining why a Claude session's subagent lineage withholds
+/// unambiguous parent attribution, or `None` when every resolved child carries
+/// authoritative stop evidence.
+fn claude_lineage_diagnostic(
+    backend: &dyn Backend,
+    session: &agent_tapes_core::model::Session,
+) -> Option<String> {
+    match unfinished_subagents(backend, session) {
+        Ok(children) if children.is_empty() => None,
+        Ok(children) => Some(ModelUnavailable::SubagentActivity(children).line()),
+        Err(error) => Some(bounded_reason(&format!(
+            "cannot read the recording's subagent lineage: {error:#}"
+        ))),
+    }
 }
 
 /// The operator's view of a transcript: what they asked, plus where the
@@ -2395,18 +2503,18 @@ mod tests {
     }
 
     fn unfinished(reference: &str, role: Option<&str>) -> UnfinishedChild {
-        UnfinishedChild::new(reference, role)
+        UnfinishedChild::new(reference, role, MissingStopEvidence::NoCompletionTimestamp)
     }
 
     #[test]
     fn a_withheld_model_names_the_one_unfinished_child() {
         assert_eq!(
             ModelUnavailable::SubagentActivity(vec![unfinished("a01", Some("Explore"))]).line(),
-            "an unfinished subagent shares this session id (agent a01, role Explore); the store does not identify whether this shell belongs to the session or its subagent"
+            "an unfinished subagent shares this session id (agent a01, role Explore); missing stop evidence: no completion timestamp (no parent result, matching task notification, or finished metadata with timestamp); the store does not identify whether this shell belongs to the session or its subagent; declare explicitly with --model <model[#effort]> (or ARC_MODEL) and --actor <name> (recorded as declared, not observed)"
         );
         assert_eq!(
             ModelUnavailable::SubagentActivity(vec![unfinished("a01", None)]).line(),
-            "an unfinished subagent shares this session id (agent a01); the store does not identify whether this shell belongs to the session or its subagent"
+            "an unfinished subagent shares this session id (agent a01); missing stop evidence: no completion timestamp (no parent result, matching task notification, or finished metadata with timestamp); the store does not identify whether this shell belongs to the session or its subagent; declare explicitly with --model <model[#effort]> (or ARC_MODEL) and --actor <name> (recorded as declared, not observed)"
         );
     }
 
@@ -2418,7 +2526,7 @@ mod tests {
             .collect();
         assert_eq!(
             ModelUnavailable::SubagentActivity(children).line(),
-            "5 unfinished subagents share this session id (agent a01, role Plan; agent a02, role Plan; agent a03, role Plan; and 2 more); the store does not identify whether this shell belongs to the session or one of its subagents"
+            "5 unfinished subagents share this session id (agent a01, role Plan; agent a02, role Plan; agent a03, role Plan; and 2 more); missing stop evidence: no completion timestamp (no parent result, matching task notification, or finished metadata with timestamp); the store does not identify whether this shell belongs to the session or one of its subagents; declare explicitly with --model <model[#effort]> (or ARC_MODEL) and --actor <name> (recorded as declared, not observed)"
         );
     }
 
@@ -3446,5 +3554,466 @@ mod tests {
             valid_json,
             "save must not overwrite symlink target"
         );
+    }
+
+    fn write_claude_lines(path: &Path, rows: &[serde_json::Value]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let body: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(path, body).unwrap();
+    }
+
+    fn claude_parent_base(session: &str) -> Vec<serde_json::Value> {
+        vec![
+            json!({
+                "type": "user",
+                "sessionId": session,
+                "uuid": "parent-u1",
+                "timestamp": "2026-10-14T01:00:00Z",
+                "message": {"role": "user", "content": "work"}
+            }),
+            json!({
+                "type": "assistant",
+                "sessionId": session,
+                "uuid": "parent-a1",
+                "timestamp": "2026-10-14T01:00:01Z",
+                "perTurnEffort": "high",
+                "message": {"role": "assistant", "model": "claude-parent", "content": "working"}
+            }),
+        ]
+    }
+
+    fn claude_agent_launch(
+        session: &str,
+        call_id: &str,
+        agent_id: &str,
+        role: &str,
+    ) -> [serde_json::Value; 2] {
+        [
+            json!({
+                "type": "assistant",
+                "sessionId": session,
+                "uuid": format!("{call_id}-call"),
+                "timestamp": "2026-10-14T01:00:02Z",
+                "perTurnEffort": "high",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-parent",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": call_id,
+                        "name": "Agent",
+                        "input": {"subagent_type": role, "run_in_background": true}
+                    }]
+                }
+            }),
+            json!({
+                "type": "user",
+                "sessionId": session,
+                "uuid": format!("{call_id}-launch"),
+                "timestamp": "2026-10-14T01:00:03Z",
+                "toolUseResult": {
+                    "isAsync": true,
+                    "status": "async_launched",
+                    "agentId": agent_id,
+                    "agentType": role
+                },
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "content": "Async agent launched."
+                    }]
+                }
+            }),
+        ]
+    }
+
+    fn claude_task_notification(
+        session: &str,
+        task_id: &str,
+        call_id: &str,
+        status: &str,
+        uuid: &str,
+        at: &str,
+    ) -> serde_json::Value {
+        let prompt = format!(
+            "<task-notification>\n<task-id>{task_id}</task-id>\n<tool-use-id>{call_id}</tool-use-id>\n<status>{status}</status>\n<summary>Agent stopped</summary>\n</task-notification>"
+        );
+        json!({
+            "type": "user",
+            "sessionId": session,
+            "uuid": uuid,
+            "timestamp": at,
+            "origin": {"kind": "task-notification", "producer": "session-task"},
+            "message": {"role": "user", "content": prompt}
+        })
+    }
+
+    #[test]
+    fn subagent_stop_evidence_boundary_covers_killed_truncated_mirror_and_metadata_cases() {
+        use agent_tapes_core::backend::MIN_READ_BYTES;
+
+        // 1. Matching killed notification permits parent attribution; mismatched call or parent stays ambiguous.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let project = root.path().join("projects/fixture");
+            let parent_path = project.join(format!("{SESSION}.jsonl"));
+            let child_dir = project.join(SESSION).join("subagents");
+            let child_rows = vec![
+                json!({
+                    "type": "user",
+                    "sessionId": SESSION,
+                    "agentId": "akill1",
+                    "uuid": "c-brief",
+                    "timestamp": "2026-10-14T01:00:04Z",
+                    "message": {"role": "user", "content": "Run task"}
+                }),
+                json!({
+                    "type": "assistant",
+                    "sessionId": SESSION,
+                    "agentId": "akill1",
+                    "uuid": "c-work",
+                    "timestamp": "2026-10-14T01:00:05Z",
+                    "message": {"role": "assistant", "model": "claude-child", "stop_reason": "tool_use", "content": "working"}
+                }),
+            ];
+            write_claude_lines(&child_dir.join("agent-akill1.jsonl"), &child_rows);
+            fs::write(
+                child_dir.join("agent-akill1.meta.json"),
+                json!({"agentType": "Explore", "toolUseId": "toolu_kill_1"}).to_string(),
+            )
+            .unwrap();
+
+            // Mismatched call id in killed notification: must stay ambiguous.
+            let mut parent_mismatched = claude_parent_base(SESSION);
+            parent_mismatched.extend(claude_agent_launch(
+                SESSION,
+                "toolu_kill_1",
+                "akill1",
+                "Explore",
+            ));
+            parent_mismatched.push(claude_task_notification(
+                SESSION,
+                "aother",
+                "toolu_other_child",
+                "killed",
+                "kill-wrong-child",
+                "2026-10-14T01:01:00Z",
+            ));
+            write_claude_lines(&parent_path, &parent_mismatched);
+
+            // Also place a matching tool-use-id killed notification in a DIFFERENT parent recording.
+            let other_session = "22222222-2222-3333-4444-555555555555";
+            let mut other_parent = claude_parent_base(other_session);
+            other_parent.push(claude_task_notification(
+                other_session,
+                "akill1",
+                "toolu_kill_1",
+                "killed",
+                "kill-wrong-parent",
+                "2026-10-14T01:01:01Z",
+            ));
+            write_claude_lines(
+                &project.join(format!("{other_session}.jsonl")),
+                &other_parent,
+            );
+
+            let backends: Vec<Box<dyn Backend>> =
+                vec![Box::new(ClaudeBackend::new(root.path().join("projects")))];
+            let SessionIdentity::Unnamed(ModelUnavailable::SubagentActivity(children)) =
+                session_identity_with_backends("claude", SESSION, &backends)
+            else {
+                panic!("mismatched killed notification must keep attribution ambiguous");
+            };
+            assert_eq!(children.len(), 1);
+            assert_eq!(
+                children[0].missing_evidence,
+                MissingStopEvidence::NoCompletionTimestamp
+            );
+            let SessionAnswer::Read(read) =
+                read_session_with_backends("claude", SESSION, &backends)
+            else {
+                panic!("parent transcript must still be readable");
+            };
+            let diag = read
+                .lineage_diagnostic
+                .expect("rescue read carries lineage diagnostic");
+            assert!(diag.contains("agent akill1, role Explore"), "{diag}");
+            assert!(
+                diag.contains("missing stop evidence: no completion timestamp"),
+                "{diag}"
+            );
+            assert!(diag.contains("--model <model[#effort]>"), "{diag}");
+
+            // Now record the matching killed notification in the exact parent for toolu_kill_1.
+            let mut parent_matched = claude_parent_base(SESSION);
+            parent_matched.extend(claude_agent_launch(
+                SESSION,
+                "toolu_kill_1",
+                "akill1",
+                "Explore",
+            ));
+            parent_matched.push(claude_task_notification(
+                SESSION,
+                "akill1",
+                "toolu_kill_1",
+                "killed",
+                "kill-right-child",
+                "2026-10-14T01:02:00Z",
+            ));
+            write_claude_lines(&parent_path, &parent_matched);
+            let identity = session_identity_with_backends("claude", SESSION, &backends);
+            assert!(
+                matches!(identity, SessionIdentity::Named { ref model, .. } if model == "claude-parent#high"),
+                "matching killed notification must permit parent attribution"
+            );
+            let SessionAnswer::Read(read) =
+                read_session_with_backends("claude", SESSION, &backends)
+            else {
+                panic!("parent transcript must be readable");
+            };
+            assert!(
+                read.lineage_diagnostic.is_none(),
+                "{:?}",
+                read.lineage_diagnostic
+            );
+        }
+
+        // 2. Truncated notification history outside the bounded read window stays ambiguous and names truncation.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let project = root.path().join("projects/fixture");
+            let parent_path = project.join(format!("{SESSION}.jsonl"));
+            let child_dir = project.join(SESSION).join("subagents");
+            write_claude_lines(
+                &child_dir.join("agent-atrunc1.jsonl"),
+                &[json!({
+                    "type": "assistant",
+                    "sessionId": SESSION,
+                    "agentId": "atrunc1",
+                    "uuid": "t-a1",
+                    "timestamp": "2026-10-14T01:00:05Z",
+                    "message": {"role": "assistant", "model": "claude-child", "stop_reason": "tool_use", "content": "done"}
+                })],
+            );
+            fs::write(
+                child_dir.join("agent-atrunc1.meta.json"),
+                json!({"agentType": "Explore", "toolUseId": "toolu_trunc_1"}).to_string(),
+            )
+            .unwrap();
+
+            let mut parent = claude_parent_base(SESSION);
+            parent.extend(claude_agent_launch(
+                SESSION,
+                "toolu_trunc_1",
+                "atrunc1",
+                "Explore",
+            ));
+            parent.push(claude_task_notification(
+                SESSION,
+                "atrunc1",
+                "toolu_trunc_1",
+                "completed",
+                "trunc-notice",
+                "2026-10-14T01:01:00Z",
+            ));
+            // Push notification outside the bounded tail while keeping a newer parent model in the tail.
+            let pad = "p".repeat(1024);
+            for i in 0..(2 * MIN_READ_BYTES as usize / 1024) {
+                parent.push(json!({
+                    "type": "progress",
+                    "sessionId": SESSION,
+                    "uuid": format!("pad-{i}"),
+                    "timestamp": "2026-10-14T01:02:00Z",
+                    "padding": pad
+                }));
+            }
+            parent.push(json!({
+                "type": "assistant",
+                "sessionId": SESSION,
+                "uuid": "parent-tail-a2",
+                "timestamp": "2026-10-14T01:03:00Z",
+                "perTurnEffort": "high",
+                "message": {"role": "assistant", "model": "claude-parent", "content": "later work"}
+            }));
+            write_claude_lines(&parent_path, &parent);
+
+            let backends: Vec<Box<dyn Backend>> = vec![Box::new(
+                ClaudeBackend::new(root.path().join("projects")).with_read_bytes(MIN_READ_BYTES),
+            )];
+            let SessionIdentity::Unnamed(reason @ ModelUnavailable::SubagentActivity(_)) =
+                session_identity_with_backends("claude", SESSION, &backends)
+            else {
+                panic!("out-of-tail notification must keep attribution ambiguous");
+            };
+            let line = reason.line();
+            assert!(line.contains("agent atrunc1, role Explore"), "{line}");
+            assert!(
+                line.contains(
+                    "parent notification history truncated outside the bounded read window"
+                ),
+                "{line}"
+            );
+            assert!(
+                line.contains("recorded as declared, not observed"),
+                "{line}"
+            );
+        }
+
+        // 3. Legacy delegated-agents:run mirror (B105):
+        //    - Attachment-ending with finished:true + usable timestamp permits parent attribution.
+        //    - Attachment-ending with finished:true but NO timestamp stays ambiguous.
+        //    - Expired attachment-ending without finished metadata stays ambiguous and names legacy mirror.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let project = root.path().join("projects/fixture");
+            let parent_path = project.join(format!("{SESSION}.jsonl"));
+            let child_dir = project.join(SESSION).join("subagents");
+            write_claude_lines(&parent_path, &claude_parent_base(SESSION));
+
+            let brief = json!({
+                "type": "user",
+                "sessionId": SESSION,
+                "agentId": "amirror1",
+                "uuid": "m-brief",
+                "timestamp": "2026-10-14T01:00:05Z",
+                "isSidechain": true,
+                "message": {"role": "user", "content": "Mirror delegated run"}
+            });
+            let attachment_with_ts = json!({
+                "type": "attachment",
+                "sessionId": SESSION,
+                "agentId": "amirror1",
+                "uuid": "m-att-1",
+                "timestamp": "2026-10-14T01:05:00Z",
+                "isSidechain": true,
+                "attachment": {"type": "delegated_run_status", "status": "completed"}
+            });
+            let attachment_no_ts = json!({
+                "type": "attachment",
+                "sessionId": SESSION,
+                "agentId": "amirror1",
+                "uuid": "m-att-2",
+                "isSidechain": true,
+                "attachment": {"type": "delegated_run_status", "status": "completed"}
+            });
+            let backends: Vec<Box<dyn Backend>> =
+                vec![Box::new(ClaudeBackend::new(root.path().join("projects")))];
+
+            // 3a. Attachment-ending with finished:true + usable timestamp -> permits parent attribution.
+            write_claude_lines(
+                &child_dir.join("agent-amirror1.jsonl"),
+                &[brief.clone(), attachment_with_ts.clone()],
+            );
+            fs::write(
+                child_dir.join("agent-amirror1.meta.json"),
+                json!({
+                    "agentType": crate::model::MIRROR_AGENT_TYPE,
+                    "pluginSteered": true,
+                    "requestNonInteractive": true,
+                    "finished": true
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(matches!(
+                session_identity_with_backends("claude", SESSION, &backends),
+                SessionIdentity::Named { ref model, .. } if model == "claude-parent#high"
+            ));
+
+            // 3b. Attachment-ending with finished:true but missing timestamp -> stays ambiguous.
+            write_claude_lines(
+                &child_dir.join("agent-amirror1.jsonl"),
+                &[brief.clone(), attachment_no_ts],
+            );
+            let SessionIdentity::Unnamed(reason @ ModelUnavailable::SubagentActivity(_)) =
+                session_identity_with_backends("claude", SESSION, &backends)
+            else {
+                panic!("finished mirror without timestamp must stay ambiguous");
+            };
+            let line = reason.line();
+            assert!(
+                line.contains("agent amirror1, role delegated-agents:run"),
+                "{line}"
+            );
+            assert!(
+                line.contains("legacy delegated-agents:run mirror has no recorded completion metadata or timestamped ending"),
+                "{line}"
+            );
+
+            // 3c. Expired attachment-ending without finished metadata -> stays ambiguous.
+            write_claude_lines(
+                &child_dir.join("agent-amirror1.jsonl"),
+                &[brief, attachment_with_ts],
+            );
+            fs::write(
+                child_dir.join("agent-amirror1.meta.json"),
+                json!({
+                    "agentType": crate::model::MIRROR_AGENT_TYPE,
+                    "pluginSteered": true,
+                    "requestNonInteractive": true
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let SessionIdentity::Unnamed(reason @ ModelUnavailable::SubagentActivity(_)) =
+                session_identity_with_backends("claude", SESSION, &backends)
+            else {
+                panic!("legacy mirror without finished metadata must stay ambiguous");
+            };
+            let line = reason.line();
+            assert!(
+                line.contains("agent amirror1, role delegated-agents:run"),
+                "{line}"
+            );
+            assert!(
+                line.contains("legacy delegated-agents:run mirror has no recorded completion metadata or timestamped ending"),
+                "{line}"
+            );
+            assert!(line.contains("--model <model[#effort]>"), "{line}");
+        }
+
+        // 4. Unreadable child metadata file names UnreadableMetadata without leaking local paths.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let project = root.path().join("projects/fixture");
+            let parent_path = project.join(format!("{SESSION}.jsonl"));
+            let child_dir = project.join(SESSION).join("subagents");
+            write_claude_lines(&parent_path, &claude_parent_base(SESSION));
+            write_claude_lines(
+                &child_dir.join("agent-abadmeta.jsonl"),
+                &[json!({
+                    "type": "assistant",
+                    "sessionId": SESSION,
+                    "agentId": "abadmeta",
+                    "uuid": "bm-1",
+                    "timestamp": "2026-10-14T01:00:05Z",
+                    "message": {"role": "assistant", "model": "claude-child", "stop_reason": "end_turn", "content": "done"}
+                })],
+            );
+            fs::write(
+                child_dir.join("agent-abadmeta.meta.json"),
+                "{not valid json",
+            )
+            .unwrap();
+
+            let backends: Vec<Box<dyn Backend>> =
+                vec![Box::new(ClaudeBackend::new(root.path().join("projects")))];
+            let SessionIdentity::Unnamed(reason @ ModelUnavailable::SubagentActivity(_)) =
+                session_identity_with_backends("claude", SESSION, &backends)
+            else {
+                panic!("corrupt child metadata must stay ambiguous");
+            };
+            let line = reason.line();
+            assert!(line.contains("agent abadmeta"), "{line}");
+            assert!(line.contains("child metadata unreadable"), "{line}");
+            assert!(
+                !line.contains(root.path().to_str().unwrap()),
+                "diagnostic must not leak local store paths: {line}"
+            );
+        }
     }
 }

@@ -285,6 +285,9 @@ pub struct DetectedIdentity {
     /// Why no model is named, where the store answered without one. `None`
     /// beside an absent model means the model was never asked for.
     pub model_unavailable: Option<String>,
+    /// Subagent lineage diagnostic when unfinished children or unreadable
+    /// subagent lineage withheld parent attribution.
+    pub subagent_diagnostic: Option<String>,
     /// Structured store coverage reported by tapes during session lookup.
     pub lookup_coverage: Vec<agent_tapes_core::LookupCoverage>,
 }
@@ -408,6 +411,7 @@ fn opencode_witness() -> Detection {
             model: None,
             model_observation: None,
             model_unavailable: None,
+            subagent_diagnostic: None,
             lookup_coverage: Vec::new(),
         }));
     }
@@ -418,39 +422,63 @@ fn opencode_witness() -> Detection {
 /// that is a placeholder or a session id names no model, so it is reported
 /// unavailable with the value it names, and no observation carries it.
 fn resolved(harness: &str, session: &str) -> DetectedIdentity {
-    let (verdict, mut model, mut model_observation, mut model_unavailable, lookup_coverage) =
-        match session_store::session_identity(harness, session) {
-            session_store::SessionIdentity::Named { model, observation } => (
+    let (
+        verdict,
+        mut model,
+        mut model_observation,
+        mut model_unavailable,
+        subagent_diagnostic,
+        lookup_coverage,
+    ) = match session_store::session_identity(harness, session) {
+        session_store::SessionIdentity::Named { model, observation } => (
+            SessionVerdict::Corroborated,
+            Some(model),
+            observation,
+            None,
+            None,
+            Vec::new(),
+        ),
+        session_store::SessionIdentity::Unnamed(reason) => {
+            let line = reason.line();
+            let subagent = matches!(reason, session_store::ModelUnavailable::SubagentActivity(_))
+                .then(|| line.clone());
+            (
                 SessionVerdict::Corroborated,
-                Some(model),
-                observation,
                 None,
+                None,
+                Some(line),
+                subagent,
                 Vec::new(),
-            ),
-            session_store::SessionIdentity::Unnamed(reason) => (
-                SessionVerdict::Corroborated,
-                None,
-                None,
-                Some(reason.line()),
-                Vec::new(),
-            ),
-            session_store::SessionIdentity::NoRecording { reason, coverage } => (
-                SessionVerdict::Uncorroborated(reason.clone()),
-                None,
-                None,
-                Some(reason),
-                coverage,
-            ),
-            session_store::SessionIdentity::Unresolved { reason, coverage } => (
+            )
+        }
+        session_store::SessionIdentity::NoRecording { reason, coverage } => (
+            SessionVerdict::Uncorroborated(reason.clone()),
+            None,
+            None,
+            Some(reason),
+            None,
+            coverage,
+        ),
+        session_store::SessionIdentity::Unresolved { reason, coverage } => {
+            let subagent = reason
+                .starts_with("cannot read the recording's subagent lineage:")
+                .then(|| {
+                    format!(
+                        "{reason}; declare explicitly with --model <model[#effort]> (or ARC_MODEL) and --actor <name> (recorded as declared, not observed)"
+                    )
+                });
+            (
                 SessionVerdict::Unresolved(reason.clone()),
                 None,
                 None,
                 Some(format!(
                     "the session store could not resolve or read this id: {reason}"
                 )),
+                subagent,
                 coverage,
-            ),
-        };
+            )
+        }
+    };
     if let Some(recorded) = model.take() {
         match crate::coordinate::model_defect(&recorded, Some(session)) {
             None => model = Some(recorded),
@@ -491,22 +519,27 @@ fn resolved(harness: &str, session: &str) -> DetectedIdentity {
         model,
         model_observation,
         model_unavailable,
+        subagent_diagnostic,
         lookup_coverage,
     }
 }
 
-/// Resolve one write's declaration and compare it with the acting store.
-pub fn resolve_model(
+/// Resolve one write's declaration and compare it with the acting store,
+/// returning any subagent lineage diagnostic that withheld parent attribution.
+pub fn resolve_model_with_subagent_diagnostic(
     declared: Option<&str>,
     source: Option<ModelSource>,
     harness: Option<&str>,
     session: Option<&str>,
-) -> ModelAttribution {
-    let detected = match (harness, session) {
+) -> (ModelAttribution, Option<String>) {
+    let mut detected = match (harness, session) {
         (Some(harness), Some(session)) => Some(resolved(harness, session)),
         _ => None,
     };
-    model_attribution(declared, source, detected)
+    let diagnostic = detected
+        .as_mut()
+        .and_then(|identity| identity.subagent_diagnostic.take());
+    (model_attribution(declared, source, detected), diagnostic)
 }
 
 /// Attach one observed identity to a declaration without reading the store.
