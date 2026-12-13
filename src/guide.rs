@@ -387,7 +387,8 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     subject never falls through to inference. Otherwise one open change
     must match both branch and canonical checkout with no competing match.
     Recorded ownership tokens and slot leases must agree. A chooser lists
-    local IDs to pass back explicitly. Recency and role never select work.
+    local IDs, newest ledger activity first, to pass back explicitly. Recency
+    and role never select work.
 
     Both forms fit 8192 UTF-8 bytes including the newline. A successful read
     can return no selection or incomplete evidence. Check selection, gaps,
@@ -427,7 +428,9 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     item ID. These selectors exclude each other, CHANGE, --change and
     --subject-only. They never select a linked change for you. For safe_read
     artifact, use `arc journal show FILE`. For an item use `arc progress <series>`.
-    A project without a selection offers exits for local inspection.
+    A project without a selection offers exits for local inspection, including
+    active series and open workbench pointers from recorded local journal
+    events without walking workbench directories.
 
     Full startup joins only recorded links. Opening, brief and snapshot
     pointers retain the original source even after consumption or archive.

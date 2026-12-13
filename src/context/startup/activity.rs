@@ -13,14 +13,248 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-pub(super) fn exits(view: &mut View, states: &States) {
+const MAX_IDENTIFIER_BYTES: usize = 96;
+
+fn valid_slug(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_IDENTIFIER_BYTES {
+        return false;
+    }
+    let mut prev_hyphen = true;
+    for b in value.bytes() {
+        if b == b'-' {
+            if prev_hyphen {
+                return false;
+            }
+            prev_hyphen = true;
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            prev_hyphen = false;
+        } else {
+            return false;
+        }
+    }
+    !prev_hyphen
+}
+
+fn valid_series_file(file: &str) -> Option<&str> {
+    if file.len() > MAX_IDENTIFIER_BYTES
+        || series::bare_artifact_kind(file).as_deref() != Some(series::KIND)
+    {
+        return None;
+    }
+    let (ts, topic, kind) = journal::parse_artifact_name(file)?;
+    let valid_ts = !ts.is_empty()
+        && ts.len() <= 24
+        && ts
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'T' | b'Z'));
+    (kind == series::KIND && valid_ts && valid_slug(&topic)).then_some(file)
+}
+
+fn active_series_rows(local: &Local, states: &States) -> (usize, Vec<Value>) {
+    let active = series::active_in(&local.events);
+    let total_active = active.len();
+    let mut last_activity: BTreeMap<&str, (Option<DateTime<Utc>>, usize)> = BTreeMap::new();
+    for (idx, event) in local.events.iter().enumerate() {
+        if !event.known() {
+            continue;
+        }
+        if let Some(file) = event.file.as_deref() {
+            let ts = event.timestamp();
+            last_activity
+                .entry(file)
+                .and_modify(|(best_ts, best_idx)| {
+                    *best_ts = (*best_ts).max(ts);
+                    *best_idx = idx;
+                })
+                .or_insert((ts, idx));
+        }
+    }
+    let mut entries: Vec<_> = active
+        .iter()
+        .map(|plan| {
+            let mut total = 0usize;
+            let mut open = 0usize;
+            for item in &plan.items {
+                if !item.stands() {
+                    continue;
+                }
+                total += 1;
+                let done = if let Some(id) = local_change(item) {
+                    states
+                        .get(id)
+                        .and_then(|s| s.closure.as_ref())
+                        .is_some_and(|c| c.outcome == Closure::Integrated)
+                } else {
+                    item.change.is_none() && item.state == series::ItemState::Done
+                };
+                if !done {
+                    open += 1;
+                }
+            }
+            let (ts, idx) = last_activity
+                .get(plan.file.as_str())
+                .copied()
+                .unwrap_or((None, 0));
+            (plan, open, total, ts, idx)
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        (a.1 == 0)
+            .cmp(&(b.1 == 0))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| b.4.cmp(&a.4))
+            .then_with(|| a.0.file.cmp(&b.0.file))
+    });
+    let rows = entries
+        .into_iter()
+        .map(|(plan, open, total, _, _)| {
+            valid_series_file(&plan.file).map_or(Value::Null, |file| {
+                json!({
+                    "file": file,
+                    "open": open,
+                    "total": total,
+                })
+            })
+        })
+        .collect();
+    (total_active, rows)
+}
+
+/// Replay open workbenches from recorded local journal events only, never
+/// walking workbench directories or exposing free-form purpose prose.
+fn open_workbench_rows(local: &Local) -> (usize, Vec<Value>) {
+    struct Entry {
+        name: String,
+        open: bool,
+        opened_idx: usize,
+        last_act: Option<DateTime<Utc>>,
+        last_idx: usize,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut at: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, event) in local.events.iter().enumerate() {
+        if !matches!(
+            event.event.as_str(),
+            "workbench-opened"
+                | "workbench-adopted"
+                | "workbench-linked"
+                | "workbench-closed"
+                | "workbench-archived"
+                | "workbench-unarchived"
+        ) || !event.known()
+        {
+            continue;
+        }
+        let Ok(raw) = serde_json::to_value(event) else {
+            continue;
+        };
+        let Some(name) = raw.get("workbench").and_then(Value::as_str) else {
+            continue;
+        };
+        if matches!(
+            event.event.as_str(),
+            "workbench-opened" | "workbench-adopted"
+        ) {
+            if at.contains_key(name) {
+                continue;
+            }
+            at.insert(name.to_owned(), entries.len());
+            entries.push(Entry {
+                name: name.to_owned(),
+                open: true,
+                opened_idx: idx,
+                last_act: event.timestamp(),
+                last_idx: idx,
+            });
+            continue;
+        }
+        let Some(&pos) = at.get(name) else {
+            continue;
+        };
+        let entry = &mut entries[pos];
+        if event.event == "workbench-closed" && entry.open {
+            entry.open = false;
+        }
+        entry.last_act = entry.last_act.max(event.timestamp());
+        entry.last_idx = idx;
+    }
+    let mut open: Vec<Entry> = entries.into_iter().filter(|e| e.open).collect();
+    let total_open = open.len();
+    open.sort_by(|a, b| {
+        b.last_act
+            .cmp(&a.last_act)
+            .then_with(|| b.last_idx.cmp(&a.last_idx))
+            .then_with(|| b.opened_idx.cmp(&a.opened_idx))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let rows = open
+        .into_iter()
+        .map(|entry| {
+            if valid_slug(&entry.name) {
+                Value::String(entry.name)
+            } else {
+                Value::Null
+            }
+        })
+        .collect();
+    (total_open, rows)
+}
+
+pub(super) fn exits(ctx: &Ctx, direct_dir: Option<PathBuf>, view: &mut View, states: &States) {
+    let dir = match direct_dir {
+        Some(dir) => Ok(Some(dir)),
+        None => journal::resolve_dir(&ctx.cwd).map(Some),
+    };
+    let local = match dir.and_then(|dir| dir.map_or(Ok(None), Local::read)) {
+        Ok(Some(local)) => {
+            view.journal = "local";
+            Some(local)
+        }
+        Ok(None) => {
+            view.journal = "missing";
+            None
+        }
+        Err(_) => {
+            view.journal = "inaccessible";
+            view.gap("journal-inaccessible");
+            None
+        }
+    };
+    let (active_series, open_workbenches) = match (&local, view.journal) {
+        (Some(local), _) => {
+            let (series_count, series_rows) = active_series_rows(local, states);
+            if series_count > 0 {
+                view.rows("series", series_rows.into_iter());
+            }
+            let (workbench_count, workbench_rows) = open_workbench_rows(local);
+            if workbench_count > 0 {
+                view.rows("workbenches", workbench_rows.into_iter());
+            }
+            (Some(series_count), Some(workbench_count))
+        }
+        (None, "missing") => (Some(0), Some(0)),
+        (None, _) => (None, None),
+    };
     let open = states.values().filter(|state| !state.is_closed());
     let now = Utc::now();
-    view.facts.insert("exits", json!({
-        "open_changes": open.clone().count(),
-        "active_claims": open.filter_map(|s| s.claim.as_ref()).filter(|c| crate::state::claim_timing_at(c,now).active).count(),
-        "lanes": "journal lane list", "questions": "journal questions", "artifacts": "journal open",
-    }));
+    view.facts.insert(
+        "exits",
+        json!({
+            "open_changes": open.clone().count(),
+            "active_claims": open
+                .filter_map(|s| s.claim.as_ref())
+                .filter(|c| crate::state::claim_timing_at(c, now).active)
+                .count(),
+            "active_series": active_series,
+            "open_workbenches": open_workbenches,
+            "progress": "progress",
+            "coordinate": "coordinate",
+            "workbenches": "journal workbench list",
+            "lanes": "journal lane list",
+            "questions": "journal questions",
+            "artifacts": "journal open",
+        }),
+    );
 }
 
 struct Local {

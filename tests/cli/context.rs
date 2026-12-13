@@ -3925,3 +3925,410 @@ fn startup_delta_tracks_unpinned_local_source_bytes_and_rejects_other_subjects()
     assert_eq!(damaged["selection"], "journal-inaccessible");
     assert!(damaged.get("observation").is_none());
 }
+
+#[test]
+fn startup_root_cold_start_surfaces_active_series_workbenches_and_exits_without_walking_workbenches(
+) {
+    let repo = Repo::new();
+
+    // 1. journal-only mode (outside Git, bound journal).
+    let plain = repo.home.join("plain");
+    fs::create_dir(&plain).unwrap();
+    stdout(repo.arc(&plain).args(["journal", "bind"]));
+    stdout(repo.arc(&plain).args([
+        "progress",
+        "start",
+        "plain-track",
+        "--title",
+        "CANARY series title",
+        "--item",
+        "CANARY open item",
+        "--item",
+        "CANARY done item",
+        "--item",
+        "CANARY dropped item",
+    ]));
+    stdout(
+        repo.arc(&plain)
+            .args(["progress", "done", "plain-track", "i2"]),
+    );
+    stdout(repo.arc(&plain).args([
+        "progress",
+        "drop",
+        "plain-track",
+        "i3",
+        "--reason",
+        "CANARY reason",
+    ]));
+    let wb_first_path = PathBuf::from(
+        stdout(repo.arc(&plain).args([
+            "journal",
+            "workbench",
+            "bench-first",
+            "--purpose",
+            "CANARY first purpose",
+        ]))
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    );
+    let wb_closed_path = PathBuf::from(
+        stdout(repo.arc(&plain).args([
+            "journal",
+            "workbench",
+            "bench-closed",
+            "--purpose",
+            "CANARY closed purpose",
+        ]))
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    );
+    let wb_second_path = PathBuf::from(
+        stdout(repo.arc(&plain).args([
+            "journal",
+            "workbench",
+            "bench-second",
+            "--purpose",
+            "CANARY second purpose",
+        ]))
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    );
+    let wb_first = wb_first_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let wb_closed = wb_closed_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let wb_second = wb_second_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    stdout(repo.arc(&plain).args([
+        "journal",
+        "workbench",
+        "close",
+        &wb_closed,
+        "--note",
+        "CANARY closing note",
+    ]));
+    // Remove one open workbench directory and make the other unreadable with a
+    // CANARY file inside it to prove startup reads only recorded journal events.
+    fs::remove_dir_all(&wb_first_path).unwrap();
+    fs::write(wb_second_path.join("CANARY.txt"), "private").unwrap();
+    fs::set_permissions(&wb_second_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let jo = startup(&repo, &plain, &[]);
+    fs::set_permissions(&wb_second_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(jo["selection"], "journal-only", "{jo}");
+    assert_eq!(jo["journal"], "local", "{jo}");
+    assert_eq!(jo["exits"]["active_series"], 1, "{jo}");
+    assert_eq!(jo["exits"]["open_workbenches"], 2, "{jo}");
+    assert_eq!(jo["exits"]["progress"], "progress");
+    assert_eq!(jo["exits"]["coordinate"], "coordinate");
+    assert_eq!(jo["exits"]["workbenches"], "journal workbench list");
+    assert_eq!(jo["series"].as_array().unwrap().len(), 1);
+    assert!(
+        jo["series"][0]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("-plain-track-progress.md"),
+        "{jo}"
+    );
+    assert_eq!(jo["series"][0]["open"], 1);
+    assert_eq!(jo["series"][0]["total"], 2);
+    assert_eq!(jo["workbenches"], serde_json::json!([wb_second, wb_first]));
+
+    // 2. no-ledger mode (Git repo without .git/arc).
+    assert!(!repo.root.join(".git/arc").exists());
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "done-track",
+        "--title",
+        "CANARY done title",
+        "--item",
+        "CANARY item",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "done", "done-track", "i1"]),
+    );
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "active-track",
+        "--title",
+        "CANARY active title",
+        "--item",
+        "CANARY first",
+        "--item",
+        "CANARY second",
+    ]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "done", "active-track", "i2"]),
+    );
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "retired-track",
+        "--title",
+        "CANARY retired title",
+        "--item",
+        "CANARY retired",
+    ]));
+    let (_, conclusion) = journal_artifact(&repo, "retire-done", "conclusion", "# CANARY\n");
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "retire", "retired-track", "--by", &conclusion]),
+    );
+    let repo_wb_path = PathBuf::from(
+        stdout(repo.arc(&repo.root).args([
+            "journal",
+            "workbench",
+            "repo-bench",
+            "--purpose",
+            "CANARY repo purpose",
+        ]))
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    );
+    let repo_wb = repo_wb_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    fs::set_permissions(&repo_wb_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let nl = startup(&repo, &repo.root, &[]);
+    let nl_text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    fs::set_permissions(&repo_wb_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(!repo.root.join(".git/arc").exists());
+    assert_eq!(nl["selection"], "no-ledger", "{nl}");
+    assert_eq!(nl["journal"], "local", "{nl}");
+    assert_eq!(nl["exits"]["active_series"], 2, "{nl}");
+    assert_eq!(nl["exits"]["open_workbenches"], 1, "{nl}");
+    assert_eq!(nl["exits"]["progress"], "progress");
+    assert_eq!(nl["exits"]["coordinate"], "coordinate");
+    assert_eq!(nl["exits"]["workbenches"], "journal workbench list");
+    // Series with open items ranks ahead of completed unretired series; retired series excluded.
+    let series_rows = nl["series"].as_array().unwrap();
+    assert_eq!(series_rows.len(), 2, "{nl}");
+    assert!(
+        series_rows[0]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("-active-track-progress.md"),
+        "{nl}"
+    );
+    assert_eq!(series_rows[0]["open"], 1);
+    assert_eq!(series_rows[0]["total"], 2);
+    assert!(
+        series_rows[1]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("-done-track-progress.md"),
+        "{nl}"
+    );
+    assert_eq!(series_rows[1]["open"], 0);
+    assert_eq!(series_rows[1]["total"], 1);
+    assert_eq!(nl["workbenches"], serde_json::json!([repo_wb]));
+    assert!(
+        nl_text.len() <= 8192
+            && !nl_text.contains("CANARY")
+            && nl_text.contains("series:")
+            && nl_text.contains("-active-track-progress.md")
+            && nl_text.contains("workbenches:")
+            && nl_text.contains(&repo_wb)
+            && nl_text.contains("journal workbench list")
+            && nl_text.contains("coordinate")
+            && nl_text.contains("progress"),
+        "{nl_text}"
+    );
+
+    // 3. no-match mode with a closed integrated change updates series open count.
+    let (id, work, _) = change_with_patchset(&repo, "finish-item");
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "active-track", "i1", &id]),
+    );
+    stdout(repo.arc(&work).args(["review", "--verdict", "approved"]));
+    stdout(repo.arc(&repo.root).args(["integrate", &id]));
+    let nm = startup(&repo, &repo.root, &[]);
+    assert_eq!(nm["selection"], "no-match", "{nm}");
+    assert!(nm["change_id"].is_null());
+    assert_eq!(nm["choices"], serde_json::json!([]));
+    assert_eq!(nm["exits"]["open_changes"], 0);
+    assert_eq!(nm["exits"]["active_series"], 2);
+    assert_eq!(nm["exits"]["open_workbenches"], 1);
+    let active_row = nm["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["file"]
+                .as_str()
+                .unwrap()
+                .ends_with("-active-track-progress.md")
+        })
+        .unwrap();
+    assert_eq!(active_row["open"], 0, "{nm}");
+    assert_eq!(active_row["total"], 2, "{nm}");
+
+    // 4. Corrupt journal log surfaces journal-inaccessible cleanly without leaking bytes.
+    let jdir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+    fs::write(jdir.join("events.jsonl"), "{\"CANARY\":").unwrap();
+    let broken = startup(&repo, &repo.root, &[]);
+    assert_eq!(broken["selection"], "no-match", "{broken}");
+    assert_eq!(broken["journal"], "inaccessible", "{broken}");
+    assert!(broken["gaps"].to_string().contains("journal-inaccessible"));
+    assert!(broken["exits"]["active_series"].is_null());
+    assert!(broken["exits"]["open_workbenches"].is_null());
+}
+
+#[test]
+fn startup_choose_orders_candidates_by_recent_activity_without_auto_selecting() {
+    let repo = Repo::new();
+    let alpha = begin_change(&repo, "alpha-oldest", None);
+    let middle = begin_change(&repo, "middle-change", None);
+    let zeta = begin_change(&repo, "zeta-newest", None);
+
+    age_event(&repo, &alpha, "change-opened", 300);
+    age_event(&repo, &middle, "change-opened", 200);
+    age_event(&repo, &zeta, "change-opened", 100);
+
+    let initial = startup(&repo, &repo.root, &[]);
+    assert_eq!(initial["selection"], "no-match", "{initial}");
+    assert!(initial["change_id"].is_null());
+    assert_eq!(initial["safe_read"], "choose");
+    let ids = |view: &serde_json::Value| -> Vec<String> {
+        view["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["change_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        ids(&initial),
+        vec![zeta.clone(), middle.clone(), alpha.clone()]
+    );
+
+    // Fresh ledger activity on `alpha` moves it to the top of choices without selecting it.
+    stdout(
+        repo.arc(&repo.root)
+            .args(["keep", &alpha, "--kind", "verified", "--body", "CANARY"]),
+    );
+    let updated = startup(&repo, &repo.root, &[]);
+    assert_eq!(updated["selection"], "no-match", "{updated}");
+    assert!(updated["change_id"].is_null());
+    assert_eq!(updated["safe_read"], "choose");
+    assert_eq!(
+        ids(&updated),
+        vec![alpha.clone(), zeta.clone(), middle.clone()]
+    );
+
+    // Even with a single open change, recency never auto-selects from the repo root.
+    stdout(repo.arc(&repo.root).args(["close", &zeta, "--abandoned"]));
+    stdout(repo.arc(&repo.root).args(["close", &middle, "--abandoned"]));
+    let single = startup(&repo, &repo.root, &[]);
+    assert_eq!(single["selection"], "no-match", "{single}");
+    assert!(single["change_id"].is_null());
+    assert_eq!(single["safe_read"], "choose");
+    assert_eq!(ids(&single), vec![alpha]);
+}
+
+#[test]
+fn startup_root_cold_start_enforces_wire_bound_and_omits_oversize_identifiers() {
+    let repo = Repo::new();
+    for i in 0..25 {
+        begin_change(&repo, &format!("chg-{i:02}-{}", "c".repeat(44)), None);
+    }
+    for i in 0..14 {
+        stdout(repo.arc(&repo.root).args([
+            "progress",
+            "start",
+            &format!("ser-{i:02}-{}", "s".repeat(32)),
+            "--title",
+            "CANARY series title",
+            "--item",
+            "CANARY item",
+        ]));
+    }
+    // Over-96-byte series filename must be counted in active_series but omitted from identifiers.
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        &format!("ser-over-{}", "x".repeat(80)),
+        "--title",
+        "CANARY oversize series",
+        "--item",
+        "CANARY item",
+    ]));
+    for i in 0..14 {
+        stdout(repo.arc(&repo.root).args([
+            "journal",
+            "workbench",
+            &format!("wb-{i:02}-{}", "w".repeat(32)),
+            "--purpose",
+            "CANARY workbench purpose",
+        ]));
+    }
+    // Over-96-byte workbench name must be counted in open_workbenches but omitted from identifiers.
+    stdout(repo.arc(&repo.root).args([
+        "journal",
+        "workbench",
+        &format!("wb-over-{}", "y".repeat(85)),
+        "--purpose",
+        "CANARY oversize workbench",
+    ]));
+
+    let view = startup(&repo, &repo.root, &[]);
+    assert_eq!(view["selection"], "no-match", "{view}");
+    assert_eq!(view["safe_read"], "choose");
+    assert_eq!(view["exits"]["active_series"], 15, "{view}");
+    assert_eq!(view["exits"]["open_workbenches"], 15, "{view}");
+    let shown_series = view["series"].as_array().unwrap();
+    let omitted_series = view["omitted"]["series"].as_u64().unwrap();
+    assert_eq!(shown_series.len() as u64 + omitted_series, 15, "{view}");
+    assert!(shown_series.iter().all(|row| {
+        let f = row["file"].as_str().unwrap();
+        f.len() <= 96 && !f.contains("ser-over-")
+    }));
+    let shown_wbs = view["workbenches"].as_array().unwrap();
+    let omitted_wbs = view["omitted"]["workbenches"].as_u64().unwrap();
+    assert_eq!(shown_wbs.len() as u64 + omitted_wbs, 15, "{view}");
+    assert!(shown_wbs.iter().all(|row| {
+        let name = row.as_str().unwrap();
+        name.len() <= 96 && !name.contains("wb-over-")
+    }));
+    assert!(view["omitted"]["choices"].as_u64().unwrap() >= 1, "{view}");
+
+    let text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    assert!(
+        text.len() <= 8192
+            && !text.contains("CANARY")
+            && text.contains("Omitted series:")
+            && text.contains("Omitted workbenches:"),
+        "{text}"
+    );
+}

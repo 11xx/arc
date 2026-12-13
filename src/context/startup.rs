@@ -158,6 +158,8 @@ impl View {
             "operator_corrections",
             "activity",
             "runs",
+            "series",
+            "workbenches",
             "exits",
         ] {
             if let Some(value) = self.facts.get(key) {
@@ -219,6 +221,8 @@ impl View {
                 "items",
                 "runs",
                 "operator_corrections",
+                "workbenches",
+                "series",
             ];
             // Retain a pointer in each section until every longer list
             // has been shortened. A long run history can crowd out intent.
@@ -390,19 +394,25 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         Ok(None) => {
             view.selection = "no-ledger";
             if !view.subject_only && arg.or(flag).is_none() {
-                activity::exits(view, &States::new());
+                activity::exits(ctx, None, view, &States::new());
             }
             return Ok(());
         }
         Err(e) if super::not_inside_git_repository(&e) => {
+            let mut bound = None;
             view.selection = match direct_journal(cwd) {
-                Ok(Some(_)) => "journal-only",
+                Ok(Some(dir)) => {
+                    bound = Some(dir);
+                    "journal-only"
+                }
                 Ok(None) => "unbound",
                 Err(_) => "journal-inaccessible",
             };
             view.safe_read = "journal";
-            if view.selection == "journal-only" && !view.subject_only && arg.or(flag).is_none() {
-                activity::exits(view, &States::new());
+            if let Some(dir) = bound {
+                if !view.subject_only && arg.or(flag).is_none() {
+                    activity::exits(ctx, Some(dir), view, &States::new());
+                }
             }
             return Ok(());
         }
@@ -503,11 +513,16 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         }
     };
     let Some(state) = selected else {
-        if arg.or(flag).is_none() {
-            activity::exits(view, &states);
+        if !view.subject_only && arg.or(flag).is_none() {
+            activity::exits(ctx, None, view, &states);
         }
         if !candidates.is_empty() {
             view.safe_read = "choose";
+            candidates.sort_by(|a, b| {
+                latest_activity(b)
+                    .cmp(&latest_activity(a))
+                    .then_with(|| a.change_id.cmp(&b.change_id))
+            });
         }
         for s in candidates {
             if view.choices.len() == 24 || ids::validate_id_component(&s.change_id).is_err() {
@@ -554,6 +569,69 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         view.gap("operator-corrections-unchecked");
     }
     Ok(())
+}
+
+fn latest_activity(state: &ChangeState) -> chrono::DateTime<chrono::Utc> {
+    let mut latest = state.opened_at;
+    let mut bump = |at: chrono::DateTime<chrono::Utc>| {
+        if at > latest {
+            latest = at;
+        }
+    };
+    for p in &state.patchsets {
+        bump(p.created_at);
+    }
+    for b in &state.briefs {
+        bump(b.ts);
+    }
+    if let Some(c) = &state.changelog {
+        bump(c.created_at);
+    }
+    for m in &state.messages {
+        bump(m.created_at);
+    }
+    for v in &state.verdicts {
+        bump(v.created_at);
+    }
+    for v in &state.external_verdicts {
+        bump(v.created_at);
+    }
+    for v in &state.audit_verdicts {
+        bump(v.created_at);
+    }
+    for v in &state.verifications {
+        bump(v.created_at);
+    }
+    for v in &state.post_integration_verifications {
+        bump(v.created_at);
+    }
+    for r in &state.verification_runs {
+        bump(r.created_at);
+    }
+    for k in &state.kept {
+        bump(k.created_at);
+    }
+    if let Some(claim) = &state.claim {
+        bump(claim.claimed_at);
+        bump(claim.last_activity_at);
+        if let Some(progress) = &claim.progress {
+            bump(progress.changed_at);
+        }
+    }
+    for h in state.holds.values() {
+        bump(h.created_at);
+    }
+    if let Some(c) = &state.closure {
+        bump(c.created_at);
+    }
+    for e in state
+        .provisional_integrations
+        .iter()
+        .chain(&state.provisional_resolutions)
+    {
+        bump(e.created_at);
+    }
+    latest
 }
 
 /// Pool::existing takes a creating lock. Read just this checkout's pool
