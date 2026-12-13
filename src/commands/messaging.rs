@@ -571,12 +571,12 @@ pub(crate) fn collect_review_queue(
 
 fn open_review_passes(store: &crate::store::Store) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut passes = BTreeMap::<String, PassMembers>::new();
-    for event in store.load_repository_events()? {
-        match event.payload {
+    for event in store.orientation_repository_events()?.iter() {
+        match &event.payload {
             Payload::ReviewPassOpened {
                 pass_id, members, ..
             } => {
-                crate::ids::validate_id_component(&pass_id).with_context(|| {
+                crate::ids::validate_id_component(pass_id).with_context(|| {
                     format!(
                         "review pass event {} has an invalid pass id",
                         event.event_id
@@ -587,7 +587,7 @@ fn open_review_passes(store: &crate::store::Store) -> Result<BTreeMap<String, BT
                 }
                 let mut unique = BTreeSet::new();
                 for member in members {
-                    validate_pass_member(&member).with_context(|| {
+                    validate_pass_member(member).with_context(|| {
                         format!("review pass {pass_id} has invalid member {member:?}")
                     })?;
                     if !unique.insert(member.clone()) {
@@ -609,7 +609,7 @@ fn open_review_passes(store: &crate::store::Store) -> Result<BTreeMap<String, BT
             }
             Payload::ReviewPassCompleted { pass_id, .. }
             | Payload::ReviewPassAbandoned { pass_id, .. } => {
-                let pass = passes.get_mut(&pass_id).with_context(|| {
+                let pass = passes.get_mut(pass_id).with_context(|| {
                     format!("review pass ending event references unknown pass {pass_id:?}")
                 })?;
                 if pass.ended {
@@ -853,7 +853,7 @@ fn collect_inbox_with_reports(
     crate::inbox::Inbox,
     BTreeMap<String, crate::status::StatusReport>,
 )> {
-    let states = store.readable_states_shared()?;
+    let states = store.readable_orientation_states_shared()?;
     let mut reports = BTreeMap::new();
     let filter = assigned_to.map(str::trim).filter(|f| !f.is_empty());
     let mut inbox = crate::inbox::Inbox::new(filter.map(str::to_string));
@@ -955,20 +955,31 @@ pub(crate) fn render_deferred(deferred: &[crate::inbox::DeferredRow]) {
 
 pub fn inbox(ctx: &Ctx, assigned_to: Option<String>, json: bool) -> Result<()> {
     let store = ctx.store()?;
-    let mut inbox = collect_inbox(ctx, &store, assigned_to.as_deref())?;
-    if let Ok(unowned) = crate::context::unowned_surface(ctx) {
+    let shared_states = store.readable_orientation_states_shared()?;
+    let all_readable = store.has_clean_shared_orientation_states();
+    let hint = Some(crate::journal::SharedStatesHint {
+        store_root: &store.root,
+        states: &shared_states,
+        all_readable,
+    });
+    let (inbox_res, unowned_res, journal) = std::thread::scope(|scope| {
+        let journal_handle = scope.spawn(|| journal_backlog(ctx, hint));
+        let unowned_handle = scope.spawn(|| {
+            let forks = crate::commands::fork::list_entries(ctx).unwrap_or_default();
+            crate::context::unowned_surface_with(ctx, &shared_states, &forks)
+        });
+        let inbox_res = collect_inbox(ctx, &store, assigned_to.as_deref());
+        let unowned_res = unowned_handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("unowned surface panicked")));
+        let journal = journal_handle.join().unwrap_or(None);
+        (inbox_res, unowned_res, journal)
+    });
+    let mut inbox = inbox_res?;
+    if let Ok(unowned) = unowned_res {
         inbox.absorb_unowned(unowned);
     }
-    let shared_states = store.readable_states_shared().ok();
-    let all_readable = store.has_clean_shared_states();
-    let hint = shared_states
-        .as_ref()
-        .map(|states| crate::journal::SharedStatesHint {
-            store_root: &store.root,
-            states,
-            all_readable,
-        });
-    inbox.journal = journal_backlog(ctx, hint);
+    inbox.journal = journal;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&inbox)?);
@@ -1379,17 +1390,8 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) 
         .map(|_| crate::git_health::problems(&ctx.cwd))
         .unwrap_or_default();
     let replica = store.as_ref().map(crate::replica::status).transpose()?;
-    let (mut inbox, reports) = match &store {
-        Some(store) => collect_inbox_with_reports(ctx, store, None)?,
-        None => (crate::inbox::Inbox::new(None), BTreeMap::new()),
-    };
-    if store.is_some() {
-        if let Ok(unowned) = crate::context::unowned_surface(ctx) {
-            inbox.absorb_unowned(unowned);
-        }
-    }
     let states = match &store {
-        Some(store) => store.readable_states_shared()?,
+        Some(store) => store.readable_orientation_states_shared()?,
         None => std::sync::Arc::new(BTreeMap::new()),
     };
     let shared_hint = store
@@ -1397,9 +1399,62 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) 
         .map(|store| crate::journal::SharedStatesHint {
             store_root: &store.root,
             states: &states,
-            all_readable: store.has_clean_shared_states(),
+            all_readable: store.has_clean_shared_orientation_states(),
         });
-    let journal = crate::journal::orientation_with_states(ctx, shared_hint);
+    let (inbox_and_reports, forks, worktrees, journal, filed, debts) =
+        std::thread::scope(|scope| {
+            let debts_handle = scope.spawn(|| collect_debts(ctx, &states));
+            let journal_handle = scope.spawn(|| {
+                let journal = crate::journal::orientation_with_states(ctx, shared_hint);
+                let filed = crate::journal::filed_report_with_states(
+                    ctx,
+                    None,
+                    14,
+                    store.as_ref().map(|store| (store.root.as_path(), &states)),
+                );
+                (journal, filed)
+            });
+            let surface_handle = scope.spawn(|| {
+                let forks = crate::commands::fork::list_entries(ctx).unwrap_or_default();
+                let unowned = store
+                    .is_some()
+                    .then(|| crate::context::unowned_surface_with(ctx, &states, &forks).ok())
+                    .flatten();
+                let worktrees = store.as_ref().map(|_| {
+                    crate::worktree_usage::measure(
+                        &ctx.cwd,
+                        &states,
+                        &crate::commands::fork::checkouts(&forks),
+                    )
+                });
+                (forks, unowned, worktrees)
+            });
+            let inbox_and_reports = match &store {
+                Some(store) => collect_inbox_with_reports(ctx, store, None),
+                None => Ok((crate::inbox::Inbox::new(None), BTreeMap::new())),
+            };
+            let (forks, unowned, worktrees) = surface_handle
+                .join()
+                .unwrap_or_else(|_| (Vec::new(), None, None));
+            let inbox_and_reports = inbox_and_reports.map(|(mut inbox, reports)| {
+                if let Some(unowned) = unowned {
+                    inbox.absorb_unowned(unowned);
+                }
+                (inbox, reports)
+            });
+            let (journal, filed) = journal_handle.join().unwrap_or_else(|_| {
+                (
+                    Err(anyhow::anyhow!("journal orientation panicked")),
+                    Err(anyhow::anyhow!("filed report panicked")),
+                )
+            });
+            let debts = debts_handle
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("debt collection panicked")));
+            (inbox_and_reports, forks, worktrees, journal, filed, debts)
+        });
+    let (inbox, reports) = inbox_and_reports?;
+    let debts = debts?;
     let (recent_sessions, session_discovery_errors) = match discovery {
         Some(discovery) => crate::journal::recent_sessions_from(ctx, sessions, || {
             discovery
@@ -1408,27 +1463,16 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) 
         })?,
         None => crate::journal::recent_sessions(ctx, sessions)?,
     };
-    let filed = crate::journal::filed_report_with_states(
-        ctx,
-        None,
-        14,
-        store.as_ref().map(|store| (store.root.as_path(), &states)),
-    );
-    let forks = crate::commands::fork::list_entries(ctx).unwrap_or_default();
     let provisional_integrations: Vec<_> = states
         .values()
         .flat_map(|state| crate::provisional::unresolved_at(state, chrono::Utc::now()))
         .collect();
-    let worktrees = store.as_ref().map(|_| {
-        crate::worktree_usage::measure(&ctx.cwd, &states, &crate::commands::fork::checkouts(&forks))
-    });
     let budget_suspensions = store
         .as_ref()
         .map(crate::gate_suspension::in_force_on)
         .transpose()?
         .unwrap_or_default();
     let intake = intake.finish();
-    let debts = collect_debts(ctx, &states)?;
 
     if json {
         let mut payload = serde_json::json!({

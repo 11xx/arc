@@ -389,6 +389,9 @@ acknowledged_safe = [
   # Projects journal pins into labelled guide text; writes no state and grants
   # no workflow authority.
   "src/journal/guide_topics.rs",
+  # Local derived cache for read-only journal projections; writes no ledger or
+  # journal state and silently falls back to uncached projection on any mismatch.
+  "src/journal/projection_cache.rs",
   # Local reconciliation only projects recorded facts and comparison hints.
   "src/journal/reconcile.rs",
   "src/journal/reconcile/history.rs",

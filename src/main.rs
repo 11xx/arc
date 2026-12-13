@@ -7400,14 +7400,19 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             .map(|name| name.trim().to_string())
             .filter(|name| !name.is_empty())
     };
+    let needs_git_actor_fallback = !matches!(
+        &cmd,
+        Cmd::List { .. } | Cmd::DebtList(_) | Cmd::Inbox { .. } | Cmd::Catchup { .. }
+    );
     let (mut actor, mut actor_source) =
         match (cli.actor.filter(|value| !value.trim().is_empty()), from_env) {
             (Some(declared), _) => (declared, ActorSource::Flag),
             (None, Some(declared)) => (declared, ActorSource::Env),
-            (None, None) => match git_user() {
+            (None, None) if needs_git_actor_fallback => match git_user() {
                 Some(name) => (name, ActorSource::GitFallback),
                 None => (String::new(), ActorSource::Absent),
             },
+            (None, None) => (String::new(), ActorSource::Absent),
         };
     let mut harness = cli.harness;
     let mut session = cli.session;

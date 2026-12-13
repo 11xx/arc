@@ -566,7 +566,7 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
     } else {
         // Aggregate readers normally print per-change warnings with private
         // paths. An unreadable peer can also hide a second checkout match.
-        let (states, warnings) = store.read_states()?;
+        let (states, warnings) = store.read_orientation_states_readonly()?;
         if !warnings.is_empty() {
             view.gap("unreadable-changes");
             view.omitted.insert("changes", warnings.len());
@@ -641,13 +641,35 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         if !view.subject_only && arg.or(flag).is_none() {
             activity::exits(ctx, None, view, &states);
         }
+        let mut full_candidates: Vec<ChangeState> = Vec::new();
         if !candidates.is_empty() {
             view.safe_read = "choose";
-            candidates.sort_by(|a, b| {
-                latest_activity(b)
-                    .cmp(&latest_activity(a))
-                    .then_with(|| a.change_id.cmp(&b.change_id))
-            });
+            // Reload full state only for closed prefix-match candidates so
+            // `latest_activity` matches full-history ordering exactly.
+            let any_closed = candidates.iter().any(|s| s.is_closed());
+            if any_closed {
+                for s in &candidates {
+                    if s.is_closed() {
+                        if let Ok(full) = store.state(&s.change_id) {
+                            full_candidates.push(full);
+                            continue;
+                        }
+                    }
+                    full_candidates.push((*s).clone());
+                }
+                full_candidates.sort_by(|a, b| {
+                    latest_activity(b)
+                        .cmp(&latest_activity(a))
+                        .then_with(|| a.change_id.cmp(&b.change_id))
+                });
+                candidates = full_candidates.iter().collect();
+            } else {
+                candidates.sort_by(|a, b| {
+                    latest_activity(b)
+                        .cmp(&latest_activity(a))
+                        .then_with(|| a.change_id.cmp(&b.change_id))
+                });
+            }
         }
         for s in candidates {
             if view.choices.len() == 24 || ids::validate_id_component(&s.change_id).is_err() {
@@ -661,6 +683,16 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
             }));
         }
         return Ok(());
+    };
+    // An explicit closed subject may have been loaded via the compact
+    // orientation summary; load its full state so `describe` sees every
+    // verification, message, and changelog entry.
+    let full_selected;
+    let state = if !view.subject_only && state.is_closed() {
+        full_selected = store.state(&state.change_id)?;
+        &full_selected
+    } else {
+        state
     };
     ids::validate_id_component(&state.change_id)?;
     let (branch, path) = matches(state);

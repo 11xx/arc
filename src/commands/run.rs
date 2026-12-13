@@ -133,7 +133,7 @@ pub fn rounds(events: &[Event]) -> Vec<Round<'_>> {
 /// event log cannot be read. Orientation views report ledger state either way.
 pub fn open_deferrals_for(store: &Store) -> Vec<OpenDeferral> {
     store
-        .load_repository_events()
+        .orientation_repository_events()
         .map(|events| open_deferrals(&events))
         .unwrap_or_default()
 }

@@ -947,7 +947,11 @@ pub fn set_review_rounds(
 
 pub fn list(ctx: &Ctx, open_only: bool, json: bool, format: ListFormat) -> Result<()> {
     let store = ctx.store()?;
-    let states = store.readable_states()?;
+    let states = if open_only {
+        store.readable_orientation_states_shared()?
+    } else {
+        store.readable_states_shared()?
+    };
     let selected = states
         .values()
         .filter(|state| !open_only || !state.is_closed())
@@ -1030,7 +1034,7 @@ pub fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     } else {
         ctx.store()?
     };
-    let states = store.readable_states()?;
+    let states = store.readable_states_shared()?;
     let forge_matches = forge_identity.as_ref().map(|identity| {
         crate::forge_view::related_closure(
             &states,

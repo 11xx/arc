@@ -491,3 +491,232 @@ fn journal_projection_cache_and_catchup_avoid_duplicate_closed_change_reads() {
     strip_live_fields(&mut c2);
     assert_eq!(c1, c2);
 }
+
+/// Claim: orientation summary and repo-inputs caches keep cold vs warm outputs
+/// byte-identical (modulo live timestamps/disk space) across read commands,
+/// invalidate immediately on post-integration mutations, reject symlinks,
+/// degrade cleanly when corrupt or read-only, and hold the warm Git floor.
+#[test]
+fn orientation_caches_keep_read_outputs_identical_invalidate_and_bound_git_floor() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn strip_live_fields(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                map.remove("age_seconds");
+                map.remove("untouched_seconds");
+                map.remove("oldest_age_seconds");
+                map.remove("free_bytes");
+                map.remove("used_bytes");
+                for child in map.values_mut() {
+                    strip_live_fields(child);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    strip_live_fields(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn git_runs(trace: &Value) -> u64 {
+        trace["children"]["by_kind"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| k.starts_with("git "))
+            .filter_map(|(_, v)| v["runs"].as_u64())
+            .sum()
+    }
+
+    let repo = Repo::new();
+    let mut closed_ids = Vec::new();
+    for index in 0..5 {
+        let slug = format!("orient-closed-{index}");
+        let (id, _, _) = change_with_patchset(&repo, &slug);
+        repo.arc(&repo.root)
+            .args(["integrate", &id, "--debt", "defer audit"])
+            .assert()
+            .success();
+        closed_ids.push(id);
+    }
+    let (open_id, _, _) = change_with_patchset(&repo, "orient-open");
+    repo.arc(&repo.root)
+        .args(["journal", "todo", "orient-todo", "--title", "Orient Todo"])
+        .assert()
+        .success();
+
+    let cache_dir = repo.root.join(".git/arc/cache");
+    let closed_summary = cache_dir.join("closed-summary-v1.json");
+    let repo_inputs = cache_dir.join("repo-inputs-v1.json");
+    let proj_cache = cache_dir.join("journal-projection-v1.json");
+
+    let remove_derived = || {
+        let _ = fs::remove_file(&closed_summary);
+        let _ = fs::remove_file(&repo_inputs);
+        let _ = fs::remove_file(&proj_cache);
+    };
+
+    // Cold vs warm byte-identical / mod-live JSON check across all orientation commands.
+    for args in [
+        &["list", "--open", "--json"][..],
+        &["list", "--open"][..],
+        &["debt-list", "--json"][..],
+        &["debt-list"][..],
+        &["inbox", "--json"][..],
+        &["inbox"][..],
+        &["resume", "--startup", "--json"][..],
+        &["resume", "--startup"][..],
+        &["catchup", "--sessions", "0", "--json"][..],
+        &["catchup", "--sessions", "0"][..],
+    ] {
+        remove_derived();
+        let cold = repo.arc(&repo.root).args(args).output().unwrap();
+        assert!(cold.status.success(), "{args:?}: {cold:?}");
+        let warm = repo.arc(&repo.root).args(args).output().unwrap();
+        assert!(warm.status.success(), "{args:?}: {warm:?}");
+        if args.contains(&"--json") {
+            let mut c: Value = serde_json::from_slice(&cold.stdout).unwrap();
+            let mut w: Value = serde_json::from_slice(&warm.stdout).unwrap();
+            strip_live_fields(&mut c);
+            strip_live_fields(&mut w);
+            assert_eq!(c, w, "cold vs warm JSON diverged for {args:?}");
+        } else {
+            assert_eq!(
+                cold.stdout, warm.stdout,
+                "cold vs warm text diverged for {args:?}"
+            );
+        }
+    }
+
+    assert!(closed_summary.is_file());
+    assert!(repo_inputs.is_file());
+
+    // Warm Git floor & cache hit checks.
+    let (warm_list, warm_list_trace) = traced(&repo, &["list", "--open", "--json"]);
+    assert!(warm_list.status.success());
+    assert_eq!(
+        warm_list_trace["cache"]["closed_summary_index"]["hits"], 5,
+        "{warm_list_trace}"
+    );
+    assert_eq!(
+        warm_list_trace["cache"]["repo_inputs_cache"]["hits"], 1,
+        "{warm_list_trace}"
+    );
+    assert!(
+        git_runs(&warm_list_trace) <= 2,
+        "warm list --open exceeded 2 git spawns: {warm_list_trace}"
+    );
+
+    let (_, warm_debt_trace) = traced(&repo, &["debt-list", "--json"]);
+    assert_eq!(
+        warm_debt_trace["cache"]["closed_summary_index"]["hits"], 5,
+        "{warm_debt_trace}"
+    );
+    assert!(
+        git_runs(&warm_debt_trace) <= 2,
+        "warm debt-list exceeded 2 git spawns: {warm_debt_trace}"
+    );
+
+    let (_, warm_inbox_trace) = traced(&repo, &["inbox", "--json"]);
+    assert_eq!(
+        warm_inbox_trace["children"]["by_kind"]["git for-each-ref"]["runs"], 1,
+        "{warm_inbox_trace}"
+    );
+
+    // Post-integration debt importance and audit discharge invalidate immediately.
+    let target = &closed_ids[0];
+    repo.arc(&repo.root)
+        .args(["debt", target, "--importance", "high", "--reason", "urgent"])
+        .assert()
+        .success();
+    let after_imp = repo
+        .arc(&repo.root)
+        .args(["debt-list", "--json"])
+        .output()
+        .unwrap();
+    assert!(after_imp.status.success());
+    let imp_json: Value = serde_json::from_slice(&after_imp.stdout).unwrap();
+    let target_row = imp_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["change_id"] == target.as_str())
+        .expect("target still owed");
+    assert_eq!(target_row["debt"]["importance"]["rank"], "high");
+
+    repo.arc(&repo.root)
+        .args([
+            "audit",
+            target,
+            "--verdict",
+            "approved",
+            "--actor",
+            "auditor",
+        ])
+        .assert()
+        .success();
+    let after_audit = repo
+        .arc(&repo.root)
+        .args(["debt-list", "--json"])
+        .output()
+        .unwrap();
+    assert!(after_audit.status.success());
+    let audit_json: Value = serde_json::from_slice(&after_audit.stdout).unwrap();
+    assert!(
+        !audit_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["change_id"] == target.as_str()),
+        "discharged debt must disappear immediately from warm debt-list"
+    );
+    assert!(!open_id.is_empty());
+
+    // Symlinked cache files are rejected without following or overwriting the target.
+    let decoy_summary = repo.root.join("decoy-summary.json");
+    let decoy_repo = repo.root.join("decoy-repo.json");
+    fs::write(&decoy_summary, b"sentinel-summary").unwrap();
+    fs::write(&decoy_repo, b"sentinel-repo").unwrap();
+    let _ = fs::remove_file(&closed_summary);
+    let _ = fs::remove_file(&repo_inputs);
+    symlink(&decoy_summary, &closed_summary).unwrap();
+    symlink(&decoy_repo, &repo_inputs).unwrap();
+
+    let symlink_out = repo
+        .arc(&repo.root)
+        .args(["debt-list", "--json"])
+        .output()
+        .unwrap();
+    assert!(symlink_out.status.success());
+    assert!(
+        symlink_out.stderr.is_empty(),
+        "symlink fallback must not emit stderr: {}",
+        String::from_utf8_lossy(&symlink_out.stderr)
+    );
+    assert_eq!(symlink_out.stdout, after_audit.stdout);
+    assert_eq!(fs::read(&decoy_summary).unwrap(), b"sentinel-summary");
+    assert_eq!(fs::read(&decoy_repo).unwrap(), b"sentinel-repo");
+
+    // Corrupt cache files + read-only cache dir fall back cleanly with zero stderr.
+    let _ = fs::remove_file(&closed_summary);
+    let _ = fs::remove_file(&repo_inputs);
+    fs::write(&closed_summary, b"{corrupt").unwrap();
+    fs::write(&repo_inputs, b"{corrupt").unwrap();
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let ro_out = repo
+        .arc(&repo.root)
+        .args(["debt-list", "--json"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(ro_out.status.success(), "{ro_out:?}");
+    assert!(
+        ro_out.stderr.is_empty(),
+        "read-only fallback must not emit stderr: {}",
+        String::from_utf8_lossy(&ro_out.stderr)
+    );
+    assert_eq!(ro_out.stdout, after_audit.stdout);
+}

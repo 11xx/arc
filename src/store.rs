@@ -365,6 +365,14 @@ impl LedgerRead<'_> {
 
     /// One change's state reduced from its events, shared with nobody.
     fn reduce(&self, change_id: &str) -> Result<crate::state::ChangeState> {
+        self.reduce_with_cache(change_id, true)
+    }
+
+    fn reduce_with_cache(
+        &self,
+        change_id: &str,
+        persist: bool,
+    ) -> Result<crate::state::ChangeState> {
         let mut stale_cache = false;
         if let Some(cached) = self.try_read_closed_cache(change_id, &mut stale_cache) {
             return Ok(cached);
@@ -376,17 +384,19 @@ impl LedgerRead<'_> {
         let state = self.project(&events)?;
         if state.is_closed() {
             crate::perf::cache("closed_change_states", false);
-            let has_base_reuse = events
-                .iter()
-                .any(|event| matches!(event.payload, Payload::VerificationBaseReused { .. }));
-            if !has_base_reuse {
-                if !self.write_closed_cache(change_id, &state, &writers) && stale_cache {
+            if persist {
+                let has_base_reuse = events
+                    .iter()
+                    .any(|event| matches!(event.payload, Payload::VerificationBaseReused { .. }));
+                if !has_base_reuse {
+                    if !self.write_closed_cache(change_id, &state, &writers) && stale_cache {
+                        closed_cache::remove_stale(self.store, change_id);
+                    }
+                } else if stale_cache {
                     closed_cache::remove_stale(self.store, change_id);
                 }
-            } else if stale_cache {
-                closed_cache::remove_stale(self.store, change_id);
             }
-        } else if stale_cache {
+        } else if persist && stale_cache {
             closed_cache::remove_stale(self.store, change_id);
         }
         Ok(state)
@@ -640,6 +650,21 @@ mod shared {
             .cloned()
     }
 
+    /// Batch-insert file bytes into the process read-sharing map under a single
+    /// lock acquisition.
+    pub(super) fn cache_files(entries: impl IntoIterator<Item = (PathBuf, Arc<Vec<u8>>)>) {
+        if !enabled() {
+            return;
+        }
+        let mut files = FILES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (path, bytes) in entries {
+            files.entry(path).or_insert(bytes);
+        }
+    }
+
     /// A ledger file's bytes, read once while sharing is on.
     pub(super) fn file(path: &std::path::Path) -> std::io::Result<Arc<Vec<u8>>> {
         if !enabled() {
@@ -667,6 +692,11 @@ mod shared {
         pub repository_files: Option<RawEvents>,
         /// The repository events typed, from the files and the import batches.
         pub repository_events: Option<Arc<Vec<crate::model::Event>>>,
+        /// Orientation-ready repository events (omitting `GateBaselineRecorded`
+        /// payloads) and compacted repository writers, kept distinct from full
+        /// `repository_events`.
+        pub orientation_repository_events: Option<Arc<Vec<crate::model::Event>>>,
+        pub orientation_repository_writers: Option<Vec<super::SessionWriter>>,
         pub change_files: HashMap<String, (RawEvents, bool)>,
         /// Each change's typed events, read and typed once.
         pub change_events: HashMap<String, Arc<Vec<crate::model::Event>>>,
@@ -676,6 +706,9 @@ mod shared {
         pub change_states: HashMap<String, Arc<crate::state::ChangeState>>,
         /// The readable states, and the warning naming each unreadable one.
         pub states: Option<super::ReadableStates>,
+        /// Compact orientation states (full for open changes, summary for
+        /// cacheable closed changes), kept distinct from full `states`.
+        pub orientation_states: Option<super::ReadableStates>,
         pub replica_events: Option<Vec<crate::replica::ReplicaEvent>>,
         /// Each change's event writers, taken from the read that typed its events.
         pub change_writers: HashMap<String, Vec<super::SessionWriter>>,
@@ -738,6 +771,7 @@ mod shared {
                 memo.change_events.remove(change_id);
                 memo.change_states.remove(change_id);
                 memo.change_writers.remove(change_id);
+                memo.orientation_states = None;
                 if memo.states.is_some() {
                     memo.stale.insert(change_id.to_string());
                 }
@@ -978,9 +1012,42 @@ fn import_batches_with_paths(root: &Path) -> Result<Vec<(PathBuf, ImportBatch)>>
             .is_some_and(|extension| extension == "json")
     });
     paths.sort();
-    let mut batches = Vec::new();
-    for path in paths {
-        let batch = read_import_batch(&path)?;
+    const BATCHES_PER_THREAD: usize = 2;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(8)
+        .min(paths.len() / BATCHES_PER_THREAD);
+    if workers <= 1 || paths.len() < 4 {
+        let mut batches = Vec::with_capacity(paths.len());
+        for path in paths {
+            let batch = read_import_batch(&path)?;
+            batches.push((path, batch));
+        }
+        return Ok(batches);
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<Result<ImportBatch>>>> =
+        paths.iter().map(|_| Default::default()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(path) = paths.get(at) else {
+                    break;
+                };
+                let batch = read_import_batch(path);
+                *results[at]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(batch);
+            });
+        }
+    });
+    let mut batches = Vec::with_capacity(paths.len());
+    for (path, slot) in paths.into_iter().zip(results) {
+        let batch = slot
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("every batch is read")?;
         batches.push((path, batch));
     }
     Ok(batches)
@@ -1061,27 +1128,69 @@ fn event_file_stems(dir: &Path) -> Result<BTreeSet<String>> {
     Ok(stems)
 }
 
+fn decode_repository_event(value: serde_json::Value) -> Option<Result<Event>> {
+    if let Err(error) = crate::model::WorkIntent::check_dispatch(&value) {
+        return Some(Err(error));
+    }
+    match serde_json::from_value::<Event>(value) {
+        Ok(event) if matches!(event.payload, Payload::Unknown) => None,
+        other => Some(
+            other
+                .context("malformed repository event")
+                .and_then(|event| {
+                    crate::gate_work::validate_event(&event)?;
+                    Ok(event)
+                }),
+        ),
+    }
+}
+
 fn typed_repository_events(raw: Vec<(String, serde_json::Value)>) -> Result<Vec<Event>> {
     let _phase = crate::perf::phase("decode");
     crate::perf::ledger("repository", "typed", raw.len() as u64);
-    raw.into_iter()
-        .filter_map(|(_, value)| {
-            if let Err(error) = crate::model::WorkIntent::check_dispatch(&value) {
-                return Some(Err(error));
-            }
-            match serde_json::from_value::<Event>(value) {
-                Ok(event) if matches!(event.payload, Payload::Unknown) => None,
-                other => Some(
-                    other
-                        .context("malformed repository event")
-                        .and_then(|event| {
-                            crate::gate_work::validate_event(&event)?;
-                            Ok(event)
-                        }),
-                ),
-            }
-        })
-        .collect()
+    const EVENTS_PER_THREAD: usize = 64;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(8)
+        .min(raw.len() / EVENTS_PER_THREAD);
+    if workers <= 1 {
+        return raw
+            .into_iter()
+            .filter_map(|(_, value)| decode_repository_event(value))
+            .collect();
+    }
+    let chunk_size = raw.len().div_ceil(workers);
+    let mut chunks: Vec<Vec<(String, serde_json::Value)>> = Vec::with_capacity(workers);
+    let mut iter = raw.into_iter();
+    loop {
+        let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        chunks.push(chunk);
+    }
+    let mut outputs: Vec<Result<Vec<Event>>> = Vec::with_capacity(chunks.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .filter_map(|(_, value)| decode_repository_event(value))
+                        .collect::<Result<Vec<Event>>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            outputs.push(handle.join().expect("repository decode worker panicked"));
+        }
+    });
+    let mut events = Vec::new();
+    for part in outputs {
+        events.extend(part?);
+    }
+    Ok(events)
 }
 
 fn typed_events(raw: Vec<(String, serde_json::Value)>) -> Result<Vec<Event>> {
@@ -2975,7 +3084,8 @@ impl Store {
                 .and_then(Path::parent)
                 .and_then(Path::parent)
                 .context("base-pass replay needs the retained Git object store")?;
-            crate::base_pass::validate_events(cwd, events, repository_events, scope)?;
+            let full_repo_events = self.repository_events()?;
+            crate::base_pass::validate_events(cwd, events, &full_repo_events, scope)?;
         }
         let mut state = crate::state::reduce_following_with_shared_rewrites(
             events,
@@ -3242,6 +3352,173 @@ impl Store {
         Ok(())
     }
 
+    /// Orientation-ready change states: full `ChangeState` for every open or
+    /// uncacheable change, and compact validated summaries from
+    /// `.git/arc/cache/closed-summary-v1.json` for closed changes. Kept
+    /// separate from full `states` in the process memo so full-history readers
+    /// never observe summary-trimmed closed states.
+    pub(crate) fn readable_orientation_states_shared(
+        &self,
+    ) -> Result<Arc<BTreeMap<String, crate::state::ChangeState>>> {
+        if self.shares_reads() {
+            if let Some((states, warnings)) =
+                shared::with(&self.root, |memo| memo.orientation_states.clone())
+            {
+                crate::perf::cache("states", true);
+                for warning in warnings.iter() {
+                    eprintln!("{warning}");
+                }
+                return Ok(states);
+            }
+            // If full states are already loaded cleanly in this process, reuse
+            // them directly without reading the summary index.
+            self.refresh_stale_states()?;
+            if let Some((states, warnings)) = shared::with(&self.root, |memo| memo.states.clone()) {
+                crate::perf::cache("states", true);
+                for warning in warnings.iter() {
+                    eprintln!("{warning}");
+                }
+                return Ok(states);
+            }
+        }
+        let (states, warnings) = self.read_orientation_states()?;
+        let shared_states = Arc::new(states);
+        let shared_warnings = Arc::new(warnings);
+        if self.shares_reads() {
+            crate::perf::cache("states", false);
+            shared::with(&self.root, |memo| {
+                memo.orientation_states =
+                    Some((Arc::clone(&shared_states), Arc::clone(&shared_warnings)));
+            });
+        }
+        for warning in shared_warnings.iter() {
+            eprintln!("{warning}");
+        }
+        Ok(shared_states)
+    }
+
+    /// Whether the process holds clean shared orientation or full states.
+    pub(crate) fn has_clean_shared_orientation_states(&self) -> bool {
+        if !self.shares_reads() {
+            return false;
+        }
+        shared::with(&self.root, |memo| {
+            memo.orientation_states
+                .as_ref()
+                .is_some_and(|(_, warnings)| warnings.is_empty())
+                || memo
+                    .states
+                    .as_ref()
+                    .is_some_and(|(_, warnings)| warnings.is_empty())
+        })
+    }
+
+    /// Repository events for read-only orientation projections (`open_deferrals`,
+    /// `gate_suspension::in_force_on`), reusing the validated
+    /// `repo-inputs-v1.json` cache when present.
+    pub(crate) fn orientation_repository_events(&self) -> Result<Arc<Vec<Event>>> {
+        if self.shares_reads() {
+            if let Some(held) = shared::with(&self.root, |memo| {
+                memo.orientation_repository_events
+                    .clone()
+                    .or_else(|| memo.repository_events.clone())
+            }) {
+                crate::perf::cache("repository_events", true);
+                return Ok(held);
+            }
+        }
+        self.repository_events()
+    }
+
+    /// Session writers of repository-scoped events for `catchup` session
+    /// recency ranking, reusing compacted writers from `repo-inputs-v1.json`
+    /// when present.
+    pub(crate) fn orientation_repository_writers(&self) -> Result<Vec<SessionWriter>> {
+        if self.shares_reads() {
+            if let Some(held) = shared::with(&self.root, |memo| {
+                memo.orientation_repository_writers.clone()
+            }) {
+                return Ok(held);
+            }
+        }
+        Ok(SessionWriter::of(&self.repository_events()?))
+    }
+
+    /// Every readable change's orientation-ready state, using the validated
+    /// repository-inputs cache and packed closed-summary cache for closed
+    /// changes.
+    pub(crate) fn read_orientation_states(
+        &self,
+    ) -> Result<(BTreeMap<String, crate::state::ChangeState>, Vec<String>)> {
+        self.read_orientation_states_inner(true)
+    }
+
+    /// Read orientation-ready states using existing validated caches without
+    /// writing or modifying any cache files on disk.
+    pub(crate) fn read_orientation_states_readonly(
+        &self,
+    ) -> Result<(BTreeMap<String, crate::state::ChangeState>, Vec<String>)> {
+        self.read_orientation_states_inner(false)
+    }
+
+    fn read_orientation_states_inner(
+        &self,
+        persist: bool,
+    ) -> Result<(BTreeMap<String, crate::state::ChangeState>, Vec<String>)> {
+        // Parse `closed-summary-v1.json` in parallel with `repo-inputs-v1.json`
+        // so the two independent cache files overlap rather than serialize.
+        let (cached_read, preloaded_summary) = std::thread::scope(|scope| {
+            let summary_handle = scope.spawn(|| closed_cache::preload_summary_index(self));
+            let cached_read = closed_cache::try_open_cached_read(self);
+            let preloaded_summary = summary_handle.join().unwrap_or(None);
+            (cached_read, preloaded_summary)
+        });
+        let (read, repo_inputs_hit) = match cached_read {
+            Some(read) => (read, true),
+            None => (self.read()?, false),
+        };
+        read.rewrites()?;
+        let change_ids = read.change_ids()?;
+        let read_states =
+            closed_cache::read_orientation_states(&read, &change_ids, preloaded_summary, persist);
+        if persist && !repo_inputs_hit {
+            closed_cache::write_repo_inputs(&read);
+        }
+        let mut states = BTreeMap::new();
+        let mut warnings = Vec::new();
+        for (change_id, state) in change_ids.into_iter().zip(read_states) {
+            match state {
+                Ok(state) => {
+                    states.insert(change_id, state);
+                }
+                Err(error) => {
+                    warnings.push(format!("warning: unreadable change {change_id}: {error:#}"))
+                }
+            }
+        }
+        Ok((states, warnings))
+    }
+
+    /// Whether any change in this ledger records `branch` as its change branch.
+    /// Uses orientation states when reading so closed changes do not incur full
+    /// deserialization or per-change clones.
+    pub(crate) fn has_recorded_branch(&self, branch: &str) -> Result<bool> {
+        let (states, warnings) = if self.shares_reads() {
+            let shared = self.readable_orientation_states_shared()?;
+            let clean = self.has_clean_shared_orientation_states();
+            if !clean {
+                bail!("unreadable change in ledger");
+            }
+            return Ok(shared.values().any(|state| state.branch == branch));
+        } else {
+            self.read_orientation_states()?
+        };
+        if !warnings.is_empty() {
+            bail!("unreadable change in ledger");
+        }
+        Ok(states.values().any(|state| state.branch == branch))
+    }
+
     /// Every readable change's state, and a warning naming each unreadable one.
     pub(crate) fn read_states(
         &self,
@@ -3302,19 +3579,6 @@ impl Store {
             }
             Ok(AllStates::Owned(changes))
         }
-    }
-
-    /// Whether the process already holds a clean (zero-warning) shared state
-    /// map for this store.
-    pub(crate) fn has_clean_shared_states(&self) -> bool {
-        if !self.shares_reads() {
-            return false;
-        }
-        shared::with(&self.root, |memo| {
-            memo.states
-                .as_ref()
-                .is_some_and(|(_, warnings)| warnings.is_empty())
-        })
     }
 
     /// Every active rewrite this repository admits, flattened into one
@@ -3719,31 +3983,123 @@ impl Store {
         &self,
         seen: &BTreeSet<String>,
     ) -> Result<Vec<(String, serde_json::Value)>> {
-        let _phase = crate::perf::phase("enumerate");
-        let dir = self.repository_events_dir();
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => Some(entries),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(error).with_context(|| format!("cannot read {}", dir.display()))
-            }
-        };
-        crate::perf::count("repository_materializations", 1);
-        if entries.is_some() {
-            crate::perf::ledger("repository", "enumerations", 1);
-        }
-        let mut events = Vec::new();
-        for entry in entries.into_iter().flatten() {
-            crate::perf::ledger("repository", "entries", 1);
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            let Some(event_id) = name.strip_suffix(".json") else {
-                continue;
+        let pending = {
+            let _phase = crate::perf::phase("enumerate");
+            let dir = self.repository_events_dir();
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => Some(entries),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("cannot read {}", dir.display()))
+                }
             };
-            if seen.contains(event_id) {
-                continue;
+            crate::perf::count("repository_materializations", 1);
+            if entries.is_some() {
+                crate::perf::ledger("repository", "enumerations", 1);
             }
-            let value = event_file_value(&dir.join(&name))?;
-            events.push((event_id.to_string(), value));
+            let mut pending = Vec::new();
+            for entry in entries.into_iter().flatten() {
+                crate::perf::ledger("repository", "entries", 1);
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                let Some(event_id) = name.strip_suffix(".json") else {
+                    continue;
+                };
+                if seen.contains(event_id) {
+                    continue;
+                }
+                pending.push((event_id.to_string(), dir.join(&name)));
+            }
+            pending
+        };
+        const FILES_PER_THREAD: usize = 64;
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |count| count.get())
+            .min(8)
+            .min(pending.len() / FILES_PER_THREAD);
+        if workers <= 1 || std::env::var_os(READ_COUNTS_VAR).is_some() {
+            let mut events = Vec::with_capacity(pending.len());
+            for (event_id, path) in pending {
+                let value = event_file_value(&path)?;
+                events.push((event_id, value));
+            }
+            return Ok(events);
+        }
+        let share = shared::enabled();
+        let chunk_size = pending.len().div_ceil(workers);
+        let mut chunks: Vec<Vec<(String, PathBuf)>> = Vec::with_capacity(workers);
+        let mut iter = pending.into_iter();
+        loop {
+            let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+        type ChunkOut = Result<(
+            Vec<(String, serde_json::Value)>,
+            Vec<(PathBuf, Arc<Vec<u8>>)>,
+            u64,
+            u64,
+        )>;
+        let mut outputs: Vec<ChunkOut> = Vec::with_capacity(chunks.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| {
+                    scope.spawn(move || -> ChunkOut {
+                        let mut decoded = Vec::with_capacity(chunk.len());
+                        let mut cached = if share {
+                            Vec::with_capacity(chunk.len())
+                        } else {
+                            Vec::new()
+                        };
+                        let mut total_bytes = 0u64;
+                        let mut count = 0u64;
+                        for (event_id, path) in chunk {
+                            let bytes = {
+                                let _phase = crate::perf::phase("read");
+                                fs::read(&path)?
+                            };
+                            total_bytes += bytes.len() as u64;
+                            count += 1;
+                            let value: serde_json::Value = {
+                                let _phase = crate::perf::phase("decode");
+                                serde_json::from_slice(&bytes).with_context(|| {
+                                    format!("malformed event file {}", path.display())
+                                })?
+                            };
+                            if share {
+                                cached.push((path, Arc::new(bytes)));
+                            }
+                            decoded.push((event_id, value));
+                        }
+                        Ok((decoded, cached, count, total_bytes))
+                    })
+                })
+                .collect();
+            for handle in handles {
+                outputs.push(handle.join().expect("repository read worker panicked"));
+            }
+        });
+        let mut events = Vec::new();
+        let mut to_cache = Vec::new();
+        let mut opened = 0u64;
+        let mut total_bytes = 0u64;
+        for part in outputs {
+            let (decoded, cached, count, bytes) = part?;
+            events.extend(decoded);
+            to_cache.extend(cached);
+            opened += count;
+            total_bytes += bytes;
+        }
+        if opened > 0 {
+            crate::perf::ledger("repository", "opens", opened);
+            crate::perf::ledger("repository", "opened", opened);
+            crate::perf::ledger("repository", "bytes", total_bytes);
+            crate::perf::ledger("repository", "decoded", opened);
+        }
+        if !to_cache.is_empty() {
+            shared::cache_files(to_cache);
         }
         Ok(events)
     }
@@ -4427,12 +4783,12 @@ mod closed_cache {
     }
 
     #[derive(Serialize, Deserialize)]
-    struct CachedSessionWriter {
-        harness: String,
-        session: String,
-        created_at: chrono::DateTime<chrono::Utc>,
+    pub(super) struct CachedSessionWriter {
+        pub(super) harness: String,
+        pub(super) session: String,
+        pub(super) created_at: chrono::DateTime<chrono::Utc>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<String>,
+        pub(super) model: Option<String>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -4911,6 +5267,1083 @@ mod closed_cache {
             return;
         }
         let _ = fs::remove_file(cache_path(store, change_id));
+    }
+
+    // -----------------------------------------------------------------------
+    // Validated repository-inputs cache (`.git/arc/cache/repo-inputs-v1.json`)
+    // -----------------------------------------------------------------------
+
+    const REPO_INPUTS_FILENAME: &str = "repo-inputs-v1.json";
+
+    #[derive(Serialize, Deserialize)]
+    struct RepoInputsCache {
+        version: u32,
+        repository_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_policy_path: Option<String>,
+        inputs_digest: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        racy_hashes: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        imported_change_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        batches: Vec<ImportBatch>,
+        scope: PrivilegeScope,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        repository_events: Vec<Event>,
+        #[serde(default)]
+        has_gate_baselines: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        repo_writers: Vec<CachedSessionWriter>,
+    }
+
+    fn repo_inputs_path(store: &Store) -> PathBuf {
+        store.root.join("cache").join(REPO_INPUTS_FILENAME)
+    }
+
+    type ScannedTreeFiles = (bool, Vec<(String, PathBuf, ScannedEventFile)>);
+
+    fn scan_json_dir_with_paths(dir: &Path, key_prefix: &str) -> Option<ScannedTreeFiles> {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Some((false, Vec::new()));
+            }
+            Err(_) => return None,
+        }
+        let entries = fs::read_dir(dir).ok()?;
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry.ok()?;
+            let ft = entry.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_str()?;
+            let Some(stem) = name_str.strip_suffix(".json") else {
+                continue;
+            };
+            let meta = entry.metadata().ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            let path = entry.path();
+            files.push((
+                format!("{key_prefix}/{name_str}"),
+                path,
+                ScannedEventFile {
+                    stem: stem.to_string(),
+                    len: meta.len(),
+                    ino: meta.ino(),
+                    mtime_sec: meta.mtime(),
+                    mtime_nsec: meta.mtime_nsec(),
+                    ctime_sec: meta.ctime(),
+                    ctime_nsec: meta.ctime_nsec(),
+                },
+            ));
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        Some((true, files))
+    }
+
+    fn scan_replicas_tree_files(root: &Path) -> Option<ScannedTreeFiles> {
+        let dir = root.join("replicas");
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Some((false, Vec::new()));
+            }
+            Err(_) => return None,
+        }
+        let mut files = Vec::new();
+        let mut stack = vec![(dir, "replicas".to_string())];
+        while let Some((cur, prefix)) = stack.pop() {
+            for entry in fs::read_dir(&cur).ok()? {
+                let entry = entry.ok()?;
+                let ft = entry.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
+                let name = entry.file_name();
+                let name_str = name.to_str()?;
+                let rel = format!("{prefix}/{name_str}");
+                let path = entry.path();
+                if ft.is_dir() {
+                    stack.push((path, rel));
+                } else if ft.is_file() {
+                    let meta = entry.metadata().ok()?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return None;
+                    }
+                    files.push((
+                        rel.clone(),
+                        path,
+                        ScannedEventFile {
+                            stem: rel,
+                            len: meta.len(),
+                            ino: meta.ino(),
+                            mtime_sec: meta.mtime(),
+                            mtime_nsec: meta.mtime_nsec(),
+                            ctime_sec: meta.ctime(),
+                            ctime_nsec: meta.ctime_nsec(),
+                        },
+                    ));
+                }
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        Some((true, files))
+    }
+
+    enum RepoInputsMode<'a> {
+        Validate {
+            cache_mtime: (i64, i64),
+            expected_racy: &'a BTreeMap<String, String>,
+        },
+        Record {
+            write_cutoff: (i64, i64),
+            racy_out: BTreeMap<String, String>,
+        },
+    }
+
+    fn feed_scanned_file(
+        hasher: &mut Sha256,
+        key: &str,
+        path: &Path,
+        file: &ScannedEventFile,
+        mode: &mut RepoInputsMode<'_>,
+    ) -> bool {
+        hash_str(hasher, b"f", key);
+        hasher.update(file.len.to_le_bytes());
+        hasher.update(file.ino.to_le_bytes());
+        hasher.update(file.mtime_sec.to_le_bytes());
+        hasher.update(file.mtime_nsec.to_le_bytes());
+        hasher.update(file.ctime_sec.to_le_bytes());
+        hasher.update(file.ctime_nsec.to_le_bytes());
+        match mode {
+            RepoInputsMode::Validate {
+                cache_mtime,
+                expected_racy,
+            } => {
+                if (file.mtime_sec, file.mtime_nsec) >= *cache_mtime
+                    || (file.ctime_sec, file.ctime_nsec) >= *cache_mtime
+                {
+                    let Some(expected) = expected_racy.get(key) else {
+                        return false;
+                    };
+                    let Ok(bytes) = fs::read(path) else {
+                        return false;
+                    };
+                    if sha256_hex(&bytes) != *expected {
+                        return false;
+                    }
+                }
+            }
+            RepoInputsMode::Record {
+                write_cutoff,
+                racy_out,
+            } => {
+                if (file.mtime_sec, file.mtime_nsec) >= *write_cutoff
+                    || (file.ctime_sec, file.ctime_nsec) >= *write_cutoff
+                {
+                    let sha = if let Some(bytes) = shared::cached_file(path) {
+                        sha256_hex(&bytes)
+                    } else if let Ok(bytes) = fs::read(path) {
+                        sha256_hex(&bytes)
+                    } else {
+                        return false;
+                    };
+                    racy_out.insert(key.to_string(), sha);
+                }
+            }
+        }
+        true
+    }
+
+    fn compute_repo_inputs_digest(
+        store: &Store,
+        imported_change_ids: &[String],
+        mode: &mut RepoInputsMode<'_>,
+    ) -> Option<String> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"arc-repo-inputs/1");
+        hasher.update(CACHE_VERSION.to_le_bytes());
+        hash_str(&mut hasher, b"repo", &store.repository_id);
+        let policy_str = store
+            .operator_policy_path
+            .as_deref()
+            .and_then(Path::to_str)
+            .map(str::to_owned);
+        hash_opt_str(&mut hasher, b"pol", policy_str.as_deref());
+        if let Some(policy_path) = store.operator_policy_path.as_deref() {
+            match fs::symlink_metadata(policy_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return None;
+                    }
+                    hasher.update([1u8]);
+                    let scanned = ScannedEventFile {
+                        stem: "operator-policy".into(),
+                        len: meta.len(),
+                        ino: meta.ino(),
+                        mtime_sec: meta.mtime(),
+                        mtime_nsec: meta.mtime_nsec(),
+                        ctime_sec: meta.ctime(),
+                        ctime_nsec: meta.ctime_nsec(),
+                    };
+                    if !feed_scanned_file(
+                        &mut hasher,
+                        "operator-policy",
+                        policy_path,
+                        &scanned,
+                        mode,
+                    ) {
+                        return None;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    hasher.update([0u8]);
+                }
+                Err(_) => return None,
+            }
+        }
+
+        let (re_present, re_files) =
+            scan_json_dir_with_paths(&store.repository_events_dir(), "repo")?;
+        hasher.update([u8::from(re_present)]);
+        hasher.update((re_files.len() as u64).to_le_bytes());
+        for (key, path, file) in &re_files {
+            if !feed_scanned_file(&mut hasher, key, path, file, mode) {
+                return None;
+            }
+        }
+
+        let (imp_present, imp_files) =
+            scan_json_dir_with_paths(&store.root.join("imports"), "imp")?;
+        hasher.update([u8::from(imp_present)]);
+        hasher.update((imp_files.len() as u64).to_le_bytes());
+        for (key, path, file) in &imp_files {
+            if !feed_scanned_file(&mut hasher, key, path, file, mode) {
+                return None;
+            }
+        }
+
+        let (rep_present, rep_files) = scan_replicas_tree_files(&store.root)?;
+        hasher.update([u8::from(rep_present)]);
+        hasher.update((rep_files.len() as u64).to_le_bytes());
+        for (key, path, file) in &rep_files {
+            if !feed_scanned_file(&mut hasher, key, path, file, mode) {
+                return None;
+            }
+        }
+
+        // Bind event directories of every change named by an import batch so
+        // `PrivilegeScope::bound_events` invalidates on any local mutation.
+        let mut sorted_ids: Vec<&str> = imported_change_ids.iter().map(String::as_str).collect();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        hasher.update((sorted_ids.len() as u64).to_le_bytes());
+        for change_id in sorted_ids {
+            hash_str(&mut hasher, b"ic", change_id);
+            let dir = store.events_dir(change_id);
+            let prefix = format!("ic/{change_id}");
+            let (present, files) = scan_json_dir_with_paths(&dir, &prefix)?;
+            hasher.update([u8::from(present)]);
+            hasher.update((files.len() as u64).to_le_bytes());
+            for (key, path, file) in &files {
+                if !feed_scanned_file(&mut hasher, key, path, file, mode) {
+                    return None;
+                }
+            }
+        }
+
+        Some(hex::encode(hasher.finalize()))
+    }
+
+    pub(super) fn try_open_cached_read<'a>(store: &'a Store) -> Option<LedgerRead<'a>> {
+        if !summary_dir_safe(&store.root) || std::env::var_os(READ_COUNTS_VAR).is_some() {
+            return None;
+        }
+        let path = repo_inputs_path(store);
+        let (bytes, cache_mtime) = open_cache_file_nofollow(&path)?;
+        let cached: RepoInputsCache = serde_json::from_slice(&bytes).ok()?;
+        if cached.version != CACHE_VERSION || cached.repository_id != store.repository_id {
+            return None;
+        }
+        let expected_policy = store
+            .operator_policy_path
+            .as_deref()
+            .and_then(Path::to_str)
+            .map(str::to_owned);
+        if cached.operator_policy_path != expected_policy {
+            return None;
+        }
+        let mut mode = RepoInputsMode::Validate {
+            cache_mtime,
+            expected_racy: &cached.racy_hashes,
+        };
+        let actual_digest =
+            compute_repo_inputs_digest(store, &cached.imported_change_ids, &mut mode)?;
+        if actual_digest != cached.inputs_digest {
+            return None;
+        }
+
+        let scope = Arc::new(cached.scope);
+        let repository_events = Arc::new(cached.repository_events);
+        let repo_writers: Vec<SessionWriter> = cached
+            .repo_writers
+            .into_iter()
+            .map(|w| SessionWriter {
+                harness: w.harness,
+                session: w.session,
+                created_at: w.created_at,
+                model: w.model,
+            })
+            .collect();
+        if store.shares_reads() {
+            shared::with(&store.root, |memo| {
+                if memo.import_batches.is_none() {
+                    memo.import_batches = Some(cached.batches.clone());
+                }
+                if memo.scope.is_none() {
+                    memo.scope = Some(Arc::clone(&scope));
+                }
+                if memo.orientation_repository_events.is_none() {
+                    memo.orientation_repository_events = Some(Arc::clone(&repository_events));
+                }
+                if memo.orientation_repository_writers.is_none() {
+                    memo.orientation_repository_writers = Some(repo_writers);
+                }
+                if !cached.has_gate_baselines && memo.repository_events.is_none() {
+                    memo.repository_events = Some(Arc::clone(&repository_events));
+                }
+            });
+        }
+        let scope_lock = std::sync::OnceLock::new();
+        let _ = scope_lock.set(scope);
+        let repo_events_lock = std::sync::OnceLock::new();
+        let _ = repo_events_lock.set(repository_events);
+        crate::perf::cache("repo_inputs_cache", true);
+        Some(LedgerRead {
+            store,
+            batches: cached.batches,
+            scope: scope_lock,
+            rewrites: Default::default(),
+            repository_events: repo_events_lock,
+            landings: Default::default(),
+            closed_cache: Default::default(),
+        })
+    }
+
+    pub(super) fn write_repo_inputs(read: &LedgerRead<'_>) {
+        if !summary_dir_safe(&read.store.root) || std::env::var_os(READ_COUNTS_VAR).is_some() {
+            return;
+        }
+        let Ok(scope) = read.scope() else {
+            return;
+        };
+        let Ok(repository_events) = read.repository_events() else {
+            return;
+        };
+        crate::perf::cache("repo_inputs_cache", false);
+        let mut imported_change_ids: Vec<String> = read
+            .batches
+            .iter()
+            .map(|batch| batch.change_id.clone())
+            .collect();
+        imported_change_ids.sort();
+        imported_change_ids.dedup();
+        let now_secs = chrono::Utc::now().timestamp();
+        let write_cutoff = (now_secs.saturating_sub(SUMMARY_RACY_WINDOW_SECS), 0i64);
+        let mut mode = RepoInputsMode::Record {
+            write_cutoff,
+            racy_out: BTreeMap::new(),
+        };
+        let Some(inputs_digest) =
+            compute_repo_inputs_digest(read.store, &imported_change_ids, &mut mode)
+        else {
+            return;
+        };
+        let racy_hashes = match mode {
+            RepoInputsMode::Record { racy_out, .. } => racy_out,
+            RepoInputsMode::Validate { .. } => BTreeMap::new(),
+        };
+        let mut has_gate_baselines = false;
+        let mut filtered_repo_events = Vec::with_capacity(repository_events.len());
+        for event in repository_events {
+            if matches!(event.payload, Payload::GateBaselineRecorded { .. }) {
+                has_gate_baselines = true;
+            } else {
+                filtered_repo_events.push(event.clone());
+            }
+        }
+        let repo_writers = compact_writers(&SessionWriter::of(repository_events));
+        let payload = RepoInputsCache {
+            version: CACHE_VERSION,
+            repository_id: read.store.repository_id.clone(),
+            operator_policy_path: read
+                .store
+                .operator_policy_path
+                .as_deref()
+                .and_then(Path::to_str)
+                .map(str::to_owned),
+            inputs_digest,
+            racy_hashes,
+            imported_change_ids,
+            batches: read.batches.clone(),
+            scope: (**scope).clone(),
+            repository_events: filtered_repo_events,
+            has_gate_baselines,
+            repo_writers,
+        };
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        let dir = read.store.root.join("cache");
+        if create_private_dir_all(&dir).is_err() || !summary_dir_safe(&read.store.root) {
+            return;
+        }
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let staged = dir.join(format!(
+            ".{REPO_INPUTS_FILENAME}.{}.{seq}.tmp",
+            std::process::id()
+        ));
+        let wrote = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staged)
+            .and_then(|mut file| file.write_all(&bytes))
+            .is_ok();
+        if wrote {
+            if fs::rename(&staged, repo_inputs_path(read.store)).is_err() {
+                let _ = fs::remove_file(&staged);
+            }
+        } else {
+            let _ = fs::remove_file(&staged);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Packed closed-summary index (`.git/arc/cache/closed-summary-v1.json`)
+    // -----------------------------------------------------------------------
+
+    const SUMMARY_FILENAME: &str = "closed-summary-v1.json";
+    const SUMMARY_RACY_WINDOW_SECS: i64 = 2;
+
+    #[derive(Serialize, Deserialize)]
+    struct SummaryIndex {
+        version: u32,
+        shared_context_digest: String,
+        entries: BTreeMap<String, SummaryEntry>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct SummaryEntry {
+        overlay_digest: String,
+        accepted_target: String,
+        events_dir_present: bool,
+        events_digest: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        racy_file_hashes: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        writers: Vec<CachedSessionWriter>,
+        summary: crate::state::CachedClosedSummary,
+    }
+
+    fn summary_path(store: &Store) -> PathBuf {
+        store.root.join("cache").join(SUMMARY_FILENAME)
+    }
+
+    fn summary_dir_safe(root: &Path) -> bool {
+        not_symlink(root) && not_symlink(&root.join("cache"))
+    }
+
+    fn scanned_events_digest(dir_present: bool, files: &[ScannedEventFile]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"arc-closed-summary-events/1");
+        hasher.update([u8::from(dir_present)]);
+        hasher.update((files.len() as u64).to_le_bytes());
+        for file in files {
+            hash_str(&mut hasher, b"s", &file.stem);
+            hasher.update(file.len.to_le_bytes());
+            hasher.update(file.ino.to_le_bytes());
+            hasher.update(file.mtime_sec.to_le_bytes());
+            hasher.update(file.mtime_nsec.to_le_bytes());
+            hasher.update(file.ctime_sec.to_le_bytes());
+            hasher.update(file.ctime_nsec.to_le_bytes());
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    fn compute_overlay_digest(read: &LedgerRead<'_>, change_id: &str) -> Option<String> {
+        let landings = read.landings().ok()?;
+        let derived = landings.derived_events(change_id);
+        let has_batch = read
+            .batches
+            .iter()
+            .any(|batch| batch.change_id == change_id);
+        if !has_batch && derived.is_empty() {
+            return Some(String::new());
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"arc-closed-summary-overlay/1");
+        for batch in &read.batches {
+            if batch.change_id == change_id {
+                let encoded = serde_json::to_vec(&batch.events).ok()?;
+                hasher.update(b"batch");
+                hasher.update((encoded.len() as u64).to_le_bytes());
+                hasher.update(&encoded);
+            }
+        }
+        for event in &derived {
+            let encoded = serde_json::to_vec(event).ok()?;
+            hasher.update(b"derived");
+            hasher.update((encoded.len() as u64).to_le_bytes());
+            hasher.update(&encoded);
+        }
+        Some(hex::encode(hasher.finalize()))
+    }
+
+    /// Collapse one change's event writers to at most 2 records per unique
+    /// `(harness, session)` while preserving exact `RecentSession::observe`
+    /// semantics across arbitrary replay orders.
+    pub(super) fn compact_writers(writers: &[SessionWriter]) -> Vec<CachedSessionWriter> {
+        struct SessionTrack {
+            last_model: Option<(chrono::DateTime<chrono::Utc>, String)>,
+            max_ts: chrono::DateTime<chrono::Utc>,
+            model_at_max: Option<String>,
+        }
+        let mut per_session: BTreeMap<(&str, &str), SessionTrack> = BTreeMap::new();
+        for w in writers {
+            let entry = per_session
+                .entry((w.harness.as_str(), w.session.as_str()))
+                .or_insert_with(|| SessionTrack {
+                    last_model: None,
+                    max_ts: w.created_at,
+                    model_at_max: None,
+                });
+            if w.created_at >= entry.max_ts {
+                entry.max_ts = w.created_at;
+                if let Some(model) = &w.model {
+                    entry.model_at_max = Some(model.clone());
+                    entry.last_model = Some((w.created_at, model.clone()));
+                } else if entry
+                    .last_model
+                    .as_ref()
+                    .is_some_and(|(ts, _)| *ts == w.created_at)
+                {
+                    // Model already recorded at this exact timestamp.
+                } else {
+                    entry.model_at_max = None;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(per_session.len());
+        for ((harness, session), track) in per_session {
+            if let Some(model) = track.model_at_max {
+                out.push(CachedSessionWriter {
+                    harness: harness.to_string(),
+                    session: session.to_string(),
+                    created_at: track.max_ts,
+                    model: Some(model),
+                });
+            } else {
+                if let Some((model_ts, model)) = track.last_model {
+                    out.push(CachedSessionWriter {
+                        harness: harness.to_string(),
+                        session: session.to_string(),
+                        created_at: model_ts,
+                        model: Some(model),
+                    });
+                }
+                out.push(CachedSessionWriter {
+                    harness: harness.to_string(),
+                    session: session.to_string(),
+                    created_at: track.max_ts,
+                    model: None,
+                });
+            }
+        }
+        out
+    }
+
+    fn summary_events_match(
+        store: &Store,
+        change_id: &str,
+        entry: &SummaryEntry,
+        cache_mtime: (i64, i64),
+    ) -> bool {
+        let Some((dir_present, actual)) = scan_event_dir(store, change_id) else {
+            return false;
+        };
+        if dir_present != entry.events_dir_present {
+            return false;
+        }
+        if scanned_events_digest(dir_present, &actual) != entry.events_digest {
+            return false;
+        }
+        for act in &actual {
+            if (act.mtime_sec, act.mtime_nsec) >= cache_mtime
+                || (act.ctime_sec, act.ctime_nsec) >= cache_mtime
+            {
+                let Some(expected_sha) = entry.racy_file_hashes.get(&act.stem) else {
+                    return false;
+                };
+                let path = store
+                    .events_dir(change_id)
+                    .join(format!("{}.json", act.stem));
+                let Ok(bytes) = fs::read(&path) else {
+                    return false;
+                };
+                if sha256_hex(&bytes) != *expected_sha {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn build_summary_entry(
+        read: &LedgerRead<'_>,
+        change_id: &str,
+        state: &crate::state::ChangeState,
+        write_cutoff: (i64, i64),
+    ) -> Option<SummaryEntry> {
+        let summary = crate::state::CachedClosedSummary::from_state(state)?;
+        if ids::validate_id_component(change_id).is_err() {
+            return None;
+        }
+        // Skip caching changes with VerificationBaseReused so cross-change reuse stays derived live.
+        if let Ok(events) = read.held_events(change_id) {
+            if events
+                .iter()
+                .any(|event| matches!(event.payload, Payload::VerificationBaseReused { .. }))
+            {
+                return None;
+            }
+        }
+        let overlay_digest = compute_overlay_digest(read, change_id)?;
+        let (events_dir_present, scanned) = scan_event_dir(read.store, change_id)?;
+        let events_digest = scanned_events_digest(events_dir_present, &scanned);
+        let events_dir = read.store.events_dir(change_id);
+        let mut racy_file_hashes = BTreeMap::new();
+        for file in &scanned {
+            if (file.mtime_sec, file.mtime_nsec) >= write_cutoff
+                || (file.ctime_sec, file.ctime_nsec) >= write_cutoff
+            {
+                let path = events_dir.join(format!("{}.json", file.stem));
+                let sha = if let Some(bytes) = shared::cached_file(&path) {
+                    sha256_hex(&bytes)
+                } else if let Ok(bytes) = fs::read(&path) {
+                    sha256_hex(&bytes)
+                } else {
+                    return None;
+                };
+                racy_file_hashes.insert(file.stem.clone(), sha);
+            }
+        }
+        let writers = read
+            .store
+            .held_writers(change_id)
+            .map(|w| compact_writers(&w))
+            .unwrap_or_default();
+        Some(SummaryEntry {
+            overlay_digest,
+            accepted_target: crate::declarations::accepted_target(state).to_string(),
+            events_dir_present,
+            events_digest,
+            racy_file_hashes,
+            writers,
+            summary,
+        })
+    }
+
+    fn hydrate_summary_state(
+        read: &LedgerRead<'_>,
+        change_id: &str,
+        entry: SummaryEntry,
+    ) -> Option<(crate::state::ChangeState, Vec<SessionWriter>)> {
+        let scope = read.scope().ok()?;
+        let rewrites = read.rewrites_shared().ok()?;
+        let landings = read.landings().ok()?;
+        let budget_suspensions = read.closed_cache.budget_suspensions(read)?;
+        let candidate_destinations = read.closed_cache.candidate_destinations(read)?;
+
+        let mut state = entry.summary.into_state();
+        state.review_clearance = read.store.review_clearance;
+        if !budget_suspensions.is_empty() {
+            state.budget_suspensions = budget_suspensions.to_vec();
+        }
+        state.privilege_scope = Some(Arc::clone(scope));
+        if !rewrites.is_empty() {
+            state.rewrites = Arc::clone(rewrites);
+        }
+        state.lands_with = landings.partners(change_id);
+        state.cross_repo_lands_with = landings.cross_repo_partners(change_id);
+        state.pending_landing = landings.pending(change_id).map(str::to_string);
+        if state.debt.is_some() {
+            state.settle_debt();
+        }
+
+        if candidate_destinations.contains(change_id) {
+            let repository_events = read.repository_events().ok()?;
+            let mut round_trip = std::mem::take(&mut state.round_trip);
+            round_trip.join(
+                &state,
+                repository_events,
+                &crate::custody::Custody::at(&read.store.root),
+            );
+            state.round_trip = round_trip;
+        }
+
+        let writers: Vec<SessionWriter> = entry
+            .writers
+            .into_iter()
+            .map(|w| SessionWriter {
+                harness: w.harness,
+                session: w.session,
+                created_at: w.created_at,
+                model: w.model,
+            })
+            .collect();
+        Some((state, writers))
+    }
+
+    fn write_summary_index(store: &Store, index: &SummaryIndex) {
+        if !summary_dir_safe(&store.root) {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(index) else {
+            return;
+        };
+        let dir = store.root.join("cache");
+        if create_private_dir_all(&dir).is_err() || !summary_dir_safe(&store.root) {
+            return;
+        }
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let staged = dir.join(format!(
+            ".{SUMMARY_FILENAME}.{}.{seq}.tmp",
+            std::process::id()
+        ));
+        let wrote = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staged)
+            .and_then(|mut file| file.write_all(&bytes))
+            .is_ok();
+        if wrote {
+            if fs::rename(&staged, summary_path(store)).is_err() {
+                let _ = fs::remove_file(&staged);
+            }
+        } else {
+            let _ = fs::remove_file(&staged);
+        }
+    }
+
+    pub(super) struct PreloadedSummaryIndex {
+        index: SummaryIndex,
+        mtime: (i64, i64),
+    }
+
+    /// Read and deserialize `.git/arc/cache/closed-summary-v1.json` without
+    /// validating its context digest yet, so parsing can overlap with
+    /// `try_open_cached_read`.
+    pub(super) fn preload_summary_index(store: &Store) -> Option<PreloadedSummaryIndex> {
+        if !summary_dir_safe(&store.root) {
+            return None;
+        }
+        let path = summary_path(store);
+        let (bytes, mtime) = open_cache_file_nofollow(&path)?;
+        let index: SummaryIndex = serde_json::from_slice(&bytes).ok()?;
+        if index.version != CACHE_VERSION {
+            return None;
+        }
+        Some(PreloadedSummaryIndex { index, mtime })
+    }
+
+    /// Read orientation-ready states for every change in `change_ids`, serving
+    /// validated closed changes from `.git/arc/cache/closed-summary-v1.json`
+    /// and falling back per-change to `read.reduce(id)` for open, new, or
+    /// invalidated changes.
+    pub(super) fn read_orientation_states(
+        read: &LedgerRead<'_>,
+        change_ids: &[String],
+        preloaded: Option<PreloadedSummaryIndex>,
+        persist: bool,
+    ) -> Vec<Result<crate::state::ChangeState>> {
+        let dir_safe = summary_dir_safe(&read.store.root);
+        // Pre-warm shared read inputs once before fanning out across threads.
+        let _ = read.scope();
+        let _ = read.rewrites();
+        let _ = read.landings();
+        let shared_context = read.closed_cache.shared_context(read).map(str::to_owned);
+
+        let loaded_index: Option<(SummaryIndex, (i64, i64))> = if dir_safe {
+            shared_context.as_deref().and_then(|expected_ctx| {
+                let candidate = preloaded.or_else(|| preload_summary_index(read.store))?;
+                if candidate.index.shared_context_digest != expected_ctx {
+                    return None;
+                }
+                Some((candidate.index, candidate.mtime))
+            })
+        } else {
+            None
+        };
+
+        let mut loaded_entries: BTreeMap<String, SummaryEntry> = BTreeMap::new();
+        let mut cache_mtime = (0i64, 0i64);
+        let had_index = if let Some((index, mtime)) = loaded_index {
+            loaded_entries = index.entries;
+            cache_mtime = mtime;
+            true
+        } else {
+            false
+        };
+
+        // Partition `loaded_entries` into per-change slots aligned with
+        // `change_ids` so worker threads can validate and hydrate in parallel
+        // without copying or locking a shared map.
+        let mut entry_slots: Vec<Option<SummaryEntry>> = change_ids
+            .iter()
+            .map(|id| loaded_entries.remove(id))
+            .collect();
+        let had_removed_keys = !loaded_entries.is_empty();
+
+        // Check target ladders once per distinct target before parallel fanout.
+        if let Some(git_dir) = read.store.review_context_git_dir() {
+            let targets: BTreeSet<&str> = entry_slots
+                .iter()
+                .flatten()
+                .map(|entry| entry.accepted_target.as_str())
+                .collect();
+            for target in targets {
+                let _ = read
+                    .closed_cache
+                    .accepted_target_has_no_ladder(git_dir, target);
+            }
+        }
+
+        let now_secs = chrono::Utc::now().timestamp();
+        let write_cutoff = (now_secs.saturating_sub(SUMMARY_RACY_WINDOW_SECS), 0i64);
+
+        struct HitMeta {
+            overlay_digest: String,
+            accepted_target: String,
+            events_dir_present: bool,
+            events_digest: String,
+            racy_file_hashes: BTreeMap<String, String>,
+        }
+
+        enum Outcome {
+            Hit(Box<crate::state::ChangeState>, Vec<SessionWriter>, HitMeta),
+            Reduced(
+                Box<Result<crate::state::ChangeState>>,
+                Option<Box<SummaryEntry>>,
+            ),
+            Held(Box<crate::state::ChangeState>),
+        }
+
+        let process_one = |change_id: &str, candidate: Option<SummaryEntry>| -> Outcome {
+            if let Some(held) = read.store.held_state(change_id) {
+                crate::perf::cache("change_states", true);
+                return Outcome::Held(Box::new(held.as_ref().clone()));
+            }
+            crate::perf::cache("change_states", false);
+            if let Some(entry) = candidate {
+                let ladder_ok = read.store.review_context_git_dir().is_none_or(|git_dir| {
+                    read.closed_cache
+                        .accepted_target_has_no_ladder(git_dir, &entry.accepted_target)
+                });
+                let overlay_ok = compute_overlay_digest(read, change_id)
+                    .is_some_and(|digest| digest == entry.overlay_digest);
+                if ladder_ok
+                    && overlay_ok
+                    && summary_events_match(read.store, change_id, &entry, cache_mtime)
+                {
+                    let meta = HitMeta {
+                        overlay_digest: entry.overlay_digest.clone(),
+                        accepted_target: entry.accepted_target.clone(),
+                        events_dir_present: entry.events_dir_present,
+                        events_digest: entry.events_digest.clone(),
+                        racy_file_hashes: entry.racy_file_hashes.clone(),
+                    };
+                    if let Some((state, writers)) = hydrate_summary_state(read, change_id, entry) {
+                        crate::perf::cache("closed_change_states", true);
+                        crate::perf::cache("closed_summary_index", true);
+                        return Outcome::Hit(Box::new(state), writers, meta);
+                    }
+                }
+            }
+            if had_index {
+                crate::perf::cache("closed_summary_index", false);
+            }
+            let reduced = read.reduce_with_cache(change_id, persist);
+            let new_entry = if persist {
+                reduced
+                    .as_ref()
+                    .ok()
+                    .filter(|state| state.is_closed())
+                    .and_then(|state| build_summary_entry(read, change_id, state, write_cutoff))
+                    .map(Box::new)
+            } else {
+                None
+            };
+            Outcome::Reduced(Box::new(reduced), new_entry)
+        };
+
+        const CHANGES_PER_THREAD: usize = 64;
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |count| count.get())
+            .min(8)
+            .min(change_ids.len() / CHANGES_PER_THREAD);
+
+        let outcomes: Vec<Outcome> = if workers <= 1 {
+            change_ids
+                .iter()
+                .zip(entry_slots)
+                .map(|(id, slot)| process_one(id, slot))
+                .collect()
+        } else {
+            let slots: Vec<Mutex<Option<SummaryEntry>>> =
+                entry_slots.drain(..).map(Mutex::new).collect();
+            let results: Vec<Mutex<Option<Outcome>>> =
+                change_ids.iter().map(|_| Mutex::new(None)).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(change_id) = change_ids.get(at) else {
+                            break;
+                        };
+                        let candidate = slots[at]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        let outcome = process_one(change_id, candidate);
+                        *results[at]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+                    });
+                }
+            });
+            results
+                .into_iter()
+                .map(|slot| {
+                    slot.into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .expect("every change is processed")
+                })
+                .collect()
+        };
+
+        let mut dirty = !had_index || had_removed_keys;
+        let mut states_out = Vec::with_capacity(change_ids.len());
+        let mut hit_metas: Vec<(usize, HitMeta)> = Vec::new();
+        let mut hit_writers: Vec<(String, Vec<SessionWriter>)> = Vec::new();
+        let mut hit_openings: Vec<(String, String)> = Vec::new();
+        let mut new_entries: BTreeMap<String, SummaryEntry> = BTreeMap::new();
+        for (idx, (change_id, outcome)) in change_ids.iter().zip(outcomes).enumerate() {
+            match outcome {
+                Outcome::Hit(state, writers, meta) => {
+                    if !state.review_round_origin.0.is_empty() {
+                        hit_openings.push((change_id.clone(), state.review_round_origin.0.clone()));
+                    }
+                    hit_writers.push((change_id.clone(), writers));
+                    hit_metas.push((idx, meta));
+                    states_out.push(Ok(*state));
+                }
+                Outcome::Reduced(res, maybe_entry) => {
+                    if let Some(entry) = maybe_entry {
+                        dirty = true;
+                        new_entries.insert(change_id.clone(), *entry);
+                    } else if res.as_ref().as_ref().is_ok_and(|s| s.is_closed()) {
+                        dirty = true;
+                    }
+                    states_out.push(*res);
+                }
+                Outcome::Held(state) => {
+                    if state.is_closed() {
+                        if let Some(entry) =
+                            build_summary_entry(read, change_id, &state, write_cutoff)
+                        {
+                            new_entries.insert(change_id.clone(), entry);
+                        }
+                    }
+                    states_out.push(Ok(*state));
+                }
+            }
+        }
+        if !hit_openings.is_empty() {
+            let mut openings = OPENING_IDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (change_id, opening_id) in hit_openings {
+                openings.insert((read.store.root.clone(), change_id), opening_id);
+            }
+        }
+        if !hit_writers.is_empty() && read.store.shares_reads() {
+            shared::with(&read.store.root, |memo| {
+                for (change_id, writers) in hit_writers {
+                    memo.change_writers.entry(change_id).or_insert(writers);
+                }
+            });
+        }
+
+        if persist && dirty && dir_safe {
+            for (idx, meta) in hit_metas {
+                if let Ok(state) = &states_out[idx] {
+                    if let Some(summary) = crate::state::CachedClosedSummary::from_state(state) {
+                        let change_id = &change_ids[idx];
+                        let writers = read
+                            .store
+                            .held_writers(change_id)
+                            .map(|w| compact_writers(&w))
+                            .unwrap_or_default();
+                        new_entries.insert(
+                            change_id.clone(),
+                            SummaryEntry {
+                                overlay_digest: meta.overlay_digest,
+                                accepted_target: meta.accepted_target,
+                                events_dir_present: meta.events_dir_present,
+                                events_digest: meta.events_digest,
+                                racy_file_hashes: meta.racy_file_hashes,
+                                writers,
+                                summary,
+                            },
+                        );
+                    }
+                }
+            }
+            if !new_entries.is_empty() {
+                if let Some(shared_context_digest) = shared_context {
+                    write_summary_index(
+                        read.store,
+                        &SummaryIndex {
+                            version: CACHE_VERSION,
+                            shared_context_digest,
+                            entries: new_entries,
+                        },
+                    );
+                }
+            }
+        }
+
+        states_out
     }
 }
 
@@ -6460,6 +7893,169 @@ mod tests {
             !cache_file.exists(),
             "read-only cache dir should skip write without failing"
         );
+    }
+
+    /// Claim: orientation summary and repo-inputs caches return identical
+    /// orientation states, invalidate on new events, reject symlinked cache
+    /// files without touching their targets, degrade cleanly on corruption or
+    /// read-only directories, stay disk-read-only under `read_orientation_states_readonly`,
+    /// and compact session writers losslessly.
+    #[test]
+    fn orientation_summary_and_repo_inputs_caches_validate_invalidate_and_reject_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&StoreConfig {
+                schema_version: 1,
+                repository_id: "repo".into(),
+                created_at: chrono::Utc::now(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let store = Store::open_at(dir.path()).unwrap().unwrap();
+        let change_id = "closed-orient-a1b2c3";
+        let events_dir = store.root.join("changes").join(change_id).join("events");
+        fs::create_dir_all(&events_dir).unwrap();
+        let mut seq = 1u64;
+        let mut write_ev = |body: serde_json::Value| {
+            let id = ulid::Ulid::from_parts(1_700_000_000_000 + seq * 1000, seq as u128);
+            seq += 1;
+            let mut obj = body.as_object().unwrap().clone();
+            obj.insert("schema_version".into(), serde_json::json!(1));
+            obj.insert("event_id".into(), serde_json::json!(id.to_string()));
+            obj.insert("repository_id".into(), serde_json::json!("repo"));
+            obj.insert("change_id".into(), serde_json::json!(change_id));
+            obj.insert("actor".into(), serde_json::json!("tester"));
+            obj.insert(
+                "created_at".into(),
+                serde_json::json!(chrono::Utc::now().to_rfc3339()),
+            );
+            fs::write(
+                events_dir.join(format!("{id}.json")),
+                serde_json::to_vec(&obj).unwrap(),
+            )
+            .unwrap();
+        };
+        write_ev(serde_json::json!({
+            "event_type": "change-opened",
+            "slug": "closed-orient",
+            "title": "Closed Orient",
+            "profile": "local",
+            "target_branch": "master",
+            "branch": "arc/closed-orient",
+            "base": "a".repeat(40),
+            "blocked_by": [],
+            "tags": []
+        }));
+        write_ev(serde_json::json!({
+            "event_type": "change-closed",
+            "outcome": "abandoned"
+        }));
+
+        // Cold read-only orientation read creates no cache files on disk.
+        let cache_dir = store.root.join("cache");
+        let (cold_ro, skipped) = store.read_orientation_states_readonly().unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(cold_ro.len(), 1);
+        assert!(cold_ro[change_id].is_closed());
+        assert!(
+            !cache_dir.exists(),
+            "read_orientation_states_readonly must not create cache files"
+        );
+
+        let (cold, skipped) = store.read_orientation_states().unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(cold.len(), 1);
+        assert!(cold[change_id].is_closed());
+        let summary_path = cache_dir.join("closed-summary-v1.json");
+        let repo_inputs_path = cache_dir.join("repo-inputs-v1.json");
+        assert!(summary_path.is_file());
+        assert!(repo_inputs_path.is_file());
+
+        // Warm hit returns equivalent orientation state.
+        let (warm, skipped) = store.read_orientation_states().unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(warm[change_id].title, cold[change_id].title);
+        assert_eq!(warm[change_id].branch, cold[change_id].branch);
+        assert_eq!(warm[change_id].is_closed(), cold[change_id].is_closed());
+
+        // Appending a new event invalidates the summary cache immediately.
+        write_ev(serde_json::json!({
+            "event_type": "hold-set",
+            "reason": "after-close"
+        }));
+        let (updated, skipped) = store.read_orientation_states().unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(updated[change_id].holds.len(), 1);
+
+        // Symlinked cache files are ignored and their targets are never overwritten.
+        let decoy_summary = dir.path().join("decoy-summary");
+        let decoy_repo = dir.path().join("decoy-repo");
+        fs::write(&decoy_summary, b"keep-summary").unwrap();
+        fs::write(&decoy_repo, b"keep-repo").unwrap();
+        fs::remove_file(&summary_path).unwrap();
+        fs::remove_file(&repo_inputs_path).unwrap();
+        symlink(&decoy_summary, &summary_path).unwrap();
+        symlink(&decoy_repo, &repo_inputs_path).unwrap();
+
+        let (after_symlink, skipped) = store.read_orientation_states().unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(after_symlink[change_id].holds.len(), 1);
+        assert_eq!(fs::read(&decoy_summary).unwrap(), b"keep-summary");
+        assert_eq!(fs::read(&decoy_repo).unwrap(), b"keep-repo");
+
+        // Corrupt + read-only cache dir degrades cleanly.
+        fs::remove_file(&summary_path).unwrap();
+        fs::remove_file(&repo_inputs_path).unwrap();
+        fs::write(&summary_path, b"corrupt").unwrap();
+        fs::write(&repo_inputs_path, b"corrupt").unwrap();
+        fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let (ro, skipped) = store.read_orientation_states().unwrap();
+        fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(ro[change_id].holds.len(), 1);
+
+        // compact_writers preserves newest timestamp and latest known model.
+        let t1 = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:01Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t2 = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:02Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t3 = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:03Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let writers = vec![
+            SessionWriter {
+                harness: "claude".into(),
+                session: "s1".into(),
+                created_at: t1,
+                model: Some("claude-opus-4-6#high".into()),
+            },
+            SessionWriter {
+                harness: "claude".into(),
+                session: "s1".into(),
+                created_at: t2,
+                model: Some("claude-sonnet-4-6#medium".into()),
+            },
+            SessionWriter {
+                harness: "claude".into(),
+                session: "s1".into(),
+                created_at: t3,
+                model: None,
+            },
+        ];
+        let compacted = closed_cache::compact_writers(&writers);
+        assert_eq!(compacted.len(), 2);
+        assert!(compacted
+            .iter()
+            .any(|w| w.created_at == t2 && w.model.as_deref() == Some("claude-sonnet-4-6#medium")));
+        assert!(compacted
+            .iter()
+            .any(|w| w.created_at == t3 && w.model.is_none()));
     }
 }
 

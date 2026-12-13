@@ -2477,18 +2477,26 @@ pub fn remove_worktree(cwd: &Path, path: &Path, force: bool) -> Result<()> {
 /// used when it names a non-fork branch. `None` means no safe branch was
 /// discoverable; callers must not substitute a literal branch name, because
 /// it could resolve to an unrelated history.
+fn origin_head_branch(cwd: &Path) -> Option<String> {
+    answers::optional_text(cwd, &["origin_head"], false, || {
+        Ok(git(
+            cwd,
+            &["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],
+        )
+        .ok()
+        .and_then(|branch| branch.strip_prefix("origin/").map(str::to_string))
+        .filter(|branch| !branch.is_empty()))
+    })
+    .ok()
+    .flatten()
+}
+
 pub fn default_branch(cwd: &Path) -> Option<String> {
     // `origin/HEAD` is a property of the repository, so it is asked first: the
     // primary worktree's branch is whatever someone happens to have checked
     // out, and a fork measured against that changes its answer when an
     // unrelated checkout moves.
-    let declared = git(
-        cwd,
-        &["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],
-    )
-    .ok()
-    .and_then(|branch| branch.strip_prefix("origin/").map(str::to_string))
-    .filter(|branch| !branch.is_empty() && !is_working_branch(cwd, branch));
+    let declared = origin_head_branch(cwd).filter(|branch| !is_working_branch(cwd, branch));
     if declared.is_some() {
         return declared;
     }
@@ -2504,6 +2512,28 @@ pub fn default_branch(cwd: &Path) -> Option<String> {
         .filter(|branch| !is_working_branch(cwd, branch))
 }
 
+/// `default_branch` reusing an already-loaded ledger state map so orientation
+/// callers never reopen the store or clone every change state.
+pub fn default_branch_with_states(
+    cwd: &Path,
+    states: &std::collections::BTreeMap<String, crate::state::ChangeState>,
+) -> Option<String> {
+    let working = |branch: &str| {
+        is_fork_branch(branch)
+            || branch.starts_with("arc/")
+            || states.values().any(|state| state.branch == branch)
+    };
+    let declared = origin_head_branch(cwd).filter(|branch| !working(branch));
+    if declared.is_some() {
+        return declared;
+    }
+    primary_worktree_branch(cwd)
+        .ok()
+        .flatten()
+        .filter(|branch| !branch.is_empty())
+        .filter(|branch| !working(branch))
+}
+
 /// Forks, conventional change branches, and ledger-recorded branches carry
 /// work rather than an implicit integration target. Unreadable ownership
 /// evidence prevents guessing a target.
@@ -2516,13 +2546,7 @@ fn is_working_branch(cwd: &Path, branch: &str) -> bool {
         let Some(store) = crate::store::Store::open_at_for(&root, cwd)? else {
             return Ok(false);
         };
-        let read = store.read()?;
-        for id in read.change_ids()? {
-            if read.state(&id)?.branch == branch {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        store.has_recorded_branch(branch)
     })();
     recorded.unwrap_or(true)
 }
@@ -2590,25 +2614,53 @@ pub fn divergence(cwd: &Path, target: &str, branch: &str) -> Result<(usize, usiz
     Ok((behind, ahead))
 }
 
-/// Each local branch's `(behind, ahead)` against `target`, as [`divergence`]
-/// counts it, from one `for-each-ref`; `None` when this Git cannot answer
-/// them that way.
-pub fn branch_divergences(
+/// One local branch with its tip timestamp and optional `(behind, ahead)`
+/// divergence against a target branch, fetched in one `for-each-ref`.
+#[derive(Debug, Clone)]
+pub struct BranchTipWithDivergence {
+    pub name: String,
+    pub committed_at: Option<i64>,
+    pub divergence: Option<(usize, usize)>,
+}
+
+/// Every local branch's tip timestamp and `(behind, ahead)` divergence against
+/// `target` in a single `git for-each-ref` process. Falls back to `branch_tips`
+/// (with `divergence: None`) when this Git does not support `ahead-behind`.
+pub fn branch_tips_with_divergences(
     cwd: &Path,
     target: &str,
-) -> Option<std::collections::HashMap<String, (usize, usize)>> {
-    let format = format!("--format=%(refname:short)%00%(ahead-behind:{target})");
-    let out = git(cwd, &["for-each-ref", &format, "refs/heads/"]).ok()?;
-    out.lines()
-        .map(|line| {
-            let (name, counts) = line.split_once('\0')?;
-            let (ahead, behind) = counts.trim().split_once(' ')?;
-            Some((
-                name.to_string(),
-                (behind.parse().ok()?, ahead.parse().ok()?),
-            ))
+) -> Result<Vec<BranchTipWithDivergence>> {
+    let format =
+        format!("--format=%(refname:short)%00%(committerdate:unix)%00%(ahead-behind:{target})");
+    if let Ok(out) = git(cwd, &["for-each-ref", &format, "refs/heads/"]) {
+        let parsed: Option<Vec<BranchTipWithDivergence>> = out
+            .lines()
+            .map(|line| {
+                let mut fields = line.split('\0');
+                let name = fields.next()?.to_string();
+                let committed_at = fields.next().and_then(|value| value.trim().parse().ok());
+                let counts = fields.next()?;
+                let (ahead, behind) = counts.trim().split_once(' ')?;
+                let divergence = Some((behind.parse().ok()?, ahead.parse().ok()?));
+                Some(BranchTipWithDivergence {
+                    name,
+                    committed_at,
+                    divergence,
+                })
+            })
+            .collect();
+        if let Some(rows) = parsed {
+            return Ok(rows);
+        }
+    }
+    Ok(branch_tips(cwd)?
+        .into_iter()
+        .map(|tip| BranchTipWithDivergence {
+            name: tip.name,
+            committed_at: tip.committed_at,
+            divergence: None,
         })
-        .collect()
+        .collect())
 }
 
 /// The upstream a local branch is configured to track (`branch.<name>.remote`
@@ -4655,11 +4707,14 @@ fn read_changed_paths_of(
 /// sets it, for a plumbing diff that applies none of its own. Unknown
 /// settings require the individual command, which may reject them.
 fn rename_detection(cwd: &Path) -> Option<&'static str> {
-    let setting = git(
-        cwd,
-        &["config", "--default", "true", "--get", "diff.renames"],
-    )
-    .ok()?;
+    let setting = answers::optional_text(cwd, &["diff_renames"], true, || {
+        Ok(git(
+            cwd,
+            &["config", "--default", "true", "--get", "diff.renames"],
+        )
+        .ok())
+    })
+    .ok()??;
     match setting.to_ascii_lowercase().as_str() {
         "false" | "no" | "off" | "0" => Some("--no-renames"),
         "true" | "yes" | "on" | "1" => Some("-M"),

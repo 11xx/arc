@@ -215,7 +215,11 @@ pub(crate) fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 .map(|policy| policy.policy.review_clearance)
                 .unwrap_or(crate::policy::ReviewClearance::Assessed);
         }
-        let (states, warnings) = store.read_states()?;
+        let (states, warnings) = if args.packet {
+            store.read_states()?
+        } else {
+            store.read_orientation_states()?
+        };
         if !warnings.is_empty() {
             bail!("cannot establish the owed queue:\n{}", warnings.join("\n"));
         }

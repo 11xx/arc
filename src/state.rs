@@ -6816,7 +6816,7 @@ impl DischargeBar {
     }
 }
 
-pub(crate) use closed_cache_codec::{CachedChangeState, CachedClosureState};
+pub(crate) use closed_cache_codec::{CachedChangeState, CachedClosedSummary, CachedClosureState};
 
 /// Lossless serialization codec for closed-change derived cache entries.
 ///
@@ -7023,6 +7023,33 @@ mod closed_cache_codec {
     }
 
     impl CachedBrief {
+        fn from_ref_header(b: &Brief) -> Self {
+            Self {
+                origin: String::new(),
+                event_id: b.event_id.clone(),
+                ts: b.ts,
+                actor: String::new(),
+                on_behalf_of: None,
+                harness: None,
+                model: None,
+                session: None,
+                session_link: None,
+                title: None,
+                body: String::new(),
+                caused_by: Vec::new(),
+                base_revision: None,
+                acceptance_probes: Vec::new(),
+                plan_ref: b.plan_ref.clone(),
+                plan_slice: b.plan_slice.clone(),
+                plan_source: b.plan_source.clone(),
+                must_read: Vec::new(),
+                scaffold: None,
+                required_sections: Vec::new(),
+                siblings_mode: None,
+                siblings: Vec::new(),
+            }
+        }
+
         fn from_ref(b: &Brief) -> Self {
             let Brief {
                 origin,
@@ -7570,6 +7597,43 @@ mod closed_cache_codec {
     }
 
     impl CachedClosureState {
+        pub(crate) fn from_ref_without_authorization(c: &ClosureState) -> Self {
+            let mut copy = Self::from_ref(c);
+            copy.authorization = None;
+            copy
+        }
+
+        pub(crate) fn from_ref_with_danger_only(c: &ClosureState) -> Self {
+            let mut copy = Self::from_ref(c);
+            copy.authorization = c.authorization.as_ref().and_then(|auth| {
+                auth.danger.clone().map(|danger| AuthorizationBasis {
+                    reviewed_with_findings: None,
+                    replayed_approval: None,
+                    budget_rules: None,
+                    selected_verdict_provenance: None,
+                    verdict_event_id: None,
+                    external_verdict: None,
+                    gate_evidence: BTreeMap::new(),
+                    prerequisites: Vec::new(),
+                    provisional_prerequisites: Vec::new(),
+                    blocking_findings: Vec::new(),
+                    holds: Vec::new(),
+                    gates: BTreeMap::new(),
+                    policy: NormalizedPolicy {
+                        replica: crate::import_authorization::ReplicaPolicy::default(),
+                        forbid_self_approval: false,
+                        require_declared_actor: false,
+                        provenance_git_identity: String::new(),
+                        declared_by: BTreeMap::new(),
+                    },
+                    danger: Some(danger),
+                    audit_debt_event_id: None,
+                    verdict_provisional: None,
+                })
+            });
+            copy
+        }
+
         pub(crate) fn from_ref(c: &ClosureState) -> Self {
             let ClosureState {
                 origin_replica_id,
@@ -8131,6 +8195,304 @@ mod closed_cache_codec {
                 round_trip,
                 rewrites: empty_rewrites(),
             })
+        }
+    }
+
+    /// Compact serialized cache payload for a closed `ChangeState` used by
+    /// read-only orientation views (`list --open`, `debt-list`, `inbox`,
+    /// `resume --startup`, `catchup`). Omits heavy per-change histories
+    /// (`verifications`, `closure.authorization`, `verification_runs`,
+    /// `verdicts`, `messages`, `comments`, `changelog`) and retains full
+    /// debt/patchset/brief/attribution fields only for closed changes with
+    /// outstanding audit debt or deferred findings.
+    #[derive(Serialize, Deserialize)]
+    pub(crate) struct CachedClosedSummary {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        provisional_signature_successors: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        provisional_integrations: Vec<Event>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        provisional_resolutions: Vec<Event>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        model_attributions: BTreeMap<String, ModelAttribution>,
+        change_id: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        contribution_roles: BTreeMap<String, Vec<String>>,
+        slug: String,
+        title: String,
+        profile: String,
+        target_branch: String,
+        branch: String,
+        base: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+        opened_by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened_on_behalf_of: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened_harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened_session_link: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        journal_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        journal_ref_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_fork: Option<ForkProvenance>,
+        review_round_origin: (String, String),
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocked_by: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assigned_to: Option<String>,
+        #[serde(default)]
+        priority: i32,
+        opened_at: DateTime<Utc>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        patchsets: Vec<CachedPatchset>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        briefs: Vec<CachedBrief>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        findings: BTreeMap<String, FindingState>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        audit_verdicts: Vec<AuditVerdictEntry>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        audit_findings: BTreeMap<String, FindingState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        debt: Option<CachedDebt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        superseded_debt: Option<CachedDebt>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        debt_importance_history: Vec<DebtImportanceEntry>,
+        #[serde(default)]
+        dangerous: bool,
+        closure: CachedClosureState,
+    }
+
+    impl CachedClosedSummary {
+        /// Encode a closed `ChangeState` for compact orientation reads when it
+        /// satisfies the same cacheability boundary as `CachedChangeState`.
+        pub(crate) fn from_state(state: &ChangeState) -> Option<Self> {
+            let closure = state.closure.as_ref()?;
+            if state.review_context.is_some()
+                || !state.guard_decisions.is_empty()
+                || !state.correction_reports.is_empty()
+                || state.forge != crate::forge::ForgeState::default()
+                || !state.round_trip.disclosures.is_empty()
+                || !state.round_trip.origins.is_empty()
+            {
+                return None;
+            }
+            let has_outstanding_debt = state.debt_outstanding();
+            let deferred_findings = |map: &BTreeMap<String, FindingState>| {
+                map.iter()
+                    .filter(|(_, finding)| finding.current_deferral().is_some())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let has_plan_ref = state.briefs.iter().any(|b| b.plan_ref.is_some());
+            let briefs = if has_outstanding_debt || has_plan_ref {
+                state
+                    .briefs
+                    .iter()
+                    .map(CachedBrief::from_ref_header)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let patchsets = if has_outstanding_debt {
+                state
+                    .patchsets
+                    .iter()
+                    .map(CachedPatchset::from_ref)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let model_attributions = if has_outstanding_debt {
+                state.model_attributions.clone()
+            } else {
+                BTreeMap::new()
+            };
+            let contribution_roles = if has_outstanding_debt {
+                state.contribution_roles.clone()
+            } else {
+                BTreeMap::new()
+            };
+            let audit_verdicts = if has_outstanding_debt {
+                state.audit_verdicts.clone()
+            } else {
+                Vec::new()
+            };
+            let debt = if has_outstanding_debt {
+                state.debt.as_ref().map(CachedDebt::from_ref)
+            } else {
+                None
+            };
+            let superseded_debt = if has_outstanding_debt {
+                state.superseded_debt.as_deref().map(CachedDebt::from_ref)
+            } else {
+                None
+            };
+            let debt_importance_history = if has_outstanding_debt {
+                state.debt_importance_history.clone()
+            } else {
+                Vec::new()
+            };
+            Some(Self {
+                provisional_signature_successors: state.provisional_signature_successors.clone(),
+                provisional_integrations: state.provisional_integrations.clone(),
+                provisional_resolutions: state.provisional_resolutions.clone(),
+                model_attributions,
+                change_id: state.change_id.clone(),
+                contribution_roles,
+                slug: state.slug.clone(),
+                title: state.title.clone(),
+                profile: state.profile.clone(),
+                target_branch: state.target_branch.clone(),
+                branch: state.branch.clone(),
+                base: state.base.clone(),
+                worktree: state.worktree.clone(),
+                opened_by: state.opened_by.clone(),
+                opened_on_behalf_of: state.opened_on_behalf_of.clone(),
+                opened_harness: state.opened_harness.clone(),
+                opened_model: state.opened_model.clone(),
+                opened_session: state.opened_session.clone(),
+                opened_session_link: state.opened_session_link.clone(),
+                journal_ref: state.journal_ref.clone(),
+                journal_ref_digest: state.journal_ref_digest.clone(),
+                from_fork: state.from_fork.clone(),
+                review_round_origin: state.review_round_origin.clone(),
+                blocked_by: state.blocked_by.clone(),
+                tags: state.tags.clone(),
+                assigned_to: state.assigned_to.clone(),
+                priority: state.priority,
+                opened_at: state.opened_at,
+                patchsets,
+                briefs,
+                findings: deferred_findings(&state.findings),
+                audit_verdicts,
+                audit_findings: deferred_findings(&state.audit_findings),
+                debt,
+                superseded_debt,
+                debt_importance_history,
+                dangerous: state.dangerous,
+                closure: if has_outstanding_debt {
+                    // `settle_debt()` derives `debt.importance` from
+                    // `closure.authorization.danger`, so debt-outstanding
+                    // changes retain only that field from `authorization`.
+                    CachedClosureState::from_ref_with_danger_only(closure)
+                } else {
+                    CachedClosureState::from_ref_without_authorization(closure)
+                },
+            })
+        }
+
+        /// Reconstruct an orientation-ready `ChangeState` for a closed change.
+        pub(crate) fn into_state(self) -> ChangeState {
+            let closure = self.closure.into_value();
+            let round_trip = crate::forge_round_trip::RoundTrip {
+                local_integration_revision: closure.integrated_commit.clone(),
+                accepting_patchset: closure.source_patchset_id.clone(),
+                ..Default::default()
+            };
+            ChangeState {
+                budget_raises: Vec::new(),
+                budget_suspensions: Vec::new(),
+                direct_executions: BTreeMap::new(),
+                review_context: None,
+                privilege_scope: None,
+                review_clearance: crate::policy::ReviewClearance::default(),
+                schema: CHANGE_STATE_SCHEMA,
+                provisional_signature_successors: self.provisional_signature_successors,
+                recovered_falsification_revisions: BTreeSet::new(),
+                provisional_integrations: self.provisional_integrations,
+                provisional_resolutions: self.provisional_resolutions,
+                model_attributions: self.model_attributions,
+                change_id: self.change_id,
+                contribution_roles: self.contribution_roles,
+                slug: self.slug,
+                title: self.title,
+                profile: self.profile,
+                iterating: false,
+                target_branch: self.target_branch,
+                branch: self.branch,
+                base: self.base,
+                worktree: self.worktree,
+                worktree_created: false,
+                worktree_owner_token: None,
+                slot: None,
+                opened_by: self.opened_by,
+                opened_on_behalf_of: self.opened_on_behalf_of,
+                opened_harness: self.opened_harness,
+                opened_model: self.opened_model,
+                opened_session: self.opened_session,
+                opened_session_link: self.opened_session_link,
+                journal_ref: self.journal_ref,
+                journal_ref_digest: self.journal_ref_digest,
+                from_fork: self.from_fork,
+                inherited_brief_scaffold: None,
+                review_round_origin: self.review_round_origin,
+                review_rounds: None,
+                review_rounds_unlimited: false,
+                review_rounds_override: None,
+                guard_decisions: Vec::new(),
+                correction_reports: Vec::new(),
+                milestone_review_rounds: None,
+                final_round_max_lines: None,
+                milestone_final_round_max_lines: None,
+                inherited_must_read: Vec::new(),
+                blocked_by: self.blocked_by,
+                tags: self.tags,
+                assigned_to: self.assigned_to,
+                priority: self.priority,
+                opened_at: self.opened_at,
+                patchsets: self
+                    .patchsets
+                    .into_iter()
+                    .map(CachedPatchset::into_value)
+                    .collect(),
+                briefs: self
+                    .briefs
+                    .into_iter()
+                    .map(CachedBrief::into_value)
+                    .collect(),
+                changelog: None,
+                messages: Vec::new(),
+                comments: Vec::new(),
+                findings: self.findings,
+                verdicts: Vec::new(),
+                external_verdicts: Vec::new(),
+                ready_to_send: None,
+                audit_verdicts: self.audit_verdicts,
+                audit_findings: self.audit_findings,
+                debt: self.debt.map(CachedDebt::into_value),
+                superseded_debt: self.superseded_debt.map(|debt| Box::new(debt.into_value())),
+                debt_importance_history: self.debt_importance_history,
+                dirty_tree_waiver: None,
+                kept: Vec::new(),
+                dangerous: self.dangerous,
+                blocked_on_stages: Vec::new(),
+                lands_with: Vec::new(),
+                cross_repo_lands_with: Vec::new(),
+                pending_landing: None,
+                verifications: Vec::new(),
+                post_integration_verifications: Vec::new(),
+                set_aside: Vec::new(),
+                verification_runs: Vec::new(),
+                claim: None,
+                retired_claim_ids: BTreeSet::new(),
+                holds: BTreeMap::new(),
+                closure: Some(closure),
+                forge: crate::forge::ForgeState::default(),
+                round_trip,
+                rewrites: empty_rewrites(),
+            }
         }
     }
 }

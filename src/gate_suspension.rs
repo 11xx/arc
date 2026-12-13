@@ -111,7 +111,10 @@ pub fn in_force(recorded: &[Suspension], now: DateTime<Utc>) -> Vec<Suspension> 
 /// The suspensions in force on `store`'s ledger now.
 pub fn in_force_on(store: &crate::store::Store) -> anyhow::Result<Vec<Suspension>> {
     Ok(in_force(
-        &recorded(&store.repository_events()?, &store.repository_id),
+        &recorded(
+            &store.orientation_repository_events()?,
+            &store.repository_id,
+        ),
         Utc::now(),
     ))
 }

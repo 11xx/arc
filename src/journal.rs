@@ -8582,10 +8582,29 @@ fn filed_report_in_with_states(
                     return Ok(std::sync::Arc::clone(states));
                 }
             }
-            store.readable_states_shared()
+            store.readable_orientation_states_shared()
         })
         .transpose()?
         .unwrap_or_default();
+    // Pre-index change promotions by journal artifact filename once so filing
+    // lookup is O(|changes| + |artifacts|) instead of O(|artifacts| * |changes|).
+    let mut promotions_by_file: HashMap<&str, Vec<&str>> = HashMap::new();
+    for change in changes.values() {
+        if let Some(ref_file) = change.journal_ref.as_deref() {
+            promotions_by_file
+                .entry(ref_file)
+                .or_default()
+                .push(change.change_id.as_str());
+        }
+        for brief in &change.briefs {
+            if let Some(plan_ref) = brief.plan_ref.as_deref() {
+                promotions_by_file
+                    .entry(plan_ref)
+                    .or_default()
+                    .push(change.change_id.as_str());
+            }
+        }
+    }
     let now = Utc::now();
     let mut groups: std::collections::BTreeMap<(Option<String>, Option<String>), FiledSession> =
         std::collections::BTreeMap::new();
@@ -8624,10 +8643,10 @@ fn filed_report_in_with_states(
             .max()
             .unwrap_or(now);
         let age = now.signed_duration_since(activity).num_days().max(0);
-        let mut promotions: Vec<String> = inventory_promotions(changes.values(), file)
-            .into_iter()
-            .map(|promotion| promotion.change_id)
-            .collect();
+        let mut promotions: Vec<String> = promotions_by_file
+            .get(file)
+            .map(|ids| ids.iter().map(|id| (*id).to_string()).collect())
+            .unwrap_or_default();
         promotions.extend(
             related
                 .iter()
@@ -8823,8 +8842,8 @@ pub(crate) fn recent_sessions_from(
         target.observe(row.last_activity, row.model.as_deref());
     }
     let store = ctx.store()?;
-    let mut writers = match store.repository_events() {
-        Ok(events) => crate::store::SessionWriter::of(&events),
+    let mut writers = match store.orientation_repository_writers() {
+        Ok(writers) => writers,
         Err(error) => {
             unavailable.push(format!("repository events: {error:#}"));
             Vec::new()
@@ -14454,6 +14473,23 @@ pub(crate) fn read_events(dir: &Path) -> Result<Vec<JournalEvent>> {
     {
         return Ok(events.as_ref().clone());
     }
+    let dir_lock = {
+        let mut locks = PROJECT_LOCKS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(locks.entry(key.clone()).or_default())
+    };
+    let _guard = dir_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(events) = projected
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(events.as_ref().clone());
+    }
     let events = std::sync::Arc::new(replay_events(read_understood_records(dir)?));
     projected
         .lock()
@@ -14463,14 +14499,25 @@ pub(crate) fn read_events(dir: &Path) -> Result<Vec<JournalEvent>> {
 }
 
 type Projected = std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<Vec<JournalEvent>>>>;
+type ProjectLocks = std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>;
+type StrictProjected =
+    std::sync::Mutex<HashMap<PathBuf, Option<std::sync::Arc<Vec<JournalEvent>>>>>;
 
 static PROJECTED: std::sync::OnceLock<Projected> = std::sync::OnceLock::new();
+static PROJECT_LOCKS: std::sync::OnceLock<ProjectLocks> = std::sync::OnceLock::new();
+static STRICT_PROJECTED: std::sync::OnceLock<StrictProjected> = std::sync::OnceLock::new();
 
 /// Forget the shared projection of the journal in `dir`.
 pub(crate) fn forget_projection(dir: &Path) {
+    let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     if let Some(projected) = PROJECTED.get() {
-        let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         projected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+    }
+    if let Some(strict) = STRICT_PROJECTED.get() {
+        strict
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&key);
@@ -14486,12 +14533,24 @@ pub(crate) fn retain_projections(keep: impl Fn(&Path) -> bool) {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|dir, _| keep(dir));
     }
+    if let Some(strict) = STRICT_PROJECTED.get() {
+        strict
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|dir, _| keep(dir));
+    }
 }
 
 /// Forget every shared journal projection: the process wrote.
 pub(crate) fn forget_projections() {
     if let Some(projected) = PROJECTED.get() {
         projected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+    if let Some(strict) = STRICT_PROJECTED.get() {
+        strict
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -14661,9 +14720,28 @@ pub(crate) fn read_events_for_proof_check(cwd: &Path) -> Result<Option<Vec<Journ
 
 /// Strict replay for a local journal whose directory has already been established.
 pub(crate) fn read_events_strict_in(dir: &Path) -> Result<Option<Vec<JournalEvent>>> {
+    let shares = crate::store::shares_reads();
+    let cache_key = shares.then(|| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+    if let Some(ref key) = cache_key {
+        if let Some(cached) = STRICT_PROJECTED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+        {
+            return Ok(cached.as_ref().map(|ev| ev.as_ref().clone()));
+        }
+    }
     match std::fs::symlink_metadata(dir) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             ensure_no_dangling_ancestor_symlink(dir)?;
+            if let Some(key) = cache_key {
+                STRICT_PROJECTED
+                    .get_or_init(Default::default)
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key, None);
+            }
             return Ok(None);
         }
         Err(err) => bail!(
@@ -14683,6 +14761,13 @@ pub(crate) fn read_events_strict_in(dir: &Path) -> Result<Option<Vec<JournalEven
     match std::fs::symlink_metadata(&jsonl) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             ensure_no_dangling_ancestor_symlink(&jsonl)?;
+            if let Some(key) = cache_key {
+                STRICT_PROJECTED
+                    .get_or_init(Default::default)
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key, None);
+            }
             return Ok(None);
         }
         Err(err) => bail!(
@@ -14710,6 +14795,14 @@ pub(crate) fn read_events_strict_in(dir: &Path) -> Result<Option<Vec<JournalEven
     for (idx, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
+        }
+        // Fast path: deserialize directly into `JournalEvent` when well-formed
+        // and known, avoiding double-decoding via `serde_json::Value`.
+        if let Ok(event) = serde_json::from_str::<JournalEvent>(line) {
+            if event.known() {
+                events.push(event);
+                continue;
+            }
         }
         let value: serde_json::Value = serde_json::from_str(line).with_context(|| {
             format!("malformed JSON in {} at line {}", jsonl.display(), idx + 1)
@@ -14749,7 +14842,23 @@ pub(crate) fn read_events_strict_in(dir: &Path) -> Result<Option<Vec<JournalEven
             Err(_) => {}
         }
     }
-    Ok(Some(replay_events(events)))
+    let replayed = replay_events(events);
+    if let Some(key) = cache_key {
+        let shared = std::sync::Arc::new(replayed);
+        STRICT_PROJECTED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone(), Some(std::sync::Arc::clone(&shared)));
+        PROJECTED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_insert_with(|| std::sync::Arc::clone(&shared));
+        return Ok(Some(shared.as_ref().clone()));
+    }
+    Ok(Some(replayed))
 }
 
 fn replay_events(events: Vec<JournalEvent>) -> Vec<JournalEvent> {

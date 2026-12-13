@@ -413,7 +413,7 @@ pub(super) fn inspect(ctx: &Ctx, anchor: Anchor<'_>, view: &mut View) {
             }
         }
     } else if let Some(store) = &store {
-        match store.read_states() {
+        match store.read_orientation_states_readonly() {
             Ok((read, warnings)) => {
                 states = read;
                 if !warnings.is_empty() {

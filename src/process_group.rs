@@ -90,7 +90,7 @@ pub(crate) fn write_input(input: &mut impl std::io::Write, bytes: &[u8]) -> std:
 /// until its own descendants end. Its report counts as the leader's exit,
 /// and its status as the group's.
 pub(crate) struct OwnedGroup {
-    _answers: crate::gitio::answers::WriteScope,
+    _answers: Option<crate::gitio::answers::WriteScope>,
     child: Child,
     status: Option<ExitStatus>,
     report: Option<std::fs::File>,
@@ -112,11 +112,31 @@ impl OwnedGroup {
         Ok(group)
     }
 
+    /// Spawn a read-only external command in its own process group without
+    /// invalidating in-process Git read caches for concurrent readers.
+    pub(crate) fn spawn_readonly(command: &mut impl Counted) -> std::io::Result<Self> {
+        let mut group = Self {
+            _answers: None,
+            child: command.counted_spawn()?,
+            status: None,
+            report: None,
+            control: None,
+            reported: None,
+            report_bytes: Vec::new(),
+            observation: Default::default(),
+            confinement: None,
+        };
+        let receipt = command.confinement();
+        group.set_confinement(receipt.clone());
+        group.observation.timing.confinement = receipt.map(Box::new);
+        Ok(group)
+    }
+
     /// Hold `child`, spawned as the leader of its own process group and not
     /// yet waited for.
     pub(crate) fn adopt(child: Child) -> Self {
         Self {
-            _answers: crate::gitio::answers::WriteScope::project(),
+            _answers: Some(crate::gitio::answers::WriteScope::project()),
             child,
             status: None,
             report: None,

@@ -549,7 +549,7 @@ pub fn validate_import_identities(
 /// A scope describes the ledger as it stood when it was derived. A reader that
 /// consults several changes derives it once, for its one read, and passes it
 /// to each; a reader that writes derives a fresh one after the write.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrivilegeScope {
     pub local_origin: String,
     pub authority_holder: Option<String>,

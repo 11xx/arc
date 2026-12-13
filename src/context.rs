@@ -1015,10 +1015,11 @@ fn integration_branches(states: &BTreeMap<String, ChangeState>) -> BTreeSet<Stri
         .collect()
 }
 
-pub(crate) fn unowned_surface(ctx: &Ctx) -> Result<crate::inbox::Unowned> {
-    let store = ctx.store()?;
-    let states = store.readable_states()?;
-    let forks = crate::commands::fork::list_entries(ctx).unwrap_or_default();
+pub(crate) fn unowned_surface_with(
+    ctx: &Ctx,
+    states: &BTreeMap<String, ChangeState>,
+    forks: &[crate::commands::fork::ForkEntry],
+) -> Result<crate::inbox::Unowned> {
     let Ok(Some(target)) = gitio::primary_worktree_branch(&ctx.cwd) else {
         return Ok(crate::inbox::Unowned::default());
     };
@@ -1038,14 +1039,13 @@ pub(crate) fn unowned_surface(ctx: &Ctx) -> Result<crate::inbox::Unowned> {
         }
     }
     owned_branches.insert(target.clone());
-    owned_branches.extend(integration_branches(&states));
-    owned_branches.extend(gitio::default_branch(&ctx.cwd));
+    owned_branches.extend(integration_branches(states));
+    owned_branches.extend(gitio::default_branch_with_states(&ctx.cwd, states));
 
     let now = chrono::Utc::now();
     let mut unowned = crate::inbox::Unowned::default();
     let inventory = gitio::worktree_inventory(&ctx.cwd);
-    let mut divergences = None;
-    for tip in gitio::branch_tips(&ctx.cwd).unwrap_or_default() {
+    for tip in gitio::branch_tips_with_divergences(&ctx.cwd, &target).unwrap_or_default() {
         if owned_branches.contains(&tip.name) {
             continue;
         }
@@ -1062,10 +1062,8 @@ pub(crate) fn unowned_surface(ctx: &Ctx) -> Result<crate::inbox::Unowned> {
             .map(|entry| entry.path.display().to_string());
         // A branch holds nothing the target lacks exactly when it is the
         // target's ancestor, so one count answers both.
-        let counted = divergences
-            .get_or_insert_with(|| gitio::branch_divergences(&ctx.cwd, &target))
-            .as_ref()
-            .and_then(|counts| counts.get(&tip.name).copied())
+        let counted = tip
+            .divergence
             .or_else(|| gitio::divergence(&ctx.cwd, &target, &tip.name).ok());
         let merged = match counted {
             Some((_, ahead)) => ahead == 0,

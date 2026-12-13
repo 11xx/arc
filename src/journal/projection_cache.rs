@@ -108,7 +108,10 @@ impl CachedInventoryPromotion {
             source_digest: p.source_digest.clone(),
             plan_source: p.plan_source.clone(),
             stage: p.stage.clone(),
-            closure: p.closure.as_ref().map(CachedClosureState::from_ref),
+            closure: p
+                .closure
+                .as_ref()
+                .map(CachedClosureState::from_ref_without_authorization),
             repository_id: p.repository_id.clone(),
             anchor: p.anchor.clone(),
         }

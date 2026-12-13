@@ -89,7 +89,7 @@ pub fn run(
         .first()
         .with_context(|| format!("{role} command is empty"))?;
     let command = crate::project_command::new(program, cwd, "changelog renderer")?;
-    run_command(role, argv, cwd, request, timeout, command)
+    run_command(role, argv, cwd, request, timeout, command, false)
 }
 
 #[allow(
@@ -113,6 +113,7 @@ pub(crate) fn run_operator(
         request,
         timeout,
         crate::project_command::operator(program),
+        true,
     )
 }
 
@@ -123,6 +124,7 @@ fn run_command(
     request: Option<&[u8]>,
     timeout: Duration,
     mut command: crate::project_command::Command,
+    read_only: bool,
 ) -> Result<std::result::Result<String, Refusal>> {
     let (_, arguments) = argv
         .split_first()
@@ -130,19 +132,23 @@ fn run_command(
     let deadline = Instant::now()
         .checked_add(timeout)
         .with_context(|| format!("{role} timeout is too large"))?;
-    let mut group = match OwnedGroup::spawn(
-        command
-            .args(arguments)
-            .current_dir(cwd)
-            .stdin(if request.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0),
-    ) {
+    command
+        .args(arguments)
+        .current_dir(cwd)
+        .stdin(if request.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let spawned = if read_only {
+        OwnedGroup::spawn_readonly(&mut command)
+    } else {
+        OwnedGroup::spawn(&mut command)
+    };
+    let mut group = match spawned {
         Ok(group) => group,
         Err(error) => {
             return Ok(Err(Refusal {
