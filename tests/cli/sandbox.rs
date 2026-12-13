@@ -907,3 +907,359 @@ fn a_clone_copy_keeps_the_source_access_exactly() {
         fs::metadata(&private).unwrap().mode()
     );
 }
+
+/// Claim: `arc sandbox diff` compares referenced custody objects across the
+/// sandbox and its source by presence and availability, distinguishing
+/// available, missing, unreadable, and corrupt objects without ever revealing
+/// custody payload contents, and returns to equality once restored. Rejects a
+/// diff that ignores custody or leaks retained bytes.
+#[test]
+fn diff_reports_missing_unreadable_and_corrupt_custody_without_leaking_payload() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const SECRET: &str = "PRIVATE-FORGE-CUSTODY-SENTINEL-7c9f2a1d";
+    const TAMPERED_SAME_LEN: &str = "TAMPERED-FORGE-CUSTODY-PAYLOAD-99999999";
+    const TAMPERED_SHORT: &str = "SHORT-TAMPERED-PAYLOAD";
+    const PAGE: &str = "{}";
+    assert_eq!(SECRET.len(), TAMPERED_SAME_LEN.len());
+
+    let (repo, id) = super::forge_observation::setup();
+    let supplied = repo.home.join("supplied");
+    super::forge_custody::materialize(&supplied, &[SECRET, PAGE]);
+    let observation = super::forge_observation::document("read-1", "g1", SECRET, None);
+    fs::write(repo.root.join("frontier.json"), observation.to_string()).unwrap();
+    stdout(repo.arc(&repo.root).args([
+        "forge",
+        "observe",
+        &id,
+        "--file",
+        "frontier.json",
+        "--custody-dir",
+        supplied.to_str().unwrap(),
+        "--json",
+    ]));
+
+    let prefix = repo.home.join("boxed");
+    let cloned = json_stdout(repo.arc(&repo.root).args([
+        "sandbox",
+        "clone",
+        prefix.to_str().unwrap(),
+        "--json",
+    ]));
+    let sandbox_ledger = PathBuf::from(cloned["ledger"].as_str().unwrap());
+    let source_ledger = repo.root.join(".git/arc");
+    let secret_digest = super::forge_custody::digest(SECRET);
+    let sandbox_object = sandbox_ledger.join("custody/sha256").join(&secret_digest);
+    let source_object = source_ledger.join("custody/sha256").join(&secret_digest);
+    assert!(sandbox_object.is_file());
+    assert!(source_object.is_file());
+
+    let run_diff = || {
+        let text = stdout(
+            repo.arc(&repo.root)
+                .args(["sandbox", "diff", prefix.to_str().unwrap()]),
+        );
+        let raw_json = stdout(repo.arc(&repo.root).args([
+            "sandbox",
+            "diff",
+            prefix.to_str().unwrap(),
+            "--json",
+        ]));
+        for forbidden in [SECRET, TAMPERED_SAME_LEN, TAMPERED_SHORT] {
+            assert!(
+                !text.contains(forbidden),
+                "text diff leaked custody payload {forbidden:?}:\n{text}"
+            );
+            assert!(
+                !raw_json.contains(forbidden),
+                "json diff leaked custody payload {forbidden:?}:\n{raw_json}"
+            );
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        (text, parsed)
+    };
+
+    // Equal refs, events, and custody report equality.
+    let (text, diff) = run_diff();
+    assert!(text.contains("identical"), "{text}");
+    assert_eq!(diff["schema"], "arc-sandbox-diff/2", "{diff}");
+    assert_eq!(diff["identical"], true, "{diff}");
+    assert_eq!(diff["custody"]["referenced"], 2, "{diff}");
+    assert_eq!(
+        diff["custody"]["differences"],
+        serde_json::json!([]),
+        "{diff}"
+    );
+
+    // Removing a single disposable custody object in the sandbox breaks equality.
+    fs::remove_file(&sandbox_object).unwrap();
+    let (text, diff) = run_diff();
+    assert!(!text.contains("identical"), "{text}");
+    assert!(text.contains("custody:"), "{text}");
+    assert!(text.contains(&secret_digest), "{text}");
+    assert!(text.contains("sandbox=missing"), "{text}");
+    assert!(text.contains("source=available"), "{text}");
+    assert_eq!(diff["identical"], false, "{diff}");
+    for field in ["ledger_events", "journal_events", "refs"] {
+        assert_eq!(
+            diff[field]["only_in_sandbox"],
+            serde_json::json!([]),
+            "{diff}"
+        );
+        assert_eq!(
+            diff[field]["only_in_source"],
+            serde_json::json!([]),
+            "{diff}"
+        );
+    }
+    let differences = diff["custody"]["differences"].as_array().unwrap();
+    assert_eq!(differences.len(), 1, "{diff}");
+    assert_eq!(differences[0]["sha256"], secret_digest, "{diff}");
+    assert_eq!(differences[0]["byte_length"], SECRET.len(), "{diff}");
+    assert_eq!(differences[0]["sandbox"]["referenced"], true, "{diff}");
+    assert_eq!(differences[0]["sandbox"]["present"], false, "{diff}");
+    assert_eq!(differences[0]["sandbox"]["status"], "missing", "{diff}");
+    assert_eq!(differences[0]["source"]["referenced"], true, "{diff}");
+    assert_eq!(differences[0]["source"]["present"], true, "{diff}");
+    assert_eq!(differences[0]["source"]["status"], "available", "{diff}");
+
+    // Restoring the object returns cleanly to equality.
+    fs::write(&sandbox_object, SECRET).unwrap();
+    fs::set_permissions(&sandbox_object, fs::Permissions::from_mode(0o600)).unwrap();
+    let (text, diff) = run_diff();
+    assert!(text.contains("identical"), "{text}");
+    assert_eq!(diff["identical"], true, "{diff}");
+    assert_eq!(
+        diff["custody"]["differences"],
+        serde_json::json!([]),
+        "{diff}"
+    );
+
+    // Corrupting the object (same-length digest mismatch) is distinguished from missing.
+    fs::write(&sandbox_object, TAMPERED_SAME_LEN).unwrap();
+    let (text, diff) = run_diff();
+    assert!(!text.contains("identical"), "{text}");
+    assert!(text.contains(&secret_digest), "{text}");
+    assert!(text.contains("sandbox=corrupt"), "{text}");
+    assert!(!text.contains("sandbox=missing"), "{text}");
+    assert!(text.contains("source=available"), "{text}");
+    assert_eq!(diff["identical"], false, "{diff}");
+    let entry = &diff["custody"]["differences"][0];
+    assert_eq!(entry["sha256"], secret_digest, "{diff}");
+    assert_eq!(entry["sandbox"]["present"], true, "{diff}");
+    assert_eq!(entry["sandbox"]["status"], "corrupt", "{diff}");
+    assert!(
+        entry["sandbox"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("digest"),
+        "{diff}"
+    );
+    assert_eq!(entry["source"]["status"], "available", "{diff}");
+
+    // Truncating the object reports corrupt with a length reason.
+    fs::write(&sandbox_object, TAMPERED_SHORT).unwrap();
+    let (text, diff) = run_diff();
+    assert!(text.contains("sandbox=corrupt"), "{text}");
+    let entry = &diff["custody"]["differences"][0];
+    assert_eq!(entry["sandbox"]["status"], "corrupt", "{diff}");
+    assert!(
+        entry["sandbox"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("length"),
+        "{diff}"
+    );
+
+    // Making the object unreadable is distinguished from both missing and corrupt.
+    fs::write(&sandbox_object, SECRET).unwrap();
+    fs::set_permissions(&sandbox_object, fs::Permissions::from_mode(0o000)).unwrap();
+    let (text, diff) = run_diff();
+    fs::set_permissions(&sandbox_object, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!text.contains("identical"), "{text}");
+    assert!(text.contains(&secret_digest), "{text}");
+    assert!(text.contains("sandbox=unreadable"), "{text}");
+    assert!(!text.contains("sandbox=missing"), "{text}");
+    assert!(text.contains("source=available"), "{text}");
+    assert_eq!(diff["identical"], false, "{diff}");
+    let entry = &diff["custody"]["differences"][0];
+    assert_eq!(entry["sha256"], secret_digest, "{diff}");
+    assert_eq!(entry["sandbox"]["status"], "unreadable", "{diff}");
+    assert!(entry["sandbox"]["present"].is_null(), "{diff}");
+    assert!(
+        entry["sandbox"]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{diff}"
+    );
+    assert_eq!(entry["source"]["status"], "available", "{diff}");
+
+    // Restoring permissions returns to equality.
+    let (text, diff) = run_diff();
+    assert!(text.contains("identical"), "{text}");
+    assert_eq!(diff["identical"], true, "{diff}");
+
+    // Replacing a custody object with a symlink is reported as corrupt, not available.
+    let outside = repo.home.join("outside-custody");
+    fs::write(&outside, SECRET).unwrap();
+    fs::remove_file(&sandbox_object).unwrap();
+    std::os::unix::fs::symlink(&outside, &sandbox_object).unwrap();
+    let (text, diff) = run_diff();
+    assert!(text.contains("sandbox=corrupt"), "{text}");
+    assert_eq!(
+        diff["custody"]["differences"][0]["sandbox"]["status"], "corrupt",
+        "{diff}"
+    );
+    assert_eq!(
+        diff["custody"]["differences"][0]["sandbox"]["reason"], "not a regular file",
+        "{diff}"
+    );
+    fs::remove_file(&sandbox_object).unwrap();
+    fs::write(&sandbox_object, SECRET).unwrap();
+    fs::set_permissions(&sandbox_object, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Missing custody on the source side reports the affected source side cleanly.
+    fs::remove_file(&source_object).unwrap();
+    let (text, diff) = run_diff();
+    assert!(!text.contains("identical"), "{text}");
+    assert!(text.contains(&secret_digest), "{text}");
+    assert!(text.contains("sandbox=available"), "{text}");
+    assert!(text.contains("source=missing"), "{text}");
+    assert_eq!(diff["identical"], false, "{diff}");
+    let entry = &diff["custody"]["differences"][0];
+    assert_eq!(entry["sandbox"]["status"], "available", "{diff}");
+    assert_eq!(entry["source"]["present"], false, "{diff}");
+    assert_eq!(entry["source"]["status"], "missing", "{diff}");
+
+    // Restoring on the source side returns to equality.
+    fs::write(&source_object, SECRET).unwrap();
+    fs::set_permissions(&source_object, fs::Permissions::from_mode(0o600)).unwrap();
+    let (text, diff) = run_diff();
+    assert!(text.contains("identical"), "{text}");
+    assert_eq!(diff["identical"], true, "{diff}");
+    assert_eq!(
+        diff["custody"]["differences"],
+        serde_json::json!([]),
+        "{diff}"
+    );
+
+    // A symlinked custody directory is reported as unreadable (never followed),
+    // even when the link target holds valid bytes.
+    let linked_custody = repo.home.join("linked-custody");
+    fs::rename(sandbox_ledger.join("custody"), &linked_custody).unwrap();
+    std::os::unix::fs::symlink(&linked_custody, sandbox_ledger.join("custody")).unwrap();
+    let (text, diff) = run_diff();
+    assert!(!text.contains("identical"), "{text}");
+    assert!(text.contains("sandbox=unreadable"), "{text}");
+    assert!(text.contains("<ledger>/custody is a symlink"), "{text}");
+    assert_eq!(diff["identical"], false, "{diff}");
+    let differences = diff["custody"]["differences"].as_array().unwrap();
+    assert_eq!(differences.len(), 2, "{diff}");
+    assert!(differences
+        .iter()
+        .all(|entry| entry["sandbox"]["status"] == "unreadable"
+            && entry["sandbox"]["present"].is_null()
+            && entry["source"]["status"] == "available"));
+
+    // Restoring the real custody directory returns to equality.
+    fs::remove_file(sandbox_ledger.join("custody")).unwrap();
+    fs::rename(&linked_custody, sandbox_ledger.join("custody")).unwrap();
+    let (text, diff) = run_diff();
+    assert!(text.contains("identical"), "{text}");
+    assert_eq!(diff["identical"], true, "{diff}");
+}
+
+/// Claim: custody referenced on both sides and absent on both compares equal,
+/// while a new observation materialized only in the sandbox reports the source
+/// side as unreferenced and missing without leaking retained bytes.
+#[test]
+fn diff_handles_shared_absence_and_sandbox_only_custody() {
+    const ABSENT_BODY: &str = "UNMATERIALIZED-SENTINEL-3a8f10d2";
+    const NEW_BODY: &str = "SANDBOX-ONLY-CUSTODY-SENTINEL-6b1e4c9f";
+    const PAGE: &str = "{}";
+
+    let (repo, id) = super::forge_observation::setup();
+    let first = super::forge_observation::document("read-1", "g1", ABSENT_BODY, None);
+    fs::write(repo.root.join("frontier.json"), first.to_string()).unwrap();
+    stdout(repo.arc(&repo.root).args([
+        "forge",
+        "observe",
+        &id,
+        "--file",
+        "frontier.json",
+        "--json",
+    ]));
+
+    let prefix = repo.home.join("boxed");
+    let cloned = json_stdout(repo.arc(&repo.root).args([
+        "sandbox",
+        "clone",
+        prefix.to_str().unwrap(),
+        "--json",
+    ]));
+    let clone = PathBuf::from(cloned["repository"].as_str().unwrap());
+
+    // Both sides lack the unmaterialized bytes, so custody compares equal.
+    let diff = json_stdout(repo.arc(&repo.root).args([
+        "sandbox",
+        "diff",
+        prefix.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(diff["identical"], true, "{diff}");
+    assert_eq!(diff["custody"]["referenced"], 2, "{diff}");
+    assert_eq!(
+        diff["custody"]["differences"],
+        serde_json::json!([]),
+        "{diff}"
+    );
+
+    // Record a second observation with materialized custody only in the sandbox.
+    let supplied = prefix.join("supplied");
+    super::forge_custody::materialize(&supplied, &[NEW_BODY, PAGE]);
+    let mut second = super::forge_observation::document("read-2", "g2", NEW_BODY, Some("g1"));
+    second["previous_observation"] = serde_json::json!("read-1");
+    let second_file = prefix.join("second.json");
+    fs::write(&second_file, second.to_string()).unwrap();
+    stdout(repo.arc(&clone).env("ARC_SANDBOX", &prefix).args([
+        "forge",
+        "observe",
+        &id,
+        "--file",
+        second_file.to_str().unwrap(),
+        "--custody-dir",
+        supplied.to_str().unwrap(),
+        "--json",
+    ]));
+
+    let text = stdout(
+        repo.arc(&repo.root)
+            .args(["sandbox", "diff", prefix.to_str().unwrap()]),
+    );
+    let raw_json =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["sandbox", "diff", prefix.to_str().unwrap(), "--json"]),
+        );
+    for forbidden in [ABSENT_BODY, NEW_BODY] {
+        assert!(!text.contains(forbidden), "{text}");
+        assert!(!raw_json.contains(forbidden), "{raw_json}");
+    }
+    let diff: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+    let new_digest = super::forge_custody::digest(NEW_BODY);
+    assert_eq!(diff["identical"], false, "{diff}");
+    assert!(text.contains(&new_digest), "{text}");
+    assert!(text.contains("source=missing (unreferenced)"), "{text}");
+    let entry = diff["custody"]["differences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["sha256"] == new_digest)
+        .unwrap_or_else(|| panic!("missing diff entry for {new_digest}: {diff}"));
+    assert_eq!(entry["sandbox"]["referenced"], true, "{diff}");
+    assert_eq!(entry["sandbox"]["present"], true, "{diff}");
+    assert_eq!(entry["sandbox"]["status"], "available", "{diff}");
+    assert_eq!(entry["source"]["referenced"], false, "{diff}");
+    assert_eq!(entry["source"]["present"], false, "{diff}");
+    assert_eq!(entry["source"]["status"], "missing", "{diff}");
+}

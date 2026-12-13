@@ -4997,9 +4997,12 @@ enum SandboxCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Report what a sandbox's ledger events, journal events, and Git refs differ by from
-    /// the project it was cloned from
+    /// Report what a sandbox's ledger events, journal events, Git refs, and
+    /// retained custody differ by from the project it was cloned from
     ///
+    /// Compares referenced custody objects across both sides by presence and
+    /// availability (`available`, `missing`, `unreadable`, `corrupt`) without
+    /// revealing custody payload bytes. Versioned `arc-sandbox-diff/2`.
     /// Records no events; ledger reads do not require a parseable append policy.
     Diff {
         /// Prefix holding the sandbox

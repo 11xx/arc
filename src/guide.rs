@@ -926,7 +926,9 @@ SANDBOX (rehearse something destructive)
                          prefix: journal, registry, configuration, worktrees,
                          temp, and the ledger wherever a data root places it.
   arc sandbox diff <prefix>      What the copy's ledger events, journal
-                         events, and refs differ by, in both directions.
+                         events, refs, and referenced custody differ by, in
+                         both directions (presence and availability only;
+                         never custody payload bytes).
   arc sandbox discard <prefix>   Remove it — only where the marker arc wrote
                          and the directory agree about what is there.
 
@@ -8761,7 +8763,7 @@ SCHEMAS
     `arc-workspace-retirement/1`     arc workspace retire|restore --json
     `arc-writability/1`              arc config --check-writable --json
     `arc-sandbox-clone/2`            arc sandbox clone --json
-    `arc-sandbox-diff/1`             arc sandbox diff --json
+    `arc-sandbox-diff/2`             arc sandbox diff --json
     `arc-replica-id/1`               arc replica id --json
     `arc-replica/2`                  arc replica status --json
     `arc-journal-questions/4`        arc journal questions --json; optional handle/slot/status/answer/suggestion_summary/waited_by

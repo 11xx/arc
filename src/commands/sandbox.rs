@@ -28,8 +28,10 @@
 
 use super::Ctx;
 use crate::config;
+use crate::custody::{self, Availability, Content, Custody};
 use crate::gitio;
 use crate::journal;
+use crate::model::Event;
 use crate::store::Store;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -42,6 +44,7 @@ use std::path::{Path, PathBuf};
 const MARKER: &str = ".arc-sandbox.json";
 
 const MARKER_SCHEMA: &str = "arc-sandbox/2";
+const DIFF_SCHEMA: &str = "arc-sandbox-diff/2";
 
 /// The schema line alone, so a marker of another format is named as one
 /// instead of being reported as malformed for lacking this format's fields.
@@ -215,15 +218,11 @@ pub fn clone(ctx: &Ctx, prefix: &Path, workbench_content: bool, json: bool) -> R
 struct DiffReport {
     schema: &'static str,
     prefix: String,
+    identical: bool,
     ledger_events: SetDiff,
     journal_events: SetDiff,
     refs: SetDiff,
-}
-
-impl DiffReport {
-    fn identical(&self) -> bool {
-        self.ledger_events.identical() && self.journal_events.identical() && self.refs.identical()
-    }
+    custody: CustodyDiff,
 }
 
 /// What one side holds that the other does not. Both directions are reported:
@@ -247,34 +246,198 @@ impl SetDiff {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum CustodyStatus {
+    Available,
+    Missing,
+    Unreadable,
+    Corrupt,
+}
+
+impl CustodyStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            CustodyStatus::Available => "available",
+            CustodyStatus::Missing => "missing",
+            CustodyStatus::Unreadable => "unreadable",
+            CustodyStatus::Corrupt => "corrupt",
+        }
+    }
+}
+
+/// Presence and availability of one referenced custody object on one side.
+/// Never carries payload bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct CustodySide {
+    referenced: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    present: Option<bool>,
+    status: CustodyStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CustodyEntryDiff {
+    sha256: String,
+    byte_length: u64,
+    sandbox: CustodySide,
+    source: CustodySide,
+}
+
+/// Differences in referenced custody presence and availability across both
+/// sides.
+#[derive(Debug, Serialize)]
+struct CustodyDiff {
+    referenced: usize,
+    differences: Vec<CustodyEntryDiff>,
+}
+
+impl CustodyDiff {
+    fn between(
+        sandbox_root: &Path,
+        sandbox_referenced: &BTreeSet<Content>,
+        source_root: &Path,
+        source_referenced: &BTreeSet<Content>,
+    ) -> CustodyDiff {
+        let sandbox_custody = Custody::at(sandbox_root);
+        let source_custody = Custody::at(source_root);
+        let mut all = BTreeSet::new();
+        all.extend(sandbox_referenced.iter().cloned());
+        all.extend(source_referenced.iter().cloned());
+
+        let mut differences = Vec::new();
+        for content in &all {
+            let sandbox = custody_side(
+                sandbox_root,
+                &sandbox_custody,
+                content,
+                sandbox_referenced.contains(content),
+            );
+            let source = custody_side(
+                source_root,
+                &source_custody,
+                content,
+                source_referenced.contains(content),
+            );
+            if sandbox != source {
+                differences.push(CustodyEntryDiff {
+                    sha256: content.sha256.clone(),
+                    byte_length: content.byte_length,
+                    sandbox,
+                    source,
+                });
+            }
+        }
+        CustodyDiff {
+            referenced: all.len(),
+            differences,
+        }
+    }
+
+    fn identical(&self) -> bool {
+        self.differences.is_empty()
+    }
+}
+
+fn custody_side(
+    ledger_root: &Path,
+    custody: &Custody,
+    content: &Content,
+    referenced: bool,
+) -> CustodySide {
+    match custody.availability(content) {
+        Availability::Available => CustodySide {
+            referenced,
+            present: Some(true),
+            status: CustodyStatus::Available,
+            reason: None,
+        },
+        Availability::Unavailable => CustodySide {
+            referenced,
+            present: Some(false),
+            status: CustodyStatus::Missing,
+            reason: None,
+        },
+        Availability::Corrupt(reason) => {
+            if let Some(detail) = reason.strip_prefix("unreadable: ") {
+                CustodySide {
+                    referenced,
+                    present: None,
+                    status: CustodyStatus::Unreadable,
+                    reason: Some(sanitize_ledger_root(detail, ledger_root)),
+                }
+            } else {
+                CustodySide {
+                    referenced,
+                    present: Some(custody::is_digest(&content.sha256)),
+                    status: CustodyStatus::Corrupt,
+                    reason: Some(reason),
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_ledger_root(detail: &str, ledger_root: &Path) -> String {
+    let prefix = ledger_root.display().to_string();
+    if prefix.is_empty() {
+        detail.to_string()
+    } else {
+        detail.replace(&prefix, "<ledger>")
+    }
+}
+
 pub fn diff(_ctx: &Ctx, prefix: &Path, json: bool) -> Result<i32> {
     let prefix = absolute(prefix)?;
     let marker = read_marker(&prefix)?;
 
+    let sandbox_ledger_root = Path::new(&marker.ledger);
+    let source_ledger_root = Path::new(&marker.source_ledger);
+    let sandbox_ledger = scan_ledger(sandbox_ledger_root)?;
+    let source_ledger = scan_ledger(source_ledger_root)?;
+
+    let ledger_events = SetDiff::between(sandbox_ledger.events, source_ledger.events);
+    let journal_events = SetDiff::between(
+        journal_events(Path::new(&marker.journal))?,
+        journal_events(Path::new(&marker.source_journal))?,
+    );
+    let refs = SetDiff::between(
+        refs(Path::new(&marker.repository))?,
+        refs(Path::new(&marker.source_repository))?,
+    );
+    let custody = CustodyDiff::between(
+        sandbox_ledger_root,
+        &sandbox_ledger.custody,
+        source_ledger_root,
+        &source_ledger.custody,
+    );
+    let identical = ledger_events.identical()
+        && journal_events.identical()
+        && refs.identical()
+        && custody.identical();
+
     let report = DiffReport {
-        schema: "arc-sandbox-diff/1",
+        schema: DIFF_SCHEMA,
         prefix: display(&prefix),
-        ledger_events: SetDiff::between(
-            ledger_events(Path::new(&marker.ledger))?,
-            ledger_events(Path::new(&marker.source_ledger))?,
-        ),
-        journal_events: SetDiff::between(
-            journal_events(Path::new(&marker.journal))?,
-            journal_events(Path::new(&marker.source_journal))?,
-        ),
-        refs: SetDiff::between(
-            refs(Path::new(&marker.repository))?,
-            refs(Path::new(&marker.source_repository))?,
-        ),
+        identical,
+        ledger_events,
+        journal_events,
+        refs,
+        custody,
     };
     if json {
         println!("{}", serde_json::to_string(&report)?);
-    } else if report.identical() {
-        println!("identical: ledger events, journal events, and refs all match the source");
+    } else if report.identical {
+        println!(
+            "identical: ledger events, journal events, refs, and custody all match the source"
+        );
     } else {
         render("ledger events", &report.ledger_events);
         render("journal events", &report.journal_events);
         render("refs", &report.refs);
+        render_custody(&report.custody);
     }
     Ok(0)
 }
@@ -289,6 +452,37 @@ fn render(label: &str, diff: &SetDiff) {
     }
     for item in &diff.only_in_source {
         println!("  - {item}");
+    }
+}
+
+fn render_custody(diff: &CustodyDiff) {
+    if diff.identical() {
+        return;
+    }
+    println!("custody:");
+    for entry in &diff.differences {
+        println!(
+            "  sha256:{} ({} bytes): sandbox={}, source={}",
+            entry.sha256,
+            entry.byte_length,
+            format_custody_side(&entry.sandbox),
+            format_custody_side(&entry.source),
+        );
+    }
+}
+
+fn format_custody_side(side: &CustodySide) -> String {
+    let mut notes = Vec::new();
+    if !side.referenced {
+        notes.push("unreferenced");
+    }
+    if let Some(reason) = side.reason.as_deref() {
+        notes.push(reason);
+    }
+    if notes.is_empty() {
+        side.status.as_str().to_string()
+    } else {
+        format!("{} ({})", side.status.as_str(), notes.join("; "))
     }
 }
 
@@ -365,11 +559,17 @@ fn write_config(ctx: &Ctx, path: &Path) -> Result<()> {
     fs::write(path, body).with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// Every ledger event, addressed the way the store addresses it: change (or
-/// the repository scope) and event file. The path is the identity — two
-/// ledgers holding the same event file hold the same event.
-fn ledger_events(root: &Path) -> Result<BTreeSet<String>> {
+struct LedgerSnapshot {
+    events: BTreeSet<String>,
+    custody: BTreeSet<Content>,
+}
+
+/// Every ledger event, addressed the way the store addresses it (change or
+/// repository scope plus event file), together with every content reference
+/// those events carry.
+fn scan_ledger(root: &Path) -> Result<LedgerSnapshot> {
     let mut events = BTreeSet::new();
+    let mut custody = BTreeSet::new();
     for (scope, dir) in scopes(root)? {
         let entries = match crate::store::event_entries(&dir) {
             Ok(entries) => entries,
@@ -379,13 +579,21 @@ fn ledger_events(root: &Path) -> Result<BTreeSet<String>> {
             }
         };
         for entry in entries {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".json") {
-                events.insert(format!("{scope}/{name}"));
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".json") {
+                continue;
             }
+            events.insert(format!("{scope}/{name}"));
+            let path = entry.path();
+            let bytes =
+                fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            let event: Event = serde_json::from_slice(&bytes)
+                .with_context(|| format!("malformed ledger event {}", path.display()))?;
+            custody.extend(custody::referenced(std::iter::once(&event.payload)));
         }
     }
-    Ok(events)
+    Ok(LedgerSnapshot { events, custody })
 }
 
 /// The event directories a ledger has: one per change, plus the repository's own.
