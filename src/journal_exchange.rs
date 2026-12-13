@@ -291,8 +291,51 @@ impl JournalBundle {
             validate_events(artifact, &files, &mut known, direction)?;
             validate_attachment_references(artifact, &carried_attachments)?;
         }
+        validate_bundle_decision_bases(&known)?;
         crate::journal::relations::validate_bundle(&self.artifacts, &known)
     }
+}
+
+/// Every bundled `decision_basis` adopting a position on a resolved discussion
+/// must name a non-acceptance position recorded on that bundled discussion.
+fn validate_bundle_decision_bases(known: &[JournalEvent]) -> Result<()> {
+    let mut positions_by_file: BTreeMap<&str, BTreeMap<&str, bool>> = BTreeMap::new();
+    for event in known {
+        if event.event == "position" {
+            if let (Some(file), Some(pos_id)) =
+                (event.file.as_deref(), event.position_id.as_deref())
+            {
+                positions_by_file
+                    .entry(file)
+                    .or_default()
+                    .insert(pos_id, event.accepts.is_some());
+            }
+        }
+    }
+    for event in known {
+        let Some(basis) = &event.decision_basis else {
+            continue;
+        };
+        let (Some(resolves), Some(pos_id)) = (
+            basis.resolves.as_deref(),
+            basis.accepted_position.as_deref(),
+        ) else {
+            continue;
+        };
+        let source = event.file.as_deref().unwrap_or("event");
+        match positions_by_file.get(resolves).and_then(|m| m.get(pos_id)) {
+            None => bail!(
+                "journal bundle artifact {source} decision basis adopts {pos_id}, which is not \
+                 recorded on {resolves}"
+            ),
+            Some(true) => bail!(
+                "journal bundle artifact {source} decision basis adopts {pos_id} on {resolves}, \
+                 which is itself an acceptance"
+            ),
+            Some(false) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Every attachment referenced by a bundled artifact's body or understood

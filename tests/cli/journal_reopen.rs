@@ -2802,3 +2802,111 @@ fn reopen_discussion_preserves_acceptance_until_post_reopen_position_supersedes_
         "gpt-6.2-sol via codex"
     );
 }
+
+/// Claim: reopening a discussion that was consumed with a structured decision
+/// clears the discussion's resolution and surfaces `discussion-reopened` on the
+/// decision's `decision_basis` caveats.
+#[test]
+fn reopen_discussion_surfaces_reopened_caveat_on_decision_basis() {
+    let repo = Repo::new();
+    let disc = write_artifact(&repo, "reopen-basis", "discussion", "# Reopen basis\n");
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Proposal one.\n")
+        .assert()
+        .success();
+    let pos1 = events_in(&journal_dir(&repo))
+        .into_iter()
+        .rev()
+        .find(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .args(["journal", "position", &disc, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .success();
+
+    let dec_out = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "decision",
+                "reopen-verdict",
+                "--resolves",
+                &disc,
+                "--basis",
+                "agreed",
+                "--rounds",
+                "2",
+                "--scope",
+                "plan-only",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Verdict\n\nAgreed in round 2.\n"),
+    );
+    let decision = Path::new(dec_out.lines().last().unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "consume",
+            &disc,
+            "--outcome",
+            "done",
+            "--decision",
+            &decision,
+        ])
+        .assert()
+        .success();
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "reopen",
+            &disc,
+            "--reason",
+            "new evidence arrived",
+        ])
+        .assert()
+        .success();
+
+    let disc_after =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &disc, "--json"]),
+        );
+    assert!(disc_after.get("resolution").is_none(), "{disc_after}");
+
+    let dec_after = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &decision, "--json"]),
+    );
+    assert!(dec_after["decision_basis"]["caveats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c == "discussion-reopened"));
+}

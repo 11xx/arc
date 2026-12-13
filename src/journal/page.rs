@@ -12,13 +12,14 @@
 use super::attachments::{self, AttachmentId, ReadOutcome};
 use super::private_text::{Finding, Scanner};
 use super::{
-    append_event, archive_dir, artifact_body_path, canonical_dir, check_artifact_name,
-    derive_convergence, ensure_storage_settled, entry_id_kind, heading_from_topic, is_global_dir,
-    locate_artifact, lock_journal_transition, markdown_syntax_line, missing_write_target,
-    newest_live_under, parse_artifact_name, pins, position_blocks, position_events,
-    quoted_entry_line, read_events, read_located_body_in, recorded_anchor, recorded_entry,
-    registered_project_in, resolve, resolve_dir, short_artifact_topic, valid_topic, AddressJournal,
-    Amendments, ArtifactLocation, EntryScan, JournalAddress, JournalEvent, QuestionView,
+    append_event, archive_dir, artifact_body_path, artifact_decision_basis_view, canonical_dir,
+    check_artifact_name, derive_convergence, ensure_storage_settled, entry_id_kind,
+    heading_from_topic, is_global_dir, locate_artifact, lock_journal_transition,
+    markdown_syntax_line, missing_write_target, newest_live_under, parse_artifact_name, pins,
+    position_blocks, position_events, quoted_entry_line, read_events, read_located_body_in,
+    recorded_anchor, recorded_entry, registered_project_in, resolve, resolve_dir,
+    short_artifact_topic, valid_topic, AddressJournal, Amendments, ArtifactLocation,
+    DecisionBasisView, EntryScan, JournalAddress, JournalEvent, QuestionView,
 };
 use crate::commands::Ctx;
 use anyhow::{bail, Context, Result};
@@ -829,9 +830,14 @@ impl Page<'_> {
             .map(|entry| (entry.position_id.as_str(), entry.reason))
             .collect();
 
+        let decision_basis = artifact_decision_basis_view(self.hot, self.events, self.file);
+
         let mut used: BTreeSet<String> = ["top", "contents"].map(str::to_string).into();
         let mut toc = Vec::new();
         let mut main = String::new();
+        if let Some(basis) = &decision_basis {
+            main.push_str(&self.decision_basis_html(basis));
+        }
         let preamble_html = self.markdown(preamble, Shift::Body, &mut used, &mut toc);
         if !preamble_html.trim().is_empty() {
             main.push_str("<article class=\"body\">\n");
@@ -946,6 +952,13 @@ impl Page<'_> {
                 meta.push(format!("Agreed on {}", accepted.id));
             }
         }
+        if let Some(basis) = &decision_basis {
+            meta.push(format!("Basis: {}", basis.basis.as_str()));
+            if let Some(scope) = &basis.scope {
+                let clean = self.privacy.text(Some("decision scope"), scope);
+                meta.push(format!("Scope: {clean}"));
+            }
+        }
         if let Some(updated) = self.last_update() {
             meta.push(format!("Updated {updated}"));
         }
@@ -991,6 +1004,151 @@ impl Page<'_> {
             kind,
             warnings: self.warnings,
         })
+    }
+
+    /// Render a structured decision basis summary block for decision artifacts
+    /// and discussions resolved by one.
+    fn decision_basis_html(&mut self, basis: &DecisionBasisView) -> String {
+        let mut out = String::from("<section class=\"decision-basis\">\n<dl>\n");
+        out.push_str(&format!(
+            "<dt>Basis</dt><dd><code>{}</code></dd>\n",
+            escape(basis.basis.as_str())
+        ));
+        if let Some(resolves) = &basis.resolves {
+            out.push_str(&format!(
+                "<dt>Resolves</dt><dd><code>{}</code></dd>\n",
+                escape(resolves)
+            ));
+        }
+        if let Some(accepted) = &basis.accepted_position {
+            let short_rev = accepted.revision.get(..19).unwrap_or(&accepted.revision);
+            let pos_html = if self.links.block_ids.contains(&accepted.id) {
+                format!(
+                    "<a href=\"#{}\"><code>{}</code></a>",
+                    escape(&accepted.id),
+                    escape(&accepted.id)
+                )
+            } else {
+                format!("<code>{}</code>", escape(&accepted.id))
+            };
+            let status = basis
+                .accepted_position_status
+                .filter(|status| *status != "matched")
+                .map(|status| format!(" ({})", escape(status)))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "<dt>Accepted</dt><dd>{pos_html} (<code>{}</code>){status}</dd>\n",
+                escape(short_rev)
+            ));
+        }
+        if let Some(rounds) = basis.rounds {
+            out.push_str(&format!("<dt>Rounds</dt><dd>{rounds}</dd>\n"));
+        }
+        if let Some(scope) = &basis.scope {
+            let clean = self.privacy.text(Some("decision scope"), scope);
+            let recorded_note = basis
+                .recorded_scope
+                .as_deref()
+                .filter(|recorded| *recorded != scope.as_str())
+                .map(|recorded| {
+                    let clean_recorded = self.privacy.text(Some("recorded scope"), recorded);
+                    format!(" (originally {})", escape(&clean_recorded))
+                })
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "<dt>Scope</dt><dd>{}{recorded_note}</dd>\n",
+                escape(&clean)
+            ));
+        }
+        let mut auth_items = Vec::new();
+        if let Some(actor) = &basis.authority.effective_actor {
+            let clean_actor = self.privacy.text(Some("decision actor"), actor);
+            if basis.authority.recorded_actor.as_deref() != Some(actor.as_str()) {
+                let original = basis
+                    .authority
+                    .recorded_actor
+                    .as_deref()
+                    .unwrap_or("unattributed");
+                let clean_original = self.privacy.text(Some("recorded decision actor"), original);
+                auth_items.push(format!(
+                    "{} (corrected from {})",
+                    escape(&clean_actor),
+                    escape(&clean_original)
+                ));
+            } else {
+                auth_items.push(escape(&clean_actor));
+            }
+        }
+        if let Some(obo) = &basis.authority.on_behalf_of {
+            let clean_obo = self.privacy.text(Some("decision on-behalf-of"), obo);
+            auth_items.push(format!("on behalf of {}", escape(&clean_obo)));
+        }
+        if !auth_items.is_empty() {
+            out.push_str(&format!(
+                "<dt>Authority</dt><dd>{}</dd>\n",
+                auth_items.join(" · ")
+            ));
+        }
+        if let Some(proposer) = &basis.proposer {
+            if let Some(label) = proposer
+                .participant
+                .as_deref()
+                .or(proposer.actor.as_deref())
+                .or(proposer.on_behalf_of.as_deref())
+            {
+                let clean_proposer = self.privacy.text(Some("decision proposer"), label);
+                out.push_str(&format!(
+                    "<dt>Proposer</dt><dd>{}</dd>\n",
+                    escape(&clean_proposer)
+                ));
+            }
+        }
+        if !basis.corrections.is_empty() {
+            let mut items = Vec::new();
+            for correction in &basis.corrections {
+                let clean_val = self
+                    .privacy
+                    .text(Some("correction value"), &correction.value);
+                let note = correction
+                    .note
+                    .as_deref()
+                    .map(|n| {
+                        let clean_note = self.privacy.text(Some("correction note"), n);
+                        format!(" ({})", escape(&clean_note))
+                    })
+                    .unwrap_or_default();
+                items.push(format!(
+                    "<code>{}</code> = {}{note}",
+                    escape(&correction.field),
+                    escape(&clean_val)
+                ));
+            }
+            out.push_str(&format!(
+                "<dt>Corrections</dt><dd>{}</dd>\n",
+                items.join("; ")
+            ));
+        }
+        if !basis.remaining_open_questions.is_empty() {
+            let qs: Vec<String> = basis
+                .remaining_open_questions
+                .iter()
+                .map(|q| format!("<code>{}</code>", escape(q)))
+                .collect();
+            out.push_str(&format!(
+                "<dt>Open questions</dt><dd>{}</dd>\n",
+                qs.join(", ")
+            ));
+        }
+        if !basis.caveats.is_empty() {
+            let cavs: Vec<String> = basis
+                .caveats
+                .iter()
+                .map(|c| format!("<code>{}</code>", escape(c)))
+                .collect();
+            out.push_str(&format!("<dt>Caveats</dt><dd>{}</dd>\n", cavs.join(", ")));
+        }
+        out.push_str("</dl>\n</section>\n");
+        out
     }
 
     /// The title and body of a block its writer did not name: for a position,

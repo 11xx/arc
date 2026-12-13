@@ -324,7 +324,8 @@ fn omit_text_field(
         | ("status", "holds" | "open_findings" | "blocking_findings" | "unproved_items")
         | ("recovery", "holds" | "unproved_items")
         | ("milestones", "tracks")
-        | ("counts", "satisfied" | "pending" | "unknown") => is_zero(value),
+        | ("counts", "satisfied" | "pending" | "unknown")
+        | ("decision_basis", "open_questions") => is_zero(value),
 
         ("sources", "pending_transition" | "consumed" | "history")
         | ("items", "retired" | "wave" | "proof_required")
@@ -337,7 +338,8 @@ fn omit_text_field(
         | ("guards", "round_limit" | "scope_growth")
         | ("status", "landing_pending" | "provisional_pending" | "needs_rebase" | "contested")
         | ("recovery", "landing_pending" | "provisional_pending" | "blocked_by_changes")
-        | ("comparison", "reader_changed" | "prior_incomplete") => is_false(value),
+        | ("comparison", "reader_changed" | "prior_incomplete")
+        | ("decision_basis", "delegated" | "corrected") => is_false(value),
 
         ("linked_changes", "stale") => value.is_null() || is_false(value),
         ("sources", "file")
@@ -348,11 +350,16 @@ fn omit_text_field(
         | ("snapshot", "brief_version")
         | ("brief", "slice")
         | ("guards", "decision" | "round_decision" | "growth_decision" | "unavailable")
-        | ("status", "brief_drift" | "verdict") => value.is_null(),
+        | ("status", "brief_drift" | "verdict")
+        | (
+            "decision_basis",
+            "decision" | "resolves" | "accepted_position" | "accepted_revision" | "accepted_status"
+            | "rounds" | "scope" | "proposer_distinct",
+        ) => value.is_null(),
 
-        ("status", "blockers") | ("comparison", "no_longer_observed" | "newly_observed") => {
-            value.as_array().is_some_and(Vec::is_empty)
-        }
+        ("status", "blockers")
+        | ("comparison", "no_longer_observed" | "newly_observed")
+        | ("decision_basis", "caveats") => value.as_array().is_some_and(Vec::is_empty),
         _ => false,
     }
 }
@@ -363,6 +370,7 @@ fn child_section<'a>(section: &'a str, key: &str) -> &'a str {
         ("items", "milestones") => "milestones",
         ("items", "wait") => "wait",
         ("milestones", "question_gates") => "counts",
+        ("sources", "decision_basis") => "decision_basis",
         _ => section,
     }
 }

@@ -1415,3 +1415,195 @@ fn rendered_discussion_page_shows_active_and_stale_acceptances() {
         "{html_stale}"
     );
 }
+
+/// Claim: `journal render` renders a `.decision-basis` summary block on both
+/// the decision page and the consumed discussion page (showing basis, accepted
+/// revision, rounds, operative scope, authority, proposer, and corrections),
+/// while omitting `.decision-basis` on legacy decisions.
+#[test]
+fn journal_page_renders_decision_basis_on_decision_and_consumed_discussion() {
+    let repo = Repo::new();
+    let disc = Path::new(
+        stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    "note",
+                    "page-basis",
+                    "--kind",
+                    "discussion",
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("# Page basis\n\nDebate scope.\n"),
+        )
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .to_string();
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .env("ARC_ACTOR", "opus-proposer")
+        .write_stdin("Keep scope bounded to planning.\n")
+        .assert()
+        .success();
+
+    let dir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+    let pos1 = fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .rev()
+        .find(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .args(["journal", "position", &disc, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .success();
+
+    let decision = Path::new(
+        stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "--actor",
+                    "lead-agent",
+                    "--on-behalf-of",
+                    "operator-alice",
+                    "journal",
+                    "decision",
+                    "page-basis-verdict",
+                    "--resolves",
+                    &disc,
+                    "--basis",
+                    "agreed",
+                    "--rounds",
+                    "2",
+                    "--scope",
+                    "plan-only",
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("# Page basis verdict\n\nPlanning only.\n"),
+        )
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .to_string();
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "consume",
+            &disc,
+            "--outcome",
+            "done",
+            "--decision",
+            &decision,
+        ])
+        .assert()
+        .success();
+
+    let dec_html_path = repo.home.join("decision-basis.html");
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "render",
+            &decision,
+            "--out",
+            dec_html_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let dec_html = fs::read_to_string(&dec_html_path).unwrap();
+    assert!(
+        dec_html.contains("class=\"decision-basis\"")
+            && dec_html.contains("Basis: agreed")
+            && dec_html.contains("Scope: plan-only")
+            && dec_html.contains(&pos1)
+            && dec_html.contains("on behalf of operator-alice")
+            && dec_html.contains("<dt>Proposer</dt>"),
+        "{dec_html}"
+    );
+
+    let disc_html_path = repo.home.join("discussion-basis.html");
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "render",
+            &disc,
+            "--out",
+            disc_html_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let disc_html = fs::read_to_string(&disc_html_path).unwrap();
+    assert!(
+        disc_html.contains("class=\"decision-basis\"")
+            && disc_html.contains("Basis: agreed")
+            && disc_html.contains("Scope: plan-only")
+            && disc_html.contains(&format!("href=\"#{pos1}\"")),
+        "{disc_html}"
+    );
+
+    // Legacy decision omits `.decision-basis`.
+    let legacy = Path::new(
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "decision", "legacy-page", "--body-file", "-"])
+                .write_stdin("# Legacy decision\n\nNo typed basis.\n"),
+        )
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .to_string();
+    let legacy_html_path = repo.home.join("legacy-decision.html");
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "render",
+            &legacy,
+            "--out",
+            legacy_html_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let legacy_html = fs::read_to_string(&legacy_html_path).unwrap();
+    assert!(
+        !legacy_html.contains("class=\"decision-basis\""),
+        "{legacy_html}"
+    );
+}

@@ -400,6 +400,121 @@ impl PositionStance {
     }
 }
 
+/// How a decision resolves its subject: exact recorded agreement on a
+/// discussion or an explicit ruling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionBasis {
+    /// Requires a standing exact acceptance on the resolved discussion.
+    Agreed,
+    /// Explicit resolution without requiring recorded agreement.
+    Ruling,
+}
+
+impl DecisionBasis {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Agreed => "agreed",
+            Self::Ruling => "ruling",
+        }
+    }
+}
+
+const MAX_DECISION_SCOPE_CHARS: usize = 160;
+
+/// Canonical single-token operative scopes that `arc-startup/1` may project
+/// verbatim without exposing free-form prose on the startup wire.
+const CANONICAL_DECISION_SCOPES: [&str; 6] = [
+    "plan-only",
+    "design",
+    "execute",
+    "advisory",
+    "research",
+    "review-only",
+];
+
+pub(crate) fn startup_decision_scope(scope: &str) -> &'static str {
+    let trimmed = scope.trim();
+    for canonical in CANONICAL_DECISION_SCOPES {
+        if trimmed.eq_ignore_ascii_case(canonical) {
+            return canonical;
+        }
+    }
+    "custom"
+}
+
+fn validate_decision_scope(raw: &str) -> Result<String> {
+    if raw.contains(['\n', '\r']) {
+        bail!("--scope must be a single line");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("--scope must not be empty");
+    }
+    if trimmed.chars().any(|ch| ch.is_control()) {
+        bail!("--scope must not contain control characters");
+    }
+    if trimmed.chars().count() > MAX_DECISION_SCOPE_CHARS {
+        bail!("--scope exceeds {MAX_DECISION_SCOPE_CHARS} characters");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Typed basis carried by a decision `note` event and propagated onto a
+/// `consumed` event when `journal consume --decision` cites that decision.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct DecisionBasisRecord {
+    pub(crate) basis: DecisionBasis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resolves: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) accepted_position: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) accepted_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rounds: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scope: Option<String>,
+}
+
+impl DecisionBasisRecord {
+    pub(crate) fn well_formed(&self) -> bool {
+        if let Some(file) = self.resolves.as_deref() {
+            if file.contains(['/', '\\']) || parse_artifact_name(file).is_none() {
+                return false;
+            }
+        }
+        match (
+            self.accepted_position.as_deref(),
+            self.accepted_revision.as_deref(),
+        ) {
+            (None, None) => {}
+            (Some(pos), Some(rev)) => {
+                if self.resolves.is_none() || !valid_position_id(pos) || !valid_digest(rev) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        if self.rounds.is_some() && self.resolves.is_none() {
+            return false;
+        }
+        if self.basis == DecisionBasis::Agreed
+            && (self.resolves.is_none()
+                || self.accepted_position.is_none()
+                || self.accepted_revision.is_none())
+        {
+            return false;
+        }
+        if let Some(scope) = self.scope.as_deref() {
+            if validate_decision_scope(scope).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 impl LaneOutcome {
     fn as_str(self) -> &'static str {
         match self {
@@ -924,10 +1039,37 @@ pub enum JournalCmd {
         #[command(flatten)]
         write: KindWrite,
     },
-    /// Record a settled decision, which is what resolves a discussion
+    /// Record a settled decision, which is what resolves a discussion.
+    /// With `--resolves <discussion>` and `--basis agreed|ruling`, binds the
+    /// decision structurally to the discussion's recorded convergence, exact
+    /// accepted position revision, observed round count, and optional operative
+    /// scope (`--scope`, e.g. `plan-only`, `design`, `execute`). Refuses
+    /// `--basis agreed` without a standing acceptance and refuses `--rounds`
+    /// contradicted by the recorded exchange.
     Decision {
         #[command(flatten)]
         write: KindWrite,
+        /// Bare local discussion filename resolved by this decision
+        #[arg(long, value_name = "FILE")]
+        resolves: Option<String>,
+        /// Structural decision basis: `agreed` requires a standing exact
+        /// acceptance on `--resolves`; `ruling` records an explicit resolution
+        #[arg(long, value_enum)]
+        basis: Option<DecisionBasis>,
+        /// Position ID whose exact recorded resolution this decision adopts
+        /// (binds its current revision digest; requires `--resolves`)
+        #[arg(long, value_name = "POSITION_ID")]
+        accepted: Option<String>,
+        /// Observed discussion round count this decision rests on; refused
+        /// when the recorded exchange contradicts it (requires `--resolves`)
+        #[arg(long, value_name = "N")]
+        rounds: Option<usize>,
+        /// Operative scope authorized by this decision (e.g. `plan-only`,
+        /// `design`, `execute`, or a concise one-line scope statement). Never
+        /// collapses a proposal or plan-only scope into execution permission or
+        /// dispatch delivery (requires `--basis`)
+        #[arg(long = "scope", value_name = "TEXT")]
+        operative_scope: Option<String>,
     },
     /// Record something that went wrong in the running of work, not in the
     /// code, so a decision's revisit trigger can fire on evidence
@@ -1100,7 +1242,9 @@ pub enum JournalCmd {
     /// Use `arc journal position <file> --body-file - --question <id> --option
     /// <opt>` to argue under one branch of an open question instead of
     /// unconditionally. Target availability is checked before reading the body
-    /// and again under the transition lock
+    /// and again under the transition lock. Refusals on closed or consumed
+    /// discussions state that the position was not lost and print a runnable
+    /// evidence or successor command.
     Position {
         /// Artifact filename inside the journal dir (a name, not a path)
         filename: String,
@@ -1989,7 +2133,9 @@ pub enum JournalCmd {
         /// Optional context appended to the journal line
         #[arg(long)]
         note: Option<String>,
-        /// Decision artifact that records the verdict (valid with --outcome done)
+        /// Decision artifact that records the verdict (valid with --outcome
+        /// done); carries any structured decision basis onto the consumption
+        /// event after checking consistency with the consumed discussion
         #[arg(long)]
         decision: Option<String>,
         /// Consume anyway, leaving an unanswered question undecided. Say in
@@ -2507,7 +2653,22 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
         } => handoff(ctx, write, derive, checkpoint.as_deref()),
         JournalCmd::Plan { write } => write_kind(ctx, JournalKind::Plan, write),
         JournalCmd::Conclusion { write } => write_kind(ctx, JournalKind::Conclusion, write),
-        JournalCmd::Decision { write } => write_kind(ctx, JournalKind::Decision, write),
+        JournalCmd::Decision {
+            write,
+            resolves,
+            basis,
+            accepted,
+            rounds,
+            operative_scope,
+        } => decision(
+            ctx,
+            write,
+            resolves.as_deref(),
+            basis,
+            accepted.as_deref(),
+            rounds,
+            operative_scope.as_deref(),
+        ),
         JournalCmd::Incident { write } => write_kind(ctx, JournalKind::Incident, write),
         JournalCmd::Memory { write } => write_kind(ctx, JournalKind::Memory, write),
         JournalCmd::Later { write } => write_kind(ctx, JournalKind::Later, write),
@@ -3243,6 +3404,13 @@ pub(crate) fn artifact_references(event: &JournalEvent) -> Result<Vec<ArtifactRe
     if let Some(source) = event.supersedes.as_deref() {
         if parse_artifact_name(source).is_some() {
             references.push(ArtifactReference::Local(source.to_string()));
+        }
+    }
+    if let Some(basis) = &event.decision_basis {
+        if let Some(resolves) = basis.resolves.as_deref() {
+            if event.file.as_deref() != Some(resolves) && parse_artifact_name(resolves).is_some() {
+                references.push(ArtifactReference::Local(resolves.to_string()));
+            }
         }
     }
     if let Some(decision) = event.decision.as_deref() {
@@ -5795,6 +5963,86 @@ fn inspect_acceptances(events: &[JournalEvent], problems: &mut Vec<DoctorFinding
     }
 }
 
+/// Report typed decision bases whose resolved discussion or adopted position
+/// is missing, or whose consuming decision contradicts the consumed discussion.
+fn inspect_decision_bases(
+    dir: &Path,
+    cold: &Path,
+    events: &[JournalEvent],
+    problems: &mut Vec<DoctorFinding>,
+) {
+    let mut decision_resolves: HashMap<&str, &str> = HashMap::new();
+    for event in events
+        .iter()
+        .filter(|event| event.known() && event.event == "note")
+    {
+        if let (Some(file), Some(resolves)) = (
+            event.file.as_deref(),
+            event
+                .decision_basis
+                .as_ref()
+                .and_then(|basis| basis.resolves.as_deref()),
+        ) {
+            decision_resolves.insert(file, resolves);
+        }
+    }
+    for event in events.iter().filter(|event| event.known()) {
+        if let Some(basis) = &event.decision_basis {
+            let source = event.file.as_deref().unwrap_or("event");
+            if let Some(target_file) = basis.resolves.as_deref() {
+                if !dir.join(target_file).is_file()
+                    && !cold.join(target_file).is_file()
+                    && relocation(events, target_file).is_none()
+                {
+                    problems.push(DoctorFinding {
+                        code: "dangling-decision-basis-target",
+                        detail: format!(
+                            "{source}: decision basis resolves {target_file}, which is absent"
+                        ),
+                    });
+                } else if let Some(pos_id) = basis.accepted_position.as_deref() {
+                    let exists = events.iter().any(|candidate| {
+                        candidate.known()
+                            && candidate.event == "position"
+                            && candidate.file.as_deref() == Some(target_file)
+                            && candidate.position_id.as_deref() == Some(pos_id)
+                    });
+                    if !exists {
+                        problems.push(DoctorFinding {
+                            code: "dangling-decision-basis-position",
+                            detail: format!(
+                                "{source}: decision basis adopts {pos_id}, which {target_file} \
+                                 never recorded"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        if event.event == "consumed" && event.decision_project.is_none() {
+            if let (Some(file), Some(decision_file)) =
+                (event.file.as_deref(), event.decision.as_deref())
+            {
+                let is_discussion = parse_artifact_name(file)
+                    .is_some_and(|(_, _, kind)| kind == JournalKind::Discussion.as_str());
+                if is_discussion {
+                    if let Some(&resolved) = decision_resolves.get(decision_file) {
+                        if resolved != file {
+                            problems.push(DoctorFinding {
+                                code: "contradictory-decision-basis",
+                                detail: format!(
+                                    "{file}: consumed with {decision_file}, which structurally \
+                                     resolves {resolved}"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn doctor(ctx: &Ctx, json: bool) -> Result<i32> {
     let resolution = resolve(&ctx.cwd)?;
     let dir = resolution.directory.clone();
@@ -5969,6 +6217,7 @@ fn doctor(ctx: &Ctx, json: bool) -> Result<i32> {
     inspect_fork_marker_paths(&dir, &hot_files, &mut problems)?;
     inspect_amendments(&dir, &events, &mut problems);
     inspect_acceptances(&events, &mut problems);
+    inspect_decision_bases(&dir, &cold, &events, &mut problems);
     inspect_entry_blocks(&dir, &cold, &events, &mut problems)?;
     inspect_relocations_and_redactions(&dir, &cold, &events, &mut problems)?;
     workbench::inspect(&dir, &events, &mut problems)?;
@@ -6838,7 +7087,267 @@ fn existing_item(events: &[JournalEvent], existing: &JournalEvent) -> String {
 
 /// One write, whichever verb named the kind.
 pub(crate) fn write_kind(ctx: &Ctx, kind: JournalKind, write: KindWrite) -> Result<i32> {
-    note(ctx, kind, &write, None)
+    note_with_basis(ctx, kind, &write, None, None)
+}
+
+struct DecisionBasisArgs<'a> {
+    resolves: Option<&'a str>,
+    basis: Option<DecisionBasis>,
+    accepted: Option<&'a str>,
+    rounds: Option<usize>,
+    scope: Option<String>,
+}
+
+/// Write a decision artifact, optionally binding a typed decision basis
+/// structurally validated against a local discussion's recorded convergence
+/// and observed rounds.
+fn decision(
+    ctx: &Ctx,
+    write: KindWrite,
+    resolves: Option<&str>,
+    basis: Option<DecisionBasis>,
+    accepted: Option<&str>,
+    rounds: Option<usize>,
+    operative_scope: Option<&str>,
+) -> Result<i32> {
+    let any_basis_flag = resolves.is_some()
+        || basis.is_some()
+        || accepted.is_some()
+        || rounds.is_some()
+        || operative_scope.is_some();
+    if !any_basis_flag {
+        return note_with_basis(ctx, JournalKind::Decision, &write, None, None);
+    }
+    if resolves.is_some() && basis.is_none() {
+        bail!("--resolves requires --basis agreed|ruling");
+    }
+    if basis == Some(DecisionBasis::Agreed) && resolves.is_none() {
+        bail!(
+            "--basis agreed requires --resolves <discussion>: agreement must bind a recorded \
+             discussion acceptance"
+        );
+    }
+    if accepted.is_some() && resolves.is_none() {
+        bail!("--accepted requires --resolves <discussion>");
+    }
+    if rounds.is_some() && resolves.is_none() {
+        bail!("--rounds requires --resolves <discussion>");
+    }
+    if operative_scope.is_some() && basis.is_none() {
+        bail!("--scope requires --basis agreed|ruling");
+    }
+    if resolves.is_some() && write.spool {
+        bail!("--resolves cannot be combined with --spool; validate against the live journal");
+    }
+    if let Some(target) = resolves {
+        check_artifact_name(ctx, target)?;
+    }
+    if let Some(pos_id) = accepted {
+        if !valid_position_id(pos_id) {
+            bail!("{pos_id:?} is not a valid position ID (expected `pos-<id>`)");
+        }
+    }
+    let scope = operative_scope.map(validate_decision_scope).transpose()?;
+    let args = DecisionBasisArgs {
+        resolves,
+        basis,
+        accepted,
+        rounds,
+        scope,
+    };
+    // Preflight target availability and convergence before waiting on stdin.
+    if args.resolves.is_some() {
+        let dir = resolve_dir(&ctx.cwd)?;
+        let existing = read_events(&dir)?;
+        let _ = validate_decision_basis_against_journal(&dir, &existing, &args)?;
+    }
+    note_with_basis(ctx, JournalKind::Decision, &write, None, Some(&args))
+}
+
+/// Validate structured decision basis flags against the live journal's events
+/// and target discussion body, returning the exact content-addressed record to
+/// store on the decision `note` event.
+fn validate_decision_basis_against_journal(
+    dir: &Path,
+    events: &[JournalEvent],
+    args: &DecisionBasisArgs<'_>,
+) -> Result<DecisionBasisRecord> {
+    let basis = args
+        .basis
+        .context("structured decision basis requires --basis agreed|ruling")?;
+    let Some(target_file) = args.resolves else {
+        return Ok(DecisionBasisRecord {
+            basis,
+            resolves: None,
+            accepted_position: None,
+            accepted_revision: None,
+            rounds: None,
+            scope: args.scope.clone(),
+        });
+    };
+    ensure_storage_settled(dir, events, target_file)?;
+    if let Some(refusal) = relocated_refusal(dir, target_file) {
+        return Err(refusal);
+    }
+    let Some(target_path) = artifact_body_path(dir, target_file) else {
+        return Err(missing_write_target(dir, target_file));
+    };
+    let body = std::fs::read_to_string(&target_path)
+        .with_context(|| format!("cannot read {}", target_path.display()))?;
+    let amendments = Amendments::collect(events, target_file);
+    let pos_events = position_events(events, target_file);
+    let blocks = position_blocks(&body, events, target_file);
+    let recorded_ids: HashSet<&str> = pos_events
+        .iter()
+        .filter_map(|event| event.position_id.as_deref())
+        .collect();
+    let unplaced = blocks
+        .iter()
+        .filter(|block| {
+            block
+                .id
+                .as_deref()
+                .is_none_or(|id| !recorded_ids.contains(id))
+        })
+        .count();
+    let convergence = derive_convergence(
+        events,
+        target_file,
+        &body,
+        &amendments,
+        &pos_events,
+        unplaced,
+    );
+    let observed_rounds = standing_observed_rounds(&amendments, &pos_events);
+
+    match basis {
+        DecisionBasis::Agreed => {
+            let Some(active) = convergence.accepted_position.as_ref() else {
+                let hint = convergence
+                    .inactive_acceptances
+                    .last()
+                    .map(|inactive| {
+                        format!(
+                            " (latest acceptance {} of {} is inactive: {})",
+                            inactive.position_id, inactive.accepts, inactive.reason
+                        )
+                    })
+                    .unwrap_or_default();
+                bail!(
+                    "cannot record --basis agreed for {target_file}: discussion convergence is \
+                     `open` with no active recorded acceptance{hint}; use `journal position \
+                     --accepts <id>` first or record an explicit `--basis ruling`"
+                );
+            };
+            if let Some(requested_pos) = args.accepted {
+                if requested_pos != active.id {
+                    let short_rev = active.revision.get(..19).unwrap_or(&active.revision);
+                    bail!(
+                        "cannot record --basis agreed with --accepted {requested_pos}: standing \
+                         acceptance on {target_file} accepts {} ({short_rev})",
+                        active.id
+                    );
+                }
+            }
+            if let Some(requested_rounds) = args.rounds {
+                if requested_rounds != observed_rounds
+                    && Some(requested_rounds) != convergence.accepted_round
+                {
+                    let accepted_detail = convergence
+                        .accepted_round
+                        .map(|r| format!(" (accepted in round {r})"))
+                        .unwrap_or_default();
+                    bail!(
+                        "--rounds {requested_rounds} contradicts {target_file}: recorded exchange \
+                         shows {observed_rounds} round{}{accepted_detail}",
+                        if observed_rounds == 1 { "" } else { "s" }
+                    );
+                }
+            }
+            let rounds = args
+                .rounds
+                .or(convergence.accepted_round)
+                .or(Some(observed_rounds));
+            Ok(DecisionBasisRecord {
+                basis: DecisionBasis::Agreed,
+                resolves: Some(target_file.to_string()),
+                accepted_position: Some(active.id.clone()),
+                accepted_revision: Some(active.revision.clone()),
+                rounds,
+                scope: args.scope.clone(),
+            })
+        }
+        DecisionBasis::Ruling => {
+            let (accepted_position, accepted_revision) = if let Some(pos_id) = args.accepted {
+                let Some(pos_event) = pos_events
+                    .iter()
+                    .copied()
+                    .find(|event| event.position_id.as_deref() == Some(pos_id))
+                else {
+                    bail!("{pos_id} is not recorded on {target_file}");
+                };
+                if amendments.is_retracted(pos_id) {
+                    bail!("cannot adopt retracted position {pos_id} on {target_file}");
+                }
+                if pos_event.accepts.is_some() {
+                    bail!(
+                        "cannot adopt {pos_id} on {target_file}: it is an acceptance, not a \
+                         resolution position"
+                    );
+                }
+                let entry_blocks = artifact_entry_blocks(&body, events, target_file);
+                let Some(block) = entry_blocks
+                    .iter()
+                    .find(|block| block.kind == "position" && block.id.as_deref() == Some(pos_id))
+                else {
+                    bail!(
+                        "cannot adopt detached position {pos_id} on {target_file}: no matching \
+                         position block"
+                    );
+                };
+                let rev = position_revision(pos_event, block, &amendments, events, target_file)?;
+                (Some(pos_id.to_string()), Some(rev))
+            } else {
+                (None, None)
+            };
+            if let Some(requested_rounds) = args.rounds {
+                if requested_rounds != observed_rounds {
+                    bail!(
+                        "--rounds {requested_rounds} contradicts {target_file}: recorded exchange \
+                         shows {observed_rounds} round{}",
+                        if observed_rounds == 1 { "" } else { "s" }
+                    );
+                }
+            }
+            let rounds = args.rounds.or(Some(observed_rounds));
+            Ok(DecisionBasisRecord {
+                basis: DecisionBasis::Ruling,
+                resolves: Some(target_file.to_string()),
+                accepted_position,
+                accepted_revision,
+                rounds,
+                scope: args.scope.clone(),
+            })
+        }
+    }
+}
+
+/// Maximum reply depth among standing (non-retracted) typed positions, or 0
+/// when no standing typed positions are recorded.
+fn standing_observed_rounds(amendments: &Amendments, pos_events: &[&JournalEvent]) -> usize {
+    let positions_by_id: HashMap<&str, usize> = pos_events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| event.position_id.as_deref().map(|id| (id, index)))
+        .collect();
+    let references = position_references(pos_events, amendments);
+    pos_events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| !amendments.position_retracted(event))
+        .map(|(index, _)| position_depth(index, &references, &positions_by_id))
+        .max()
+        .unwrap_or(0)
 }
 
 /// Write a handoff, optionally with its mechanical half derived rather than
@@ -6937,6 +7446,33 @@ fn derived_state(ctx: &Ctx, now: DateTime<Utc>) -> Result<String> {
     );
     fact("open journal items", open_items.map(|n| n.to_string()));
     fact("installed", Some(installed_label(cwd)));
+    if let Some(state) = change.as_ref() {
+        if let Ok(dir) = resolve_dir(cwd) {
+            if let Ok(events) = read_events(&dir) {
+                let mut candidates: Vec<&str> = Vec::new();
+                if let Some(raw) = state.journal_ref.as_deref() {
+                    candidates.push(split_qualified(raw).map_or(raw, |(_, file)| file));
+                }
+                if let Some(raw) = state.latest_brief().and_then(|b| b.plan_ref.as_deref()) {
+                    candidates.push(split_qualified(raw).map_or(raw, |(_, file)| file));
+                }
+                if let Some(patchset) = state.latest_patchset() {
+                    for link in &patchset.journal_refs {
+                        let raw = link.file.as_str();
+                        candidates.push(split_qualified(raw).map_or(raw, |(_, file)| file));
+                    }
+                }
+                if let Some(basis) = candidates
+                    .into_iter()
+                    .find_map(|file| artifact_decision_basis_view(&dir, &events, file))
+                {
+                    for line in format_decision_basis_lines(&basis) {
+                        section.push_str(&format!("- {line}\n"));
+                    }
+                }
+            }
+        }
+    }
     Ok(section)
 }
 
@@ -7909,6 +8445,16 @@ fn privacy_scanner_for_journal(ctx: &Ctx, hot: &Path) -> private_text::Scanner {
 }
 
 fn note(ctx: &Ctx, kind: JournalKind, write: &KindWrite, prelude: Option<&str>) -> Result<i32> {
+    note_with_basis(ctx, kind, write, prelude, None)
+}
+
+fn note_with_basis(
+    ctx: &Ctx,
+    kind: JournalKind,
+    write: &KindWrite,
+    prelude: Option<&str>,
+    basis_args: Option<&DecisionBasisArgs<'_>>,
+) -> Result<i32> {
     let topic = write.topic.as_str();
     let title = write.title.as_deref();
     if !valid_topic(topic) {
@@ -7987,6 +8533,20 @@ fn note(ctx: &Ctx, kind: JournalKind, write: &KindWrite, prelude: Option<&str>) 
     if kind == JournalKind::Discussion {
         event.outcome = Some("unresolved".to_string());
     }
+    if let Some(args) = basis_args {
+        if args.resolves.is_none() {
+            event.decision_basis = Some(DecisionBasisRecord {
+                basis: args
+                    .basis
+                    .context("structured decision basis requires --basis agreed|ruling")?,
+                resolves: None,
+                accepted_position: None,
+                accepted_revision: None,
+                rounds: None,
+                scope: args.scope.clone(),
+            });
+        }
+    }
 
     let spooled_attachments = || {
         loaded_attachments
@@ -8020,6 +8580,16 @@ fn note(ctx: &Ctx, kind: JournalKind, write: &KindWrite, prelude: Option<&str>) 
         }
         Err(error) => return Err(error),
     };
+    // Re-validate decision basis under the journal transition lock so a
+    // concurrent edit/retraction/position cannot drift between stdin read and write.
+    if let Some(args) = basis_args {
+        let locked_events = read_events(&dir)?;
+        event.decision_basis = Some(validate_decision_basis_against_journal(
+            &dir,
+            &locked_events,
+            args,
+        )?);
+    }
     // A concurrent submission can claim the key while the body is read.
     if event.item_key.is_some() {
         if let Some(existing) = already_recorded(
@@ -9078,11 +9648,7 @@ fn position(
     if branch.is_some() && kind != JournalKind::Discussion.as_str() {
         bail!("{filename} is a {kind}, not a discussion");
     }
-    if archived {
-        open_archived_discussion(ctx, filename)?;
-    } else {
-        open_artifact(ctx, filename)?;
-    }
+    open_position_target(ctx, filename, archived)?;
     let dir_preview = resolve_dir(&ctx.cwd)?;
     let scanner = privacy_scanner_for_journal(ctx, &dir_preview);
     let loaded_attachments = attachments::load_sources(attach, &scanner)?;
@@ -9131,19 +9697,7 @@ fn position(
     // artifact is a closed record, not an append target.
     let dir = resolve_dir(&ctx.cwd)?;
     let _transition = lock_journal_transition(&dir)?;
-    let (dir, path, topic, _kind, storage) = if archived {
-        let (dir, path, topic) = open_archived_discussion(ctx, filename)?;
-        (
-            dir,
-            path,
-            topic,
-            JournalKind::Discussion.as_str().to_string(),
-            "archived",
-        )
-    } else {
-        let (dir, path, topic, kind) = open_artifact(ctx, filename)?;
-        (dir, path, topic, kind, "hot")
-    };
+    let (dir, path, topic, _kind, storage) = open_position_target(ctx, filename, archived)?;
     let existing = read_events(&dir)?;
     let artifact_text = std::fs::read_to_string(&path)
         .with_context(|| format!("cannot read {}", path.display()))?;
@@ -9709,6 +10263,160 @@ fn check_artifact_name(ctx: &Ctx, filename: &str) -> Result<(String, String)> {
     Ok((topic, kind))
 }
 
+/// Preflight for `journal position`: validates the target and, when refused
+/// because the discussion is already closed or consumed, returns an error that
+/// states the position was not lost and prints a runnable command to keep it as
+/// evidence on the consuming decision / successor (or a successor discussion).
+fn open_position_target(
+    ctx: &Ctx,
+    filename: &str,
+    archived: bool,
+) -> Result<(PathBuf, PathBuf, String, String, &'static str)> {
+    let (topic, kind) = check_artifact_name(ctx, filename)?;
+    let dir = resolve_dir(&ctx.cwd)?;
+    let events = read_events(&dir)?;
+    ensure_storage_settled(&dir, &events, filename)?;
+    let is_global = is_global_dir(&dir).unwrap_or(false);
+    let hot_path = dir.join(filename);
+    let cold_path = archive_dir(&dir).join(filename);
+
+    if archived {
+        if kind != JournalKind::Discussion.as_str() {
+            bail!("{filename} is a {kind}, not a discussion");
+        }
+        if !cold_path.is_file() {
+            if artifact_body_path(&dir, filename).is_none() {
+                return Err(missing_write_target(&dir, filename));
+            }
+            bail!(
+                "no archived artifact {filename} in {}",
+                archive_dir(&dir).display()
+            );
+        }
+        if is_consumed(&events, filename) {
+            return Err(closed_position_refusal(
+                &dir, &events, filename, &topic, is_global, true,
+            ));
+        }
+        if artifact_resolution(&events, filename).0.as_deref() != Some("unresolved") {
+            let global_flag = if is_global { "--global " } else { "" };
+            bail!(
+                "cold discussion resolution is unknown; your position was not lost — classify it \
+                 with `arc journal {global_flag}archive {filename} --unresolved --note <reason>` \
+                 or keep it by opening a successor discussion:\n  \
+                 arc journal {global_flag}note {topic}-late-position --kind discussion --body-file -"
+            );
+        }
+        return Ok((dir, cold_path, topic, kind, "archived"));
+    }
+
+    if hot_path.is_file() {
+        if is_consumed(&events, filename) {
+            return Err(closed_position_refusal(
+                &dir, &events, filename, &topic, is_global, false,
+            ));
+        }
+        return Ok((dir, hot_path, topic, kind, "hot"));
+    }
+
+    if cold_path.is_file() {
+        if is_consumed(&events, filename) {
+            return Err(closed_position_refusal(
+                &dir, &events, filename, &topic, is_global, true,
+            ));
+        }
+        if kind == JournalKind::Discussion.as_str() {
+            let global_flag = if is_global { "--global " } else { "" };
+            if artifact_resolution(&events, filename).0.as_deref() == Some("unresolved") {
+                bail!(
+                    "cannot append to archived discussion {filename} without --archived; your \
+                     position was not lost — append to the archived unresolved discussion with:\n  \
+                     arc journal {global_flag}position --archived {filename} --body-file -"
+                );
+            }
+            return Err(closed_position_refusal(
+                &dir, &events, filename, &topic, is_global, true,
+            ));
+        }
+    }
+
+    Err(missing_write_target(&dir, filename))
+}
+
+/// Build a refusal for a late position targeting a closed or consumed artifact,
+/// stating explicitly that the position is not lost and printing a runnable
+/// command that keeps it as evidence on the consuming decision / successor (or
+/// opens a successor discussion when no open target exists).
+fn closed_position_refusal(
+    dir: &Path,
+    events: &[JournalEvent],
+    filename: &str,
+    topic: &str,
+    is_global: bool,
+    archived: bool,
+) -> anyhow::Error {
+    let global_flag = if is_global { "--global " } else { "" };
+    let state_word = if archived {
+        "consumed archived artifact"
+    } else {
+        "consumed artifact"
+    };
+    let open_decision = standing_consumption(events, filename)
+        .filter(|event| event.decision_project.is_none())
+        .and_then(|event| event.decision.as_deref())
+        .filter(|decision| dir.join(decision).is_file() && !is_consumed(events, decision));
+    let resolving_decision = open_decision.or_else(|| {
+        events
+            .iter()
+            .rev()
+            .filter(|event| event.known() && event.event == "note")
+            .find(|event| {
+                event
+                    .decision_basis
+                    .as_ref()
+                    .and_then(|basis| basis.resolves.as_deref())
+                    == Some(filename)
+            })
+            .and_then(|event| event.file.as_deref())
+            .filter(|decision| dir.join(decision).is_file() && !is_consumed(events, decision))
+    });
+    if let Some(decision) = resolving_decision {
+        return anyhow::anyhow!(
+            "cannot append to {state_word} {filename}; your position was not lost — keep it as \
+             evidence on the consuming decision (or amend the record with `journal correct` or \
+             `journal retract`):\n  \
+             arc journal {global_flag}evidence {decision} --title \"Late position on {filename}\" --body-file -"
+        );
+    }
+    let open_successor = events
+        .iter()
+        .rev()
+        .find(|event| {
+            event.known()
+                && event.event == "transition"
+                && event.supersedes.as_deref() == Some(filename)
+                && event
+                    .file
+                    .as_deref()
+                    .is_some_and(|succ| dir.join(succ).is_file() && !is_consumed(events, succ))
+        })
+        .and_then(|event| event.file.as_deref());
+    if let Some(successor) = open_successor {
+        return anyhow::anyhow!(
+            "cannot append to {state_word} {filename}; your position was not lost — keep it as \
+             evidence on the successor (or amend the record with `journal correct` or \
+             `journal retract`):\n  \
+             arc journal {global_flag}evidence {successor} --title \"Late position on {filename}\" --body-file -"
+        );
+    }
+    anyhow::anyhow!(
+        "cannot append to {state_word} {filename}; your position was not lost — keep it by \
+         opening a successor discussion (or amend the record with `journal correct` or \
+         `journal retract`):\n  \
+         arc journal {global_flag}note {topic}-late-position --kind discussion --body-file -"
+    )
+}
+
 /// Shared preflight for an operation on an open artifact: the filename is a
 /// name, the artifact exists, and it has not been consumed. A consumed
 /// artifact is a closed record, so a later operation must not edit its history.
@@ -9732,34 +10440,6 @@ fn open_artifact(ctx: &Ctx, filename: &str) -> Result<(PathBuf, PathBuf, String,
         );
     }
     Ok((dir, path, topic, kind))
-}
-
-/// Explicit cold-storage preflight for a new discussion position. Shelving
-/// keeps unresolved discussions appendable, but the caller must name the cold
-/// store so an accidental write cannot silently resurrect ordinary history.
-fn open_archived_discussion(ctx: &Ctx, filename: &str) -> Result<(PathBuf, PathBuf, String)> {
-    let (topic, kind) = check_artifact_name(ctx, filename)?;
-    if kind != JournalKind::Discussion.as_str() {
-        bail!("{filename} is a {kind}, not a discussion");
-    }
-    let hot = resolve_dir(&ctx.cwd)?;
-    let cold = archive_dir(&hot);
-    let path = cold.join(filename);
-    if !path.is_file() {
-        if artifact_body_path(&hot, filename).is_none() {
-            return Err(missing_write_target(&hot, filename));
-        }
-        bail!("no archived artifact {filename} in {}", cold.display());
-    }
-    let events = read_events(&hot)?;
-    ensure_storage_settled(&hot, &events, filename)?;
-    if is_consumed(&events, filename) {
-        bail!("cannot append to consumed archived artifact {filename}");
-    }
-    if artifact_resolution(&events, filename).0.as_deref() != Some("unresolved") {
-        bail!("cold discussion resolution is unknown; classify it with `arc journal archive {filename} --unresolved --note <reason>`");
-    }
-    Ok((hot, path, topic))
 }
 
 /// Shared preflight for appending to an open discussion, including the
@@ -11094,6 +11774,12 @@ fn correct(
         }
         let planners = planners_from_correction(value)?;
         ensure_fresh_planners(&planners, ctx.session.as_deref(), "omit the field")?;
+    }
+    if field == "scope" {
+        if check_artifact_name(ctx, filename)?.1 != JournalKind::Decision.as_str() {
+            bail!("scope corrections apply only to decisions");
+        }
+        validate_decision_scope(value)?;
     }
     let note = note.map(str::trim).filter(|note| !note.is_empty());
 
@@ -12865,6 +13551,12 @@ pub(crate) struct JournalEvent {
     /// reference so later edits or amendments do not carry acceptance forward.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) accepts_revision: Option<String>,
+    /// Typed decision basis recorded by `journal decision --basis ...` and
+    /// carried onto `consumed` events by `journal consume --decision`. Optional
+    /// so legacy decision and consumption events remain valid `journal-events/2`
+    /// input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) decision_basis: Option<DecisionBasisRecord>,
     /// Stable ID of a question. Set on the `question` event that opens one, on
     /// an `answer` event that settles it, and on a `position` event argued
     /// under one of its options. Optional, so every event written before
@@ -13152,8 +13844,8 @@ const PROMOTION_BASES: [&str; 2] = ["journal_ref", "brief.plan_ref"];
 
 /// Every field a correction may name, over all targets. Which of them a given
 /// target actually carries is `AmendTarget::correctable_fields`.
-const CORRECTABLE_FIELDS: [&str; 7] = [
-    "stance", "option", "actor", "model", "ref", "title", "planners",
+const CORRECTABLE_FIELDS: [&str; 8] = [
+    "stance", "option", "actor", "model", "ref", "title", "planners", "scope",
 ];
 
 /// What a `correction` or `retraction` names inside one artifact.
@@ -13220,7 +13912,7 @@ impl AmendTarget {
     /// author filed.
     fn correctable_fields(&self) -> &'static [&'static str] {
         match self {
-            Self::Artifact => &["title", "planners"],
+            Self::Artifact => &["title", "planners", "scope", "actor"],
             Self::Position(_) => &["stance", "option", "actor", "model", "ref"],
             Self::Question(_) => &["actor", "model"],
             Self::Evidence(_) => &["title", "actor", "model"],
@@ -13393,6 +14085,7 @@ impl JournalEvent {
             reference: None,
             accepts: None,
             accepts_revision: None,
+            decision_basis: None,
             question_id: None,
             placement: None,
             options: None,
@@ -13449,6 +14142,9 @@ impl JournalEvent {
         related: impl Fn(&str) -> &'a [JournalEvent],
     ) -> bool {
         if (self.accepts.is_some() || self.accepts_revision.is_some()) && self.event != "position" {
+            return false;
+        }
+        if self.decision_basis.is_some() && !matches!(self.event.as_str(), "note" | "consumed") {
             return false;
         }
         match self.event.as_str() {
@@ -13610,6 +14306,25 @@ impl JournalEvent {
         }
         if (self.accepts.is_some() || self.accepts_revision.is_some()) && self.event != "position" {
             return false;
+        }
+        if let Some(basis) = &self.decision_basis {
+            if !basis.well_formed() {
+                return false;
+            }
+            match self.event.as_str() {
+                "note" => {
+                    let is_decision = self
+                        .file
+                        .as_deref()
+                        .and_then(parse_artifact_name)
+                        .is_some_and(|(_, _, kind)| kind == JournalKind::Decision.as_str());
+                    if !is_decision {
+                        return false;
+                    }
+                }
+                "consumed" => {}
+                _ => return false,
+            }
         }
         match self.event.as_str() {
             // A log line carries an outcome only to stand as the no-action
@@ -20544,27 +21259,34 @@ fn show_artifact(location: &ArtifactLocation, json: bool) -> Result<i32> {
                     }),
                 })
                 .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "schema": "arc-journal-artifact/3",
-                "cited_by": relations::backlinks(&events,filename,None),
-                "file": filename,
-                "body": body,
-                "attachments": attachment_rows,
-                "positions": structured_entries("position", &blocks, &events, filename, &amendments),
-                "evidence": structured_entries("evidence", &blocks, &events, filename, &amendments),
-                "corrections": amendment_events(&events, filename).into_iter()
-                    .filter(|event| event.event == "correction").collect::<Vec<_>>(),
-                "retractions": amendment_events(&events, filename).into_iter()
-                    .filter(|event| event.event == "retraction").collect::<Vec<_>>(),
-                "planners": metadata.planners,
-                "planner_status": metadata.status,
-                "planner_correction_event": metadata.correction_event,
-                "planner_sources": {"headers": metadata.headers, "recorded": metadata.recorded},
-                "recorded_by": recorded,
-            }))?
-        );
+        let decision_basis =
+            derive_decision_basis_view(&location.hot, &events, filename).or_else(|| {
+                standing_consumption(&events, filename).and_then(|event| {
+                    derive_consumption_decision_basis_view(&location.hot, &events, event)
+                })
+            });
+        let mut payload = serde_json::json!({
+            "schema": "arc-journal-artifact/3",
+            "cited_by": relations::backlinks(&events,filename,None),
+            "file": filename,
+            "body": body,
+            "attachments": attachment_rows,
+            "positions": structured_entries("position", &blocks, &events, filename, &amendments),
+            "evidence": structured_entries("evidence", &blocks, &events, filename, &amendments),
+            "corrections": amendment_events(&events, filename).into_iter()
+                .filter(|event| event.event == "correction").collect::<Vec<_>>(),
+            "retractions": amendment_events(&events, filename).into_iter()
+                .filter(|event| event.event == "retraction").collect::<Vec<_>>(),
+            "planners": metadata.planners,
+            "planner_status": metadata.status,
+            "planner_correction_event": metadata.correction_event,
+            "planner_sources": {"headers": metadata.headers, "recorded": metadata.recorded},
+            "recorded_by": recorded,
+        });
+        if let Some(basis) = decision_basis {
+            payload["decision_basis"] = serde_json::to_value(basis)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(0);
     }
     // Where the artifact came from is arc's record about it, not a line of the
@@ -20579,6 +21301,17 @@ fn show_artifact(location: &ArtifactLocation, json: bool) -> Result<i32> {
                 .map(|key| format!(" item-key={key}"))
                 .unwrap_or_default()
         );
+    }
+    if let Some(basis) =
+        derive_decision_basis_view(&location.hot, &events, filename).or_else(|| {
+            standing_consumption(&events, filename).and_then(|event| {
+                derive_consumption_decision_basis_view(&location.hot, &events, event)
+            })
+        })
+    {
+        for line in format_decision_basis_lines(&basis) {
+            eprintln!("{line}");
+        }
     }
     print!("{body}");
     Ok(0)
@@ -21754,6 +22487,407 @@ struct Resolution {
     /// that a contested discussion is resolved by a non-author of the winning
     /// position, so this flag surfaces a resolver who argued a side.
     resolver_participated: bool,
+    /// Structured decision basis carried from the consuming decision, including
+    /// original authority, proposer distinction, exact accepted revision,
+    /// operative scope, corrections, and live standing caveats.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision_basis: Option<DecisionBasisView>,
+}
+
+/// Author of the accepted position, preserved separately from the authorizing
+/// decision actor so a proposal never collapses into operator authority.
+#[derive(Clone, Serialize)]
+pub(crate) struct DecisionProposer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) participant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) actor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) on_behalf_of: Option<String>,
+}
+
+/// Original recorded and effective authority for a decision, preserving
+/// `--on-behalf-of` beside the recording actor.
+#[derive(Clone, Serialize)]
+pub(crate) struct DecisionAuthority {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) recorded_actor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) effective_actor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) on_behalf_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) harness: Option<String>,
+}
+
+/// One standing artifact-level correction affecting a decision's authority or
+/// operative scope.
+#[derive(Clone, Serialize)]
+pub(crate) struct DecisionBasisCorrection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<String>,
+    pub(crate) field: String,
+    pub(crate) value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) actor: Option<String>,
+    pub(crate) ts: String,
+}
+
+/// Derived structured view of a decision's basis, authority, proposer,
+/// operative scope, corrections, and standing caveats.
+#[derive(Clone, Serialize)]
+pub(crate) struct DecisionBasisView {
+    pub(crate) basis: DecisionBasis,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) decision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) resolves: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) accepted_position: Option<AcceptedPosition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) accepted_position_status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) current_accepted_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rounds: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) recorded_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) scope: Option<String>,
+    pub(crate) authority: DecisionAuthority,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) proposer: Option<DecisionProposer>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) corrections: Vec<DecisionBasisCorrection>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) remaining_open_questions: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) caveats: Vec<String>,
+}
+
+/// Derive the structured decision basis view for an artifact, whether it is a
+/// decision itself or a discussion resolved by one.
+pub(crate) fn artifact_decision_basis_view(
+    dir: &Path,
+    events: &[JournalEvent],
+    filename: &str,
+) -> Option<DecisionBasisView> {
+    derive_decision_basis_view(dir, events, filename).or_else(|| {
+        standing_consumption(events, filename)
+            .and_then(|event| derive_consumption_decision_basis_view(dir, events, event))
+    })
+}
+
+/// Derive the structured decision basis view for a local decision artifact,
+/// returning `None` for legacy decisions recorded without a typed basis.
+pub(crate) fn derive_decision_basis_view(
+    dir: &Path,
+    events: &[JournalEvent],
+    filename: &str,
+) -> Option<DecisionBasisView> {
+    let (note_idx, note_event) = events.iter().enumerate().find(|(_, event)| {
+        event.known() && event.event == "note" && event.file.as_deref() == Some(filename)
+    })?;
+    let record = note_event.decision_basis.as_ref()?;
+    Some(build_decision_basis_view(
+        dir,
+        events,
+        Some(filename),
+        note_idx,
+        note_event,
+        record,
+    ))
+}
+
+/// Derive the structured decision basis view carried by a standing `consumed`
+/// event, preferring the live local decision artifact so later authority or
+/// scope corrections stay visible while falling back to the carried snapshot
+/// when the decision lives in another project.
+pub(crate) fn derive_consumption_decision_basis_view(
+    dir: &Path,
+    events: &[JournalEvent],
+    consumed_event: &JournalEvent,
+) -> Option<DecisionBasisView> {
+    if consumed_event.decision_project.is_none() {
+        if let Some(decision_file) = consumed_event.decision.as_deref() {
+            if let Some(view) = derive_decision_basis_view(dir, events, decision_file) {
+                return Some(view);
+            }
+        }
+    }
+    let record = consumed_event.decision_basis.as_ref()?;
+    let idx = events
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, consumed_event))
+        .unwrap_or(events.len());
+    Some(build_decision_basis_view(
+        dir,
+        events,
+        consumed_event.decision.as_deref(),
+        idx,
+        consumed_event,
+        record,
+    ))
+}
+
+fn build_decision_basis_view(
+    dir: &Path,
+    events: &[JournalEvent],
+    decision_file: Option<&str>,
+    source_idx: usize,
+    source_event: &JournalEvent,
+    record: &DecisionBasisRecord,
+) -> DecisionBasisView {
+    let decision_amendments = decision_file.map(|file| Amendments::collect(events, file));
+    let recorded_actor = source_event.actor.clone();
+    let effective_actor = decision_amendments
+        .as_ref()
+        .and_then(|amendments| amendments.field("artifact", "actor", recorded_actor.as_deref()))
+        .map(str::to_string)
+        .or_else(|| recorded_actor.clone());
+    let recorded_scope = record.scope.clone();
+    let effective_scope = decision_amendments
+        .as_ref()
+        .and_then(|amendments| amendments.field("artifact", "scope", recorded_scope.as_deref()))
+        .map(str::to_string)
+        .or_else(|| recorded_scope.clone());
+
+    let corrections: Vec<DecisionBasisCorrection> = decision_file
+        .map(|file| {
+            events
+                .iter()
+                .filter(|event| {
+                    event.known()
+                        && event.event == "correction"
+                        && event.file.as_deref() == Some(file)
+                        && event.target.as_deref() == Some("artifact")
+                        && matches!(event.field.as_deref(), Some("actor" | "scope"))
+                })
+                .filter_map(|event| {
+                    Some(DecisionBasisCorrection {
+                        id: event.amendment_id.clone(),
+                        field: event.field.clone()?,
+                        value: event.value.clone()?,
+                        note: event.note.clone(),
+                        actor: event.actor.clone(),
+                        ts: event.ts.clone(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let authority = DecisionAuthority {
+        recorded_actor: recorded_actor.clone(),
+        effective_actor: effective_actor.clone(),
+        on_behalf_of: source_event.on_behalf_of.clone(),
+        model: source_event.model.clone(),
+        harness: source_event.harness().map(str::to_string),
+    };
+
+    let accepted_position = match (
+        record.accepted_position.as_ref(),
+        record.accepted_revision.as_ref(),
+    ) {
+        (Some(id), Some(revision)) => Some(AcceptedPosition {
+            id: id.clone(),
+            revision: revision.clone(),
+        }),
+        _ => None,
+    };
+
+    let mut accepted_position_status: Option<&'static str> = None;
+    let mut current_accepted_revision: Option<String> = None;
+    let mut proposer: Option<DecisionProposer> = None;
+    let mut remaining_open_questions: Vec<String> = Vec::new();
+    let mut caveats: Vec<String> = Vec::new();
+
+    if let Some(target_file) = record.resolves.as_deref() {
+        remaining_open_questions.extend(unanswered_questions(events, target_file));
+        let target_amendments = Amendments::collect(events, target_file);
+        if let Some(accepted) = &accepted_position {
+            let pos_event = events.iter().find(|event| {
+                event.known()
+                    && event.event == "position"
+                    && event.file.as_deref() == Some(target_file)
+                    && event.position_id.as_deref() == Some(accepted.id.as_str())
+            });
+            if let Some(pos_event) = pos_event {
+                proposer = Some(DecisionProposer {
+                    participant: position_party(pos_event, &target_amendments),
+                    actor: target_amendments
+                        .field(&accepted.id, "actor", pos_event.actor.as_deref())
+                        .map(str::to_string),
+                    on_behalf_of: pos_event.on_behalf_of.clone(),
+                });
+                if target_amendments.is_retracted(&accepted.id) {
+                    accepted_position_status = Some("retracted");
+                    caveats.push("accepted-position-retracted".to_string());
+                } else if let Some(body) = artifact_body_path(dir, target_file)
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                {
+                    let blocks = artifact_entry_blocks(&body, events, target_file);
+                    if let Some(block) = blocks.iter().find(|block| {
+                        block.kind == "position"
+                            && block.id.as_deref() == Some(accepted.id.as_str())
+                    }) {
+                        match position_revision(
+                            pos_event,
+                            block,
+                            &target_amendments,
+                            events,
+                            target_file,
+                        ) {
+                            Ok(rev) if rev == accepted.revision => {
+                                accepted_position_status = Some("matched");
+                            }
+                            Ok(rev) => {
+                                accepted_position_status = Some("edited");
+                                current_accepted_revision = Some(rev);
+                                caveats.push("accepted-position-edited".to_string());
+                            }
+                            Err(_) => {
+                                accepted_position_status = Some("missing");
+                                caveats.push("accepted-position-missing".to_string());
+                            }
+                        }
+                    } else {
+                        accepted_position_status = Some("missing");
+                        caveats.push("accepted-position-missing".to_string());
+                    }
+                } else {
+                    accepted_position_status = Some("missing");
+                    caveats.push("accepted-position-missing".to_string());
+                }
+            } else {
+                accepted_position_status = Some("missing");
+                caveats.push("accepted-position-missing".to_string());
+            }
+        }
+        let reopened_after = events
+            .iter()
+            .enumerate()
+            .skip(source_idx.saturating_add(1))
+            .any(|(_, event)| {
+                event.known()
+                    && event.file.as_deref() == Some(target_file)
+                    && event.event == "reopened"
+            });
+        if reopened_after {
+            caveats.push("discussion-reopened".to_string());
+        }
+    }
+    if let Some(file) = decision_file {
+        for q in unanswered_questions(events, file) {
+            if !remaining_open_questions.contains(&q) {
+                remaining_open_questions.push(q);
+            }
+        }
+    }
+    remaining_open_questions.sort();
+    remaining_open_questions.dedup();
+    if !remaining_open_questions.is_empty() {
+        caveats.push("open-questions-remain".to_string());
+    }
+    if authority.effective_actor != authority.recorded_actor {
+        caveats.push("authority-corrected".to_string());
+    }
+    if effective_scope != recorded_scope {
+        caveats.push("scope-corrected".to_string());
+    }
+    if decision_file.is_some_and(|file| is_consumed(events, file)) {
+        caveats.push("decision-consumed".to_string());
+    }
+
+    DecisionBasisView {
+        basis: record.basis,
+        decision: decision_file.map(str::to_string),
+        resolves: record.resolves.clone(),
+        accepted_position,
+        accepted_position_status,
+        current_accepted_revision,
+        rounds: record.rounds,
+        recorded_scope,
+        scope: effective_scope,
+        authority,
+        proposer,
+        corrections,
+        remaining_open_questions,
+        caveats,
+    }
+}
+
+/// Format a structured decision basis into concise human-readable lines for
+/// `discussion`, `show` (stderr), and `consume`.
+fn format_decision_basis_lines(view: &DecisionBasisView) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut summary_parts = vec![view.basis.as_str().to_string()];
+    if let Some(resolves) = &view.resolves {
+        summary_parts.push(format!("resolves {resolves}"));
+    }
+    if let Some(accepted) = &view.accepted_position {
+        let short_rev = accepted.revision.get(..19).unwrap_or(&accepted.revision);
+        let status = view
+            .accepted_position_status
+            .filter(|status| *status != "matched")
+            .map(|status| format!(" [{status}]"))
+            .unwrap_or_default();
+        summary_parts.push(format!("accepted {} ({short_rev}){status}", accepted.id));
+    }
+    if let Some(rounds) = view.rounds {
+        summary_parts.push(format!(
+            "{rounds} round{}",
+            if rounds == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(scope) = &view.scope {
+        summary_parts.push(format!("scope: {scope}"));
+    }
+    lines.push(format!("decision basis: {}", summary_parts.join(" · ")));
+
+    let mut auth_parts = Vec::new();
+    if let Some(actor) = &view.authority.effective_actor {
+        if view.authority.recorded_actor.as_deref() != Some(actor.as_str()) {
+            let original = view
+                .authority
+                .recorded_actor
+                .as_deref()
+                .unwrap_or("unattributed");
+            auth_parts.push(format!("actor {actor} (corrected from {original})"));
+        } else {
+            auth_parts.push(format!("actor {actor}"));
+        }
+    }
+    if let Some(obo) = &view.authority.on_behalf_of {
+        auth_parts.push(format!("on behalf of {obo}"));
+    }
+    if let Some(proposer) = &view.proposer {
+        if let Some(label) = proposer
+            .participant
+            .as_deref()
+            .or(proposer.actor.as_deref())
+            .or(proposer.on_behalf_of.as_deref())
+        {
+            auth_parts.push(format!("proposed by {label}"));
+        }
+    }
+    if !auth_parts.is_empty() {
+        lines.push(format!("authority: {}", auth_parts.join(" · ")));
+    }
+    if !view.remaining_open_questions.is_empty() {
+        lines.push(format!(
+            "remaining open questions: {}",
+            view.remaining_open_questions.join(", ")
+        ));
+    }
+    if !view.caveats.is_empty() {
+        lines.push(format!("caveats: {}", view.caveats.join(", ")));
+    }
+    lines
 }
 
 /// One question on a discussion, with what has been argued under it.
@@ -21829,9 +22963,9 @@ struct DiscussionPosition {
 
 /// The exact position and revision digest currently agreed upon.
 #[derive(Clone, Serialize)]
-struct AcceptedPosition {
-    id: String,
-    revision: String,
+pub(crate) struct AcceptedPosition {
+    pub(crate) id: String,
+    pub(crate) revision: String,
 }
 
 /// One standing participant's latest non-retracted position in the discussion.
@@ -23017,6 +24151,7 @@ fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
                 && position.harness() == event.harness()
                 && position.session() == event.session()
         }),
+        decision_basis: derive_consumption_decision_basis_view(&dir, &events, event),
     });
 
     let (resolution_status, resolution_basis) = artifact_resolution(&events, filename);
@@ -23268,6 +24403,11 @@ fn discussion_summary(ctx: &Ctx, filename: &str, json: bool) -> Result<i32> {
             if let Some(decision) = &resolution.decision {
                 println!("decision: {decision}");
             }
+            if let Some(basis) = &resolution.decision_basis {
+                for line in format_decision_basis_lines(basis) {
+                    println!("{line}");
+                }
+            }
         }
         None => println!("resolution: open"),
     }
@@ -23410,6 +24550,7 @@ fn consume_many(
     let mut decision_kind = None;
     let mut decision_digest = None;
     let mut decision_project_label = None;
+    let mut carried_decision_basis: Option<DecisionBasisRecord> = None;
     if let Some(decision) = decision {
         if !matches!(outcome, ConsumeOutcome::Done) {
             bail!("--decision is valid only with --outcome done");
@@ -23458,6 +24599,73 @@ fn consume_many(
         let bytes = std::fs::read(&decision_path).with_context(|| {
             format!("cannot read decision artifact {}", decision_path.display())
         })?;
+        // Carry any structured decision basis from the cited decision onto the
+        // consumption event, checking consistency with any consumed discussion.
+        let foreign_events;
+        let decision_events: &[JournalEvent] = if other_project.is_some() {
+            foreign_events = read_events(&decision_dir).unwrap_or_default();
+            &foreign_events
+        } else {
+            &events
+        };
+        if let Some(mut basis) = decision_events
+            .iter()
+            .find(|event| {
+                event.known() && event.event == "note" && event.file.as_deref() == Some(artifact)
+            })
+            .and_then(|event| event.decision_basis.clone())
+        {
+            let decision_amendments = Amendments::collect(decision_events, artifact);
+            if let Some(corrected_scope) =
+                decision_amendments.field("artifact", "scope", basis.scope.as_deref())
+            {
+                basis.scope = Some(corrected_scope.to_string());
+            }
+            if other_project.is_none() {
+                if let Some(resolved_file) = basis.resolves.as_deref() {
+                    for plan in &plans {
+                        if plan.kind == JournalKind::Discussion.as_str()
+                            && plan.file != resolved_file
+                        {
+                            bail!(
+                                "cannot consume {} with {artifact}: {artifact} structurally \
+                                 resolves {resolved_file}, not {}",
+                                plan.file,
+                                plan.file
+                            );
+                        }
+                        if plan.file == resolved_file {
+                            let check = DecisionBasisArgs {
+                                resolves: Some(resolved_file),
+                                basis: Some(basis.basis),
+                                accepted: basis.accepted_position.as_deref(),
+                                rounds: basis.rounds,
+                                scope: basis.scope.clone(),
+                            };
+                            let current =
+                                validate_decision_basis_against_journal(&dir, &events, &check)
+                                    .with_context(|| {
+                                        format!(
+                                            "decision {artifact} basis no longer matches {}",
+                                            plan.file
+                                        )
+                                    })?;
+                            if basis.accepted_revision.is_some()
+                                && current.accepted_revision != basis.accepted_revision
+                            {
+                                bail!(
+                                    "decision {artifact} basis no longer matches {}: accepted \
+                                     position {} changed since {artifact} was recorded",
+                                    plan.file,
+                                    basis.accepted_position.as_deref().unwrap_or("position")
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            carried_decision_basis = Some(basis);
+        }
         decision_filename = Some(artifact.to_string());
         decision_project = other_project;
         decision_project_label = project_label;
@@ -23518,6 +24726,9 @@ fn consume_many(
                 .map(|label| format!("{label}::"))
                 .unwrap_or_default();
             println!("resolved by: {project}{decision}   ({kind})");
+            if let Some(basis) = &carried_decision_basis {
+                println!("decision basis: {}", format_carried_basis_summary(basis));
+            }
         }
         println!(
             "dry run: would consume {} artifact(s) [{}]; nothing written",
@@ -23538,6 +24749,7 @@ fn consume_many(
         event.decision_project = decision_project.clone();
         event.decision_kind = decision_kind.clone();
         event.decision_digest = decision_digest.clone();
+        event.decision_basis = carried_decision_basis.clone();
         records.push(event);
     }
     append_events(ctx, &dir, &records)?;
@@ -23562,8 +24774,33 @@ fn consume_many(
             .map(|label| format!("{label}::"))
             .unwrap_or_default();
         println!("resolved by: {project}{decision}   ({kind})");
+        if let Some(basis) = &carried_decision_basis {
+            println!("decision basis: {}", format_carried_basis_summary(basis));
+        }
     }
     Ok(0)
+}
+
+fn format_carried_basis_summary(basis: &DecisionBasisRecord) -> String {
+    let mut parts = vec![basis.basis.as_str().to_string()];
+    if let Some(pos) = &basis.accepted_position {
+        let rev = basis
+            .accepted_revision
+            .as_deref()
+            .map(|r| r.get(..19).unwrap_or(r))
+            .unwrap_or("");
+        parts.push(format!("accepted {pos} ({rev})"));
+    }
+    if let Some(rounds) = basis.rounds {
+        parts.push(format!(
+            "{rounds} round{}",
+            if rounds == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(scope) = &basis.scope {
+        parts.push(format!("scope: {scope}"));
+    }
+    parts.join(" · ")
 }
 
 struct ReopenPlan {

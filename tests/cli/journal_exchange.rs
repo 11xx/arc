@@ -2736,3 +2736,184 @@ fn journal_exchange_preserves_acceptances_and_detects_concurrent_edit_divergence
         "target-edited"
     );
 }
+
+/// Claim: journal export follows `decision_basis.resolves` to include the
+/// resolved discussion in the bundle, import preserves structured decision basis
+/// and authority/scope corrections verbatim across replicas, and a tampered
+/// bundle adopting an unrecorded position is refused on import.
+#[test]
+fn journal_exchange_round_trips_decision_basis_and_refuses_dangling_position() {
+    let a = Repo::new();
+    let b = Repo::new();
+    pair(&a, &b, "a", "b");
+    let disc = Path::new(
+        stdout(
+            a.arc(&a.root)
+                .args([
+                    "journal",
+                    "note",
+                    "exchange-basis",
+                    "--kind",
+                    "discussion",
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("# Exchange basis\n\nDebate across replicas.\n"),
+        )
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .to_string();
+
+    a.arc(&a.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .env("ARC_ACTOR", "opus-proposer")
+        .write_stdin("Replica-portable resolution.\n")
+        .assert()
+        .success();
+    let dir_a = PathBuf::from(stdout(a.arc(&a.root).args(["journal", "dir"])).trim());
+    let pos1 = fs::read_to_string(dir_a.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .rev()
+        .find(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    a.arc(&a.root)
+        .args(["journal", "position", &disc, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .success();
+
+    let decision = Path::new(
+        stdout(
+            a.arc(&a.root)
+                .args([
+                    "--actor",
+                    "lead-agent",
+                    "--on-behalf-of",
+                    "operator-alice",
+                    "journal",
+                    "decision",
+                    "exchange-verdict",
+                    "--resolves",
+                    &disc,
+                    "--basis",
+                    "agreed",
+                    "--rounds",
+                    "2",
+                    "--scope",
+                    "plan-only",
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("# Exchange verdict\n\nAgreed in round 2.\n"),
+        )
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .to_string();
+
+    a.arc(&a.root)
+        .args([
+            "journal",
+            "correct",
+            &decision,
+            "--target",
+            "artifact",
+            "--field",
+            "scope",
+            "--value",
+            "design",
+            "--note",
+            "narrowed to design",
+        ])
+        .assert()
+        .success();
+
+    a.arc(&a.root)
+        .args([
+            "journal",
+            "consume",
+            &disc,
+            "--outcome",
+            "done",
+            "--decision",
+            &decision,
+        ])
+        .assert()
+        .success();
+
+    // Exporting ONLY the decision automatically pulls the resolved discussion.
+    let bundle = bundle_file(&a, "decision-basis");
+    export(&a, &[&decision], &bundle);
+    assert!(import(&b, &bundle, false).status.success());
+
+    let b_show = json_stdout(
+        b.arc(&b.root)
+            .args(["journal", "show", &decision, "--json"]),
+    );
+    assert_eq!(b_show["decision_basis"]["basis"], "agreed");
+    assert_eq!(b_show["decision_basis"]["resolves"], disc);
+    assert_eq!(b_show["decision_basis"]["accepted_position"]["id"], pos1);
+    assert_eq!(b_show["decision_basis"]["rounds"], 2);
+    assert_eq!(b_show["decision_basis"]["recorded_scope"], "plan-only");
+    assert_eq!(b_show["decision_basis"]["scope"], "design");
+    assert_eq!(
+        b_show["decision_basis"]["authority"]["on_behalf_of"],
+        "operator-alice"
+    );
+    assert_eq!(
+        b_show["decision_basis"]["proposer"]["actor"],
+        "opus-proposer"
+    );
+
+    let b_disc = json_stdout(
+        b.arc(&b.root)
+            .args(["journal", "discussion", &disc, "--json"]),
+    );
+    assert_eq!(b_disc["resolution"]["decision_basis"]["basis"], "agreed");
+    assert_eq!(b_disc["resolution"]["decision_basis"]["scope"], "design");
+
+    // Tampered bundle referencing a nonexistent position in `decision_basis` is refused.
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&bundle).unwrap()).unwrap();
+    for artifact in raw["artifacts"].as_array_mut().unwrap() {
+        for ev in artifact["events"].as_array_mut().unwrap() {
+            if let Some(basis) = ev.get_mut("decision_basis") {
+                basis["accepted_position"] = serde_json::json!("pos-01zzzzzzzzzzzzzzzzzzzzzz");
+            }
+        }
+    }
+    let tampered = bundle_file(&a, "tampered-basis");
+    fs::write(&tampered, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let res = import(&b, &tampered, false);
+    assert!(!res.status.success());
+}

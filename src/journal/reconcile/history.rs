@@ -79,6 +79,13 @@ impl Observation<'_> {
             json!({"file":file,"inspect":read_command(self.global,entry.unwrap_or(file))});
         result["records"] = self.records(own, file, entry);
         result["resolution"] = json!(artifact_resolution(own, file).0);
+        if let Some(basis) = derive_decision_basis_view(self.dir, self.events, file).or_else(|| {
+            standing_consumption(own, file).and_then(|event| {
+                derive_consumption_decision_basis_view(self.dir, self.events, event)
+            })
+        }) {
+            result["decision_basis"] = json!(basis);
+        }
         if self.transitions.pending.contains(file) || relocation(own, file).is_some() {
             self.coverage
                 .gaps
@@ -171,6 +178,9 @@ impl Observation<'_> {
                 "title":e.title,"target":e.target,"field":e.field,"value":e.value,"reason":e.note.as_deref().map(excerpt),
                 "option":e.option,"stance":e.stance,"settlement":e.settlement,"reopens":e.reopens,"outcome":e.outcome,
                 "decision":e.decision,"decision_project":e.decision_project,"decision_digest":e.decision_digest});
+            if let Some(basis) = &e.decision_basis {
+                row["decision_basis"] = json!(basis);
+            }
             if let Some(id) = id {
                 row["inspect"] = json!(read_command(self.global, id));
                 row["retracted"] = json!(amendments.is_retracted(id));
@@ -309,9 +319,24 @@ impl Observation<'_> {
                             .cloned(),
                     );
                 }
+                if let Some(resolves) = e
+                    .decision_basis
+                    .as_ref()
+                    .and_then(|basis| basis.resolves.as_deref())
+                    .filter(|s| series::bare_artifact_kind(s).is_some())
+                {
+                    names.push(resolves.to_string());
+                }
             }
             for e in self.events {
                 if e.decision_project.is_none() && e.decision.as_deref() == Some(file) {
+                    names.extend(e.file.iter().cloned());
+                }
+                if e.decision_basis
+                    .as_ref()
+                    .and_then(|basis| basis.resolves.as_deref())
+                    == Some(file)
+                {
                     names.extend(e.file.iter().cloned());
                 }
             }

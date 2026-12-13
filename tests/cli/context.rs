@@ -5047,3 +5047,193 @@ fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolat
         "{obs2}"
     );
 }
+
+/// Claim: `arc resume --startup` carries compact, privacy-bounded
+/// `sources[].decision_basis` facts (basis, accepted position/revision, rounds,
+/// canonical vs `"custom"` scope without leaking CANARY prose, authority/delegation/
+/// proposer flags, corrections, caveats) and invalidates `sources` observations
+/// when a decision's scope or authority is corrected, while omitting
+/// `decision_basis` on legacy decisions.
+#[test]
+fn startup_surfaces_compact_privacy_safe_decision_basis_and_tracks_corrections() {
+    let repo = Repo::new();
+    let (_, disc) = journal_artifact(&repo, "startup-basis", "discussion", "# Startup basis\n");
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .env("ARC_ACTOR", "opus-proposer")
+        .write_stdin("Plan-only design.\n")
+        .assert()
+        .success();
+
+    let dir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+    let pos1 = fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .rev()
+        .find(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .args(["journal", "position", &disc, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .success();
+
+    let decision = Path::new(
+        stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "--actor",
+                    "lead-agent",
+                    "--on-behalf-of",
+                    "operator-alice",
+                    "journal",
+                    "decision",
+                    "startup-verdict",
+                    "--resolves",
+                    &disc,
+                    "--basis",
+                    "agreed",
+                    "--rounds",
+                    "2",
+                    "--scope",
+                    "plan-only",
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("# Startup verdict\n\nCANARY body stays off startup wire.\n"),
+        )
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .to_string();
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "consume",
+            &disc,
+            "--outcome",
+            "done",
+            "--decision",
+            &decision,
+        ])
+        .assert()
+        .success();
+
+    let dec_view = startup(&repo, &repo.root, &["--journal", &decision]);
+    assert_eq!(dec_view["schema"], "arc-startup/1");
+    assert!(!dec_view.to_string().contains("CANARY"), "{dec_view}");
+    let db = &dec_view["sources"][0]["decision_basis"];
+    assert_eq!(db["basis"], "agreed", "{dec_view}");
+    assert_eq!(db["resolves"], disc, "{dec_view}");
+    assert_eq!(db["accepted_position"], pos1, "{dec_view}");
+    assert!(db["accepted_revision"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+    assert_eq!(db["accepted_status"], "matched");
+    assert_eq!(db["rounds"], 2);
+    assert_eq!(db["scope"], "plan-only");
+    assert_eq!(db["authorizing_actor_recorded"], true);
+    assert_eq!(db["delegated"], true);
+    assert_eq!(db["proposer_distinct"], true);
+    assert_eq!(db["corrected"], false);
+
+    // Consumed discussion startup view also carries the structured basis.
+    let disc_view = startup(&repo, &repo.root, &["--journal", &disc]);
+    assert_eq!(disc_view["sources"][0]["decision_basis"]["basis"], "agreed");
+    assert_eq!(
+        disc_view["sources"][0]["decision_basis"]["decision"],
+        decision
+    );
+    assert_eq!(
+        disc_view["sources"][0]["decision_basis"]["scope"],
+        "plan-only"
+    );
+
+    // Text view is readable, stays under 8192 bytes, and keeps CANARY out.
+    let text = stdout(
+        repo.arc(&repo.root)
+            .args(["resume", "--startup", "--journal", &decision]),
+    );
+    assert!(
+        text.len() <= 8192
+            && text.contains("decision basis=")
+            && text.contains("basis=agreed")
+            && text.contains("scope=plan-only")
+            && !text.contains("CANARY"),
+        "{text}"
+    );
+
+    // Observation delta detects a scope correction and masks custom CANARY text as "custom".
+    let obs1 = compared(
+        &repo,
+        &repo.root,
+        &["--journal", &decision],
+        "session-a",
+        None,
+    );
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "correct",
+            &decision,
+            "--target",
+            "artifact",
+            "--field",
+            "scope",
+            "--value",
+            "CANARY custom scope text",
+            "--note",
+            "CANARY private note",
+        ])
+        .assert()
+        .success();
+    let obs2 = compared(
+        &repo,
+        &repo.root,
+        &["--journal", &decision],
+        "session-a",
+        Some(&obs1),
+    );
+    assert!(!obs2.to_string().contains("CANARY"), "{obs2}");
+    assert_eq!(obs2["sources"][0]["decision_basis"]["scope"], "custom");
+    assert_eq!(obs2["sources"][0]["decision_basis"]["corrected"], true);
+    assert!(obs2["comparison"]["invalidated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "sources"));
+
+    // Legacy decision omits `decision_basis` completely.
+    let (_, legacy) = journal_artifact(&repo, "legacy-startup", "decision", "# Legacy\n");
+    let legacy_view = startup(&repo, &repo.root, &["--journal", &legacy]);
+    assert!(
+        legacy_view["sources"][0].get("decision_basis").is_none(),
+        "{legacy_view}"
+    );
+}

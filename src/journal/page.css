@@ -249,6 +249,27 @@ th:last-child, td:last-child { padding-right: 0; }
 .retracted .block-kind { background: var(--wash); color: var(--muted); }
 
 /* Footer */
+.decision-basis {
+  max-width: 42rem;
+  margin: 0 0 1.4rem;
+  padding: .75rem 1rem;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: var(--wash);
+  font-size: .88rem;
+}
+.decision-basis dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: .25rem .9rem;
+  margin: 0;
+}
+.decision-basis dt {
+  color: var(--muted);
+  font-weight: 600;
+}
+.decision-basis dd { margin: 0; }
+
 .page-footer {
   max-width: 42rem;
   margin-top: 3rem;

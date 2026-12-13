@@ -21995,3 +21995,887 @@ fn journal_discussion_legacy_prose_only_replays_open_without_invented_agreement(
         "unplaced-positions"
     );
 }
+
+fn write_decision_file(repo: &Repo, args: &[&str], stdin: &str) -> String {
+    let mut cmd = repo.arc(&repo.root);
+    cmd.args(["journal", "decision"]).args(args);
+    let out = stdout(cmd.write_stdin(stdin));
+    Path::new(out.lines().last().unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string()
+}
+
+/// Claim: replaying the B035 incident sequence — open discussion, position,
+/// reply/acceptance in round 2 (`agreed`), refusal of `--basis ruling --rounds 5`,
+/// acceptance of `--basis agreed --rounds 2`, consumption carrying the basis,
+/// and late-position refusal printing a runnable `evidence` command that succeeds.
+#[test]
+fn journal_decision_basis_replays_b035_sequence_and_late_position_recovery() {
+    let repo = Repo::new();
+    let disc = discussion_fixture(&repo, "b035-sequence");
+
+    // Round 1: Opus proposes a resolution.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .env("ARC_ACTOR", "opus-proposer")
+        .write_stdin("Adopt typed decision basis with exact revision binding.\n")
+        .assert()
+        .success();
+    let pos1 = latest_position_id(&repo);
+
+    // Round 2: Sol replies with typed acceptance (`agreed` in round 2).
+    repo.arc(&repo.root)
+        .args(["journal", "position", &disc, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .env("ARC_ACTOR", "sol-accepter")
+        .assert()
+        .success();
+
+    let conv = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "discussion", &disc, "--json"]),
+    );
+    assert_eq!(conv["convergence"]["state"], "agreed");
+    assert_eq!(conv["convergence"]["accepted_position"]["id"], pos1);
+    assert_eq!(conv["convergence"]["accepted_round"], 2);
+    let rev1 = conv["convergence"]["accepted_position"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Invented round count with `--basis ruling --rounds 5` MUST be refused.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "decision",
+            "b035-ruling-bad",
+            "--resolves",
+            &disc,
+            "--basis",
+            "ruling",
+            "--rounds",
+            "5",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("# Bad ruling\n\nClaims 5 rounds.\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--rounds 5 contradicts"))
+        .stderr(predicates::str::contains("2 rounds"));
+
+    // Invented round count with `--basis agreed --rounds 5` is also refused.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "decision",
+            "b035-agreed-bad-rounds",
+            "--resolves",
+            &disc,
+            "--basis",
+            "agreed",
+            "--rounds",
+            "5",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("# Bad agreed\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--rounds 5 contradicts"));
+
+    // Valid `--basis agreed --rounds 2` succeeds and binds the exact revision.
+    let decision = write_decision_file(
+        &repo,
+        &[
+            "b035-agreed",
+            "--resolves",
+            &disc,
+            "--basis",
+            "agreed",
+            "--rounds",
+            "2",
+            "--scope",
+            "execute",
+            "--body-file",
+            "-",
+        ],
+        "# Settled by agreement\n\nBoth deciders agreed on pos1 in round 2.\n",
+    );
+
+    let show_json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &decision, "--json"]),
+    );
+    assert_eq!(show_json["decision_basis"]["basis"], "agreed");
+    assert_eq!(show_json["decision_basis"]["resolves"], disc);
+    assert_eq!(show_json["decision_basis"]["accepted_position"]["id"], pos1);
+    assert_eq!(
+        show_json["decision_basis"]["accepted_position"]["revision"],
+        rev1
+    );
+    assert_eq!(
+        show_json["decision_basis"]["accepted_position_status"],
+        "matched"
+    );
+    assert_eq!(show_json["decision_basis"]["rounds"], 2);
+    assert_eq!(show_json["decision_basis"]["scope"], "execute");
+
+    // Text `show` keeps stdout verbatim and surfaces decision basis on stderr.
+    let show_text = repo
+        .arc(&repo.root)
+        .args(["journal", "show", &decision])
+        .output()
+        .unwrap();
+    assert!(show_text.status.success());
+    let show_stdout = String::from_utf8_lossy(&show_text.stdout);
+    let show_stderr = String::from_utf8_lossy(&show_text.stderr);
+    assert!(
+        show_stdout.contains("# Settled by agreement"),
+        "{show_stdout}"
+    );
+    assert!(!show_stdout.contains("decision basis:"), "{show_stdout}");
+    assert!(
+        show_stderr.contains("decision basis: agreed")
+            && show_stderr.contains(&pos1)
+            && show_stderr.contains("scope: execute"),
+        "{show_stderr}"
+    );
+
+    // Consuming a different discussion with this decision is refused.
+    let other_disc = discussion_fixture(&repo, "other-disc");
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "consume",
+            &other_disc,
+            "--outcome",
+            "done",
+            "--decision",
+            &decision,
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("structurally resolves"));
+
+    // Consume the resolved discussion carrying the structured basis.
+    let consume_out = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "consume",
+        &disc,
+        "--outcome",
+        "done",
+        "--decision",
+        &decision,
+    ]));
+    assert!(
+        consume_out.contains("decision basis: agreed") && consume_out.contains(&pos1),
+        "{consume_out}"
+    );
+
+    let disc_json =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &disc, "--json"]),
+        );
+    assert_eq!(disc_json["resolution"]["decision"], decision);
+    assert_eq!(disc_json["resolution"]["decision_basis"]["basis"], "agreed");
+    assert_eq!(
+        disc_json["resolution"]["decision_basis"]["accepted_position"]["id"],
+        pos1
+    );
+    assert_eq!(
+        disc_json["resolution"]["decision_basis"]["accepted_position"]["revision"],
+        rev1
+    );
+    assert_eq!(disc_json["resolution"]["decision_basis"]["rounds"], 2);
+    assert_eq!(
+        disc_json["resolution"]["decision_basis"]["scope"],
+        "execute"
+    );
+
+    let disc_text = stdout(repo.arc(&repo.root).args(["journal", "discussion", &disc]));
+    assert!(
+        disc_text.contains("decision basis: agreed") && disc_text.contains("scope: execute"),
+        "{disc_text}"
+    );
+
+    // Late position on consumed discussion is refused with a runnable evidence command.
+    let refusal = repo
+        .arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Late corroboration after consumption.\n")
+        .output()
+        .unwrap();
+    assert!(!refusal.status.success());
+    let refusal_err = String::from_utf8_lossy(&refusal.stderr);
+    assert!(
+        refusal_err.contains("cannot append to consumed artifact")
+            && refusal_err.contains("not lost"),
+        "{refusal_err}"
+    );
+    let suggested = refusal_err
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("arc journal evidence "))
+        .unwrap_or_else(|| panic!("expected runnable evidence command in:\n{refusal_err}"));
+    assert!(suggested.contains(&decision), "{suggested}");
+
+    // Actually execute the printed evidence command and verify it succeeds!
+    let expected_title = format!("Late position on {disc}");
+    assert!(
+        suggested
+            == format!(
+                "arc journal evidence {decision} --title \"{expected_title}\" --body-file -"
+            ),
+        "unexpected printed command: {suggested}"
+    );
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "evidence",
+            &decision,
+            "--title",
+            &expected_title,
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Late corroboration preserved on consuming decision.\n")
+        .assert()
+        .success();
+
+    let decision_after = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &decision, "--json"]),
+    );
+    assert_eq!(decision_after["evidence"].as_array().unwrap().len(), 1);
+    assert!(decision_after["evidence"][0]["body"]
+        .as_str()
+        .unwrap()
+        .contains("Late corroboration preserved"));
+
+    // Late position on a discussion consumed WITHOUT a decision prints a runnable
+    // successor-discussion command that also succeeds when executed.
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &other_disc, "--outcome", "done"])
+        .assert()
+        .success();
+    let refusal_no_dec = repo
+        .arc(&repo.root)
+        .args(["journal", "position", &other_disc, "--body-file", "-"])
+        .write_stdin("Late point.\n")
+        .output()
+        .unwrap();
+    assert!(!refusal_no_dec.status.success());
+    let err_no_dec = String::from_utf8_lossy(&refusal_no_dec.stderr);
+    assert!(err_no_dec.contains("not lost"), "{err_no_dec}");
+    let note_cmd = err_no_dec
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("arc journal note "))
+        .unwrap_or_else(|| panic!("expected runnable note command in:\n{err_no_dec}"));
+    let note_parts: Vec<&str> = note_cmd.split_whitespace().collect();
+    assert_eq!(note_parts[0], "arc");
+    repo.arc(&repo.root)
+        .args(&note_parts[1..])
+        .write_stdin("# Late position preserved\n\nFollow-up argument.\n")
+        .assert()
+        .success();
+
+    // Doctor reports zero problems for the entire valid workflow.
+    let doc = json_stdout(repo.arc(&repo.root).args(["journal", "doctor", "--json"]));
+    assert!(doc["problems"].as_array().unwrap().is_empty(), "{doc}");
+}
+
+/// Claim: typed decision basis refuses invalid flag combinations, unagreed
+/// `--basis agreed`, invalid/retracted/foreign/acceptance `--accepted` targets,
+/// and stale consumption after post-decision position edits, while permitting
+/// explicit `--basis ruling` adopting a valid standing position.
+#[test]
+fn journal_decision_basis_validation_refuses_contradictions_and_stale_consumption() {
+    let repo = Repo::new();
+    let disc = discussion_fixture(&repo, "validation-disc");
+    let foreign_disc = discussion_fixture(&repo, "foreign-disc");
+
+    // Round 1 position on disc + foreign position on foreign_disc.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-a")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Proposal A.\n")
+        .assert()
+        .success();
+    let pos1 = latest_position_id(&repo);
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &foreign_disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-f")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Foreign proposal.\n")
+        .assert()
+        .success();
+    let foreign_pos = latest_position_id(&repo);
+
+    // Flag combination refusals.
+    for (args, expected) in [
+        (
+            vec!["d1", "--resolves", &disc, "--body-file", "-"],
+            "--resolves requires --basis",
+        ),
+        (
+            vec!["d2", "--basis", "agreed", "--body-file", "-"],
+            "--basis agreed requires --resolves",
+        ),
+        (
+            vec!["d3", "--accepted", &pos1, "--body-file", "-"],
+            "--accepted requires --resolves",
+        ),
+        (
+            vec!["d4", "--rounds", "1", "--body-file", "-"],
+            "--rounds requires --resolves",
+        ),
+        (
+            vec!["d5", "--scope", "plan-only", "--body-file", "-"],
+            "--scope requires --basis",
+        ),
+    ] {
+        repo.arc(&repo.root)
+            .arg("journal")
+            .arg("decision")
+            .args(&args)
+            .write_stdin("# Body\n")
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(expected));
+    }
+
+    // `--basis agreed` refused on an open discussion with no acceptance.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "decision",
+            "no-accept",
+            "--resolves",
+            &disc,
+            "--basis",
+            "agreed",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("# Premature agreed\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no active recorded acceptance"));
+
+    // `--basis ruling --accepted <foreign>` refused.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "decision",
+            "foreign-pos",
+            "--resolves",
+            &disc,
+            "--basis",
+            "ruling",
+            "--accepted",
+            &foreign_pos,
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("# Foreign target\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("is not recorded on"));
+
+    // Retracted position refused under `--basis ruling --accepted`.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "against",
+            "--ref",
+            &pos1,
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-b")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .write_stdin("Counterproposal B.\n")
+        .assert()
+        .success();
+    let pos2 = latest_position_id(&repo);
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "retract",
+            &disc,
+            "--target",
+            &pos2,
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Withdrawn counterproposal.\n")
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "decision",
+            "retracted-pos",
+            "--resolves",
+            &disc,
+            "--basis",
+            "ruling",
+            "--accepted",
+            &pos2,
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("# Retracted target\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("retracted position"));
+
+    // Explicit ruling adopting valid standing `pos1` in round 1 succeeds.
+    let ruling = write_decision_file(
+        &repo,
+        &[
+            "ruling-pos1",
+            "--resolves",
+            &disc,
+            "--basis",
+            "ruling",
+            "--accepted",
+            &pos1,
+            "--rounds",
+            "1",
+            "--scope",
+            "plan-only",
+            "--body-file",
+            "-",
+        ],
+        "# Plan-only ruling\n\nAdopts pos1 for planning only.\n",
+    );
+
+    // If `pos1` is later edited via redact, `consume --decision <ruling>` refuses
+    // because the accepted revision drifted, and `show` surfaces the drift caveat.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "redact",
+            &disc,
+            "--replace",
+            "Proposal A.",
+            "--with",
+            "Proposal A (mutated).",
+            "--reason",
+            "post-decision mutation",
+        ])
+        .assert()
+        .success();
+
+    let show_drifted = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", &ruling, "--json"]),
+    );
+    assert_eq!(
+        show_drifted["decision_basis"]["accepted_position_status"],
+        "edited"
+    );
+    assert!(show_drifted["decision_basis"]["caveats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c == "accepted-position-edited"));
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "consume",
+            &disc,
+            "--outcome",
+            "done",
+            "--decision",
+            &ruling,
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no longer matches"));
+}
+
+/// Claim: operator-authority handoff preserves proposer vs authorizing actor
+/// (`--on-behalf-of`), operative scope, corrections, remaining open questions,
+/// derived handoff state, and leaves legacy decisions untouched.
+#[test]
+fn journal_decision_basis_preserves_operator_authority_corrections_and_legacy_compatibility() {
+    let repo = Repo::new();
+    let disc = discussion_fixture(&repo, "authority-handoff");
+
+    // Pose a closing question so we can verify remaining open questions surface.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "question",
+            &disc,
+            "--placement",
+            "closing",
+            "--option",
+            "yes",
+            "--option",
+            "no",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Confirm rollout window?\n")
+        .assert()
+        .success();
+
+    // Round 1: Proposer files pos1.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-proposer")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .env("ARC_ACTOR", "opus-proposer")
+        .write_stdin("Propose plan-only rollout design.\n")
+        .assert()
+        .success();
+    let pos1 = latest_position_id(&repo);
+
+    // Round 2: Sol accepts pos1.
+    repo.arc(&repo.root)
+        .args(["journal", "position", &disc, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .env("ARC_ACTOR", "sol-reviewer")
+        .assert()
+        .success();
+
+    // Delegated lead records decision on behalf of operator with plan-only scope.
+    let out = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "--actor",
+                "lead-agent",
+                "--on-behalf-of",
+                "operator-alice",
+                "journal",
+                "decision",
+                "authority-decision",
+                "--resolves",
+                &disc,
+                "--basis",
+                "agreed",
+                "--rounds",
+                "2",
+                "--scope",
+                "plan-only",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Plan-only authorization\n\nPlanning only; execution waits.\n"),
+    );
+    let decision = Path::new(out.lines().last().unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    // Operator corrects actor and scope without erasing original records.
+    repo.arc(&repo.root)
+        .args([
+            "--actor",
+            "operator-alice",
+            "journal",
+            "correct",
+            &decision,
+            "--target",
+            "artifact",
+            "--field",
+            "actor",
+            "--value",
+            "operator-alice",
+            "--note",
+            "operator directly confirmed authority",
+        ])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "--actor",
+            "operator-alice",
+            "journal",
+            "correct",
+            &decision,
+            "--target",
+            "artifact",
+            "--field",
+            "scope",
+            "--value",
+            "design",
+            "--note",
+            "narrowed to design only",
+        ])
+        .assert()
+        .success();
+
+    // Consume discussion with --drop-questions so open question caveat stays visible.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "consume",
+            &disc,
+            "--outcome",
+            "done",
+            "--decision",
+            &decision,
+            "--drop-questions",
+            "--note",
+            "rollout window deferred",
+        ])
+        .assert()
+        .success();
+
+    let disc_json =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &disc, "--json"]),
+        );
+    let db = &disc_json["resolution"]["decision_basis"];
+    assert_eq!(db["basis"], "agreed");
+    assert_eq!(db["recorded_scope"], "plan-only");
+    assert_eq!(db["scope"], "design");
+    assert_eq!(db["authority"]["recorded_actor"], "lead-agent");
+    assert_eq!(db["authority"]["effective_actor"], "operator-alice");
+    assert_eq!(db["authority"]["on_behalf_of"], "operator-alice");
+    assert_eq!(db["proposer"]["actor"], "opus-proposer");
+    assert_eq!(db["corrections"].as_array().unwrap().len(), 2);
+    assert_eq!(db["remaining_open_questions"].as_array().unwrap().len(), 1);
+    let caveats: Vec<&str> = db["caveats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(caveats.contains(&"authority-corrected"), "{caveats:?}");
+    assert!(caveats.contains(&"scope-corrected"), "{caveats:?}");
+    assert!(caveats.contains(&"open-questions-remain"), "{caveats:?}");
+
+    // Open a change whose snapshot cites the decision, and verify `handoff --derive`
+    // carries the structured decision basis, authority correction, and proposer.
+    let began = stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "authority-handoff-work"]),
+    );
+    let worktree = began
+        .lines()
+        .find_map(|line| line.strip_prefix("worktree: "))
+        .map(str::trim)
+        .unwrap();
+    repo.commit(
+        Path::new(worktree),
+        "design-notes.md",
+        "Design placeholder.\n",
+        "docs: add design placeholder",
+    );
+    repo.arc(Path::new(worktree))
+        .args(["snapshot", "--journal-ref", &decision])
+        .assert()
+        .success();
+    let handoff_out = stdout(
+        repo.arc(Path::new(worktree))
+            .args([
+                "journal",
+                "handoff",
+                "midstream-basis",
+                "--derive",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Stopping before execution pending rollout answer.\n"),
+    );
+    let handoff_file = Path::new(handoff_out.lines().last().unwrap().trim());
+    let handoff_body = fs::read_to_string(handoff_file).unwrap();
+    assert!(
+        handoff_body.contains("decision basis: agreed")
+            && handoff_body.contains("scope: design")
+            && handoff_body.contains("operator-alice (corrected from lead-agent)")
+            && handoff_body.contains("proposed by"),
+        "{handoff_body}"
+    );
+
+    // Legacy decision (no structured flags) leaves `decision_basis` completely absent.
+    let legacy_disc = discussion_fixture(&repo, "legacy-disc");
+    let legacy_dec = write_decision_file(
+        &repo,
+        &["legacy-verdict", "--body-file", "-"],
+        "# Legacy verdict\n\nProse-only legacy decision.\n",
+    );
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "consume",
+            &legacy_disc,
+            "--outcome",
+            "done",
+            "--decision",
+            &legacy_dec,
+        ])
+        .assert()
+        .success();
+    let legacy_show =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "show", &legacy_dec, "--json"]),
+        );
+    assert!(legacy_show.get("decision_basis").is_none(), "{legacy_show}");
+    let legacy_summary =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "discussion", &legacy_disc, "--json"]),
+        );
+    assert!(
+        legacy_summary["resolution"].get("decision_basis").is_none(),
+        "{legacy_summary}"
+    );
+}
+
+/// Claim: `journal doctor` detects dangling `decision_basis` target discussions,
+/// dangling adopted position IDs, and contradictory consumption decisions.
+#[test]
+fn journal_doctor_reports_dangling_and_contradictory_decision_bases() {
+    let repo = Repo::new();
+    let disc_a = discussion_fixture(&repo, "doc-disc-a");
+    let disc_b = discussion_fixture(&repo, "doc-disc-b");
+    let dec = write_decision_file(
+        &repo,
+        &[
+            "doc-dec",
+            "--resolves",
+            &disc_a,
+            "--basis",
+            "ruling",
+            "--rounds",
+            "0",
+            "--body-file",
+            "-",
+        ],
+        "# Ruling on A\n",
+    );
+    let dir = journal_dir(&repo);
+    let log = dir.join("events.jsonl");
+    let fake_digest = format!("sha256:{}", "a".repeat(64));
+    let synthetic = [
+        serde_json::json!({
+            "schema": "journal-events/2",
+            "ts": "2026-12-13T00:00:01Z",
+            "topic": "doc-dec",
+            "event": "note",
+            "file": "20261213T000001Z-missing-target-decision.md",
+            "decision_basis": {
+                "basis": "ruling",
+                "resolves": "20261213T000000Z-absent-discussion.md",
+                "rounds": 0
+            }
+        }),
+        serde_json::json!({
+            "schema": "journal-events/2",
+            "ts": "2026-12-13T00:00:02Z",
+            "topic": "doc-dec",
+            "event": "note",
+            "file": "20261213T000002Z-missing-pos-decision.md",
+            "decision_basis": {
+                "basis": "agreed",
+                "resolves": disc_a,
+                "accepted_position": "pos-01zzzzzzzzzzzzzzzzzzzzzz",
+                "accepted_revision": fake_digest,
+                "rounds": 2
+            }
+        }),
+        serde_json::json!({
+            "schema": "journal-events/2",
+            "ts": "2026-12-13T00:00:03Z",
+            "topic": "doc-disc-b",
+            "event": "consumed",
+            "file": disc_b,
+            "outcome": "done",
+            "decision": dec
+        }),
+    ];
+    let mut existing = fs::read_to_string(&log).unwrap();
+    for ev in synthetic {
+        existing.push_str(&serde_json::to_string(&ev).unwrap());
+        existing.push('\n');
+    }
+    fs::write(&log, existing).unwrap();
+
+    let output = repo
+        .arc(&repo.root)
+        .args(["journal", "doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let codes: Vec<&str> = doc["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"dangling-decision-basis-target"), "{doc}");
+    assert!(codes.contains(&"dangling-decision-basis-position"), "{doc}");
+    assert!(codes.contains(&"contradictory-decision-basis"), "{doc}");
+}

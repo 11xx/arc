@@ -972,3 +972,124 @@ fn bounded_history_names_omissions_and_never_follows_a_second_link() {
         .contains("1 links omitted"));
     assert_eq!(view["partial"], true);
 }
+
+/// Claim: `journal reconcile --history` expands `decision_basis.resolves` in
+/// one hop and exposes `decision_basis` on both the artifact summary and the
+/// underlying event records.
+#[test]
+fn reconcile_history_expands_and_surfaces_decision_basis() {
+    let repo = Repo::new();
+    let disc = Path::new(
+        stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    "note",
+                    "reconcile-basis",
+                    "--kind",
+                    "discussion",
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("# Reconcile basis\n\nOpen question.\n"),
+        )
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .to_string();
+
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "s-opus")
+        .env("ARC_MODEL", "claude-opus-4-6")
+        .write_stdin("Option one.\n")
+        .assert()
+        .success();
+
+    let dir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+    let pos1 = fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .rev()
+        .find(|e| e["event"] == "position")
+        .unwrap()["position_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    repo.arc(&repo.root)
+        .args(["journal", "position", &disc, "--accepts", &pos1])
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "s-sol")
+        .env("ARC_MODEL", "gpt-6.2-sol")
+        .assert()
+        .success();
+
+    let decision = Path::new(
+        stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    "decision",
+                    "reconcile-verdict",
+                    "--resolves",
+                    &disc,
+                    "--basis",
+                    "agreed",
+                    "--rounds",
+                    "2",
+                    "--scope",
+                    "plan-only",
+                    "--body-file",
+                    "-",
+                ])
+                .write_stdin("# Reconcile verdict\n\nAgreed in round 2.\n"),
+        )
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .to_string();
+
+    let view = report(&repo, &[&decision, "--history"]);
+    assert!(
+        view["history"]["artifacts"].get(&disc).is_some(),
+        "expected resolved discussion in history expansion: {view}"
+    );
+    assert_eq!(
+        view["history"]["artifacts"][&decision]["decision_basis"]["basis"],
+        "agreed"
+    );
+    assert_eq!(
+        view["history"]["artifacts"][&decision]["decision_basis"]["scope"],
+        "plan-only"
+    );
+    assert_eq!(
+        view["history"]["artifacts"][&decision]["decision_basis"]["accepted_position"]["id"],
+        pos1
+    );
+    assert!(view["history"]["artifacts"][&decision]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["event"] == "note" && r["decision_basis"]["basis"] == "agreed"));
+}

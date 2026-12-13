@@ -968,7 +968,8 @@ SETTLE A QUESTION (before it is work)
                          Unnamed model fields otherwise keep their historical values.
                          Legacy placeholder harnesses and sessions read as absent
                          and do not identify sibling references during repair.
-  arc journal decision <topic> --body-file -        Write the verdict first.
+  arc journal decision <topic> --body-file - [--resolves <f> --basis agreed|ruling]
+    [--accepted <id>] [--rounds N] [--scope <t>]  (`decision --help`)
   arc journal consume <file> --outcome done --decision <decision>
   arc journal transition <file> --to discussion [--dry-run]
     Change a live artifact's kind as one guarded operation: a typed successor
@@ -8653,7 +8654,7 @@ SCHEMAS
     `arc-replica-id/1`               arc replica id --json
     `arc-replica/2`                  arc replica status --json
     `arc-journal-questions/4`        arc journal questions --json; optional handle/slot/status/answer/suggestion_summary/waited_by
-    `journal-discussion/5`           arc journal discussion --json; includes convergence
+    `journal-discussion/5`           arc journal discussion --json; convergence & decision_basis
     `journal-source/2`               arc journal source --json
     `arc-journal-disposition/1` arc journal consume --disposition
     `arc-journal-filed/1` arc journal filed --json
@@ -8742,7 +8743,7 @@ SCHEMAS
 
   Optional fields in `journal-events/2` preserve older inputs:
   - `pinned` `guide`; `consumed` `promoted_to_global`; `reopened` `reopens`;
-    `position` `accepts`, `accepts_revision`.
+    `position` `accepts`, `accepts_revision`; `note`/`consumed` `decision_basis`.
   - `note`/`evidence` `feedback_key`, `feedback_route`; `evidence` `relation`,
     `relation_scope`, `evidence_payload_digest`, `digest`.
   - Writes/appends `attachments` (`path`, `sha256`, `media_type`, `bytes`),

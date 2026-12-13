@@ -760,6 +760,54 @@ impl Links {
                 if row["digest"] == "changed" {
                     view.gap("source-changed");
                 }
+                if let Some(basis) =
+                    journal::artifact_decision_basis_view(&local.dir, &local.events, file)
+                {
+                    let decision_ref = basis
+                        .decision
+                        .as_deref()
+                        .filter(|d| *d != file)
+                        .and_then(valid_artifact_file);
+                    let resolves_ref = basis
+                        .resolves
+                        .as_deref()
+                        .filter(|r| *r != file)
+                        .and_then(valid_artifact_file);
+                    let proposer_distinct = basis.proposer.as_ref().map(|proposer| {
+                        let auth = basis
+                            .authority
+                            .on_behalf_of
+                            .as_deref()
+                            .or(basis.authority.effective_actor.as_deref());
+                        let prop = proposer
+                            .on_behalf_of
+                            .as_deref()
+                            .or(proposer.actor.as_deref())
+                            .or(proposer.participant.as_deref());
+                        match (auth, prop) {
+                            (Some(a), Some(p)) => a != p,
+                            _ => true,
+                        }
+                    });
+                    let basis_json = json!({
+                        "basis": basis.basis.as_str(),
+                        "decision": decision_ref,
+                        "resolves": resolves_ref,
+                        "accepted_position": basis.accepted_position.as_ref().map(|p| &p.id),
+                        "accepted_revision": basis.accepted_position.as_ref().map(|p| &p.revision),
+                        "accepted_status": basis.accepted_position_status,
+                        "rounds": basis.rounds,
+                        "scope": basis.scope.as_deref().map(journal::startup_decision_scope),
+                        "authorizing_actor_recorded": basis.authority.effective_actor.is_some(),
+                        "delegated": basis.authority.on_behalf_of.is_some(),
+                        "proposer_distinct": proposer_distinct,
+                        "corrected": !basis.corrections.is_empty(),
+                        "open_questions": basis.remaining_open_questions.len(),
+                        "caveats": basis.caveats,
+                    });
+                    view.evidence.add(Fact::Sources, &(file, &basis_json));
+                    row["decision_basis"] = basis_json;
+                }
             }
         }
         row["archived_in_lineage"] = json!(archived);
