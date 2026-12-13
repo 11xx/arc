@@ -7614,6 +7614,7 @@ mod closed_cache_codec {
                     verdict_event_id: None,
                     external_verdict: None,
                     gate_evidence: BTreeMap::new(),
+                    gate_budget_authorizations: BTreeMap::new(),
                     prerequisites: Vec::new(),
                     provisional_prerequisites: Vec::new(),
                     blocking_findings: Vec::new(),
