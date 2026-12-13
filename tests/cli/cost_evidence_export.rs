@@ -6,7 +6,7 @@
 
 use super::common::*;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const EXECUTOR: &str = "019a0000-0000-7000-8000-00000000000e";
 const OTHER_EXECUTOR: &str = "019a0000-0000-7000-8000-00000000000f";
@@ -1491,5 +1491,912 @@ fn unselected_journal_dispatches_keep_distinct_identities_and_export_portable_fi
             selected_change.as_str(),
         ],
         "{out_all}"
+    );
+}
+
+/// Begin `slug` on `below`'s branch (when `Some`) or target, create `commits`
+/// commits of its own, snapshot, and settle ledger timestamps. Returns
+/// `(change_id, worktree, own_commit_shas_oldest_first)`.
+fn layered(
+    repo: &Repo,
+    slug: &str,
+    below: Option<&str>,
+    count: usize,
+) -> (String, PathBuf, Vec<String>) {
+    let change = opened_change_id(&stdout(anonymous(repo, &repo.root).args(["begin", slug])));
+    let worktree = repo.home.join(".worktrees").join(format!("repo-{slug}"));
+    if let Some(below_slug) = below {
+        git(
+            &worktree,
+            &["merge", "--ff-only", &branch_of(repo, below_slug)],
+        );
+    }
+    let mut own = Vec::new();
+    for index in 1..=count {
+        repo.commit(
+            &worktree,
+            &format!("{slug}-{index}.txt"),
+            &format!("{slug} {index}\n"),
+            &format!("feat: {slug} commit {index}"),
+        );
+        own.push(
+            git_out(&worktree, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string(),
+        );
+    }
+    stdout(anonymous(repo, &worktree).args(["snapshot", slug]));
+    settle(repo, &change, "06:00:00");
+    (change, worktree, own)
+}
+
+fn commit_view_json(repo: &Repo, commit: &str) -> (Value, String) {
+    let output = anonymous(repo, &repo.root)
+        .args(["cost", "show", "--commit", commit, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cost show --commit {commit} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (
+        serde_json::from_slice(&output.stdout).unwrap(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn noted_commits(repo: &Repo) -> BTreeSet<String> {
+    git_out(&repo.root, &["notes", "--ref=arc-cost", "list"])
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1).map(str::to_string))
+        .collect()
+}
+
+fn note_body(repo: &Repo, commit: &str) -> String {
+    git_out(&repo.root, &["notes", "--ref=arc-cost", "show", commit])
+}
+
+fn sibling_shas(view: &Value) -> Vec<String> {
+    view["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["sha"].as_str().unwrap().to_string())
+        .collect()
+}
+
+// Claim: in a 2-level and 3-level multi-commit stack (both open and
+// integrated), every interior commit, head commit, and integration commit
+// resolves uniquely to the layer that made it across `cost show --commit`,
+// `cost note`, `cost note --all`, and `cost evidence`. Rejects an upper layer
+// claiming lower interior commits or overwriting lower notes.
+#[test]
+fn stacked_two_and_three_level_open_and_integrated_commits_have_one_owner() {
+    let repo = Repo::new();
+    let third_executor = "019a0000-0000-7000-8000-0000000000c3";
+    let (l1, _, c1) = layered(&repo, "layer-one", None, 2);
+    let (l2, _, c2) = layered(&repo, "layer-two", Some("layer-one"), 2);
+    let (l3, _, c3) = layered(&repo, "layer-three", Some("layer-two"), 2);
+
+    pi_session(&repo, EXECUTOR, &[("10:05:00", 1)]);
+    pi_session(&repo, OTHER_EXECUTOR, &[("10:05:00", 1)]);
+    pi_session(&repo, third_executor, &[("10:05:00", 1)]);
+    for (change_id, session) in [
+        (&l1, EXECUTOR),
+        (&l2, OTHER_EXECUTOR),
+        (&l3, third_executor),
+    ] {
+        run(
+            &repo,
+            change_id,
+            session,
+            "10:00:00",
+            Some("10:20:00"),
+            None,
+            None,
+        );
+    }
+
+    // Open 3-level stack: every interior and head commit belongs to its layer alone.
+    for (change_id, own) in [(&l1, &c1), (&l2, &c2), (&l3, &c3)] {
+        for (index, sha) in own.iter().enumerate() {
+            let (view, _) = commit_view_json(&repo, sha);
+            assert_eq!(view["change"]["id"], change_id.as_str(), "{view:#}");
+            assert_eq!(
+                view["position"],
+                json!({"index": index + 1, "of": 2}),
+                "{view:#}"
+            );
+            assert_eq!(sibling_shas(&view), *own, "{view:#}");
+            assert!(view.get("lookup").is_none(), "{view:#}");
+        }
+    }
+
+    // `cost note` on the upper change notes only its own commits, never lower layers.
+    stdout(anonymous(&repo, &repo.root).args(["cost", "note", &l3]));
+    assert_eq!(
+        noted_commits(&repo),
+        c3.iter().cloned().collect::<BTreeSet<_>>()
+    );
+    for sha in &c3 {
+        let note = note_body(&repo, sha);
+        assert!(note.contains(&format!("change {l3}")), "{note}");
+        assert!(note.contains("shared by the change's 2 commits"), "{note}");
+    }
+
+    // Noting by a lower interior commit resolves to the lower layer and notes only it.
+    stdout(anonymous(&repo, &repo.root).args(["cost", "note", &c1[0]]));
+    stdout(anonymous(&repo, &repo.root).args(["cost", "note", &l2]));
+    let all_six: BTreeSet<String> = c1.iter().chain(&c2).chain(&c3).cloned().collect();
+    assert_eq!(noted_commits(&repo), all_six);
+    for (change_id, own) in [(&l1, &c1), (&l2, &c2), (&l3, &c3)] {
+        for sha in own {
+            let note = note_body(&repo, sha);
+            assert!(note.contains(&format!("change {change_id}")), "{note}");
+            assert!(note.contains("shared by the change's 2 commits"), "{note}");
+        }
+    }
+
+    // `cost note --all` refreshes every noted commit with zero ambiguity.
+    let refresh = stdout(anonymous(&repo, &repo.root).args(["cost", "note", "--all"]));
+    assert_eq!(refresh.matches("unchanged: ").count(), 6, "{refresh}");
+
+    // `cost evidence --all` exports each layer's own commits with zero shared labels.
+    let (out, summary) = export(&repo, &["--all"]);
+    let file = lines(&out);
+    for (session, own) in [
+        (EXECUTOR, &c1),
+        (OTHER_EXECUTOR, &c2),
+        (third_executor, &c3),
+    ] {
+        let mut expected = own.clone();
+        expected.sort();
+        assert_eq!(commits_of(&file, session), expected, "{out}");
+    }
+    assert_eq!(
+        summary_line(&summary, "commits under several labels: "),
+        "0",
+        "{summary}"
+    );
+
+    // Integrate all three layers in order; every interior, head, and integration
+    // commit still belongs uniquely to its layer across all three surfaces.
+    land(&repo, "layer-one", &l1);
+    let m1 = git_out(&repo.root, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    land(&repo, "layer-two", &l2);
+    let m2 = git_out(&repo.root, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    land(&repo, "layer-three", &l3);
+    let m3 = git_out(&repo.root, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    for (change_id, own, merge) in [(&l1, &c1, &m1), (&l2, &c2, &m2), (&l3, &c3, &m3)] {
+        for (index, sha) in own.iter().enumerate() {
+            let (view, _) = commit_view_json(&repo, sha);
+            assert_eq!(view["change"]["id"], change_id.as_str(), "{view:#}");
+            assert_eq!(
+                view["position"],
+                json!({"index": index + 1, "of": 2}),
+                "{view:#}"
+            );
+            assert_eq!(sibling_shas(&view), *own, "{view:#}");
+        }
+        let (merge_view, _) = commit_view_json(&repo, merge);
+        assert_eq!(
+            merge_view["change"]["id"],
+            change_id.as_str(),
+            "{merge_view:#}"
+        );
+        if !own.contains(merge) {
+            assert_eq!(
+                merge_view["position"],
+                json!({"index": null, "of": 2, "role": "integration"}),
+                "{merge_view:#}"
+            );
+        }
+    }
+
+    let refresh_after = stdout(anonymous(&repo, &repo.root).args(["cost", "note", "--all"]));
+    assert_eq!(
+        refresh_after.matches("written: ").count(),
+        6,
+        "{refresh_after}"
+    );
+
+    let (out, summary) = export(&repo, &["--all"]);
+    let file = lines(&out);
+    for (session, own, merge) in [
+        (EXECUTOR, &c1, &m1),
+        (OTHER_EXECUTOR, &c2, &m2),
+        (third_executor, &c3, &m3),
+    ] {
+        let mut expected = own.clone();
+        if !expected.contains(merge) {
+            expected.push(merge.clone());
+        }
+        expected.sort();
+        assert_eq!(commits_of(&file, session), expected, "{out}");
+    }
+    assert_eq!(
+        summary_line(&summary, "commits under several labels: "),
+        "0",
+        "{summary}"
+    );
+}
+
+// Claim: when a stacked parent moves forward and the child is rebased via
+// `arc rebase --parent`, both before and after the rebase every lower interior
+// commit belongs only to the parent, the child's replayed commits belong only
+// to the child, and pre-rebase child commits resolve through the recorded
+// rewrite map across commit lookup, note refresh, and exported evidence.
+fn stacked_from_base(
+    repo: &Repo,
+    slug: &str,
+    base_branch: &str,
+    count: usize,
+) -> (String, PathBuf, Vec<String>) {
+    let change = opened_change_id(&stdout(anonymous(repo, &repo.root).args([
+        "begin",
+        slug,
+        "--base",
+        base_branch,
+    ])));
+    let worktree = repo.home.join(".worktrees").join(format!("repo-{slug}"));
+    let mut own = Vec::new();
+    for index in 1..=count {
+        repo.commit(
+            &worktree,
+            &format!("{slug}-{index}.txt"),
+            &format!("{slug} {index}\n"),
+            &format!("feat: {slug} commit {index}"),
+        );
+        own.push(
+            git_out(&worktree, &["rev-parse", "HEAD"])
+                .trim()
+                .to_string(),
+        );
+    }
+    stdout(anonymous(repo, &worktree).args(["snapshot", slug]));
+    settle(repo, &change, "06:00:00");
+    (change, worktree, own)
+}
+
+#[test]
+fn stacked_rebase_parent_and_moved_parent_keep_unique_commit_ownership_and_resolve_rewrites() {
+    let repo = Repo::new();
+    let (lower, lower_wt, mut lower_commits) = layered(&repo, "parent-layer", None, 2);
+    let lower_branch = branch_of(&repo, "parent-layer");
+    let (upper, upper_wt, old_upper) = stacked_from_base(&repo, "child-layer", &lower_branch, 2);
+    run_both(&repo, &lower, &upper);
+
+    // Note both layers before parent moves so pre-rebase commits hold notes.
+    stdout(anonymous(&repo, &repo.root).args(["cost", "note", &lower]));
+    stdout(anonymous(&repo, &repo.root).args(["cost", "note", &upper]));
+
+    // Parent moves forward with a third commit while child is not yet rebased.
+    repo.commit(
+        &lower_wt,
+        "parent-layer-3.txt",
+        "parent 3\n",
+        "feat: parent-layer commit 3",
+    );
+    lower_commits.push(
+        git_out(&lower_wt, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string(),
+    );
+    stdout(anonymous(&repo, &lower_wt).args(["snapshot", "parent-layer"]));
+    settle(&repo, &lower, "06:00:00");
+
+    // Before child rebases, lower interior commits stay owned by lower alone.
+    for (index, sha) in lower_commits.iter().enumerate() {
+        let (view, _) = commit_view_json(&repo, sha);
+        assert_eq!(view["change"]["id"], lower.as_str(), "{view:#}");
+        assert_eq!(
+            view["position"],
+            json!({"index": index + 1, "of": 3}),
+            "{view:#}"
+        );
+    }
+    for (index, sha) in old_upper.iter().enumerate() {
+        let (view, _) = commit_view_json(&repo, sha);
+        assert_eq!(view["change"]["id"], upper.as_str(), "{view:#}");
+        assert_eq!(
+            view["position"],
+            json!({"index": index + 1, "of": 2}),
+            "{view:#}"
+        );
+    }
+
+    // Rebase child onto moved parent (`snapshot.base` = parent head, `merge_base` = master).
+    let rebase_out =
+        stdout(anonymous(&repo, &repo.root).args(["rebase", &upper, "--parent", &lower]));
+    assert!(
+        rebase_out.contains("history rewrite recorded: 2 revisions"),
+        "{rebase_out}"
+    );
+    settle(&repo, &upper, "06:00:00");
+
+    let new_upper: Vec<String> = git_out(
+        &upper_wt,
+        &[
+            "rev-list",
+            "--reverse",
+            &format!("{}..HEAD", lower_commits[2]),
+        ],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(new_upper.len(), 2, "{new_upper:?}");
+    assert_ne!(new_upper, old_upper);
+
+    // Lower commits belong solely to lower; rebased child commits belong solely to upper.
+    for (index, sha) in lower_commits.iter().enumerate() {
+        let (view, _) = commit_view_json(&repo, sha);
+        assert_eq!(view["change"]["id"], lower.as_str(), "{view:#}");
+        assert_eq!(
+            view["position"],
+            json!({"index": index + 1, "of": 3}),
+            "{view:#}"
+        );
+        assert_eq!(sibling_shas(&view), lower_commits, "{view:#}");
+    }
+    for (index, sha) in new_upper.iter().enumerate() {
+        let (view, _) = commit_view_json(&repo, sha);
+        assert_eq!(view["change"]["id"], upper.as_str(), "{view:#}");
+        assert_eq!(
+            view["position"],
+            json!({"index": index + 1, "of": 2}),
+            "{view:#}"
+        );
+        assert_eq!(sibling_shas(&view), new_upper, "{view:#}");
+    }
+
+    // Pre-rebase child commits resolve consistently through the rewrite map.
+    for (old, new) in old_upper.iter().zip(&new_upper) {
+        let (view, _) = commit_view_json(&repo, old);
+        assert_eq!(view["change"]["id"], upper.as_str(), "{view:#}");
+        assert_eq!(
+            view["position"],
+            json!({"index": null, "of": 2, "role": "rewritten", "successor": new}),
+            "{view:#}"
+        );
+        assert_eq!(sibling_shas(&view), new_upper, "{view:#}");
+    }
+
+    // `cost note <upper>` writes notes only on the child's own rebased commits.
+    let note_upper = stdout(anonymous(&repo, &repo.root).args(["cost", "note", &upper]));
+    for sha in &new_upper {
+        assert!(note_upper.contains(&sha[..12]), "{note_upper}");
+    }
+    for sha in &lower_commits {
+        assert!(!note_upper.contains(&sha[..12]), "{note_upper}");
+    }
+
+    // `cost note --all` refreshes both old rewritten notes and current notes cleanly.
+    let refresh = stdout(anonymous(&repo, &repo.root).args(["cost", "note", "--all"]));
+    for (old, new) in old_upper.iter().zip(&new_upper) {
+        let note = note_body(&repo, old);
+        assert!(note.contains(&format!("change {upper}")), "{note}");
+        assert!(
+            note.contains(&format!("a commit rewritten to {}", &new[..12])),
+            "{note}"
+        );
+    }
+    assert!(refresh.contains(&lower_commits[0][..12]), "{refresh}");
+
+    // `cost evidence --all` exports each layer's own current commits with zero overlaps.
+    let (out, summary) = export(&repo, &["--all"]);
+    let file = lines(&out);
+    let mut expected_lower = lower_commits.clone();
+    expected_lower.sort();
+    let mut expected_upper = new_upper.clone();
+    expected_upper.sort();
+    assert_eq!(commits_of(&file, EXECUTOR), expected_lower, "{out}");
+    assert_eq!(commits_of(&file, OTHER_EXECUTOR), expected_upper, "{out}");
+    assert_eq!(
+        summary_line(&summary, "commits under several labels: "),
+        "0",
+        "{summary}"
+    );
+}
+
+// Claim: genuine non-stacked overlaps (twin changes with the same head, or two
+// unrelated peer changes sharing a common non-stacked commit) remain explicitly
+// ambiguous in commit lookup, note lookup, and evidence export. Rejects hiding
+// genuine ambiguity behind stack exclusion.
+#[test]
+fn genuine_non_stacked_overlaps_and_shared_heads_stay_ambiguous() {
+    // Part A: twin changes with the exact same multi-commit head.
+    let repo = Repo::new();
+    let (first, _, commits) = layered(&repo, "twin-alpha", None, 2);
+    let second = stacked(&repo, "twin-beta", "twin-alpha", false);
+    run_both(&repo, &first, &second);
+
+    for sha in &commits {
+        let err = anonymous(&repo, &repo.root)
+            .args(["cost", "show", "--commit", sha])
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&err.get_output().stderr).into_owned();
+        assert!(stderr.contains("belongs to several changes"), "{stderr}");
+        assert!(stderr.contains(&first), "{stderr}");
+        assert!(stderr.contains(&second), "{stderr}");
+
+        let note_err = anonymous(&repo, &repo.root)
+            .args(["cost", "note", sha])
+            .assert()
+            .failure();
+        let note_stderr = String::from_utf8_lossy(&note_err.get_output().stderr).into_owned();
+        assert!(
+            note_stderr.contains("belongs to several changes"),
+            "{note_stderr}"
+        );
+    }
+    let (_, summary) = export(&repo, &["--all"]);
+    assert_eq!(
+        summary_line(&summary, "commits under several labels: "),
+        "2",
+        "{summary}"
+    );
+
+    // Part B: two unrelated peer changes sharing an untracked base commit X
+    // (`M -> X -> A1` and `M -> X -> B1`), neither stacked on the other.
+    let overlap_repo = Repo::new();
+    git(&overlap_repo.root, &["checkout", "-b", "untracked-base"]);
+    overlap_repo.commit(
+        &overlap_repo.root,
+        "shared.txt",
+        "shared\n",
+        "feat: untracked shared commit",
+    );
+    let common_x = git_out(&overlap_repo.root, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    git(&overlap_repo.root, &["checkout", "master"]);
+
+    let pa = opened_change_id(&stdout(
+        anonymous(&overlap_repo, &overlap_repo.root).args(["begin", "peer-one"]),
+    ));
+    let wt_pa = overlap_repo.home.join(".worktrees/repo-peer-one");
+    git(&wt_pa, &["merge", "--ff-only", &common_x]);
+    overlap_repo.commit(&wt_pa, "a.txt", "a\n", "feat: peer one own");
+    let commit_a = git_out(&wt_pa, &["rev-parse", "HEAD"]).trim().to_string();
+    stdout(anonymous(&overlap_repo, &wt_pa).args(["snapshot", "peer-one"]));
+    settle(&overlap_repo, &pa, "06:00:00");
+
+    let pb = opened_change_id(&stdout(
+        anonymous(&overlap_repo, &overlap_repo.root).args(["begin", "peer-two"]),
+    ));
+    let wt_pb = overlap_repo.home.join(".worktrees/repo-peer-two");
+    git(&wt_pb, &["merge", "--ff-only", &common_x]);
+    overlap_repo.commit(&wt_pb, "b.txt", "b\n", "feat: peer two own");
+    let commit_b = git_out(&wt_pb, &["rev-parse", "HEAD"]).trim().to_string();
+    stdout(anonymous(&overlap_repo, &wt_pb).args(["snapshot", "peer-two"]));
+    settle(&overlap_repo, &pb, "06:00:00");
+    run_both(&overlap_repo, &pa, &pb);
+
+    // The shared non-stacked commit X is genuinely ambiguous.
+    let err = anonymous(&overlap_repo, &overlap_repo.root)
+        .args(["cost", "show", "--commit", &common_x])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&err.get_output().stderr).into_owned();
+    assert!(stderr.contains("belongs to several changes"), "{stderr}");
+    assert!(stderr.contains(&pa), "{stderr}");
+    assert!(stderr.contains(&pb), "{stderr}");
+
+    // Each peer's own tip still resolves uniquely.
+    let (view_a, _) = commit_view_json(&overlap_repo, &commit_a);
+    assert_eq!(view_a["change"]["id"], pa.as_str(), "{view_a:#}");
+    let (view_b, _) = commit_view_json(&overlap_repo, &commit_b);
+    assert_eq!(view_b["change"]["id"], pb.as_str(), "{view_b:#}");
+
+    let (_, summary) = export(&overlap_repo, &["--all"]);
+    assert_eq!(
+        summary_line(&summary, "commits under several labels: "),
+        "1",
+        "{summary}"
+    );
+}
+
+// Claim: when a change's recorded commit history is missing from Git, commit
+// lookup reports the missing-history gap (never an authoritative no-match or
+// unqualified match), `cost note <change>` refuses rather than silently writing
+// no notes, and `cost evidence` warns and reports the count.
+#[test]
+fn missing_commit_history_is_reported_honestly_across_lookup_notes_and_evidence() {
+    let repo = Repo::new();
+    let (healthy, _, healthy_commits) = layered(&repo, "healthy-change", None, 1);
+    let (missing, missing_wt, missing_commits) = layered(&repo, "missing-change", None, 2);
+    run_both(&repo, &healthy, &missing);
+    let outside = git_out(&repo.root, &["rev-list", "--max-parents=0", "HEAD"])
+        .trim()
+        .to_string();
+
+    // Remove the missing change's worktree, branch, and loose head commit object
+    // so its recorded head is genuinely absent from Git.
+    let missing_branch = branch_of(&repo, "missing-change");
+    git(
+        &repo.root,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            missing_wt.to_str().unwrap(),
+        ],
+    );
+    git(&repo.root, &["branch", "-D", &missing_branch]);
+    let missing_head = &missing_commits[1];
+    let object_path = repo
+        .root
+        .join(".git/objects")
+        .join(&missing_head[..2])
+        .join(&missing_head[2..]);
+    assert!(
+        object_path.exists(),
+        "expected loose object at {object_path:?}"
+    );
+    fs::remove_file(&object_path).unwrap();
+
+    // Lookup of a healthy commit qualifies the match with `missing_history`.
+    let (view, stderr) = commit_view_json(&repo, &healthy_commits[0]);
+    assert_eq!(view["change"]["id"], healthy.as_str(), "{view:#}");
+    assert_eq!(view["lookup"]["status"], "may-not-be-unique", "{view:#}");
+    assert_eq!(
+        view["lookup"]["missing_history"],
+        json!([missing]),
+        "{view:#}"
+    );
+    assert!(
+        stderr.contains(&format!("missing commit history for change {missing}")),
+        "{stderr}"
+    );
+
+    // Lookup of an unrecorded commit reports `unresolved` rather than a plain no-match.
+    let (unmatched, _) = commit_view_json(&repo, &outside);
+    assert!(unmatched["change"].is_null(), "{unmatched:#}");
+    assert_eq!(unmatched["lookup"]["status"], "unresolved", "{unmatched:#}");
+    assert_eq!(
+        unmatched["lookup"]["missing_history"],
+        json!([missing]),
+        "{unmatched:#}"
+    );
+    assert_ne!(
+        unmatched["answer"], "no change records this commit",
+        "{unmatched:#}"
+    );
+    assert!(
+        unmatched["answer"].as_str().unwrap().contains(&missing),
+        "{unmatched:#}"
+    );
+
+    // Looking up the missing recorded commit directly fails naming its change.
+    let direct_err = anonymous(&repo, &repo.root)
+        .args(["cost", "show", "--commit", missing_head])
+        .assert()
+        .failure();
+    let direct_stderr = String::from_utf8_lossy(&direct_err.get_output().stderr).into_owned();
+    assert!(direct_stderr.contains(&missing), "{direct_stderr}");
+    assert!(
+        direct_stderr.contains("missing from this repository"),
+        "{direct_stderr}"
+    );
+
+    // `cost note <missing>` refuses explicitly instead of silently succeeding.
+    let note_err = anonymous(&repo, &repo.root)
+        .args(["cost", "note", &missing])
+        .assert()
+        .failure();
+    let note_stderr = String::from_utf8_lossy(&note_err.get_output().stderr).into_owned();
+    assert!(note_stderr.contains(&missing), "{note_stderr}");
+    assert!(
+        note_stderr.contains("commit history is missing"),
+        "{note_stderr}"
+    );
+
+    // `cost evidence --all` warns on stderr and reports the missing-history count.
+    let (_, summary) = export(&repo, &["--all"]);
+    assert!(
+        summary.contains(&format!("missing commit history for change {missing}")),
+        "{summary}"
+    );
+    assert_eq!(
+        summary_line(&summary, "changes with missing commit history: "),
+        "1",
+        "{summary}"
+    );
+}
+
+// Claim: replayed commits from stacked `arc land` and rewritten commits from
+// `arc history rewrite` (including an un-rebased stacked child and a pruned
+// pre-rewrite commit) resolve consistently to their single owning layer across
+// commit lookup, note refresh, and exported evidence.
+#[test]
+fn stacked_replayed_landing_and_history_rewrite_resolve_consistently() {
+    // Part A: stacked 2-level `arc land` replay onto a moved master.
+    let repo = Repo::new();
+    repo.redeclare_gates("[gates.smoke]\ncommand = \"test -f README.md\"\n");
+    let (lower, _, orig_lower) = layered(&repo, "land-lower", None, 2);
+    let lower_branch = branch_of(&repo, "land-lower");
+    let (upper, _, orig_upper) = stacked_from_base(&repo, "land-upper", &lower_branch, 2);
+    run_both(&repo, &lower, &upper);
+    for slug in ["land-lower", "land-upper"] {
+        anonymous(&repo, &repo.root)
+            .args(["review", slug, "--verdict", "approved"])
+            .assert()
+            .success();
+    }
+    // Advance master so `arc land` replays both members onto new commits.
+    repo.commit(
+        &repo.root,
+        "master-ahead.txt",
+        "ahead\n",
+        "chore: master ahead",
+    );
+    let master_before = git_out(&repo.root, &["rev-parse", "master"])
+        .trim()
+        .to_string();
+    anonymous(&repo, &repo.root)
+        .args(["land", &lower, &upper, "--debt", "context unread"])
+        .assert()
+        .success();
+    settle(&repo, &lower, "06:00:00");
+    settle(&repo, &upper, "06:00:00");
+
+    let landed: Vec<String> = git_out(
+        &repo.root,
+        &["rev-list", "--reverse", &format!("{master_before}..master")],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(landed.len(), 4, "{landed:?}");
+    let (landed_lower, landed_upper) = (&landed[0..2], &landed[2..4]);
+
+    // Landed commits map to their respective layer; original pre-replay lower
+    // interior commits stay uniquely owned by `lower` (role `replayed`), never
+    // ambiguous with `upper`'s replayed range.
+    for (index, sha) in landed_lower.iter().enumerate() {
+        let (view, _) = commit_view_json(&repo, sha);
+        assert_eq!(view["change"]["id"], lower.as_str(), "{view:#}");
+        assert_eq!(
+            view["position"],
+            json!({"index": index + 1, "of": 2}),
+            "{view:#}"
+        );
+    }
+    for (index, sha) in landed_upper.iter().enumerate() {
+        let (view, _) = commit_view_json(&repo, sha);
+        assert_eq!(view["change"]["id"], upper.as_str(), "{view:#}");
+        assert_eq!(
+            view["position"],
+            json!({"index": index + 1, "of": 2}),
+            "{view:#}"
+        );
+    }
+    for sha in &orig_lower {
+        let (view, _) = commit_view_json(&repo, sha);
+        assert_eq!(view["change"]["id"], lower.as_str(), "{view:#}");
+        assert_eq!(view["position"]["role"], "replayed", "{view:#}");
+    }
+    for sha in &orig_upper {
+        let (view, _) = commit_view_json(&repo, sha);
+        assert_eq!(view["change"]["id"], upper.as_str(), "{view:#}");
+        assert_eq!(view["position"]["role"], "replayed", "{view:#}");
+    }
+
+    // Part B: `arc history rewrite` of the lower layer while upper is not yet
+    // rebased, plus a pruned pre-rewrite commit resolved via the rewrite map.
+    let rw_repo = Repo::new();
+    let (rw_lower, rw_lower_wt, old_lower) = layered(&rw_repo, "rw-lower", None, 2);
+    let (rw_upper, _, rw_upper_commits) = layered(&rw_repo, "rw-upper", Some("rw-lower"), 2);
+    run_both(&rw_repo, &rw_lower, &rw_upper);
+
+    // Note lower before rewrite so the pre-rewrite commit carries a note.
+    stdout(anonymous(&rw_repo, &rw_repo.root).args(["cost", "note", &rw_lower]));
+
+    // Rewrite lower's two commits in place on master (same base, new SHAs) and
+    // record the rewrite map while upper still sits on old_lower.
+    let base_master = git_out(&rw_repo.root, &["rev-parse", "master"])
+        .trim()
+        .to_string();
+    let rebase_rw = Command::new("git")
+        .args([
+            "rebase",
+            "--force-rebase",
+            "--committer-date-is-author-date",
+        ])
+        .env("GIT_COMMITTER_DATE", "2026-01-02T00:00:00Z")
+        .args([
+            "-x",
+            "git commit --amend --no-edit --date=2026-01-02T00:00:00Z",
+        ])
+        .arg(&base_master)
+        .current_dir(&rw_lower_wt)
+        .output()
+        .unwrap();
+    assert!(
+        rebase_rw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rebase_rw.stderr)
+    );
+    let new_lower: Vec<String> = git_out(
+        &rw_lower_wt,
+        &["rev-list", "--reverse", &format!("{base_master}..HEAD")],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(new_lower.len(), 2, "{new_lower:?}");
+    assert_ne!(new_lower, old_lower);
+
+    let map_path = rw_repo.home.join("rewrite.map");
+    fs::write(
+        &map_path,
+        format!(
+            "{} {}\n{} {}\n",
+            old_lower[0], new_lower[0], old_lower[1], new_lower[1]
+        ),
+    )
+    .unwrap();
+    anonymous(&rw_repo, &rw_repo.root)
+        .args([
+            "history",
+            "rewrite",
+            "--map",
+            map_path.to_str().unwrap(),
+            "--reason",
+            "rebased lower onto moved master",
+        ])
+        .assert()
+        .success();
+
+    // Lower owns `[new_lower]`, upper owns `[rw_upper_commits]` only (never old_lower).
+    for (old, new) in old_lower.iter().zip(&new_lower) {
+        let (view, _) = commit_view_json(&rw_repo, old);
+        assert_eq!(view["change"]["id"], rw_lower.as_str(), "{view:#}");
+        assert_eq!(
+            view["position"],
+            json!({"index": null, "of": 2, "role": "rewritten", "successor": new}),
+            "{view:#}"
+        );
+    }
+    for (index, sha) in rw_upper_commits.iter().enumerate() {
+        let (view, _) = commit_view_json(&rw_repo, sha);
+        assert_eq!(view["change"]["id"], rw_upper.as_str(), "{view:#}");
+        assert_eq!(
+            view["position"],
+            json!({"index": index + 1, "of": 2}),
+            "{view:#}"
+        );
+        assert_eq!(sibling_shas(&view), rw_upper_commits, "{view:#}");
+    }
+
+    // `cost note <rw_upper>` notes only upper's own commits; `cost note --all`
+    // refreshes old_lower notes as rewritten to new_lower.
+    let upper_note_out =
+        stdout(anonymous(&rw_repo, &rw_repo.root).args(["cost", "note", &rw_upper]));
+    for sha in &old_lower {
+        assert!(!upper_note_out.contains(&sha[..12]), "{upper_note_out}");
+    }
+    stdout(anonymous(&rw_repo, &rw_repo.root).args(["cost", "note", "--all"]));
+    let old_note = note_body(&rw_repo, &old_lower[0]);
+    assert!(
+        old_note.contains(&format!("change {rw_lower}")),
+        "{old_note}"
+    );
+    assert!(
+        old_note.contains(&format!("a commit rewritten to {}", &new_lower[0][..12])),
+        "{old_note}"
+    );
+
+    // `cost evidence --all` exports only each layer's own commits with 0 overlaps.
+    let (out, summary) = export(&rw_repo, &["--all"]);
+    let file = lines(&out);
+    let mut expected_lower = new_lower.clone();
+    expected_lower.sort();
+    let mut expected_upper = rw_upper_commits.clone();
+    expected_upper.sort();
+    assert_eq!(commits_of(&file, EXECUTOR), expected_lower, "{out}");
+    assert_eq!(commits_of(&file, OTHER_EXECUTOR), expected_upper, "{out}");
+    assert_eq!(
+        summary_line(&summary, "commits under several labels: "),
+        "0",
+        "{summary}"
+    );
+
+    // Even when a rewritten commit object is pruned from Git, lookup still
+    // follows the admitted rewrite map to its surviving commit and owning change.
+    let pruned_repo = Repo::new();
+    let (pruned_change, pruned_wt, old_pruned) = layered(&pruned_repo, "pruned-rw", None, 2);
+    pi_session(&pruned_repo, EXECUTOR, &[("10:05:00", 1)]);
+    run(
+        &pruned_repo,
+        &pruned_change,
+        EXECUTOR,
+        "10:00:00",
+        Some("10:20:00"),
+        None,
+        None,
+    );
+    let base_m = git_out(&pruned_repo.root, &["rev-parse", "master"])
+        .trim()
+        .to_string();
+    let rebase_pruned = Command::new("git")
+        .args([
+            "rebase",
+            "--force-rebase",
+            "-x",
+            "git commit --amend --no-edit --date=2026-01-02T00:00:00Z",
+        ])
+        .env("GIT_COMMITTER_DATE", "2026-01-02T00:00:00Z")
+        .arg(&base_m)
+        .current_dir(&pruned_wt)
+        .output()
+        .unwrap();
+    assert!(
+        rebase_pruned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rebase_pruned.stderr)
+    );
+    let new_pruned: Vec<String> = git_out(
+        &pruned_wt,
+        &["rev-list", "--reverse", &format!("{base_m}..HEAD")],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect();
+    assert_ne!(new_pruned, old_pruned);
+    let pmap = pruned_repo.home.join("pruned.map");
+    fs::write(
+        &pmap,
+        format!(
+            "{} {}\n{} {}\n",
+            old_pruned[0], new_pruned[0], old_pruned[1], new_pruned[1]
+        ),
+    )
+    .unwrap();
+    anonymous(&pruned_repo, &pruned_repo.root)
+        .args([
+            "history",
+            "rewrite",
+            "--map",
+            pmap.to_str().unwrap(),
+            "--reason",
+            "prune test rewrite",
+        ])
+        .assert()
+        .success();
+    // Delete the loose object of the first old commit (not retained since it
+    // wasn't a cited head) so it is genuinely missing from Git.
+    let pruned_obj = pruned_repo
+        .root
+        .join(".git/objects")
+        .join(&old_pruned[0][..2])
+        .join(&old_pruned[0][2..]);
+    if pruned_obj.exists() {
+        fs::remove_file(&pruned_obj).unwrap();
+    }
+    let (pruned_view, pruned_stderr) = commit_view_json(&pruned_repo, &old_pruned[0]);
+    assert_eq!(
+        pruned_view["change"]["id"],
+        pruned_change.as_str(),
+        "{pruned_view:#}"
+    );
+    assert_eq!(
+        pruned_view["position"],
+        json!({"index": null, "of": 2, "role": "rewritten", "successor": new_pruned[0]}),
+        "{pruned_view:#}"
+    );
+    assert!(
+        pruned_stderr.contains("missing from this repository and was rewritten to"),
+        "{pruned_stderr}"
     );
 }

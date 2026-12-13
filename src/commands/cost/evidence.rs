@@ -381,6 +381,7 @@ pub(super) struct Written {
     pub events: usize,
     pub lineage: usize,
     pub shared_commits: usize,
+    pub missing_history: usize,
     pub unfigured: usize,
     pub undivided: usize,
     pub open_runs: usize,
@@ -388,7 +389,7 @@ pub(super) struct Written {
 
 impl Written {
     pub fn summary(&self) -> String {
-        format!(
+        let mut out = format!(
             "sessions: {}\nrecords: {} binding, {} event, {} lineage\ncommits under several labels: {}\nsessions without a figure: {}\nsessions whose work the ledger does not divide: {}\nruns still open: {}\n",
             self.sessions,
             self.bindings,
@@ -398,7 +399,14 @@ impl Written {
             self.unfigured,
             self.undivided,
             self.open_runs,
-        )
+        );
+        if self.missing_history > 0 {
+            out.push_str(&format!(
+                "changes with missing commit history: {}\n",
+                self.missing_history
+            ));
+        }
+        out
     }
 }
 
@@ -422,8 +430,9 @@ pub(super) fn render(
             _ => None,
         })
         .collect();
+    let owned = cost_commit::own_commits(ctx, &changes);
     let mut works = Works {
-        own: cost_commit::own_commits(ctx, &changes),
+        own: owned.commits,
         repository: origin(ctx),
         named: BTreeMap::new(),
     };
@@ -440,6 +449,7 @@ pub(super) fn render(
         events: 0,
         lineage: 0,
         shared_commits: 0,
+        missing_history: owned.missing_history.len(),
         unfigured: exported.unfigured,
         undivided: exported.undivided,
         open_runs: exported.open_runs.len(),

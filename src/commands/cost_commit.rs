@@ -18,7 +18,9 @@ use super::*;
 use crate::model::portable_cost_metadata;
 use crate::state::ChangeState;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 pub const COMMIT_SCHEMA: &str = "arc-cost-commit/1";
 
@@ -26,41 +28,38 @@ pub const COMMIT_SCHEMA: &str = "arc-cost-commit/1";
 const NOTES: &str = "arc-cost";
 
 /// Where a commit stands among its change's commits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Place {
-    /// The 1-based position among the current patchset's commits.
+    /// The 1-based position among the change's own commits.
     Commit(usize),
-    /// The commit that integrated the change, outside the patchset's range.
+    /// The commit that integrated the change, outside its own range.
     Integration,
     /// A commit of the patchset a landing replayed onto other commits.
     Replayed,
+    /// A commit rewritten by a recorded history rewrite to `successor`.
+    Rewritten { successor: String },
     /// A commit of a patchset the change has since replaced.
     Earlier,
 }
 
-/// The change that records a commit.
+/// The change that owns a commit.
 struct Located {
     state: ChangeState,
-    /// The change's commits, oldest first: [`commit_range`]'s.
+    /// The change's own commits (excluding lower stacked changes' commits),
+    /// oldest first.
     commits: Vec<String>,
     place: Place,
+    /// Commit to read subject and trailers from when the queried commit itself
+    /// is missing from this repository (for example, pruned after a recorded
+    /// history rewrite).
+    metadata_commit: Option<String>,
 }
 
-/// The commits `base..head`, oldest first; none when the range is unreadable.
-fn range_commits(ctx: &Ctx, (base, head): (&str, &str)) -> Vec<String> {
-    gitio::git(
-        &ctx.cwd,
-        &["rev-list", "--reverse", &format!("{base}..{head}")],
-    )
-    .map(|listed| listed.lines().map(str::to_string).collect())
-    .unwrap_or_default()
-}
-
-/// The commits of a change's [`commit_range`], oldest first.
-fn patchset_commits(ctx: &Ctx, state: &ChangeState) -> Vec<String> {
-    commit_range(state)
-        .map(|range| range_commits(ctx, range))
-        .unwrap_or_default()
+/// The commits a change owns across the ledger, together with any changes whose
+/// commit history is missing from this repository.
+pub(super) struct OwnCommits {
+    pub commits: BTreeMap<String, Vec<String>>,
+    pub missing_history: Vec<String>,
 }
 
 fn integrated_commit(state: &ChangeState) -> Option<&str> {
@@ -70,36 +69,26 @@ fn integrated_commit(state: &ChangeState) -> Option<&str> {
         .and_then(|closure| closure.integrated_commit.as_deref())
 }
 
-/// Every commit a change holds a note for: its current patchset's commits and
-/// the commit that integrated it.
-pub(super) fn change_commits(ctx: &Ctx, state: &ChangeState) -> Vec<String> {
-    let mut commits = patchset_commits(ctx, state);
-    if let Some(integrated) = integrated_commit(state) {
-        if !commits.iter().any(|commit| commit == integrated) {
-            commits.push(integrated.to_string());
-        }
-    }
-    commits
-}
-
-fn place_in(ctx: &Ctx, state: &ChangeState, commits: &[String], commit: &str) -> Place {
-    match commits.iter().position(|held| held == commit) {
-        Some(index) => Place::Commit(index + 1),
-        None if integrated_commit(state) == Some(commit) => Place::Integration,
-        None if replayed_range(state)
-            .is_some_and(|range| range_commits(ctx, range).iter().any(|held| held == commit)) =>
-        {
-            Place::Replayed
-        }
-        None => Place::Earlier,
-    }
-}
-
 /// The current patchset range of a change: its base and head.
 fn patchset_range(state: &ChangeState) -> Option<(&str, &str)> {
     let patchset = state.patchsets.last()?;
     let base = patchset.merge_base.as_ref().unwrap_or(&patchset.base);
     Some((base.as_str(), patchset.head.as_str()))
+}
+
+/// The explicit stacked base of a change's current patchset when it differs
+/// from the target merge base (for example after `arc rebase --parent` or a
+/// stacked `arc begin`).
+fn explicit_base(state: &ChangeState) -> Option<&str> {
+    if state.landed_range().is_some() {
+        return None;
+    }
+    let patchset = state.patchsets.last()?;
+    patchset
+        .merge_base
+        .as_deref()
+        .filter(|merge_base| *merge_base != patchset.base.as_str())
+        .map(|_| patchset.base.as_str())
 }
 
 /// The range a change's commits occupy: the range a landing closed it at,
@@ -115,28 +104,80 @@ fn replayed_range(state: &ChangeState) -> Option<(&str, &str)> {
     patchset_range(state).filter(|range| range.1 != landed.1)
 }
 
-/// Every range a change's commits stand in: [`commit_range`], then
+/// Every active range a change's commits stand in: [`commit_range`], then
 /// [`replayed_range`].
 fn ranges_of(state: &ChangeState) -> impl Iterator<Item = (&str, &str)> {
     commit_range(state).into_iter().chain(replayed_range(state))
 }
 
-/// Every readable change's state and the commit graph its patchset ranges
-/// span, read once for every commit a command locates, with the changes whose
-/// state could not be read: any of them might record a commit.
+/// Earlier patchsets replaced by a newer patchset or landing.
+fn earlier_patchsets(state: &ChangeState) -> impl Iterator<Item = (&str, &str)> {
+    let current_head = commit_range(state).map(|(_, head)| head);
+    let replayed_head = replayed_range(state).map(|(_, head)| head);
+    let active_last = state.landed_range().is_none();
+    let count = state.patchsets.len();
+    state
+        .patchsets
+        .iter()
+        .enumerate()
+        .filter(move |(index, patchset)| {
+            if active_last && *index + 1 == count {
+                return false;
+            }
+            let head = patchset.head.as_str();
+            Some(head) != current_head && Some(head) != replayed_head
+        })
+        .map(|(_, patchset)| {
+            let base = patchset.merge_base.as_ref().unwrap_or(&patchset.base);
+            (base.as_str(), patchset.head.as_str())
+        })
+}
+
+/// Memoized `base..head` walks for ranges inspected during one read.
+type RawRangeCache = BTreeMap<(String, String), Option<Vec<String>>>;
+
+/// Every readable change's state, the admitted history rewrites, the commit
+/// graph its ranges span, and any unreadable changes or missing histories,
+/// read once for every commit or change a command resolves.
 struct Changes {
     states: Vec<ChangeState>,
     unreadable: Vec<String>,
+    rewrites: Arc<crate::rewrite::RewriteMap>,
     /// Absent when the one-pass graph read failed: each range is then walked
     /// on its own, as `rev-list` answers it.
     graph: Option<gitio::CommitGraph>,
+    /// Changes whose primary commit range or integrated commit is missing from
+    /// this repository.
+    missing_primary_history: BTreeMap<String, String>,
+    /// All changes whose recorded history (primary or replayed) is missing
+    /// from this repository.
+    missing_history: BTreeMap<String, String>,
+    /// Revisions checked against Git during [`Changes::read`] that are absent
+    /// from this repository.
+    missing_revs: HashSet<String>,
+    /// Memoized `base..head` walks for ranges inspected during this read.
+    /// `None` records a range that Git could not walk.
+    raw_ranges: RefCell<RawRangeCache>,
+    /// Standing changes indexed by each standing anchor commit they hold
+    /// (range heads, integrated commit, and patchset heads).
+    standing_by_anchor: BTreeMap<String, Vec<usize>>,
 }
 
-/// Every readable change's state, and the changes whose state could not be
-/// read.
-fn read_states(ctx: &Ctx) -> Result<(Vec<ChangeState>, Vec<String>)> {
+/// Every readable change's state, the changes whose state could not be read,
+/// and the admitted history rewrite map.
+fn read_states(
+    ctx: &Ctx,
+) -> Result<(
+    Vec<ChangeState>,
+    Vec<String>,
+    Arc<crate::rewrite::RewriteMap>,
+)> {
     let store = ctx.store()?;
     let read = store.read()?;
+    let rewrites = read
+        .rewrites_shared()
+        .map(Arc::clone)
+        .unwrap_or_else(|_| Arc::new(crate::rewrite::RewriteMap::default()));
     let mut states = Vec::new();
     let mut unreadable = Vec::new();
     for change_id in read.change_ids()? {
@@ -148,7 +189,7 @@ fn read_states(ctx: &Ctx) -> Result<(Vec<ChangeState>, Vec<String>)> {
             }
         }
     }
-    Ok((states, unreadable))
+    Ok((states, unreadable, rewrites))
 }
 
 /// A change below another in a stack still stands in it: it is open or
@@ -160,171 +201,786 @@ fn stands(state: &ChangeState) -> bool {
         .is_none_or(|closure| closure.outcome == crate::model::Closure::Integrated)
 }
 
-/// The commits each of the `wanted` changes made itself, by change id: its
-/// change commits less the current-patchset commits of every change below it
-/// in a stack, and always with its own integration commit. A change is below
-/// another when it is open or integrated and its current patchset head lies in
-/// the other's patchset range at a head of its own. Changes with the same
-/// head exclude nothing from each other. A change whose state cannot be read
-/// is absent.
-pub(super) fn own_commits(ctx: &Ctx, wanted: &BTreeSet<String>) -> BTreeMap<String, Vec<String>> {
-    let Ok((states, _)) = read_states(ctx) else {
-        return BTreeMap::new();
-    };
-    let mut standing: BTreeMap<&str, Vec<&ChangeState>> = BTreeMap::new();
-    for state in states.iter().filter(|state| stands(state)) {
-        if let Some((_, head)) = commit_range(state) {
-            standing.entry(head).or_default().push(state);
-        }
+/// The commits each of the `wanted` changes made itself, by change id, using
+/// the shared own-commit ownership rule, together with any changes whose
+/// commit history is missing from this repository.
+pub(super) fn own_commits(ctx: &Ctx, wanted: &BTreeSet<String>) -> OwnCommits {
+    if wanted.is_empty() {
+        return OwnCommits {
+            commits: BTreeMap::new(),
+            missing_history: Vec::new(),
+        };
     }
-    let mut ranges: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut range_of = |state: &ChangeState| -> Vec<String> {
-        ranges
-            .entry(state.change_id.clone())
-            .or_insert_with(|| patchset_commits(ctx, state))
-            .clone()
+    let Ok(changes) = Changes::read(ctx) else {
+        return OwnCommits {
+            commits: BTreeMap::new(),
+            missing_history: Vec::new(),
+        };
     };
-    let mut own = BTreeMap::new();
-    for state in states
+    let mut commits = BTreeMap::new();
+    for state in changes
+        .states
         .iter()
         .filter(|state| wanted.contains(&state.change_id))
     {
-        let head = commit_range(state).map(|(_, head)| head);
-        let range = range_of(state);
-        let mut below: BTreeSet<String> = BTreeSet::new();
-        for commit in &range {
-            for lower in standing.get(commit.as_str()).into_iter().flatten() {
-                if lower.change_id != state.change_id && Some(commit.as_str()) != head {
-                    below.extend(range_of(lower));
-                }
-            }
-        }
-        let mut commits: Vec<String> = range
-            .into_iter()
-            .filter(|commit| !below.contains(commit))
-            .collect();
-        if let Some(integrated) = integrated_commit(state) {
-            if !commits.iter().any(|commit| commit == integrated) {
-                commits.push(integrated.to_string());
-            }
-        }
-        own.insert(state.change_id.clone(), commits);
+        commits.insert(state.change_id.clone(), changes.own_commits_for(ctx, state));
     }
-    own
+    OwnCommits {
+        commits,
+        missing_history: changes.missing_history.keys().cloned().collect(),
+    }
 }
 
 impl Changes {
     fn read(ctx: &Ctx) -> Result<Self> {
-        let (states, unreadable) = read_states(ctx)?;
-        let revisions = states
-            .iter()
-            .flat_map(ranges_of)
-            .flat_map(|(base, head)| [base, head]);
+        let (states, unreadable, rewrites) = read_states(ctx)?;
+        let revisions = states.iter().flat_map(|state| {
+            let active = ranges_of(state).flat_map(|(base, head)| [base, head]);
+            let integrated = integrated_commit(state).into_iter();
+            let stacked_base = explicit_base(state).into_iter();
+            let earlier = state.patchsets.iter().flat_map(|patchset| {
+                [patchset.base.as_str(), patchset.head.as_str()]
+                    .into_iter()
+                    .chain(patchset.merge_base.as_deref())
+            });
+            active.chain(integrated).chain(stacked_base).chain(earlier)
+        });
         let graph = gitio::CommitGraph::reachable_from(&ctx.cwd, revisions).ok();
+        let present = |rev: &str| -> bool {
+            match &graph {
+                Some(graph) => graph.tips.contains_key(rev),
+                None => gitio::rev_parse(&ctx.cwd, rev).is_ok(),
+            }
+        };
+        let mut missing_primary_history = BTreeMap::new();
+        let mut missing_history = BTreeMap::new();
+        let mut missing_revs: HashSet<String> = HashSet::new();
+        let mut raw_ranges: BTreeMap<(String, String), Option<Vec<String>>> = BTreeMap::new();
+        let mut check_range =
+            |range: (&str, &str), missing: &mut HashSet<String>| -> Option<String> {
+                let (base, head) = range;
+                let mut reasons = Vec::new();
+                if !present(base) {
+                    missing.insert(base.to_string());
+                    reasons.push(format!("missing base commit {}", short(base)));
+                }
+                if !present(head) {
+                    missing.insert(head.to_string());
+                    reasons.push(format!("missing head commit {}", short(head)));
+                }
+                if !reasons.is_empty() {
+                    return Some(reasons.join(", "));
+                }
+                // When the one-pass commit graph could not be built (for example
+                // due to a missing intermediate object), verify the range walk
+                // directly and cache its result.
+                if graph.is_none() {
+                    let walked = gitio::git(
+                        &ctx.cwd,
+                        &["rev-list", "--reverse", &format!("{base}..{head}")],
+                    )
+                    .ok()
+                    .map(|listed| listed.lines().map(str::to_string).collect());
+                    let missing_walk = walked.is_none();
+                    raw_ranges.insert((base.to_string(), head.to_string()), walked);
+                    if missing_walk {
+                        return Some(format!(
+                            "unreadable commit range {}..{}",
+                            short(base),
+                            short(head)
+                        ));
+                    }
+                }
+                None
+            };
+        for state in &states {
+            let mut primary_reasons = Vec::new();
+            let mut extra_reasons = Vec::new();
+            if let Some(range) = commit_range(state) {
+                if let Some(reason) = check_range(range, &mut missing_revs) {
+                    primary_reasons.push(reason);
+                }
+            }
+            if let Some(integrated) = integrated_commit(state) {
+                if !present(integrated) {
+                    missing_revs.insert(integrated.to_string());
+                    primary_reasons
+                        .push(format!("missing integrated commit {}", short(integrated)));
+                }
+            }
+            if let Some(range) = replayed_range(state) {
+                if let Some(reason) = check_range(range, &mut missing_revs) {
+                    extra_reasons.push(format!("replayed range: {reason}"));
+                }
+            }
+            if !primary_reasons.is_empty() {
+                let reason = primary_reasons.join(", ");
+                missing_primary_history.insert(state.change_id.clone(), reason.clone());
+                let full = if extra_reasons.is_empty() {
+                    reason
+                } else {
+                    format!("{reason}, {}", extra_reasons.join(", "))
+                };
+                missing_history.insert(state.change_id.clone(), full);
+            } else if !extra_reasons.is_empty() {
+                missing_history.insert(state.change_id.clone(), extra_reasons.join(", "));
+            }
+        }
+        for (change_id, reason) in &missing_history {
+            eprintln!("warning: missing commit history for change {change_id}: {reason}");
+        }
+
+        let mut standing_by_anchor: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (index, state) in states.iter().enumerate() {
+            if !stands(state) {
+                continue;
+            }
+            let mut add = |rev: &str| {
+                let entry = standing_by_anchor.entry(rev.to_string()).or_default();
+                if entry.last().copied() != Some(index) {
+                    entry.push(index);
+                }
+            };
+            for (_, head) in ranges_of(state) {
+                add(head);
+            }
+            if let Some(integrated) = integrated_commit(state) {
+                add(integrated);
+            }
+            for patchset in &state.patchsets {
+                add(&patchset.head);
+            }
+        }
+
         Ok(Self {
             states,
             unreadable,
+            rewrites,
             graph,
+            missing_primary_history,
+            missing_history,
+            missing_revs,
+            raw_ranges: RefCell::new(raw_ranges),
+            standing_by_anchor,
         })
+    }
+
+    fn state(&self, change_id: &str) -> Option<&ChangeState> {
+        self.states
+            .iter()
+            .find(|state| state.change_id == change_id)
+    }
+
+    fn commit_present(&self, ctx: &Ctx, rev: &str) -> bool {
+        match &self.graph {
+            Some(graph) => graph.tips.contains_key(rev),
+            None => gitio::rev_parse(&ctx.cwd, rev).is_ok(),
+        }
+    }
+
+    fn current_commit(&self, rev: &str) -> String {
+        if self.rewrites.is_empty() {
+            return rev.to_string();
+        }
+        self.rewrites
+            .current(rev)
+            .unwrap_or_else(|_| rev.to_string())
+    }
+
+    /// Raw commits of `base..head`, oldest first; `None` when the range cannot
+    /// be read from Git.
+    fn raw_range_commits(&self, ctx: &Ctx, (base, head): (&str, &str)) -> Option<Vec<String>> {
+        let key = (base.to_string(), head.to_string());
+        if let Some(cached) = self.raw_ranges.borrow().get(&key) {
+            return cached.clone();
+        }
+        if self.missing_revs.contains(base) || self.missing_revs.contains(head) {
+            self.raw_ranges.borrow_mut().insert(key, None);
+            return None;
+        }
+        let result = gitio::git(
+            &ctx.cwd,
+            &["rev-list", "--reverse", &format!("{base}..{head}")],
+        )
+        .ok()
+        .map(|listed| listed.lines().map(str::to_string).collect());
+        self.raw_ranges.borrow_mut().insert(key, result.clone());
+        result
+    }
+
+    fn commit_in_raw_range(
+        &self,
+        ctx: &Ctx,
+        commit: &str,
+        descendants: Option<&HashSet<String>>,
+        (base, head): (&str, &str),
+    ) -> bool {
+        if let (Some(graph), Some(descendants)) = (&self.graph, descendants) {
+            return match (graph.tips.get(base), graph.tips.get(head)) {
+                (Some(base), Some(head)) => {
+                    descendants.contains(head) && !descendants.contains(base)
+                }
+                _ => false,
+            };
+        }
+        self.raw_range_commits(ctx, (base, head))
+            .is_some_and(|commits| commits.iter().any(|held| held == commit))
+    }
+
+    /// Whether `lower` shares the same head as `u_head` (directly or after
+    /// following recorded rewrites). Twin changes with the same head exclude
+    /// nothing from each other.
+    fn shares_head(&self, lower: &ChangeState, u_head: &str, u_head_cur: &str) -> bool {
+        ranges_of(lower)
+            .any(|(_, l_head)| l_head == u_head || self.current_commit(l_head) == u_head_cur)
+    }
+
+    /// The commits in `range = (u_base, u_head)` owned by `state` itself:
+    /// `u_base..u_head` less the commits of every standing change below `state`
+    /// in a stack. Changes with the same head exclude nothing from each other.
+    fn own_range_commits(
+        &self,
+        ctx: &Ctx,
+        state: &ChangeState,
+        range: (&str, &str),
+        stacked_base: Option<&str>,
+    ) -> Vec<String> {
+        let (u_base, u_head) = range;
+        let Some(raw) = self.raw_range_commits(ctx, range) else {
+            return Vec::new();
+        };
+        if raw.is_empty() {
+            return raw;
+        }
+        let raw_set: HashSet<&str> = raw.iter().map(String::as_str).collect();
+        let u_head_cur = self.current_commit(u_head);
+
+        let mut lower_indices: BTreeSet<usize> = BTreeSet::new();
+        for commit in &raw {
+            if commit == u_head {
+                continue;
+            }
+            if let Some(indices) = self.standing_by_anchor.get(commit.as_str()) {
+                lower_indices.extend(indices.iter().copied());
+            }
+            if !self.rewrites.is_empty() {
+                let current = self.current_commit(commit);
+                if current != commit.as_str() {
+                    if let Some(indices) = self.standing_by_anchor.get(current.as_str()) {
+                        lower_indices.extend(indices.iter().copied());
+                    }
+                }
+            }
+        }
+        if let Some(eb) = stacked_base.filter(|eb| *eb != u_head && raw_set.contains(*eb)) {
+            let eb_desc = self.graph.as_ref().map(|graph| graph.descendants(eb));
+            for (idx, other) in self.states.iter().enumerate() {
+                if other.change_id == state.change_id || !stands(other) {
+                    continue;
+                }
+                if let Some(l_range) = commit_range(other) {
+                    if self.commit_in_raw_range(ctx, eb, eb_desc.as_ref(), l_range) {
+                        lower_indices.insert(idx);
+                    }
+                }
+            }
+        }
+
+        let mut below: BTreeSet<String> = BTreeSet::new();
+        for idx in lower_indices {
+            let lower = &self.states[idx];
+            if lower.change_id == state.change_id || !stands(lower) {
+                continue;
+            }
+            if self.shares_head(lower, u_head, &u_head_cur) {
+                continue;
+            }
+
+            let mut matched_current = false;
+            for l_range in ranges_of(lower) {
+                let (_, l_head) = l_range;
+                if l_head != u_head && raw_set.contains(l_head) {
+                    if Some(l_range) == commit_range(lower) {
+                        matched_current = true;
+                    }
+                    if let Some(l_commits) = self.raw_range_commits(ctx, l_range) {
+                        below.extend(l_commits);
+                    }
+                }
+            }
+
+            if let Some(l_int) = integrated_commit(lower) {
+                if l_int != u_head && raw_set.contains(l_int) {
+                    below.insert(l_int.to_string());
+                    if let Some(l_range) = commit_range(lower) {
+                        if let Some(l_commits) = self.raw_range_commits(ctx, l_range) {
+                            below.extend(l_commits);
+                        }
+                    }
+                }
+            }
+
+            // A lower change rewritten while an upper change still sits on its
+            // pre-rewrite tip keeps ownership of that stacked prefix.
+            if !matched_current && !self.rewrites.is_empty() {
+                if let Some((l_base, l_head)) = commit_range(lower) {
+                    let mut rewritten_anchors: HashSet<&str> = HashSet::from([l_head]);
+                    for patchset in &lower.patchsets {
+                        let head = patchset.head.as_str();
+                        if head != l_head {
+                            let desc = self.graph.as_ref().map(|graph| graph.descendants(head));
+                            if self.commit_in_raw_range(ctx, head, desc.as_ref(), (l_base, l_head))
+                            {
+                                rewritten_anchors.insert(head);
+                            }
+                        }
+                    }
+                    for commit in &raw {
+                        if commit != u_head {
+                            let current = self.current_commit(commit);
+                            if current != commit.as_str()
+                                && rewritten_anchors.contains(current.as_str())
+                            {
+                                if let Some(prefix) = self.raw_range_commits(ctx, (u_base, commit))
+                                {
+                                    below.extend(prefix);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // A lower change that moved forward with additional commits after
+            // `state` was stacked on an earlier patchset head or explicit base
+            // still owns the stacked prefix up to that anchor.
+            if !matched_current {
+                if let Some((l_base, l_head)) = commit_range(lower) {
+                    let mut anchors: Vec<&str> = lower
+                        .patchsets
+                        .iter()
+                        .map(|patchset| patchset.head.as_str())
+                        .filter(|head| {
+                            *head != u_head && *head != l_head && raw_set.contains(*head)
+                        })
+                        .collect();
+                    if let Some(eb) = stacked_base
+                        .filter(|eb| *eb != u_head && *eb != l_head && raw_set.contains(*eb))
+                    {
+                        if !anchors.contains(&eb) {
+                            anchors.push(eb);
+                        }
+                    }
+                    for anchor in anchors {
+                        let desc = self.graph.as_ref().map(|graph| graph.descendants(anchor));
+                        if self.commit_in_raw_range(ctx, anchor, desc.as_ref(), (l_base, l_head)) {
+                            if let Some(prefix) = self.raw_range_commits(ctx, (l_base, anchor)) {
+                                below.extend(prefix);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        raw.into_iter()
+            .filter(|commit| !below.contains(commit))
+            .collect()
+    }
+
+    /// Own commits of `state`'s primary [`commit_range`], oldest first.
+    fn own_primary_range(&self, ctx: &Ctx, state: &ChangeState) -> Vec<String> {
+        commit_range(state)
+            .map(|range| self.own_range_commits(ctx, state, range, explicit_base(state)))
+            .unwrap_or_default()
+    }
+
+    /// Every commit `state` owns for noting and evidence export: its own
+    /// primary range commits plus its integrated commit when outside that
+    /// range and present in Git.
+    fn own_commits_for(&self, ctx: &Ctx, state: &ChangeState) -> Vec<String> {
+        let mut commits = self.own_primary_range(ctx, state);
+        if let Some(integrated) = integrated_commit(state) {
+            if self.commit_present(ctx, integrated)
+                && !commits.iter().any(|commit| commit == integrated)
+            {
+                commits.push(integrated.to_string());
+            }
+        }
+        commits
     }
 
     /// How far a lookup over these changes is authoritative: absent when every
-    /// change was read, otherwise its status and the unreadable changes.
+    /// change and its commit history were read, otherwise its status and gaps.
     fn lookup(&self, matched: bool) -> Option<Value> {
-        if self.unreadable.is_empty() {
+        if self.unreadable.is_empty() && self.missing_history.is_empty() {
             return None;
         }
-        Some(json!({
+        let missing: Vec<&str> = self.missing_history.keys().map(String::as_str).collect();
+        let statement = match (matched, !self.unreadable.is_empty(), !missing.is_empty()) {
+            (true, true, false) => "a change whose state could not be read might also record this commit, so the match may not be unique",
+            (true, false, true) => "a change whose commit history is missing from this repository might also record this commit, so the match may not be unique",
+            (true, true, true) => "an unreadable change or a change whose commit history is missing from this repository might also record this commit, so the match may not be unique",
+            (false, true, false) => "no readable change records this commit, and a change whose state could not be read might",
+            (false, false, true) => "no change with readable history records this commit, and a change whose commit history is missing from this repository might",
+            (false, true, true) => "no change with readable history records this commit, and an unreadable change or one with missing commit history might",
+            _ => unreachable!(),
+        };
+        let mut out = json!({
             "status": if matched { "may-not-be-unique" } else { "unresolved" },
             "unreadable": self.unreadable,
-            "statement": if matched {
-                "a change whose state could not be read might also record this commit, so the match may not be unique"
-            } else {
-                "no readable change records this commit, and a change whose state could not be read might"
-            },
-        }))
+            "statement": statement,
+        });
+        if !missing.is_empty() {
+            out["missing_history"] = json!(missing);
+        }
+        Some(out)
     }
 
-    /// The answer for a commit no readable change records: a no-match only
-    /// when every change was read.
+    /// The answer for a commit no readable change with complete history
+    /// records: an authoritative no-match only when every change and its
+    /// commit history were read.
     fn no_match(&self) -> String {
-        if self.unreadable.is_empty() {
-            "no change records this commit".to_string()
-        } else {
-            format!(
+        let missing: Vec<&str> = self.missing_history.keys().map(String::as_str).collect();
+        match (!self.unreadable.is_empty(), !missing.is_empty()) {
+            (false, false) => "no change records this commit".to_string(),
+            (true, false) => format!(
                 "no readable change records this commit; unreadable changes might: {}",
                 self.unreadable.join(", ")
-            )
+            ),
+            (false, true) => format!(
+                "no change with readable history records this commit; changes with missing commit history might: {}",
+                missing.join(", ")
+            ),
+            (true, true) => format!(
+                "no change with readable history records this commit; unreadable changes might: {}; changes with missing commit history might: {}",
+                self.unreadable.join(", "),
+                missing.join(", ")
+            ),
         }
     }
 
-    /// The changes whose current patchset range `base..head` holds `commit`.
-    /// A range whose ends name no commit holds none, as `rev-list` lists none
-    /// for it.
-    fn ranges_holding(&self, ctx: &Ctx, commit: &str) -> Vec<&ChangeState> {
-        let Some(graph) = &self.graph else {
-            return self
-                .states
-                .iter()
-                .filter(|state| {
-                    ranges_of(state)
-                        .any(|range| range_commits(ctx, range).iter().any(|held| held == commit))
-                })
-                .collect();
+    fn note_no_match(&self, short_commit: &str) -> String {
+        let missing: Vec<&str> = self.missing_history.keys().map(String::as_str).collect();
+        match (!self.unreadable.is_empty(), !missing.is_empty()) {
+            (false, false) => {
+                format!("no change records {short_commit}: its note is left as it is")
+            }
+            (true, false) => format!(
+                "no readable change records {short_commit}: its note is left as it is; unreadable changes might: {}",
+                self.unreadable.join(", ")
+            ),
+            (false, true) => format!(
+                "no change with readable history records {short_commit}: its note is left as it is; changes with missing commit history might: {}",
+                missing.join(", ")
+            ),
+            (true, true) => format!(
+                "no change with readable history records {short_commit}: its note is left as it is; unreadable changes might: {}; changes with missing commit history might: {}",
+                self.unreadable.join(", "),
+                missing.join(", ")
+            ),
+        }
+    }
+
+    /// Changes whose recorded revisions name `revision` directly (exact match
+    /// or unique-prefix match of at least 7 hex characters) when `revision` is
+    /// absent from Git.
+    fn changes_naming_missing_revision(&self, revision: &str) -> Vec<&str> {
+        let rev = revision.trim().to_ascii_lowercase();
+        let hex_prefix = rev.len() >= 7 && rev.bytes().all(|b| b.is_ascii_hexdigit());
+        let matches = |recorded: &str| -> bool {
+            recorded.eq_ignore_ascii_case(&rev)
+                || (hex_prefix && recorded.to_ascii_lowercase().starts_with(&rev))
         };
-        let descendants = graph.descendants(commit);
-        self.states
-            .iter()
-            .filter(|state| {
-                ranges_of(state).any(|(base, head)| {
-                    match (graph.tips.get(base), graph.tips.get(head)) {
-                        (Some(base), Some(head)) => {
-                            descendants.contains(head) && !descendants.contains(base)
-                        }
-                        _ => false,
-                    }
-                })
-            })
-            .collect()
+        let mut ids = Vec::new();
+        for state in &self.states {
+            let named = commit_range(state).is_some_and(|(b, h)| matches(b) || matches(h))
+                || replayed_range(state).is_some_and(|(b, h)| matches(b) || matches(h))
+                || integrated_commit(state).is_some_and(matches)
+                || state.patchsets.iter().any(|patchset| {
+                    matches(&patchset.head)
+                        || matches(&patchset.base)
+                        || patchset.merge_base.as_deref().is_some_and(matches)
+                });
+            if named {
+                ids.push(state.change_id.as_str());
+            }
+        }
+        ids
     }
 }
 
-/// The change that records `commit`, as `query_commit` finds it: a patchset
-/// head or the integrated commit decides first, and otherwise a commit inside
-/// a change's current patchset range belongs to that change.
-fn locate(ctx: &Ctx, changes: &Changes, commit: &str) -> Result<Option<Located>> {
-    let exact: Vec<&ChangeState> = changes
-        .states
-        .iter()
-        .filter(|state| {
-            state
-                .patchsets
-                .iter()
-                .any(|patchset| patchset.head == commit)
-                || integrated_commit(state) == Some(commit)
-        })
-        .collect();
-    let mut found = if exact.is_empty() {
-        changes.ranges_holding(ctx, commit)
-    } else {
-        exact
-    };
-    if found.len() > 1 {
-        let ids: Vec<&str> = found.iter().map(|state| state.change_id.as_str()).collect();
-        bail!(
-            "commit {commit} belongs to several changes ({}); name one with `arc cost show <change>`",
-            ids.join(", ")
-        );
+/// How a caller-supplied revision resolved before ownership lookup.
+enum TargetCommit {
+    /// The commit exists in this repository.
+    Present(String),
+    /// The commit is missing from Git, but an admitted rewrite maps it to
+    /// `successor`, which exists in this repository.
+    MissingRewritten { original: String, successor: String },
+}
+
+fn resolve_target_commit(
+    ctx: &Ctx,
+    changes: &Changes,
+    revision: &str,
+    not_found_context: &str,
+) -> Result<TargetCommit> {
+    match gitio::rev_parse(&ctx.cwd, revision) {
+        Ok(commit) => Ok(TargetCommit::Present(commit)),
+        Err(git_error) => {
+            if !changes.rewrites.is_empty() {
+                match changes.rewrites.fate(revision)? {
+                    Some(crate::rewrite::Fate::Rewritten(successor)) => {
+                        match gitio::rev_parse(&ctx.cwd, &successor) {
+                            Ok(resolved) => {
+                                return Ok(TargetCommit::MissingRewritten {
+                                    original: revision.to_string(),
+                                    successor: resolved,
+                                });
+                            }
+                            Err(_) => {
+                                bail!(
+                                    "commit {revision} was rewritten to {successor}, which is missing from this repository"
+                                );
+                            }
+                        }
+                    }
+                    Some(crate::rewrite::Fate::Dropped) => {
+                        bail!(
+                            "commit {revision} was dropped by a recorded history rewrite and is not in this repository"
+                        );
+                    }
+                    None => {}
+                }
+            }
+            let recorded = changes.changes_naming_missing_revision(revision);
+            if !recorded.is_empty() {
+                bail!(
+                    "commit {revision} is recorded by {} but its history is missing from this repository",
+                    recorded.join(", ")
+                );
+            }
+            Err(git_error).with_context(|| not_found_context.to_string())
+        }
     }
-    Ok(found.pop().map(|state| {
-        let commits = patchset_commits(ctx, state);
-        let place = place_in(ctx, state, &commits, commit);
-        Located {
+}
+
+fn bail_ambiguous(commit: &str, ids: &[&str]) -> anyhow::Error {
+    let mut sorted: Vec<&str> = ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    anyhow::anyhow!(
+        "commit {commit} belongs to several changes ({}); name one with `arc cost show <change>`",
+        sorted.join(", ")
+    )
+}
+
+/// Resolve a commit present in Git to the one change that owns it, using the
+/// shared own-commit ownership rule across primary ranges, replayed landing
+/// ranges, admitted history rewrites, and earlier replaced patchsets.
+fn locate_present(
+    ctx: &Ctx,
+    changes: &Changes,
+    commit: &str,
+    allow_rewrite: bool,
+) -> Result<Option<Located>> {
+    let descendants = changes
+        .graph
+        .as_ref()
+        .map(|graph| graph.descendants(commit));
+
+    // Tier 1: Own primary commits (current patchset or landed range, minus
+    // standing lower stacked changes, plus integration commit).
+    let mut primary: Vec<(&ChangeState, Vec<String>, Place)> = Vec::new();
+    for state in &changes.states {
+        let is_integrated = integrated_commit(state) == Some(commit);
+        let in_raw = commit_range(state).is_some_and(|range| {
+            changes.commit_in_raw_range(ctx, commit, descendants.as_ref(), range)
+        });
+        if !is_integrated && !in_raw {
+            continue;
+        }
+        let own = changes.own_primary_range(ctx, state);
+        if let Some(index) = own.iter().position(|held| held == commit) {
+            primary.push((state, own, Place::Commit(index + 1)));
+        } else if is_integrated {
+            primary.push((state, own, Place::Integration));
+        }
+    }
+    if primary.len() > 1 {
+        let ids: Vec<&str> = primary
+            .iter()
+            .map(|(state, _, _)| state.change_id.as_str())
+            .collect();
+        return Err(bail_ambiguous(commit, &ids));
+    }
+    if let Some((state, commits, place)) = primary.pop() {
+        return Ok(Some(Located {
             state: state.clone(),
             commits,
             place,
+            metadata_commit: None,
+        }));
+    }
+
+    // Tier 2: Own replayed commits (commits a landing replayed onto other
+    // commits, with the same stack exclusion applied).
+    let mut replayed: Vec<&ChangeState> = Vec::new();
+    for state in &changes.states {
+        let Some(range) = replayed_range(state) else {
+            continue;
+        };
+        if !changes.commit_in_raw_range(ctx, commit, descendants.as_ref(), range) {
+            continue;
         }
-    }))
+        let own_replayed = changes.own_range_commits(ctx, state, range, None);
+        if own_replayed.iter().any(|held| held == commit) {
+            replayed.push(state);
+        }
+    }
+    if replayed.len() > 1 {
+        let ids: Vec<&str> = replayed
+            .iter()
+            .map(|state| state.change_id.as_str())
+            .collect();
+        return Err(bail_ambiguous(commit, &ids));
+    }
+    if let Some(state) = replayed.pop() {
+        let commits = changes.own_primary_range(ctx, state);
+        return Ok(Some(Located {
+            state: state.clone(),
+            commits,
+            place: Place::Replayed,
+            metadata_commit: None,
+        }));
+    }
+
+    // Tier 3: Admitted history rewrites (`arc rebase --parent`, `arc history
+    // rewrite`, `arc rewrite`).
+    if allow_rewrite && !changes.rewrites.is_empty() {
+        if let Some(crate::rewrite::Fate::Rewritten(successor)) = changes.rewrites.fate(commit)? {
+            match gitio::rev_parse(&ctx.cwd, &successor) {
+                Ok(resolved) => {
+                    if let Some(mut located) = locate_present(ctx, changes, &resolved, false)? {
+                        located.place = Place::Rewritten {
+                            successor: resolved,
+                        };
+                        return Ok(Some(located));
+                    }
+                }
+                Err(_) => {
+                    bail!(
+                        "commit {commit} was rewritten to {successor}, which is missing from this repository"
+                    );
+                }
+            }
+        }
+    }
+
+    // Tier 4a: Earlier replaced patchset heads.
+    let mut earlier_heads: Vec<&ChangeState> = changes
+        .states
+        .iter()
+        .filter(|state| earlier_patchsets(state).any(|(_, head)| head == commit))
+        .collect();
+    if earlier_heads.len() > 1 {
+        let ids: Vec<&str> = earlier_heads
+            .iter()
+            .map(|state| state.change_id.as_str())
+            .collect();
+        return Err(bail_ambiguous(commit, &ids));
+    }
+    if let Some(state) = earlier_heads.pop() {
+        let commits = changes.own_primary_range(ctx, state);
+        return Ok(Some(Located {
+            state: state.clone(),
+            commits,
+            place: Place::Earlier,
+            metadata_commit: None,
+        }));
+    }
+
+    // Tier 4b: Earlier replaced patchset interior commits (for example after a
+    // rebase that replaced a multi-commit patchset without a rewrite map).
+    let mut earlier_ranges: Vec<&ChangeState> = Vec::new();
+    for state in &changes.states {
+        let matched = earlier_patchsets(state).any(|range| {
+            if !changes.commit_in_raw_range(ctx, commit, descendants.as_ref(), range) {
+                return false;
+            }
+            let own = changes.own_range_commits(ctx, state, range, None);
+            if !own.iter().any(|held| held == commit) {
+                return false;
+            }
+            // Exclude commits owned by another change's earlier patchset whose
+            // head lies strictly inside this earlier patchset range.
+            let (_, u_head) = range;
+            let raw_set: HashSet<&str> = own.iter().map(String::as_str).collect();
+            let below_earlier = changes.states.iter().any(|other| {
+                if other.change_id == state.change_id || !stands(other) {
+                    return false;
+                }
+                earlier_patchsets(other).any(|(l_base, l_head)| {
+                    l_head != u_head
+                        && raw_set.contains(l_head)
+                        && changes.commit_in_raw_range(
+                            ctx,
+                            commit,
+                            descendants.as_ref(),
+                            (l_base, l_head),
+                        )
+                })
+            });
+            !below_earlier
+        });
+        if matched {
+            earlier_ranges.push(state);
+        }
+    }
+    if earlier_ranges.len() > 1 {
+        let ids: Vec<&str> = earlier_ranges
+            .iter()
+            .map(|state| state.change_id.as_str())
+            .collect();
+        return Err(bail_ambiguous(commit, &ids));
+    }
+    if let Some(state) = earlier_ranges.pop() {
+        let commits = changes.own_primary_range(ctx, state);
+        return Ok(Some(Located {
+            state: state.clone(),
+            commits,
+            place: Place::Earlier,
+            metadata_commit: None,
+        }));
+    }
+
+    Ok(None)
+}
+
+/// Resolve a commit (present in Git or rewritten to a surviving commit) to the
+/// change that owns it.
+fn locate_target(ctx: &Ctx, changes: &Changes, target: &TargetCommit) -> Result<Option<Located>> {
+    match target {
+        TargetCommit::Present(commit) => locate_present(ctx, changes, commit, true),
+        TargetCommit::MissingRewritten {
+            original,
+            successor,
+        } => {
+            let Some(mut located) = locate_present(ctx, changes, successor, false)? else {
+                return Ok(None);
+            };
+            eprintln!(
+                "note: {} is missing from this repository and was rewritten to {}; reading commit metadata from the surviving commit",
+                short(original),
+                short(successor)
+            );
+            located.place = Place::Rewritten {
+                successor: successor.clone(),
+            };
+            located.metadata_commit = Some(successor.clone());
+            Ok(Some(located))
+        }
+    }
 }
 
 fn subject(message: &[u8]) -> String {
@@ -501,7 +1157,8 @@ fn shared_statement(commits: usize) -> String {
 /// change's own cost read.
 fn view_of(ctx: &Ctx, commit: &str, located: &Located, cost: &CostView) -> Result<Value> {
     let change_key = format!("change:{}", located.state.change_id);
-    let revisions: Vec<&str> = std::iter::once(commit)
+    let metadata_commit = located.metadata_commit.as_deref().unwrap_or(commit);
+    let revisions: Vec<&str> = std::iter::once(metadata_commit)
         .chain(located.commits.iter().map(String::as_str))
         .collect();
     let read = gitio::read_commits(&ctx.cwd, &revisions)?;
@@ -516,10 +1173,13 @@ fn view_of(ctx: &Ctx, commit: &str, located: &Located, cost: &CostView) -> Resul
         .map(|(sha, held)| json!({"sha": sha, "subject": subject(&held.message)}))
         .collect();
     let of = located.commits.len();
-    let position = match located.place {
+    let position = match &located.place {
         Place::Commit(index) => json!({"index": index, "of": of}),
         Place::Integration => json!({"index": null, "of": of, "role": "integration"}),
         Place::Replayed => json!({"index": null, "of": of, "role": "replayed"}),
+        Place::Rewritten { successor } => {
+            json!({"index": null, "of": of, "role": "rewritten", "successor": successor})
+        }
         Place::Earlier => json!({"index": null, "of": of, "role": "earlier-patchset"}),
     };
     Ok(json!({
@@ -543,10 +1203,18 @@ fn view_of(ctx: &Ctx, commit: &str, located: &Located, cost: &CostView) -> Resul
 /// The view of any commit: the change's figures, or the answer that no
 /// change records it.
 fn commit_view(ctx: &Ctx, revision: &str, prices: Option<&std::path::Path>) -> Result<Value> {
-    let commit = gitio::rev_parse(&ctx.cwd, revision)
-        .with_context(|| format!("{revision} is not a commit"))?;
     let changes = Changes::read(ctx)?;
-    let mut view = match locate(ctx, &changes, &commit)? {
+    let target = resolve_target_commit(
+        ctx,
+        &changes,
+        revision,
+        &format!("{revision} is not a commit"),
+    )?;
+    let commit = match &target {
+        TargetCommit::Present(commit) => commit.clone(),
+        TargetCommit::MissingRewritten { original, .. } => original.clone(),
+    };
+    let mut view = match locate_target(ctx, &changes, &target)? {
         Some(located) => {
             let cost = read_cost(ctx, &located.state.change_id, prices, &Backends::default())?;
             view_of(ctx, &commit, &located, &cost)?
@@ -590,17 +1258,34 @@ fn view_text(view: &Value, detail: bool) -> String {
     };
     emit!(out, "commit {}{}", short(sha), free(&view["subject"]));
     if view["lookup"]["status"] == "may-not-be-unique" {
-        emit!(
-            out,
-            "this match may not be unique: unreadable changes might also record the commit: {}",
-            view["lookup"]["unreadable"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        let unreadable: Vec<&str> = view["lookup"]["unreadable"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let missing: Vec<&str> = view["lookup"]["missing_history"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut reasons = Vec::new();
+        if !unreadable.is_empty() {
+            reasons.push(format!(
+                "unreadable changes might also record the commit: {}",
+                unreadable.join(", ")
+            ));
+        }
+        if !missing.is_empty() {
+            reasons.push(format!(
+                "changes with missing commit history might also record the commit: {}",
+                missing.join(", ")
+            ));
+        }
+        if !reasons.is_empty() {
+            emit!(out, "this match may not be unique: {}", reasons.join("; "));
+        }
     }
     if view["change"].is_null() {
         emit!(out, "{}", view["answer"].as_str().unwrap_or_default());
@@ -627,6 +1312,14 @@ fn view_text(view: &Value, detail: bool) -> String {
             out,
             "a commit a landing replayed; the change landed as {of} commits"
         ),
+        (None, Some("rewritten")) => {
+            let successor = view["position"]["successor"].as_str().unwrap_or_default();
+            emit!(
+                out,
+                "a commit rewritten to {}; the change now holds {of} commits",
+                short(successor)
+            );
+        }
         _ => emit!(
             out,
             "a commit of an earlier patchset; the change now holds {of} commits"
@@ -769,6 +1462,21 @@ enum Noted {
     Refused(String),
 }
 
+/// One scheduled note write for a commit.
+struct NoteJob {
+    change_id: String,
+    refresh: bool,
+    looked_up: bool,
+    place: Place,
+}
+
+/// Per-change state and own commit range shared across all notes written for
+/// that change.
+struct NoteTarget {
+    state: ChangeState,
+    own_range: Vec<String>,
+}
+
 /// Note each change's commits from one read of its cost view, dropped before
 /// the next change's is read, recording what noting each commit did. Every
 /// change's view is read through the one set of tapes backends.
@@ -776,32 +1484,29 @@ fn note_changes<'a>(
     ctx: &Ctx,
     backends: &Backends,
     by_change: &BTreeMap<&str, Vec<&'a str>>,
-    jobs: &BTreeMap<String, (String, bool, bool)>,
-    states: &BTreeMap<String, ChangeState>,
-    changes: Option<&Changes>,
+    jobs: &BTreeMap<String, NoteJob>,
+    targets: &BTreeMap<String, NoteTarget>,
+    changes: &Changes,
     outcomes: &mut BTreeMap<&'a str, Noted>,
 ) -> Result<()> {
     for (change_id, commits) in by_change {
         let cost = read_cost(ctx, change_id, None, backends)?;
-        let state = &states[*change_id];
-        let patchset = patchset_commits(ctx, state);
+        let target = &targets[*change_id];
         for commit in commits {
-            let (_, refresh, looked_up) = &jobs[*commit];
+            let job = &jobs[*commit];
             let located = Located {
-                place: place_in(ctx, state, &patchset, commit),
-                state: state.clone(),
-                commits: patchset.clone(),
+                place: job.place.clone(),
+                state: target.state.clone(),
+                commits: target.own_range.clone(),
+                metadata_commit: None,
             };
             let mut view = view_of(ctx, commit, &located, &cost)?;
-            if let Some(lookup) = changes
-                .filter(|_| *looked_up)
-                .and_then(|changes| changes.lookup(true))
-            {
+            if let Some(lookup) = job.looked_up.then(|| changes.lookup(true)).flatten() {
                 view["lookup"] = lookup;
             }
             let outcome = match note_text(&view) {
                 Ok(text) => {
-                    let unchanged = *refresh
+                    let unchanged = job.refresh
                         && gitio::read_note(&ctx.cwd, NOTES, commit)?
                             .is_some_and(|held| beyond_opening(&held) == beyond_opening(&text));
                     if unchanged {
@@ -819,72 +1524,100 @@ fn note_changes<'a>(
     Ok(())
 }
 
-/// Write the note on each commit a change holds, or, with `all`, refresh every
-/// noted commit whose text a newer read changes.
+/// Write the note on each own commit a change holds, or, with `all`, refresh
+/// every noted commit whose text a newer read changes.
 pub fn note_cost(ctx: &Ctx, target: Option<&str>, all: bool) -> Result<()> {
     let store = ctx.store()?;
-    let mut states: BTreeMap<String, ChangeState> = BTreeMap::new();
-    // Each commit to note, whether a refresh may leave it as it is, and
-    // whether a commit lookup found its change.
-    let mut jobs: BTreeMap<String, (String, bool, bool)> = BTreeMap::new();
-    // Every change is read once however many commits are located.
-    let held = std::cell::OnceCell::new();
-    let changes = || -> Result<&Changes> {
-        if let Some(changes) = held.get() {
-            return Ok(changes);
-        }
-        let read = Changes::read(ctx)?;
-        Ok(held.get_or_init(|| read))
-    };
+    let changes = Changes::read(ctx)?;
+    let mut targets: BTreeMap<String, NoteTarget> = BTreeMap::new();
+    let mut jobs: BTreeMap<String, NoteJob> = BTreeMap::new();
     if let Some(target) = target {
         let mut looked_up = false;
         let state = match store.resolve_change(target) {
-            Ok(change_id) => store.read()?.state(&change_id)?,
+            Ok(change_id) => match changes.state(&change_id) {
+                Some(state) => state.clone(),
+                None => store.read()?.state(&change_id)?,
+            },
             Err(_) => {
-                let commit = gitio::rev_parse(&ctx.cwd, target)
-                    .with_context(|| format!("{target} is neither a change nor a commit"))?;
-                let changes = changes()?;
+                let resolved = resolve_target_commit(
+                    ctx,
+                    &changes,
+                    target,
+                    &format!("{target} is neither a change nor a commit"),
+                )?;
                 looked_up = true;
-                match locate(ctx, changes, &commit)? {
+                match locate_target(ctx, &changes, &resolved)? {
                     Some(located) => located.state,
                     None => bail!("{}", changes.no_match()),
                 }
             }
         };
-        for commit in change_commits(ctx, &state) {
-            jobs.insert(commit, (state.change_id.clone(), false, looked_up));
+        if let Some(reason) = changes.missing_primary_history.get(&state.change_id) {
+            bail!(
+                "cannot note {}: commit history is missing from this repository ({reason})",
+                state.change_id
+            );
         }
-        states.insert(state.change_id.clone(), state);
+        let own_range = changes.own_primary_range(ctx, &state);
+        for (index, commit) in own_range.iter().enumerate() {
+            jobs.insert(
+                commit.clone(),
+                NoteJob {
+                    change_id: state.change_id.clone(),
+                    refresh: false,
+                    looked_up,
+                    place: Place::Commit(index + 1),
+                },
+            );
+        }
+        if let Some(integrated) = integrated_commit(&state) {
+            if !own_range.iter().any(|commit| commit == integrated) {
+                jobs.insert(
+                    integrated.to_string(),
+                    NoteJob {
+                        change_id: state.change_id.clone(),
+                        refresh: false,
+                        looked_up,
+                        place: Place::Integration,
+                    },
+                );
+            }
+        }
+        targets.insert(state.change_id.clone(), NoteTarget { state, own_range });
     }
     if all {
         for commit in gitio::noted_commits(&ctx.cwd, NOTES)? {
             if jobs.contains_key(&commit) {
                 continue;
             }
-            let changes = changes()?;
-            match locate(ctx, changes, &commit)? {
+            match locate_present(ctx, &changes, &commit, true)? {
                 Some(located) => {
                     let change_id = located.state.change_id.clone();
-                    states.entry(change_id.clone()).or_insert(located.state);
-                    jobs.insert(commit, (change_id, true, true));
+                    targets
+                        .entry(change_id.clone())
+                        .or_insert_with(|| NoteTarget {
+                            state: located.state,
+                            own_range: located.commits,
+                        });
+                    jobs.insert(
+                        commit,
+                        NoteJob {
+                            change_id,
+                            refresh: true,
+                            looked_up: true,
+                            place: located.place,
+                        },
+                    );
                 }
-                None if changes.unreadable.is_empty() => println!(
-                    "no change records {}: its note is left as it is",
-                    short(&commit)
-                ),
-                None => println!(
-                    "no readable change records {}: its note is left as it is; unreadable changes might: {}",
-                    short(&commit),
-                    changes.unreadable.join(", ")
-                ),
+                None => println!("{}", changes.note_no_match(short(&commit))),
             }
         }
     }
     // A change's view is read once and dropped once its commits are noted,
     // so the batch holds one view at a time.
     let mut by_change: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (commit, (change_id, _, _)) in &jobs {
-        by_change.entry(change_id).or_default().push(commit);
+    for (commit, job) in &jobs {
+        by_change.entry(&job.change_id).or_default().push(commit);
     }
     let mut outcomes = BTreeMap::new();
     let noting = note_changes(
@@ -892,8 +1625,8 @@ pub fn note_cost(ctx: &Ctx, target: Option<&str>, all: bool) -> Result<()> {
         &Backends::for_notes(by_change.len()),
         &by_change,
         &jobs,
-        &states,
-        held.get(),
+        &targets,
+        &changes,
         &mut outcomes,
     );
     // Outcomes are reported in commit order, including those noted before

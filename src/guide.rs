@@ -6333,17 +6333,28 @@ RULES THAT CHANGE WHAT YOU DO
     compare their segment figures when both cut the session alike, and a
     disagreement shows as a conflict.
   - `arc cost show --commit <rev> [--json]` answers for a commit, which has
-    no cost of its own. Git resolves the revision, and the commit maps to the
-    change that records it: a patchset head or the integrated commit decides
-    first, and otherwise a commit inside a change's current patchset range
-    belongs to that change. A change closed by a landing holds the commits of
-    its landed range (`arc guide change-landing`) as its own; when it landed
-    by replay, the commits it was snapshotted as are still its own, placed
-    with the role `replayed`. A commit that several changes record is
+    no cost of its own. Git resolves the revision (or, when the revision is
+    missing from Git, the admitted history rewrite map follows it to its
+    surviving commit), and the commit maps to the one change that owns it by
+    the shared own-commit rule used by `cost show --commit`, `cost note` and
+    `cost evidence`. A change's own commits are those of its current patchset
+    range (or its landed range when closed by a landing, `arc guide
+    change-landing`), plus its integration commit, less the commits of every
+    standing (open or integrated) change below it in a stack. A change is
+    below another when it is open or integrated, does not share the upper
+    change's head, and its standing head, integration commit, rewritten head,
+    or anchored earlier head/base lies strictly inside the upper range; a
+    change closed without integration is below nothing, and changes sharing
+    one head or overlapping without stacking exclude nothing from each other.
+    Lookup checks own current commits first, then own replayed landing commits
+    (`replayed`, under the same stack exclusion), then admitted history
+    rewrites (`rewritten`, naming `successor`), then earlier replaced
+    patchsets (`earlier-patchset`). A commit that several changes still own is
     refused, naming them. The view embeds the change's `arc-cost/1` document
     unchanged, adds the commit, its position ("2 of 3 commits") and its
-    sibling commits, and states that the change's figures are shared by
-    those commits and that none is per commit. Each role trailer on the
+    sibling commits (the change's own commits), and states that the change's
+    figures are shared by those commits and that none is per commit. Each role
+    trailer on the
     commit lists the sessions recorded for that role. `Implemented-by` lists
     the sessions bound as implementer to the change's runs whose route
     model, effort and a prefix naming the executor's harness dropped, equals
@@ -6369,19 +6380,21 @@ RULES THAT CHANGE WHAT YOU DO
     session is unmatched, never zero. A commit no change records answers
     `no change records this commit`, shows no figure and succeeds. The lookup
     reads every change's state and follows the aggregate read rule: each
-    change whose state cannot be read is named with its error on stderr,
-    and the command still succeeds. Such a change might record the commit,
-    so a lookup that skipped one never answers that no-match: it answers
-    `no readable change records this commit` naming the unreadable changes,
-    with `lookup.status` `unresolved`. A match found beside one is still
-    shown, with `lookup.status` `may-not-be-unique` and a line saying so.
-    `lookup.unreadable` lists the changes either way, and a lookup that read
-    every change carries no `lookup`. `--json`
+    change whose state cannot be read or whose recorded commit history is
+    missing from this repository is named with its cause on stderr, and the
+    command still succeeds. Such a change might record the commit, so a lookup
+    that skipped one never answers a plain no-match: it names the unreadable
+    changes or changes with missing commit history, with `lookup.status`
+    `unresolved`. A match found beside one is still shown, with
+    `lookup.status` `may-not-be-unique` and a line saying so.
+    `lookup.unreadable` lists unreadable changes, `lookup.missing_history`
+    lists changes with missing commit history when any exist, and a lookup
+    that read every change and history carries no `lookup`. `--json`
     emits `arc-cost-commit/1`, wrapping the embedded `arc-cost/1`. A price
     never enters a commit message: a figure is incomplete while a session
     runs, and no session's spend has a per-commit split.
   - `arc cost note <change|commit> [--all]` writes that commit view as a Git
-    note on each commit of the change, under `refs/notes/arc-cost`, so
+    note on each own commit of the change, under `refs/notes/arc-cost`, so
     `git log --notes=arc-cost` shows cost beside history. A note is a cache
     of one read, never a source: the ledger and its retained facts stay the
     truth. It opens with the time it was read and the reader revision, keeps
@@ -6399,13 +6412,14 @@ RULES THAT CHANGE WHAT YOU DO
     keeps its note. Within a refresh, changes with identical session spans
     and events can share one measurement of an unchanged recording. Each
     change still checks its own retained evidence, liveness and prices.
-    A commit target or a noted commit is located as `cost
-    show --commit` locates it: a target no readable change records is
-    refused naming the unreadable changes, a noted one is left as it is with
-    them named, and a note written from a match found beside an unreadable
-    change carries the same `may not be unique` line. The notes ref is
-    local: arc never configures it for push, never adds it to a refspec and
-    never pushes it. The command records no ledger event.
+    A commit target or a noted commit is located as `cost show --commit`
+    locates it: a target whose change has missing commit history is refused, a
+    commit target no readable change with complete history records is refused
+    naming the gaps, a noted one is left as it is with them named, and a note
+    written from a match found beside an unreadable or missing-history change
+    carries the same `may not be unique` line. The notes ref is local: arc
+    never configures it for push, never adds it to a refspec and never pushes
+    it. The command records no ledger event.
   - `arc cost evidence <change|journal-file>... | --all` writes the evidence
     `cost show` divides its sessions by to standard output, as a
     `tapes-attribution-evidence/1` file (UTF-8 JSON Lines) that `tapes usage
@@ -6432,18 +6446,11 @@ RULES THAT CHANGE WHAT YOU DO
     unselected journal artifact carries its portable bare filename when
     available, never a local path, falling back to its dispatch identity
     otherwise); `commits`, the
-    commits the change made itself, in full, left out for a change that has
-    none and for an artifact; and `repository`, the `origin` remote URL
+    commits the change made itself by the shared own-commit rule (`arc guide
+    cost-commits`), in full, left out for a change that has none and for an
+    artifact; and `repository`, the `origin` remote URL
     without its user information, query or fragment, left out when there is
-    none or it names a place on this machine. A change's commits are those
-    `cost note` finds for it less the current-patchset commits of every change
-    below it in a stack, and always include its own integration commit. A
-    change is below another when it is open or integrated and its current
-    patchset head, different from the other's, lies in the other's patchset
-    range; a change closed without integration is below nothing, and changes
-    with one head exclude nothing from each other. For a change closed by a
-    landing, its current-patchset commits, head and range here are those of
-    its landed range. Where a dispatch records
+    none or it names a place on this machine. Where a dispatch records
     both the session that made it and the executor it bound, one `lineage`
     record per distinct pair is written at the earliest such dispatch, with
     the binding's handle as `label` and the work as `subject`; a native child
@@ -6465,7 +6472,9 @@ RULES THAT CHANGE WHAT YOU DO
     failure leaves DIR as it was. Standard error summarizes the sessions
     written, the records by kind, the commits that still appear under several
     labels, the sessions without a figure, the sessions the ledger does not
-    divide, the runs still open, and with `--output-dir` the files written.
+    divide, the runs still open, changes with missing commit history when any
+    exist (beside per-change warnings), and with `--output-dir` the files
+    written.
     Every session is measured as `cost show` measures it, and the command
     records no ledger event.
   - A bounded round records what it deliberately left, so the next round
