@@ -6816,7 +6816,7 @@ impl DischargeBar {
     }
 }
 
-pub(crate) use closed_cache_codec::CachedChangeState;
+pub(crate) use closed_cache_codec::{CachedChangeState, CachedClosureState};
 
 /// Lossless serialization codec for closed-change derived cache entries.
 ///
@@ -7535,8 +7535,8 @@ mod closed_cache_codec {
         }
     }
 
-    #[derive(Serialize, Deserialize)]
-    struct CachedClosureState {
+    #[derive(Clone, Serialize, Deserialize)]
+    pub(crate) struct CachedClosureState {
         origin_replica_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shape: Option<IntegrationShape>,
@@ -7570,7 +7570,7 @@ mod closed_cache_codec {
     }
 
     impl CachedClosureState {
-        fn from_ref(c: &ClosureState) -> Self {
+        pub(crate) fn from_ref(c: &ClosureState) -> Self {
             let ClosureState {
                 origin_replica_id,
                 shape,
@@ -7613,7 +7613,7 @@ mod closed_cache_codec {
             }
         }
 
-        fn into_value(self) -> ClosureState {
+        pub(crate) fn into_value(self) -> ClosureState {
             ClosureState {
                 origin_replica_id: self.origin_replica_id,
                 shape: self.shape,

@@ -149,6 +149,33 @@ struct StoreConfig {
     created_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// Every change's state in a ledger, either borrowed from the process-wide
+/// shared map or owned for an unshared read.
+pub(crate) enum AllStates {
+    Shared(Arc<BTreeMap<String, crate::state::ChangeState>>),
+    Owned(Vec<crate::state::ChangeState>),
+}
+
+impl AllStates {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &crate::state::ChangeState> {
+        let (shared, owned) = match self {
+            Self::Shared(map) => (Some(map.values()), None),
+            Self::Owned(vec) => (None, Some(vec.iter())),
+        };
+        shared
+            .into_iter()
+            .flatten()
+            .chain(owned.into_iter().flatten())
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<crate::state::ChangeState> {
+        match self {
+            Self::Shared(map) => map.values().cloned().collect(),
+            Self::Owned(vec) => vec,
+        }
+    }
+}
+
 /// The machine-local operational store: one directory of append-only
 /// event files per change, shared by every worktree of the repository.
 pub struct Store {
@@ -3236,6 +3263,58 @@ impl Store {
             }
         }
         Ok((states, warnings))
+    }
+
+    /// Every change's state in the ledger, failing on the first unreadable
+    /// change. Reuses the process's shared map when already loaded with no
+    /// unreadable changes; otherwise reduces changes in parallel.
+    pub(crate) fn all_states_shared(&self) -> Result<AllStates> {
+        if self.shares_reads() {
+            self.refresh_stale_states()?;
+            if let Some((states, warnings)) = shared::with(&self.root, |memo| memo.states.clone()) {
+                if warnings.is_empty() {
+                    crate::perf::cache("states", true);
+                    return Ok(AllStates::Shared(states));
+                }
+            }
+        }
+        let read = self.read()?;
+        read.rewrites()?;
+        let change_ids = read.change_ids()?;
+        let read_states = read.states_held_once(&change_ids);
+        if self.shares_reads() {
+            let mut map = BTreeMap::new();
+            for (change_id, state) in change_ids.into_iter().zip(read_states) {
+                let state = state.with_context(|| format!("cannot read change {change_id}"))?;
+                map.insert(change_id, state);
+            }
+            let shared_map = Arc::new(map);
+            let warnings = Arc::new(Vec::new());
+            shared::with(&self.root, |memo| {
+                memo.states = Some((Arc::clone(&shared_map), warnings));
+            });
+            crate::perf::cache("states", false);
+            Ok(AllStates::Shared(shared_map))
+        } else {
+            let mut changes = Vec::with_capacity(change_ids.len());
+            for (change_id, state) in change_ids.into_iter().zip(read_states) {
+                changes.push(state.with_context(|| format!("cannot read change {change_id}"))?);
+            }
+            Ok(AllStates::Owned(changes))
+        }
+    }
+
+    /// Whether the process already holds a clean (zero-warning) shared state
+    /// map for this store.
+    pub(crate) fn has_clean_shared_states(&self) -> bool {
+        if !self.shares_reads() {
+            return false;
+        }
+        shared::with(&self.root, |memo| {
+            memo.states
+                .as_ref()
+                .is_some_and(|(_, warnings)| warnings.is_empty())
+        })
     }
 
     /// Every active rewrite this repository admits, flattened into one

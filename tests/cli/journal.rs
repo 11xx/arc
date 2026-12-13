@@ -20833,3 +20833,190 @@ fn ob0_polish_integrated_linked_item_excluded_from_waited_by_and_release() {
     assert!(answer_out.contains("ship-series:i2"), "{answer_out}");
     assert!(!answer_out.contains("ship-series:i1"), "{answer_out}");
 }
+
+/// Claim: `journal open --json` and `journal catchup --json` populate a
+/// validated local derived cache under `.git/arc/cache/journal-projection-v1.json`,
+/// return byte-identical JSON (modulo wall-clock age ticks) across cold and
+/// warm runs, isolate `ARC_JOURNAL_DIR` overrides by canonical directory,
+/// invalidate immediately on artifact edits (including same-tick same-length
+/// edits), new artifacts, and new journal events (evidence, consumption,
+/// disposition), and fall back silently on corrupt, symlinked, or read-only
+/// caches.
+#[test]
+fn journal_projection_cache_is_byte_identical_invalidates_immediately_and_falls_back_cleanly() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn strip_ages(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.remove("age_seconds");
+                map.remove("untouched_seconds");
+                for child in map.values_mut() {
+                    strip_ages(child);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    strip_ages(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let repo = Repo::new();
+    // Initialize the repository ledger store so `.git/arc/cache/` is active.
+    repo.arc(&repo.root).args(["list"]).assert().success();
+    let todo = filed_artifact(&repo, "todo", "alpha", "# Alpha Title AAAA\n\nWork.\n");
+    let _later = filed_artifact(&repo, "later", "beta", "# Beta Later\n\nLater.\n");
+    let _mem = filed_artifact(&repo, "memory", "gamma", "# Gamma Memory\n\nFact.\n");
+    let jdir = journal_dir(&repo);
+    let cache_dir = repo.root.join(".git/arc/cache");
+    let cache_file = cache_dir.join("journal-projection-v1.json");
+    let _ = fs::remove_file(&cache_file);
+
+    // Cold vs warm `journal open --json` and `journal catchup --json` match byte-for-byte.
+    let cold_open = stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert!(cache_file.is_file(), "expected projection cache file");
+    let warm_open = stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    let mut cold_open_json: serde_json::Value = serde_json::from_str(&cold_open).unwrap();
+    let mut warm_open_json: serde_json::Value = serde_json::from_str(&warm_open).unwrap();
+    strip_ages(&mut cold_open_json);
+    strip_ages(&mut warm_open_json);
+    assert_eq!(
+        serde_json::to_string_pretty(&cold_open_json).unwrap(),
+        serde_json::to_string_pretty(&warm_open_json).unwrap()
+    );
+
+    let _ = fs::remove_file(&cache_file);
+    let cold_catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let warm_catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let mut cold_catchup_json: serde_json::Value = serde_json::from_str(&cold_catchup).unwrap();
+    let mut warm_catchup_json: serde_json::Value = serde_json::from_str(&warm_catchup).unwrap();
+    strip_ages(&mut cold_catchup_json);
+    strip_ages(&mut warm_catchup_json);
+    assert_eq!(
+        serde_json::to_string_pretty(&cold_catchup_json).unwrap(),
+        serde_json::to_string_pretty(&warm_catchup_json).unwrap()
+    );
+
+    // `ARC_JOURNAL_DIR` override never collides with the default project journal.
+    let alt_journal = repo.home.join("alt-journal");
+    fs::create_dir_all(&alt_journal).unwrap();
+    let alt_open = json_stdout(
+        repo.arc(&repo.root)
+            .env("ARC_JOURNAL_DIR", &alt_journal)
+            .args(["journal", "open", "--json"]),
+    );
+    assert!(
+        alt_open["open"].as_array().unwrap().is_empty(),
+        "{alt_open}"
+    );
+    let main_open = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert_eq!(
+        main_open["open"].as_array().unwrap().len(),
+        1,
+        "{main_open}"
+    );
+
+    // Same-tick racy in-place edit with identical byte length invalidates immediately.
+    let todo_path = jdir.join(&todo);
+    let orig_body = fs::read_to_string(&todo_path).unwrap();
+    assert!(orig_body.contains("# Alpha Title AAAA"), "{orig_body}");
+    let edited_body = orig_body.replacen("# Alpha Title AAAA", "# Alpha Title BBBB", 1);
+    assert_eq!(orig_body.len(), edited_body.len());
+    fs::write(&todo_path, &edited_body).unwrap();
+    let after_edit = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert_eq!(after_edit["open"][0]["heading"], "# Alpha Title BBBB");
+
+    // New artifact invalidates immediately.
+    let todo2 = filed_artifact(&repo, "todo", "delta", "# Delta New\n\nBody.\n");
+    let after_new = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert_eq!(
+        after_new["open"].as_array().unwrap().len(),
+        2,
+        "{after_new}"
+    );
+
+    // New journal event (evidence) invalidates `journal catchup` tail immediately.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "evidence",
+            &todo2,
+            "--title",
+            "Fresh evidence",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Observed.\n")
+        .assert()
+        .success();
+    let after_ev = json_stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let tail = after_ev["journal_tail"].as_array().unwrap();
+    assert!(
+        tail.iter()
+            .any(|line| line.as_str().unwrap_or("").contains("Fresh evidence")),
+        "{after_ev}"
+    );
+
+    // Consumption / disposition invalidates `journal open` immediately.
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &todo2, "--outcome", "done"])
+        .assert()
+        .success();
+    let after_consume = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    assert_eq!(
+        after_consume["open"].as_array().unwrap().len(),
+        1,
+        "{after_consume}"
+    );
+    assert_eq!(after_consume["open"][0]["file"], todo);
+
+    // Corrupt cache falls back silently with identical output.
+    let baseline_after_consume = stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
+    fs::write(&cache_file, b"corrupt-json!!!").unwrap();
+    let corrupt_out = repo
+        .arc(&repo.root)
+        .args(["journal", "open", "--json"])
+        .output()
+        .unwrap();
+    assert!(corrupt_out.status.success());
+    assert!(corrupt_out.stderr.is_empty(), "{corrupt_out:?}");
+    let mut c1: serde_json::Value = serde_json::from_str(&baseline_after_consume).unwrap();
+    let mut c2: serde_json::Value = serde_json::from_slice(&corrupt_out.stdout).unwrap();
+    strip_ages(&mut c1);
+    strip_ages(&mut c2);
+    assert_eq!(c1, c2);
+
+    // Symlinked cache file is refused cleanly via O_NOFOLLOW without error or stderr noise.
+    let outside = repo.home.join("outside-cache.json");
+    fs::write(&outside, b"{}").unwrap();
+    let _ = fs::remove_file(&cache_file);
+    symlink(&outside, &cache_file).unwrap();
+    let sym_out = repo
+        .arc(&repo.root)
+        .args(["journal", "open", "--json"])
+        .output()
+        .unwrap();
+    assert!(sym_out.status.success());
+    assert!(sym_out.stderr.is_empty(), "{sym_out:?}");
+    let mut s2: serde_json::Value = serde_json::from_slice(&sym_out.stdout).unwrap();
+    strip_ages(&mut s2);
+    assert_eq!(c1, s2);
+    fs::remove_file(&cache_file).unwrap();
+
+    // Read-only (0o555) cache directory falls back silently without error or stderr noise.
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_out = repo
+        .arc(&repo.root)
+        .args(["journal", "open", "--json"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(ro_out.status.success());
+    assert!(ro_out.stderr.is_empty(), "{ro_out:?}");
+    let mut r2: serde_json::Value = serde_json::from_slice(&ro_out.stdout).unwrap();
+    strip_ages(&mut r2);
+    assert_eq!(c1, r2);
+}

@@ -13,7 +13,7 @@ use super::{
 use crate::commands::Ctx;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -179,9 +179,14 @@ struct LastBlock {
 /// Every pin in the journal at `dir`, most recently active first.
 pub(crate) fn pin_rows(dir: &Path) -> Result<Vec<PinRow>> {
     let events = read_events(dir)?;
-    let mut rows: Vec<PinRow> = pins(&events)
+    pin_rows_from(dir, &events)
+}
+
+/// Every pin in `dir`, projected from an already-read event slice.
+pub(super) fn pin_rows_from(dir: &Path, events: &[JournalEvent]) -> Result<Vec<PinRow>> {
+    let mut rows: Vec<PinRow> = pins(events)
         .into_iter()
-        .filter_map(|(file, pin)| pin_row(dir, &events, file, pin))
+        .filter_map(|(file, pin)| pin_row(dir, events, file, pin))
         .collect();
     rows.sort_by(|left, right| {
         right
@@ -190,6 +195,112 @@ pub(crate) fn pin_rows(dir: &Path) -> Result<Vec<PinRow>> {
             .then_with(|| right.file.cmp(&left.file))
     });
     Ok(rows)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct CachedPinRow {
+    file: String,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    pinned_at: String,
+    pinned_by_actor: Option<String>,
+    pinned_by_harness: Option<String>,
+    pinned_by_session: Option<String>,
+    pinned_by_model: Option<String>,
+    storage: String,
+    consumed: bool,
+    blocks: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_block_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_block_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_block_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_block_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_at: Option<DateTime<Utc>>,
+}
+
+impl CachedPinRow {
+    pub(super) fn from_row(row: &PinRow) -> Self {
+        Self {
+            file: row.file.clone(),
+            kind: row.kind.clone(),
+            title: row.title.clone(),
+            reason: row.reason.clone(),
+            pinned_at: row.pinned_at.clone(),
+            pinned_by_actor: row.pinned_by.actor.clone(),
+            pinned_by_harness: row.pinned_by.harness.clone(),
+            pinned_by_session: row.pinned_by.session.clone(),
+            pinned_by_model: row.pinned_by.model.clone(),
+            storage: row.storage.to_string(),
+            consumed: row.consumed,
+            blocks: row.blocks,
+            last_block_kind: row.last_block.as_ref().map(|b| b.kind.to_string()),
+            last_block_id: row.last_block.as_ref().map(|b| b.id.clone()),
+            last_block_title: row.last_block.as_ref().and_then(|b| b.title.clone()),
+            last_block_at: row.last_block.as_ref().map(|b| b.at.clone()),
+            published: row.published.clone(),
+            active_at: row.active_at,
+        }
+    }
+
+    pub(super) fn into_row(self) -> Option<PinRow> {
+        let storage = match self.storage.as_str() {
+            "hot" => "hot",
+            "archived" => "archived",
+            "relocated" => "relocated",
+            "missing" => "missing",
+            _ => return None,
+        };
+        let last_block = match (self.last_block_kind, self.last_block_id, self.last_block_at) {
+            (Some(kind), Some(id), Some(at)) => {
+                let kind: &'static str = match kind.as_str() {
+                    "Position" => "Position",
+                    "Evidence" => "Evidence",
+                    "Question" => "Question",
+                    "Answer" => "Answer",
+                    "Correction" => "Correction",
+                    "Retraction" => "Retraction",
+                    "Work checkpoint" => "Work checkpoint",
+                    _ => return None,
+                };
+                Some(LastBlock {
+                    kind,
+                    id,
+                    title: self.last_block_title,
+                    at,
+                })
+            }
+            (None, None, None) => None,
+            _ => return None,
+        };
+        Some(PinRow {
+            file: self.file,
+            kind: self.kind,
+            title: self.title,
+            reason: self.reason,
+            pinned_at: self.pinned_at,
+            pinned_by: RecordedIdentity {
+                actor: self.pinned_by_actor,
+                harness: self.pinned_by_harness,
+                session: self.pinned_by_session,
+                model: self.pinned_by_model,
+            },
+            storage,
+            consumed: self.consumed,
+            blocks: self.blocks,
+            last_block,
+            published: self.published,
+            active_at: self.active_at,
+        })
+    }
 }
 
 fn pin_row(dir: &Path, events: &[JournalEvent], file: &str, pin: &JournalEvent) -> Option<PinRow> {

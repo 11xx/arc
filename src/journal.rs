@@ -42,6 +42,7 @@ pub(crate) mod milestone;
 mod page;
 mod pins;
 mod private_text;
+mod projection_cache;
 mod reattribute;
 mod reconcile;
 pub(crate) use reconcile::recurrence;
@@ -8179,11 +8180,11 @@ fn source_attach(ctx: &Ctx, filename: &str, source: &str, item_key: Option<&str>
 }
 
 /// One source behind one artifact: a recorded session or an intake item.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ArtifactSource {
     #[serde(flatten)]
     source: SourceRef,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     item_key: Option<String>,
 }
 
@@ -8458,11 +8459,20 @@ pub(crate) fn filed_report(
     session: Option<&str>,
     stale_days: u64,
 ) -> Result<FiledReport> {
+    filed_report_with_states(ctx, session, stale_days, None)
+}
+
+pub(crate) fn filed_report_with_states(
+    ctx: &Ctx,
+    session: Option<&str>,
+    stale_days: u64,
+    shared_states: Option<(&Path, &std::sync::Arc<BTreeMap<String, ChangeState>>)>,
+) -> Result<FiledReport> {
     let dir = resolve_dir(&ctx.cwd)?;
     let project = recorded_anchor(&dir)?
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.cwd.clone());
-    filed_report_in(&dir, &project, session, stale_days)
+    filed_report_in_with_states(&dir, &project, session, stale_days, shared_states)
 }
 
 fn filed_store(dir: &Path, project: &Path) -> Result<Option<Store>> {
@@ -8551,12 +8561,29 @@ pub(crate) fn filed_report_in(
     session: Option<&str>,
     stale_days: u64,
 ) -> Result<FiledReport> {
+    filed_report_in_with_states(dir, project, session, stale_days, None)
+}
+
+fn filed_report_in_with_states(
+    dir: &Path,
+    project: &Path,
+    session: Option<&str>,
+    stale_days: u64,
+    shared_states: Option<(&Path, &std::sync::Arc<BTreeMap<String, ChangeState>>)>,
+) -> Result<FiledReport> {
     let events = read_events(dir)?;
     let index = FileIndex::new(&events);
     let pinned = pins::pinned_files(&events);
     let changes = filed_store(dir, project)
         .with_context(|| format!("cannot discover filing ledger for {}", project.display()))?
-        .map(|store| store.readable_states_shared())
+        .map(|store| {
+            if let Some((shared_root, states)) = shared_states {
+                if canonical_dir(&store.root) == canonical_dir(shared_root) {
+                    return Ok(std::sync::Arc::clone(states));
+                }
+            }
+            store.readable_states_shared()
+        })
         .transpose()?
         .unwrap_or_default();
     let now = Utc::now();
@@ -10511,7 +10538,7 @@ fn ensure_capability(
 /// Distinct from whether it is answered, because the work each implies is
 /// different: an unasked question needs a prompt, a delivered one needs
 /// patience.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum DeliveryState {
     /// Posed before the journal recorded deliveries at all, so its silence is
@@ -10541,18 +10568,18 @@ impl DeliveryState {
 /// Deliveries accumulate rather than replace: a question asked twice with no
 /// answer is a different fact from one asked once, and erasing the earlier
 /// attempt would hide the more urgent of the two.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct QuestionDelivery {
     to: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     handle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) actor: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     harness: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     session_link: Option<String>,
     ts: String,
 }
@@ -10958,7 +10985,7 @@ fn retract(ctx: &Ctx, filename: &str, target: &str, body_file: &str) -> Result<i
     Ok(0)
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct OpenQuestion {
     pub(crate) file: String,
     pub(crate) topic: String,
@@ -10968,19 +10995,19 @@ pub(crate) struct OpenQuestion {
     /// `anyone`, or `delegate:<name>`. An agent reading this view knows
     /// whether it may answer or must prompt; a delegate knows the question
     /// is waiting on it specifically.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) settle_by: Option<String>,
     /// The prose the question was posed with, so a prompt can show what is
     /// being asked without the caller opening the artifact.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) heading: Option<String>,
     /// Who ran the command that posed it, when somebody declared an actor.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) actor: Option<String>,
     /// The subject it was posed for, when the invocation represented one. A
     /// delegate reading this queue tells a question a lead posed for it from
     /// one the lead posed as itself.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) on_behalf_of: Option<String>,
     pub(crate) asked_at: String,
     /// Whether anybody was asked, which is a different fact from whether the
@@ -10999,7 +11026,7 @@ pub(crate) struct OpenQuestion {
     pub(crate) options: Vec<QuestionOption>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct QuestionOption {
     option: String,
     positions: usize,
@@ -12052,12 +12079,6 @@ fn scaffolds(ctx: &Ctx, show: Option<&str>, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// Every unanswered question in one journal, newest first.
-fn open_questions(dir: &Path) -> Result<Vec<OpenQuestion>> {
-    let events = read_events(dir)?;
-    questions_from(dir, &events, false)
-}
-
 /// Every `(discussion_file, question_id)` pair whose settlement currently
 /// stands in `events` (i.e., an `answer` event exists and has not been
 /// retracted).
@@ -12252,6 +12273,42 @@ fn questions_from(
     let amendments = |file: &str| by_file.get(file).unwrap_or(&unamended);
     let answered = answered_questions_in(events);
     let marker = capability(events, QUESTION_DELIVERY_CAPABILITY);
+
+    let mut positions_by_question: HashMap<(&str, &str), Vec<&JournalEvent>> = HashMap::new();
+    let mut deliveries_by_question: HashMap<(&str, &str), Vec<QuestionDelivery>> = HashMap::new();
+    for event in events {
+        if !event.known() {
+            continue;
+        }
+        let (Some(file), Some(question)) = (event.file.as_deref(), event.question_id.as_deref())
+        else {
+            continue;
+        };
+        match event.event.as_str() {
+            "position" => {
+                positions_by_question
+                    .entry((file, question))
+                    .or_default()
+                    .push(event);
+            }
+            "question-delivered" => {
+                deliveries_by_question
+                    .entry((file, question))
+                    .or_default()
+                    .push(QuestionDelivery {
+                        to: event.delivered_to.clone().unwrap_or_default(),
+                        handle: event.handle.clone(),
+                        actor: event.actor.clone(),
+                        harness: event.harness().map(str::to_string),
+                        session: event.session().map(str::to_string),
+                        session_link: event.session_link.clone(),
+                        ts: event.ts.clone(),
+                    });
+            }
+            _ => {}
+        }
+    }
+
     let mut open = Vec::new();
     for (posed_at, event) in events
         .iter()
@@ -12265,26 +12322,29 @@ fn questions_from(
         if !include_answered && answered.contains(&(file, question)) {
             continue;
         }
+        let file_amendments = amendments(file);
+        let q_positions = positions_by_question
+            .get(&(file, question))
+            .map_or(&[][..], Vec::as_slice);
         // The same `known()` gate the answered set and the question scan use.
         // This is the number an agent shows a person to say whether a branch
         // was argued, so a malformed event must not inflate it.
         let argued = |option: &str| {
-            events
+            q_positions
                 .iter()
                 .filter(|event| {
-                    event.event == "position"
-                        && event.file.as_deref() == Some(file)
-                        && event.question_id.as_deref() == Some(question)
-                        && event.known()
-                        && !amendments(file).position_retracted(event)
-                        && amendments(file).position_branch(event).as_deref() == Some(option)
+                    !file_amendments.position_retracted(event)
+                        && file_amendments.position_branch(event).as_deref() == Some(option)
                 })
                 .count()
         };
         // Every question here is unanswered by construction, so the answered
         // state cannot arise: this queue reports what is still waiting, and
         // delivery says whether it is waiting on a prompt or on a reply.
-        let deliveries = question_deliveries(events, file, question);
+        let deliveries = deliveries_by_question
+            .get(&(file, question))
+            .cloned()
+            .unwrap_or_default();
         open.push(OpenQuestion {
             delivery: delivery_state(
                 marker.as_ref(),
@@ -12320,7 +12380,7 @@ fn questions_from(
 }
 
 /// Where the artifact a question sits on stands in its lifecycle.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum QuestionDisposition {
     /// The artifact is still in the hot queue.
@@ -12336,45 +12396,11 @@ pub(crate) enum QuestionDisposition {
 
 /// One unanswered question projected for a cross-project view, with the
 /// disposition of the artifact it sits on.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct WorkspaceQuestion {
     #[serde(flatten)]
     pub(crate) question: OpenQuestion,
     pub(crate) disposition: QuestionDisposition,
-}
-
-/// The read-only question projection over one explicit journal directory,
-/// shared by `journal questions` and the workspace backlog. The existing
-/// reducer is the only reading: no Markdown reinterpretation, no recount.
-/// All unanswered questions are returned whatever became of their artifact;
-/// the disposition is what lets a caller count only the ones worth acting on.
-fn questions_with_disposition_from(
-    dir: &Path,
-    events: &[JournalEvent],
-) -> Result<Vec<WorkspaceQuestion>> {
-    let questions = questions_from(dir, events, false)?;
-    Ok(questions
-        .into_iter()
-        .map(|question| {
-            let file = &question.file;
-            let disposition = if is_consumed(events, file) {
-                QuestionDisposition::Consumed
-            } else if dir.join(file).is_file() {
-                QuestionDisposition::Open
-            } else {
-                let archived = archive_dir(dir).join(file);
-                if archived.is_file() {
-                    QuestionDisposition::Archived
-                } else {
-                    QuestionDisposition::Missing
-                }
-            };
-            WorkspaceQuestion {
-                question,
-                disposition,
-            }
-        })
-        .collect())
 }
 
 /// Which side of the offered menu an answer came from.
@@ -14966,23 +14992,23 @@ const ARTIFACT_CLAIM_CAPABILITY: &str = "artifact-claims";
 const DEFAULT_ARTIFACT_CLAIM_TTL: u64 = 2 * 60 * 60;
 
 /// One checkpoint recorded against a claim.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ArtifactCheckpoint {
     pub(crate) checkpoint_id: String,
     pub(crate) ts: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) next: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) gate: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) blocker: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) supersedes_checkpoint: Option<String>,
     /// Every checkpoint this one corrects when a takeover names more than
     /// one; the first target is repeated in `supersedes_checkpoint` for
     /// readers that predate this field. Empty on a checkpoint that names one
     /// or none, so its projection is unchanged.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) supersedes_checkpoints: Vec<String>,
     pub(crate) digest: String,
 }
@@ -14993,14 +15019,14 @@ pub(crate) struct ArtifactCheckpoint {
 /// releases says why; an artifact consumed, transitioned, or taken up by a
 /// change ends every claim on it without anybody declaring an outcome, and
 /// inventing one would credit the dead owner with a decision they never made.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ClaimClosure {
     /// The closure the owner declared, when the owner ended it.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) outcome: Option<String>,
     /// The lifecycle event that ended it, when something other than the owner
     /// did.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ended_by: Option<String>,
     pub(crate) ts: String,
 }
@@ -16079,7 +16105,7 @@ pub fn checkpoint(
 /// so two harnesses can present the same one; the harness is therefore part of
 /// the identity rather than a label beside it. Activity, renewal, closure,
 /// takeover, and the one-lane-per-owner rule all key on the pair.
-#[derive(Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct LaneOwner {
     #[serde(rename = "owner_harness")]
     pub(crate) harness: String,
@@ -16129,7 +16155,7 @@ pub(crate) fn live_lanes_in(events: &[JournalEvent], now: DateTime<Utc>) -> Vec<
         .collect()
 }
 
-pub(crate) fn lanes_from_journal(events: &[JournalEvent], now: DateTime<Utc>) -> Vec<LaneEntry> {
+fn active_lanes_from_journal(events: &[JournalEvent]) -> Vec<projection_cache::CachedActiveLane> {
     struct ActiveLane {
         opening: usize,
         topic: String,
@@ -16229,40 +16255,30 @@ pub(crate) fn lanes_from_journal(events: &[JournalEvent], now: DateTime<Utc>) ->
         }
     }
 
-    let mut lanes: Vec<_> = active
+    active
         .into_values()
         .map(|lane| {
             let activity = last_activity
                 .get(&lane.owner)
                 .copied()
                 .unwrap_or(lane.opened_time);
-            let elapsed = now.signed_duration_since(activity).num_seconds().max(0) as u64;
-            LaneEntry {
+            projection_cache::CachedActiveLane {
                 opening: lane.opening,
                 topic: lane.topic,
                 owner: lane.owner,
-                state: if elapsed < lane.ttl_seconds {
-                    "live".to_string()
-                } else {
-                    "stale".to_string()
-                },
-                opened_at: lane.opened_time.to_rfc3339_opts(SecondsFormat::Secs, true),
-                last_activity: activity.to_rfc3339_opts(SecondsFormat::Secs, true),
+                opened_time: lane.opened_time,
+                last_activity_time: activity,
                 ttl_seconds: lane.ttl_seconds,
                 scope: lane.scope,
                 item: lane.item,
                 status: lane.status,
-                opened_time: lane.opened_time,
-                last_activity_time: activity,
             }
         })
-        .collect();
-    lanes.sort_by(|a, b| {
-        (a.state == "stale")
-            .cmp(&(b.state == "stale"))
-            .then_with(|| b.opened_time.cmp(&a.opened_time))
-    });
-    lanes
+        .collect()
+}
+
+pub(crate) fn lanes_from_journal(events: &[JournalEvent], now: DateTime<Utc>) -> Vec<LaneEntry> {
+    projection_cache::CachedActiveLane::materialize(&active_lanes_from_journal(events), now)
 }
 
 /// Seconds between an artifact's creation stamp (`%Y%m%dT%H%M%SZ`, the leading
@@ -16704,23 +16720,23 @@ pub(crate) struct ArtifactEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) route: Option<String>,
     #[serde(flatten)]
-    facts: InventoryFacts,
+    pub(super) facts: InventoryFacts,
 }
 
 #[derive(Clone, Default, Serialize)]
-struct InventoryFacts {
+pub(crate) struct InventoryFacts {
     #[serde(skip)]
-    observed_at: Option<DateTime<Utc>>,
+    pub(crate) observed_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tier: Option<&'static str>,
+    pub(crate) tier: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    ledger: Option<InventoryLedger>,
+    pub(crate) ledger: Option<InventoryLedger>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    checkpoint_tips: Vec<serde_json::Value>,
+    pub(crate) checkpoint_tips: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    blockers: Vec<serde_json::Value>,
+    pub(crate) blockers: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    question_history: Vec<serde_json::Value>,
+    pub(crate) question_history: Vec<serde_json::Value>,
 }
 
 /// A patchset that recorded an artifact among the links that framed it.
@@ -16839,8 +16855,8 @@ impl Serialize for VerificationStamp {
 
 #[derive(Clone, Serialize)]
 pub(crate) struct ChangeRef {
-    id: String,
-    status: String,
+    pub(super) id: String,
+    pub(super) status: String,
 }
 
 #[derive(Serialize)]
@@ -17046,11 +17062,22 @@ fn amended_heading(events: &[JournalEvent], dir: &Path, filename: &str) -> Optio
         .or_else(|| first_heading(&dir.join(filename)))
 }
 
-fn first_heading(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+fn first_heading_in_text(text: &str) -> Option<String> {
     text.lines()
         .find(|l| l.trim_start().starts_with('#'))
         .map(|l| l.trim().to_string())
+}
+
+fn first_heading(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    first_heading_in_text(&text)
+}
+
+fn amended_heading_from_body(amendments: &Amendments, body: &str) -> Option<String> {
+    amendments
+        .title()
+        .map(|title| format!("# {title}"))
+        .or_else(|| first_heading_in_text(body))
 }
 
 fn artifact_resolution(
@@ -17110,6 +17137,11 @@ fn sorted_artifact_names(dir: &Path) -> Result<Vec<String>> {
 
 fn live_memories(dir: &Path) -> Result<Vec<ArtifactEntry>> {
     let journal = read_events(dir)?;
+    live_memories_from(dir, &journal)
+}
+
+fn live_memories_from(dir: &Path, journal: &[JournalEvent]) -> Result<Vec<ArtifactEntry>> {
+    let index = FileIndex::new(journal);
     let mut names = Vec::new();
     if dir.is_dir() {
         for entry in
@@ -17117,7 +17149,7 @@ fn live_memories(dir: &Path) -> Result<Vec<ArtifactEntry>> {
         {
             let name = entry?.file_name().to_string_lossy().to_string();
             if parse_artifact_name(&name).is_some_and(|(_, _, kind)| kind == "memory")
-                && !is_consumed(&journal, &name)
+                && !is_consumed(index.of(&name), &name)
             {
                 names.push(name);
             }
@@ -17129,12 +17161,13 @@ fn live_memories(dir: &Path) -> Result<Vec<ArtifactEntry>> {
         .into_iter()
         .filter_map(|name| {
             let (timestamp, topic, _) = parse_artifact_name(&name)?;
-            let (resolution, resolution_basis) = artifact_resolution(&journal, &name);
-            let (last_position_at, has_archived_positions) = position_metadata(&journal, &name);
+            let related = index.of(&name);
+            let (resolution, resolution_basis) = artifact_resolution(related, &name);
+            let (last_position_at, has_archived_positions) = position_metadata(related, &name);
             Some(ArtifactEntry {
                 filed_at: filed_at_of(&timestamp),
                 timestamp_status: TimestampStatus::classify(&timestamp).as_str(),
-                heading: amended_heading(&journal, dir, &name),
+                heading: amended_heading(related, dir, &name),
                 file: name,
                 timestamp,
                 topic,
@@ -17378,41 +17411,59 @@ fn catchup(ctx: &Ctx, limit: usize, json: bool, archived: bool) -> Result<i32> {
     } else {
         hot_dir.clone()
     };
-    let journal = read_events(&hot_dir)?;
     let now = Utc::now();
-    let report = project_inventory_bounded(
-        ctx,
-        &hot_dir,
-        project,
-        None,
-        archived,
-        None,
-        true,
-        Some(limit),
-    )?;
-    let files = report.items;
-    let claims: Vec<_> = files
-        .iter()
-        .flat_map(|f| f.claims.iter().cloned())
-        .collect();
 
-    let journal_tail = journal_tail(&hot_dir, limit)?;
-    let lanes = lanes_from_journal(&journal, now);
-    let memories = if archived {
-        Vec::new()
-    } else {
-        live_memories(&hot_dir)?
-    };
-    let pins = if archived {
-        Vec::new()
-    } else {
-        pins::pin_rows(&hot_dir)?
-    };
-    let workbenches = if archived {
-        Vec::new()
-    } else {
-        workbench::open_rows_in(&hot_dir, &journal)
-    };
+    let (files, claims, journal_tail, lanes, memories, pins, workbenches) =
+        if let Some(cached_view) =
+            try_catchup_from_cache(ctx, &hot_dir, project, limit, archived, now)
+        {
+            cached_view
+        } else {
+            let report = project_inventory_bounded_with_states(
+                ctx,
+                &hot_dir,
+                project,
+                None,
+                archived,
+                None,
+                true,
+                Some(limit),
+                None,
+                archived,
+            )?;
+            let journal = report.events;
+            let files = report.items;
+            let claims: Vec<_> = files
+                .iter()
+                .flat_map(|f| f.claims.iter().cloned())
+                .collect();
+            let journal_tail = journal_tail_from(&journal, limit)?;
+            let lanes = lanes_from_journal(&journal, now);
+            let memories = if archived {
+                Vec::new()
+            } else {
+                live_memories_from(&hot_dir, &journal)?
+            };
+            let pins = if archived {
+                Vec::new()
+            } else {
+                pins::pin_rows_from(&hot_dir, &journal)?
+            };
+            let workbenches = if archived {
+                Vec::new()
+            } else {
+                workbench::open_rows_in(&hot_dir, &journal)
+            };
+            (
+                files,
+                claims,
+                journal_tail,
+                lanes,
+                memories,
+                pins,
+                workbenches,
+            )
+        };
 
     if json {
         let out = Catchup {
@@ -17861,14 +17912,210 @@ impl<'a> TierSelection<'a> {
     }
 }
 
+/// Already-loaded ledger states offered by an aggregate caller (`catchup`,
+/// `inbox`) so journal projection does not re-read closed changes.
+pub(crate) struct SharedStatesHint<'a> {
+    pub(crate) store_root: &'a Path,
+    pub(crate) states: &'a std::sync::Arc<BTreeMap<String, ChangeState>>,
+    pub(crate) all_readable: bool,
+}
+
+fn caller_owner(ctx: &Ctx) -> Option<LaneOwner> {
+    let (harness, session) = identity(ctx);
+    harness
+        .zip(session)
+        .map(|(harness, session)| LaneOwner { harness, session })
+}
+
+fn open_items_from_cached(
+    ctx: &Ctx,
+    dir: &Path,
+    project: &Path,
+    kind: Option<&str>,
+    workbenches: bool,
+    observed: DateTime<Utc>,
+    cached: &projection_cache::CachedJournalProjection,
+) -> OpenItems {
+    let caller = caller_owner(ctx);
+    let lanes = projection_cache::CachedActiveLane::materialize(&cached.active_lanes, observed);
+    let needs_head = cached
+        .hot_open_items
+        .iter()
+        .any(|item| kind.is_none_or(|wanted| wanted == item.kind) && item.verified_event.is_some());
+    let current_revision = if needs_head {
+        gitio::head_if_present(project).ok().flatten()
+    } else {
+        None
+    };
+    let rewrites = if needs_head {
+        Some(crate::rewrite::RewriteMap::from_cache(
+            cached.ledger.rewrites.clone(),
+        ))
+    } else {
+        None
+    };
+    let ledger = InventoryLedger {
+        state: "readable",
+        reason: None,
+    };
+    let mut result = OpenItems {
+        dir: dir.display().to_string(),
+        open: Vec::new(),
+        later: Vec::new(),
+        feature_requests: Vec::new(),
+        feedback: Vec::new(),
+        pending: Vec::new(),
+        questions: cached.questions_with_disposition.clone(),
+        workbenches: if workbenches {
+            workbench::open_rows_in(dir, &cached.workbench_events)
+        } else {
+            Vec::new()
+        },
+    };
+    for item in &cached.hot_open_items {
+        if let Some(wanted) = kind {
+            if item.kind != wanted {
+                continue;
+            }
+        }
+        let entry = item.materialize(
+            observed,
+            &lanes,
+            caller.as_ref(),
+            current_revision.as_deref(),
+            rewrites.as_ref(),
+            &cached.ledger,
+            &ledger,
+        );
+        if entry.availability == Some(Availability::PendingTransition) {
+            result.pending.push(entry);
+            continue;
+        }
+        match entry.kind.as_deref() {
+            Some(LATER_KIND) => result.later.push(entry),
+            Some(FEATURE_REQUEST_KIND) => result.feature_requests.push(entry),
+            Some(FEEDBACK_KIND) => result.feedback.push(entry),
+            _ => result.open.push(entry),
+        }
+    }
+    result
+}
+
+#[allow(clippy::type_complexity)]
+fn try_catchup_from_cache(
+    ctx: &Ctx,
+    hot_dir: &Path,
+    project: &Path,
+    limit: usize,
+    archived: bool,
+    now: DateTime<Utc>,
+) -> Option<(
+    Vec<ArtifactEntry>,
+    Vec<ArtifactClaim>,
+    Vec<String>,
+    Vec<LaneEntry>,
+    Vec<ArtifactEntry>,
+    Vec<pins::PinRow>,
+    Vec<workbench::WorkbenchRow>,
+)> {
+    if archived {
+        return None;
+    }
+    let root = Store::resolve_root(project).ok()?;
+    let store = Store::open_at_for(&root, project).ok()??;
+    let cached = projection_cache::read(&store, hot_dir)?;
+    let enough_items = limit <= cached.hot_recent_items.len() || cached.hot_recent_complete;
+    let enough_tail = limit <= cached.tail_lines.len() || cached.tail_complete;
+    if !enough_items || !enough_tail {
+        return None;
+    }
+    let pins: Vec<pins::PinRow> = cached
+        .pins
+        .into_iter()
+        .map(pins::CachedPinRow::into_row)
+        .collect::<Option<Vec<_>>>()?;
+    let caller = caller_owner(ctx);
+    let lanes = projection_cache::CachedActiveLane::materialize(&cached.active_lanes, now);
+    let selected = &cached.hot_recent_items[..limit.min(cached.hot_recent_items.len())];
+    let needs_head = selected.iter().any(|item| item.verified_event.is_some());
+    let current_revision = if needs_head {
+        gitio::head_if_present(project).ok().flatten()
+    } else {
+        None
+    };
+    let rewrites = if needs_head {
+        Some(crate::rewrite::RewriteMap::from_cache(
+            cached.ledger.rewrites.clone(),
+        ))
+    } else {
+        None
+    };
+    let ledger = InventoryLedger {
+        state: "readable",
+        reason: None,
+    };
+    let files: Vec<ArtifactEntry> = selected
+        .iter()
+        .map(|item| {
+            item.materialize(
+                now,
+                &lanes,
+                caller.as_ref(),
+                current_revision.as_deref(),
+                rewrites.as_ref(),
+                &cached.ledger,
+                &ledger,
+            )
+        })
+        .collect();
+    let claims: Vec<ArtifactClaim> = files
+        .iter()
+        .flat_map(|f| f.claims.iter().cloned())
+        .collect();
+    let tail_start = cached.tail_lines.len().saturating_sub(limit);
+    let journal_tail = cached.tail_lines[tail_start..].to_vec();
+    let memories = cached
+        .memories
+        .into_iter()
+        .map(projection_cache::CachedMemoryEntry::into_entry)
+        .collect();
+    let workbenches = workbench::open_rows_in(hot_dir, &cached.workbench_events);
+    Some((
+        files,
+        claims,
+        journal_tail,
+        lanes,
+        memories,
+        pins,
+        workbenches,
+    ))
+}
+
 /// The actionable journal queue, split into its four tiers. Shared by
 /// `journal open` and by every view that surfaces the backlog beside
 /// ledger state. `workbenches` adds the open workbenches, measured, from the
 /// same read of the events.
 pub(crate) fn collect_open(ctx: &Ctx, kind: Option<&str>, workbenches: bool) -> Result<OpenItems> {
+    collect_open_with_states(ctx, kind, workbenches, None)
+}
+
+pub(crate) fn collect_open_with_states(
+    ctx: &Ctx,
+    kind: Option<&str>,
+    workbenches: bool,
+    shared_states: Option<SharedStatesHint<'_>>,
+) -> Result<OpenItems> {
     let resolution = resolve(&ctx.cwd)?;
     let project = resolution.anchor.unwrap_or_else(|| ctx.cwd.clone());
-    collect_open_in(ctx, &resolution.directory, &project, kind, workbenches)
+    collect_open_in_with_states(
+        ctx,
+        &resolution.directory,
+        &project,
+        kind,
+        workbenches,
+        shared_states,
+        true,
+    )
 }
 
 /// The same queue for an explicitly named journal directory and project, so a
@@ -17880,7 +18127,52 @@ pub(crate) fn collect_open_in(
     kind: Option<&str>,
     workbenches: bool,
 ) -> Result<OpenItems> {
-    let report = project_inventory(ctx, dir, project, None, false, kind, false)?;
+    collect_open_in_with_states(ctx, dir, project, kind, workbenches, None, true)
+}
+
+fn collect_open_in_with_states(
+    ctx: &Ctx,
+    dir: &Path,
+    project: &Path,
+    kind: Option<&str>,
+    workbenches: bool,
+    shared_states: Option<SharedStatesHint<'_>>,
+    try_cache: bool,
+) -> Result<OpenItems> {
+    if let Some(kind) = kind {
+        if !is_actionable_kind(kind) {
+            bail!("--kind {kind} is not actionable; inventory accepts todo|handoff|plan|discussion|later|feature-request|feedback");
+        }
+    }
+    if try_cache {
+        if let Ok(root) = Store::resolve_root(project) {
+            if let Ok(Some(store)) = Store::open_at_for(&root, project) {
+                if let Some(cached) = projection_cache::read(&store, dir) {
+                    return Ok(open_items_from_cached(
+                        ctx,
+                        dir,
+                        project,
+                        kind,
+                        workbenches,
+                        Utc::now(),
+                        &cached,
+                    ));
+                }
+            }
+        }
+    }
+    let report = project_inventory_bounded_with_states(
+        ctx,
+        dir,
+        project,
+        None,
+        false,
+        kind,
+        false,
+        None,
+        shared_states,
+        false,
+    )?;
     let mut result = OpenItems {
         dir: dir.display().to_string(),
         open: Vec::new(),
@@ -17996,7 +18288,7 @@ struct JournalInventory {
 }
 
 #[derive(Clone, Serialize)]
-struct InventoryLedger {
+pub(crate) struct InventoryLedger {
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
@@ -18005,15 +18297,7 @@ struct InventoryLedger {
 /// Every change's state, through the read's own rewrites, so a process that
 /// shares reads reduces each change once across all its views.
 fn all_changes_in(store: &Store) -> Result<Vec<ChangeState>> {
-    let read = store.read()?;
-    let mut changes = Vec::new();
-    for id in read.change_ids()? {
-        changes.push(
-            read.state(&id)
-                .with_context(|| format!("cannot read change {id}"))?,
-        );
-    }
-    Ok(changes)
+    Ok(store.all_states_shared()?.into_vec())
 }
 
 /// The promotion state a plan's row carries: `Closed` once at least one
@@ -18108,49 +18392,6 @@ fn inventory_promotions<'a>(
     promotions
 }
 
-/// The changes other projects opened from `filename`, as this journal's
-/// `promoted` events record them. Each one's status is read from the
-/// promoting ledger at its recorded anchor; a ledger that cannot be read, or
-/// that is not the recorded repository, leaves the status `unknown`, which no
-/// promotion state treats as closed.
-fn foreign_promotions(
-    events: &[JournalEvent],
-    filename: &str,
-    ledgers: &mut ForeignLedgers,
-) -> Vec<InventoryPromotion> {
-    events
-        .iter()
-        .filter(|event| {
-            event.event == "promoted" && event.file.as_deref() == Some(filename) && event.known()
-        })
-        .filter_map(|event| event.promotion.as_ref())
-        .map(|promotion| {
-            let change = ledgers.change(promotion);
-            InventoryPromotion {
-                change_id: promotion.change_id.clone(),
-                status: match &change {
-                    Some(change) if change.is_closed() => "closed",
-                    Some(_) => "open",
-                    None => "unknown",
-                }
-                .to_string(),
-                basis: promotion.basis.clone(),
-                brief_event_id: promotion.brief_event_id.clone(),
-                brief_version: None,
-                slice: promotion.slice.clone(),
-                source_digest: None,
-                plan_source: None,
-                stage: change
-                    .as_ref()
-                    .map_or_else(|| "unknown".to_string(), stage_label),
-                closure: change.and_then(|change| change.closure),
-                repository_id: Some(promotion.repository_id.clone()),
-                anchor: promotion.anchor.clone(),
-            }
-        })
-        .collect()
-}
-
 /// Promoting ledgers read once per anchor for one observation, each judged by
 /// one privilege scope for the whole observation.
 #[derive(Default)]
@@ -18219,6 +18460,367 @@ fn project_inventory_bounded(
     all_artifacts: bool,
     max_items: Option<usize>,
 ) -> Result<JournalInventory> {
+    project_inventory_bounded_with_states(
+        ctx,
+        hot,
+        project,
+        file,
+        archived,
+        kind,
+        all_artifacts,
+        max_items,
+        None,
+        true,
+    )
+}
+
+fn pending_transition_in(dir: &Path, index: &FileIndex, file: &str) -> bool {
+    let related = index.of(file);
+    if relocation(related, file).is_some() {
+        return false;
+    }
+    related.iter().any(|event| {
+        event.event == "transition"
+            && event.file.as_deref() == Some(file)
+            && !event.creates_artifact_in(dir, |target| index.of(target))
+    })
+}
+
+fn artifact_availability_indexed(
+    consumed: bool,
+    claim_covered: bool,
+    claims: &[ArtifactClaim],
+    now: DateTime<Utc>,
+) -> (Availability, Option<ClaimHistory>) {
+    if consumed {
+        return (Availability::Terminal, None);
+    }
+    let open: Vec<&ArtifactClaim> = claims.iter().filter(|claim| claim.is_open()).collect();
+    if open
+        .iter()
+        .any(|claim| state::claim_timing_at(&claim.state, now).active)
+    {
+        return (Availability::Occupied, None);
+    }
+    if !open.is_empty() {
+        return (Availability::Reclaimable, None);
+    }
+    let history = if claims.is_empty() {
+        Some(match claim_covered {
+            true => ClaimHistory::NeverStarted,
+            false => ClaimHistory::Unknown,
+        })
+    } else {
+        None
+    };
+    (Availability::Available, history)
+}
+
+fn verified_event_for(
+    related: &[JournalEvent],
+    filename: &str,
+) -> Option<projection_cache::CachedVerifiedEvent> {
+    let event = related
+        .iter()
+        .rev()
+        .find(|event| event.event == "verified" && event.file.as_deref() == Some(filename))?;
+    Some(projection_cache::CachedVerifiedEvent {
+        revision: event.verified_revision.clone(),
+        scope: event.verified_scope.clone(),
+        timestamp: event.ts.clone(),
+        actor: event.actor.clone(),
+        on_behalf_of: event.on_behalf_of.clone(),
+        model: event.model.clone(),
+        harness: event.harness().map(str::to_string),
+        session: event.session().map(str::to_string),
+        session_link: event.session_link.clone(),
+    })
+}
+
+struct ProjectedRow {
+    entry: ArtifactEntry,
+    cached: projection_cache::CachedInventoryItem,
+    citations: Vec<PatchsetCitation>,
+}
+
+struct InventoryProjectionEnv<'a> {
+    hot: &'a Path,
+    selected_dir: &'a Path,
+    archived: bool,
+    index: &'a FileIndex,
+    claim_capability_pos: Option<usize>,
+    first_event_pos: &'a HashMap<&'a str, usize>,
+    observed: DateTime<Utc>,
+    lanes: &'a [LaneEntry],
+    caller: Option<&'a LaneOwner>,
+    current_revision: Option<&'a str>,
+    rewrites: Option<&'a crate::rewrite::RewriteMap>,
+    ledger: &'a InventoryLedger,
+    ledger_summary: Option<&'a projection_cache::CachedLedgerSummary>,
+    questions_by_file: &'a HashMap<&'a str, Vec<WorkspaceQuestion>>,
+    all_questions_by_file: &'a HashMap<&'a str, Vec<&'a OpenQuestion>>,
+}
+
+fn project_one_inventory_item(
+    env: &InventoryProjectionEnv<'_>,
+    name: &str,
+    body_cache: &mut HashMap<String, String>,
+    known_digests: &mut HashMap<String, String>,
+) -> Result<Option<ProjectedRow>> {
+    let related = env.index.of(name);
+    ensure_storage_settled(env.hot, related, name)?;
+    let Some((ts, topic, file_kind)) = parse_artifact_name(name) else {
+        return Ok(None);
+    };
+    let claims = artifact_claims(related, name);
+    let superseded = superseded_checkpoints(&claims);
+    let is_pending_transition = pending_transition_in(env.hot, env.index, name);
+    let consumed = is_consumed(related, name);
+    let claim_covered = env.claim_capability_pos.is_some_and(|cap| {
+        env.first_event_pos
+            .get(name)
+            .is_some_and(|&filed| cap < filed)
+    });
+    let (availability, claim_history) = if is_pending_transition {
+        (Availability::PendingTransition, None)
+    } else {
+        artifact_availability_indexed(consumed, claim_covered, &claims, env.observed)
+    };
+    let (resolution_value, resolution_basis) = artifact_resolution(related, name);
+    let (last_position_at, has_archived_positions) = position_metadata(related, name);
+    let questions = env.questions_by_file.get(name).cloned().unwrap_or_default();
+    // Reading the body is part of the observation: an unreadable file
+    // must not be presented as a successfully observed empty heading.
+    if !body_cache.contains_key(name) {
+        let text = std::fs::read_to_string(env.selected_dir.join(name))
+            .with_context(|| format!("cannot read artifact {name}"))?;
+        if !env.archived {
+            known_digests.insert(
+                format!("hot/{name}"),
+                projection_cache::sha256_hex(text.as_bytes()),
+            );
+        }
+        body_cache.insert(name.to_string(), text);
+    }
+    let body = body_cache.get(name).map(String::as_str).unwrap_or("");
+    let mut checkpoint_tips = Vec::new();
+    let mut blockers = Vec::new();
+    for claim in &claims {
+        for tip in claim.tip_checkpoints(&superseded) {
+            checkpoint_tips.push(serde_json::json!({"claim_id": claim.state.claim_id, "claim_open": claim.is_open(), "checkpoint": tip}));
+        }
+        if let Some(blocker) = &claim.blocker {
+            blockers.push(serde_json::json!({"claim_id": claim.state.claim_id, "claim_open": claim.is_open(), "reference": blocker, "typed": artifact_blocker_ref(blocker)}));
+        }
+        for checkpoint in &claim.checkpoints {
+            if let Some(blocker) = &checkpoint.blocker {
+                blockers.push(serde_json::json!({"claim_id": claim.state.claim_id, "claim_open": claim.is_open(), "checkpoint_id": checkpoint.checkpoint_id, "reference": blocker, "typed": artifact_blocker_ref(blocker)}));
+            }
+        }
+    }
+    let amendments = Amendments::collect(related, name);
+    let promotions = env
+        .ledger_summary
+        .map(|summary| summary.promotions_for(name));
+    let citations = env
+        .ledger_summary
+        .map(|summary| summary.citations_for(name))
+        .unwrap_or_default();
+    let promotion_state = promotion_state_of(&file_kind, promotions.as_deref());
+    let question_history = env
+        .all_questions_by_file
+        .get(name)
+        .into_iter()
+        .flat_map(|qs| qs.iter())
+        .map(|question| {
+            let answer = amendments.settlement(&question.question);
+            let state = if answer.is_none() {
+                "unanswered"
+            } else if amendments.answer_stands(&question.question) {
+                "answered"
+            } else {
+                "retracted"
+            };
+            serde_json::json!({"question": question, "state": state, "answer": answer.and_then(|settlement| amendments.answer_field(&question.question, "option", settlement.option.as_deref()))})
+        })
+        .collect();
+    let latest_position_ts = related
+        .iter()
+        .filter(|event| event.event == "position" && event.file.as_deref() == Some(name))
+        .filter_map(JournalEvent::timestamp)
+        .max();
+    let age_seconds = if file_kind == "discussion" {
+        latest_position_ts
+            .map(|activity| {
+                env.observed
+                    .signed_duration_since(activity)
+                    .num_seconds()
+                    .max(0) as u64
+            })
+            .or_else(|| artifact_age_seconds(env.observed, &ts))
+    } else {
+        artifact_age_seconds(env.observed, &ts)
+    };
+    let standing_amendment_count = if file_kind == JournalKind::Discussion.as_str() {
+        None
+    } else {
+        let standing = position_events(related, name)
+            .into_iter()
+            .filter(|event| !amendments.position_retracted(event))
+            .count();
+        (standing > 0).then_some(standing)
+    };
+    let verified_event = verified_event_for(related, name);
+    let entry = ArtifactEntry {
+        file: name.to_string(),
+        timestamp: ts.clone(),
+        filed_at: filed_at_of(&ts),
+        timestamp_status: TimestampStatus::classify(&ts).as_str(),
+        topic: topic.clone(),
+        kind: Some(file_kind.clone()),
+        heading: amended_heading_from_body(&amendments, body),
+        age_seconds,
+        lane: lane_for_topic(env.lanes, &topic, env.caller),
+        change: env
+            .ledger_summary
+            .and_then(|summary| summary.change_annotation(&topic, name)),
+        verification: verification_stamp(related, name, env.current_revision, env.rewrites),
+        amendments: standing_amendment_count,
+        sources: queue_sources(related, name),
+        claims,
+        availability: Some(availability),
+        claim_history,
+        storage: if env.archived {
+            "archived".to_string()
+        } else {
+            "hot".to_string()
+        },
+        resolution: resolution_value,
+        resolution_basis,
+        last_position_at,
+        has_archived_positions,
+        questions,
+        promotions,
+        promotion_state,
+        feedback_key: artifact_feedback_key(related, name),
+        route: artifact_feedback_route(related, name),
+        facts: InventoryFacts {
+            observed_at: Some(env.observed),
+            tier: Some(match file_kind.as_str() {
+                LATER_KIND => "later",
+                FEATURE_REQUEST_KIND => "feature-request",
+                FEEDBACK_KIND => "feedback",
+                _ => "primary",
+            }),
+            ledger: Some(env.ledger.clone()),
+            checkpoint_tips,
+            blockers,
+            question_history,
+        },
+    };
+    let cached = projection_cache::CachedInventoryItem::from_entry(
+        &entry,
+        latest_position_ts,
+        verified_event,
+        is_pending_transition,
+        consumed,
+        claim_covered,
+    );
+    Ok(Some(ProjectedRow {
+        entry,
+        cached,
+        citations,
+    }))
+}
+
+fn foreign_promotions_map(events: &[JournalEvent]) -> BTreeMap<String, Vec<InventoryPromotion>> {
+    let mut ledgers = ForeignLedgers::default();
+    let mut by_file: BTreeMap<String, Vec<InventoryPromotion>> = BTreeMap::new();
+    for event in events {
+        if event.event != "promoted" || !event.known() {
+            continue;
+        }
+        let (Some(filename), Some(promotion)) = (event.file.as_deref(), event.promotion.as_ref())
+        else {
+            continue;
+        };
+        let change = ledgers.change(promotion);
+        by_file
+            .entry(filename.to_string())
+            .or_default()
+            .push(InventoryPromotion {
+                change_id: promotion.change_id.clone(),
+                status: match &change {
+                    Some(change) if change.is_closed() => "closed",
+                    Some(_) => "open",
+                    None => "unknown",
+                }
+                .to_string(),
+                basis: promotion.basis.clone(),
+                brief_event_id: promotion.brief_event_id.clone(),
+                brief_version: None,
+                slice: promotion.slice.clone(),
+                source_digest: None,
+                plan_source: None,
+                stage: change
+                    .as_ref()
+                    .map_or_else(|| "unknown".to_string(), stage_label),
+                closure: change.and_then(|change| change.closure),
+                repository_id: Some(promotion.repository_id.clone()),
+                anchor: promotion.anchor.clone(),
+            });
+    }
+    by_file
+}
+
+fn question_dispositions_from_all(
+    dir: &Path,
+    index: &FileIndex,
+    events: &[JournalEvent],
+    all_questions: &[OpenQuestion],
+) -> (Vec<OpenQuestion>, Vec<WorkspaceQuestion>) {
+    let answered = answered_questions_in(events);
+    let open: Vec<OpenQuestion> = all_questions
+        .iter()
+        .filter(|q| !answered.contains(&(q.file.as_str(), q.question.as_str())))
+        .cloned()
+        .collect();
+    let archive = archive_dir(dir);
+    let rows = open
+        .iter()
+        .map(|question| {
+            let file = &question.file;
+            let disposition = if is_consumed(index.of(file), file) {
+                QuestionDisposition::Consumed
+            } else if dir.join(file).is_file() {
+                QuestionDisposition::Open
+            } else if archive.join(file).is_file() {
+                QuestionDisposition::Archived
+            } else {
+                QuestionDisposition::Missing
+            };
+            WorkspaceQuestion {
+                question: question.clone(),
+                disposition,
+            }
+        })
+        .collect();
+    (open, rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_inventory_bounded_with_states(
+    ctx: &Ctx,
+    hot: &Path,
+    project: &Path,
+    file: Option<&str>,
+    archived: bool,
+    kind: Option<&str>,
+    all_artifacts: bool,
+    max_items: Option<usize>,
+    shared_states: Option<SharedStatesHint<'_>>,
+    try_cache: bool,
+) -> Result<JournalInventory> {
     if let Some(kind) = kind {
         if !is_actionable_kind(kind) {
             bail!("--kind {kind} is not actionable; inventory accepts todo|handoff|plan|discussion|later|feature-request|feedback");
@@ -18237,37 +18839,94 @@ fn project_inventory_bounded(
     };
     let events = read_events(&hot)?;
     let observed = Utc::now();
-    let (ledger, changes, rewrites) = match Store::resolve_root(project) {
+
+    let mut opened_store: Option<Store> = None;
+    let mut cached_projection: Option<projection_cache::CachedJournalProjection> = None;
+    let (ledger, ledger_summary, rewrites) = match Store::resolve_root(project) {
         Ok(root) => match Store::open_at_for(&root, project) {
             Ok(Some(store)) => {
-                let rewrites = store.rewrites().ok();
-                let loaded = rewrites
-                    .as_ref()
-                    .context("rewrite map unreadable")
-                    .and_then(|_| all_changes_in(&store));
-                let reason = loaded.as_ref().err().map(|e| format!("{e:#}"));
-                let changes = loaded.unwrap_or_default();
-                let state = if reason.is_none() {
-                    "readable"
+                let hit = if try_cache {
+                    projection_cache::read(&store, &hot)
                 } else {
-                    "unreadable"
+                    None
                 };
-                (InventoryLedger { state, reason }, changes, rewrites)
+                if let Some(cached) = hit {
+                    let rewrites =
+                        crate::rewrite::RewriteMap::from_cache(cached.ledger.rewrites.clone());
+                    let summary = cached.ledger.clone();
+                    cached_projection = Some(cached);
+                    opened_store = Some(store);
+                    (
+                        InventoryLedger {
+                            state: "readable",
+                            reason: None,
+                        },
+                        Some(summary),
+                        Some(rewrites),
+                    )
+                } else {
+                    let rewrites = store.rewrites().ok();
+                    let loaded: Result<crate::store::AllStates> = rewrites
+                        .as_ref()
+                        .context("rewrite map unreadable")
+                        .and_then(|_| {
+                            if let Some(hint) = shared_states.as_ref() {
+                                if hint.all_readable
+                                    && canonical_dir(&store.root) == canonical_dir(hint.store_root)
+                                {
+                                    return Ok(crate::store::AllStates::Shared(
+                                        std::sync::Arc::clone(hint.states),
+                                    ));
+                                }
+                            }
+                            store.all_states_shared()
+                        });
+                    let reason = loaded.as_ref().err().map(|e| format!("{e:#}"));
+                    let state = if reason.is_none() {
+                        "readable"
+                    } else {
+                        "unreadable"
+                    };
+                    let summary = match (&rewrites, loaded) {
+                        (Some(rewrites), Ok(changes)) => {
+                            let foreign = foreign_promotions_map(&events);
+                            Some(projection_cache::CachedLedgerSummary::from_changes(
+                                rewrites,
+                                changes.iter(),
+                                foreign,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    if state == "readable" {
+                        opened_store = Some(store);
+                    }
+                    (InventoryLedger { state, reason }, summary, rewrites)
+                }
             }
-            Ok(None) => (
-                InventoryLedger {
-                    state: "absent",
-                    reason: None,
-                },
-                Vec::new(),
-                Some(crate::rewrite::RewriteMap::default()),
-            ),
+            Ok(None) => {
+                let empty_rewrites = crate::rewrite::RewriteMap::default();
+                let foreign = foreign_promotions_map(&events);
+                let summary = projection_cache::CachedLedgerSummary::from_changes(
+                    &empty_rewrites,
+                    std::iter::empty(),
+                    foreign,
+                );
+                (
+                    InventoryLedger {
+                        state: "absent",
+                        reason: None,
+                    },
+                    Some(summary),
+                    Some(empty_rewrites),
+                )
+            }
             Err(error) => (
                 InventoryLedger {
                     state: "unreadable",
                     reason: Some(error.to_string()),
                 },
-                Vec::new(),
+                None,
                 None,
             ),
         },
@@ -18276,35 +18935,66 @@ fn project_inventory_bounded(
                 state: "unreadable",
                 reason: Some(error.to_string()),
             },
-            Vec::new(),
+            None,
             None,
         ),
     };
-    let lanes = lanes_from_journal(&events, observed);
-    let caller = {
-        let (harness, session) = identity(ctx);
-        harness
-            .zip(session)
-            .map(|(harness, session)| LaneOwner { harness, session })
-    };
-    let question_rows = questions_with_disposition_from(&hot, &events)?;
+
+    let active_lanes = active_lanes_from_journal(&events);
+    let lanes = projection_cache::CachedActiveLane::materialize(&active_lanes, observed);
+    let caller = caller_owner(ctx);
+    let index = FileIndex::new(&events);
+    let claim_capability_pos = capability(&events, ARTIFACT_CLAIM_CAPABILITY).map(|m| m.position);
+    let mut first_event_pos: HashMap<&str, usize> = HashMap::new();
+    for (pos, event) in events.iter().enumerate() {
+        if let Some(f) = event.file.as_deref() {
+            first_event_pos.entry(f).or_insert(pos);
+        }
+    }
+
     let all_questions = questions_from(&hot, &events, true)?;
+    let (open_questions, question_rows) =
+        question_dispositions_from_all(&hot, &index, &events, &all_questions);
+    let mut questions_by_file: HashMap<&str, Vec<WorkspaceQuestion>> = HashMap::new();
+    for q in &question_rows {
+        questions_by_file
+            .entry(q.question.file.as_str())
+            .or_default()
+            .push(q.clone());
+    }
+    let mut all_questions_by_file: HashMap<&str, Vec<&OpenQuestion>> = HashMap::new();
+    for q in &all_questions {
+        all_questions_by_file
+            .entry(q.file.as_str())
+            .or_default()
+            .push(q);
+    }
+
     let current_revision = gitio::head_if_present(project).ok().flatten();
-    let open_changes: Vec<_> = changes.iter().filter(|c| !c.is_closed()).cloned().collect();
+    let pinned = pins::pinned_files(&events);
+    let all_hot_sorted = if !archived && file.is_none() {
+        Some(sorted_artifact_names(&hot)?)
+    } else {
+        None
+    };
+
     let names = if let Some(file) = file {
         if !selected_dir.join(file).is_file() {
             bail!("no such artifact {file} in {}", selected_dir.display());
         }
         vec![file.to_string()]
     } else {
-        let pinned = pins::pinned_files(&events);
-        let mut names: Vec<String> = sorted_artifact_names(&selected_dir)?
+        let source_names = match &all_hot_sorted {
+            Some(hot_names) => hot_names.clone(),
+            None => sorted_artifact_names(&selected_dir)?,
+        };
+        let mut names: Vec<String> = source_names
             .into_iter()
             .filter(|name| {
                 parse_artifact_name(name).is_some_and(|(_, _, file_kind)| {
                     kind.is_none_or(|wanted| wanted == file_kind)
                         && (all_artifacts || is_actionable_kind(&file_kind))
-                        && (all_artifacts || archived || !is_consumed(&events, name))
+                        && (all_artifacts || archived || !is_consumed(index.of(name), name))
                         && (all_artifacts || !pinned.contains(name))
                 })
             })
@@ -18314,128 +19004,150 @@ fn project_inventory_bounded(
         }
         names
     };
-    let mut items = Vec::new();
+
+    let env = InventoryProjectionEnv {
+        hot: &hot,
+        selected_dir: &selected_dir,
+        archived,
+        index: &index,
+        claim_capability_pos,
+        first_event_pos: &first_event_pos,
+        observed,
+        lanes: &lanes,
+        caller: caller.as_ref(),
+        current_revision: current_revision.as_deref(),
+        rewrites: rewrites.as_ref(),
+        ledger: &ledger,
+        ledger_summary: ledger_summary.as_ref(),
+        questions_by_file: &questions_by_file,
+        all_questions_by_file: &all_questions_by_file,
+    };
+
+    let mut items = Vec::with_capacity(names.len());
     let mut patchset_citations: BTreeMap<String, Vec<PatchsetCitation>> = BTreeMap::new();
-    let mut foreign_ledgers = ForeignLedgers::default();
-    for name in names {
-        ensure_storage_settled(&hot, &events, &name)?;
-        let Some((ts, topic, file_kind)) = parse_artifact_name(&name) else {
-            continue;
-        };
-        let claims = artifact_claims(&events, &name);
-        let superseded = superseded_checkpoints(&claims);
-        let (availability, claim_history) = if pending_transition(&hot, &events, &name) {
-            (Availability::PendingTransition, None)
-        } else {
-            artifact_availability(&events, &name, &claims, observed)
-        };
-        let (resolution_value, resolution_basis) = artifact_resolution(&events, &name);
-        let (last_position_at, has_archived_positions) = position_metadata(&events, &name);
-        let questions = question_rows
-            .iter()
-            .filter(|question| question.question.file == name)
-            .cloned()
-            .collect();
-        // Reading the body is part of the observation: an unreadable file
-        // must not be presented as a successfully observed empty heading.
-        std::fs::read_to_string(selected_dir.join(&name))
-            .with_context(|| format!("cannot read artifact {name}"))?;
-        let mut checkpoint_tips = Vec::new();
-        let mut blockers = Vec::new();
-        for claim in &claims {
-            for tip in claim.tip_checkpoints(&superseded) {
-                checkpoint_tips.push(serde_json::json!({"claim_id": claim.state.claim_id, "claim_open": claim.is_open(), "checkpoint": tip}));
+    let mut body_cache: HashMap<String, String> = HashMap::new();
+    let mut known_digests: HashMap<String, String> = HashMap::new();
+    let mut projected_cached: HashMap<String, projection_cache::CachedInventoryItem> =
+        HashMap::new();
+
+    for name in &names {
+        if let Some(row) =
+            project_one_inventory_item(&env, name, &mut body_cache, &mut known_digests)?
+        {
+            if !row.citations.is_empty() {
+                patchset_citations.insert(name.clone(), row.citations);
             }
-            if let Some(blocker) = &claim.blocker {
-                blockers.push(serde_json::json!({"claim_id": claim.state.claim_id, "claim_open": claim.is_open(), "reference": blocker, "typed": artifact_blocker_ref(blocker)}));
+            if !archived {
+                projected_cached.insert(name.clone(), row.cached);
             }
-            for checkpoint in &claim.checkpoints {
-                if let Some(blocker) = &checkpoint.blocker {
-                    blockers.push(serde_json::json!({"claim_id": claim.state.claim_id, "claim_open": claim.is_open(), "checkpoint_id": checkpoint.checkpoint_id, "reference": blocker, "typed": artifact_blocker_ref(blocker)}));
+            items.push(row.entry);
+        }
+    }
+
+    // Best-effort population of the derived projection cache on a cache miss
+    // when the ledger is readable. Failures computing supplemental cached
+    // views never fail the caller's command.
+    if cached_projection.is_none() && ledger_summary.is_some() {
+        if let Some(store) = opened_store.as_ref() {
+            if let Ok(hot_sorted) = match all_hot_sorted {
+                Some(v) => Ok(v),
+                None => sorted_artifact_names(&hot),
+            } {
+                let hot_env = InventoryProjectionEnv {
+                    selected_dir: &hot,
+                    archived: false,
+                    ..env
+                };
+                let open_names: Vec<&str> = hot_sorted
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| {
+                        parse_artifact_name(name).is_some_and(|(_, _, file_kind)| {
+                            is_actionable_kind(&file_kind)
+                                && !is_consumed(index.of(name), name)
+                                && !pinned.contains(*name)
+                        })
+                    })
+                    .collect();
+                let recent_limit = projection_cache::CATCHUP_RECENT_CACHE_LIMIT;
+                let hot_recent_complete = hot_sorted.len() <= recent_limit;
+                let recent_names: Vec<&str> = hot_sorted
+                    .iter()
+                    .take(recent_limit)
+                    .map(String::as_str)
+                    .collect();
+
+                let mut build_cached_list =
+                    |list: &[&str]| -> Option<Vec<projection_cache::CachedInventoryItem>> {
+                        let mut out = Vec::with_capacity(list.len());
+                        for &name in list {
+                            if let Some(existing) = projected_cached.get(name) {
+                                out.push(existing.clone());
+                                continue;
+                            }
+                            let row = project_one_inventory_item(
+                                &hot_env,
+                                name,
+                                &mut body_cache,
+                                &mut known_digests,
+                            )
+                            .ok()??;
+                            projected_cached.insert(name.to_string(), row.cached.clone());
+                            out.push(row.cached);
+                        }
+                        Some(out)
+                    };
+
+                let cached_lists = (
+                    build_cached_list(&open_names),
+                    build_cached_list(&recent_names),
+                );
+                if let (Some(hot_open_items), Some(hot_recent_items)) = cached_lists {
+                    if let (Ok(memories), Ok(pin_rows)) = (
+                        live_memories_from(&hot, &events),
+                        pins::pin_rows_from(&hot, &events),
+                    ) {
+                        let known_rendered: Vec<String> = events
+                            .iter()
+                            .filter(|event| event.known())
+                            .map(render_event)
+                            .collect();
+                        let tail_complete = known_rendered.len() <= recent_limit;
+                        let tail_start = known_rendered.len().saturating_sub(recent_limit);
+                        let tail_lines = known_rendered[tail_start..].to_vec();
+                        let workbench_events: Vec<JournalEvent> = events
+                            .iter()
+                            .filter(|event| event.event.starts_with("workbench-"))
+                            .cloned()
+                            .collect();
+                        if let Some(summary) = ledger_summary {
+                            let snapshot = projection_cache::ProjectionSnapshot {
+                                ledger: summary,
+                                foreign_targets: projection_cache::collect_foreign_targets(&events),
+                                active_lanes,
+                                workbench_events,
+                                questions_with_disposition: question_rows.clone(),
+                                open_questions,
+                                memories: memories
+                                    .iter()
+                                    .map(projection_cache::CachedMemoryEntry::from_entry)
+                                    .collect(),
+                                pins: pin_rows.iter().map(pins::CachedPinRow::from_row).collect(),
+                                tail_lines,
+                                tail_complete,
+                                hot_open_items,
+                                hot_recent_items,
+                                hot_recent_complete,
+                                known_journal_digests: known_digests,
+                            };
+                            projection_cache::write(store, &hot, snapshot);
+                        }
+                    }
                 }
             }
         }
-        let amendments = Amendments::collect(&events, &name);
-        let promotions = (ledger.state != "unreadable").then(|| {
-            let mut promotions = inventory_promotions(&changes, &name);
-            promotions.extend(foreign_promotions(&events, &name, &mut foreign_ledgers));
-            promotions
-        });
-        let citations = if ledger.state != "unreadable" {
-            inventory_citations(&changes, &name)
-        } else {
-            Vec::new()
-        };
-        if !citations.is_empty() {
-            patchset_citations.insert(name.clone(), citations);
-        }
-        let promotion_state = promotion_state_of(&file_kind, promotions.as_deref());
-        let question_history = all_questions.iter().filter(|q| q.file == name).map(|question| {
-            let answer = amendments.settlement(&question.question);
-            let state = if answer.is_none() { "unanswered" } else if amendments.answer_stands(&question.question) { "answered" } else { "retracted" };
-            serde_json::json!({"question": question, "state": state, "answer": answer.and_then(|settlement| amendments.answer_field(&question.question, "option", settlement.option.as_deref()))})
-        }).collect();
-        items.push(ArtifactEntry {
-            file: name.clone(),
-            timestamp: ts.clone(),
-            filed_at: filed_at_of(&ts),
-            timestamp_status: TimestampStatus::classify(&ts).as_str(),
-            topic: topic.clone(),
-            kind: Some(file_kind.clone()),
-            heading: amended_heading(&events, &selected_dir, &name),
-            age_seconds: if file_kind == "discussion" {
-                discussion_age_seconds(observed, &ts, &name, &events)
-            } else {
-                artifact_age_seconds(observed, &ts)
-            },
-            lane: lane_for_topic(&lanes, &topic, caller.as_ref()),
-            change: change_annotation(&open_changes, &topic, &name),
-            verification: verification_stamp(
-                &events,
-                &name,
-                current_revision.as_deref(),
-                rewrites.as_ref(),
-            ),
-            amendments: standing_amendments(
-                &events,
-                &name,
-                &parse_artifact_name(&name)
-                    .map(|(_, _, kind)| kind)
-                    .unwrap_or_default(),
-            ),
-            sources: queue_sources(&events, &name),
-            claims,
-            availability: Some(availability),
-            claim_history,
-            storage: if archived {
-                "archived".to_string()
-            } else {
-                "hot".to_string()
-            },
-            resolution: resolution_value,
-            resolution_basis,
-            last_position_at,
-            has_archived_positions,
-            questions,
-            promotions,
-            promotion_state,
-            feedback_key: artifact_feedback_key(&events, &name),
-            route: artifact_feedback_route(&events, &name),
-            facts: InventoryFacts {
-                observed_at: Some(observed),
-                tier: Some(match file_kind.as_str() {
-                    LATER_KIND => "later",
-                    FEATURE_REQUEST_KIND => "feature-request",
-                    FEEDBACK_KIND => "feedback",
-                    _ => "primary",
-                }),
-                ledger: Some(ledger.clone()),
-                checkpoint_tips,
-                blockers,
-                question_history,
-            },
-        });
     }
+
     Ok(JournalInventory {
         schema: "arc-journal-inventory/6",
         journal_dir: hot.display().to_string(),
@@ -18815,18 +19527,6 @@ pub(crate) fn render_open_entry_at(f: &ArtifactEntry, prefix: &str) {
 /// carries the count distinguishes one amended three times from one filed
 /// once. A discussion is argued by positions rather than amended by them, and
 /// its count is the whole `discussion` view, so it has none here.
-fn standing_amendments(events: &[JournalEvent], filename: &str, kind: &str) -> Option<usize> {
-    if kind == JournalKind::Discussion.as_str() {
-        return None;
-    }
-    let amendments = Amendments::collect(events, filename);
-    let standing = position_events(events, filename)
-        .into_iter()
-        .filter(|event| !amendments.position_retracted(event))
-        .count();
-    (standing > 0).then_some(standing)
-}
-
 fn render_amendments(amendments: Option<usize>) -> String {
     amendments.map_or_else(String::new, |count| format!(" [amended ×{count}]"))
 }
@@ -23396,8 +24096,8 @@ fn archive_stored(
     append_journal(hot, ctx, Utc::now(), &topic, &message, None)
 }
 
-fn journal_tail(dir: &Path, limit: usize) -> Result<Vec<String>> {
-    let lines: Vec<String> = read_events(dir)?
+fn journal_tail_from(events: &[JournalEvent], limit: usize) -> Result<Vec<String>> {
+    let lines: Vec<String> = events
         .iter()
         .filter(|event| event.known())
         .map(render_event)
@@ -24004,19 +24704,6 @@ fn try_auto_log(ctx: &Ctx, topic: &str, message: &str) -> Result<()> {
     append_journal(&dir, ctx, Utc::now(), topic, message, None)
 }
 
-/// `[change <id>: <stage|state>]` for an item covered by an open change,
-/// matched by topic-slug equality or an explicit `journal_ref`.
-fn change_annotation(changes: &[ChangeState], topic: &str, filename: &str) -> Option<ChangeRef> {
-    let change = changes
-        .iter()
-        .find(|state| state.slug == topic || state.journal_ref.as_deref() == Some(filename))?;
-    let status = stage_label(change);
-    Some(ChangeRef {
-        id: change.change_id.clone(),
-        status,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -24514,7 +25201,10 @@ pub(crate) struct Orientation {
     queue: OpenItems,
 }
 
-pub(crate) fn orientation(ctx: &Ctx) -> Result<Orientation> {
+pub(crate) fn orientation_with_states(
+    ctx: &Ctx,
+    shared_states: Option<SharedStatesHint<'_>>,
+) -> Result<Orientation> {
     let now = Utc::now();
     let (global_memories, global_memory_error) = match global_memories() {
         Ok(memories) => (memories, None),
@@ -24526,14 +25216,47 @@ pub(crate) fn orientation(ctx: &Ctx) -> Result<Orientation> {
         }
     };
     let project = (|| -> Result<_> {
-        let dir = resolve_dir(&ctx.cwd)?;
+        let resolution = resolve(&ctx.cwd)?;
+        let dir = resolution.directory;
+        let project = resolution.anchor.unwrap_or_else(|| ctx.cwd.clone());
         ensure_exchange_settled(&dir)?;
+        if let Ok(root) = Store::resolve_root(&project) {
+            if let Ok(Some(store)) = Store::open_at_for(&root, &project) {
+                if let Some(cached) = projection_cache::read(&store, &dir) {
+                    if let Some(pins) = cached
+                        .pins
+                        .iter()
+                        .cloned()
+                        .map(pins::CachedPinRow::into_row)
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        let lanes = projection_cache::CachedActiveLane::materialize(
+                            &cached.active_lanes,
+                            now,
+                        );
+                        let memories = cached
+                            .memories
+                            .iter()
+                            .cloned()
+                            .map(projection_cache::CachedMemoryEntry::into_entry)
+                            .collect();
+                        let questions = cached.open_questions.clone();
+                        let queue =
+                            open_items_from_cached(ctx, &dir, &project, None, true, now, &cached);
+                        return Ok((pins, lanes, memories, questions, queue));
+                    }
+                }
+            }
+        }
+        let queue =
+            collect_open_in_with_states(ctx, &dir, &project, None, true, shared_states, false)?;
+        let events = read_events(&dir)?;
         Ok((
-            pins::pin_rows(&dir)?,
-            lanes_from_journal(&read_events(&dir)?, now),
-            live_memories(&dir)?,
-            open_questions(&dir)?,
-            collect_open(ctx, None, true)?,
+            pins::pin_rows_from(&dir, &events)?,
+            lanes_from_journal(&events, now),
+            live_memories_from(&dir, &events)?,
+            questions_from(&dir, &events, false)?,
+            queue,
         ))
     })();
     let (pins, lanes, workbenches, memories, open_questions, queue, project_journal_error) =

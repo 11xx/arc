@@ -954,11 +954,21 @@ pub(crate) fn render_deferred(deferred: &[crate::inbox::DeferredRow]) {
 }
 
 pub fn inbox(ctx: &Ctx, assigned_to: Option<String>, json: bool) -> Result<()> {
-    let mut inbox = collect_inbox(ctx, &ctx.store()?, assigned_to.as_deref())?;
+    let store = ctx.store()?;
+    let mut inbox = collect_inbox(ctx, &store, assigned_to.as_deref())?;
     if let Ok(unowned) = crate::context::unowned_surface(ctx) {
         inbox.absorb_unowned(unowned);
     }
-    inbox.journal = journal_backlog(ctx);
+    let shared_states = store.readable_states_shared().ok();
+    let all_readable = store.has_clean_shared_states();
+    let hint = shared_states
+        .as_ref()
+        .map(|states| crate::journal::SharedStatesHint {
+            store_root: &store.root,
+            states,
+            all_readable,
+        });
+    inbox.journal = journal_backlog(ctx, hint);
 
     if json {
         println!("{}", serde_json::to_string_pretty(&inbox)?);
@@ -1129,8 +1139,11 @@ fn render_debts(summary: &DebtSummary, limit: usize) {
 /// The journal's actionable queue, summarized for the inbox. A journal that
 /// cannot be resolved is not an error here: the inbox reports ledger state
 /// either way.
-pub(crate) fn journal_backlog(ctx: &Ctx) -> Option<crate::inbox::JournalBacklog> {
-    let items = crate::journal::collect_open(ctx, None, false).ok()?;
+pub(crate) fn journal_backlog(
+    ctx: &Ctx,
+    shared_states: Option<crate::journal::SharedStatesHint<'_>>,
+) -> Option<crate::inbox::JournalBacklog> {
+    let items = crate::journal::collect_open_with_states(ctx, None, false, shared_states).ok()?;
     let (open, later, feature_requests) = items.tier_counts();
     Some(crate::inbox::JournalBacklog {
         dir: items.dir().to_string(),
@@ -1375,7 +1388,18 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) 
             inbox.absorb_unowned(unowned);
         }
     }
-    let journal = crate::journal::orientation(ctx);
+    let states = match &store {
+        Some(store) => store.readable_states_shared()?,
+        None => std::sync::Arc::new(BTreeMap::new()),
+    };
+    let shared_hint = store
+        .as_ref()
+        .map(|store| crate::journal::SharedStatesHint {
+            store_root: &store.root,
+            states: &states,
+            all_readable: store.has_clean_shared_states(),
+        });
+    let journal = crate::journal::orientation_with_states(ctx, shared_hint);
     let (recent_sessions, session_discovery_errors) = match discovery {
         Some(discovery) => crate::journal::recent_sessions_from(ctx, sessions, || {
             discovery
@@ -1384,12 +1408,13 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) 
         })?,
         None => crate::journal::recent_sessions(ctx, sessions)?,
     };
-    let filed = crate::journal::filed_report(ctx, None, 14);
+    let filed = crate::journal::filed_report_with_states(
+        ctx,
+        None,
+        14,
+        store.as_ref().map(|store| (store.root.as_path(), &states)),
+    );
     let forks = crate::commands::fork::list_entries(ctx).unwrap_or_default();
-    let states = match &store {
-        Some(store) => store.readable_states_shared()?,
-        None => std::sync::Arc::new(BTreeMap::new()),
-    };
     let provisional_integrations: Vec<_> = states
         .values()
         .flat_map(|state| crate::provisional::unresolved_at(state, chrono::Utc::now()))

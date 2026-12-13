@@ -617,7 +617,39 @@ pub struct RewriteMap {
     key_lengths: std::sync::OnceLock<Vec<usize>>,
 }
 
+/// Serializable snapshot of a [`RewriteMap`] for local derived caches.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CachedRewriteMap {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steps: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    signature_only: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    role_additions: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withdrawn_steps: BTreeMap<String, BTreeSet<String>>,
+}
+
 impl RewriteMap {
+    pub(crate) fn to_cache(&self) -> CachedRewriteMap {
+        CachedRewriteMap {
+            steps: self.steps.clone(),
+            signature_only: self.signature_only.clone(),
+            role_additions: self.role_additions.clone(),
+            withdrawn_steps: self.withdrawn_steps.clone(),
+        }
+    }
+
+    pub(crate) fn from_cache(cached: CachedRewriteMap) -> Self {
+        Self {
+            steps: cached.steps,
+            signature_only: cached.signature_only,
+            role_additions: cached.role_additions,
+            withdrawn_steps: cached.withdrawn_steps,
+            key_lengths: std::sync::OnceLock::new(),
+        }
+    }
+
     pub fn load(store: &Store) -> Result<Self> {
         store.read()?.load_rewrites()
     }

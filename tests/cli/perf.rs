@@ -375,3 +375,119 @@ fn closed_change_cache_accelerates_warm_reads_invalidates_and_falls_back_cleanly
     );
     assert_eq!(ro_out.stdout, cold_list.stdout);
 }
+
+/// Claim: warm `journal open --json` and `journal catchup --json` serve from
+/// the validated `journal_projection` cache without re-reading closed change
+/// states, and `arc catchup --sessions 0 --json` reads closed change states
+/// once (never twice) with byte-identical output between cold and warm runs.
+#[test]
+fn journal_projection_cache_and_catchup_avoid_duplicate_closed_change_reads() {
+    fn strip_live_fields(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                map.remove("age_seconds");
+                map.remove("untouched_seconds");
+                map.remove("oldest_age_seconds");
+                map.remove("free_bytes");
+                for child in map.values_mut() {
+                    strip_live_fields(child);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    strip_live_fields(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let repo = Repo::new();
+    for index in 0..4 {
+        let slug = format!("closed-j-{index}");
+        let (id, _, _) = change_with_patchset(&repo, &slug);
+        repo.arc(&repo.root)
+            .args(["integrate", &id, "--debt", "defer audit"])
+            .assert()
+            .success();
+    }
+    repo.arc(&repo.root)
+        .args(["journal", "todo", "queued", "--title", "Queued Work"])
+        .assert()
+        .success();
+
+    // Warm the P1 closed-change cache first.
+    repo.arc(&repo.root)
+        .args(["list", "--open", "--json"])
+        .assert()
+        .success();
+
+    let proj_cache = repo.root.join(".git/arc/cache/journal-projection-v1.json");
+    let _ = fs::remove_file(&proj_cache);
+
+    // Cold `journal open --json`: misses projection cache, populates it.
+    let (cold_open, cold_open_trace) = traced(&repo, &["journal", "open", "--json"]);
+    assert_eq!(
+        cold_open_trace["cache"]["journal_projection"]["misses"], 1,
+        "{cold_open_trace}"
+    );
+    assert!(proj_cache.is_file());
+
+    // Warm `journal open --json`: hits projection cache with zero closed-change reads.
+    let (warm_open, warm_open_trace) = traced(&repo, &["journal", "open", "--json"]);
+    assert_eq!(
+        warm_open_trace["cache"]["journal_projection"]["hits"], 1,
+        "{warm_open_trace}"
+    );
+    assert!(
+        warm_open_trace["cache"]
+            .get("closed_change_states")
+            .is_none(),
+        "warm journal open must not touch closed change states: {warm_open_trace}"
+    );
+    let mut o1: Value = serde_json::from_slice(&cold_open.stdout).unwrap();
+    let mut o2: Value = serde_json::from_slice(&warm_open.stdout).unwrap();
+    strip_live_fields(&mut o1);
+    strip_live_fields(&mut o2);
+    assert_eq!(o1, o2);
+
+    // Warm `journal catchup --json`: hits projection cache with zero closed-change reads.
+    let (warm_jc, warm_jc_trace) = traced(&repo, &["journal", "catchup", "--json"]);
+    assert!(warm_jc.status.success());
+    assert_eq!(
+        warm_jc_trace["cache"]["journal_projection"]["hits"], 1,
+        "{warm_jc_trace}"
+    );
+    assert!(
+        warm_jc_trace["cache"].get("closed_change_states").is_none(),
+        "warm journal catchup must not touch closed change states: {warm_jc_trace}"
+    );
+
+    // `arc catchup --sessions 0 --json` reads closed_change_states ONCE on cold AND warm runs,
+    // and produces byte-identical JSON (modulo live ages/free_bytes).
+    let _ = fs::remove_file(&proj_cache);
+    let (cold_catchup, cold_catchup_trace) =
+        traced(&repo, &["catchup", "--sessions", "0", "--json"]);
+    assert!(cold_catchup.status.success());
+    assert_eq!(
+        cold_catchup_trace["cache"]["closed_change_states"]["hits"], 4,
+        "cold catchup must read closed change states once (not twice): {cold_catchup_trace}"
+    );
+
+    let (warm_catchup, warm_catchup_trace) =
+        traced(&repo, &["catchup", "--sessions", "0", "--json"]);
+    assert!(warm_catchup.status.success());
+    assert_eq!(
+        warm_catchup_trace["cache"]["closed_change_states"]["hits"], 4,
+        "warm catchup must read closed change states once (not twice): {warm_catchup_trace}"
+    );
+    assert_eq!(
+        warm_catchup_trace["cache"]["journal_projection"]["hits"], 1,
+        "{warm_catchup_trace}"
+    );
+    let mut c1: Value = serde_json::from_slice(&cold_catchup.stdout).unwrap();
+    let mut c2: Value = serde_json::from_slice(&warm_catchup.stdout).unwrap();
+    strip_live_fields(&mut c1);
+    strip_live_fields(&mut c2);
+    assert_eq!(c1, c2);
+}
