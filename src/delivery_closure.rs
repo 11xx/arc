@@ -616,7 +616,7 @@ fn compute_closure(
     let mut closure_event_ids: BTreeSet<String> = BTreeSet::new();
     let mut required_repo_event_refs: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
     let mut required_candidate_refs: BTreeMap<String, String> = BTreeMap::new();
-    let mut blocked_by_edges: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut required_change_refs: BTreeMap<String, String> = BTreeMap::new();
     let mut superseded_by_edges: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut candidate_dag_edges: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
 
@@ -677,8 +677,6 @@ fn compute_closure(
                 collect_event_branches(value, &mut closure_branches, &mut closure_target_branches);
             }
 
-            // Compute active blocked_by edges (recording the event that added each).
-            let mut active_blockers: BTreeMap<String, String> = BTreeMap::new();
             for event in &typed_events {
                 if let (Some(harness), Some(session)) =
                     (event.harness.as_deref(), event.session.as_deref())
@@ -697,28 +695,12 @@ fn compute_closure(
 
                 match &event.payload {
                     Payload::ChangeOpened {
-                        blocked_by,
                         branch,
                         target_branch,
                         ..
                     } => {
                         closure_branches.insert(normalize_branch(branch));
                         closure_target_branches.insert(normalize_branch(target_branch));
-                        for blocker in blocked_by {
-                            active_blockers.insert(blocker.clone(), event.event_id.clone());
-                        }
-                    }
-                    Payload::MetadataUpdated {
-                        add_blocked_by,
-                        remove_blocked_by,
-                        ..
-                    } => {
-                        for blocker in add_blocked_by {
-                            active_blockers.insert(blocker.clone(), event.event_id.clone());
-                        }
-                        for removed in remove_blocked_by {
-                            active_blockers.remove(removed);
-                        }
                     }
                     Payload::ChangeClosed {
                         superseded_by: Some(successor),
@@ -726,6 +708,9 @@ fn compute_closure(
                     } => {
                         superseded_by_edges
                             .insert(cid.clone(), (successor.clone(), event.event_id.clone()));
+                        required_change_refs
+                            .entry(successor.clone())
+                            .or_insert_with(|| event.event_id.clone());
                         if changes.insert(successor.clone()) {
                             changed = true;
                         }
@@ -787,6 +772,9 @@ fn compute_closure(
                 }
 
                 for source_change in crate::forge_round_trip::source_changes(&event.payload) {
+                    required_change_refs
+                        .entry(source_change.clone())
+                        .or_insert_with(|| event.event_id.clone());
                     if changes.insert(source_change) {
                         changed = true;
                     }
@@ -796,37 +784,14 @@ fn compute_closure(
                     for pred in
                         crate::forge_round_trip::predecessor_changes(&event.payload, &history)
                     {
+                        required_change_refs
+                            .entry(pred.clone())
+                            .or_insert_with(|| event.event_id.clone());
                         if changes.insert(pred) {
                             changed = true;
                         }
                     }
                 }
-            }
-
-            if !active_blockers.is_empty() {
-                for (blocker, declaring_event) in &active_blockers {
-                    if !change_raw_map.contains_key(blocker) {
-                        if let Some((raw, typed, origin)) = load_change(blocker)? {
-                            change_raw_map.insert(blocker.clone(), raw);
-                            change_typed_map.insert(blocker.clone(), typed);
-                            change_origin_map.insert(blocker.clone(), origin);
-                            if changes.insert(blocker.clone()) {
-                                changed = true;
-                            }
-                        } else if strict_completeness {
-                            bail!(
-                                "incomplete dependency closure for {root_change_id}: event \
-                                 {declaring_event} on {cid} declares prerequisite change \
-                                 {blocker:?}, which is absent; remedy: include or import \
-                                 {blocker:?} before delivering {root_change_id}, or remove the \
-                                 stale prerequisite with `arc metadata {cid} --unblock {blocker}`"
-                            );
-                        }
-                    } else if changes.insert(blocker.clone()) {
-                        changed = true;
-                    }
-                }
-                blocked_by_edges.insert(cid.clone(), active_blockers);
             }
         }
 
@@ -1324,7 +1289,6 @@ fn compute_closure(
 
     // Check for dependency cycles (always fail-closed, on both scoped and
     // legacy bundles).
-    detect_change_graph_cycles(root_change_id, "blocked-by", &blocked_by_edges)?;
     let superseded_graph: BTreeMap<String, BTreeMap<String, String>> = superseded_by_edges
         .into_iter()
         .map(|(from, (to, ev))| (from, BTreeMap::from([(to, ev)])))
@@ -1365,10 +1329,13 @@ fn compute_closure(
         }
         for cid in &changes {
             if !change_raw_map.contains_key(cid) {
+                let via = required_change_refs
+                    .get(cid)
+                    .map(|ev| format!("event {ev} requires missing related change {cid:?}"))
+                    .unwrap_or_else(|| format!("required related change {cid:?} is absent"));
                 bail!(
-                    "incomplete dependency closure for {root_change_id}: required related change \
-                     {cid:?} is absent; remedy: re-export {root_change_id} with its dependency \
-                     closure or import {cid:?} first"
+                    "incomplete dependency closure for {root_change_id}: {via}; remedy: re-export \
+                     {root_change_id} with its dependency closure or import {cid:?} first"
                 );
             }
         }
@@ -1934,13 +1901,7 @@ fn dfs_change_cycle(
                 cycle.push(next.clone());
                 let mut cycle_events: Vec<String> = stack_events[pos..].to_vec();
                 cycle_events.push(event_id.clone());
-                let remedy = if kind == "blocked-by" {
-                    format!(
-                        "break the prerequisite cycle with `arc metadata {node} --unblock {next}`"
-                    )
-                } else {
-                    "resolve the conflicting supersession chain before delivering".to_string()
-                };
+                let remedy = "resolve the conflicting supersession chain before delivering";
                 bail!(
                     "cyclic {kind} dependency in {root_change_id}'s delivery closure ({}; \
                      blocking events: {}); remedy: {remedy}",
@@ -2152,17 +2113,112 @@ mod tests {
         assert!(!closure.included_repo_ids.contains("rw-unrelated"));
     }
 
+    fn change_closed_superseded_value(event_id: &str, change_id: &str, successor: &str) -> Value {
+        json!({
+            "schema_version": 7,
+            "event_id": event_id,
+            "repository_id": "repo-1",
+            "change_id": change_id,
+            "actor": "tester",
+            "created_at": "2026-10-10T00:00:02Z",
+            "event_type": "change-closed",
+            "outcome": "abandoned",
+            "superseded_by": successor,
+        })
+    }
+
     #[test]
-    fn cyclic_blocked_by_refuses_naming_blocking_events_and_remedy() {
+    fn blocked_by_prerequisite_is_not_pulled_into_closure_and_missing_blocker_succeeds() {
         let dir = tempfile::tempdir().unwrap();
         let base = "1".repeat(40);
-        let open_a = change_opened_value("ev-open-a", "alpha", "arc/alpha", &base, &["beta"]);
-        let open_b = change_opened_value("ev-open-b", "beta", "arc/beta", &base, &["alpha"]);
+        let p_head = "2".repeat(40);
+        let p_rewritten = "3".repeat(40);
 
-        let mut raw_map = BTreeMap::from([("alpha".to_string(), vec![open_a.clone()])]);
+        let open_p = change_opened_value("ev-open-p", "prereq", "arc/prereq", &base, &[]);
+        let open_x = change_opened_value("ev-open-x", "target", "arc/target", &base, &["prereq"]);
+        let open_missing =
+            change_opened_value("ev-open-m", "orphan", "arc/orphan", &base, &["absent-dep"]);
+
+        let repo_records = vec![make_record(
+            "rw-prereq",
+            rewrite_value("rw-prereq", json!({ p_head.clone(): p_rewritten })),
+        )];
+
+        // 1. Present blocked_by prerequisite and its rewrite stay out of target's closure.
+        let mut raw_map = BTreeMap::from([("target".to_string(), vec![open_x.clone()])]);
+        let mut typed_map = BTreeMap::from([(
+            "target".to_string(),
+            vec![bundle::parse_typed_event(&open_x).unwrap().unwrap()],
+        )]);
+        let mut origin_map = BTreeMap::from([("target".to_string(), "repo-1".to_string())]);
+        let closure = compute_closure(
+            dir.path(),
+            "target",
+            DeliveryScope::ChangeClosure,
+            &repo_records,
+            &mut raw_map,
+            &mut typed_map,
+            &mut origin_map,
+            &|cid| {
+                if cid == "prereq" {
+                    Ok(Some((
+                        vec![open_p.clone()],
+                        vec![bundle::parse_typed_event(&open_p).unwrap().unwrap()],
+                        "repo-1".to_string(),
+                    )))
+                } else {
+                    Ok(None)
+                }
+            },
+            &mut || Ok(Vec::new()),
+            true,
+        )
+        .expect("blocked_by prerequisite must not fail or expand closure");
+        assert_eq!(closure.changes, BTreeSet::from(["target".to_string()]));
+        assert!(closure.included_repo_ids.is_empty());
+
+        // 2. Absent blocked_by prerequisite succeeds in both scopes under strict_completeness.
+        for scope in [DeliveryScope::ChangeClosure, DeliveryScope::FullRepository] {
+            let mut raw = BTreeMap::from([("orphan".to_string(), vec![open_missing.clone()])]);
+            let mut typed = BTreeMap::from([(
+                "orphan".to_string(),
+                vec![bundle::parse_typed_event(&open_missing).unwrap().unwrap()],
+            )]);
+            let mut origin = BTreeMap::from([("orphan".to_string(), "repo-1".to_string())]);
+            let res = compute_closure(
+                dir.path(),
+                "orphan",
+                scope,
+                &[],
+                &mut raw,
+                &mut typed,
+                &mut origin,
+                &|_| Ok(None),
+                &mut || Ok(Vec::new()),
+                true,
+            )
+            .expect("absent blocked_by prerequisite must not refuse export");
+            assert_eq!(res.changes, BTreeSet::from(["orphan".to_string()]));
+        }
+    }
+
+    #[test]
+    fn cyclic_superseded_by_refuses_naming_blocking_events_and_remedy() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "1".repeat(40);
+        let open_a = change_opened_value("ev-open-a", "alpha", "arc/alpha", &base, &[]);
+        let close_a = change_closed_superseded_value("ev-close-a", "alpha", "beta");
+        let open_b = change_opened_value("ev-open-b", "beta", "arc/beta", &base, &[]);
+        let close_b = change_closed_superseded_value("ev-close-b", "beta", "alpha");
+
+        let mut raw_map =
+            BTreeMap::from([("alpha".to_string(), vec![open_a.clone(), close_a.clone()])]);
         let mut typed_map = BTreeMap::from([(
             "alpha".to_string(),
-            vec![bundle::parse_typed_event(&open_a).unwrap().unwrap()],
+            vec![
+                bundle::parse_typed_event(&open_a).unwrap().unwrap(),
+                bundle::parse_typed_event(&close_a).unwrap().unwrap(),
+            ],
         )]);
         let mut origin_map = BTreeMap::from([("alpha".to_string(), "repo-1".to_string())]);
 
@@ -2177,8 +2233,11 @@ mod tests {
             &|cid| {
                 if cid == "beta" {
                     Ok(Some((
-                        vec![open_b.clone()],
-                        vec![bundle::parse_typed_event(&open_b).unwrap().unwrap()],
+                        vec![open_b.clone(), close_b.clone()],
+                        vec![
+                            bundle::parse_typed_event(&open_b).unwrap().unwrap(),
+                            bundle::parse_typed_event(&close_b).unwrap().unwrap(),
+                        ],
                         "repo-1".to_string(),
                     )))
                 } else {
@@ -2191,24 +2250,28 @@ mod tests {
         .err()
         .expect("cycle must refuse");
         let msg = err.to_string();
-        assert!(msg.contains("cyclic blocked-by dependency"), "{msg}");
+        assert!(msg.contains("cyclic superseded-by dependency"), "{msg}");
         assert!(
-            msg.contains("ev-open-a") && msg.contains("ev-open-b"),
+            msg.contains("ev-close-a") && msg.contains("ev-close-b"),
             "{msg}"
         );
-        assert!(msg.contains("--unblock"), "{msg}");
+        assert!(msg.contains("remedy:"), "{msg}");
     }
 
     #[test]
-    fn missing_blocked_by_prerequisite_refuses_strictly_with_event_id_and_remedy() {
+    fn missing_superseded_by_successor_refuses_strictly_with_event_id_and_remedy() {
         let dir = tempfile::tempdir().unwrap();
         let base = "1".repeat(40);
-        let open_a =
-            change_opened_value("ev-open-a", "alpha", "arc/alpha", &base, &["missing-dep"]);
-        let mut raw_map = BTreeMap::from([("alpha".to_string(), vec![open_a.clone()])]);
+        let open_a = change_opened_value("ev-open-a", "alpha", "arc/alpha", &base, &[]);
+        let close_a = change_closed_superseded_value("ev-close-a", "alpha", "missing-succ");
+        let mut raw_map =
+            BTreeMap::from([("alpha".to_string(), vec![open_a.clone(), close_a.clone()])]);
         let mut typed_map = BTreeMap::from([(
             "alpha".to_string(),
-            vec![bundle::parse_typed_event(&open_a).unwrap().unwrap()],
+            vec![
+                bundle::parse_typed_event(&open_a).unwrap().unwrap(),
+                bundle::parse_typed_event(&close_a).unwrap().unwrap(),
+            ],
         )]);
         let mut origin_map = BTreeMap::from([("alpha".to_string(), "repo-1".to_string())]);
 
@@ -2225,10 +2288,10 @@ mod tests {
             true,
         )
         .err()
-        .expect("missing prerequisite must refuse");
+        .expect("missing required successor must refuse");
         let msg = err.to_string();
-        assert!(msg.contains("ev-open-a"), "{msg}");
-        assert!(msg.contains("missing-dep"), "{msg}");
+        assert!(msg.contains("ev-close-a"), "{msg}");
+        assert!(msg.contains("missing-succ"), "{msg}");
         assert!(msg.contains("remedy:"), "{msg}");
     }
 }

@@ -1367,8 +1367,9 @@ RUN A CHANGE
                                      Export a versioned event bundle and its
                                      Git objects, with a count by role.
     --objects-json <file>            Write an arc-bundle-objects/1 transport file.
-    --json                          Print arc-export/1 summary JSON, including
-                                     custody counts; requires --output <file>.
+    --json                          Print arc-export/2 summary JSON, including
+                                     scope, inventory, and custody counts;
+                                     requires --output <file>.
     --custody-dir <dir>              Also write an arc-custody-bundle/1 sidecar
                                      of the retained forge content.
   arc import <file|-> [--dry-run]     Require every listed object locally before
@@ -1427,26 +1428,26 @@ RUN A CHANGE
 
   By default (`--scope change-closure`), `arc export` carries only the verified
   transitive dependency closure of the selected change: its own events, required
-  related changes (`blocked_by` prerequisites, supersession, forge sources and
-  predecessors, candidate briefs), and only repository events referenced by that
-  closure (transitive rewrites and withdrawals including dropped outcomes and
-  parent-carry chains, candidate ancestry and reused evaluations/reads, cited
-  baselines, landings, dispatches, retained cost facts, disclosures, and matching
-  checkpoints/publication receipts). Unrelated repository events and unrelated
-  rewrites stay out of ordinary delivery. Cycles, missing dependencies, and
-  closure rewrite contradictions refuse before writing anything, naming the
-  blocking event ID and a remedy. Pass `--scope full-repository` for explicit
-  full-repository event replication beside the change; `arc replica export`
-  remains distinct for replica identity and authority exchange. `arc export
-  --json` (`arc-export/1`) reports `scope` and the deterministic read-only
-  `inventory` (`root_change_id`, `related_change_ids`, `repository_event_ids`);
-  object lists (`--objects-json`), custody sidecars (`--custody-dir`), and
-  import/acceptance preflight all consume this same dependency closure. On import
-  and `arc accept`, an incoming `history-rewritten` event contradicting a locally
-  held rewrite is skipped with a warning only when unrelated to the imported
-  closure on unauthenticated legacy import; required, unauthorized, incomplete,
-  cyclic, or intra-bundle contradictions refuse atomically before publication,
-  naming blocking events and actionable remedies.
+  related changes (supersession, forge sources and predecessors, candidate
+  briefs), and only repository events referenced by that closure (transitive
+  rewrites and withdrawals including dropped outcomes and parent-carry chains,
+  candidate ancestry and reused evaluations/reads, cited baselines, landings,
+  dispatches, retained cost facts, disclosures, and matching checkpoints and
+  publication receipts). Unrelated repository events, unrelated rewrites, and
+  `blocked_by` scheduling prerequisites stay out of ordinary delivery. Cycles,
+  missing dependencies, and closure rewrite contradictions refuse before writing
+  anything, naming the blocking event ID and a remedy. Pass `--scope
+  full-repository` for explicit full-repository event replication beside the
+  change; `arc replica export` remains distinct for replica identity and
+  authority exchange. `arc export --json` (`arc-export/2`) reports `scope` and
+  the deterministic read-only `inventory` (`root_change_id`,
+  `related_change_ids`, `repository_event_ids`); object lists (`--objects-json`),
+  custody sidecars (`--custody-dir`), and import/acceptance preflight all
+  consume this same dependency closure. On import and `arc accept`, an incoming
+  `history-rewritten` event contradicting a locally held rewrite is skipped with
+  a warning when unrelated to the imported closure; required, unauthorized,
+  incomplete, cyclic, or intra-bundle contradictions refuse atomically before
+  publication, naming blocking events and actionable remedies.
 
   Retained forge content, and the receipt file each read ingested from one
   cites by digest and length, travel beside the bundle as an optional sidecar,
@@ -8767,7 +8768,7 @@ SCHEMAS
     `arc-ledger-status/1` arc ledger status --json
     `arc-config/1` arc config
     `arc-accept/1` arc accept --json
-    `arc-export/1` arc export --json
+    `arc-export/2` arc export --json
     `arc-import/1` arc import --json
     `arc-integration-plan/1` arc integrate --dry-run --json
     `arc-landing-plan/1` arc land --dry-run --json

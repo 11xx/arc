@@ -1575,7 +1575,7 @@ fn custody_transfer_summaries_are_structured_json() {
         second_sidecar.to_str().unwrap(),
         "--json",
     ]));
-    assert_eq!(exported["schema"], "arc-export/1");
+    assert_eq!(exported["schema"], "arc-export/2");
     assert_eq!(exported["custody"]["entries"], 2);
     assert_eq!(exported["custody"]["available"], 2);
     assert_eq!(exported["custody"]["complete"], true);

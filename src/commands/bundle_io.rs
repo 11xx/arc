@@ -129,7 +129,7 @@ pub fn export_bundle(
         println!(
             "{}",
             serde_json::json!({
-                "schema": "arc-export/1",
+                "schema": "arc-export/2",
                 "change_id": change_id,
                 "scope": scope.as_str(),
                 "inventory": closure.inventory,
@@ -272,44 +272,10 @@ pub(super) fn import_validated_guarded(
     let mut members = Vec::new();
     let mut admitted = Vec::new();
     let mut introduced = BTreeSet::new();
-    for related in &validated.bundle.related_changes {
-        let mut member = Bundle::parse(&related.to_bytes()?)?;
-        member.bundle.related_changes = validated
-            .bundle
-            .related_changes
-            .iter()
-            .filter(|b| b.change_id != related.change_id)
-            .cloned()
-            .collect();
-        let mut primary = validated.bundle.clone();
-        primary.related_changes.clear();
-        primary.custody = None;
-        primary.delivery_scope = None;
-        member.bundle.related_changes.push(primary);
-        let (preflight, output) = crate::operation_output::capture(|| {
-            import_events(
-                ctx,
-                bytes,
-                &member,
-                true,
-                provenance_only,
-                publisher,
-                received_sha256,
-                None,
-                None,
-            )
-        });
-        let preflight = preflight?;
-        if dry_run || preflight.exit_code != 0 {
-            println!("{output}");
-        }
-        if preflight.exit_code != 0 {
-            return Ok(preflight);
-        }
-        members.push(member);
-    }
-    if !members.is_empty() {
-        let (preflight, output) = crate::operation_output::capture(|| {
+    if !validated.bundle.related_changes.is_empty() {
+        // Preflight the delivered primary change first so refusals and remedies
+        // attribute to the delivered change rather than an earlier related member.
+        let (primary_preflight, primary_output) = crate::operation_output::capture(|| {
             import_events(
                 ctx,
                 bytes,
@@ -320,12 +286,62 @@ pub(super) fn import_validated_guarded(
                 received_sha256,
                 None,
                 sidecar,
+                None,
             )
         });
-        let preflight = preflight?;
-        if preflight.exit_code != 0 {
-            println!("{output}");
-            return Ok(preflight);
+        let primary_preflight = primary_preflight?;
+        if primary_preflight.exit_code != 0 {
+            println!("{primary_output}");
+            return Ok(primary_preflight);
+        }
+        let root = Store::resolve_root(&ctx.cwd)?;
+        let local_store = Store::repository_id_at(&root)?.map(|repository_id| Store {
+            operator_policy_path: crate::policy::operator_path(&ctx.cwd).ok(),
+            root: root.clone(),
+            repository_id,
+            require_declared_actor: false,
+            require_declared_actor_sources: Vec::new(),
+            review_clearance: Default::default(),
+            read_only: true,
+        });
+        let delivered_closure =
+            crate::delivery_closure::analyze_bundle(&ctx.cwd, local_store.as_ref(), validated)?;
+        for related in &validated.bundle.related_changes {
+            let mut member = Bundle::parse(&related.to_bytes()?)?;
+            member.bundle.related_changes = validated
+                .bundle
+                .related_changes
+                .iter()
+                .filter(|b| b.change_id != related.change_id)
+                .cloned()
+                .collect();
+            let mut primary = validated.bundle.clone();
+            primary.related_changes.clear();
+            primary.custody = None;
+            primary.delivery_scope = None;
+            member.bundle.related_changes.push(primary);
+            let (preflight, output) = crate::operation_output::capture(|| {
+                import_events(
+                    ctx,
+                    bytes,
+                    &member,
+                    true,
+                    provenance_only,
+                    publisher,
+                    received_sha256,
+                    None,
+                    None,
+                    Some(&delivered_closure),
+                )
+            });
+            let preflight = preflight?;
+            if dry_run || preflight.exit_code != 0 {
+                println!("{output}");
+            }
+            if preflight.exit_code != 0 {
+                return Ok(preflight);
+            }
+            members.push(member);
         }
         if !dry_run {
             for member in &members {
@@ -339,6 +355,7 @@ pub(super) fn import_validated_guarded(
                     received_sha256,
                     None,
                     None,
+                    Some(&delivered_closure),
                 )
                 .map_err(|error| related_failure(error, &admitted))?;
                 introduced.extend(imported.output.introduced_event_ids.iter().cloned());
@@ -363,6 +380,7 @@ pub(super) fn import_validated_guarded(
         received_sha256,
         before_publish,
         sidecar,
+        None,
     )
     .map_err(|error| related_failure(error, &admitted))?;
     result.published |= !admitted.is_empty();
@@ -415,6 +433,7 @@ fn import_events(
     received_sha256: Option<&str>,
     before_publish: Option<&dyn Fn() -> Result<()>>,
     sidecar: Option<&crate::custody::Sidecar>,
+    delivered_closure: Option<&crate::delivery_closure::BundleClosureAnalysis>,
 ) -> Result<crate::import_authorization::ImportResult> {
     if let Some(objects) = &validated.bundle.objects {
         let mut missing = Vec::new();
@@ -669,7 +688,7 @@ fn import_events(
         validated,
         &preflight.new_events,
         &repository,
-        &closure,
+        delivered_closure.unwrap_or(&closure),
         publisher,
         received_sha256,
     )?;
@@ -889,7 +908,7 @@ fn import_events(
         validated,
         &plan.new_events,
         &incoming,
-        &locked_closure,
+        delivered_closure.unwrap_or(&locked_closure),
         publisher,
         received_sha256,
     )?;

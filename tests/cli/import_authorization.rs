@@ -3027,3 +3027,145 @@ fn scoped_and_broad_authorization_refusals_report_exact_closure_remedies() {
     received(&receiver, &path, false).assert().success();
     assert_eq!(status(&receiver, &base_bundle)["change_id"], change_id);
 }
+
+/// Claim: when an imported bundle carries related changes, closure authorization
+/// refusals and remedies name the delivered primary change rather than a related
+/// change, whether the refusal triggers on a shared repository event, on a
+/// related member's own event, or on an outside-closure event.
+#[test]
+fn authorization_refusal_on_related_change_names_delivered_change() {
+    let source = Repo::new();
+    let related = opened_change_id(&stdout(
+        source
+            .arc(&source.root)
+            .args(["begin", "rel-succ", "--target", "master"]),
+    ));
+    let rel_wt = source.home.join(".worktrees/repo-rel-succ");
+    source.commit(&rel_wt, "rel.txt", "rel\n", "feat: related");
+    let rel_head = source.head(&rel_wt);
+    stdout(source.arc(&rel_wt).args(["snapshot", &related, "--solo"]));
+    stdout(source.arc(&rel_wt).env("ARC_ACTOR", "operator").args([
+        "review",
+        &related,
+        "--verdict",
+        "approved",
+    ]));
+    stdout(source.arc(&rel_wt).args([
+        "rewrite",
+        "trailers",
+        "--from",
+        &rel_head,
+        "--no-sign",
+        "--append",
+        "Planned-by: Local <local@example.invalid>",
+    ]));
+
+    let delivered = opened_change_id(&stdout(source.arc(&source.root).args([
+        "begin",
+        "delivered-x",
+        "--target",
+        "master",
+    ])));
+    let del_wt = source.home.join(".worktrees/repo-delivered-x");
+    source.commit(&del_wt, "del.txt", "del\n", "feat: delivered");
+    stdout(source.arc(&del_wt).args(["snapshot", &delivered]));
+    stdout(
+        source
+            .arc(&source.root)
+            .args(["close", &delivered, "--superseded", &related]),
+    );
+
+    let bundle_path = source.home.join("delivered.json");
+    stdout(source.arc(&source.root).args([
+        "export",
+        &delivered,
+        "--output",
+        bundle_path.to_str().unwrap(),
+    ]));
+    let bundle: serde_json::Value =
+        serde_json::from_slice(&fs::read(&bundle_path).unwrap()).unwrap();
+    assert_eq!(bundle["change_id"], delivered);
+    assert_eq!(bundle["related_changes"][0]["change_id"], related);
+
+    // 1. Missing Rewrite capability on related change's rewrite names `delivered`.
+    let receiver = Repo::new();
+    deliver_git_objects(&source, &receiver);
+    enroll(
+        &receiver,
+        &bundle,
+        &["facts", "integration"],
+        &["tester"],
+        false,
+    );
+    let rw_refused = received(&receiver, &bundle_path, false).output().unwrap();
+    assert_eq!(rw_refused.status.code(), Some(18));
+    let rw_err = String::from_utf8_lossy(&rw_refused.stderr);
+    assert!(
+        rw_err.contains("missing capability [Rewrite]")
+            && rw_err.contains(&format!("required by {delivered}'s dependency closure"))
+            && !rw_err.contains(&format!("required by {related}'s dependency closure")),
+        "{rw_err}"
+    );
+    assert!(!receiver.root.join(".git/arc/changes").exists());
+
+    // 2. Grant Rewrite (plus actor) but omit ReviewInput: primary preflight
+    // passes and refusal happens during related member preflight, yet still
+    // attributes the closure remedy to `delivered` rather than `related`.
+    enroll(
+        &receiver,
+        &bundle,
+        &["facts", "integration", "rewrite"],
+        &["tester"],
+        false,
+    );
+    let member_refused = received(&receiver, &bundle_path, false).output().unwrap();
+    assert_eq!(member_refused.status.code(), Some(18));
+    let member_err = String::from_utf8_lossy(&member_refused.stderr);
+    assert!(
+        member_err.contains("missing capability [ReviewInput, ReviewAuthority]")
+            && member_err.contains(&format!("required by {delivered}'s dependency closure"))
+            && !member_err.contains(&format!("required by {related}'s dependency closure")),
+        "{member_err}"
+    );
+    assert!(!receiver.root.join(".git/arc/changes").exists());
+
+    // 3. Outside-closure unauthorized rewrite in a bundle carrying `related`
+    // suggests re-exporting `delivered`, not `related`.
+    let origin = bundle["repository_id"].as_str().unwrap().to_string();
+    let mut outside = bundle.clone();
+    outside["schema"] = serde_json::json!("arc-bundle/5");
+    outside.as_object_mut().unwrap().remove("delivery_scope");
+    let outside_rw = serde_json::json!({
+        "schema_version": 7,
+        "event_id": "01ZZZOUTSIDEREL00000000000",
+        "repository_id": origin,
+        "change_id": "repository",
+        "actor": "tester",
+        "created_at": "2026-10-10T00:00:09Z",
+        "event_type": "history-rewritten",
+        "mapping": { "d".repeat(40): "e".repeat(40) },
+        "reason": "unrelated rewrite"
+    });
+    outside["repository_events"] = serde_json::json!([outside_rw.clone()]);
+    outside["related_changes"][0]["repository_events"] = serde_json::json!([outside_rw]);
+    let outside_path = source.home.join("delivered-outside.json");
+    fs::write(&outside_path, json_file_bytes(&outside)).unwrap();
+    enroll(
+        &receiver,
+        &bundle,
+        &["facts", "integration", "review-input"],
+        &["tester"],
+        false,
+    );
+    let outside_refused = received(&receiver, &outside_path, false).output().unwrap();
+    assert_eq!(outside_refused.status.code(), Some(18));
+    let outside_err = String::from_utf8_lossy(&outside_refused.stderr);
+    assert!(
+        outside_err.contains("missing capability [Rewrite]")
+            && outside_err.contains(&format!("outside {delivered}'s dependency closure"))
+            && outside_err.contains(&format!("re-export {delivered}"))
+            && !outside_err.contains(&format!("re-export {related}")),
+        "{outside_err}"
+    );
+    assert!(!receiver.root.join(".git/arc/changes").exists());
+}

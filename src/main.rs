@@ -1679,16 +1679,16 @@ enum Cmd {
     ///
     /// By default (`--scope change-closure`), exports the verified transitive
     /// dependency closure of the selected change: its own events, required
-    /// related changes (active prerequisites, supersession, forge sources and
-    /// predecessors, candidate briefs), and only repository events referenced by
-    /// that closure (transitive rewrites and withdrawals, candidate ancestry and
-    /// reused evaluations/reads, baselines, landings, dispatches, retained cost
-    /// facts, and disclosures). Unrelated repository events and unrelated
-    /// rewrites stay out of ordinary delivery; cyclic, incomplete, or
-    /// contradictory dependencies refuse before anything is written. Pass
-    /// `--scope full-repository` for explicit full-repository event transport
-    /// beside the change; `arc replica export` remains the distinct command for
-    /// replica pairing and authority exchange.
+    /// related changes (supersession, forge sources and predecessors, candidate
+    /// briefs), and only repository events referenced by that closure
+    /// (transitive rewrites and withdrawals, candidate ancestry and reused
+    /// evaluations/reads, baselines, landings, dispatches, retained cost facts,
+    /// and disclosures). Unrelated repository events, unrelated rewrites, and
+    /// `blocked_by` scheduling prerequisites stay out of ordinary delivery;
+    /// cyclic, incomplete, or contradictory dependencies refuse before anything
+    /// is written. Pass `--scope full-repository` for explicit full-repository
+    /// event transport beside the change; `arc replica export` remains the
+    /// distinct command for replica pairing and authority exchange.
     ///
     /// History checksums hash compact JSON with recursively sorted object keys and a
     /// newline after each event, independent of stored field order. Exporter/project
@@ -1742,8 +1742,8 @@ enum Cmd {
         /// Write the custody sidecar into this new or empty directory
         #[arg(long, value_name = "DIR")]
         custody_dir: Option<String>,
-        /// Print an arc-export/1 summary with structured custody counts.
-        /// Requires --output <FILE>; the summary goes to stdout
+        /// Print an arc-export/2 summary with scope, inventory, and structured
+        /// custody counts. Requires --output <FILE>; the summary goes to stdout
         #[arg(long)]
         json: bool,
     },
