@@ -1462,3 +1462,232 @@ fn stacked_rebase_preserves_final_integration_checks_against_master() {
     assert!(repo.root.join("child.txt").exists());
     assert!(repo.root.join("parent2.txt").exists());
 }
+
+fn stderr_failure(cmd: &mut assert_cmd::Command) -> String {
+    let out = cmd.assert().failure();
+    String::from_utf8_lossy(&out.get_output().stderr).into_owned()
+}
+
+fn chmod_repo_events(repo: &Repo, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = repo.root.join(".git/arc/repository/events");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn stacked_rebase_disambiguates_identical_metadata_drops_and_refuses_mismatches() {
+    let repo = Repo::new();
+    let (_parent_id, parent_wt, _child_id, child_wt, _p1) =
+        stacked_pair(&repo, "parent-drop", "child-drop");
+
+    // Two child commits sharing message + GIT_AUTHOR_DATE: A adds dup.txt, B adds b.txt.
+    let same_date = "2026-01-01T00:00:00Z";
+    for (file, body) in [("dup.txt", "same\n"), ("b.txt", "only b\n")] {
+        fs::write(child_wt.join(file), body).unwrap();
+        git(&child_wt, &["add", file]);
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&child_wt)
+            .envs([
+                ("GIT_AUTHOR_DATE", same_date),
+                ("GIT_COMMITTER_DATE", same_date),
+            ])
+            .args(["commit", "-m", "wip"]);
+        assert!(cmd.output().unwrap().status.success());
+    }
+    let (b, a) = (
+        repo.head(&child_wt),
+        git_out(&child_wt, &["rev-parse", "HEAD~1"]),
+    );
+    stdout(repo.arc(&child_wt).args(["snapshot", "child-drop"]));
+
+    // Parent adds identical dup.txt -> A drops, B replays as B', patch-id disambiguates.
+    repo.commit(&parent_wt, "dup.txt", "same\n", "feat: upstream dup");
+    stdout(repo.arc(&parent_wt).args(["snapshot", "parent-drop"]));
+    stdout(
+        repo.arc(&child_wt)
+            .args(["rebase", "child-drop", "--parent", "parent-drop"]),
+    );
+    let b_prime = repo.head(&child_wt);
+    let dropped = repo
+        .arc(&repo.root)
+        .args(["history", "resolve", &a])
+        .assert()
+        .code(3);
+    assert!(String::from_utf8_lossy(&dropped.get_output().stdout).contains("dropped"));
+    let resolved_b = stdout(repo.arc(&repo.root).args(["history", "resolve", &b]));
+    assert_eq!(resolved_b.trim(), format!("{b} → {b_prime}"));
+
+    // Equal-count drop+add mismatch during manual continuation must refuse instead of zipping.
+    let (p2, p2_wt, c2, c2_wt, _) = stacked_pair(&repo, "parent-mis", "child-mis");
+    repo.commit(&c2_wt, "one.txt", "one\n", "feat: commit one");
+    repo.commit(&c2_wt, "parent.txt", "child\n", "feat: commit two");
+    stdout(repo.arc(&c2_wt).args(["snapshot", &c2]));
+    repo.commit(&p2_wt, "parent.txt", "parent\n", "feat: parent clash");
+    stdout(repo.arc(&p2_wt).args(["snapshot", &p2]));
+    repo.arc(&c2_wt)
+        .args(["rebase", &c2, "--parent", &p2])
+        .assert()
+        .code(11);
+    git(&c2_wt, &["rebase", "--skip"]);
+    repo.commit(&c2_wt, "extra.txt", "extra\n", "fix: unrelated extra");
+    let err = stderr_failure(repo.arc(&c2_wt).args(["rebase", &c2, "--continue"]));
+    assert!(err.contains("arc history rewrite --map"), "{err}");
+}
+
+#[test]
+fn stacked_rebase_guards_parent_identity_pre_move_and_recovers_post_snapshot_failure() {
+    let repo = Repo::new();
+    git(&repo.root, &["config", "user.name", "Real Dev"]);
+    git(&repo.root, &["config", "user.email", "dev@acme.org"]);
+    let (parent_id, parent_wt, child_id, child_wt, _) =
+        stacked_pair(&repo, "parent-id", "child-id");
+    let arc_real = |args: &[&str]| {
+        let mut cmd = repo.arc(&child_wt);
+        cmd.env_remove("ARC_TEST_FIXTURE_IDENTITY").args(args);
+        cmd
+    };
+    repo.commit(&child_wt, "child.txt", "child\n", "feat: child");
+    stdout(&mut arc_real(&["snapshot", &child_id]));
+    let child_before = repo.head(&child_wt);
+
+    // Parent commit authored by bot@localhost must fail BEFORE moving child.
+    fs::write(parent_wt.join("bot.txt"), "bot\n").unwrap();
+    git(&parent_wt, &["add", "bot.txt"]);
+    let bot = ["-c", "user.name=Bot", "-c", "user.email=bot@localhost"];
+    git(
+        &parent_wt,
+        &[bot[0], bot[1], bot[2], bot[3], "commit", "-m", "chore: bot"],
+    );
+    let err = stderr_failure(&mut arc_real(&[
+        "rebase", &child_id, "--parent", &parent_id,
+    ]));
+    assert!(err.contains("bot@localhost"), "{err}");
+    let intent = repo
+        .root
+        .join(format!(".git/arc/rebase-intents/{child_id}.json"));
+    assert_eq!(repo.head(&child_wt), child_before);
+    assert_eq!(patchset_event_count(&repo, &child_id), 1);
+    assert_eq!(rewrite_event_count(&repo), 0);
+    assert!(!intent.exists());
+
+    // Fix parent identity, then force rewrite-publication failure after snapshot via chmod 0500.
+    git(
+        &parent_wt,
+        &["commit", "--amend", "--reset-author", "--no-edit"],
+    );
+    chmod_repo_events(&repo, 0o500);
+    let err = stderr_failure(&mut arc_real(&[
+        "rebase", &child_id, "--parent", &parent_id,
+    ]));
+    assert!(err.contains("--continue"), "{err}");
+    let replayed = repo.head(&child_wt);
+    assert_ne!(replayed, child_before);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&intent).unwrap()).unwrap();
+    assert_eq!(saved["recorded_patchset_id"], "ps-02");
+    assert_eq!(saved["completed_head"], replayed);
+
+    // Re-running `--parent` refuses (no false exit 0); `--abort` refuses once ps-02 is recorded.
+    arc_real(&["rebase", &child_id, "--parent", &parent_id])
+        .assert()
+        .code(11);
+    arc_real(&["rebase", &child_id, "--abort"])
+        .assert()
+        .failure();
+
+    // Restore permissions; moving branch away from completed_head refuses `--continue`.
+    chmod_repo_events(&repo, 0o700);
+    repo.commit(&child_wt, "stray.txt", "stray\n", "feat: stray");
+    let err = stderr_failure(&mut arc_real(&["rebase", &child_id, "--continue"]));
+    assert!(err.contains("completed replay head"), "{err}");
+    git(&child_wt, &["reset", "--hard", &replayed]);
+
+    // `--continue` completes rewrite publication cleanly without duplicating ps-02.
+    stdout(&mut arc_real(&["rebase", &child_id, "--continue"]));
+    assert!(!intent.exists());
+    assert_eq!(patchset_event_count(&repo, &child_id), 2);
+    assert_eq!(rewrite_event_count(&repo), 1);
+    let resolved = stdout(
+        repo.arc(&repo.root)
+            .args(["history", "resolve", &child_before]),
+    );
+    assert_eq!(resolved.trim(), format!("{child_before} → {replayed}"));
+}
+
+#[test]
+fn stacked_rebase_removed_worktree_abort_head_name_check_and_slot_detach_guard() {
+    let repo = Repo::new();
+    let (parent_id, parent_wt, child_id, child_wt, _) =
+        stacked_pair(&repo, "parent-rec", "child-rec");
+    repo.commit(&child_wt, "parent.txt", "child\n", "feat: child");
+    stdout(repo.arc(&child_wt).args(["snapshot", &child_id]));
+    let old_head = repo.head(&child_wt);
+    repo.commit(&parent_wt, "parent.txt", "parent\n", "feat: parent");
+    stdout(repo.arc(&parent_wt).args(["snapshot", &parent_id]));
+    repo.arc(&child_wt)
+        .args(["rebase", &child_id, "--parent", &parent_id])
+        .assert()
+        .code(11);
+
+    // Mismatched rebase-merge/head-name must refuse `--continue`.
+    let head_name = PathBuf::from(git_out(&child_wt, &["rev-parse", "--git-dir"]))
+        .join("rebase-merge/head-name");
+    let real_head_name = fs::read_to_string(&head_name).unwrap();
+    fs::write(&head_name, "refs/heads/unrelated\n").unwrap();
+    let err = stderr_failure(
+        repo.arc(&child_wt)
+            .args(["rebase", &child_id, "--continue"]),
+    );
+    assert!(err.contains("refs/heads/unrelated"), "{err}");
+    fs::write(&head_name, &real_head_name).unwrap();
+
+    // Deleting the recorded worktree must still allow `arc rebase --abort` to clear stale state.
+    fs::remove_dir_all(&child_wt).unwrap();
+    stdout(repo.arc(&repo.root).args(["rebase", &child_id, "--abort"]));
+    assert!(!repo
+        .root
+        .join(format!(".git/arc/rebase-intents/{child_id}.json"))
+        .exists());
+    assert_eq!(
+        git_out(&repo.root, &["rev-parse", "refs/heads/arc/child-rec"]),
+        old_head
+    );
+
+    // Slot detach must refuse while a pending rebase_intent exists even without live Git rebase.
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    repo.commit(
+        &repo.root,
+        ".arc/worktrees.toml",
+        "[slots]\nsize = 1\n",
+        "test: slot pool",
+    );
+    let p_slot = change_id_of(&stdout(repo.arc(&repo.root).args(["begin", "p-slot"])));
+    let p_wt = repo.home.join(".worktrees/repo-p-slot");
+    repo.commit(&p_wt, "s.txt", "p1\n", "feat: p1");
+    let p_rev = repo.head(&p_wt);
+    let begin_out = stdout(repo.arc(&repo.root).args([
+        "begin", "c-slot", "--slot", "--base", &p_rev, "--target", "master",
+    ]));
+    let c_id = change_id_of(&begin_out);
+    let c_wt = PathBuf::from(
+        begin_out
+            .lines()
+            .find_map(|l| l.strip_prefix("worktree: "))
+            .unwrap(),
+    );
+    repo.commit(&c_wt, "c.txt", "c1\n", "feat: c1");
+    stdout(repo.arc(&c_wt).args(["snapshot", &c_id]));
+    repo.commit(&p_wt, "s2.txt", "p2\n", "feat: p2");
+    chmod_repo_events(&repo, 0o500);
+    repo.arc(&c_wt)
+        .args(["rebase", &c_id, "--parent", &p_slot])
+        .assert()
+        .failure();
+    chmod_repo_events(&repo, 0o700);
+    let close_out = stdout(repo.arc(&repo.root).args(["close", &c_id, "--abandoned"]));
+    assert!(
+        close_out.contains("guarded stacked rebase in progress"),
+        "{close_out}"
+    );
+}

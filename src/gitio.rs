@@ -3431,6 +3431,23 @@ pub fn rebase_abort(cwd: &Path) -> Result<()> {
     )
 }
 
+/// Branch ref named by an in-progress Git rebase's `head-name` file, if present.
+pub fn rebase_head_name(cwd: &Path) -> Result<Option<String>> {
+    let admin = worktree_admin_dir(cwd)?;
+    for dir in ["rebase-merge", "rebase-apply"] {
+        let path = admin.join(dir).join("head-name");
+        match fs::read_to_string(&path) {
+            Ok(text) if !text.trim().is_empty() => return Ok(Some(text.trim().to_string())),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot read {}", path.display()))
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Old-to-new commit pairs recorded in Git's in-progress `rebase-merge/rewritten-list`.
 ///
 /// Absent when no merge-backend rebase is active or before any commit has finished.

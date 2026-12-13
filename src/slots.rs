@@ -2190,6 +2190,22 @@ pub fn detach(
     if state.lease.as_ref().map(|lease| lease.token.as_str()) != Some(token) {
         bail!("token {token} does not hold the lease on {name}");
     }
+    if let Ok(Some(store)) = crate::store::Store::resolve_root(cwd)
+        .and_then(|root| crate::store::Store::open_at_for(&root, cwd))
+    {
+        let slot_path = crate::config::resolved(&path);
+        let lease_change = state.lease.as_ref().and_then(|l| l.change_id.as_deref());
+        if let Some(pending) = store.rebase_intents()?.into_iter().find(|intent| {
+            lease_change == Some(intent.change_id.as_str())
+                || crate::config::resolved(Path::new(&intent.worktree)) == slot_path
+        }) {
+            let id = &pending.change_id;
+            return Ok(Finished::Kept(format!(
+                "{} has a guarded stacked rebase in progress for {id}; finish with `arc rebase {id} --continue` or abort with `arc rebase {id} --abort`",
+                path.display()
+            )));
+        }
+    }
     if path.exists() {
         pool.require_owned(cwd, &state)?;
         if gitio::rebase_in_progress(&path)? {

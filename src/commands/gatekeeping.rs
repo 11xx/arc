@@ -4055,6 +4055,13 @@ fn ensure_target_declared_actor_if_readable(
     Ok(())
 }
 
+fn commit_metadata_matches(old: &gitio::RawCommit, new: &gitio::RawCommit) -> bool {
+    old.author.name == new.author.name
+        && old.author.email == new.author.email
+        && old.author.date == new.author.date
+        && old.message == new.message
+}
+
 /// Build an exact, verified old-to-new commit mapping for `old_commits`
 /// replayed onto `parent_rev` ending at `new_head`.
 fn build_rebase_mapping(
@@ -4136,9 +4143,15 @@ fn build_rebase_mapping(
                 short_rev(old)
             );
         };
-        if let Some(&ni) = new_index.get(new.as_str()) {
-            anchors.push((oi, ni));
-        }
+        let Some(&ni) = new_index.get(new.as_str()) else {
+            bail!(
+                "captured rebase pair for {} names {} outside the replayed range; record the mapping explicitly with `arc history rewrite --map` and `arc snapshot --base {}`",
+                short_rev(old),
+                short_rev(new),
+                parent_rev
+            );
+        };
+        anchors.push((oi, ni));
     }
     anchors.sort_by_key(|&(oi, _)| oi);
     for window in anchors.windows(2) {
@@ -4147,28 +4160,10 @@ fn build_rebase_mapping(
         }
     }
 
-    if new_commits.len() == old_commits.len() {
-        let mut mapping = BTreeMap::new();
-        for (idx, (old, new)) in old_commits.iter().zip(&new_commits).enumerate() {
-            if let Some(expected) = captured.get(old) {
-                if expected != new {
-                    bail!(
-                        "captured rebase mapping for {} ({}) disagrees with resulting commit {} at position {}",
-                        short_rev(old),
-                        short_rev(expected),
-                        short_rev(new),
-                        idx + 1
-                    );
-                }
-            }
-            mapping.insert(old.clone(), Some(new.clone()));
-        }
-        return Ok(mapping);
-    }
-
-    // Fewer new commits than old commits (e.g., an already-upstream commit became
-    // empty and was dropped). Match anchored pairs first, then match unanchored
-    // segments in strictly increasing order by preserved author stamp + message.
+    // Verify every unanchored segment by metadata and (when metadata is not
+    // unique within the segment) stable Git patch-id, requiring a single
+    // strictly increasing assignment across both equal-count and dropped-commit
+    // outcomes.
     let old_refs: Vec<&str> = old_commits.iter().map(String::as_str).collect();
     let new_refs: Vec<&str> = new_commits.iter().map(String::as_str).collect();
     let old_raw = gitio::read_commits(cwd, &old_refs)?;
@@ -4181,30 +4176,89 @@ fn build_rebase_mapping(
     segments.push((old_commits.len(), new_commits.len()));
 
     for (seg_old_end, seg_new_end) in segments {
-        let mut scan_old = prev_old;
-        for (ni, new_c) in new_raw.iter().enumerate().take(seg_new_end).skip(prev_new) {
-            let mut found = None;
-            for (oi, old_c) in old_raw.iter().enumerate().take(seg_old_end).skip(scan_old) {
-                if old_c.author.name == new_c.author.name
-                    && old_c.author.email == new_c.author.email
-                    && old_c.author.date == new_c.author.date
-                    && old_c.message == new_c.message
-                {
-                    found = Some(oi);
-                    break;
+        let old_len = seg_old_end - prev_old;
+        let new_len = seg_new_end - prev_new;
+        if new_len > old_len {
+            bail!(
+                "replayed segment has {} commit(s) while the original segment had {}; record the mapping explicitly with `arc history rewrite --map` and `arc snapshot --base {}`",
+                new_len,
+                old_len,
+                parent_rev
+            );
+        }
+        if new_len > 0 {
+            let meta: Vec<Vec<bool>> = (0..new_len)
+                .map(|j| {
+                    (0..old_len)
+                        .map(|i| {
+                            commit_metadata_matches(&old_raw[prev_old + i], &new_raw[prev_new + j])
+                        })
+                        .collect()
+                })
+                .collect();
+            let needs_patch_id = meta
+                .iter()
+                .any(|row| row.iter().filter(|&&m| m).count() > 1)
+                || (0..old_len).any(|a| {
+                    ((a + 1)..old_len).any(|b| {
+                        commit_metadata_matches(&old_raw[prev_old + a], &old_raw[prev_old + b])
+                    })
+                });
+            let allowed: Vec<Vec<bool>> = if needs_patch_id {
+                let old_pids: Vec<_> = old_commits[prev_old..seg_old_end]
+                    .iter()
+                    .map(|oid| gitio::patch_id(cwd, oid))
+                    .collect::<Result<_>>()?;
+                let new_pids: Vec<_> = new_commits[prev_new..seg_new_end]
+                    .iter()
+                    .map(|oid| gitio::patch_id(cwd, oid))
+                    .collect::<Result<_>>()?;
+                (0..new_len)
+                    .map(|j| {
+                        let strong: Vec<bool> = (0..old_len)
+                            .map(|i| {
+                                meta[j][i] && old_pids[i].is_some() && old_pids[i] == new_pids[j]
+                            })
+                            .collect();
+                        if strong.iter().any(|&s| s) {
+                            strong
+                        } else {
+                            meta[j].clone()
+                        }
+                    })
+                    .collect()
+            } else {
+                meta
+            };
+
+            let mut dp = vec![vec![0u8; old_len + 1]; new_len + 1];
+            dp[new_len].fill(1);
+            for j in (0..new_len).rev() {
+                for i in (0..old_len).rev() {
+                    let take = if allowed[j][i] { dp[j + 1][i + 1] } else { 0 };
+                    dp[j][i] = dp[j][i + 1].saturating_add(take).min(2);
                 }
             }
-            let Some(oi) = found else {
+            if dp[0][0] != 1 {
+                let detail = if dp[0][0] == 0 {
+                    "no matching commit sequence"
+                } else {
+                    "multiple candidate commits match"
+                };
                 bail!(
-                    "cannot unambiguously map replayed commit {} back to original range ({} -> {} commits); record the mapping explicitly with `arc history rewrite --map` and `arc snapshot --base {}`",
-                    short_rev(&new_commits[ni]),
+                    "cannot unambiguously map replayed commits back to original range ({} -> {} commits: {detail}); record the mapping explicitly with `arc history rewrite --map` and `arc snapshot --base {parent_rev}`",
                     old_commits.len(),
-                    new_commits.len(),
-                    parent_rev
+                    new_commits.len()
                 );
-            };
-            matched.insert(oi, ni);
-            scan_old = oi + 1;
+            }
+            let mut i = 0usize;
+            for (j, row) in allowed.iter().enumerate() {
+                while !(row[i] && dp[j + 1][i + 1] == 1) {
+                    i += 1;
+                }
+                matched.insert(prev_old + i, prev_new + j);
+                i += 1;
+            }
         }
         if seg_old_end < old_commits.len() && seg_new_end < new_commits.len() {
             matched.insert(seg_old_end, seg_new_end);
@@ -4334,7 +4388,8 @@ fn complete_stacked_rebase(
                 .with_context(|| {
                     format!(
                         "{patchset_id} is recorded at {replayed_tip}, but the {count}-commit \
-                         history-rewritten map failed to publish"
+                         history-rewritten map failed to publish; finish publishing with \
+                         `arc rebase {child_id} --continue`"
                     )
                 })?;
             println!("history rewrite recorded: {count} revisions");
@@ -4437,8 +4492,6 @@ fn rebase_onto_parent(
         gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &initial_child.branch))?;
     let pinned_parent_head =
         gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &initial_parent.branch))?;
-    let _pinned_target_head =
-        gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &initial_child.target_branch))?;
     let pinned_previous_base = resolve_previous_base(
         &ctx.cwd,
         &store,
@@ -4538,7 +4591,6 @@ fn rebase_onto_parent(
 
     let child_head = gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &child_st.branch))?;
     let parent_head = gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &parent_st.branch))?;
-    let _target_head = gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &child_st.target_branch))?;
     if parent_head != pinned_parent_head {
         bail!(
             "parent change {parent_id} moved from {} to {} before locks were acquired; nothing was replayed — re-run `arc rebase {child_id} --parent {parent_id}`",
@@ -4591,6 +4643,9 @@ fn rebase_onto_parent(
     ensure_no_conflicting_rewrites(&store, &old_commits)?;
 
     // Authority, claim, and commit-health checks before branch mutation.
+    // Check both parent commits on the integration target and the child's
+    // replayed range so post-move snapshot_holding cannot fail on reserved
+    // identities carried by either range.
     ensure_target_declared_actor_if_readable(ctx, &store, &child_st)?;
     super::review::ensure_attribution_over_claim(
         ctx,
@@ -4598,6 +4653,7 @@ fn rebase_onto_parent(
         requested_contributors.is_some(),
         chrono::Utc::now(),
     )?;
+    crate::git_health::guard_patchset(&ctx.cwd, &child_st.target_branch, &parent_head)?;
     crate::git_health::guard_patchset(&ctx.cwd, &previous_base, &child_head)?;
 
     let replay_of = child_st
@@ -4629,34 +4685,54 @@ fn rebase_onto_parent(
         println!("retained: {} {}", created.name, created.new);
     }
 
-    match gitio::replay_onto(
+    // Persist intent before mutating the branch so any post-move failure
+    // (conflict, snapshot error, or rewrite publication error) remains
+    // recoverable via `--continue` or `--abort`.
+    let mut persisted = crate::store::StackedRebaseState {
+        version: crate::store::StackedRebaseState::VERSION,
+        change_id: child_id.clone(),
+        branch: child_st.branch.clone(),
+        worktree: wt.to_string_lossy().into_owned(),
+        target_branch: child_st.target_branch.clone(),
+        parent_change_id: parent_id.clone(),
+        parent_branch: parent_st.branch.clone(),
+        parent_rev: parent_head.clone(),
+        previous_base: previous_base.clone(),
+        old_head: child_head.clone(),
+        old_commits: old_commits.clone(),
+        replay_of_patchset: replay_of.map(|ps| ps.id.clone()),
+        requested_contributors: requested_contributors.clone(),
+        started_at,
+        captured_mapping: BTreeMap::new(),
+        recorded_patchset_id: None,
+        completed_head: None,
+    };
+    store.write_rebase_intent(&persisted)?;
+
+    let outcome = match gitio::replay_onto(
         &wt,
         &child_st.branch,
         &previous_base,
         &parent_head,
         &child_head,
-    )? {
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let unmoved = !gitio::rebase_in_progress(&wt).unwrap_or(true)
+                && gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &child_st.branch))
+                    .ok()
+                    .as_deref()
+                    == Some(child_head.as_str());
+            if unmoved {
+                let _ = store.clear_rebase_intent(&child_id);
+            }
+            return Err(error);
+        }
+    };
+
+    match outcome {
         gitio::ReplayOutcome::Stopped => {
-            let captured_mapping = gitio::rebase_rewritten_list(&wt)?;
-            let persisted = crate::store::StackedRebaseState {
-                version: crate::store::StackedRebaseState::VERSION,
-                change_id: child_id.clone(),
-                branch: child_st.branch.clone(),
-                worktree: wt.to_string_lossy().into_owned(),
-                target_branch: child_st.target_branch.clone(),
-                parent_change_id: parent_id.clone(),
-                parent_branch: parent_st.branch.clone(),
-                parent_rev: parent_head.clone(),
-                previous_base: previous_base.clone(),
-                old_head: child_head.clone(),
-                old_commits,
-                replay_of_patchset: replay_of.map(|ps| ps.id.clone()),
-                requested_contributors,
-                started_at,
-                captured_mapping,
-                recorded_patchset_id: None,
-                completed_head: None,
-            };
+            persisted.captured_mapping = gitio::rebase_rewritten_list(&wt)?;
             store.write_rebase_intent(&persisted)?;
             let conflicts = gitio::unmerged_paths(&wt)?;
             println!(
@@ -4681,6 +4757,8 @@ fn rebase_onto_parent(
                 gitio::ReplayOutcome::Replayed { tip } => tip.clone(),
                 _ => gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &child_st.branch))?,
             };
+            persisted.completed_head = Some(replayed.clone());
+            store.write_rebase_intent(&persisted)?;
             let mapping = build_rebase_mapping(
                 &ctx.cwd,
                 &old_commits,
@@ -4738,7 +4816,7 @@ fn rebase_onto_parent(
                 request,
                 child_transition,
                 parent_transition,
-                None,
+                Some(persisted),
                 verify_requested,
             )
         }
@@ -4834,7 +4912,8 @@ fn rebase_continue_stacked(
 
     let _slot_use = crate::slots::exclusive_in(&wt)?;
 
-    if gitio::rebase_in_progress(&wt)? {
+    let replayed_tip = if gitio::rebase_in_progress(&wt)? {
+        verify_rebase_head_name(&wt, &state.branch, &child_id, "continue")?;
         let conflicts = gitio::unmerged_paths(&wt)?;
         if !conflicts.is_empty() {
             println!(
@@ -4882,7 +4961,12 @@ fn rebase_continue_stacked(
                 println!("  arc rebase {child_id} --abort");
                 return Ok(status::Blocker::NeedsRebase.exit_code());
             }
-            gitio::ReplayOutcome::Rebased | gitio::ReplayOutcome::Replayed { .. } => {}
+            gitio::ReplayOutcome::Rebased | gitio::ReplayOutcome::Replayed { .. } => {
+                let tip = gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &state.branch))?;
+                state.completed_head = Some(tip.clone());
+                store.write_rebase_intent(&state)?;
+                tip
+            }
         }
     } else {
         if gitio::current_branch(&wt)?.as_deref() != Some(state.branch.as_str()) {
@@ -4901,16 +4985,30 @@ fn rebase_continue_stacked(
             );
             return Ok(status::Blocker::NeedsRebase.exit_code());
         }
-    }
-
-    let replayed_tip = gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &state.branch))?;
-    if replayed_tip == state.old_head && state.completed_head.is_none() {
-        bail!(
-            "no Git rebase is in progress and {} is still at pre-rebase head {}; no replay occurred — clear saved rebase state with `arc rebase {child_id} --abort`",
-            state.branch,
-            short_rev(&state.old_head)
-        );
-    }
+        let live_head = gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &state.branch))?;
+        if let Some(completed) = state.completed_head.clone() {
+            if live_head != completed {
+                bail!(
+                    "{} moved from completed replay head {} to {}; refusing to finish stacked rebase of {child_id} automatically",
+                    state.branch,
+                    short_rev(&completed),
+                    short_rev(&live_head)
+                );
+            }
+            completed
+        } else {
+            if live_head == state.old_head {
+                bail!(
+                    "no Git rebase is in progress and {} is still at pre-rebase head {}; no replay occurred — clear saved rebase state with `arc rebase {child_id} --abort`",
+                    state.branch,
+                    short_rev(&state.old_head)
+                );
+            }
+            state.completed_head = Some(live_head.clone());
+            store.write_rebase_intent(&state)?;
+            live_head
+        }
+    };
 
     let mapping = build_rebase_mapping(
         &ctx.cwd,
@@ -4946,6 +5044,57 @@ fn rebase_continue_stacked(
     )
 }
 
+fn verify_rebase_head_name(wt: &Path, branch: &str, child_id: &str, action: &str) -> Result<()> {
+    let expected = format!("refs/heads/{branch}");
+    let active = gitio::rebase_head_name(wt)?;
+    if active.as_deref() != Some(expected.as_str()) {
+        bail!(
+            "Git rebase in {} targets {} instead of {expected}; refusing to {action} stacked rebase of {child_id}",
+            wt.display(),
+            active.as_deref().unwrap_or("an unknown ref")
+        );
+    }
+    Ok(())
+}
+
+/// Restore a branch whose unrecorded replay moved it to `expected_current`
+/// back to `old_head` via compare-and-swap, keeping any live checkout in sync.
+fn restore_replayed_branch(
+    cwd: &Path,
+    branch: &str,
+    expected_current: &str,
+    old_head: &str,
+    checkout: Option<&Path>,
+) -> Result<()> {
+    gitio::rev_parse(cwd, &format!("{old_head}^{{commit}}")).with_context(|| {
+        format!(
+            "pre-rebase head {} is no longer reachable",
+            short_rev(old_head)
+        )
+    })?;
+    let refname = format!("refs/heads/{branch}");
+    if let Some(wt) = checkout {
+        if gitio::current_branch(wt)?.as_deref() != Some(branch) {
+            bail!("worktree {} is not on branch {:?}", wt.display(), branch);
+        }
+        if !gitio::is_clean(wt)? {
+            bail!(
+                "worktree {} has uncommitted changes; clean it before restoring {branch}",
+                wt.display()
+            );
+        }
+        gitio::git(
+            wt,
+            &["read-tree", "-n", "-m", "-u", expected_current, old_head],
+        )?;
+        gitio::git(cwd, &["update-ref", &refname, old_head, expected_current])?;
+        gitio::git(wt, &["read-tree", "-m", "-u", expected_current, old_head])?;
+    } else {
+        gitio::git(cwd, &["update-ref", &refname, old_head, expected_current])?;
+    }
+    Ok(())
+}
+
 fn rebase_abort_stacked(ctx: &Ctx, reference: &str) -> Result<i32> {
     let store = ctx.store()?;
     let child_id = store.resolve_change(reference)?;
@@ -4975,35 +5124,71 @@ fn rebase_abort_stacked(ctx: &Ctx, reference: &str) -> Result<i32> {
     }
 
     let wt = PathBuf::from(&state.worktree);
-    if !wt.is_dir() {
-        bail!("recorded rebase worktree {} no longer exists", wt.display());
-    }
-    if let Some(prefix) = ctx.excluded_by_sandbox(&wt)? {
-        bail!(
-            "recorded rebase worktree {} lies outside the sandbox at {}",
+    let recorded_exists = wt.is_dir();
+    let checkout = if recorded_exists {
+        Some(wt.clone())
+    } else {
+        gitio::worktree_for_branch(&ctx.cwd, &state.branch)?.filter(|path| path.is_dir())
+    };
+    let _slot_use = if let Some(dir) = &checkout {
+        if let Some(prefix) = ctx.excluded_by_sandbox(dir)? {
+            bail!(
+                "rebase worktree {} lies outside the sandbox at {}",
+                dir.display(),
+                prefix.display()
+            );
+        }
+        let slot_use = crate::slots::exclusive_in(dir)?;
+        if gitio::rebase_in_progress(dir)? {
+            if !recorded_exists {
+                bail!(
+                    "branch {} has a live Git rebase in {}; abort or finish it there first",
+                    state.branch,
+                    dir.display()
+                );
+            }
+            verify_rebase_head_name(dir, &state.branch, &child_id, "abort")?;
+            gitio::rebase_abort(dir)?;
+            if gitio::rebase_in_progress(dir)? {
+                bail!(
+                    "Git rebase is still in progress in {} after `git rebase --abort`",
+                    dir.display()
+                );
+            }
+        }
+        Some(slot_use)
+    } else {
+        None
+    };
+
+    if !recorded_exists && !gitio::branch_exists(&ctx.cwd, &state.branch) {
+        store.clear_rebase_intent(&child_id)?;
+        println!(
+            "cleared stale stacked rebase state for {child_id} (recorded worktree {} and branch {} no longer exist)",
             wt.display(),
-            prefix.display()
+            state.branch
         );
+        return Ok(0);
     }
 
-    let _slot_use = crate::slots::exclusive_in(&wt)?;
-    if gitio::rebase_in_progress(&wt)? {
-        gitio::rebase_abort(&wt)?;
-    }
-    if gitio::rebase_in_progress(&wt)? {
-        bail!(
-            "Git rebase is still in progress in {} after `git rebase --abort`",
-            wt.display()
-        );
-    }
     let current_head = gitio::fresh_read(|| gitio::branch_head(&ctx.cwd, &state.branch))?;
     if current_head != state.old_head {
-        bail!(
-            "{} is at {} rather than pre-rebase head {}; refusing to discard an already-moved branch",
-            state.branch,
-            short_rev(&current_head),
-            short_rev(&state.old_head)
-        );
+        if state.completed_head.as_deref() == Some(current_head.as_str()) {
+            restore_replayed_branch(
+                &ctx.cwd,
+                &state.branch,
+                &current_head,
+                &state.old_head,
+                checkout.as_deref(),
+            )?;
+        } else {
+            bail!(
+                "{} is at {} rather than pre-rebase head {}; refusing to discard an already-moved branch",
+                state.branch,
+                short_rev(&current_head),
+                short_rev(&state.old_head)
+            );
+        }
     }
     store.clear_rebase_intent(&child_id)?;
     println!(
