@@ -34,6 +34,7 @@ mod forge_view;
 mod gate_budget;
 mod gate_concurrency;
 mod gate_diagnostics;
+mod gate_overruns;
 mod gate_raise;
 mod gate_suspension;
 mod gate_trailers;
@@ -791,7 +792,8 @@ enum Cmd {
     /// duration_ms samples are identified and excluded from budget shares. Lists budgets,
     /// totals, budget suspensions in force, recent landing costs with the
     /// preparation they paid, arc's own command time and landing time, the
-    /// latest over-budget run and receipt cost kinds
+    /// latest over-budget run, receipt cost kinds, and deduplicated grouped
+    /// overrun observations with verified landing links and explicit join gaps
     /// (arc guide gate-costs). Reads record
     /// no events and do not require a parseable append policy. JSON: arc-gates/1.
     Gates {

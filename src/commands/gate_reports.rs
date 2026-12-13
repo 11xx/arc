@@ -28,6 +28,7 @@ pub(super) struct GateReport {
     budget_warning: Option<String>,
     /// The budget suspensions in force on this ledger now.
     budget_suspensions: Vec<crate::gate_suspension::Suspension>,
+    pub(super) overruns: crate::gate_overruns::Report,
     pub(super) gates: Vec<GateRow>,
     pub(super) failures: Vec<ReadFailure>,
 }
@@ -266,12 +267,23 @@ fn collect_declarations(
     let mut failures = Vec::new();
     let mut integrated_changes = 0;
     let mut landing_costs = landing::Costs::new(cwd, repository)?;
+    let mut overrun_collector = crate::gate_overruns::Collector::new();
+    let mut budget_suspensions = Vec::new();
     if let Some(store) = store {
         let read = store.read()?;
+        let repo_events = read.repository_events()?;
+        for event in repo_events {
+            overrun_collector.observe_event(event);
+        }
+        budget_suspensions = crate::gate_suspension::in_force(
+            &crate::gate_suspension::recorded(repo_events, &store.repository_id),
+            chrono::Utc::now(),
+        );
         for id in read.change_ids()? {
             let events = match read.held_events(&id) {
                 Ok(events) => events,
                 Err(error) => {
+                    overrun_collector.record_unreadable_change();
                     failures.push(ReadFailure {
                         change_id: id,
                         error: format!("{error:#}"),
@@ -293,6 +305,7 @@ fn collect_declarations(
             integrated_changes += usize::from(integrated);
             let mut failed_first = false;
             for event in events.iter() {
+                overrun_collector.observe_event(event);
                 match &event.payload {
                     Payload::VerificationRecorded {
                         gate,
@@ -469,10 +482,8 @@ fn collect_declarations(
         unclaimed_paths,
         budget_declared,
         budget_warning,
-        budget_suspensions: store
-            .map(crate::gate_suspension::in_force_on)
-            .transpose()?
-            .unwrap_or_default(),
+        budget_suspensions,
+        overruns: overrun_collector.finish().report,
         budget_rules,
         budget_errors,
         integration_budget_sum_ms,
@@ -538,6 +549,7 @@ pub(super) fn render(report: &GateReport) {
     for error in &report.budget_errors {
         println!("{error}");
     }
+    report.overruns.render();
     println!("tracked paths nobody names: {}", report.unclaimed_paths);
     println!(
         "gate  runs  base-passes  reused  selected-out  median  p90  worst  ever-failed  last-failed-first"

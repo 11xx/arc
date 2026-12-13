@@ -2493,3 +2493,278 @@ fn pair_requires_the_private_namespace_before_running_project_code() {
     }
     assert_eq!(before, tree_bytes(&repo.root));
 }
+
+/// Claim: `arc gates` reconstructs deduplicated overrun observations, groups by
+/// comparable gate identity, links shared multi-member landings to one execution
+/// and one landed tree, excludes failures/timeouts/attestations/unmeasured runs
+/// and interrupted landings while surfacing explicit join gaps, leaves the
+/// ledger untouched, and preserves existing strict over-budget refusal.
+#[test]
+fn overrun_observations_group_deduplicate_reconstruct_landings_and_preserve_strict_eligibility() {
+    let repo = Repo::new();
+    repo.redeclare_gates(
+        "[gates.unit]\ncommand = \"true\"\nbudget = \"1s\"\n[budget]\ntotal = \"1s\"\n",
+    );
+
+    // 1. Repeated genuine runs on the same tree + strict eligibility negative control.
+    let (alpha, alpha_wt, _) = change_with_patchset(&repo, "alpha");
+    repo.arc(&alpha_wt)
+        .args(["review", &alpha, "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&alpha_wt)
+        .args(["verify", "--gate", "unit"])
+        .assert()
+        .success();
+    // Exact equality (1000ms == 1000ms) is strictly on-time, not an overrun.
+    rewrite_event(&repo, &alpha, "verification-recorded", |v| {
+        v["run_ms"] = json!(1000);
+        v["budget_at_run"]["run_ms"] = json!(1000);
+        v["budget_at_run"]["excess_ms"] = json!(0);
+        v["budget_at_run"]["verdict"] = json!("within-budget");
+    });
+    // Second genuine re-execution on the exact same tree, strictly over budget (+500ms).
+    repo.arc(&alpha_wt)
+        .args(["verify", "--gate", "unit", "--rerun"])
+        .assert()
+        .success();
+    // Mark the second verification as a slow pass judged over-budget so strict
+    // eligibility refusal is exercised deterministically.
+    rewrite_event(&repo, &alpha, "verification-recorded", |v| {
+        v["result"] = json!("pass");
+        v["exit_code"] = json!(0);
+        v["run_ms"] = json!(1500);
+        v["budget_at_run"]["run_ms"] = json!(1500);
+        v["budget_at_run"]["excess_ms"] = json!(500);
+        v["budget_at_run"]["verdict"] = json!("over-budget");
+    });
+
+    // Negative control: S1 is read-only observation only; a slow over-budget
+    // pass under legacy/strict policy MUST still fail readiness and refuse integration.
+    let check = json_stdout_any_status(repo.arc(&repo.root).args(["check", &alpha, "--json"]));
+    assert_eq!(
+        check["ready"], false,
+        "strict budget refusal must hold: {check}"
+    );
+    repo.arc(&repo.root)
+        .args(["integrate", &alpha])
+        .assert()
+        .failure();
+
+    // 2. Shared multi-member landing via `arc land` (1 execution, 1 landed tree, 2 members).
+    let (land_a, land_a_wt, _) = change_with_patchset(&repo, "land-a");
+    repo.arc(&land_a_wt)
+        .args(["review", &land_a, "--verdict", "approved"])
+        .assert()
+        .success();
+    let (land_b, land_b_wt, _) = change_with_patchset(&repo, "land-b");
+    repo.arc(&land_b_wt)
+        .args(["review", &land_b, "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["land", &land_a, &land_b])
+        .assert()
+        .success();
+
+    // 3. Open the historical change and the v2 declaration/budget change via
+    // normal CLI commands before injecting synthetic raw-event fixtures.
+    let (legacy, _, _) = change_with_patchset(&repo, "legacy-hist");
+    repo.redeclare_gates(
+        "[gates.unit]\ncommand = \"true # v2\"\nbudget = \"2s\"\n[budget]\ntotal = \"2s\"\n",
+    );
+    let (v2, v2_wt, _) = change_with_patchset(&repo, "v2-chg");
+    repo.arc(&v2_wt)
+        .args(["verify", "--gate", "unit"])
+        .assert()
+        .success();
+    rewrite_event(&repo, &v2, "verification-recorded", |v| {
+        v["run_ms"] = json!(900);
+        v["budget_at_run"]["run_ms"] = json!(900);
+        v["budget_at_run"]["excess_ms"] = json!(0);
+        v["budget_at_run"]["verdict"] = json!("within-budget");
+    });
+
+    // 4. Mark the shared landing's verification receipt as a slow suspended pass
+    // (with a valid bounded suspension matching gate_budget::judge) and
+    // duplicate the exact receipt (same origin + gate + run_id, new event_id)
+    // onto land_a to simulate an imported duplicate receipt.
+    let mut shared_receipt: Option<Value> = None;
+    for cid in [&land_a, &land_b] {
+        let dir = event_dir(&repo, cid);
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let mut val: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            if val["event_type"] == "verification-recorded" && val["gate"] == "unit" {
+                val["run_ms"] = json!(1250);
+                val["budget_at_run"]["run_ms"] = json!(1250);
+                val["budget_at_run"]["excess_ms"] = json!(250);
+                val["budget_at_run"]["verdict"] = json!("suspended");
+                val["budget_at_run"]["suspension"] = json!({
+                    "event_id": "01J00000000000000000000000",
+                    "actor": "operator",
+                    "reason": "fixture busy host",
+                    "since": "2026-12-12T00:00:00Z",
+                    "until": "2026-12-12T01:00:00Z",
+                    "gates": ["unit"]
+                });
+                fs::write(&path, serde_json::to_vec(&val).unwrap()).unwrap();
+                shared_receipt = Some(val);
+            }
+        }
+    }
+    let mut dup = shared_receipt.expect("shared landing recorded one unit receipt");
+    let dup_id = ulid::Ulid::new().to_string();
+    dup["event_id"] = json!(dup_id);
+    dup["change_id"] = json!(land_a);
+    fs::write(
+        event_dir(&repo, &land_a).join(format!("{dup_id}.json")),
+        serde_json::to_vec(&dup).unwrap(),
+    )
+    .unwrap();
+
+    // 5. Non-qualifying runs (over-budget failure, timeout, attestation, unmeasured)
+    // plus an interrupted landing attempt and a legacy closed integration (join gap).
+    copy_event(&repo, &alpha, "verification-recorded", |v| {
+        v["run_id"] = json!("run-failed-over");
+        v["result"] = json!("fail");
+        v["exit_code"] = json!(1);
+        v["run_ms"] = json!(1800);
+        v["budget_at_run"]["run_ms"] = json!(1800);
+        v["budget_at_run"]["excess_ms"] = json!(800);
+        v["budget_at_run"]["verdict"] = json!("over-budget");
+    });
+    copy_event(&repo, &alpha, "verification-recorded", |v| {
+        v["run_id"] = json!("run-timed-out");
+        v["result"] = json!("fail");
+        v["exit_code"] = json!(124);
+        v["timed_out"] = json!(true);
+        v["run_ms"] = json!(10000);
+        v["budget_at_run"]["run_ms"] = json!(10000);
+        v["budget_at_run"]["excess_ms"] = json!(9000);
+        v["budget_at_run"]["verdict"] = json!("over-budget");
+    });
+    copy_event(&repo, &alpha, "verification-recorded", |v| {
+        v["run_id"] = json!("run-attested");
+        v["result"] = json!("pass");
+        v["timed_out"] = json!(false);
+        v["attested"] = json!(true);
+        v.as_object_mut().unwrap().remove("exit_code");
+        v["run_ms"] = json!(1600);
+    });
+    copy_event(&repo, &alpha, "verification-recorded", |v| {
+        v["run_id"] = json!("run-unmeasured");
+        v["result"] = json!("pass");
+        v["timed_out"] = json!(false);
+        v["attested"] = json!(false);
+        v["exit_code"] = json!(0);
+        v.as_object_mut().unwrap().remove("run_ms");
+        v["budget_at_run"]["run_ms"] = Value::Null;
+        v["budget_at_run"]["verdict"] = json!("unmeasured");
+    });
+
+    // Interrupted landing-prepared in repository events (never completed/abandoned).
+    let repo_id =
+        serde_json::from_slice::<Value>(&fs::read(repo.root.join(".git/arc/config.json")).unwrap())
+            .unwrap()["repository_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let repo_events_dir = repo.root.join(".git/arc/repository/events");
+    fs::create_dir_all(&repo_events_dir).unwrap();
+    let prep_id = ulid::Ulid::new().to_string();
+    fs::write(
+        repo_events_dir.join(format!("{prep_id}.json")),
+        serde_json::to_vec(&json!({
+            "schema_version": 15,
+            "event_id": prep_id,
+            "repository_id": repo_id,
+            "change_id": "repository",
+            "actor": "tester",
+            "created_at": "2026-12-12T00:00:00Z",
+            "event_type": "landing-prepared",
+            "attempt": "land-interrupted-1",
+            "target_branch": "master",
+            "target_before": "0000000000000000000000000000000000000000",
+            "members": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Legacy closed integration without direct receipt link.
+    let closed_id = ulid::Ulid::new().to_string();
+    fs::write(
+        event_dir(&repo, &legacy).join(format!("{closed_id}.json")),
+        serde_json::to_vec(&json!({
+            "schema_version": 15,
+            "event_id": closed_id,
+            "repository_id": repo_id,
+            "change_id": legacy,
+            "actor": "tester",
+            "created_at": "2026-12-12T00:00:01Z",
+            "event_type": "change-closed",
+            "outcome": "integrated",
+            "integrated_commit": "1111111111111111111111111111111111111111"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Read-only invariant: `arc gates` writes nothing to `.git/arc`.
+    let before = tree_bytes(&repo.root.join(".git/arc"));
+    let report = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    let text = stdout(repo.arc(&repo.root).arg("gates"));
+    assert_eq!(before, tree_bytes(&repo.root.join(".git/arc")));
+    assert_eq!(report["schema"], "arc-gates/1");
+
+    let overruns = &report["overruns"];
+    let groups = overruns["groups"].as_array().unwrap();
+    assert_eq!(
+        groups.len(),
+        2,
+        "budget/command change splits groups: {overruns}"
+    );
+
+    // Group 0: the 1s group (sorted first because it has 2 slow passes).
+    let g1 = &groups[0];
+    assert_eq!(g1["key"]["gate"], "unit");
+    assert_eq!(g1["key"]["target_branch"], "master");
+    assert_eq!(g1["key"]["budget_ms"], 1000);
+    assert_eq!(g1["key"]["policy_mode"], "legacy-strict");
+    assert_eq!(g1["qualifying_passes"], 3, "{g1}");
+    assert_eq!(g1["on_time_passes"], 1, "{g1}");
+    assert_eq!(g1["slow_passes"], 2, "{g1}");
+    assert_eq!(g1["slow_by_outcome"]["over_budget"], 1, "{g1}");
+    assert_eq!(g1["slow_by_outcome"]["excused"], 0, "{g1}");
+    assert_eq!(g1["slow_by_outcome"]["suspended"], 1, "{g1}");
+    assert_eq!(g1["excluded"]["failed"], 1, "{g1}");
+    assert_eq!(g1["excluded"]["timed_out"], 1, "{g1}");
+    assert_eq!(g1["excluded"]["attested"], 1, "{g1}");
+    assert_eq!(g1["excluded"]["unmeasured"], 1, "{g1}");
+    // Shared landing: 1 execution, 1 landed tree, 2 landed changes!
+    assert_eq!(g1["distinct_landed_trees"], 1, "{g1}");
+    assert_eq!(g1["distinct_slow_landed_trees"], 1, "{g1}");
+    assert_eq!(g1["landed_executions"], 1, "{g1}");
+    let landed_changes: Vec<&str> = g1["landed_changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(landed_changes.len(), 2, "{g1}");
+    assert!(landed_changes.contains(&land_a.as_str()));
+    assert!(landed_changes.contains(&land_b.as_str()));
+
+    // Group 1: the 2s v2 group.
+    let g2 = &groups[1];
+    assert_eq!(g2["key"]["budget_ms"], 2000);
+    assert_eq!(g2["qualifying_passes"], 1);
+    assert_eq!(g2["slow_passes"], 0);
+
+    // Excluded landings and explicit join gaps.
+    assert_eq!(overruns["excluded_landings"]["interrupted_attempts"], 1);
+    assert_eq!(overruns["join_gaps"]["legacy_closed_integrations"], 1);
+    assert!(text.contains("overruns:"), "{text}");
+    assert!(text.contains("join gaps: 1 legacy-closed"), "{text}");
+}

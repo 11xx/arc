@@ -7079,6 +7079,8 @@ GATE COSTS
   uses the invoking checkout's declarations.
   Each measure reports its sample count. Missing fields are unmeasured:
   legacy duration_ms never substitutes for command, CPU, wait or preparation.
+  `arc gates` `overruns` groups deduplicated budgeted runs by target, gate,
+  declaration and budget, reporting verified landed trees and explicit join gaps.
 
   Linux counts user-space instructions across inherited descendants with a
   holder-owned perf_event_open counter installed before exec and read after

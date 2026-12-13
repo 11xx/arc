@@ -470,3 +470,171 @@ fn shared_reads_type_each_repository_event_once() {
         }
     }
 }
+
+/// Claim: `arc gates --json` aggregates overrun observations across a large
+/// multi-change ledger (with an import batch and repository events) in a single
+/// pass—one repository materialization, zero change state reductions, every
+/// ledger file read at most once—while single-change `arc check` stays bounded.
+#[test]
+fn gates_report_reads_large_ledger_in_one_pass_without_reducing_changes() {
+    let repo = ledger_with_import();
+    repo.redeclare_gates(
+        "[gates.unit]\ncommand = \"true\"\nbudget = \"1s\"\n[budget]\ntotal = \"1s\"\n",
+    );
+    let (open, open_wt, _) = change_with_patchset(&repo, "open-large");
+    repo.arc(&open_wt)
+        .args(["verify", "--gate", "unit"])
+        .assert()
+        .success();
+
+    // Synthesize 60 additional integrated changes with budgeted receipts
+    // directly in the ledger so the fixture scales cleanly without 60 git commits.
+    let repo_id =
+        serde_json::from_slice::<Value>(&fs::read(repo.root.join(".git/arc/config.json")).unwrap())
+            .unwrap()["repository_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    for i in 0..60usize {
+        let cid = format!("bulk-chg-{i:03}");
+        let dir = repo.root.join(".git/arc/changes").join(&cid).join("events");
+        fs::create_dir_all(&dir).unwrap();
+        let open_id = ulid::Ulid::new().to_string();
+        let ver_id = ulid::Ulid::new().to_string();
+        let int_id = ulid::Ulid::new().to_string();
+        let slow = i % 3 == 0;
+        let run_ms = if slow { 1400 } else { 400 };
+        let verdict = if slow { "over-budget" } else { "within-budget" };
+        fs::write(
+            dir.join(format!("{open_id}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 15,
+                "event_id": open_id,
+                "repository_id": repo_id,
+                "change_id": cid,
+                "actor": "tester",
+                "created_at": "2026-12-12T00:00:00Z",
+                "event_type": "change-opened",
+                "slug": cid,
+                "title": cid,
+                "profile": "local",
+                "target_branch": "master",
+                "branch": format!("arc/{cid}"),
+                "base": "b0"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(format!("{ver_id}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 15,
+                "event_id": ver_id,
+                "repository_id": repo_id,
+                "change_id": cid,
+                "actor": "tester",
+                "created_at": "2026-12-12T00:01:00Z",
+                "event_type": "verification-recorded",
+                "declaration": "sha256:bulk-decl",
+                "gate": "unit",
+                "command": "true",
+                "revision": format!("rev-{i:03}"),
+                "result": "pass",
+                "exit_code": 0,
+                "duration_ms": run_ms,
+                "run_ms": run_ms,
+                "budget_at_run": {
+                    "verdict": verdict,
+                    "budget_ms": 1000,
+                    "run_ms": run_ms,
+                    "excess_ms": if slow { 400 } else { 0 },
+                    "sources": []
+                },
+                "hostname": "host-bulk",
+                "run_id": format!("run-bulk-{i:03}"),
+                "tested_tree": format!("tree-bulk-{i:03}"),
+                "tree": format!("tree-bulk-{i:03}")
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(format!("{int_id}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 15,
+                "event_id": int_id,
+                "repository_id": repo_id,
+                "change_id": cid,
+                "actor": "tester",
+                "created_at": "2026-12-12T00:02:00Z",
+                "event_type": "change-integrated",
+                "integrated_commit": format!("commit-{i:03}"),
+                "source_patchset_id": "ps-1",
+                "source_head": format!("rev-{i:03}"),
+                "target_branch": "master",
+                "target_before": "b0",
+                "authorization": {
+                    "verdict_event_id": "ev-v",
+                    "gate_evidence": { "unit": ver_id },
+                    "prerequisites": [],
+                    "blocking_findings": [],
+                    "holds": [],
+                    "gates": {},
+                    "policy": {
+                        "forbid_self_approval": false,
+                        "require_declared_actor": false,
+                        "provenance_git_identity": "tester"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    let started = std::time::Instant::now();
+    let (record, counts, code) = traced(&repo, &repo.root, &["gates", "--json"]);
+    let elapsed = started.elapsed();
+    assert_eq!(code, Some(0), "{record}");
+    assert_eq!(
+        record["counts"]["repository_materializations"], 1,
+        "gates must materialize repository events once: {record}"
+    );
+    assert_eq!(
+        record["counts"]["changes_reduced"].as_u64().unwrap_or(0),
+        0,
+        "gates must not reduce change states: {record}"
+    );
+    assert_eq!(record["ledger"]["import"]["enumerations"], 1, "{record}");
+    assert_eq!(
+        record["ledger"]["import"]["decoded"], record["ledger"]["import"]["opened"],
+        "{record}"
+    );
+    for ns in ["change", "repository", "import"] {
+        let most = counts["most_reads_per_file"][ns].as_u64().unwrap_or(0);
+        assert!(
+            most <= 1,
+            "arc gates read a {ns} ledger file {most} times: {counts}"
+        );
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "arc gates on 60+ changes took too long: {elapsed:?}"
+    );
+
+    // Confirm aggregated counts match the 60 bulk changes + 1 live change.
+    let report = json_stdout(repo.arc(&repo.root).args(["gates", "--json"]));
+    let bulk_group = report["overruns"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"]["declaration_digest"] == "sha256:bulk-decl")
+        .expect("bulk group present");
+    assert_eq!(bulk_group["qualifying_passes"], 60);
+    assert_eq!(bulk_group["slow_passes"], 20);
+    assert_eq!(bulk_group["distinct_landed_trees"], 60);
+    assert_eq!(bulk_group["distinct_slow_landed_trees"], 20);
+
+    // Single-change check stays bounded with no repeated whole-ledger scan.
+    assert_read_once(&repo, &["check", &open]);
+}
