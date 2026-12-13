@@ -114,7 +114,7 @@ pub use gate_reports::{
 pub(crate) use gatekeeping::dependency_order;
 pub use gatekeeping::{
     check_selection, close, done, hold, integrate, rebase, release_hold, snapshot_with_verify,
-    verify, CloseArgs, DebtDeclaration, IntegrateArgs, VerifyArgs,
+    verify, CloseArgs, DebtDeclaration, IntegrateArgs, RebaseOptions, VerifyArgs,
 };
 pub use history::{record_rewrite, resolve_rewritten, withdraw_rewrite};
 pub use hooks::{

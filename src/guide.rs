@@ -1258,8 +1258,16 @@ RUN A CHANGE
   arc done                           Snapshot, verify every gate with green-tree
                                      reuse, print check state.
     --contributors <a,b> | --solo    As on `arc snapshot`.
-  arc rebase [--verify]              Replay the branch onto its target, snapshot
-                                     the new head, name the gates it owes.
+  arc rebase [--parent <change>|--continue|--abort] [--verify]
+                                     Replay the branch onto its target or an
+                                     explicit open parent change, snapshot the
+                                     new head, name the gates it owes.
+    --parent <change>                Replay only the child's own commit range
+                                     onto the checked parent head, record the
+                                     rewrite map and `--base <parent-rev>`,
+                                     and keep the integration target unchanged.
+    --continue | --abort             Finish or abort an interrupted `--parent`
+                                     rebase under the pinned parent revision.
     --contributors <a,b> | --solo    As on `arc snapshot`; while another actor
                                      holds a live claim, refused without one
                                      before the branch moves.
@@ -1876,7 +1884,9 @@ RUN A CHANGE
   an unattributed rebase refuses before the branch moves, and the change stays
   locked from that check until the replayed head is recorded. The gates the
   replayed head owes are named after it is recorded; a failure to evaluate
-  them is a warning, and the rebase still succeeds.
+  them is a warning, and the rebase still succeeds. `--parent <change>`
+  (with `--continue`/`--abort`) replays onto an open parent while keeping the
+  target unchanged (`arc rebase --help`).
 
   `integrate --shape ff-only|no-ff` selects the local integration shape.
   Without a flag, operator defaults, target project defaults, user config,
@@ -5046,14 +5056,18 @@ HISTORY REWRITES
   If Git cannot complete the reachability walk, the report retains collected
   findings and names the problem `retention-reachability-failed` with the error.
 
-  `arc rebase` records no map and moves no pin, and a pin holds its
-  patchset's head with every commit below it. Before replaying, by `git
-  replay` or by `git rebase`, a rebase holds each cited commit of the range
-  it replays that none of the change's pins reaches, under the same names,
-  and prints each ref it creates. A rebase stopped on a conflict has
-  already held them when it is finished by hand. These refs are named by no
-  event; an import holds their commits again on the receiving side (`arc
-  guide change-bundles`).
+  Target-based `arc rebase` records no map and moves no pin, and a pin holds
+  its patchset's head with every commit below it. Stacked `arc rebase --parent
+  <change>` (and its `--continue`) records an exact old-to-new
+  `history-rewritten` map for the child's replayed range alongside the new
+  patchset (`--base <parent-rev>`), moves no keep pin, and carries no approval
+  across the parent change. Before replaying, by `git replay` or by `git
+  rebase`, a rebase holds each cited commit of the range it replays that none
+  of the change's pins reaches, under the same names, and prints each ref it
+  creates. A rebase stopped on a conflict has already held them before
+  resolution or abort. Target-rebase retention refs are named by no event; an
+  import holds their commits again on the receiving side (`arc guide
+  change-bundles`).
 
   Every ref moves in one Git transaction, so a rewrite leaves the branch and
   arc's evidence refs on one history or leaves them all alone. The map and

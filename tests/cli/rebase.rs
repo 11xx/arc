@@ -552,3 +552,913 @@ fn an_import_holds_no_commit_its_bundle_did_not_deliver() {
     assert!(has_object(&receiver.root, &tested));
     assert!(retained(&receiver).is_empty(), "{:?}", retained(&receiver));
 }
+
+/// Open a parent change with one commit and a child change stacked on top of
+/// it (targeting `master`, blocked by the parent).
+fn stacked_pair(
+    repo: &Repo,
+    parent_slug: &str,
+    child_slug: &str,
+) -> (String, PathBuf, String, PathBuf, String) {
+    let parent_id = change_id_of(&stdout(repo.arc(&repo.root).args(["begin", parent_slug])));
+    let parent_wt = repo
+        .home
+        .join(".worktrees")
+        .join(format!("repo-{parent_slug}"));
+    repo.commit(&parent_wt, "parent.txt", "parent v1\n", "feat: parent v1");
+    stdout(repo.arc(&parent_wt).args(["snapshot", parent_slug]));
+    let p1 = repo.head(&parent_wt);
+
+    let child_id = change_id_of(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        child_slug,
+        "--base",
+        &p1,
+        "--target",
+        "master",
+        "--blocked-by",
+        &parent_id,
+    ])));
+    let child_wt = repo
+        .home
+        .join(".worktrees")
+        .join(format!("repo-{child_slug}"));
+    (parent_id, parent_wt, child_id, child_wt, p1)
+}
+
+fn rewrite_event_count(repo: &Repo) -> usize {
+    let dir = repo.root.join(".git/arc/repository/events");
+    if !dir.exists() {
+        return 0;
+    }
+    fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            fs::read_to_string(entry.path())
+                .map(|text| text.contains("\"history-rewritten\""))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+fn patchset_event_count(repo: &Repo, change_id: &str) -> usize {
+    fs::read_dir(event_dir(repo, change_id))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            fs::read_to_string(entry.path())
+                .map(|text| text.contains("\"patchset-added\""))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+#[test]
+fn stacked_rebase_replays_multi_commit_child_onto_moved_unintegrated_parent() {
+    let repo = Repo::new();
+    commit_gates(&repo);
+    let (parent_id, parent_wt, child_id, child_wt, p1) = stacked_pair(&repo, "parent-a", "child-a");
+
+    // Two commits on the child branch authored by alice, plus a role assertion
+    // and an approval on ps-01 (which must NOT auto-carry onto a new parent).
+    repo.commit(&child_wt, "c1.txt", "child 1\n", "feat: child commit 1");
+    let o1 = repo.head(&child_wt);
+    repo.commit(&child_wt, "c2.txt", "child 2\n", "feat: child commit 2");
+    let o2 = repo.head(&child_wt);
+    stdout(
+        repo.arc(&child_wt)
+            .args(["--actor", "alice", "snapshot", "child-a"]),
+    );
+    stdout(
+        repo.arc(&child_wt)
+            .args(["roles", "child-a", "--planned-by=planner:model#high"]),
+    );
+    stdout(repo.arc(&child_wt).args(["verify", "child-a", "--all"]));
+    stdout(repo.arc(&child_wt).args([
+        "--actor",
+        "reviewer",
+        "review",
+        "child-a",
+        "--verdict",
+        "approved",
+    ]));
+    // Cite an intermediate commit with a checkpoint to prove retention survives gc.
+    let checkpoint_event = recorded_event(&stdout(repo.arc(&repo.root).args([
+        "checkpoint",
+        "record",
+        "pre-stack-rebase",
+        "--rev",
+        &o1,
+    ])));
+
+    // Amend the parent so p1 is NO LONGER an ancestor of p2 (non-FF parent move).
+    fs::write(parent_wt.join("parent.txt"), "parent v2 amended\n").unwrap();
+    git(&parent_wt, &["add", "parent.txt"]);
+    git(&parent_wt, &["commit", "--amend", "-m", "feat: parent v2"]);
+    let p2 = repo.head(&parent_wt);
+    assert_ne!(p1, p2);
+    stdout(repo.arc(&parent_wt).args(["snapshot", "parent-a"]));
+
+    // Lead bob replays child onto moved, unintegrated parent in one command.
+    let out = stdout(repo.arc(&child_wt).args([
+        "--actor", "bob", "rebase", "child-a", "--parent", "parent-a",
+    ]));
+    let n2 = repo.head(&child_wt);
+    let n1 = git_out(&child_wt, &["rev-parse", "HEAD~1"]);
+    assert_ne!(n2, o2);
+    assert_ne!(n1, o1);
+    assert!(
+        out.contains(&format!("rebased arc/child-a onto parent {parent_id}")),
+        "{out}"
+    );
+    assert!(
+        out.contains("history rewrite recorded: 2 revisions"),
+        "{out}"
+    );
+    assert_eq!(
+        git_out(&child_wt, &["rev-list", "--count", &format!("{p2}..HEAD")]),
+        "2",
+        "only child's own 2 commits are replayed; old parent commit p1 must not be collapsed in"
+    );
+    assert_eq!(git_out(&child_wt, &["rev-parse", "HEAD~2"]), p2);
+
+    // Verify exact old -> new commit map via `arc history resolve`.
+    assert_eq!(
+        stdout(repo.arc(&repo.root).args(["history", "resolve", &o1])).trim(),
+        format!("{o1} → {n1}")
+    );
+    assert_eq!(
+        stdout(repo.arc(&repo.root).args(["history", "resolve", &o2])).trim(),
+        format!("{o2} → {n2}")
+    );
+
+    // Verify patchset base == p2, target == master, inherited author preserved,
+    // approval NOT auto-granted, and contribution roles retained.
+    let status = json_stdout(repo.arc(&child_wt).args(["status", "child-a", "--json"]));
+    assert_eq!(status["target_branch"], "master", "{status}");
+    assert_eq!(status["latest_patchset"]["id"], "ps-02", "{status}");
+    assert_eq!(status["latest_patchset"]["base"], p2, "{status}");
+    assert_eq!(status["latest_patchset"]["head"], n2, "{status}");
+    assert_eq!(status["head_matches_latest_patchset"], true, "{status}");
+    assert_eq!(
+        status["latest_patchset"]["on_behalf_of"], "alice",
+        "clean mechanical replay keeps alice as effective author rather than replaying lead bob: {status}"
+    );
+    assert_eq!(
+        status["has_valid_approval"], false,
+        "approval on old parent must NOT auto-carry onto moved parent: {status}"
+    );
+    assert_eq!(
+        status["verdict"]["valid_for_current_head"], false,
+        "{status}"
+    );
+
+    let show = json_stdout(repo.arc(&child_wt).args(["show", "child-a", "--json"]));
+    assert_eq!(
+        show["contribution_roles"]["Planned-by"][0], "planner:model#high",
+        "{show}"
+    );
+
+    // Verify rebase_started_at is recorded on ps-02.
+    let ps2_has_rebase_started = fs::read_dir(event_dir(&repo, &child_id))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .any(|event| {
+            event.contains("\"patchset-added\"")
+                && event.contains("\"ps-02\"")
+                && event.contains("\"rebase_started_at\"")
+        });
+    assert!(ps2_has_rebase_started, "ps-02 must carry rebase_started_at");
+
+    // Verify retention pins keep replaced commits alive across git gc and doctor is clean.
+    collect_garbage(&repo.root);
+    assert!(
+        has_object(&repo.root, &o1),
+        "gc collected replaced commit o1"
+    );
+    assert!(
+        has_object(&repo.root, &o2),
+        "gc collected replaced commit o2"
+    );
+    assert!(
+        retained(&repo)
+            .iter()
+            .any(|line| line.contains(&format!("{checkpoint_event}/{o1}"))),
+        "checkpoint commit o1 must be retained: {:?}",
+        retained(&repo)
+    );
+    let doctor = json_stdout_any_status(repo.arc(&repo.root).args(["doctor", "--json"]));
+    let unretained: Vec<_> = doctor["advice"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["code"] == "unretained-commit")
+        .collect();
+    assert!(unretained.is_empty(), "{unretained:?}");
+
+    // Verify role_carry still works cleanly after approving the rebased patchset.
+    stdout(repo.arc(&child_wt).args(["verify", "child-a", "--all"]));
+    stdout(repo.arc(&child_wt).args([
+        "--actor",
+        "reviewer",
+        "review",
+        "child-a",
+        "--verdict",
+        "approved",
+    ]));
+    stdout(repo.arc(&child_wt).args([
+        "rewrite",
+        "trailers",
+        "--no-sign",
+        "--append",
+        "Reviewed-by: Reviewer <reviewer@example.invalid>",
+        "--from",
+        &n1,
+    ]));
+    let after_role = json_stdout(repo.arc(&child_wt).args(["status", "child-a", "--json"]));
+    assert_eq!(
+        after_role["verdict"]["valid_for_current_head"], true,
+        "role-addition rewrite after stacked rebase approval must keep approval: {after_role}"
+    );
+}
+
+#[test]
+fn stacked_rebase_single_commit_and_fallback_path_retains_mapping_and_base() {
+    let repo = Repo::new();
+    let (_, parent_wt, _, child_wt, _p1) = stacked_pair(&repo, "parent-fb", "child-fb");
+
+    repo.commit(&child_wt, "only.txt", "child only\n", "feat: single child");
+    let o1 = repo.head(&child_wt);
+    stdout(
+        repo.arc(&child_wt)
+            .args(["--actor", "alice", "snapshot", "child-fb"]),
+    );
+
+    // Move parent forward cleanly.
+    repo.commit(&parent_wt, "parent2.txt", "parent v2\n", "feat: parent v2");
+    let p2 = repo.head(&parent_wt);
+    stdout(repo.arc(&parent_wt).args(["snapshot", "parent-fb"]));
+
+    // Force git rebase --onto fallback by removing git replay from PATH.
+    let out = stdout(
+        repo.arc(&child_wt)
+            .args([
+                "--actor",
+                "bob",
+                "rebase",
+                "child-fb",
+                "--parent",
+                "parent-fb",
+            ])
+            .env("PATH", path_without_git_replay(&repo)),
+    );
+    assert!(
+        rebased_by_git_rebase(&child_wt),
+        "did not use fallback path"
+    );
+    assert!(
+        out.contains("history rewrite recorded: 1 revisions"),
+        "{out}"
+    );
+
+    let n1 = repo.head(&child_wt);
+    assert_ne!(n1, o1);
+    assert_eq!(git_out(&child_wt, &["rev-parse", "HEAD~1"]), p2);
+    assert_eq!(
+        stdout(repo.arc(&repo.root).args(["history", "resolve", &o1])).trim(),
+        format!("{o1} → {n1}")
+    );
+    let status = json_stdout(repo.arc(&child_wt).args(["status", "child-fb", "--json"]));
+    assert_eq!(status["latest_patchset"]["base"], p2, "{status}");
+    assert_eq!(status["latest_patchset"]["head"], n1, "{status}");
+    assert_eq!(status["target_branch"], "master", "{status}");
+    assert_eq!(
+        status["latest_patchset"]["on_behalf_of"], "alice",
+        "{status}"
+    );
+}
+
+#[test]
+fn stacked_rebase_three_level_stack_resolves_raw_base_after_parent_rewrite() {
+    let repo = Repo::new();
+    let gp_id = change_id_of(&stdout(repo.arc(&repo.root).args(["begin", "gp"])));
+    let gp_wt = repo.home.join(".worktrees/repo-gp");
+    repo.commit(&gp_wt, "gp.txt", "gp v1\n", "feat: gp v1");
+    stdout(repo.arc(&gp_wt).args(["snapshot", "gp"]));
+    let g1 = repo.head(&gp_wt);
+
+    let p_id = change_id_of(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "mid",
+        "--base",
+        &g1,
+        "--blocked-by",
+        &gp_id,
+    ])));
+    let p_wt = repo.home.join(".worktrees/repo-mid");
+    repo.commit(&p_wt, "mid.txt", "mid v1\n", "feat: mid v1");
+    stdout(repo.arc(&p_wt).args(["snapshot", "mid"]));
+    let p1 = repo.head(&p_wt);
+
+    let _c_id = change_id_of(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "leaf",
+        "--base",
+        &p1,
+        "--blocked-by",
+        &p_id,
+    ])));
+    let c_wt = repo.home.join(".worktrees/repo-leaf");
+    repo.commit(&c_wt, "leaf.txt", "leaf v1\n", "feat: leaf v1");
+    stdout(repo.arc(&c_wt).args(["snapshot", "leaf"]));
+    let c1 = repo.head(&c_wt);
+
+    // Move gp, rebase mid onto gp (which records HistoryRewritten p1 -> p2),
+    // then rebase leaf onto mid.
+    repo.commit(&gp_wt, "gp2.txt", "gp v2\n", "feat: gp v2");
+    stdout(repo.arc(&gp_wt).args(["snapshot", "gp"]));
+    stdout(repo.arc(&p_wt).args(["rebase", "mid", "--parent", "gp"]));
+    let p2 = repo.head(&p_wt);
+    assert_ne!(p2, p1);
+
+    stdout(repo.arc(&c_wt).args(["rebase", "leaf", "--parent", "mid"]));
+    let c2 = repo.head(&c_wt);
+    assert_ne!(c2, c1);
+    assert_eq!(git_out(&c_wt, &["rev-parse", "HEAD~1"]), p2);
+    assert_eq!(
+        git_out(&c_wt, &["rev-list", "--count", &format!("{p2}..HEAD")]),
+        "1"
+    );
+    assert_eq!(
+        stdout(repo.arc(&repo.root).args(["history", "resolve", &c1])).trim(),
+        format!("{c1} → {c2}")
+    );
+}
+
+#[test]
+fn stacked_rebase_refuses_intervening_parent_movement_before_mutation() {
+    let repo = Repo::new();
+    let (_, parent_wt, child_id, child_wt, _p1) = stacked_pair(&repo, "parent-race", "child-race");
+    repo.commit(&child_wt, "child.txt", "child\n", "feat: child work");
+    stdout(repo.arc(&child_wt).args(["snapshot", "child-race"]));
+    let child_before = repo.head(&child_wt);
+
+    // Move parent once so a rebase is needed.
+    repo.commit(&parent_wt, "parent2.txt", "p2\n", "feat: parent v2");
+    stdout(repo.arc(&parent_wt).args(["snapshot", "parent-race"]));
+
+    let ready = repo.home.join("rebase-pause-ready");
+    let release = repo.home.join("rebase-pause-release");
+    let child_proc = repo.spawn_arc_piped_with_env(
+        &child_wt,
+        &["rebase", "child-race", "--parent", "parent-race"],
+        &[
+            ("ARC_REBASE_PAUSE_READY", ready.as_path()),
+            ("ARC_REBASE_PAUSE", release.as_path()),
+        ],
+    );
+
+    // Wait deterministically for initial pin to complete before mutating parent.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rebase process never reached pause point"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Move parent again before locks are acquired.
+    repo.commit(&parent_wt, "parent3.txt", "p3\n", "feat: parent v3");
+    fs::write(&release, "go\n").unwrap();
+
+    let output = child_proc.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "expected refusal on intervening parent movement; stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("moved from") && stderr.contains("nothing was replayed"),
+        "{stderr}"
+    );
+    assert_eq!(
+        repo.head(&child_wt),
+        child_before,
+        "child branch must not move on intervening parent movement"
+    );
+    assert_eq!(patchset_event_count(&repo, &child_id), 1);
+    assert_eq!(rewrite_event_count(&repo), 0);
+}
+
+#[test]
+fn stacked_rebase_conflict_continue_and_abort_preserve_honest_state() {
+    let repo = Repo::new();
+    let (parent_id, parent_wt, child_id, child_wt, _p1) =
+        stacked_pair(&repo, "parent-conf", "child-conf");
+
+    // Multi-commit child: commit 1 clean, commit 2 conflicts with moved parent.
+    repo.commit(&child_wt, "clean.txt", "clean\n", "feat: clean commit 1");
+    let o1 = repo.head(&child_wt);
+    repo.commit(
+        &child_wt,
+        "parent.txt",
+        "child conflict version\n",
+        "feat: conflicting commit 2",
+    );
+    let o2 = repo.head(&child_wt);
+    stdout(repo.arc(&child_wt).args(["snapshot", "child-conf"]));
+
+    // Move parent touching parent.txt so commit 2 conflicts.
+    repo.commit(
+        &parent_wt,
+        "parent.txt",
+        "parent moved version\n",
+        "feat: parent move conflict",
+    );
+    let p2 = repo.head(&parent_wt);
+    stdout(repo.arc(&parent_wt).args(["snapshot", "parent-conf"]));
+
+    // 1. Trigger conflict -> exit 11, leaves conflict + persisted state, no events.
+    let stopped = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-conf", "--parent", "parent-conf"])
+        .assert()
+        .code(11);
+    let stop_out = String::from_utf8_lossy(&stopped.get_output().stdout).into_owned();
+    assert!(stop_out.contains("stopped on a conflict"), "{stop_out}");
+    assert!(stop_out.contains("  - parent.txt"), "{stop_out}");
+    assert!(
+        stop_out.contains(&format!("arc rebase {child_id} --continue")),
+        "{stop_out}"
+    );
+    assert!(
+        stop_out.contains(&format!("arc rebase {child_id} --abort")),
+        "{stop_out}"
+    );
+    assert_eq!(patchset_event_count(&repo, &child_id), 1);
+    assert_eq!(rewrite_event_count(&repo), 0);
+
+    // 2. Starting another rebase while stopped refuses naming --continue/--abort.
+    let dup = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-conf"])
+        .assert()
+        .code(11);
+    let dup_err = String::from_utf8_lossy(&dup.get_output().stderr).into_owned();
+    assert!(
+        dup_err.contains("--continue") && dup_err.contains("--abort"),
+        "{dup_err}"
+    );
+
+    // 3. --continue while conflict is still unresolved refuses cleanly (exit 11).
+    let unresolved = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-conf", "--continue"])
+        .assert()
+        .code(11);
+    let unresolved_out = String::from_utf8_lossy(&unresolved.get_output().stdout).into_owned();
+    assert!(
+        unresolved_out.contains("unresolved conflicts"),
+        "{unresolved_out}"
+    );
+
+    // 4. --abort restores pre-rebase branch head and clears state with zero events.
+    let abort_out = stdout(
+        repo.arc(&child_wt)
+            .args(["rebase", "child-conf", "--abort"]),
+    );
+    assert!(
+        abort_out.contains(&format!("aborted stacked rebase of {child_id}")),
+        "{abort_out}"
+    );
+    assert_eq!(
+        repo.head(&child_wt),
+        o2,
+        "abort must restore exact pre-rebase head"
+    );
+    assert_eq!(
+        git_out(&child_wt, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "arc/child-conf"
+    );
+    assert_eq!(patchset_event_count(&repo, &child_id), 1);
+    assert_eq!(rewrite_event_count(&repo), 0);
+
+    // 5. Re-run to conflict, verify parent-moved-during-conflict refusal on --continue,
+    //    then restore parent and complete with --continue!
+    repo.arc(&child_wt)
+        .args(["rebase", "child-conf", "--parent", "parent-conf"])
+        .assert()
+        .code(11);
+    fs::write(child_wt.join("parent.txt"), "resolved both\n").unwrap();
+    git(&child_wt, &["add", "parent.txt"]);
+
+    // Temporarily advance parent while rebase is paused -> --continue MUST refuse!
+    repo.commit(
+        &parent_wt,
+        "extra.txt",
+        "extra\n",
+        "feat: parent moved mid-conflict",
+    );
+    let moved_err = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-conf", "--continue"])
+        .assert()
+        .failure();
+    let moved_stderr = String::from_utf8_lossy(&moved_err.get_output().stderr).into_owned();
+    assert!(
+        moved_stderr.contains("moved from pinned revision") && moved_stderr.contains("--abort"),
+        "{moved_stderr}"
+    );
+    // Reset parent back to pinned p2 so --continue can verify and complete honestly.
+    git(&parent_wt, &["reset", "--hard", &p2]);
+
+    let cont_out = stdout(
+        repo.arc(&child_wt)
+            .args(["rebase", "child-conf", "--continue"]),
+    );
+    assert!(
+        cont_out.contains(&format!("rebased arc/child-conf onto parent {parent_id}")),
+        "{cont_out}"
+    );
+    assert!(
+        cont_out.contains("history rewrite recorded: 2 revisions"),
+        "{cont_out}"
+    );
+
+    let n2 = repo.head(&child_wt);
+    let n1 = git_out(&child_wt, &["rev-parse", "HEAD~1"]);
+    assert_eq!(git_out(&child_wt, &["rev-parse", "HEAD~2"]), p2);
+    assert_eq!(
+        stdout(repo.arc(&repo.root).args(["history", "resolve", &o1])).trim(),
+        format!("{o1} → {n1}")
+    );
+    assert_eq!(
+        stdout(repo.arc(&repo.root).args(["history", "resolve", &o2])).trim(),
+        format!("{o2} → {n2}")
+    );
+    let status = json_stdout(repo.arc(&child_wt).args(["status", "child-conf", "--json"]));
+    assert_eq!(status["latest_patchset"]["base"], p2, "{status}");
+    assert_eq!(status["latest_patchset"]["head"], n2, "{status}");
+    assert_eq!(status["target_branch"], "master", "{status}");
+
+    // Persisted state is cleared, so a stray --continue now refuses.
+    repo.arc(&child_wt)
+        .args(["rebase", "child-conf", "--continue"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn stacked_rebase_refuses_invalid_parents_worktree_and_claims_before_mutation() {
+    let repo = Repo::new();
+    let (parent_id, parent_wt, child_id, child_wt, p1) =
+        stacked_pair(&repo, "parent-guard", "child-guard");
+    repo.commit(&child_wt, "c.txt", "child\n", "feat: child commit");
+    stdout(
+        repo.arc(&child_wt)
+            .args(["--actor", "alice", "snapshot", "child-guard"]),
+    );
+    let child_before = repo.head(&child_wt);
+
+    // Move parent so a valid rebase would have moved the branch.
+    repo.commit(&parent_wt, "p2.txt", "p2\n", "feat: parent v2");
+    let p2 = repo.head(&parent_wt);
+    stdout(repo.arc(&parent_wt).args(["snapshot", "parent-guard"]));
+
+    // 1. Missing parent.
+    let err = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-guard", "--parent", "does-not-exist"])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&err.get_output().stderr).contains("no change matches"),
+        "{}",
+        String::from_utf8_lossy(&err.get_output().stderr)
+    );
+    assert_eq!(repo.head(&child_wt), child_before);
+
+    // 2. Self-parent.
+    let err = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-guard", "--parent", "child-guard"])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&err.get_output().stderr).contains("onto itself"),
+        "{}",
+        String::from_utf8_lossy(&err.get_output().stderr)
+    );
+    assert_eq!(repo.head(&child_wt), child_before);
+
+    // 3. Ambiguous parent prefix.
+    stdout(repo.arc(&repo.root).args(["begin", "ambig-one"]));
+    stdout(repo.arc(&repo.root).args(["begin", "ambig-two"]));
+    let err = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-guard", "--parent", "ambig-"])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&err.get_output().stderr).contains("ambiguous change"),
+        "{}",
+        String::from_utf8_lossy(&err.get_output().stderr)
+    );
+    assert_eq!(repo.head(&child_wt), child_before);
+
+    // 4. Abandoned / retired parent.
+    stdout(repo.arc(&repo.root).args(["begin", "retired-parent"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["close", "retired-parent", "--abandoned"]),
+    );
+    let err = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-guard", "--parent", "retired-parent"])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&err.get_output().stderr).contains("abandoned"),
+        "{}",
+        String::from_utf8_lossy(&err.get_output().stderr)
+    );
+    assert_eq!(repo.head(&child_wt), child_before);
+
+    // 5. Superseded parent.
+    stdout(repo.arc(&repo.root).args(["begin", "old-parent"]));
+    let sup_id = change_id_of(&stdout(repo.arc(&repo.root).args(["begin", "new-parent"])));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["close", "old-parent", "--superseded", &sup_id]),
+    );
+    let err = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-guard", "--parent", "old-parent"])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&err.get_output().stderr).contains("superseded"),
+        "{}",
+        String::from_utf8_lossy(&err.get_output().stderr)
+    );
+    assert_eq!(repo.head(&child_wt), child_before);
+
+    // 6. Different-target parent.
+    git(&repo.root, &["branch", "release"]);
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "rel-parent", "--target", "release"]),
+    );
+    let err = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-guard", "--parent", "rel-parent"])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&err.get_output().stderr).contains("same integration target"),
+        "{}",
+        String::from_utf8_lossy(&err.get_output().stderr)
+    );
+    assert_eq!(repo.head(&child_wt), child_before);
+
+    // 7. Cyclic parent (blocked_by cycle + Git ancestry cycle: grandchild stacked on child).
+    let _grandchild_id = change_id_of(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "grandchild-cyc",
+        "--base",
+        &child_before,
+        "--blocked-by",
+        &child_id,
+    ])));
+    let gc_wt = repo.home.join(".worktrees/repo-grandchild-cyc");
+    repo.commit(&gc_wt, "gc.txt", "gc\n", "feat: grandchild");
+    let err = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-guard", "--parent", "grandchild-cyc"])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&err.get_output().stderr).contains("cyclic parent chain"),
+        "{}",
+        String::from_utf8_lossy(&err.get_output().stderr)
+    );
+    assert_eq!(repo.head(&child_wt), child_before);
+
+    // 8. Pure Git ancestry cycle (no blocked_by, but descendant rests on child_before).
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "git-descendant", "--base", &child_before]),
+    );
+    let desc_wt = repo.home.join(".worktrees/repo-git-descendant");
+    repo.commit(&desc_wt, "desc.txt", "desc\n", "feat: descendant");
+    let err = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-guard", "--parent", "git-descendant"])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&err.get_output().stderr).contains("cyclic parent chain"),
+        "{}",
+        String::from_utf8_lossy(&err.get_output().stderr)
+    );
+    assert_eq!(repo.head(&child_wt), child_before);
+
+    // 9. Dirty child worktree.
+    fs::write(child_wt.join("c.txt"), "dirty\n").unwrap();
+    let dirty = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-guard", "--parent", "parent-guard"])
+        .assert()
+        .code(11);
+    assert!(
+        String::from_utf8_lossy(&dirty.get_output().stderr).contains("uncommitted changes"),
+        "{}",
+        String::from_utf8_lossy(&dirty.get_output().stderr)
+    );
+    assert_eq!(repo.head(&child_wt), child_before);
+    git(&child_wt, &["checkout", "--", "c.txt"]);
+
+    // 10. Undeclared actor under target policy require_declared_actor = true refuses before mutation.
+    let master_before = repo.head(&repo.root);
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    repo.commit(
+        &repo.root,
+        ".arc/policy.toml",
+        "[policy]\nrequire_declared_actor = true\n",
+        "test: require declared actor on target",
+    );
+    let undeclared = repo
+        .arc(&child_wt)
+        .env_remove("ARC_ACTOR")
+        .args(["rebase", "child-guard", "--parent", "parent-guard"])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&undeclared.get_output().stderr).contains("ARC_ACTOR"),
+        "{}",
+        String::from_utf8_lossy(&undeclared.get_output().stderr)
+    );
+    assert_eq!(repo.head(&child_wt), child_before);
+    git(&repo.root, &["reset", "--hard", &master_before]);
+
+    // 11. Live claim held by another actor without --contributors or --solo.
+    stdout(
+        repo.arc(&child_wt)
+            .args(["--actor", "alice", "claim", "child-guard"]),
+    );
+    let claim_err = repo
+        .arc(&child_wt)
+        .args([
+            "--actor",
+            "bob",
+            "rebase",
+            "child-guard",
+            "--parent",
+            "parent-guard",
+        ])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&claim_err.get_output().stderr).contains("active claim"),
+        "{}",
+        String::from_utf8_lossy(&claim_err.get_output().stderr)
+    );
+    assert_eq!(repo.head(&child_wt), child_before);
+    assert_eq!(patchset_event_count(&repo, &child_id), 1);
+    assert_eq!(rewrite_event_count(&repo), 0);
+
+    // 11. Succeeds over live claim when --contributors is explicitly declared.
+    let ok = stdout(repo.arc(&child_wt).args([
+        "--actor",
+        "bob",
+        "rebase",
+        "child-guard",
+        "--parent",
+        "parent-guard",
+        "--contributors",
+        "alice",
+    ]));
+    assert!(ok.contains(&format!("onto parent {parent_id}")), "{ok}");
+    assert_eq!(git_out(&child_wt, &["rev-parse", "HEAD~1"]), p2);
+
+    // 12. Integrated parent refuses --parent and directs to target-based rebase.
+    stdout(
+        repo.arc(&parent_wt)
+            .args(["review", "parent-guard", "--verdict", "approved"]),
+    );
+    stdout(repo.arc(&repo.root).args(["integrate", "parent-guard"]));
+    let int_err = repo
+        .arc(&child_wt)
+        .args(["rebase", "child-guard", "--parent", &parent_id])
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&int_err.get_output().stderr).contains("already integrated"),
+        "{}",
+        String::from_utf8_lossy(&int_err.get_output().stderr)
+    );
+    let _ = p1;
+}
+
+#[test]
+fn stacked_rebase_preserves_final_integration_checks_against_master() {
+    let repo = Repo::new();
+    commit_gates(&repo);
+    let (parent_id, parent_wt, child_id, child_wt, _p1) =
+        stacked_pair(&repo, "parent-land", "child-land");
+
+    repo.commit(&child_wt, "child.txt", "child\n", "feat: child feature");
+    stdout(repo.arc(&child_wt).args(["snapshot", "child-land"]));
+
+    // Move parent forward (unintegrated) and rebase child onto parent.
+    repo.commit(&parent_wt, "parent2.txt", "p2\n", "feat: parent v2");
+    stdout(repo.arc(&parent_wt).args(["snapshot", "parent-land"]));
+    stdout(
+        repo.arc(&child_wt)
+            .args(["rebase", "child-land", "--parent", "parent-land"]),
+    );
+
+    // 1. While parent is unintegrated, check/integrate on child MUST refuse
+    //    (blocked by parent, unverified, unapproved).
+    repo.arc(&repo.root)
+        .args(["check", "child-land"])
+        .assert()
+        .failure();
+    repo.arc(&repo.root)
+        .args(["integrate", "child-land"])
+        .assert()
+        .failure();
+
+    // 2. If master advances ahead of parent, check/integrate MUST report
+    //    needs-rebase (exit 11) against master — never pretending parent is master.
+    repo.commit(
+        &repo.root,
+        "master_move.txt",
+        "moved\n",
+        "feat: move master",
+    );
+    let check_out = repo
+        .arc(&repo.root)
+        .args(["check", "child-land"])
+        .assert()
+        .failure();
+    let status = json_stdout(
+        repo.arc(&repo.root)
+            .args(["status", "child-land", "--json"]),
+    );
+    assert_eq!(status["needs_rebase"], true, "{status}");
+    assert_eq!(status["target_branch"], "master", "{status}");
+    let _ = check_out;
+
+    // 3. Rebase parent onto master, verify + approve + integrate parent.
+    stdout(
+        repo.arc(&parent_wt)
+            .args(["rebase", "parent-land", "--verify"]),
+    );
+    stdout(repo.arc(&parent_wt).args([
+        "--actor",
+        "reviewer",
+        "review",
+        "parent-land",
+        "--verdict",
+        "approved",
+    ]));
+    // Rebase child onto moved parent BEFORE parent integrates.
+    stdout(repo.arc(&child_wt).args([
+        "rebase",
+        "child-land",
+        "--parent",
+        "parent-land",
+        "--verify",
+    ]));
+    stdout(repo.arc(&repo.root).args(["integrate", &parent_id]));
+
+    // 4. Child still requires approval on its rebased patchset (exit 3).
+    repo.arc(&repo.root)
+        .args(["check", &child_id])
+        .assert()
+        .code(3);
+
+    // 5. Once approved on the rebased patchset, check and integrate onto master succeed!
+    stdout(repo.arc(&child_wt).args([
+        "--actor",
+        "reviewer",
+        "review",
+        "child-land",
+        "--verdict",
+        "approved",
+    ]));
+    repo.arc(&repo.root)
+        .args(["check", &child_id])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &child_id])
+        .assert()
+        .success();
+    assert!(repo.root.join("child.txt").exists());
+    assert!(repo.root.join("parent2.txt").exists());
+}

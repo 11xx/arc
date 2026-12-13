@@ -50,6 +50,45 @@ candidate_format_barrier! {
     CandidatePromoted => "candidate-promoted",
 }
 
+/// Persisted state for an interrupted guarded stacked rebase (`arc rebase --parent`).
+///
+/// Stored per change under `rebase-intents/<change_id>.json` so `arc rebase --continue`
+/// and `arc rebase --abort` verify pinned parent/child identities and record exact
+/// commit mappings without relying on ambient Git state alone.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct StackedRebaseState {
+    pub version: u32,
+    pub change_id: String,
+    pub branch: String,
+    pub worktree: String,
+    pub target_branch: String,
+    pub parent_change_id: String,
+    pub parent_branch: String,
+    pub parent_rev: String,
+    pub previous_base: String,
+    pub old_head: String,
+    /// Linear commits in `previous_base..old_head`, oldest first.
+    pub old_commits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_of_patchset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_contributors: Option<Vec<String>>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    /// Verified old -> new commit pairs captured from Git's rebase state across steps.
+    #[serde(default)]
+    pub captured_mapping: BTreeMap<String, String>,
+    /// Patchset ID recorded if completion was interrupted before finishing history rewrite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_patchset_id: Option<String>,
+    /// Completed branch head recorded once Git replay finished before ledger cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_head: Option<String>,
+}
+
+impl StackedRebaseState {
+    pub const VERSION: u32 = 1;
+}
+
 /// How long a ledger, journal or publication lock is waited for. Worktrees
 /// share one ledger, so a sibling's short critical section is routine, and on
 /// a loaded machine it can outlast a second. A holder past this budget is
@@ -1669,6 +1708,79 @@ impl Store {
         File::open(self.landing_intents_dir())?
             .sync_all()
             .map_err(Into::into)
+    }
+
+    fn rebase_intents_dir(&self) -> PathBuf {
+        self.root.join("rebase-intents")
+    }
+
+    pub(crate) fn rebase_intent_path(&self, change_id: &str) -> Result<PathBuf> {
+        ids::validate_id_component(change_id)?;
+        Ok(self.rebase_intents_dir().join(format!("{change_id}.json")))
+    }
+
+    /// The persisted state of an interrupted guarded stacked rebase, if one stands.
+    pub(crate) fn rebase_intent(&self, change_id: &str) -> Result<Option<StackedRebaseState>> {
+        let path = self.rebase_intent_path(change_id)?;
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let state: StackedRebaseState = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("malformed rebase state {}", path.display()))?;
+                if state.change_id != change_id {
+                    bail!(
+                        "rebase state {} names change {} instead of {change_id}",
+                        path.display(),
+                        state.change_id
+                    );
+                }
+                if state.version != StackedRebaseState::VERSION {
+                    bail!(
+                        "unsupported rebase state version {} in {}",
+                        state.version,
+                        path.display()
+                    );
+                }
+                Ok(Some(state))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+        }
+    }
+
+    pub(crate) fn rebase_intents(&self) -> Result<Vec<StackedRebaseState>> {
+        let mut states = Vec::new();
+        for change_id in event_file_stems(&self.rebase_intents_dir())? {
+            if let Some(state) = self.rebase_intent(&change_id)? {
+                states.push(state);
+            }
+        }
+        Ok(states)
+    }
+
+    /// Persist or update the guarded stacked rebase state atomically.
+    pub(crate) fn write_rebase_intent(&self, state: &StackedRebaseState) -> Result<()> {
+        self.refuse_read_only()?;
+        let path = self.rebase_intent_path(&state.change_id)?;
+        create_private_dir_all(&self.rebase_intents_dir())?;
+        let mut body = serde_json::to_vec_pretty(state)?;
+        body.push(b'\n');
+        crate::commands::write_atomically(&path, &body, crate::commands::FileMode::Create(0o600))
+    }
+
+    /// Remove the persisted guarded stacked rebase state once finished or aborted.
+    pub(crate) fn clear_rebase_intent(&self, change_id: &str) -> Result<()> {
+        let path = self.rebase_intent_path(change_id)?;
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot remove {}", path.display()))
+            }
+        }
+        if self.rebase_intents_dir().exists() {
+            File::open(self.rebase_intents_dir())?.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Publish a repository event whose ID an intent reserved, once, and

@@ -2192,6 +2192,12 @@ pub fn detach(
     }
     if path.exists() {
         pool.require_owned(cwd, &state)?;
+        if gitio::rebase_in_progress(&path)? {
+            return Ok(Finished::Kept(format!(
+                "{} has a rebase in progress",
+                path.display()
+            )));
+        }
         if !gitio::is_clean(&path)? {
             return Ok(Finished::Kept(format!(
                 "{} has uncommitted or untracked work",

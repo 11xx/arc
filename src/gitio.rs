@@ -3370,10 +3370,90 @@ pub enum ReplayOutcome {
 /// from. Any other rebase failure — an unknown revision, a refusal — is an
 /// error, and leaves no rebase in progress to distinguish it.
 pub fn replay(cwd: &Path, branch: &str, onto: &str, head: &str) -> Result<ReplayOutcome> {
-    if let Some(tip) = replay_with_plumbing(cwd, branch, onto, head)? {
+    if let Some(tip) = replay_with_plumbing(cwd, branch, onto, onto, head)? {
         return Ok(ReplayOutcome::Replayed { tip });
     }
     rebase_with_command(cwd, onto)
+}
+
+/// Replay only `from..head` of `branch` onto `onto`.
+///
+/// Uses the same isolated `git replay` path as [`replay`] with an explicit
+/// upstream boundary `from`, falling back to `git rebase --onto <onto> <from>`
+/// when `git replay` cannot run, refuses, or conflicts.
+pub fn replay_onto(
+    cwd: &Path,
+    branch: &str,
+    from: &str,
+    onto: &str,
+    head: &str,
+) -> Result<ReplayOutcome> {
+    if let Some(tip) = replay_with_plumbing(cwd, branch, from, onto, head)? {
+        return Ok(ReplayOutcome::Replayed { tip });
+    }
+    rebase_onto_with_command(cwd, from, onto)
+}
+
+/// Continue an in-progress `git rebase` non-interactively.
+pub fn rebase_continue(cwd: &Path) -> Result<ReplayOutcome> {
+    let mut command = git_command();
+    command
+        .args(["rebase", "--continue"])
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .current_dir(cwd);
+    let out = command_output(&mut command)
+        .with_context(|| format!("failed to run git in {}", cwd.display()))?;
+    if out.status.success() {
+        return Ok(ReplayOutcome::Rebased);
+    }
+    if rebase_in_progress(cwd)? {
+        return Ok(ReplayOutcome::Stopped);
+    }
+    bail!(
+        "git rebase --continue failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
+}
+
+/// Abort an in-progress `git rebase` in `cwd`.
+pub fn rebase_abort(cwd: &Path) -> Result<()> {
+    let mut command = git_command();
+    command.args(["rebase", "--abort"]).current_dir(cwd);
+    let out = command_output(&mut command)
+        .with_context(|| format!("failed to run git in {}", cwd.display()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    bail!(
+        "git rebase --abort failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
+}
+
+/// Old-to-new commit pairs recorded in Git's in-progress `rebase-merge/rewritten-list`.
+///
+/// Absent when no merge-backend rebase is active or before any commit has finished.
+pub fn rebase_rewritten_list(cwd: &Path) -> Result<BTreeMap<String, String>> {
+    let path = worktree_admin_dir(cwd)?
+        .join("rebase-merge")
+        .join("rewritten-list");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let mut pairs = BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(old), Some(new), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if crate::bundle::valid_object_id(old) && crate::bundle::valid_object_id(new) {
+            pairs.insert(old.to_string(), new.to_string());
+        }
+    }
+    Ok(pairs)
 }
 
 /// The tip `git replay` wrote to its own temporary ref, when arc could apply
@@ -3392,6 +3472,7 @@ pub fn replay(cwd: &Path, branch: &str, onto: &str, head: &str) -> Result<Replay
 fn replay_with_plumbing(
     cwd: &Path,
     branch: &str,
+    from: &str,
     onto: &str,
     head: &str,
 ) -> Result<Option<String>> {
@@ -3400,6 +3481,9 @@ fn replay_with_plumbing(
     if current_branch(cwd)?.as_deref() != Some(branch) {
         return Ok(None);
     }
+    let Ok(from) = rev_parse(cwd, from) else {
+        return Ok(None);
+    };
     let Ok(onto) = rev_parse(cwd, onto) else {
         return Ok(None);
     };
@@ -3424,7 +3508,7 @@ fn replay_with_plumbing(
             "--ref",
             replay_ref,
             "--ref-action=update",
-            &format!("{onto}..{replay_ref}"),
+            &format!("{from}..{replay_ref}"),
         ])
         .current_dir(&replay.dir);
     let out = command_output(&mut command)
@@ -3689,6 +3773,27 @@ fn rebase_with_command(cwd: &Path, onto: &str) -> Result<ReplayOutcome> {
     }
     bail!(
         "git rebase {onto} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
+}
+
+fn rebase_onto_with_command(cwd: &Path, from: &str, onto: &str) -> Result<ReplayOutcome> {
+    let mut command = git_command();
+    command
+        .args(["rebase", "--onto", onto, from])
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .current_dir(cwd);
+    let out = command_output(&mut command)
+        .with_context(|| format!("failed to run git in {}", cwd.display()))?;
+    if out.status.success() {
+        return Ok(ReplayOutcome::Rebased);
+    }
+    if rebase_in_progress(cwd)? {
+        return Ok(ReplayOutcome::Stopped);
+    }
+    bail!(
+        "git rebase --onto {onto} {from} failed: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     )
 }

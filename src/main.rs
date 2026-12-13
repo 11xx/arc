@@ -2780,7 +2780,31 @@ enum Cmd {
         #[command(flatten)]
         links: LinkOpts,
     },
-    /// Replay a change's branch onto its target, then snapshot the new head.
+    /// Replay a change's branch onto its target or an explicit open parent, then snapshot the new head.
+    ///
+    /// Without `--parent`, `--continue`, or `--abort`, replays onto the change's target
+    /// branch. With `--parent <CHANGE>`, replays only the child's own linear commit range
+    /// (`previous_base..head`) onto the named open parent change's exact head while keeping
+    /// the child's final integration target unchanged: the prior patchset base (or opening
+    /// base) bounds the range to replay, the checked parent head becomes the new patchset
+    /// `--base`, and final integration checks (`arc check`, `arc integrate`) continue to
+    /// validate ancestry, approval, and gates against the child's integration target.
+    ///
+    /// Parent selection is explicit and never inferred from branch names. Before any branch
+    /// mutation, arc pins the child head, previous base, parent change, and parent head,
+    /// then re-verifies under canonical transition locks that the parent is still open on
+    /// the same integration target, has not moved, is not self/cyclic, and that branch
+    /// identity, worktree cleanliness, active claims, and actor/commit authority hold.
+    /// Completing a stacked rebase records the new patchset with `--base <parent-rev>` and
+    /// an exact old-to-new `history-rewritten` map without auto-granting approval; clean
+    /// mechanical replay preserves inherited author coordinates and retention holds cited
+    /// commits before mutation.
+    ///
+    /// A conflicting stacked rebase leaves Git's rebase in progress with persisted state
+    /// naming the pinned parent revision and prior base; finish with `arc rebase --continue`
+    /// (which re-verifies locks and the pinned parent revision before recording the map and
+    /// patchset) or restore the pre-rebase branch with `arc rebase --abort` (recording no
+    /// ledger events).
     ///
     /// Where Git can, arc replays with `git replay`: it runs no hooks, leaves the worktree
     /// alone, and writes the new tip to a ref arc reads. The replay runs in a temporary
@@ -2793,7 +2817,7 @@ enum Cmd {
     /// not its implementer, and the patchset names exactly the tip that replay wrote.
     /// A `post-rewrite` hook, a reflog entry, a merge driver, or an inherited `GIT_REFLOG_ACTION` cannot make ordinary work
     /// look replayed. A Git that cannot replay, a refusal, or a conflict falls back to `git
-    /// rebase`; an eligible approval carries only through an identical replay
+    /// rebase`; an eligible approval carries only through an identical target replay
     /// (`arc guide repair`). A stopped rebase leaves its partial resolution in progress. Before either replays, each commit of the replayed
     /// range that the ledger cites and none of the change's keep pins reaches is held under
     /// `refs/arc/retained/<change>/<subject>/<commit>`, and each ref created is printed as
@@ -2815,6 +2839,16 @@ enum Cmd {
         /// Change to act on. Omitted, it is inferred from the current branch,
         /// then from the worktree the command runs in
         change: Option<String>,
+        /// Replay the child's own commit range onto this open parent change's
+        /// exact head while keeping the child's integration target unchanged
+        #[arg(long, value_name = "CHANGE", conflicts_with_all = ["continue_rebase", "abort"])]
+        parent: Option<String>,
+        /// Continue an interrupted guarded stacked rebase after resolving conflicts
+        #[arg(long = "continue", conflicts_with_all = ["parent", "abort"])]
+        continue_rebase: bool,
+        /// Abort an interrupted guarded stacked rebase and restore pre-rebase state
+        #[arg(long, conflicts_with_all = ["parent", "continue_rebase", "verify"])]
+        abort: bool,
         /// Run every required gate at the replayed head
         #[arg(long)]
         verify: bool,
@@ -8812,6 +8846,9 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         }
         Cmd::Rebase {
             change,
+            parent,
+            continue_rebase,
+            abort,
             verify,
             attribution,
         } => {
@@ -8819,9 +8856,14 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             commands::rebase(
                 &ctx,
                 &change,
-                verify,
-                attribution.contributors,
-                attribution.solo,
+                commands::RebaseOptions {
+                    parent,
+                    continue_rebase,
+                    abort,
+                    verify,
+                    contributors: attribution.contributors,
+                    solo: attribution.solo,
+                },
             )
         }
         Cmd::Env => Ok(context::print_env()),
