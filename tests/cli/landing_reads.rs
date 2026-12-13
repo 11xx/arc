@@ -189,6 +189,22 @@ fn journal_open_reads_the_ledger_once_however_many_changes() {
     assert_read_once(&repo, &["journal", "open"]);
     add_changes(&repo, 2, 3);
     assert_read_once(&repo, &["journal", "open"]);
+    // Warm repeat hits the validated journal projection cache and reads no ledger files.
+    let (warm, warm_counts, warm_code) = traced(&repo, &repo.root, &["journal", "open", "--json"]);
+    assert_eq!(warm_code, Some(0), "{warm}");
+    assert_eq!(
+        warm["cache"]["journal_projection"]["hits"].as_u64(),
+        Some(1),
+        "expected warm journal projection cache hit: {warm}"
+    );
+    for (name, value) in fixed_reads(&warm, &warm_counts) {
+        assert!(
+            value.is_null() || value.as_u64() == Some(0),
+            "warm arc journal open --json should skip ledger reads for {name}: {warm} {warm_counts}"
+        );
+    }
+    // Cold JSON read after another ledger mutation still reads the ledger at most once.
+    add_changes(&repo, 5, 1);
     assert_read_once(&repo, &["journal", "open", "--json"]);
 }
 
@@ -462,7 +478,9 @@ fn shared_reads_type_each_repository_event_once() {
         ] {
             let (record, _, code) = traced(&repo, &repo.root, args);
             assert_ne!(code, Some(1), "arc {args:?} failed: {record}");
-            let typed = record["ledger"]["repository"]["typed"].as_u64().unwrap();
+            let typed = record["ledger"]["repository"]["typed"]
+                .as_u64()
+                .unwrap_or(0);
             assert!(
                 typed <= held,
                 "arc {args:?} typed {typed} repository events of {held}: {record}"

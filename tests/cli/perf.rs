@@ -55,6 +55,40 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     held
 }
 
+/// Strip live wall-clock age and disk-space fields before comparing JSON
+/// across cold and warm runs.
+fn strip_live_fields(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("age_seconds");
+            map.remove("untouched_seconds");
+            map.remove("oldest_age_seconds");
+            map.remove("free_bytes");
+            map.remove("used_bytes");
+            for child in map.values_mut() {
+                strip_live_fields(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_live_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Total Git subprocess launches recorded in an `arc-perf/1` trace.
+fn git_runs(trace: &Value) -> u64 {
+    trace["children"]["by_kind"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| k.as_str() == "git" || k.starts_with("git "))
+        .filter_map(|(_, v)| v["runs"].as_u64())
+        .sum()
+}
+
 /// What a run could have written: the fixture's home, which holds the
 /// journal and configuration, and its ledger.
 fn written(repo: &Repo) -> (BTreeMap<PathBuf, Vec<u8>>, BTreeMap<PathBuf, Vec<u8>>) {
@@ -382,26 +416,6 @@ fn closed_change_cache_accelerates_warm_reads_invalidates_and_falls_back_cleanly
 /// once (never twice) with byte-identical output between cold and warm runs.
 #[test]
 fn journal_projection_cache_and_catchup_avoid_duplicate_closed_change_reads() {
-    fn strip_live_fields(value: &mut Value) {
-        match value {
-            Value::Object(map) => {
-                map.remove("age_seconds");
-                map.remove("untouched_seconds");
-                map.remove("oldest_age_seconds");
-                map.remove("free_bytes");
-                for child in map.values_mut() {
-                    strip_live_fields(child);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    strip_live_fields(item);
-                }
-            }
-            _ => {}
-        }
-    }
-
     let repo = Repo::new();
     for index in 0..4 {
         let slug = format!("closed-j-{index}");
@@ -499,37 +513,6 @@ fn journal_projection_cache_and_catchup_avoid_duplicate_closed_change_reads() {
 #[test]
 fn orientation_caches_keep_read_outputs_identical_invalidate_and_bound_git_floor() {
     use std::os::unix::fs::{symlink, PermissionsExt};
-
-    fn strip_live_fields(value: &mut Value) {
-        match value {
-            Value::Object(map) => {
-                map.remove("age_seconds");
-                map.remove("untouched_seconds");
-                map.remove("oldest_age_seconds");
-                map.remove("free_bytes");
-                map.remove("used_bytes");
-                for child in map.values_mut() {
-                    strip_live_fields(child);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    strip_live_fields(item);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn git_runs(trace: &Value) -> u64 {
-        trace["children"]["by_kind"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(k, _)| k.starts_with("git "))
-            .filter_map(|(_, v)| v["runs"].as_u64())
-            .sum()
-    }
 
     let repo = Repo::new();
     let mut closed_ids = Vec::new();
@@ -719,4 +702,436 @@ fn orientation_caches_keep_read_outputs_identical_invalidate_and_bound_git_floor
         String::from_utf8_lossy(&ro_out.stderr)
     );
     assert_eq!(ro_out.stdout, after_audit.stdout);
+}
+
+/// Claim: on a mature synthetic ledger (25 closed changes, 2 open changes, and
+/// 30 journal artifacts), warm everyday orientation and journal reads hold
+/// deterministic structural ceilings via `ARC_TRACE=1` (derived cache hits,
+/// bounded `changes_reduced`, bounded ledger file opens, and bounded Git
+/// subprocess counts), match cold JSON byte-for-byte modulo live ages/disk
+/// space, and invalidate and re-stabilize immediately after ledger writes,
+/// audit discharge, and journal edits.
+#[test]
+fn hot_path_regression_ceilings_hold_on_multi_change_multi_artifact_repo() {
+    const CLOSED_COUNT: u64 = 25;
+    const OPEN_COUNT: u64 = 2;
+
+    let repo = Repo::new();
+    let mut closed_ids = Vec::new();
+    for index in 0..CLOSED_COUNT {
+        let slug = format!("ceiling-closed-{index:02}");
+        let (id, _, _) = change_with_patchset(&repo, &slug);
+        repo.arc(&repo.root)
+            .args(["integrate", &id, "--debt", "defer audit", "--cleanup"])
+            .assert()
+            .success();
+        closed_ids.push(id);
+    }
+    let _open_a = change_with_patchset(&repo, "ceiling-open-a");
+    let _open_b = change_with_patchset(&repo, "ceiling-open-b");
+
+    for index in 0..10 {
+        let slug = format!("ceiling-todo-{index:02}");
+        let title = format!("Ceiling Todo {index:02}");
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "todo",
+                &slug,
+                "--title",
+                &title,
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(format!("Queued item {index:02}.\n"))
+            .assert()
+            .success();
+    }
+    for index in 0..10 {
+        let slug = format!("ceiling-memory-{index:02}");
+        let title = format!("Ceiling Memory {index:02}");
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "memory",
+                &slug,
+                "--title",
+                &title,
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(format!("Durable fact {index:02}.\n"))
+            .assert()
+            .success();
+    }
+    for index in 0..10 {
+        let slug = format!("ceiling-note-{index:02}");
+        let title = format!("Ceiling Note {index:02}");
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "note",
+                &slug,
+                "--title",
+                &title,
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(format!("Reference note {index:02}.\n"))
+            .assert()
+            .success();
+    }
+
+    let cache_dir = repo.root.join(".git/arc/cache");
+    let commands: &[(&str, &[&str])] = &[
+        ("list_open", &["list", "--open", "--json"]),
+        ("debt_list", &["debt-list", "--json"]),
+        ("inbox", &["inbox", "--json"]),
+        ("resume_startup", &["resume", "--startup", "--json"]),
+        ("journal_open", &["journal", "open", "--json"]),
+        ("journal_catchup", &["journal", "catchup", "--json"]),
+        ("catchup_0", &["catchup", "--sessions", "0", "--json"]),
+    ];
+
+    // Capture true cold outputs & traces with all derived caches absent.
+    let mut cold_outputs: BTreeMap<&str, (Value, Value)> = BTreeMap::new();
+    for &(label, args) in commands {
+        let _ = fs::remove_dir_all(&cache_dir);
+        let (out, trace) = traced(&repo, args);
+        assert!(
+            out.status.success(),
+            "cold {label} ({args:?}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if label == "resume_startup" {
+            assert!(
+                !cache_dir.exists(),
+                "cold resume --startup must remain disk-read-only under .git/arc/cache"
+            );
+        }
+        let mut parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        strip_live_fields(&mut parsed);
+        cold_outputs.insert(label, (parsed, trace));
+    }
+
+    // Warm all derived caches cleanly before measuring warm steady-state ceilings.
+    let _ = fs::remove_dir_all(&cache_dir);
+    repo.arc(&repo.root)
+        .args(["list", "--open", "--json"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["catchup", "--sessions", "0", "--json"])
+        .assert()
+        .success();
+
+    let mut warm_traces: BTreeMap<&str, Value> = BTreeMap::new();
+    for &(label, args) in commands {
+        let (out, trace) = traced(&repo, args);
+        assert!(
+            out.status.success(),
+            "warm {label} ({args:?}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        strip_live_fields(&mut parsed);
+        assert_eq!(
+            parsed, cold_outputs[label].0,
+            "cold vs warm JSON diverged for {label} ({args:?})"
+        );
+        warm_traces.insert(label, trace);
+    }
+
+    let reduced = |trace: &Value| trace["counts"]["changes_reduced"].as_u64().unwrap_or(0);
+    let change_opened = |trace: &Value| trace["ledger"]["change"]["opened"].as_u64().unwrap_or(0);
+
+    // 1. `list --open --json`
+    let list_warm = &warm_traces["list_open"];
+    assert!(reduced(list_warm) <= OPEN_COUNT, "{list_warm}");
+    assert_eq!(
+        list_warm["cache"]["closed_summary_index"]["hits"], CLOSED_COUNT,
+        "{list_warm}"
+    );
+    assert_eq!(
+        list_warm["cache"]["closed_change_states"]["hits"], CLOSED_COUNT,
+        "{list_warm}"
+    );
+    assert_eq!(
+        list_warm["cache"]["repo_inputs_cache"]["hits"], 1,
+        "{list_warm}"
+    );
+    assert!(
+        change_opened(list_warm) <= 8
+            && change_opened(list_warm) < change_opened(&cold_outputs["list_open"].1),
+        "warm list --open should open only open-change events: {list_warm}"
+    );
+    assert!(
+        git_runs(list_warm) <= 2,
+        "warm list --open exceeded 2 git spawns: {list_warm}"
+    );
+
+    // 2. `debt-list --json`
+    let debt_warm = &warm_traces["debt_list"];
+    assert!(reduced(debt_warm) <= OPEN_COUNT, "{debt_warm}");
+    assert_eq!(
+        debt_warm["cache"]["closed_summary_index"]["hits"], CLOSED_COUNT,
+        "{debt_warm}"
+    );
+    assert_eq!(
+        debt_warm["cache"]["closed_change_states"]["hits"], CLOSED_COUNT,
+        "{debt_warm}"
+    );
+    assert_eq!(
+        debt_warm["cache"]["repo_inputs_cache"]["hits"], 1,
+        "{debt_warm}"
+    );
+    assert!(
+        change_opened(debt_warm) <= 8
+            && change_opened(debt_warm) < change_opened(&cold_outputs["debt_list"].1),
+        "warm debt-list should open only open-change events: {debt_warm}"
+    );
+    assert!(
+        git_runs(debt_warm) <= 2,
+        "warm debt-list exceeded 2 git spawns: {debt_warm}"
+    );
+
+    // 3. `inbox --json`
+    let inbox_warm = &warm_traces["inbox"];
+    assert!(reduced(inbox_warm) <= OPEN_COUNT, "{inbox_warm}");
+    assert_eq!(
+        inbox_warm["cache"]["closed_summary_index"]["hits"], CLOSED_COUNT,
+        "{inbox_warm}"
+    );
+    assert_eq!(
+        inbox_warm["cache"]["closed_change_states"]["hits"], CLOSED_COUNT,
+        "{inbox_warm}"
+    );
+    assert_eq!(
+        inbox_warm["cache"]["repo_inputs_cache"]["hits"], 1,
+        "{inbox_warm}"
+    );
+    assert_eq!(
+        inbox_warm["cache"]["journal_projection"]["hits"], 1,
+        "{inbox_warm}"
+    );
+    assert!(
+        change_opened(inbox_warm) <= 8
+            && change_opened(inbox_warm) < change_opened(&cold_outputs["inbox"].1),
+        "warm inbox should open only open-change events: {inbox_warm}"
+    );
+    assert!(
+        git_runs(inbox_warm) <= 13,
+        "warm inbox exceeded git spawn ceiling (13): {inbox_warm}"
+    );
+
+    // 4. `resume --startup --json`
+    let startup_warm = &warm_traces["resume_startup"];
+    assert!(reduced(startup_warm) <= OPEN_COUNT, "{startup_warm}");
+    assert_eq!(
+        startup_warm["cache"]["closed_summary_index"]["hits"], CLOSED_COUNT,
+        "{startup_warm}"
+    );
+    assert_eq!(
+        startup_warm["cache"]["closed_change_states"]["hits"], CLOSED_COUNT,
+        "{startup_warm}"
+    );
+    assert_eq!(
+        startup_warm["cache"]["repo_inputs_cache"]["hits"], 1,
+        "{startup_warm}"
+    );
+    assert!(
+        change_opened(startup_warm) <= 8
+            && change_opened(startup_warm) < change_opened(&cold_outputs["resume_startup"].1),
+        "warm resume --startup should open only open-change events: {startup_warm}"
+    );
+    assert!(
+        git_runs(startup_warm) <= 4,
+        "warm resume --startup exceeded git spawn ceiling (4): {startup_warm}"
+    );
+
+    // 5. `journal open --json`
+    let jopen_warm = &warm_traces["journal_open"];
+    assert_eq!(reduced(jopen_warm), 0, "{jopen_warm}");
+    assert_eq!(change_opened(jopen_warm), 0, "{jopen_warm}");
+    assert_eq!(
+        jopen_warm["cache"]["journal_projection"]["hits"], 1,
+        "{jopen_warm}"
+    );
+    assert!(
+        jopen_warm["cache"].get("closed_change_states").is_none(),
+        "warm journal open must not touch closed change states: {jopen_warm}"
+    );
+    assert!(
+        git_runs(jopen_warm) <= 2,
+        "warm journal open exceeded git spawn ceiling (2): {jopen_warm}"
+    );
+
+    // 6. `journal catchup --json`
+    let jcatchup_warm = &warm_traces["journal_catchup"];
+    assert_eq!(reduced(jcatchup_warm), 0, "{jcatchup_warm}");
+    assert_eq!(change_opened(jcatchup_warm), 0, "{jcatchup_warm}");
+    assert_eq!(
+        jcatchup_warm["cache"]["journal_projection"]["hits"], 1,
+        "{jcatchup_warm}"
+    );
+    assert!(
+        jcatchup_warm["cache"].get("closed_change_states").is_none(),
+        "warm journal catchup must not touch closed change states: {jcatchup_warm}"
+    );
+    assert!(
+        git_runs(jcatchup_warm) <= 2,
+        "warm journal catchup exceeded git spawn ceiling (2): {jcatchup_warm}"
+    );
+
+    // 7. `catchup --sessions 0 --json`
+    let catchup_warm = &warm_traces["catchup_0"];
+    assert!(reduced(catchup_warm) <= OPEN_COUNT, "{catchup_warm}");
+    assert_eq!(
+        catchup_warm["cache"]["closed_summary_index"]["hits"], CLOSED_COUNT,
+        "{catchup_warm}"
+    );
+    assert_eq!(
+        catchup_warm["cache"]["closed_change_states"]["hits"], CLOSED_COUNT,
+        "warm catchup must read closed change states once (not twice): {catchup_warm}"
+    );
+    assert_eq!(
+        catchup_warm["cache"]["repo_inputs_cache"]["hits"], 1,
+        "{catchup_warm}"
+    );
+    assert_eq!(
+        catchup_warm["cache"]["journal_projection"]["hits"], 1,
+        "{catchup_warm}"
+    );
+    assert!(
+        change_opened(catchup_warm) <= 8
+            && change_opened(catchup_warm) < change_opened(&cold_outputs["catchup_0"].1),
+        "warm catchup should open only open-change events: {catchup_warm}"
+    );
+    assert!(
+        git_runs(catchup_warm) <= 18,
+        "warm catchup --sessions 0 exceeded git spawn ceiling (18): {catchup_warm}"
+    );
+
+    // Invalidation & re-stabilization: 1) ledger write (`debt --importance high`)
+    let target = &closed_ids[0];
+    repo.arc(&repo.root)
+        .args([
+            "debt",
+            target,
+            "--importance",
+            "high",
+            "--reason",
+            "ceiling-invalidation",
+        ])
+        .assert()
+        .success();
+    let (after_debt, after_debt_trace) = traced(&repo, &["debt-list", "--json"]);
+    assert!(after_debt.status.success());
+    let after_debt_json: Value = serde_json::from_slice(&after_debt.stdout).unwrap();
+    let target_row = after_debt_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["change_id"] == target.as_str())
+        .expect("target still owed after importance update");
+    assert_eq!(target_row["debt"]["importance"]["rank"], "high");
+    assert!(
+        reduced(&after_debt_trace) <= OPEN_COUNT + 1,
+        "single ledger write should re-reduce only the touched closed change plus open changes: {after_debt_trace}"
+    );
+    assert_eq!(
+        after_debt_trace["cache"]["closed_summary_index"]["hits"],
+        CLOSED_COUNT - 1,
+        "{after_debt_trace}"
+    );
+    // Next warm read re-stabilizes immediately.
+    let (_, restab_debt_trace) = traced(&repo, &["debt-list", "--json"]);
+    assert!(
+        reduced(&restab_debt_trace) <= OPEN_COUNT,
+        "{restab_debt_trace}"
+    );
+    assert_eq!(
+        restab_debt_trace["cache"]["closed_summary_index"]["hits"], CLOSED_COUNT,
+        "{restab_debt_trace}"
+    );
+
+    // Invalidation & re-stabilization: 2) audit discharge
+    repo.arc(&repo.root)
+        .args([
+            "audit",
+            target,
+            "--verdict",
+            "approved",
+            "--actor",
+            "auditor",
+        ])
+        .assert()
+        .success();
+    let (after_audit, after_audit_trace) = traced(&repo, &["debt-list", "--json"]);
+    assert!(after_audit.status.success());
+    let after_audit_json: Value = serde_json::from_slice(&after_audit.stdout).unwrap();
+    assert!(
+        !after_audit_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["change_id"] == target.as_str()),
+        "discharged debt must disappear immediately"
+    );
+    assert!(
+        reduced(&after_audit_trace) <= OPEN_COUNT + 1,
+        "{after_audit_trace}"
+    );
+    let (_, restab_audit_trace) = traced(&repo, &["debt-list", "--json"]);
+    assert!(
+        reduced(&restab_audit_trace) <= OPEN_COUNT,
+        "{restab_audit_trace}"
+    );
+    assert_eq!(
+        restab_audit_trace["cache"]["closed_summary_index"]["hits"], CLOSED_COUNT,
+        "{restab_audit_trace}"
+    );
+
+    // Invalidation & re-stabilization: 3) journal edit
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "todo",
+            "ceiling-fresh-invalidation",
+            "--title",
+            "Fresh Invalidation",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Freshly added item.\n")
+        .assert()
+        .success();
+    let (after_journal, after_journal_trace) = traced(&repo, &["journal", "open", "--json"]);
+    assert!(after_journal.status.success());
+    assert_eq!(
+        after_journal_trace["cache"]["journal_projection"]["misses"], 1,
+        "{after_journal_trace}"
+    );
+    let after_journal_text = String::from_utf8_lossy(&after_journal.stdout);
+    assert!(
+        after_journal_text.contains("Fresh Invalidation"),
+        "{after_journal_text}"
+    );
+    // Subsequent warm journal reads re-stabilize immediately.
+    let (_, restab_jopen) = traced(&repo, &["journal", "open", "--json"]);
+    assert_eq!(
+        restab_jopen["cache"]["journal_projection"]["hits"], 1,
+        "{restab_jopen}"
+    );
+    assert_eq!(reduced(&restab_jopen), 0, "{restab_jopen}");
+    assert!(restab_jopen["cache"].get("closed_change_states").is_none());
+    let (_, restab_jcatchup) = traced(&repo, &["journal", "catchup", "--json"]);
+    assert_eq!(
+        restab_jcatchup["cache"]["journal_projection"]["hits"], 1,
+        "{restab_jcatchup}"
+    );
+    assert_eq!(reduced(&restab_jcatchup), 0, "{restab_jcatchup}");
+    assert!(restab_jcatchup["cache"]
+        .get("closed_change_states")
+        .is_none());
 }
