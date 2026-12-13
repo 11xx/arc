@@ -15,10 +15,10 @@ use crate::status::{
 pub const SELF_APPROVAL_REASON: &str = "approval rejected by policy: self-approval";
 /// A verdict graph with several tips has no authority to report, so the
 /// change reads as unreviewed unless the blocker says which it is: nobody
-/// reviewed, or several reviewers each replaced the same verdict.
+/// reviewed, or standing verdicts compete without superseding each other.
 pub const CONTESTED_VERDICT_REASON: &str =
-    "verdicts replace the same earlier verdict, so none is authoritative; record a verdict \
-     superseding all of them";
+    "standing verdicts compete without superseding each other, so none is authoritative; \
+     record a verdict superseding all of them";
 /// An identity arc assumed, from `git config user.name` or the harness
 /// session, is nobody's claim, so a verdict recorded under one cannot be the
 /// second party independence needs. The reviewer is the identity this
@@ -289,6 +289,19 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
         verdict.verdict != Verdict::Approved
             && names_latest_patchset(&verdict.patchset_id).is_some()
     });
+    // Contested tips select no single local verdict. A standing request for
+    // changes on this patchset still blocks external approval and ordinary debt
+    // even when another tip competes with it.
+    let verdict_contested = facts.verdict_tips.len() > 1;
+    let contested_request = verdict_contested
+        && facts.head_matches
+        && facts.approved_head_matches
+        && facts.latest_patchset.is_some_and(|latest| {
+            facts
+                .verdict_tips
+                .iter()
+                .any(|tip| tip.verdict == Verdict::ChangesRequested && tip.patchset_id == latest.id)
+        });
 
     let latest_for_revision = |external: &ExternalVerdictEntry| {
         facts
@@ -322,6 +335,7 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
                 gates_current_head: matches_current_patchset
                     && external.verdict == ExternalVerdict::Approved
                     && !local_verdict_refuses_this_head
+                    && !contested_request
                     && !external_approval_needs_local,
                 findings: external.findings.clone(),
             }
@@ -339,24 +353,14 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
     let external_approval_valid = current_external_verdict.is_some_and(|external| {
         external.verdict == ExternalVerdict::Approved
             && !local_verdict_refuses_this_head
+            && !contested_request
             && !external_approval_needs_local
     });
     let approval_valid = !external_refuses_this_head
         && !local_verdict_refuses_this_head
+        && !contested_request
         && (external_approval_valid || local_approval_valid);
 
-    // A fork selects no local verdict. A standing request on this patchset
-    // still blocks ordinary debt even when another tip competes with it.
-    let verdict_contested = facts.verdict_tips.len() > 1;
-    let contested_request = verdict_contested
-        && facts.head_matches
-        && facts.approved_head_matches
-        && facts.latest_patchset.is_some_and(|latest| {
-            facts
-                .verdict_tips
-                .iter()
-                .any(|tip| tip.verdict == Verdict::ChangesRequested && tip.patchset_id == latest.id)
-        });
     let waiver_satisfies_approval = debt_waives_current_head
         && !local_verdict_refuses_this_head
         && !contested_request
@@ -437,11 +441,14 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
     // A contested verdict graph has no single authority, so no latest verdict
     // is reported and the change reads as unreviewed. Without this the
     // blocker would say nobody reviewed it, which is the opposite of what
-    // happened: two reviewers did, and each replaced the same verdict.
+    // happened: standing verdicts compete without superseding each other.
+    // Once declared debt waives a contested approval fork, clear the rejection
+    // reason so status next_action agrees with check readiness; a contested
+    // request never satisfies the waiver and always keeps its rejection reason.
     let approval_rejection_reason = external_approval_rejection_reason
         .or(local_approval_rejection_reason)
         .or_else(|| {
-            (verdict_contested && !approval_valid).then(|| {
+            (verdict_contested && !approval_valid && !waiver_satisfies_approval).then(|| {
                 let count = facts.verdict_tips.len();
                 if contested_request {
                     format!(
@@ -679,6 +686,7 @@ mod tests {
             on_behalf_of: None,
             actor_source: Some(ActorSource::Flag),
             relation: None,
+            schema_version: crate::model::SCHEMA_VERSION,
             created_at: DateTime::UNIX_EPOCH,
         }
     }
@@ -1126,15 +1134,31 @@ mod tests {
             assert!(!outcome.approval_valid);
             assert_eq!(outcome.waiver_satisfies_approval, waived);
             assert_eq!(outcome.approval_waived_by_debt, waived);
+            assert_eq!(outcome.approval_rejection_reason.is_none(), waived);
         }
-        let external_approval = decide(&ApprovalFacts {
+        let external_beside_request = decide(&ApprovalFacts {
             verdict_tips: &[&request, &approval],
             external_verdicts: &[external("ext", HEAD, ExternalVerdict::Approved)],
             debt_waives_latest_patchset: true,
             ..facts(&patchset, &danger)
         });
-        assert!(external_approval.approval_valid);
-        assert!(!external_approval.approval_waived_by_debt);
+        assert!(!external_beside_request.approval_valid);
+        assert!(!external_beside_request.approval_waived_by_debt);
+        assert!(!external_beside_request.external_verdicts[0].gates_current_head);
+        assert!(external_beside_request.approval_rejection_reason.is_some());
+
+        let external_beside_approvals = decide(&ApprovalFacts {
+            verdict_tips: &[&approval, &other],
+            external_verdicts: &[external("ext", HEAD, ExternalVerdict::Approved)],
+            debt_waives_latest_patchset: true,
+            ..facts(&patchset, &danger)
+        });
+        assert!(external_beside_approvals.approval_valid);
+        assert!(!external_beside_approvals.approval_waived_by_debt);
+        assert!(external_beside_approvals.external_verdicts[0].gates_current_head);
+        assert!(external_beside_approvals
+            .approval_rejection_reason
+            .is_none());
     }
 
     #[test]

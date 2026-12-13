@@ -2468,7 +2468,10 @@ fn a_clock_ahead_previous_grant_approval_cannot_clear_an_unobserved_rejection() 
             .args(["show", &prerequisite, "--json"]),
     );
     let approval = older["verdicts"].as_array().unwrap().last().unwrap();
-    assert!(approval["relation"].is_null());
+    assert_eq!(
+        approval["relation"],
+        serde_json::json!({"kind": "supersedes", "observed": []})
+    );
     let approval_id = approval["event_id"].as_str().unwrap().to_string();
     stdout(authority.arc(&authority.root).args([
         "replica",

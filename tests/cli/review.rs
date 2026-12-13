@@ -2135,3 +2135,1031 @@ fn guard_decisions_recheck_the_threshold_after_waiting_for_the_transition_lock()
     assert!(child_stderr(&mut child).contains("stale"));
     assert_eq!(event_count(&repo, &id), before);
 }
+
+// --- Independent first verdicts (A2) end-to-end CLI suite ---
+
+struct SiblingBundle {
+    name: String,
+    replica_id: String,
+    path: PathBuf,
+}
+
+fn replica_id_of(repo: &Repo) -> String {
+    let out = json_stdout(repo.arc(&repo.root).args(["replica", "id", "--json"]));
+    out["repository_id"].as_str().unwrap().to_string()
+}
+
+fn export_change_bundle(repo: &Repo, out_dir: &Path, change: &str, name: &str) -> SiblingBundle {
+    let path = out_dir.join(format!("{name}.json"));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["export", change, "--output", path.to_str().unwrap()]),
+    );
+    SiblingBundle {
+        name: name.to_string(),
+        replica_id: replica_id_of(repo),
+        path,
+    }
+}
+
+fn enroll_publishers(
+    receiver: &Repo,
+    sources: &[(&str, &str)],
+    trusted_ids: &[&str],
+    roles_by_origin: &[(&str, &[&str])],
+) {
+    let _ = replica_id_of(receiver);
+    let mut policy = String::from("[replica]\n");
+    policy.push_str(&format!(
+        "trusted_review_replicas = {}\n",
+        serde_json::to_string(trusted_ids).unwrap()
+    ));
+    let default_roles = [
+        "facts",
+        "review-input",
+        "review-authority",
+        "waiver",
+        "rewrite",
+    ];
+    let actors = ["author", "reader", "reader2", "reader3", "local-reviewer"];
+    for (principal, source_id) in sources {
+        policy.push_str("[[replica.publishers]]\n");
+        policy.push_str(&format!("principal = \"{principal}\"\n"));
+        policy.push_str(&format!("source_replica_id = \"{source_id}\"\n"));
+        for (_, origin_id) in sources {
+            let roles = roles_by_origin
+                .iter()
+                .find(|(id, _)| id == origin_id)
+                .map(|(_, roles)| *roles)
+                .unwrap_or(&default_roles[..]);
+            policy.push_str("[[replica.publishers.origins]]\n");
+            policy.push_str(&format!("replica_id = \"{origin_id}\"\n"));
+            policy.push_str(&format!(
+                "roles = {}\n",
+                serde_json::to_string(roles).unwrap()
+            ));
+            policy.push_str(&format!(
+                "actors = {}\n",
+                serde_json::to_string(&actors).unwrap()
+            ));
+        }
+    }
+    receiver.declare_gates_locally(&policy);
+}
+
+fn import_bundle_from(receiver: &Repo, bundle: &SiblingBundle) {
+    let digest = hex::encode(Sha256::digest(fs::read(&bundle.path).unwrap()));
+    receiver
+        .arc(&receiver.root)
+        .args([
+            "import",
+            bundle.path.to_str().unwrap(),
+            "--publisher",
+            &bundle.name,
+            "--received-sha256",
+            &digest,
+        ])
+        .assert()
+        .success();
+}
+
+fn setup_subject_source() -> (Repo, String, String, SiblingBundle) {
+    let source = Repo::new();
+    let change_id = opened_change_id(&stdout(
+        source
+            .arc(&source.root)
+            .env("ARC_ACTOR", "author")
+            .args(["begin", "subject"]),
+    ));
+    let work = source.home.join(".worktrees/repo-subject");
+    source.commit(&work, "edit.txt", "value\n", "feat: edit");
+    stdout(
+        source
+            .arc(&work)
+            .env("ARC_ACTOR", "author")
+            .args(["snapshot", "subject", "--solo"]),
+    );
+    let head = source.head(&work);
+    let snap = export_change_bundle(&source, &source.home, "subject", "src");
+    (source, change_id, head, snap)
+}
+
+fn prepare_receiver(
+    source: &Repo,
+    branch_head: &str,
+    src_bundle: &SiblingBundle,
+    deliveries: &[&SiblingBundle],
+    trusted: Option<&[&str]>,
+    roles_by_origin: &[(&str, &[&str])],
+) -> Repo {
+    let receiver = Repo::new();
+    deliver_git_objects(source, &receiver);
+    git(
+        &receiver.root,
+        &["update-ref", "refs/heads/arc/subject", branch_head],
+    );
+    let mut sources: Vec<(&str, &str)> =
+        vec![(src_bundle.name.as_str(), src_bundle.replica_id.as_str())];
+    for bundle in deliveries {
+        if !sources
+            .iter()
+            .any(|(_, id)| *id == bundle.replica_id.as_str())
+        {
+            sources.push((bundle.name.as_str(), bundle.replica_id.as_str()));
+        }
+    }
+    let all_ids: Vec<&str> = sources.iter().map(|(_, id)| *id).collect();
+    let trusted_ids = trusted.unwrap_or(&all_ids);
+    enroll_publishers(&receiver, &sources, trusted_ids, roles_by_origin);
+    for bundle in deliveries {
+        import_bundle_from(&receiver, bundle);
+    }
+    receiver
+}
+
+fn review_on(repo: &Repo, verdict: &str, actor: &str, extra: &[&str]) -> String {
+    std::thread::sleep(Duration::from_millis(5));
+    let mut args = vec!["review", "subject", "--verdict", verdict];
+    if verdict == "changes-requested" {
+        args.extend(["--cause", "executor"]);
+    }
+    args.extend(extra);
+    let out = stdout(repo.arc(&repo.root).env("ARC_ACTOR", actor).args(args));
+    out.lines()
+        .find_map(|line| line.strip_prefix("event: "))
+        .unwrap()
+        .to_string()
+}
+
+fn make_reviewed_sibling(
+    source: &Repo,
+    branch_head: &str,
+    src_bundle: &SiblingBundle,
+    name: &str,
+    verdict: &str,
+    actor: &str,
+    extra: &[&str],
+) -> (SiblingBundle, String) {
+    let sib = prepare_receiver(source, branch_head, src_bundle, &[src_bundle], None, &[]);
+    let event_id = review_on(&sib, verdict, actor, extra);
+    (
+        export_change_bundle(&sib, &source.home, "subject", name),
+        event_id,
+    )
+}
+
+#[test]
+fn first_verdict_emits_empty_supersedes_and_refuses_corroborates_without_standing_tips() {
+    let repo = Repo::new();
+    let (change_id, work, _) = change_with_patchset(&repo, "first-rel");
+    let before = event_count(&repo, &change_id);
+
+    // Refuses --relation corroborates when no eligible verdict stands yet.
+    repo.arc(&work)
+        .env("ARC_ACTOR", "reviewer")
+        .args([
+            "review",
+            &change_id,
+            "--verdict",
+            "approved",
+            "--relation",
+            "corroborates",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "--relation corroborates requires a standing eligible verdict to corroborate",
+        ));
+    assert_eq!(event_count(&repo, &change_id), before);
+
+    // Default first verdict writes explicit Supersedes { observed: [] } and renders clearly.
+    let write_out = stdout(repo.arc(&work).env("ARC_ACTOR", "reviewer").args([
+        "review",
+        &change_id,
+        "--verdict",
+        "approved",
+    ]));
+    assert!(
+        write_out.contains("relation: initial (no prior verdicts observed)"),
+        "{write_out}"
+    );
+    let shown = json_stdout(repo.arc(&work).args(["show", &change_id, "--json"]));
+    assert_eq!(
+        shown["verdicts"][0]["relation"],
+        serde_json::json!({"kind": "supersedes", "observed": []})
+    );
+    let read_out = stdout(repo.arc(&work).args(["review", &change_id]));
+    assert!(
+        read_out.contains("relation: initial (no prior verdicts observed)"),
+        "{read_out}"
+    );
+
+    // Receipt ingestion on a fresh change also emits Supersedes { observed: [] }.
+    let (rec_change, rec_work, _) = change_with_patchset(&repo, "first-receipt");
+    let template_raw =
+        stdout(
+            repo.arc(&rec_work)
+                .args(["receipt", "template", "--verdict", &rec_change]),
+        );
+    let mut receipt: serde_json::Value = serde_json::from_str(&template_raw).unwrap();
+    receipt["reviewer"] = serde_json::json!({
+        "harness": "codex",
+        "session": "01a12b77-6c25-7c01-b325-6e5e44523cc4",
+        "model": "fixture-other#high",
+    });
+    receipt["items"][0]["verdict"] = serde_json::json!("approved");
+    receipt["items"][0]["body"] = serde_json::json!("read the whole change");
+    let receipt_path = repo.home.join("first-verdict-receipt.json");
+    fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+    stdout(
+        repo.arc(&rec_work)
+            .args(["review", "--receipt", receipt_path.to_str().unwrap()]),
+    );
+    let rec_shown = json_stdout(repo.arc(&rec_work).args(["show", &rec_change, "--json"]));
+    assert_eq!(
+        rec_shown["verdicts"][0]["relation"],
+        serde_json::json!({"kind": "supersedes", "observed": []})
+    );
+}
+
+#[test]
+fn independent_first_verdicts_across_trusted_stores_require_explicit_resolution() {
+    let (source, _change_id, head, snap) = setup_subject_source();
+
+    // Strict chronological (ULID) order:
+    // 1. left_app (approved)
+    // 2. right_app (approved)
+    // 3. neg_req (changes-requested)
+    // 4. later_app (approved)
+    // 5. neg_req2 (changes-requested)
+    let (left_app, _left_id) =
+        make_reviewed_sibling(&source, &head, &snap, "left-app", "approved", "reader", &[]);
+    let (right_app, _right_id) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap,
+        "right-app",
+        "approved",
+        "reader2",
+        &[],
+    );
+    let (neg_req, neg_req_id) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap,
+        "neg-req",
+        "changes-requested",
+        "reader",
+        &[],
+    );
+    let (later_app, later_app_id) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap,
+        "later-app",
+        "approved",
+        "reader2",
+        &[],
+    );
+    let (neg_req2, _neg_req2_id) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap,
+        "neg-req2",
+        "changes-requested",
+        "reader2",
+        &[],
+    );
+
+    // 1. roots-approved (both import orders): contested, normal refuses, debt lands on waiver basis.
+    for order in [[&left_app, &right_app], [&right_app, &left_app]] {
+        let r_normal = prepare_receiver(&source, &head, &snap, &order, None, &[]);
+        let st = json_stdout(
+            r_normal
+                .arc(&r_normal.root)
+                .args(["status", "subject", "--json"]),
+        );
+        assert_eq!(st["recorded_verdict_tips"].as_array().unwrap().len(), 2);
+        assert_eq!(st["eligible_verdict_tips"].as_array().unwrap().len(), 2);
+        assert_eq!(st["verdict_contested"], true);
+        assert!(st["verdict"].is_null());
+        r_normal
+            .arc(&r_normal.root)
+            .args(["check", "subject"])
+            .assert()
+            .code(3);
+        r_normal
+            .arc(&r_normal.root)
+            .args(["integrate", "subject", "--dry-run", "--json"])
+            .assert()
+            .code(3);
+        let master_before = r_normal.head(&r_normal.root);
+        r_normal
+            .arc(&r_normal.root)
+            .args(["integrate", "subject"])
+            .assert()
+            .code(3);
+        assert_eq!(r_normal.head(&r_normal.root), master_before);
+
+        let plan_debt = json_stdout(r_normal.arc(&r_normal.root).args([
+            "integrate",
+            "subject",
+            "--debt",
+            "read owed",
+            "--dry-run",
+            "--json",
+        ]));
+        assert!(plan_debt["authorization"]["verdict_event_id"].is_null());
+
+        let r_debt = prepare_receiver(&source, &head, &snap, &order, None, &[]);
+        let debt_before = r_debt.head(&r_debt.root);
+        r_debt
+            .arc(&r_debt.root)
+            .args(["integrate", "subject", "--debt", "read owed"])
+            .assert()
+            .success();
+        assert_ne!(r_debt.head(&r_debt.root), debt_before);
+        let closed = json_stdout(r_debt.arc(&r_debt.root).args(["show", "subject", "--json"]));
+        assert!(closed["closure"]["authorization"]["verdict_event_id"].is_null());
+        assert!(closed["closure"]["authorization"]["audit_debt_event_id"].is_string());
+    }
+
+    // 2. roots-request, roots-request-first (both import orders), roots-two-requests:
+    //    all contested 2/2, normal AND debt refused, target unmoved.
+    for order in [
+        [&left_app, &neg_req],
+        [&neg_req, &left_app],
+        [&neg_req, &later_app],
+        [&later_app, &neg_req],
+        [&neg_req, &neg_req2],
+    ] {
+        let r = prepare_receiver(&source, &head, &snap, &order, None, &[]);
+        let st = json_stdout(r.arc(&r.root).args(["status", "subject", "--json"]));
+        assert_eq!(st["recorded_verdict_tips"].as_array().unwrap().len(), 2);
+        assert_eq!(st["eligible_verdict_tips"].as_array().unwrap().len(), 2);
+        assert_eq!(st["verdict_contested"], true);
+        assert!(st["verdict"].is_null());
+        r.arc(&r.root).args(["check", "subject"]).assert().code(3);
+        r.arc(&r.root)
+            .args(["integrate", "subject", "--dry-run", "--json"])
+            .assert()
+            .code(3);
+        r.arc(&r.root)
+            .args([
+                "integrate",
+                "subject",
+                "--debt",
+                "read owed",
+                "--dry-run",
+                "--json",
+            ])
+            .assert()
+            .code(3);
+        let master_before = r.head(&r.root);
+        r.arc(&r.root)
+            .args(["integrate", "subject"])
+            .assert()
+            .code(3);
+        assert_eq!(r.head(&r.root), master_before);
+        r.arc(&r.root)
+            .args(["integrate", "subject", "--debt", "read owed"])
+            .assert()
+            .code(3);
+        assert_eq!(r.head(&r.root), master_before);
+    }
+
+    // 3. Repeat import is idempotent and preserves contested refusal-first state.
+    let r_rep = prepare_receiver(&source, &head, &snap, &[&neg_req, &later_app], None, &[]);
+    let before_events = stdout(
+        r_rep
+            .arc(&r_rep.root)
+            .args(["events", "--change", "subject"]),
+    );
+    import_bundle_from(&r_rep, &neg_req);
+    import_bundle_from(&r_rep, &later_app);
+    let after_events = stdout(
+        r_rep
+            .arc(&r_rep.root)
+            .args(["events", "--change", "subject"]),
+    );
+    assert_eq!(before_events, after_events);
+    let st_rep = json_stdout(r_rep.arc(&r_rep.root).args(["status", "subject", "--json"]));
+    assert_eq!(st_rep["verdict_contested"], true);
+    assert_eq!(st_rep["eligible_verdict_tips"].as_array().unwrap().len(), 2);
+
+    // 4. External approval beside roots-request-first is blocked by contested_request (Finding #3),
+    //    whereas external approval beside roots-approved (non-dangerous) authorizes the head.
+    let r_ext_req = prepare_receiver(&source, &head, &snap, &[&neg_req, &later_app], None, &[]);
+    stdout(r_ext_req.arc(&r_ext_req.root).args([
+        "external",
+        "verdict",
+        "subject",
+        "--verdict",
+        "approved",
+        "--decided-by",
+        "maintainer",
+        "--reference",
+        "PR#1",
+        "--revision",
+        &head,
+    ]));
+    let st_ext_req = json_stdout(
+        r_ext_req
+            .arc(&r_ext_req.root)
+            .args(["status", "subject", "--json"]),
+    );
+    assert_eq!(st_ext_req["has_valid_approval"], false);
+    assert_eq!(
+        st_ext_req["external_verdicts"][0]["gates_current_head"],
+        false
+    );
+    r_ext_req
+        .arc(&r_ext_req.root)
+        .args(["check", "subject"])
+        .assert()
+        .code(3);
+
+    // 5. Explicit resolution on roots-request-first supersedes both tips and restores approval.
+    let r_res = prepare_receiver(&source, &head, &snap, &[&neg_req, &later_app], None, &[]);
+    let res_id = review_on(&r_res, "approved", "local-reviewer", &[]);
+    let shown_res = json_stdout(r_res.arc(&r_res.root).args(["show", "subject", "--json"]));
+    let last_verdict = shown_res["verdicts"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        last_verdict["relation"],
+        serde_json::json!({
+            "kind": "supersedes",
+            "observed": [neg_req_id, later_app_id],
+        })
+    );
+    let st_res = json_stdout(r_res.arc(&r_res.root).args(["status", "subject", "--json"]));
+    assert_eq!(st_res["eligible_verdict_tips"].as_array().unwrap().len(), 1);
+    assert!(st_res.get("verdict_contested").is_none());
+    assert_eq!(st_res["verdict"]["event_id"], res_id);
+    r_res
+        .arc(&r_res.root)
+        .args(["check", "subject"])
+        .assert()
+        .success();
+    r_res
+        .arc(&r_res.root)
+        .args(["integrate", "subject"])
+        .assert()
+        .success();
+
+    // 6. Loss of review trust drops revoked sibling from eligible_verdict_tips while keeping it recorded.
+    let r_trust = prepare_receiver(
+        &source,
+        &head,
+        &snap,
+        &[&neg_req, &later_app],
+        Some(&[snap.replica_id.as_str(), later_app.replica_id.as_str()]),
+        &[],
+    );
+    let st_trust = json_stdout(
+        r_trust
+            .arc(&r_trust.root)
+            .args(["status", "subject", "--json"]),
+    );
+    assert_eq!(
+        st_trust["recorded_verdict_tips"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        st_trust["eligible_verdict_tips"].as_array().unwrap().len(),
+        1
+    );
+    assert!(st_trust.get("verdict_contested").is_none());
+    assert_eq!(st_trust["verdict"]["event_id"], later_app_id);
+    r_trust
+        .arc(&r_trust.root)
+        .args(["check", "subject"])
+        .assert()
+        .success();
+    r_trust
+        .arc(&r_trust.root)
+        .args(["integrate", "subject"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn corroboration_ineligible_sibling_and_local_precedence_controls() {
+    let (source, _change_id, head, snap) = setup_subject_source();
+    let (left_app, left_id) =
+        make_reviewed_sibling(&source, &head, &snap, "left-app", "approved", "reader", &[]);
+    let (neg_req, _neg_req_id) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap,
+        "neg-req",
+        "changes-requested",
+        "reader",
+        &[],
+    );
+    let (later_app, later_app_id) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap,
+        "later-app",
+        "approved",
+        "reader2",
+        &[],
+    );
+
+    // Corroboration: single-store
+    let r_corr_single = prepare_receiver(&source, &head, &snap, &[&snap], None, &[]);
+    let v1 = review_on(&r_corr_single, "approved", "reader", &[]);
+    review_on(
+        &r_corr_single,
+        "approved",
+        "reader2",
+        &["--relation", "corroborates"],
+    );
+    let st = json_stdout(
+        r_corr_single
+            .arc(&r_corr_single.root)
+            .args(["status", "subject", "--json"]),
+    );
+    assert_eq!(st["recorded_verdict_tips"].as_array().unwrap().len(), 1);
+    assert_eq!(st["eligible_verdict_tips"].as_array().unwrap().len(), 1);
+    assert_eq!(st["verdict"]["event_id"], v1);
+    r_corr_single
+        .arc(&r_corr_single.root)
+        .args(["integrate", "subject"])
+        .assert()
+        .success();
+
+    // Corroboration: foreign-on-foreign
+    let sib_corr = prepare_receiver(&source, &head, &snap, &[&left_app], None, &[]);
+    review_on(
+        &sib_corr,
+        "approved",
+        "reader2",
+        &["--relation", "corroborates"],
+    );
+    let corr_bundle = export_change_bundle(&sib_corr, &source.home, "subject", "corr-foreign");
+    let r_corr_foreign =
+        prepare_receiver(&source, &head, &snap, &[&left_app, &corr_bundle], None, &[]);
+    let st = json_stdout(
+        r_corr_foreign
+            .arc(&r_corr_foreign.root)
+            .args(["status", "subject", "--json"]),
+    );
+    assert_eq!(st["recorded_verdict_tips"].as_array().unwrap().len(), 1);
+    assert_eq!(st["eligible_verdict_tips"].as_array().unwrap().len(), 1);
+    assert_eq!(st["verdict"]["event_id"], left_id);
+    r_corr_foreign
+        .arc(&r_corr_foreign.root)
+        .args(["integrate", "subject"])
+        .assert()
+        .success();
+
+    // Corroboration: local-on-foreign (Finding #1) preserves the corroborated foreign tip!
+    let r_corr_local = prepare_receiver(&source, &head, &snap, &[&left_app], None, &[]);
+    review_on(
+        &r_corr_local,
+        "approved",
+        "local-reviewer",
+        &["--relation", "corroborates"],
+    );
+    let st = json_stdout(
+        r_corr_local
+            .arc(&r_corr_local.root)
+            .args(["status", "subject", "--json"]),
+    );
+    assert_eq!(st["recorded_verdict_tips"].as_array().unwrap().len(), 1);
+    assert_eq!(st["eligible_verdict_tips"].as_array().unwrap().len(), 1);
+    assert!(st.get("verdict_contested").is_none());
+    assert_eq!(st["verdict"]["event_id"], left_id);
+    r_corr_local
+        .arc(&r_corr_local.root)
+        .args(["check", "subject"])
+        .assert()
+        .success();
+    r_corr_local
+        .arc(&r_corr_local.root)
+        .args(["integrate", "subject"])
+        .assert()
+        .success();
+
+    // Ineligible sibling controls (both orders): rec_tips=2, el_tips=1, eligible approval wins.
+    let review_input_only: &[&str] = &["facts", "review-input"];
+    for (deliveries, expected_id, trusted_origin) in [
+        (
+            [&neg_req, &later_app],
+            later_app_id.as_str(),
+            later_app.replica_id.as_str(),
+        ),
+        (
+            [&left_app, &neg_req],
+            left_id.as_str(),
+            left_app.replica_id.as_str(),
+        ),
+    ] {
+        let r = prepare_receiver(
+            &source,
+            &head,
+            &snap,
+            &deliveries,
+            Some(&[snap.replica_id.as_str(), trusted_origin]),
+            &[(neg_req.replica_id.as_str(), review_input_only)],
+        );
+        let st = json_stdout(r.arc(&r.root).args(["status", "subject", "--json"]));
+        assert_eq!(st["recorded_verdict_tips"].as_array().unwrap().len(), 2);
+        assert_eq!(st["eligible_verdict_tips"].as_array().unwrap().len(), 1);
+        assert!(st.get("verdict_contested").is_none());
+        assert_eq!(st["verdict"]["event_id"], expected_id);
+        r.arc(&r.root)
+            .args(["integrate", "subject"])
+            .assert()
+            .success();
+    }
+
+    // Local precedence controls: early local app vs later foreign req, late local app vs early foreign req, local req vs foreign app.
+    let r_loc_early = prepare_receiver(&source, &head, &snap, &[&snap], None, &[]);
+    let local_early_id = review_on(&r_loc_early, "approved", "local-reviewer", &[]);
+    let (late_foreign_req, _) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap,
+        "late-foreign-req",
+        "changes-requested",
+        "reader",
+        &[],
+    );
+    enroll_publishers(
+        &r_loc_early,
+        &[
+            (snap.name.as_str(), snap.replica_id.as_str()),
+            (
+                late_foreign_req.name.as_str(),
+                late_foreign_req.replica_id.as_str(),
+            ),
+        ],
+        &[
+            snap.replica_id.as_str(),
+            late_foreign_req.replica_id.as_str(),
+        ],
+        &[],
+    );
+    import_bundle_from(&r_loc_early, &late_foreign_req);
+    let st = json_stdout(
+        r_loc_early
+            .arc(&r_loc_early.root)
+            .args(["status", "subject", "--json"]),
+    );
+    assert_eq!(st["recorded_verdict_tips"].as_array().unwrap().len(), 2);
+    assert_eq!(st["eligible_verdict_tips"].as_array().unwrap().len(), 1);
+    assert_eq!(st["verdict"]["event_id"], local_early_id);
+    r_loc_early
+        .arc(&r_loc_early.root)
+        .args(["integrate", "subject"])
+        .assert()
+        .success();
+
+    let r_loc_late = prepare_receiver(&source, &head, &snap, &[&snap], None, &[]);
+    let local_late_id = review_on(&r_loc_late, "approved", "local-reviewer", &[]);
+    enroll_publishers(
+        &r_loc_late,
+        &[
+            (snap.name.as_str(), snap.replica_id.as_str()),
+            (neg_req.name.as_str(), neg_req.replica_id.as_str()),
+        ],
+        &[snap.replica_id.as_str(), neg_req.replica_id.as_str()],
+        &[],
+    );
+    import_bundle_from(&r_loc_late, &neg_req);
+    let st = json_stdout(
+        r_loc_late
+            .arc(&r_loc_late.root)
+            .args(["status", "subject", "--json"]),
+    );
+    assert_eq!(st["recorded_verdict_tips"].as_array().unwrap().len(), 2);
+    assert_eq!(st["eligible_verdict_tips"].as_array().unwrap().len(), 1);
+    assert_eq!(st["verdict"]["event_id"], local_late_id);
+    r_loc_late
+        .arc(&r_loc_late.root)
+        .args(["integrate", "subject"])
+        .assert()
+        .success();
+
+    let r_loc_req = prepare_receiver(&source, &head, &snap, &[&snap], None, &[]);
+    let local_req_id = review_on(&r_loc_req, "changes-requested", "local-reviewer", &[]);
+    enroll_publishers(
+        &r_loc_req,
+        &[
+            (snap.name.as_str(), snap.replica_id.as_str()),
+            (later_app.name.as_str(), later_app.replica_id.as_str()),
+        ],
+        &[snap.replica_id.as_str(), later_app.replica_id.as_str()],
+        &[],
+    );
+    import_bundle_from(&r_loc_req, &later_app);
+    let st = json_stdout(
+        r_loc_req
+            .arc(&r_loc_req.root)
+            .args(["status", "subject", "--json"]),
+    );
+    assert_eq!(st["recorded_verdict_tips"].as_array().unwrap().len(), 2);
+    assert_eq!(st["eligible_verdict_tips"].as_array().unwrap().len(), 1);
+    assert_eq!(st["verdict"]["event_id"], local_req_id);
+    assert_eq!(st["verdict"]["verdict"], "changes-requested");
+    r_loc_req
+        .arc(&r_loc_req.root)
+        .args(["check", "subject"])
+        .assert()
+        .code(3);
+    r_loc_req
+        .arc(&r_loc_req.root)
+        .args(["integrate", "subject", "--debt", "read owed"])
+        .assert()
+        .code(3);
+}
+
+#[test]
+fn common_predecessor_forks_and_waived_contested_status_agreement() {
+    let (source, _change_id, head, _snap_no_verdict) = setup_subject_source();
+    review_on(&source, "approved", "reader", &[]);
+    let snap_fork = export_change_bundle(&source, &source.home, "subject", "src-fork");
+    let (fork_a, _) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap_fork,
+        "fork-a",
+        "approved",
+        "reader",
+        &[],
+    );
+    let (fork_b, _) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap_fork,
+        "fork-b",
+        "approved",
+        "reader2",
+        &[],
+    );
+    let (fork_req, _) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap_fork,
+        "fork-req",
+        "changes-requested",
+        "reader2",
+        &[],
+    );
+
+    // Approved fork without debt: contested, check 3, normal integrate 3, debt integrate 0.
+    let r_app = prepare_receiver(&source, &head, &snap_fork, &[&fork_a, &fork_b], None, &[]);
+    let st = json_stdout(r_app.arc(&r_app.root).args(["status", "subject", "--json"]));
+    assert_eq!(st["verdict_contested"], true);
+    assert_eq!(st["eligible_verdict_tips"].as_array().unwrap().len(), 2);
+    r_app
+        .arc(&r_app.root)
+        .args(["check", "subject"])
+        .assert()
+        .code(3);
+    r_app
+        .arc(&r_app.root)
+        .args(["integrate", "subject"])
+        .assert()
+        .code(3);
+
+    // Approved fork WITH declared debt (Finding #2): check exits 0 AND status.next_action == "integrate"!
+    let r_app_debt = prepare_receiver(&source, &head, &snap_fork, &[&fork_a, &fork_b], None, &[]);
+    stdout(
+        r_app_debt
+            .arc(&r_app_debt.root)
+            .args(["debt", "subject", "--reason", "read owed"]),
+    );
+    let st_debt = json_stdout(
+        r_app_debt
+            .arc(&r_app_debt.root)
+            .args(["status", "subject", "--json"]),
+    );
+    assert_eq!(st_debt["verdict_contested"], true);
+    assert_eq!(st_debt["approval_waived_by_debt"], true);
+    assert!(st_debt.get("approval_rejection_reason").is_none());
+    assert_eq!(st_debt["next_action"], "integrate");
+    r_app_debt
+        .arc(&r_app_debt.root)
+        .args(["check", "subject"])
+        .assert()
+        .success();
+    r_app_debt
+        .arc(&r_app_debt.root)
+        .args(["integrate", "subject"])
+        .assert()
+        .success();
+
+    // Request fork: debt refused, target unmoved.
+    let r_req = prepare_receiver(&source, &head, &snap_fork, &[&fork_a, &fork_req], None, &[]);
+    let target_before = r_req.head(&r_req.root);
+    r_req
+        .arc(&r_req.root)
+        .args(["check", "subject"])
+        .assert()
+        .code(3);
+    r_req
+        .arc(&r_req.root)
+        .args(["integrate", "subject", "--debt", "read owed"])
+        .assert()
+        .code(3);
+    assert_eq!(r_req.head(&r_req.root), target_before);
+
+    // Explicit resolution of request fork restores single authoritative approval.
+    let res_id = review_on(&r_req, "approved", "local-reviewer", &[]);
+    let st_res = json_stdout(r_req.arc(&r_req.root).args(["status", "subject", "--json"]));
+    assert!(st_res.get("verdict_contested").is_none());
+    assert_eq!(st_res["verdict"]["event_id"], res_id);
+    r_req
+        .arc(&r_req.root)
+        .args(["integrate", "subject"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn single_store_modern_legacy_sv1_pre_a2_relationless_and_closed_historical_controls() {
+    let (source, change_id, head, snap) = setup_subject_source();
+
+    // 1. Single-store modern sequential verdicts (changes-requested then approved -> supersedes).
+    let r_mod = prepare_receiver(&source, &head, &snap, &[&snap], None, &[]);
+    let v1 = review_on(&r_mod, "changes-requested", "reader", &[]);
+    let v2 = review_on(&r_mod, "approved", "reader2", &[]);
+    let shown = json_stdout(r_mod.arc(&r_mod.root).args(["show", "subject", "--json"]));
+    assert_eq!(
+        shown["verdicts"][1]["relation"],
+        serde_json::json!({"kind": "supersedes", "observed": [v1]})
+    );
+    let st = json_stdout(r_mod.arc(&r_mod.root).args(["status", "subject", "--json"]));
+    assert_eq!(st["verdict"]["event_id"], v2);
+    r_mod
+        .arc(&r_mod.root)
+        .args(["integrate", "subject"])
+        .assert()
+        .success();
+
+    // 2. Legacy single-store relationless verdicts (same origin, schema_version=1): latest wins.
+    for (first_v, second_v, expect_exit) in [
+        ("changes-requested", "approved", 0),
+        ("approved", "changes-requested", 3),
+    ] {
+        let r_leg = prepare_receiver(&source, &head, &snap, &[&snap], None, &[]);
+        let local_id = replica_id_of(&r_leg);
+        let ev_dir = event_dir(&r_leg, &change_id);
+        fs::create_dir_all(&ev_dir).unwrap();
+        let existing: Vec<String> = stdout(
+            r_leg
+                .arc(&r_leg.root)
+                .args(["events", "--change", "subject"]),
+        )
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["event_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+        let prefix = &existing.last().unwrap()[..22];
+        let e1_id = format!("{prefix}ZZZ1");
+        let e2_id = format!("{prefix}ZZZ2");
+        for (eid, actor, v) in [(&e1_id, "reader", first_v), (&e2_id, "reader2", second_v)] {
+            let ev = serde_json::json!({
+                "schema_version": 1,
+                "event_id": eid,
+                "repository_id": local_id,
+                "change_id": change_id,
+                "actor": actor,
+                "created_at": "2026-07-16T00:00:01Z",
+                "event_type": "verdict-recorded",
+                "patchset_id": "ps-01",
+                "verdict": v,
+            });
+            fs::write(ev_dir.join(format!("{eid}.json")), json_file_bytes(&ev)).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        let st = json_stdout(r_leg.arc(&r_leg.root).args(["status", "subject", "--json"]));
+        assert!(st.get("verdict_contested").is_none());
+        assert_eq!(st["eligible_verdict_tips"].as_array().unwrap().len(), 1);
+        assert_eq!(st["verdict"]["event_id"], e2_id);
+        r_leg
+            .arc(&r_leg.root)
+            .args(["check", "subject"])
+            .assert()
+            .code(expect_exit);
+        r_leg
+            .arc(&r_leg.root)
+            .args(["integrate", "subject"])
+            .assert()
+            .code(expect_exit);
+    }
+
+    // 3. Pre-A2 distinct-origin relationless verdicts (schema_version=7, relation omitted)
+    //    on an open change stay contested and block debt when refusal came first (C3).
+    let (mut pre_req, _) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap,
+        "pre-a2-req",
+        "changes-requested",
+        "reader",
+        &[],
+    );
+    let (mut pre_app, _) = make_reviewed_sibling(
+        &source,
+        &head,
+        &snap,
+        "pre-a2-app",
+        "approved",
+        "reader2",
+        &[],
+    );
+    for bundle in [&mut pre_req, &mut pre_app] {
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(&bundle.path).unwrap()).unwrap();
+        for ev in raw["events"].as_array_mut().unwrap() {
+            if ev["event_type"] == "verdict-recorded" {
+                ev.as_object_mut().unwrap().remove("relation");
+            }
+        }
+        refresh_bundle_checksum(&mut raw);
+        fs::write(&bundle.path, json_file_bytes(&raw)).unwrap();
+    }
+    let r_pre = prepare_receiver(&source, &head, &snap, &[&pre_req, &pre_app], None, &[]);
+    let st_pre = json_stdout(r_pre.arc(&r_pre.root).args(["status", "subject", "--json"]));
+    assert_eq!(st_pre["verdict_contested"], true);
+    assert_eq!(st_pre["eligible_verdict_tips"].as_array().unwrap().len(), 2);
+    r_pre
+        .arc(&r_pre.root)
+        .args(["integrate", "subject", "--debt", "read owed"])
+        .assert()
+        .code(3);
+
+    // 4. Closed historical change with pre-A2 distinct-origin relationless verdicts preserves
+    //    its original closure and tip projection without reclassification (C8).
+    let r_hist = prepare_receiver(&source, &head, &snap, &[&pre_req, &pre_app], None, &[]);
+    let shown_hist = json_stdout(r_hist.arc(&r_hist.root).args(["show", "subject", "--json"]));
+    let second_verdict_id = shown_hist["verdicts"][1]["event_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let master_before = r_hist.head(&r_hist.root);
+    let ev_dir = event_dir(&r_hist, &change_id);
+    fs::create_dir_all(&ev_dir).unwrap();
+    let closure_id = format!("{}ZZZ9", &second_verdict_id[..22]);
+    let closure = serde_json::json!({
+        "schema_version": 7,
+        "event_id": closure_id,
+        "repository_id": replica_id_of(&r_hist),
+        "change_id": change_id,
+        "actor": "integrator",
+        "created_at": "2026-07-16T00:05:00Z",
+        "event_type": "change-integrated",
+        "source_patchset_id": "ps-01",
+        "source_head": head,
+        "integrated_commit": head,
+        "target_branch": "master",
+        "target_before": master_before,
+        "authorization": {
+            "verdict_event_id": second_verdict_id,
+            "gate_evidence": {},
+            "prerequisites": [],
+            "blocking_findings": [],
+            "holds": [],
+            "gates": {},
+            "policy": {
+                "forbid_self_approval": true,
+                "require_declared_actor": false,
+                "provenance_git_identity": "per-actor"
+            }
+        }
+    });
+    fs::write(
+        ev_dir.join(format!("{closure_id}.json")),
+        json_file_bytes(&closure),
+    )
+    .unwrap();
+    let st_hist = json_stdout(
+        r_hist
+            .arc(&r_hist.root)
+            .args(["status", "subject", "--json"]),
+    );
+    assert_eq!(st_hist["state"], "closed");
+    assert!(st_hist.get("verdict_contested").is_none());
+    assert_eq!(
+        st_hist["eligible_verdict_tips"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(st_hist["eligible_verdict_tips"][0], second_verdict_id);
+    let explain = json_stdout(
+        r_hist
+            .arc(&r_hist.root)
+            .args(["explain", "subject", "--json"]),
+    );
+    assert_eq!(
+        explain["coverage_at_acceptance"]["rows"][0]["event_id"], second_verdict_id,
+        "{explain}"
+    );
+}

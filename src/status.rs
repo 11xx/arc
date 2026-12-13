@@ -2475,10 +2475,11 @@ pub struct StatusReport {
     pub blocker_summary: BlockerSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_rejection_reason: Option<String>,
-    /// Several verdicts replace the same earlier verdict, so none of them is
-    /// authoritative and the change carries no usable verdict until one
-    /// supersedes them all. Reported because the alternative reads as though
-    /// nobody reviewed the change.
+    /// Standing verdicts compete without superseding each other (either
+    /// independent first verdicts or multiple verdicts replacing the same
+    /// earlier verdict), so none of them is authoritative and the change
+    /// carries no usable verdict until one supersedes them all. Reported
+    /// because the alternative reads as though nobody reviewed the change.
     #[serde(skip_serializing_if = "is_false")]
     pub verdict_contested: bool,
     /// A declared debt supplied a missing verdict or let a self-approval
@@ -3829,7 +3830,10 @@ fn build_report(
         debt_outstanding: state.debt_outstanding(),
         review_clearance: policy.policy.review_clearance,
     });
-    if !approval.approval_valid && approval.approval_rejection_reason.is_none() {
+    if !approval.approval_valid
+        && !approval.waiver_satisfies_approval
+        && approval.approval_rejection_reason.is_none()
+    {
         let origins: BTreeSet<_> = state
             .verdicts
             .iter()

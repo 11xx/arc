@@ -2334,9 +2334,11 @@ enum Cmd {
         #[arg(long)]
         findings_json: Option<String>,
         /// What this verdict does to the verdicts already standing on the
-        /// change. `supersedes` replaces them; `corroborates` supports one
-        /// without becoming a second authority, which is what discharging a
-        /// provisional approval is. Ignored when no verdict stands yet
+        /// change. `supersedes` replaces the standing eligible tips it
+        /// observed (recording an empty observation list on a first judgment);
+        /// `corroborates` supports them without becoming a second authority
+        /// (such as discharging a provisional approval) and is refused when no
+        /// eligible verdict stands yet
         #[arg(long, value_enum, default_value = "supersedes")]
         relation: VerdictRelationKind,
         /// Say this verdict is owed corroboration, and why. It gates like any

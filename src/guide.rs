@@ -3819,16 +3819,16 @@ REVIEW COVERAGE AND DEBT
   would be a routing opinion, and arc holds none. Without the flag nothing
   changes.
 
-  A verdict says what it does to the verdicts already standing. `supersedes`,
-  the default, replaces them; `corroborates` supports one without becoming a
-  second authority, which is what discharging a provisional approval is. Two
-  verdicts replacing the same earlier verdict fork the chain and leave the
-  change contested — no verdict is authoritative until one supersedes them
-  all, and `arc check` says so rather than reporting that nobody reviewed it.
-  If any eligible standing verdict requests changes on the current patchset,
-  ordinary review debt cannot authorize it, even when already declared.
-  Record a verdict superseding all competing tips. A fork of approvals alone
-  leaves ordinary debt available.
+  A verdict states its relation to standing eligible tips: `supersedes` (default)
+  replaces them, recording empty `observed` on a first judgment; `corroborates`
+  supports them without becoming a second authority and refuses if none stand.
+  Independent first verdicts or forks replacing one tip stay competing tips until
+  a verdict supersedes all of them; `arc check` reports the contest rather than
+  no review. Any standing eligible change request on the current patchset blocks
+  ordinary debt (even if declared) and external approvals; competing approvals
+  alone leave ordinary debt available. Historical closures and open same-origin
+  pre-relation (`schema_version <= 3`) relationless records keep sequential
+  fallback; distinct-origin or later relationless records stay competing tips.
 
   EXTENTS. A debt and an audit may name an extent: what the owed review
   must cover, and what the auditor read. `--extent whole` names the whole

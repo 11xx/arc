@@ -95,6 +95,14 @@ struct ReviewVerdict<'a> {
     findings: Vec<&'a FindingState>,
 }
 
+fn format_verdict_relation(relation: &VerdictRelation) -> String {
+    if relation.observed().is_empty() {
+        "initial (no prior verdicts observed)".to_string()
+    } else {
+        relation.description()
+    }
+}
+
 pub fn read_review(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {
     let store = ctx.store()?;
     let (_, state) = ctx.load_state(&store, reference)?;
@@ -199,7 +207,7 @@ pub fn read_review(ctx: &Ctx, reference: &str, json: bool) -> Result<()> {
             );
         }
         if let Some(relation) = verdict.relation {
-            println!("  - relation: {}", relation.description());
+            println!("  - relation: {}", format_verdict_relation(relation));
         }
         if let Some(body) = verdict.body {
             println!("  {body}");
@@ -1969,7 +1977,10 @@ pub(super) fn record_verdict(
         .into_iter()
         .map(|verdict| verdict.event_id.clone())
         .collect();
-    let relation = (!observed.is_empty()).then(|| relation.with_observed(observed));
+    if relation == VerdictRelationKind::Corroborates && observed.is_empty() {
+        bail!("--relation corroborates requires a standing eligible verdict to corroborate");
+    }
+    let relation = Some(relation.with_observed(observed));
 
     let inline: Vec<InlineFinding> = finding_inputs
         .into_iter()
@@ -2018,7 +2029,7 @@ pub(super) fn record_verdict(
             .and_then(|binding| binding.failure_note(&assessed.uncovered_authors))
     });
     if let Some(relation) = relation.as_ref() {
-        println!("relation: {}", relation.description());
+        println!("relation: {}", format_verdict_relation(relation));
     }
     let recorded_at = chrono::Utc::now();
     let tiebreak_lookup = st

@@ -491,6 +491,11 @@ pub struct VerdictEntry {
     /// How this verdict relates to the verdict tips it observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relation: Option<VerdictRelation>,
+    /// Envelope schema version of the source event, kept in memory so tip
+    /// projection can distinguish pre-relation single-store ledgers (`<= 3`)
+    /// from post-relation ledgers (`>= 4`) without changing derived state JSON.
+    #[serde(skip)]
+    pub schema_version: u32,
     /// The receipt item this verdict was ingested from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<crate::model::ReceiptReference>,
@@ -515,6 +520,15 @@ impl VerdictEntry {
     /// nobody offering one.
     pub fn author_assumed(&self) -> bool {
         author_assumed(self.on_behalf_of.as_deref(), self.actor_source)
+    }
+
+    /// Whether this verdict stands as a tip in the verdict graph rather than
+    /// supporting an observed verdict.
+    pub fn counts_as_tip(&self) -> bool {
+        !matches!(
+            self.relation.as_ref(),
+            Some(VerdictRelation::Corroborates { .. })
+        )
     }
 }
 
@@ -542,14 +556,6 @@ pub struct ExternalVerdictEntry {
     pub findings: Vec<crate::model::ExternalFinding>,
     pub recorded_by: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
-trait TipEntry {
-    fn event_id(&self) -> &str;
-    fn supersedes(&self) -> &[String];
-    fn counts_as_tip(&self) -> bool {
-        true
-    }
 }
 
 /// Append the dispositions a verdict or audit event carries to the findings
@@ -615,45 +621,52 @@ fn history_releases(entries: &[DispositionEntry]) -> bool {
     matches!(eligible_disposition_tips(entries).as_slice(), [tip] if tip.status.releases_block())
 }
 
-fn observed_tips<T: TipEntry>(entries: &[T]) -> Vec<&T> {
-    let superseded: Vec<&str> = entries
-        .iter()
-        .flat_map(|entry| entry.supersedes().iter().map(String::as_str))
-        .collect();
-    entries
-        .iter()
-        .filter(|entry| entry.counts_as_tip() && !superseded.contains(&entry.event_id()))
-        .collect()
-}
-
-impl TipEntry for DispositionEntry {
-    fn event_id(&self) -> &str {
-        &self.event_id
+fn project_verdict_tips<'a>(entries: &[&'a VerdictEntry], closed: bool) -> Vec<&'a VerdictEntry> {
+    if closed {
+        let start = entries
+            .iter()
+            .rposition(|verdict| verdict.relation.is_none())
+            .unwrap_or(0);
+        let slice = &entries[start..];
+        let superseded: BTreeSet<&str> = slice
+            .iter()
+            .flat_map(|entry| match entry.relation.as_ref() {
+                Some(VerdictRelation::Supersedes { observed }) => observed.as_slice(),
+                _ => &[],
+            })
+            .map(String::as_str)
+            .collect();
+        return slice
+            .iter()
+            .copied()
+            .filter(|entry| entry.counts_as_tip() && !superseded.contains(entry.event_id.as_str()))
+            .collect();
     }
-
-    fn supersedes(&self) -> &[String] {
-        &self.supersedes
-    }
-}
-
-impl TipEntry for VerdictEntry {
-    fn event_id(&self) -> &str {
-        &self.event_id
-    }
-
-    fn supersedes(&self) -> &[String] {
-        match self.relation.as_ref() {
-            Some(VerdictRelation::Supersedes { observed }) => observed,
-            _ => &[],
+    let mut superseded: BTreeSet<&str> = BTreeSet::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        match entry.relation.as_ref() {
+            Some(VerdictRelation::Supersedes { observed }) => {
+                superseded.extend(observed.iter().map(String::as_str));
+            }
+            Some(VerdictRelation::Corroborates { .. }) => {}
+            None if entry.schema_version <= 3 => {
+                for earlier in &entries[..idx] {
+                    if earlier.relation.is_none()
+                        && earlier.schema_version <= 3
+                        && earlier.origin_replica_id == entry.origin_replica_id
+                    {
+                        superseded.insert(earlier.event_id.as_str());
+                    }
+                }
+            }
+            None => {}
         }
     }
-
-    fn counts_as_tip(&self) -> bool {
-        !matches!(
-            self.relation.as_ref(),
-            Some(VerdictRelation::Corroborates { .. })
-        )
-    }
+    entries
+        .iter()
+        .copied()
+        .filter(|entry| entry.counts_as_tip() && !superseded.contains(entry.event_id.as_str()))
+        .collect()
 }
 
 /// An effective author is assumed when nobody declared the actor — arc took it
@@ -2424,17 +2437,14 @@ impl ChangeState {
         Some(identities.all(|identity| identity == author))
     }
 
-    /// Verdict tips: corroborations support the observed tip without becoming
-    /// another authority, while supersessions replace the observed tips.
-    /// A legacy verdict without a relation replaces the earlier verdict
-    /// history for compatibility with the former latest-wins projection.
+    /// Verdict tips across all recorded verdicts: corroborations support the
+    /// observed tip without becoming another authority, while supersessions
+    /// replace the observed tips. Open changes retain independent first
+    /// verdicts as competing tips until explicitly superseded; closed changes
+    /// preserve historical relationless projection.
     pub fn verdict_tips(&self) -> Vec<&VerdictEntry> {
-        let start = self
-            .verdicts
-            .iter()
-            .rposition(|verdict| verdict.relation.is_none())
-            .unwrap_or(0);
-        observed_tips(&self.verdicts[start..])
+        let refs: Vec<&VerdictEntry> = self.verdicts.iter().collect();
+        project_verdict_tips(&refs, self.is_closed())
     }
 
     pub fn review_eligible(&self, event_id: &str, origin: &str) -> bool {
@@ -2447,8 +2457,10 @@ impl ChangeState {
         })
     }
 
-    /// The receiver's verdict history: local judgments take precedence over
-    /// foreign review even when the foreign events have review permission.
+    /// The receiver's verdict history: local tip-forming judgments take
+    /// precedence over foreign review even when the foreign events have review
+    /// permission. A local corroboration alone supports the corroborated
+    /// foreign history rather than discarding it.
     fn authoritative_verdict_history(&self) -> Vec<&VerdictEntry> {
         let eligible: Vec<_> = self
             .verdicts
@@ -2463,31 +2475,16 @@ impl ChangeState {
             .copied()
             .filter(|verdict| verdict.origin_replica_id == scope.local_origin)
             .collect();
-        if local.is_empty() {
-            eligible
-        } else {
+        if local.iter().any(|verdict| verdict.counts_as_tip()) {
             local
+        } else {
+            eligible
         }
     }
 
     pub fn eligible_verdict_tips(&self) -> Vec<&VerdictEntry> {
-        let selected: Vec<_> = self
-            .authoritative_verdict_history()
-            .into_iter()
-            .cloned()
-            .collect();
-        let start = selected
-            .iter()
-            .rposition(|verdict| verdict.relation.is_none())
-            .unwrap_or(0);
-        let ids: BTreeSet<_> = observed_tips(&selected[start..])
-            .iter()
-            .map(|verdict| verdict.event_id.as_str())
-            .collect();
-        self.verdicts
-            .iter()
-            .filter(|verdict| ids.contains(verdict.event_id.as_str()))
-            .collect()
+        let selected = self.authoritative_verdict_history();
+        project_verdict_tips(&selected, self.is_closed())
     }
 
     pub fn apply_privilege_scope(
@@ -3595,6 +3592,7 @@ pub fn reduce_with_repository(
                     on_behalf_of: ev.on_behalf_of.clone(),
                     actor_source: ev.actor_source,
                     relation: relation.clone(),
+                    schema_version: ev.schema_version,
                     receipt: receipt.clone(),
                     created_at: ev.created_at,
                 });
@@ -8654,16 +8652,199 @@ mod tests {
         assert!(tips.contains(&b_id.as_str()));
     }
 
-    /// Every verdict recorded before the relation existed carries none, and a
-    /// ledger of them must keep reading exactly as it did: latest wins.
+    /// Same-origin verdicts recorded before relations existed (`schema_version <= 3`)
+    /// keep sequential latest-wins compatibility on open changes.
     #[test]
     fn relationless_verdicts_still_resolve_to_the_latest() {
-        let first = verdict("fix", "ps-01", None);
-        let second = verdict("fix", "ps-01", None);
+        let mut first = verdict("fix", "ps-01", None);
+        first.schema_version = 1;
+        let mut second = verdict("fix", "ps-01", None);
+        second.schema_version = 1;
         let second_id = second.event_id.clone();
         let state = reduce(&[opened("fix"), first, second]).unwrap();
         assert!(!state.verdict_contested());
         assert_eq!(state.latest_verdict().unwrap().event_id, second_id);
+    }
+
+    /// Independent first verdicts (`Supersedes { observed: [] }`, distinct-origin
+    /// relationless verdicts, post-relation same-origin relationless verdicts,
+    /// and relationless verdicts following typed relations) remain competing
+    /// tips on open changes until explicitly superseded, while closed changes
+    /// preserve historical relationless projection.
+    #[test]
+    fn independent_first_verdicts_and_compatibility_matrix() {
+        // C1: Two new first judgments (`Supersedes { observed: [] }`).
+        let mut first_a = verdict(
+            "fix",
+            "ps-01",
+            Some(VerdictRelation::Supersedes { observed: vec![] }),
+        );
+        first_a.repository_id = "replica-a".into();
+        let mut first_b = verdict(
+            "fix",
+            "ps-01",
+            Some(VerdictRelation::Supersedes { observed: vec![] }),
+        );
+        first_b.repository_id = "replica-b".into();
+        let (a_id, b_id) = (first_a.event_id.clone(), first_b.event_id.clone());
+        let state = reduce(&[opened("fix"), first_a.clone(), first_b.clone()]).unwrap();
+        assert!(state.verdict_contested());
+        assert!(state.latest_verdict().is_none());
+        let tips: Vec<&str> = state
+            .verdict_tips()
+            .iter()
+            .map(|tip| tip.event_id.as_str())
+            .collect();
+        assert_eq!(tips, vec![a_id.as_str(), b_id.as_str()]);
+
+        // Explicit supersession of both settles the contest.
+        let resolution = verdict(
+            "fix",
+            "ps-01",
+            Some(VerdictRelation::Supersedes {
+                observed: vec![a_id.clone(), b_id.clone()],
+            }),
+        );
+        let res_id = resolution.event_id.clone();
+        let resolved = reduce(&[opened("fix"), first_a, first_b, resolution]).unwrap();
+        assert!(!resolved.verdict_contested());
+        assert_eq!(resolved.latest_verdict().unwrap().event_id, res_id);
+
+        // C3: Distinct-origin relationless verdicts stay competing tips at any schema_version.
+        for sv in [1u32, 3, 7] {
+            let mut v1 = verdict("fix", "ps-01", None);
+            v1.repository_id = "replica-a".into();
+            v1.schema_version = sv;
+            let mut v2 = verdict("fix", "ps-01", None);
+            v2.repository_id = "replica-b".into();
+            v2.schema_version = sv;
+            let state = reduce(&[opened("fix"), v1, v2]).unwrap();
+            assert!(state.verdict_contested(), "sv={sv}");
+            assert_eq!(state.verdict_tips().len(), 2, "sv={sv}");
+        }
+
+        // C4: Distinct-origin relationless verdict does not reset a typed chain.
+        let mut root_a = verdict(
+            "fix",
+            "ps-01",
+            Some(VerdictRelation::Supersedes { observed: vec![] }),
+        );
+        root_a.repository_id = "replica-a".into();
+        let mut sup_a = verdict(
+            "fix",
+            "ps-01",
+            Some(VerdictRelation::Supersedes {
+                observed: vec![root_a.event_id.clone()],
+            }),
+        );
+        sup_a.repository_id = "replica-a".into();
+        let mut bare_b = verdict("fix", "ps-01", None);
+        bare_b.repository_id = "replica-b".into();
+        bare_b.schema_version = 1;
+        let state = reduce(&[opened("fix"), root_a, sup_a, bare_b]).unwrap();
+        assert!(state.verdict_contested());
+        assert_eq!(state.verdict_tips().len(), 2);
+
+        // C5: Same-origin typed verdict followed by a relationless verdict stays contested.
+        let mut typed = verdict(
+            "fix",
+            "ps-01",
+            Some(VerdictRelation::Supersedes { observed: vec![] }),
+        );
+        typed.schema_version = 3;
+        let mut later_bare = verdict("fix", "ps-01", None);
+        later_bare.schema_version = 3;
+        let state = reduce(&[opened("fix"), typed, later_bare]).unwrap();
+        assert!(state.verdict_contested());
+        assert_eq!(state.verdict_tips().len(), 2);
+
+        // C7: Same-origin relationless verdicts at schema_version >= 4 stay contested.
+        let mut modern_a = verdict("fix", "ps-01", None);
+        modern_a.schema_version = 4;
+        let mut modern_b = verdict("fix", "ps-01", None);
+        modern_b.schema_version = 7;
+        let state = reduce(&[opened("fix"), modern_a, modern_b]).unwrap();
+        assert!(state.verdict_contested());
+        assert_eq!(state.verdict_tips().len(), 2);
+
+        // C8: Closed changes preserve historical pre-A2 relationless fallback.
+        let mut hist_a = verdict("fix", "ps-01", None);
+        hist_a.repository_id = "replica-a".into();
+        hist_a.schema_version = 7;
+        let mut hist_b = verdict("fix", "ps-01", None);
+        hist_b.repository_id = "replica-b".into();
+        hist_b.schema_version = 7;
+        let hist_b_id = hist_b.event_id.clone();
+        let closed = ev(
+            "fix",
+            serde_json::from_value(serde_json::json!({
+                "event_type": "change-integrated",
+                "source_patchset_id": "ps-01", "source_head": "h1", "integrated_commit": "h1",
+                "target_branch": "master", "target_before": "b0",
+                "authorization": {
+                    "verdict_event_id": hist_b_id,
+                    "gate_evidence": {}, "prerequisites": [], "blocking_findings": [],
+                    "holds": [], "gates": {},
+                    "policy": {
+                        "forbid_self_approval": true, "require_declared_actor": false,
+                        "provenance_git_identity": "per-actor"
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let state = reduce(&[opened("fix"), hist_a, hist_b, closed]).unwrap();
+        assert!(state.is_closed());
+        assert!(!state.verdict_contested());
+        assert_eq!(state.latest_verdict().unwrap().event_id, hist_b_id);
+    }
+
+    #[test]
+    fn local_corroboration_of_trusted_foreign_verdict_preserves_foreign_tip() {
+        use crate::import_authorization::{canonical_event_digest, EventAuthorization, Role};
+
+        let mut foreign = verdict(
+            "fix",
+            "ps-01",
+            Some(VerdictRelation::Supersedes { observed: vec![] }),
+        );
+        foreign.repository_id = "foreign".into();
+        let foreign_id = foreign.event_id.clone();
+        let mut local_corr = verdict(
+            "fix",
+            "ps-01",
+            Some(VerdictRelation::Corroborates {
+                observed: vec![foreign_id.clone()],
+            }),
+        );
+        local_corr.repository_id = "local".into();
+
+        let events = vec![opened("fix"), foreign.clone(), local_corr];
+        let mut state = reduce(&events).unwrap();
+        let mut scope = debt_test_scope("local");
+        scope.trusted_review_replicas.push("foreign".into());
+        scope.imported_event_ids.insert(foreign_id.clone());
+        let event_sha256 =
+            canonical_event_digest(&serde_json::to_value(&foreign).unwrap()).unwrap();
+        scope.bound_events.insert(
+            foreign_id.clone(),
+            ("fix".into(), "foreign".into(), event_sha256.clone()),
+        );
+        scope.admissions.insert(
+            foreign_id.clone(),
+            EventAuthorization {
+                event_id: foreign_id.clone(),
+                scope: "fix".into(),
+                origin_replica_id: "foreign".into(),
+                event_sha256,
+                authorized_roles: vec![Role::ReviewAuthority],
+            },
+        );
+        state.apply_privilege_scope(std::sync::Arc::new(scope), &events);
+
+        assert!(!state.verdict_contested());
+        assert_eq!(state.eligible_verdict_tips().len(), 1);
+        assert_eq!(state.latest_verdict().unwrap().event_id, foreign_id);
     }
 
     #[test]
