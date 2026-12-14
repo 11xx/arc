@@ -27,6 +27,17 @@ impl DebtEntry {
         }
     }
 
+    fn catchup_detail(&self) -> Option<String> {
+        // Avoid joining large path lists and flattening long reasons for a
+        // preview that cannot accommodate them.
+        let path_bytes: usize = self.surfaces.iter().flatten().map(String::len).sum();
+        if self.reason.len() + path_bytes > CATCHUP_TOUCH_DETAIL_BYTES {
+            return None;
+        }
+        let detail = self.detail();
+        (detail.len() <= CATCHUP_TOUCH_DETAIL_BYTES).then_some(detail)
+    }
+
     fn detail(&self) -> String {
         format!(
             "{} ({}): [{}] owed: {}; {}; surfaces: {}{}",
@@ -50,6 +61,9 @@ impl DebtEntry {
 }
 
 const DEBT_SURFACES_TEXT_LIMIT: usize = 8;
+const CATCHUP_SURFACE_BYTES: usize = 512;
+const CATCHUP_TOUCH_LIMIT: usize = 3;
+const CATCHUP_TOUCH_DETAIL_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 struct DebtAgeBuckets {
@@ -142,14 +156,24 @@ impl DebtSummary {
         })
     }
 
-    fn format_surfaces_for_text(&self) -> String {
-        let shown = self.surfaces.len().min(DEBT_SURFACES_TEXT_LIMIT);
-        let remaining = self.surfaces.len() - shown;
-        let listed = if remaining > 0 {
-            format!("{} (+{remaining} more)", self.surfaces[..shown].join(", "))
-        } else {
-            self.surfaces.join(", ")
-        };
+    fn format_surfaces_for_text(&self, byte_limit: usize) -> String {
+        let mut listed = String::new();
+        let mut remaining = self.surfaces.len();
+        for path in self.surfaces.iter().take(DEBT_SURFACES_TEXT_LIMIT) {
+            let separator = if listed.is_empty() { "" } else { ", " };
+            if listed.len() + separator.len() + path.len() > byte_limit {
+                break;
+            }
+            listed.push_str(separator);
+            listed.push_str(path);
+            remaining -= 1;
+        }
+        if remaining > 0 {
+            if !listed.is_empty() {
+                listed.push(' ');
+            }
+            listed.push_str(&format!("(+{remaining} more)"));
+        }
         match (self.surfaces.is_empty(), self.unknown_surface_entries) {
             (true, 0) => "none".to_string(),
             (true, unknown) => format!("unknown for {unknown}"),
@@ -159,6 +183,10 @@ impl DebtSummary {
     }
 
     pub(crate) fn detail(&self) -> String {
+        self.detail_with_surface_budget(usize::MAX)
+    }
+
+    fn detail_with_surface_budget(&self, byte_limit: usize) -> String {
         format!(
             "{} outstanding ({}); by importance: {}; by age: {}; oldest {}; surfaces ({}): {}{}",
             self.entries.len(),
@@ -167,7 +195,7 @@ impl DebtSummary {
             self.age_buckets.render(),
             crate::journal::format_age(self.oldest_age_seconds),
             self.surfaces.len(),
-            self.format_surfaces_for_text(),
+            self.format_surfaces_for_text(byte_limit),
             if self.priority_advisory {
                 "; priority: advisory"
             } else {
@@ -187,7 +215,7 @@ impl DebtSummary {
             println!(
                 "debt-owed ({}): {}; discharge with: arc audit <change> --verdict <v> --actor <reviewer>{expand}",
                 self.entries.len(),
-                self.detail()
+                self.detail_with_surface_budget(if all { usize::MAX } else { CATCHUP_SURFACE_BYTES })
             );
             for entry in self.entries.iter().take(limit) {
                 if compact {
@@ -264,10 +292,62 @@ impl DebtSummary {
         crate::gitio::listing::prefetch_changed_paths(&ctx.cwd, &ranges);
     }
 
-    pub(crate) fn render_touched(&self, ctx: &Ctx, state: &ChangeState) {
-        for entry in self.touching(ctx, state) {
-            println!("    debt {}", entry.detail());
+    /// Keep a small set of full details across the listing. If any match
+    /// would be omitted or repeated, summarize the whole group under its
+    /// change so a partial list cannot be mistaken for all of its risk.
+    fn render_touched<'a>(
+        &'a self,
+        ctx: &Ctx,
+        state: &ChangeState,
+        limit: usize,
+        all: bool,
+        expanded: &mut BTreeSet<&'a str>,
+    ) {
+        let touched = self.touching(ctx, state);
+        let Some(first) = touched.first() else {
+            return;
+        };
+        if all {
+            for entry in touched {
+                println!("    debt {}", entry.detail());
+            }
+            return;
         }
+        let count = touched.len();
+        let shown = count.min(limit).min(CATCHUP_TOUCH_LIMIT);
+        if shown == count
+            && expanded.len() + count <= CATCHUP_TOUCH_LIMIT
+            && !touched
+                .iter()
+                .any(|entry| expanded.contains(entry.change_id.as_str()))
+        {
+            let details: Option<Vec<_>> =
+                touched.iter().map(|entry| entry.catchup_detail()).collect();
+            if let Some(details) = details {
+                expanded.extend(touched.iter().map(|entry| entry.change_id.as_str()));
+                for detail in details {
+                    println!("    debt {detail}");
+                }
+                return;
+            }
+        }
+
+        // The canonical debt order puts the highest importance first.
+        let ids = touched[..shown]
+            .iter()
+            .map(|entry| entry.change_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if shown < count {
+            format!(" (+{} more)", count - shown)
+        } else {
+            String::new()
+        };
+        println!(
+            "    touched debt ({count}, highest {}): {ids}{more} — arc check {}",
+            first.importance.as_str(),
+            state.change_id
+        );
     }
 
     pub(crate) fn advisories_for(
@@ -1593,7 +1673,8 @@ pub fn catchup(
     }
     let mut any = false;
     let mut instruction_blockers = Vec::new();
-    let mut rendered_debt_details = BTreeSet::new();
+    let mut rendered_changes = BTreeSet::new();
+    let mut expanded_debts = BTreeSet::new();
     debts.prefetch_touched(
         ctx,
         inbox
@@ -1635,9 +1716,9 @@ pub fn catchup(
             {
                 println!("    {line}");
             }
-            if rendered_debt_details.insert(row.change_id.clone()) {
+            if rendered_changes.insert(&row.change_id) {
                 if let Some(state) = states.get(&row.change_id) {
-                    debts.render_touched(ctx, state);
+                    debts.render_touched(ctx, state, limit, all, &mut expanded_debts);
                 }
             }
         }

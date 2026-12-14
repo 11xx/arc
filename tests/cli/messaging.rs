@@ -1,6 +1,10 @@
 use super::common::*;
 
 fn integrated_debt_touching(repo: &Repo, slug: &str, files: &[(&str, &str)]) -> String {
+    debt_with_reason(repo, slug, files, "no reviewer reachable")
+}
+
+fn debt_with_reason(repo: &Repo, slug: &str, files: &[(&str, &str)], reason: &str) -> String {
     let opened = stdout(repo.arc(&repo.root).args(["begin", slug]));
     let change_id = opened_change_id(&opened);
     let worktree = repo.home.join(".worktrees").join(format!("repo-{slug}"));
@@ -15,14 +19,7 @@ fn integrated_debt_touching(repo: &Repo, slug: &str, files: &[(&str, &str)]) -> 
     git(&worktree, &["commit", "-m", &format!("feat: {slug}")]);
     stdout(repo.arc(&worktree).args(["snapshot", slug]));
     repo.arc(&repo.root)
-        .args([
-            "debt",
-            slug,
-            "--reason",
-            "no reviewer reachable",
-            "--kind",
-            "nothing-read",
-        ])
+        .args(["debt", slug, "--reason", reason, "--kind", "nothing-read"])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -172,6 +169,145 @@ fn catchup_caps_debt_surfaces_header_and_debt_owed_bucket_while_keeping_json_ful
     assert_eq!(surfaces.len(), 13, "{surfaces:?}");
     assert_eq!(surfaces[0], "hot-shared.rs", "{surfaces:?}");
     assert!(surfaces.contains(&"surface-12.rs"), "{surfaces:?}");
+}
+
+fn open_edit(repo: &Repo, slug: &str, path: &str) -> String {
+    let id = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", slug])));
+    let worktree = repo.home.join(format!(".worktrees/repo-{slug}"));
+    repo.commit(&worktree, path, "candidate\n", "feat: edit");
+    stdout(repo.arc(&worktree).args(["snapshot", slug]));
+    id
+}
+
+/// Shared obligations must not bury session handoffs or the journal queue.
+/// Each visible change retains its own risk, count and route to full evidence.
+#[test]
+fn catchup_bounds_shared_debt_before_sessions_and_journal() {
+    let repo = Repo::new();
+    let reason = "Inspect the shared parser and every caller. ".repeat(300) + "End.";
+    let directory = format!("{}/", "nested".repeat(30)).repeat(14);
+    let mut debts = Vec::new();
+    for i in 0..5 {
+        let path = format!("{directory}source-{i}.rs");
+        debts.push(debt_with_reason(
+            &repo,
+            &format!("owed-{i}"),
+            &[
+                ("shared.rs", &format!("revision {i}\n")),
+                (&path, "source\n"),
+            ],
+            &reason,
+        ));
+    }
+    let critical = &debts[4];
+    stdout(
+        repo.arc(&repo.root)
+            .args(["debt", critical, "--importance", "critical"]),
+    );
+    let edits: Vec<_> = (0..4)
+        .map(|i| open_edit(&repo, &format!("edit-{i}"), "shared.rs"))
+        .collect();
+    open_edit(&repo, "unrelated", "other.rs");
+    for (kind, slug) in [("todo", "inspect-queue"), ("handoff", "resume-parser")] {
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", kind, slug, "--body-file", "-"])
+                .write_stdin("# Inspect parser\n\nContinue here.\n"),
+        );
+    }
+
+    for (args, shown, omitted) in [(&["--limit", "1"][..], 1, 4), (&[][..], 4, 2)] {
+        let text = stdout(repo.arc(&repo.root).arg("catchup").args(args));
+        let handoff = text.find("resume-parser-handoff.md").unwrap();
+        let queue = text.find("journal:").unwrap();
+        assert!(
+            handoff < 4096 && handoff < queue && text.len() < 8192,
+            "{args:?}: handoff at {handoff}, queue at {queue}, {} bytes",
+            text.len()
+        );
+        assert!(text[..handoff].contains("recent sessions ("));
+        assert!(
+            text[queue..].contains("2 open")
+                && text[queue..].contains("full queue: arc journal open")
+        );
+        assert!(text[queue..].contains("-handoff.md") || text[queue..].contains("-todo.md"));
+        assert!(text.contains("debt-owed (5): 5 outstanding"));
+        assert!(text.contains("surfaces (6): shared.rs (+5 more)"));
+        assert!(!text.contains(&directory) && !text.contains(&reason));
+        assert_eq!(text.matches("    touched debt").count(), shown);
+        for id in &edits[..shown] {
+            let row = text.split_once(&format!("  {id}  ")).unwrap().1;
+            let summary = row
+                .lines()
+                .skip(1)
+                .take_while(|line| line.starts_with("    "))
+                .find(|line| line.starts_with("    touched debt"))
+                .unwrap();
+            assert!(
+                summary.starts_with(&format!(
+                    "    touched debt (5, highest critical): {critical}"
+                )),
+                "{summary}"
+            );
+            assert_eq!(
+                debts.iter().filter(|id| summary.contains(*id)).count(),
+                5 - omitted
+            );
+            assert!(summary.contains(&format!("(+{omitted} more)")), "{summary}");
+            assert!(summary.ends_with(&format!("arc check {id}")), "{summary}");
+        }
+    }
+
+    let expanded = stdout(repo.arc(&repo.root).args(["catchup", "--all"]));
+    assert_eq!(expanded.matches(&reason).count(), 20);
+    assert!(expanded.contains(&directory));
+    let one = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--limit", "1", "--all"]),
+    );
+    assert_eq!(one.matches(&reason).count(), 5);
+    let no_sessions = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    assert!(no_sessions.len() < 8192 && no_sessions.contains("inspect-queue-todo.md"));
+    assert_eq!(no_sessions.matches("    touched debt").count(), edits.len());
+    let check = stdout_any_status(repo.arc(&repo.root).args(["check", &edits[0]]));
+    assert_eq!(check.matches(&reason).count(), 5);
+    assert!(check.contains(&directory));
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--limit", "1", "--json"]),
+    );
+    let owed = json["ledger"]["debt-owed"].as_array().unwrap();
+    assert_eq!(owed.len(), 5);
+    assert!(owed.iter().all(|row| row["debt"]["reason"] == reason));
+    assert_eq!(
+        json["debt_summary"]["surfaces"].as_array().unwrap().len(),
+        6
+    );
+    assert!(json["debt_summary"]["surfaces"]
+        .to_string()
+        .contains(&directory));
+}
+
+#[test]
+fn catchup_expands_a_short_touch_once_and_summarizes_even_one_oversized_touch() {
+    let repo = Repo::new();
+    let reason = "Review the parser. ".repeat(500) + "End.";
+    let path = format!("{}file.rs", format!("{}/", "nested".repeat(30)).repeat(14));
+    debt_with_reason(&repo, "verbose", &[("parser.rs", "parse")], &reason);
+    integrated_debt_touching(&repo, "deep", &[(&path, "deep")]);
+    let small = integrated_debt_touching(&repo, "small", &[("tiny.rs", "small")]);
+    let parser = open_edit(&repo, "edit-parser", "parser.rs");
+    let deep = open_edit(&repo, "edit-deep", &path);
+    open_edit(&repo, "tiny-a", "tiny.rs");
+    open_edit(&repo, "tiny-b", "tiny.rs");
+    let text = stdout(repo.arc(&repo.root).arg("catchup"));
+    assert!(text.len() < 8192, "{} bytes", text.len());
+    assert!(!text.contains(&reason) && !text.contains(&path));
+    assert!(text.contains(&format!("arc check {parser}")));
+    assert!(text.contains(&format!("arc check {deep}")));
+    assert_eq!(text.matches(&format!("    debt {small} ")).count(), 1);
+    assert_eq!(text.matches("no reviewer reachable").count(), 1);
+    assert!(text.contains(&format!("    touched debt (1, highest normal): {small}")));
 }
 
 /// Claim: `catchup` reports debt age buckets (`<=7d`, `8-30d`, `>30d`) on the

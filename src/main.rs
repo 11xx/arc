@@ -4293,7 +4293,8 @@ enum Cmd {
     /// Open changes with post-review scope expansion carry a derived `[scope-expanded]`
     /// marker (`scope_expanded` in JSON), computed solely from recorded patchset
     /// footprints and ledger events without per-change Git diffs.
-    /// The text debt summary caps inline touched surfaces to the top 8 with `(+N more)`,
+    /// The text debt summary lists up to 8 whole paths in rank order with `(+N more)`
+    /// (512 bytes of paths and separators unless `--all`),
     /// reports age buckets (`<=7d`, `8-30d`, `>30d`), and caps `debt-owed` entries to
     /// `--limit` with a `+N more — arc debt-list` pointer; unowned branches, merged
     /// branches with no owner, and unowned worktrees obey `--limit` with `(+N more)`.
@@ -4301,7 +4302,12 @@ enum Cmd {
     /// 3 primary open items (bounded by `--limit`) and a `full queue: arc journal open`
     /// pointer. Default text previews two memories per scope, one workbench,
     /// one handoff and conclusion per session and one row per unowned list.
-    /// With more than three debts, rows give ID, importance and kind.
+    /// With more than three debts, debt-owed rows give ID, importance and kind.
+    /// Across displayed changes, text expands up to three short touched debts once
+    /// (1024 bytes each). Repeated, oversized or larger groups show the total,
+    /// highest importance, up to three IDs in debt order (at most `--limit`),
+    /// and `arc check <change>` for full details. With `--all`, each displayed
+    /// change lists all its matches, including reasons and paths.
     /// Use `--all` for details and the full queue.
     /// JSON retains full lists and adds optional `debt_summary` with `age_buckets` and
     /// full `surfaces`.
