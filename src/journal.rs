@@ -18805,7 +18805,7 @@ fn catchup(ctx: &Ctx, limit: usize, json: bool, archived: bool) -> Result<i32> {
             pins::render_pins(&pins, now);
         }
         render_lanes(&lanes, now);
-        workbench::render_catchup(&workbenches);
+        workbench::render_catchup(&workbenches, false);
         render_catchup_claims(&claims, now);
         if !archived {
             render_memories(&memories);
@@ -20769,13 +20769,8 @@ pub(crate) struct ReconciliationFacts {
     pub relocated: HashMap<String, String>,
 }
 
-pub(crate) fn reconciliation_facts(dir: &Path) -> Result<ReconciliationFacts> {
-    Ok(reconciliation_facts_from(dir, &read_events(dir)?))
-}
-
-fn reconciliation_facts_from(dir: &Path, events: &[JournalEvent]) -> ReconciliationFacts {
-    let mut facts = ReconciliationFacts::default();
-    let mut transition_successors: HashSet<String> = HashSet::new();
+/// Replay consumption and reversal events once without looking up artifact bodies.
+fn consumptions_by_file(events: &[JournalEvent]) -> HashMap<&str, Vec<ActiveConsumption<'_>>> {
     let mut active_by_file: HashMap<&str, Vec<ActiveConsumption<'_>>> = HashMap::new();
     for (index, event) in events.iter().enumerate() {
         if !event.known() {
@@ -20806,6 +20801,34 @@ fn reconciliation_facts_from(dir: &Path, events: &[JournalEvent]) -> Reconciliat
                     }
                 }
             }
+            _ => {}
+        }
+    }
+    active_by_file
+}
+
+pub(crate) fn consumed_files(events: &[JournalEvent]) -> HashSet<&str> {
+    consumptions_by_file(events)
+        .into_iter()
+        .filter_map(|(file, active)| (!active.is_empty()).then_some(file))
+        .collect()
+}
+
+pub(crate) fn reconciliation_facts(dir: &Path) -> Result<ReconciliationFacts> {
+    Ok(reconciliation_facts_from(dir, &read_events(dir)?))
+}
+
+fn reconciliation_facts_from(dir: &Path, events: &[JournalEvent]) -> ReconciliationFacts {
+    let mut facts = ReconciliationFacts::default();
+    let mut transition_successors: HashSet<String> = HashSet::new();
+    for event in events {
+        if !event.known() {
+            continue;
+        }
+        let Some(file) = event.file.as_deref() else {
+            continue;
+        };
+        match event.event.as_str() {
             "transition" => {
                 if let Some(source) = event.supersedes.as_deref() {
                     transition_successors.insert(source.to_string());
@@ -20824,7 +20847,7 @@ fn reconciliation_facts_from(dir: &Path, events: &[JournalEvent]) -> Reconciliat
             _ => {}
         }
     }
-    for (file, active) in active_by_file {
+    for (file, active) in consumptions_by_file(events) {
         let Some(standing) = select_standing_consumption(&active).map(|entry| entry.event) else {
             continue;
         };
@@ -28663,6 +28686,18 @@ pub(crate) fn orientation_with_states(
     })
 }
 
+fn memory_preview(memories: &[ArtifactEntry], compact: bool, render: fn(&[ArtifactEntry])) {
+    let shown = if compact {
+        memories.len().min(2)
+    } else {
+        memories.len()
+    };
+    render(&memories[..shown]);
+    if shown < memories.len() {
+        println!("  (+{} more — arc catchup --all)", memories.len() - shown);
+    }
+}
+
 impl Orientation {
     pub(crate) fn render(&self, queue_preview_limit: Option<usize>) {
         if let Some(error) = &self.project_journal_error {
@@ -28674,17 +28709,17 @@ impl Orientation {
             self.render_project(queue_preview_limit);
             return;
         }
-        self.render_global();
+        self.render_global(queue_preview_limit.is_some());
     }
 
-    fn render_global(&self) {
+    fn render_global(&self, compact: bool) {
         if let Some(error) = &self.global_memory_error {
             println!(
                 "global memory: unavailable ({})",
                 error.replace(['\n', '\r'], " ")
             );
         } else {
-            render_global_memories(&self.global_memories);
+            memory_preview(&self.global_memories, compact, render_global_memories);
         }
     }
 
@@ -28693,7 +28728,7 @@ impl Orientation {
             pins::render_pins(&self.pins, Utc::now());
         }
         render_lanes(&self.lanes, Utc::now());
-        workbench::render_catchup(&self.workbenches);
+        workbench::render_catchup(&self.workbenches, queue_preview_limit.is_some());
         if !self.open_questions.is_empty() {
             println!(
                 "questions awaiting settlement ({}):",
@@ -28722,8 +28757,12 @@ impl Orientation {
             }
             println!("  `arc journal questions` for the options, `journal answer` to settle one");
         }
-        render_memories(&self.memories);
-        self.render_global();
+        memory_preview(
+            &self.memories,
+            queue_preview_limit.is_some(),
+            render_memories,
+        );
+        self.render_global(queue_preview_limit.is_some());
         match queue_preview_limit {
             Some(cap) => self.render_queue_preview(cap),
             None => self.render_queue_full(),

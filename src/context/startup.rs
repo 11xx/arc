@@ -177,11 +177,49 @@ impl View {
             "operator_corrections",
             "activity",
             "runs",
+            "recent_retirements",
             "series",
             "workbenches",
             "exits",
         ] {
             if let Some(value) = self.facts.get(key) {
+                if matches!(key, "recent_retirements" | "series") {
+                    let title = if key == "series" {
+                        "Active series"
+                    } else {
+                        "Recently retired series (local evidence)"
+                    };
+                    let _ = writeln!(out, "{title}:");
+                    for row in value.as_array().into_iter().flatten() {
+                        let file = row["file"].as_str().unwrap_or_default();
+                        if key == "series" {
+                            let _ = write!(
+                                out,
+                                "  {file}  open={}  total={}",
+                                row["open"], row["total"]
+                            );
+                            if let Some(n) =
+                                row["open_with_consumed_source"].as_u64().filter(|n| *n > 0)
+                            {
+                                let _ = write!(out, "  ({n} open rows have consumed sources, check before starting)");
+                            }
+                        } else {
+                            let _ = write!(
+                                out,
+                                "  {file}  {}/{} confirmed complete",
+                                row["complete"], row["total"]
+                            );
+                            if let Some(n) = row["unknown"].as_u64().filter(|n| *n > 0) {
+                                let _ = write!(out, "  {n} unchecked — arc progress {file}");
+                            }
+                            if let Some(conclusion) = row["conclusion"].as_str() {
+                                let _ = write!(out, "\n    arc journal show {conclusion}");
+                            }
+                        }
+                        out.push('\n');
+                    }
+                    continue;
+                }
                 let _ = writeln!(out, "{key}: {}", text_fact(key, value));
             }
         }
@@ -241,6 +279,7 @@ impl View {
                 "runs",
                 "operator_corrections",
                 "workbenches",
+                "recent_retirements",
                 "series",
             ];
             // Retain a pointer in each section until every longer list

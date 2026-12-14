@@ -958,13 +958,18 @@ pub(super) fn render_open(rows: &[WorkbenchRow]) {
 
 /// The open workbenches as `catchup` lists them beside the lanes, with the
 /// count of stale ones, the way stale filed items are counted.
-pub(super) fn render_catchup(rows: &[WorkbenchRow]) {
+pub(super) fn render_catchup(rows: &[WorkbenchRow], compact: bool) {
     if rows.is_empty() {
         return;
     }
     println!("workbenches ({} open):", rows.len());
-    for row in rows {
-        render_row(row);
+    if compact && rows.len() > 1 {
+        render_row(&rows[0]);
+        println!("  (+{} more — arc journal workbench list)", rows.len() - 1);
+    } else {
+        for row in rows {
+            render_row(row);
+        }
     }
     let stale = rows.iter().filter(|row| row.stale == Some(true)).count();
     if stale > 0 {

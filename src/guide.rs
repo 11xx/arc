@@ -472,9 +472,11 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     item ID. These selectors exclude each other, CHANGE, --change and
     --subject-only. They never select a linked change for you. For safe_read
     artifact, use `arc journal show FILE`. For an item use `arc progress <series>`.
-    A project without a selection offers exits for local inspection, including
-    active series and open workbench pointers from recorded local journal
-    events without walking workbench directories.
+    Without a selection, local events supply active series, open workbenches
+    and four recent_retirements with standing item counts and conclusions.
+    Open rows can have consumed local sources (open_with_consumed_source).
+    Retirement and source consumption are separate from completion. Foreign
+    and missing links count as unknown on retired rows. Check arc progress.
 
     Full startup joins only recorded links. Local sources carry validated
     bare filenames up to 96 bytes (null with source-name-omitted otherwise).
@@ -556,23 +558,13 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     can stand independently of delivery, acknowledgement and result evidence.
 
   arc catchup --sessions 5
-                         Recent project sessions across harnesses, ordered by
-                         last recorded activity, with model, filed item count,
-                         and naming handoffs/conclusions. Activity within seven
-                         days with neither filings nor an ending artifact reads
-                         unfiled.
-                         Recordings span the primary checkout and its worktrees;
-                         ledger and journal writers remain visible without a
-                         recording. Each backend is queried once with an unrestricted
-                         candidate window; readable rows rank by recorded activity.
-                         A backend scan bound carries a one-line warning that hidden
-                         sessions may rank inside --sessions. Failures are reported.
-                         Pending transitions carry diagnostics and supply neither
-                         filings nor naming handoffs/conclusions.
-                         When --sessions > 0 and T3 records delegates for a shown
-                         session, advisory `t3-projection` counts and a
-                         `tapes exchange --delegates` hint appear (`--sessions 0`
-                         skips T3 reads).
+    Rank project sessions across harnesses and worktrees by recorded activity.
+    Ledger and journal writers remain visible without a recording. Each backend
+    is queried once. Warnings report failures and scan bounds that may hide
+    higher-ranked sessions. Recent activity (seven days) without filings or
+    ending artifacts reads unfiled. Pending transitions count toward neither.
+    T3 delegate counts are advisory. Inspect with `tapes exchange --delegates`.
+    Use --sessions 0 to skip T3. See catchup --help for preview limits.
   arc journal reconcile --help   Local filing cohorts, overlap and gaps. Pickup and landing leave acceptance open.
   arc journal reconcile FILE --history   Prior reasoning, typed evidence and withdrawals.
   arc journal filed [--session ID] [--stale 14] [--json]
@@ -3097,7 +3089,7 @@ END A SESSION (what the next one reads)
   Global memories belong to the operator and apply across projects. Their
   journal is `<ai-home>/arc/journals/global`; `ARC_AI_HOME`, then `AI_HOME`,
   select an explicit AI home, otherwise `--sandbox`/`ARC_SANDBOX` supplies the
-  home beneath which `.local/ai` lives. `arc catchup` lists global timestamp,
+  home beneath which `.local/ai` lives. `arc catchup --all` lists global timestamp,
   topic, title and age in days beneath project memories, without bodies.
   Read a body with `arc journal show --global <file>`. An unavailable global
   journal has one warning naming its source; JSON carries global_memory_error
@@ -3145,7 +3137,7 @@ END A SESSION (what the next one reads)
   distance from the target, change and claim out of the repository, so the
   author writes only what is done, what is open, the next action, and the gate
   command. Finished — a conclusion. Learned something that will be true next
-  month and is not in the code — a memory, which every later `catchup` shows.
+  month and is not in the code — a memory, listed by `catchup --all`.
   Never label unfinished work a conclusion.
 
   A session journals at five moments, and none of them is the end. A premise
@@ -3549,7 +3541,7 @@ REVIEW COVERAGE AND DEBT
   contributor set, and whether a recorded set or author fallback supplies it. For a closed
   integrated change, it names the patchset recorded as shipped while
   `latest_patchset` remains the later history. `arc show` and `arc check` name
-  them beside an approval rejection, and `arc catchup` repeats the subject
+  them beside an approval rejection. `arc catchup --all` repeats the subject
   beneath each open change and each integrated debt item.
 
   An event's effective author is its `--on-behalf-of` subject when set,

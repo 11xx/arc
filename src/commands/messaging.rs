@@ -176,14 +176,32 @@ impl DebtSummary {
         )
     }
 
-    pub(crate) fn render_summary(&self, limit: usize) {
+    pub(crate) fn render_summary(&self, limit: usize, all: bool) {
         if !self.is_empty() {
+            let compact = !all && self.entries.len() > 3;
+            let expand = if compact {
+                " (details: arc catchup --all)"
+            } else {
+                ""
+            };
             println!(
-                "debt-owed ({}): {}; discharge with: arc audit <change> --verdict <v> --actor <reviewer>",
+                "debt-owed ({}): {}; discharge with: arc audit <change> --verdict <v> --actor <reviewer>{expand}",
                 self.entries.len(),
                 self.detail()
             );
             for entry in self.entries.iter().take(limit) {
+                if compact {
+                    println!(
+                        "  {}: [{}] debt: {}",
+                        entry.change_id,
+                        entry.importance.as_str(),
+                        entry
+                            .missing
+                            .map(DebtMissing::as_str)
+                            .unwrap_or("unversioned")
+                    );
+                    continue;
+                }
                 let production = crate::render::debt_line(
                     entry.missing,
                     entry.production.as_ref(),
@@ -1143,8 +1161,8 @@ fn render_unowned(inbox: &crate::inbox::Inbox, limit: Option<usize>) {
 
 /// Outstanding review obligations as one actionable summary row, capped to
 /// `limit` entries with a drill-down pointer when truncated.
-fn render_debts(summary: &DebtSummary, limit: usize) {
-    summary.render_summary(limit);
+fn render_debts(summary: &DebtSummary, limit: usize, all: bool) {
+    summary.render_summary(limit, all);
 }
 
 /// The journal's actionable queue, summarized for the inbox. A journal that
@@ -1378,7 +1396,15 @@ struct CatchupSession<'a> {
 /// journal's lanes, memories, and backlog. `inbox` answers what is already
 /// open; this answers what is waiting, which is the larger question and the
 /// one a session starting cold actually has.
-pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) -> Result<i32> {
+pub fn catchup(
+    ctx: &Ctx,
+    limit: Option<usize>,
+    sessions: usize,
+    all: bool,
+    json: bool,
+) -> Result<i32> {
+    let unowned_limit = limit.unwrap_or(if all { 10 } else { 1 });
+    let limit = limit.unwrap_or(10);
     // Recordings are discovered while the ledger and journal are read: the
     // scan needs only the checkout. A sandbox points discovery's environment
     // at its own roots, which is process-wide, so there it runs in turn.
@@ -1644,8 +1670,14 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) 
         if let Some(advisory) = t3_delegates.get(&(row.harness.clone(), row.session.clone())) {
             println!("    {}", advisory.catchup_line());
         }
-        for file in row.handoffs.iter().chain(&row.conclusions) {
-            println!("    {file}");
+        for files in [&row.handoffs, &row.conclusions] {
+            let shown = if all { files.len() } else { files.len().min(1) };
+            for file in files.iter().rev().take(shown) {
+                println!("    {file}");
+            }
+            if files.len() > shown {
+                println!("    (+{} more — arc catchup --all)", files.len() - shown);
+            }
         }
     }
     for error in &session_discovery_errors {
@@ -1667,10 +1699,20 @@ pub fn catchup(ctx: &Ctx, limit: usize, sessions: usize, all: bool, json: bool) 
     if let Some(worktrees) = &worktrees {
         render_worktree_accounting(worktrees);
     }
-    render_debts(&debts, limit);
+    render_debts(&debts, limit, all);
     render_deferred(&inbox.deferred);
     render_finding_deferrals(&inbox.finding_deferrals);
-    render_unowned(&inbox, Some(limit));
+    render_unowned(&inbox, Some(unowned_limit));
+    if [
+        inbox.unowned_branches.len(),
+        inbox.merged_branches.len(),
+        inbox.unowned_worktrees.len(),
+    ]
+    .into_iter()
+    .any(|n| n > unowned_limit)
+    {
+        println!("Full branch and worktree lists: arc inbox");
+    }
     let journal_preview_limit = (!all).then_some(limit.min(CATCHUP_JOURNAL_PREVIEW_LIMIT));
     match journal {
         Ok(journal) => journal.render(journal_preview_limit),

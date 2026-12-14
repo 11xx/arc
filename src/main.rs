@@ -4299,7 +4299,10 @@ enum Cmd {
     /// branches with no owner, and unowned worktrees obey `--limit` with `(+N more)`.
     /// The text journal queue reports exact tier counts with a compact preview of up to
     /// 3 primary open items (bounded by `--limit`) and a `full queue: arc journal open`
-    /// pointer; pass `--all` to render the full queue.
+    /// pointer. Default text previews two memories per scope, one workbench,
+    /// one handoff and conclusion per session and one row per unowned list.
+    /// With more than three debts, rows give ID, importance and kind.
+    /// Use `--all` for details and the full queue.
     /// JSON retains full lists and adds optional `debt_summary` with `age_buckets` and
     /// full `surfaces`.
     /// When `--sessions` is non-zero and a local T3 host projection holds delegates
@@ -4324,13 +4327,12 @@ enum Cmd {
         /// Backend scan bounds can hide sessions that would rank inside this limit
         #[arg(long, default_value = "5")]
         sessions: usize,
-        /// Cap the entries listed per ledger bucket (including debt-owed, unowned
-        /// branches, merged branches, and unowned worktrees) and bound the journal
-        /// queue preview (up to 3 primary items by default; use `--all` or
-        /// `arc journal open` for the full queue)
-        #[arg(long, default_value = "10")]
-        limit: usize,
-        /// Render the full journal queue instead of the compact backlog preview
+        /// Cap each ledger bucket (default 10, unowned lists 1 or 10 with --all)
+        /// and bound the journal preview (up to 3 primary items). Use
+        /// `arc journal open` for the full queue
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Expand memories, workbenches, session references, debt detail and the journal queue
         #[arg(long)]
         all: bool,
         /// Emit the machine-readable JSON view instead of text

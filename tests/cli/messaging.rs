@@ -92,6 +92,13 @@ fn catchup_caps_debt_surfaces_header_and_debt_owed_bucket_while_keeping_json_ful
         );
     }
 
+    assert!(!default_text.contains("review subject:"), "{default_text}");
+    assert!(default_text.contains("arc catchup --all"));
+    let expanded = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "0", "--all"]),
+    );
+    assert!(expanded.contains("review subject:"), "{expanded}");
     let default_body = section_body_lines(&default_text, "debt-owed (12):");
     assert_eq!(default_body.len(), 11, "{default_body:#?}");
     assert_eq!(
@@ -622,4 +629,25 @@ fn catchup_session_discovery_bounds_caches_and_falls_back_when_readonly() {
     let readonly_json: serde_json::Value = serde_json::from_slice(&readonly_out.stdout).unwrap();
     assert_eq!(readonly_json["recent_sessions"][0]["session"], newest_id);
     assert!(!cache_file.exists());
+}
+
+#[test]
+fn catchup_previews_large_memory_lists_with_an_explicit_expansion() {
+    let repo = Repo::new();
+    for i in 0..6 {
+        journal_artifact(
+            &repo,
+            &format!("guidance-{i}"),
+            "memory",
+            "# Memory title\n",
+        );
+    }
+    let compact = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    assert_eq!(compact.matches("Memory title").count(), 2, "{compact}");
+    assert!(compact.contains("+4 more") && compact.contains("arc catchup --all"));
+    let expanded = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "0", "--all"]),
+    );
+    assert_eq!(expanded.matches("Memory title").count(), 6, "{expanded}");
 }

@@ -4134,6 +4134,9 @@ fn startup_root_cold_start_surfaces_active_series_workbenches_and_exits_without_
     assert_eq!(nl["exits"]["progress"], "progress");
     assert_eq!(nl["exits"]["coordinate"], "coordinate");
     assert_eq!(nl["exits"]["workbenches"], "journal workbench list");
+    // Retirement alone leaves an unfinished item unfulfilled.
+    assert_eq!(nl["recent_retirements"][0]["complete"], 0);
+    assert_eq!(nl["recent_retirements"][0]["total"], 1);
     // Series with open items ranks ahead of completed unretired series; retired series excluded.
     let series_rows = nl["series"].as_array().unwrap();
     assert_eq!(series_rows.len(), 2, "{nl}");
@@ -5337,4 +5340,54 @@ fn startup_makes_zero_t3_projection_reads_and_emits_no_t3_delegates() {
             );
         }
     }
+}
+
+#[test]
+fn startup_distinguishes_open_planning_rows_from_retired_delivery() {
+    let repo = Repo::new();
+    let (_, source) = journal_artifact(&repo, "shared", "todo", "# CANARY\n");
+    let (_, conclusion) = journal_artifact(&repo, "shipped", "conclusion", "# CANARY\n");
+    for name in ["selection", "delivery"] {
+        stdout(repo.arc(&repo.root).args([
+            "progress",
+            "start",
+            name,
+            "--title",
+            "CANARY",
+            "--item",
+            "CANARY",
+            "--from",
+            &format!("i1={source}"),
+        ]));
+    }
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "done", "delivery", "i1"]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "retire", "delivery", "--by", &conclusion]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "consume", &source, "--outcome", "done"]),
+    );
+    let view = startup(&repo, &repo.root, &[]);
+    assert_eq!(view["series"][0]["open"], 1);
+    assert_eq!(view["series"][0]["open_with_consumed_source"], 1);
+    assert_eq!(view["recent_retirements"][0]["conclusion"], conclusion);
+    assert_eq!(view["recent_retirements"][0]["complete"], 1);
+    assert_eq!(view["recent_retirements"][0]["total"], 1);
+    let text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    assert!(
+        text.contains(&conclusion) && !text.contains("CANARY"),
+        "{text}"
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "reopen", &source, "--reason", "residual"]),
+    );
+    let after = startup(&repo, &repo.root, &[]);
+    assert_eq!(after["series"][0]["open_with_consumed_source"], 0);
+    assert_eq!(after["recent_retirements"], view["recent_retirements"]);
 }

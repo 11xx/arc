@@ -54,8 +54,23 @@ fn valid_series_file(file: &str) -> Option<&str> {
         .filter(|f| series::bare_artifact_kind(f).as_deref() == Some(series::KIND))
 }
 
-fn active_series_rows(local: &Local, states: &States) -> (usize, Vec<Value>) {
-    let active = series::active_in(&local.events);
+fn item_complete(item: &series::Item, states: &States) -> bool {
+    if let Some(id) = local_change(item) {
+        states
+            .get(id)
+            .and_then(|s| s.closure.as_ref())
+            .is_some_and(|c| c.outcome == Closure::Integrated)
+    } else {
+        item.change.is_none() && item.state == series::ItemState::Done
+    }
+}
+
+fn series_rows(local: &Local, states: &States, view: &mut View) -> usize {
+    let (active, retired): (Vec<_>, Vec<_>) = series::series_files(&local.events)
+        .iter()
+        .filter_map(|file| series::replay(&local.events, file))
+        .partition(|plan| plan.retired.is_none());
+    let consumed = journal::consumed_files(&local.events);
     let total_active = active.len();
     let mut last_activity: BTreeMap<&str, (Option<DateTime<Utc>>, usize)> = BTreeMap::new();
     for (idx, event) in local.events.iter().enumerate() {
@@ -78,28 +93,23 @@ fn active_series_rows(local: &Local, states: &States) -> (usize, Vec<Value>) {
         .map(|plan| {
             let mut total = 0usize;
             let mut open = 0usize;
-            for item in &plan.items {
-                if !item.stands() {
-                    continue;
-                }
+            let mut consumed_open = 0usize;
+            for item in plan.items.iter().filter(|i| i.stands()) {
                 total += 1;
-                let done = if let Some(id) = local_change(item) {
-                    states
-                        .get(id)
-                        .and_then(|s| s.closure.as_ref())
-                        .is_some_and(|c| c.outcome == Closure::Integrated)
-                } else {
-                    item.change.is_none() && item.state == series::ItemState::Done
-                };
-                if !done {
+                if !item_complete(item, states) {
                     open += 1;
+                    if item.source.as_ref().is_some_and(|src| {
+                        src.project.is_none() && consumed.contains(src.file.as_str())
+                    }) {
+                        consumed_open += 1;
+                    }
                 }
             }
             let (ts, idx) = last_activity
                 .get(plan.file.as_str())
                 .copied()
                 .unwrap_or((None, 0));
-            (plan, open, total, ts, idx)
+            (plan, open, total, ts, idx, consumed_open)
         })
         .collect();
     entries.sort_by(|a, b| {
@@ -111,17 +121,55 @@ fn active_series_rows(local: &Local, states: &States) -> (usize, Vec<Value>) {
     });
     let rows = entries
         .into_iter()
-        .map(|(plan, open, total, _, _)| {
+        .map(|(plan, open, total, _, _, consumed_open)| {
             valid_series_file(&plan.file).map_or(Value::Null, |file| {
                 json!({
                     "file": file,
                     "open": open,
+                    "open_with_consumed_source": consumed_open,
                     "total": total,
                 })
             })
+        });
+    if total_active > 0 {
+        view.rows("series", rows);
+    }
+    // Retirement alone does not establish delivery. Count only standing items
+    // with independent completion evidence, even in a retired series.
+    let mut recent: Vec<_> = retired
+        .iter()
+        .filter_map(|plan| {
+            let retirement = plan.retired.as_ref()?;
+            let at = DateTime::parse_from_rfc3339(&retirement.at).ok()?;
+            Some((at, plan, retirement))
         })
         .collect();
-    (total_active, rows)
+    recent.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.file.cmp(&b.1.file)));
+    if !recent.is_empty() {
+        let rows = recent.into_iter().take(4).map(|(_, plan, retirement)| {
+            let Some(file) = valid_series_file(&plan.file) else {
+                return Value::Null;
+            };
+            let mut counts = Counts::default();
+            for item in plan.items.iter().filter(|item| item.stands()) {
+                counts.observe(Some(item), states);
+            }
+            let conclusion = retirement
+                .by
+                .as_deref()
+                .and_then(valid_artifact_file)
+                .filter(|name| name.ends_with("-conclusion.md"));
+            json!({
+                "file": file,
+                "total": counts.satisfied + counts.pending + counts.unknown,
+                "complete": counts.satisfied,
+                "unknown": counts.unknown,
+                "conclusion": conclusion
+            })
+        });
+        view.rows("recent_retirements", rows);
+    }
+    total_active
 }
 
 /// Replay open workbenches from recorded local journal events only, never
@@ -226,10 +274,7 @@ pub(super) fn exits(ctx: &Ctx, direct_dir: Option<PathBuf>, view: &mut View, sta
     };
     let (active_series, open_workbenches) = match (&local, view.journal) {
         (Some(local), _) => {
-            let (series_count, series_rows) = active_series_rows(local, states);
-            if series_count > 0 {
-                view.rows("series", series_rows.into_iter());
-            }
+            let series_count = series_rows(local, states, view);
             let (workbench_count, workbench_rows) = open_workbench_rows(local);
             if workbench_count > 0 {
                 view.rows("workbenches", workbench_rows.into_iter());
