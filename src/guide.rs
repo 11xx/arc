@@ -3921,7 +3921,7 @@ REVIEW COVERAGE AND DEBT
   obligation, which stays open; a verdict in the same case leaves it open,
   listed with its reason among the findings reads where assessed clearance
   applies (`arc guide debt-recovery`).
-  `arc query --debt`, `arc catchup`, `arc inbox`, the workspace backlog, the
+  `arc query --debt`, `arc catchup --all`, `arc inbox`, the workspace backlog, the
   debt advisory, `arc show` and `arc explain` show the qualifiers, the read's
   reviewer and model as its verdict recorded them, whether the assessment
   was assessed or declared, the route version, and the later reads that
@@ -3942,7 +3942,7 @@ REVIEW COVERAGE AND DEBT
   which readers show as "no Implemented-by trailers"; a record kept before
   the range was read, or whose range could not be read then, has no list and
   says nothing of it: the two read alike, and an audit reads the range again.
-  `arc catchup`, the
+  `arc catchup --all`, the
   workspace backlog, `arc explain` and `arc show` show the list wherever it
   is empty or disagrees with the ledger's implementer.
 
@@ -4020,7 +4020,8 @@ REVIEW COVERAGE AND DEBT
   Coming back to owed work:
 
     arc inbox                       debt-owed bucket, including closed changes
-    arc catchup                     the same, with each reason and review subject
+    arc catchup                     summarize overlap with open changes
+    arc catchup --all               expand the overlaps shown (see catchup --help)
     arc debt-list                   owed reviews in inbox order
     arc debt-list --packet          export the filtered queue for audit
     arc query --debt                change IDs alone, for scripting

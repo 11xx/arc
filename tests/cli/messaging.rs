@@ -226,6 +226,7 @@ fn catchup_bounds_shared_debt_before_sessions_and_journal() {
             text.len()
         );
         assert!(text[..handoff].contains("recent sessions ("));
+        assert!(queue < text.find("    touched debt").unwrap(), "{text}");
         assert!(
             text[queue..].contains("2 open")
                 && text[queue..].contains("full queue: arc journal open")

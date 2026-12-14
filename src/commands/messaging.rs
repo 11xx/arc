@@ -1644,6 +1644,52 @@ pub fn catchup(
         .as_ref()
         .map(|store| collect_review_queue(store, &states))
         .transpose()?;
+    // Keep the bounded handoff and journal previews ahead of the ledger:
+    // even concise overlap summaries accumulate across many open changes.
+    println!("recent sessions ({}):", recent_sessions.len());
+    for row in &recent_sessions {
+        let id: String = row.session.chars().take(8).collect();
+        let activity = row
+            .last_activity
+            .map(|activity| activity.to_rfc3339())
+            .unwrap_or_else(|| "unknown".to_string());
+        let mark = if row.unfiled { " [unfiled]" } else { "" };
+        println!(
+            "  {id} {} {activity} — {} journal items; {} handoffs, {} conclusions{mark}",
+            crate::coordinate::display_model(
+                Some(&row.harness),
+                row.model.as_deref(),
+                Some(&row.session),
+                crate::coordinate::ModelStyle::Coordinate
+            ),
+            row.journal_items,
+            row.handoffs.len(),
+            row.conclusions.len()
+        );
+        println!("    session: {}", row.session);
+        if let Some(advisory) = t3_delegates.get(&(row.harness.clone(), row.session.clone())) {
+            println!("    {}", advisory.catchup_line());
+        }
+        for files in [&row.handoffs, &row.conclusions] {
+            let shown = if all { files.len() } else { files.len().min(1) };
+            for file in files.iter().rev().take(shown) {
+                println!("    {file}");
+            }
+            if files.len() > shown {
+                println!("    (+{} more — arc catchup --all)", files.len() - shown);
+            }
+        }
+    }
+    for error in &session_discovery_errors {
+        println!("  sessions: {error}");
+    }
+    let render_journal = |preview| match &journal {
+        Ok(journal) => journal.render(preview),
+        Err(error) => println!("journal: unavailable ({error:#})"),
+    };
+    if !all {
+        render_journal(Some(limit.min(CATCHUP_JOURNAL_PREVIEW_LIMIT)));
+    }
     match &store {
         Some(store) => println!("ledger: {}", store.root.display()),
         None => println!("ledger: none (journal project without Git)"),
@@ -1727,43 +1773,6 @@ pub fn catchup(
         println!("  no open changes");
     }
     print!("{}", crate::guide::blocker_pointers(&instruction_blockers));
-    println!("recent sessions ({}):", recent_sessions.len());
-    for row in &recent_sessions {
-        let id: String = row.session.chars().take(8).collect();
-        let activity = row
-            .last_activity
-            .map(|activity| activity.to_rfc3339())
-            .unwrap_or_else(|| "unknown".to_string());
-        let mark = if row.unfiled { " [unfiled]" } else { "" };
-        println!(
-            "  {id} {} {activity} — {} journal items; {} handoffs, {} conclusions{mark}",
-            crate::coordinate::display_model(
-                Some(&row.harness),
-                row.model.as_deref(),
-                Some(&row.session),
-                crate::coordinate::ModelStyle::Coordinate
-            ),
-            row.journal_items,
-            row.handoffs.len(),
-            row.conclusions.len()
-        );
-        println!("    session: {}", row.session);
-        if let Some(advisory) = t3_delegates.get(&(row.harness.clone(), row.session.clone())) {
-            println!("    {}", advisory.catchup_line());
-        }
-        for files in [&row.handoffs, &row.conclusions] {
-            let shown = if all { files.len() } else { files.len().min(1) };
-            for file in files.iter().rev().take(shown) {
-                println!("    {file}");
-            }
-            if files.len() > shown {
-                println!("    (+{} more — arc catchup --all)", files.len() - shown);
-            }
-        }
-    }
-    for error in &session_discovery_errors {
-        println!("  sessions: {error}");
-    }
     match &filed {
         Ok(report) if report.stale_count > 0 => println!(
             "{} filed items untouched for >14 days — arc journal filed --stale 14",
@@ -1794,10 +1803,8 @@ pub fn catchup(
     {
         println!("Full branch and worktree lists: arc inbox");
     }
-    let journal_preview_limit = (!all).then_some(limit.min(CATCHUP_JOURNAL_PREVIEW_LIMIT));
-    match journal {
-        Ok(journal) => journal.render(journal_preview_limit),
-        Err(error) => println!("journal: unavailable ({error:#})"),
+    if all {
+        render_journal(None);
     }
     Ok(0)
 }

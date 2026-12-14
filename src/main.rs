@@ -4298,6 +4298,7 @@ enum Cmd {
     /// reports age buckets (`<=7d`, `8-30d`, `>30d`), and caps `debt-owed` entries to
     /// `--limit` with a `+N more — arc debt-list` pointer; unowned branches, merged
     /// branches with no owner, and unowned worktrees obey `--limit` with `(+N more)`.
+    /// Default text puts recent sessions and the journal preview before ledger rows.
     /// The text journal queue reports exact tier counts with a compact preview of up to
     /// 3 primary open items (bounded by `--limit`) and a `full queue: arc journal open`
     /// pointer. Default text previews two memories per scope, one workbench,
