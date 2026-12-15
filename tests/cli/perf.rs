@@ -525,6 +525,9 @@ fn orientation_caches_keep_read_outputs_identical_invalidate_and_bound_git_floor
             .success();
         closed_ids.push(id);
     }
+    // Keep the oldest debt well inside a day bucket. The two reads can
+    // straddle a second boundary even when every cached field is identical.
+    age_event(&repo, &closed_ids[0], "debt-declared", 36 * 3600);
     let (open_id, _, _) = change_with_patchset(&repo, "orient-open");
     repo.arc(&repo.root)
         .args(["journal", "todo", "orient-todo", "--title", "Orient Todo"])
@@ -571,6 +574,9 @@ fn orientation_caches_keep_read_outputs_identical_invalidate_and_bound_git_floor
                 cold.stdout, warm.stdout,
                 "cold vs warm text diverged for {args:?}"
             );
+            if args[0] == "catchup" {
+                assert!(String::from_utf8_lossy(&warm.stdout).contains("; oldest 1d;"));
+            }
         }
     }
 
