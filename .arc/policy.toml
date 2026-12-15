@@ -274,6 +274,7 @@ paths = [
   "src/journal/disposition.rs",
   # Validates typed references before a journal transaction is published.
   "src/journal/relations.rs",
+  "src/journal/handoffs.rs",
   "src/journal/deployment.rs",
   "src/journal/reattribute.rs",
   # Bundle import writes foreign artifact bodies and events into the journal.

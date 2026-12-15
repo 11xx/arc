@@ -144,6 +144,7 @@ fn every_leaf_command_has_an_io_classification() {
         "journal feature-request",
         "journal todo",
         "journal handoff",
+        "journal link-handoff",
         "journal plan",
         "journal conclusion",
         "journal decision",

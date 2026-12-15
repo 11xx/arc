@@ -1039,8 +1039,11 @@ pub enum JournalCmd {
     /// association is a declaration. Arc cannot verify the past checkout
     /// from the body. This appends a journal event and grants no authority.
     LinkHandoff {
+        /// Recorded handoff filename in this project journal
         file: String,
+        /// Exact local change ID
         change: String,
+        /// Full commit ID observed when the handoff was written
         head: String,
     },
     /// Record a plan before it becomes work
