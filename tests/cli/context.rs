@@ -5437,6 +5437,17 @@ fn derived_handoff_links_survive_no_brief_and_report_head_drift_in_both_directio
         if args.len() > 1 {
             assert!(text.len() <= 8192 && !text.contains("CANARY"), "{text}");
         }
+        if args.len() <= 2 {
+            let action = if args.len() == 1 {
+                "arc integrate "
+            } else {
+                "action=integrate"
+            };
+            assert!(
+                text.find(file).unwrap() < text.find(action).unwrap(),
+                "{text}"
+            );
+        }
     }
     repo.commit(&work, "after", "after", "test: advance branch");
     for view in [

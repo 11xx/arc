@@ -1031,8 +1031,14 @@ pub fn resume(
             println!("- {}: {}", gate.name, crate::render::gate_line(gate));
         }
     }
+    if journal.advisory_handoff.is_some() {
+        journal.render_markdown();
+        println!("\nRead the advisory handoff before acting on the next step.");
+    }
     println!("\nNext step: {}", crate::render::next_step(&status.report));
-    journal.render_markdown();
+    if journal.advisory_handoff.is_none() {
+        journal.render_markdown();
+    }
     Ok(())
 }
 

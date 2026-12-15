@@ -18223,7 +18223,7 @@ pub(crate) struct ContextJournalItem {
 #[derive(Serialize)]
 pub(crate) struct ContextJournal {
     #[serde(skip_serializing_if = "Option::is_none")]
-    advisory_handoff: Option<handoffs::Advisory>,
+    pub(crate) advisory_handoff: Option<handoffs::Advisory>,
     pub(crate) lanes: Vec<LaneEntry>,
     pub(crate) open_items: Vec<ContextJournalItem>,
     /// Artifacts filed under the fork a change was promoted from, when one
