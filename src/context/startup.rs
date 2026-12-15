@@ -161,6 +161,7 @@ impl View {
             "checkout",
             "head",
             "snapshot",
+            "advisory_handoff",
             "status",
             "recovery",
             "guards",
@@ -559,6 +560,65 @@ fn subject_states(store: &Store, id: &str, view: &mut View) -> Result<Option<Sta
     Ok(Some(states))
 }
 
+struct Checkout<'a> {
+    root: Option<&'a Path>,
+    branch: Option<String>,
+    slot: Option<slots::SlotState>,
+}
+
+impl<'a> Checkout<'a> {
+    fn read(cwd: &Path, root: Option<&'a Path>) -> Self {
+        Self {
+            root,
+            branch: gitio::current_branch(cwd).ok().flatten(),
+            slot: root.and_then(local_slot),
+        }
+    }
+
+    fn holder(&self) -> Option<&str> {
+        self.slot.as_ref()?.lease.as_ref()?.change_id.as_deref()
+    }
+
+    fn matches(&self, state: &ChangeState) -> (Option<bool>, Option<bool>) {
+        let branch = self.branch.as_ref().map(|b| b == &state.branch);
+        let path = state
+            .worktree
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_absolute())
+            .and_then(|path| fs::canonicalize(path).ok())
+            .zip(self.root)
+            .map(|(p, root)| p == root);
+        (branch, path)
+    }
+
+    fn candidate(&self, state: &ChangeState) -> bool {
+        let (branch, path) = self.matches(state);
+        branch == Some(true)
+            || path == Some(true)
+            || self.holder() == Some(state.change_id.as_str())
+    }
+
+    fn confirmed(&self, state: &ChangeState) -> bool {
+        self.matches(state) == (Some(true), Some(true))
+            && owned(self.root, state, self.slot.as_ref())
+    }
+}
+
+/// A durable derived link requires the same checkout agreement as automatic startup.
+pub(crate) fn handoff_subject(cwd: &Path, root: &Path) -> Option<(String, ChangeState)> {
+    let root = fs::canonicalize(root).ok()?;
+    let checkout = Checkout::read(cwd, Some(&root));
+    let store = Store::discover_existing_for_reading(cwd).ok()??;
+    let (states, warnings) = store.read_orientation_states_readonly().ok()?;
+    let mut candidates = states
+        .into_values()
+        .filter(|s| !s.is_closed() && checkout.candidate(s));
+    let state = candidates.next()?;
+    (warnings.is_empty() && candidates.next().is_none() && checkout.confirmed(&state))
+        .then_some((store.repository_id, state))
+}
+
 fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) -> Result<()> {
     let cwd = &ctx.cwd;
     let mut store = match Store::discover_existing_for_reading(cwd) {
@@ -621,25 +681,8 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         }
         states
     };
-    let branch = gitio::current_branch(cwd).ok().flatten();
-    let slot = root.as_deref().and_then(local_slot);
-    let lease = slot.as_ref().and_then(|s| s.lease.as_ref());
-    let holder = lease.and_then(|l| l.change_id.as_deref());
-    let matches = |state: &ChangeState| {
-        let branch_match = branch.as_ref().map(|b| b == &state.branch);
-        let path_match = state
-            .worktree
-            .as_deref()
-            .map(Path::new)
-            .filter(|p| p.is_absolute())
-            .and_then(|path| fs::canonicalize(path).ok())
-            .zip(root.as_ref())
-            .map(|(p, root)| &p == root);
-        (branch_match, path_match)
-    };
-    let confirmed = |s: &ChangeState| {
-        matches(s) == (Some(true), Some(true)) && owned(root.as_deref(), s, slot.as_ref())
-    };
+    let checkout = Checkout::read(cwd, root.as_deref());
+    let holder = checkout.holder();
     let mut candidates = Vec::new();
     let selected = if view.subject_only {
         view.selection = "explicit";
@@ -664,12 +707,9 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         }
     } else {
         let open = || states.values().filter(|s| !s.is_closed());
-        candidates.extend(open().filter(|s| {
-            let (branch, path) = matches(s);
-            branch == Some(true) || path == Some(true) || holder == Some(s.change_id.as_str())
-        }));
+        candidates.extend(open().filter(|s| checkout.candidate(s)));
         match candidates.as_slice() {
-            [s] if confirmed(s) => {
+            [s] if checkout.confirmed(s) => {
                 view.selection = "checkout";
                 Some(*s)
             }
@@ -723,7 +763,7 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
                 *view.omitted.entry("choices").or_default() += 1;
                 continue;
             }
-            let (branch, path) = matches(s);
+            let (branch, path) = checkout.matches(s);
             view.choices.push(json!({
                 "change_id": s.change_id, "branch_matches": branch, "worktree_matches": path,
                 "lease_names_change": holder.map(|id| id == s.change_id),
@@ -742,8 +782,8 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         state
     };
     ids::validate_id_component(&state.change_id)?;
-    let (branch, path) = matches(state);
-    let agreed = !state.is_closed() && confirmed(state);
+    let (branch, path) = checkout.matches(state);
+    let agreed = !state.is_closed() && checkout.confirmed(state);
     view.change_id = Some(state.change_id.clone());
     view.evidence.subject(&(
         "change",
@@ -886,6 +926,15 @@ fn owned(root: Option<&Path>, state: &ChangeState, current: Option<&slots::SlotS
     }
 }
 
+fn change_head(cwd: &Path, state: &ChangeState) -> Option<String> {
+    if state.is_closed() {
+        state.closed_head().map(str::to_owned)
+    } else {
+        gitio::branch_head(cwd, &state.branch).ok()
+    }
+    .filter(|h| gitio::is_full_object_id(h))
+}
+
 fn describe(
     ctx: &Ctx,
     store: &Store,
@@ -929,12 +978,7 @@ fn describe(
         })
     });
     view.facts.insert("claim", json!(claim));
-    let head = if state.is_closed() {
-        state.closed_head().map(str::to_owned)
-    } else {
-        gitio::branch_head(cwd, &state.branch).ok()
-    }
-    .filter(|h| gitio::is_full_object_id(h));
+    let head = change_head(cwd, state);
     if head.is_none() {
         view.gap("head-unavailable");
     }

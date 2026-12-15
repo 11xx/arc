@@ -38,6 +38,7 @@ pub(crate) mod attachments;
 pub(crate) mod deployment;
 mod disposition;
 pub(crate) mod guide_topics;
+pub(crate) mod handoffs;
 pub(crate) mod milestone;
 mod page;
 mod pins;
@@ -1020,7 +1021,9 @@ pub enum JournalCmd {
         /// Prepend a `## State` section read from the repository: branch,
         /// head, distance from the change's target, dirty or clean, the
         /// worktree, the change and its claim, open queue depth, and the
-        /// installed build. Refused outside a Git repository
+        /// installed Arc build and primary repository head. Confirmed local
+        /// checkouts also record an advisory change and observed head for
+        /// resume. Refused outside a Git repository
         #[arg(long)]
         derive: bool,
         /// Name the checkpoint this handoff stops at: a line naming it and
@@ -1028,6 +1031,17 @@ pub enum JournalCmd {
         /// records no checkpoint by that name, and with `--global`
         #[arg(long, value_name = "NAME")]
         checkpoint: Option<String>,
+    },
+    /// Attach an advisory change and observed head to an unlinked local handoff
+    ///
+    /// Supply a bare recorded handoff filename, exact local change ID and
+    /// full local commit ID observed when the handoff was written. The
+    /// association is a declaration. Arc cannot verify the past checkout
+    /// from the body. This appends a journal event and grants no authority.
+    LinkHandoff {
+        file: String,
+        change: String,
+        head: String,
     },
     /// Record a plan before it becomes work
     Plan {
@@ -2592,6 +2606,9 @@ fn read_scope(ctx: &Ctx, cmd: &JournalCmd) -> Result<Option<PathBuf>> {
 }
 
 pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
+    if global && matches!(&cmd, JournalCmd::LinkHandoff { .. }) {
+        bail!("journal link-handoff requires a project journal");
+    }
     if let JournalCmd::Bind { dir } = &cmd {
         if global {
             bail!("journal bind creates a project journal; --global is not supported");
@@ -2695,6 +2712,9 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             derive,
             checkpoint,
         } => handoff(ctx, write, derive, checkpoint.as_deref()),
+        JournalCmd::LinkHandoff { file, change, head } => {
+            handoffs::declare(ctx, &file, &change, &head)
+        }
         JournalCmd::Plan { write } => write_kind(ctx, JournalKind::Plan, write),
         JournalCmd::Conclusion { write } => write_kind(ctx, JournalKind::Conclusion, write),
         JournalCmd::Decision {
@@ -7152,7 +7172,7 @@ fn existing_item(events: &[JournalEvent], existing: &JournalEvent) -> String {
 
 /// One write, whichever verb named the kind.
 pub(crate) fn write_kind(ctx: &Ctx, kind: JournalKind, write: KindWrite) -> Result<i32> {
-    note_with_basis(ctx, kind, &write, None, None)
+    note(ctx, kind, &write, None, None, None)
 }
 
 struct DecisionBasisArgs<'a> {
@@ -7181,7 +7201,7 @@ fn decision(
         || rounds.is_some()
         || operative_scope.is_some();
     if !any_basis_flag {
-        return note_with_basis(ctx, JournalKind::Decision, &write, None, None);
+        return note(ctx, JournalKind::Decision, &write, None, None, None);
     }
     if resolves.is_some() && basis.is_none() {
         bail!("--resolves requires --basis agreed|ruling");
@@ -7226,7 +7246,7 @@ fn decision(
         let existing = read_events(&dir)?;
         let _ = validate_decision_basis_against_journal(&dir, &existing, &args)?;
     }
-    note_with_basis(ctx, JournalKind::Decision, &write, None, Some(&args))
+    note(ctx, JournalKind::Decision, &write, None, Some(&args), None)
 }
 
 /// Validate structured decision basis flags against the live journal's events
@@ -7413,15 +7433,24 @@ fn handoff(ctx: &Ctx, write: KindWrite, derive: bool, checkpoint: Option<&str>) 
     let checkpoint = checkpoint
         .map(|name| crate::commands::checkpoint_handoff_line(&ctx.cwd, name))
         .transpose()?;
-    let state = match derive {
-        true => Some(derived_state(ctx, Utc::now())?),
-        false => None,
+    let (state, link) = if derive {
+        let (state, link) = derived_state(ctx, Utc::now())?;
+        (Some(state), link)
+    } else {
+        (None, None)
     };
     let prelude = match (state, checkpoint) {
         (Some(state), Some(line)) => Some(format!("{state}\n{line}")),
         (state, line) => state.or(line),
     };
-    note(ctx, JournalKind::Handoff, &write, prelude.as_deref())
+    note(
+        ctx,
+        JournalKind::Handoff,
+        &write,
+        prelude.as_deref(),
+        None,
+        link,
+    )
 }
 
 /// The mechanical half of a handoff, read from the repository at the moment
@@ -7434,7 +7463,7 @@ fn handoff(ctx: &Ctx, write: KindWrite, derive: bool, checkpoint: Option<&str>) 
 /// being dropped, because an absent line is indistinguishable from a fact
 /// nobody thought to record. The section is Markdown to be scanned, one fact
 /// per line, and nothing here is meant to be parsed back.
-fn derived_state(ctx: &Ctx, now: DateTime<Utc>) -> Result<String> {
+fn derived_state(ctx: &Ctx, now: DateTime<Utc>) -> Result<(String, Option<handoffs::Link>)> {
     let cwd = ctx.cwd.as_path();
     let worktree = gitio::toplevel(cwd).map_err(|_| {
         anyhow::anyhow!(
@@ -7443,8 +7472,13 @@ fn derived_state(ctx: &Ctx, now: DateTime<Utc>) -> Result<String> {
         )
     })?;
 
-    let change = infer_change_state(cwd);
-    let target = change.as_ref().map(|state| state.target_branch.clone());
+    let subject = crate::context::startup::handoff_subject(cwd, &worktree);
+    let change = subject.as_ref().map(|(_, state)| state);
+    let head = gitio::head_if_present(cwd)
+        .ok()
+        .flatten()
+        .filter(|h| gitio::is_full_object_id(h));
+    let target = change.map(|state| state.target_branch.clone());
     let (ahead, behind) = match &target {
         Some(target) => (
             gitio::ahead_count(cwd, target, "HEAD").ok(),
@@ -7477,45 +7511,46 @@ fn derived_state(ctx: &Ctx, now: DateTime<Utc>) -> Result<String> {
     fact("branch", gitio::current_branch(cwd).ok().flatten());
     fact(
         "head",
-        gitio::head_if_present(cwd)
-            .ok()
-            .flatten()
-            .map(|head| short_revision(&head).to_string()),
+        head.as_deref().map(|head| short_revision(head).to_string()),
     );
     fact("target", target);
     fact("ahead", ahead.map(|count| count.to_string()));
     fact("behind", behind.map(|count| count.to_string()));
     fact("tree", tree);
     fact("worktree", Some(worktree.display().to_string()));
-    fact(
-        "change",
-        change.as_ref().map(|state| state.change_id.clone()),
-    );
-    fact("stage", change.as_ref().map(stage_label));
-    fact(
-        "claim",
-        change.as_ref().map(|state| claim_label(state, now)),
-    );
+    fact("change", change.map(|state| state.change_id.clone()));
+    fact("stage", change.map(stage_label));
+    fact("claim", change.map(|state| claim_label(state, now)));
     fact("open journal items", open_items.map(|n| n.to_string()));
-    fact("installed", Some(installed_label(cwd)));
-    if let Some(state) = change.as_ref() {
+    fact("installed Arc build", installed_build());
+    fact(
+        "primary repository head",
+        repository
+            .as_deref()
+            .and_then(|primary| gitio::head_if_present(primary).ok().flatten())
+            .map(|head| short_revision(&head).to_string()),
+    );
+    if let Some(state) = change {
         if let Ok(dir) = resolve_dir(cwd) {
             if let Ok(events) = read_events(&dir) {
                 let mut candidates: Vec<&str> = Vec::new();
                 if let Some(raw) = state.journal_ref.as_deref() {
-                    candidates.push(split_qualified(raw).map_or(raw, |(_, file)| file));
+                    candidates.push(raw);
                 }
                 if let Some(raw) = state.latest_brief().and_then(|b| b.plan_ref.as_deref()) {
-                    candidates.push(split_qualified(raw).map_or(raw, |(_, file)| file));
+                    candidates.push(raw);
                 }
                 if let Some(patchset) = state.latest_patchset() {
                     for link in &patchset.journal_refs {
-                        let raw = link.file.as_str();
-                        candidates.push(split_qualified(raw).map_or(raw, |(_, file)| file));
+                        candidates.push(&link.file);
                     }
                 }
                 if let Some(basis) = candidates
                     .into_iter()
+                    .filter_map(|raw| match split_qualified(raw) {
+                        Some((project, file)) => (Path::new(project) == dir).then_some(file),
+                        None => Some(raw),
+                    })
                     .find_map(|file| artifact_decision_basis_view(&dir, &events, file))
                 {
                     for line in format_decision_basis_lines(&basis) {
@@ -7525,17 +7560,12 @@ fn derived_state(ctx: &Ctx, now: DateTime<Utc>) -> Result<String> {
             }
         }
     }
-    Ok(section)
-}
-
-/// The change this checkout belongs to, or nothing. A handoff is written
-/// wherever a session stops, including outside every recorded worktree, so
-/// failing to find one is an answer rather than an error.
-fn infer_change_state(cwd: &Path) -> Option<ChangeState> {
-    let store = Store::discover_for_reading(cwd).ok()?;
-    let change_id = crate::context::infer_change(&store, cwd).ok().flatten()?;
-    let events = store.load_events(&change_id).ok()?;
-    store.project_state(&events, &store.rewrites().ok()?).ok()
+    let link = subject.map(|(repository_id, state)| handoffs::Link {
+        repository_id,
+        change_id: state.change_id,
+        observed_head: head,
+    });
+    Ok((section, link))
 }
 
 /// How far a change has got, named the way every other view names it: the
@@ -7577,28 +7607,25 @@ fn journal_queue_depth(ctx: &Ctx) -> Option<usize> {
     Some(open)
 }
 
-/// The `arc` on PATH beside the repository head, because the build a
-/// successor will run is not necessarily the one this checkout would produce.
-fn installed_label(cwd: &Path) -> String {
+/// The Arc executable on PATH can have a different revision from either checkout.
+fn installed_build() -> Option<String> {
     #[allow(
         clippy::disallowed_methods,
         reason = "Arc reads the installed executable version as operator metadata."
     )]
-    let installed = crate::child_command::command("arc")
+    crate::child_command::command("arc")
         .arg("--version")
         .counted_output()
         .ok()
         .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    let head = gitio::primary_worktree(cwd)
-        .and_then(|primary| gitio::head_if_present(&primary))
-        .ok()
-        .flatten()
-        .map(|head| short_revision(&head).to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    format!("{installed} (repository head {head})")
 }
 
 /// File a feature request: the `arc fr` alias for
@@ -8496,16 +8523,13 @@ fn privacy_scanner_for_journal(ctx: &Ctx, hot: &Path) -> private_text::Scanner {
     private_text::Scanner::new(roots)
 }
 
-fn note(ctx: &Ctx, kind: JournalKind, write: &KindWrite, prelude: Option<&str>) -> Result<i32> {
-    note_with_basis(ctx, kind, write, prelude, None)
-}
-
-fn note_with_basis(
+fn note(
     ctx: &Ctx,
     kind: JournalKind,
     write: &KindWrite,
     prelude: Option<&str>,
     basis_args: Option<&DecisionBasisArgs<'_>>,
+    handoff_link: Option<handoffs::Link>,
 ) -> Result<i32> {
     let topic = write.topic.as_str();
     let title = write.title.as_deref();
@@ -8578,6 +8602,7 @@ fn note_with_basis(
     event.source = source;
     event.item_key = item_key;
     event.planners = planners;
+    event.handoff_link = handoff_link.filter(|_| !is_global_dir(&dir).unwrap_or(true));
     event.attachments = loaded_attachments
         .iter()
         .map(attachments::ValidatedAttachment::reference)
@@ -13579,6 +13604,8 @@ pub(crate) struct JournalEvent {
     note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff_link: Option<handoffs::Link>,
     /// The project-anchor revision checked by a `verified` event. Optional so
     /// an event written before verification stamps existed, or on an unborn
     /// anchor, remains valid journal event input.
@@ -14194,6 +14221,7 @@ impl JournalEvent {
             note: None,
             guide: None,
             decision: None,
+            handoff_link: None,
             verified_revision: None,
             verified_scope: None,
             decision_project: None,
@@ -14341,6 +14369,13 @@ impl JournalEvent {
     }
 
     pub(crate) fn known(&self) -> bool {
+        if self
+            .handoff_link
+            .as_ref()
+            .is_some_and(|link| !link.valid(self))
+        {
+            return false;
+        }
         if self.work_intent.is_some()
             && (self.event != "lane-opened" || self.lane_item.is_none() || self.file.is_some())
         {
@@ -14472,6 +14507,7 @@ impl JournalEvent {
                         outcome == NO_ACTION && self.item_key.is_some() && self.source.is_some()
                     })
             }
+            "handoff-linked" => self.handoff_link.is_some(),
             "source-attach" => self.file.is_some() && self.source.is_some(),
             "note"
                 if self
@@ -15798,6 +15834,7 @@ fn is_recognized_event_name(kind: &str) -> bool {
     matches!(
         kind,
         "log"
+            | "handoff-linked"
             | "source-attach"
             | "note"
             | "verified"
@@ -18185,6 +18222,8 @@ pub(crate) struct ContextJournalItem {
 
 #[derive(Serialize)]
 pub(crate) struct ContextJournal {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    advisory_handoff: Option<handoffs::Advisory>,
     pub(crate) lanes: Vec<LaneEntry>,
     pub(crate) open_items: Vec<ContextJournalItem>,
     /// Artifacts filed under the fork a change was promoted from, when one
@@ -18220,6 +18259,14 @@ impl ContextJournal {
             println!("- (none)");
         } else {
             for item in &self.open_items {
+                if let Some(link) = self
+                    .advisory_handoff
+                    .as_ref()
+                    .filter(|link| link.file == item.file)
+                {
+                    link.render();
+                    continue;
+                }
                 println!(
                     "- {} [{}]{}",
                     item.file,
@@ -18253,11 +18300,16 @@ impl ContextJournal {
 /// This is advisory context for `arc resume`, never policy input.
 pub(crate) fn context_for_change(
     ctx: &Ctx,
-    slug: &str,
-    fork_slug: Option<&str>,
+    store: &Store,
+    state: &ChangeState,
+    head: Option<&str>,
 ) -> Result<ContextJournal> {
+    let slug = state.slug.as_str();
+    let fork_slug = state.from_fork.as_ref().map(|fork| fork.slug.as_str());
     let dir = resolve_dir(&ctx.cwd)?;
     let events = read_events(&dir)?;
+    let links = handoffs::Index::new(&events, &store.repository_id);
+    let advisory_handoff = links.latest(&dir, &state.change_id, head);
     let fork_topic = fork_slug.map(|slug| format!("fork-{slug}"));
     let lanes = lanes_from_journal(&events, Utc::now())
         .into_iter()
@@ -18276,6 +18328,9 @@ pub(crate) fn context_for_change(
             if is_consumed(&events, &name) || pending_transition(&dir, &events, &name) {
                 continue;
             }
+            if links.bound(&name) {
+                continue;
+            }
             let item = ContextJournalItem {
                 heading: amended_heading(&events, &dir, &name),
                 file: name,
@@ -18290,8 +18345,21 @@ pub(crate) fn context_for_change(
         }
     }
     open_items.sort_by(|left, right| right.file.cmp(&left.file));
+    if let Some(link) = &advisory_handoff {
+        let (_, topic, kind) = parse_artifact_name(&link.file).expect("validated handoff");
+        open_items.insert(
+            0,
+            ContextJournalItem {
+                file: link.file.clone(),
+                topic,
+                kind,
+                heading: None,
+            },
+        );
+    }
     from_fork_items.sort_by(|left, right| right.file.cmp(&left.file));
     Ok(ContextJournal {
+        advisory_handoff,
         lanes,
         open_items,
         from_fork_items,

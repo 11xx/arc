@@ -465,6 +465,9 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     review_guards in status for actor, rationale reference and history.
     Use ordinary resume for the full brief and journal context.
 
+    For advisory_handoff, inspect `arc journal show FILE`. --journal
+    shows its reverse link even after archival. See arc guide ending.
+
   arc resume --startup --journal FILE [--json]
   arc resume --startup --item SERIES:ITEM [--json]
     Inspect planning work without opening a change. Choose one bare local
@@ -3139,6 +3142,19 @@ END A SESSION (what the next one reads)
   command. Finished — a conclusion. Learned something that will be true next
   month and is not in the code — a memory, listed by `catchup --all`.
   Never label unfinished work a conclusion.
+
+  A derived handoff records an advisory link when automatic startup would
+  confirm the checkout. The link names this repository, the exact change
+  and the observed checkout head when known. For an older unlinked handoff,
+  `arc journal link-handoff FILE CHANGE HEAD` records an explicit declaration
+  (see --help). Use only an independently established full change ID and
+  commit. Neither prose nor topic similarity establishes this link. Resume
+  distinguishes derived and declared links. Ordinary resume
+  (journal.advisory_handoff) and full startup (advisory_handoff) show
+  the latest open local handoff by note order for that exact change, even
+  without a brief. head_status compares observed_head with the branch or
+  closed head (match, mismatch, unknown). A link grants no authority and
+  never changes the action. See arc guide orient.
 
   A session journals at five moments, and none of them is the end. A premise
   checked or an approach abandoned is kept as it happens (`arc keep`), while
@@ -8967,6 +8983,7 @@ SCHEMAS
   Ledger events and `arc-state/3` may carry `recorder_model`.
 
   Optional fields in `journal-events/2` preserve older inputs:
+  - `note` or `handoff-linked`: `handoff_link` (see ending).
   - `pinned` `guide`; `consumed` `promoted_to_global`; `reopened` `reopens`;
     `parked` `park_id`; `unparked` `unparks`; `position` `accepts`,
     `accepts_revision`; `note`/`consumed` `decision_basis`.

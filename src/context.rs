@@ -870,11 +870,8 @@ pub fn resume(
     let change_id = resolve_change_or_infer(&store, &ctx.cwd, reference)?;
     let (_, state) = ctx.load_state(&store, &change_id)?;
     let status = commands::status_output(ctx, &store, &state)?;
-    let journal = journal::context_for_change(
-        ctx,
-        &state.slug,
-        state.from_fork.as_ref().map(|fork| fork.slug.as_str()),
-    )?;
+    let journal =
+        journal::context_for_change(ctx, &store, &state, status.report.current_head.as_deref())?;
 
     if json || get.is_some() || fields.is_some() {
         commands::print_projected(

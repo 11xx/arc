@@ -10976,7 +10976,14 @@ fn journal_handoff_derives_state_inside_a_change_worktree() {
             .unwrap_or_else(|| panic!("no {label:?} line in {text}"));
         assert_ne!(value, "unknown", "{label} in {text}");
     }
-    assert!(text.contains("- installed: "), "{text}");
+    assert!(text.contains("- installed Arc build: "), "{text}");
+    assert!(
+        text.contains(&format!(
+            "- primary repository head: {}\n",
+            &repo.head(&repo.root)[..8]
+        )),
+        "{text}"
+    );
     // The body follows the derived section rather than being replaced by it.
     assert!(text.ends_with("learned x\n"), "{text}");
 }

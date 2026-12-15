@@ -5391,3 +5391,180 @@ fn startup_distinguishes_open_planning_rows_from_retired_delivery() {
     assert_eq!(after["series"][0]["open_with_consumed_source"], 0);
     assert_eq!(after["recent_retirements"], view["recent_retirements"]);
 }
+
+#[test]
+fn derived_handoff_links_survive_no_brief_and_report_head_drift_in_both_directions() {
+    let repo = Repo::new();
+    let (change, work, head) = change_with_patchset(&repo, "subject");
+    stdout(repo.arc(&work).args(["review", "--verdict", "approved"]));
+    let before = startup(&repo, &work, &[]);
+    let out = stdout(repo.arc(&work).args([
+        "journal",
+        "handoff",
+        "next-lead",
+        "--derive",
+        "--title",
+        "CANARY hold for operator",
+    ]));
+    let path = Path::new(out.trim());
+    let file = path.file_name().unwrap().to_str().unwrap();
+    let expected = serde_json::json!({
+        "file":file, "change_id":change, "observed_head":head, "head_status":"match", "origin":"derived"
+    });
+    let view = startup(&repo, &work, &[]);
+    assert_eq!(view["advisory_handoff"], expected, "{view}");
+    assert!(view["gaps"].to_string().contains("no-brief"));
+    assert_eq!(view["status"], before["status"]);
+    assert_eq!(view["status"]["action"], "integrate");
+    let reverse = startup(&repo, &repo.root, &["--journal", file]);
+    assert_eq!(reverse["advisory_handoff"], expected);
+    assert_eq!(reverse["linked_changes"][0]["change_id"], change);
+    assert!(reverse["change_id"].is_null());
+    let ordinary = json_stdout(repo.arc(&repo.root).args(["resume", &change, "--json"]));
+    assert_eq!(ordinary["journal"]["advisory_handoff"], expected);
+    assert_eq!(ordinary["journal"]["open_items"][0]["file"], file);
+    assert!(startup(&repo, &work, &["--subject-only", &change])["advisory_handoff"].is_null());
+    for args in [
+        vec!["resume"],
+        vec!["resume", "--startup"],
+        vec!["resume", "--startup", "--journal", file],
+    ] {
+        let text = stdout(repo.arc(&work).args(&args));
+        assert!(
+            text.contains(file) && text.to_lowercase().contains("advisory"),
+            "{text}"
+        );
+        if args.len() > 1 {
+            assert!(text.len() <= 8192 && !text.contains("CANARY"), "{text}");
+        }
+    }
+    repo.commit(&work, "after", "after", "test: advance branch");
+    for view in [
+        startup(&repo, &work, &[]),
+        startup(&repo, &repo.root, &["--journal", file]),
+        json_stdout(repo.arc(&work).args(["resume", "--json"]))["journal"].clone(),
+    ] {
+        assert_eq!(
+            view["advisory_handoff"]["head_status"], "mismatch",
+            "{view}"
+        );
+        assert_eq!(view["advisory_handoff"]["observed_head"], head);
+    }
+    let (_, sibling, _) = change_with_patchset(&repo, "subject-two");
+    assert!(startup(&repo, &sibling, &[])["advisory_handoff"].is_null());
+    git_out(&work, &["branch", "-m", "other-branch"]);
+    stdout(repo.arc(&work).args([
+        "journal",
+        "handoff",
+        "conflicted",
+        "--derive",
+        "--title",
+        "CANARY",
+    ]));
+    assert!(recorded_journal_event(&repo)["handoff_link"].is_null());
+    let missing = startup(&repo, &repo.root, &["--journal", file]);
+    assert_eq!(
+        missing["advisory_handoff"]["head_status"], "unknown",
+        "{missing}"
+    );
+}
+
+#[test]
+fn derived_handoff_links_require_exact_local_evidence_or_explicit_recovery() {
+    let repo = Repo::new();
+    let (change, work, head) = change_with_patchset(&repo, "recovery");
+    let (dir, file) = journal_artifact(
+        &repo,
+        "lead",
+        "handoff",
+        &format!("## State (derived at CANARY)\n- change: {change}\n- head: {head}\n"),
+    );
+    assert!(startup(&repo, &work, &[])["advisory_handoff"].is_null());
+    assert_eq!(
+        startup(&repo, &work, &["--journal", &file])["linked_changes"],
+        serde_json::json!([])
+    );
+    let bind = |id: &str, rev: &str| {
+        let mut cmd = repo.arc(&work);
+        cmd.args(["journal", "link-handoff", &file, id, rev]);
+        cmd
+    };
+    bind("recovery", &head).assert().failure();
+    bind(&change, &head[..8]).assert().failure();
+    bind(&change, "HEAD").assert().failure();
+    let body = fs::read(dir.join(&file)).unwrap();
+    stdout(&mut bind(&change, &head));
+    assert_eq!(body, fs::read(dir.join(&file)).unwrap());
+    bind(&change, &head).assert().failure();
+    let repository_id = recorded_journal_event(&repo)["handoff_link"]["repository_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        startup(&repo, &work, &["--journal", &file])["linked_changes"][0]["change_id"],
+        change
+    );
+    let linked = startup(&repo, &work, &[]);
+    assert_eq!(linked["advisory_handoff"]["origin"], "declared", "{linked}");
+    assert_eq!(linked["advisory_handoff"]["file"], file);
+    let next = stdout(repo.arc(&work).args([
+        "journal", "handoff", "a-first", "--derive", "--title", "CANARY",
+    ]));
+    let next = Path::new(next.trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(startup(&repo, &work, &[])["advisory_handoff"]["file"], next);
+    stdout(
+        repo.arc(&work)
+            .args(["journal", "consume", next, "--note", "done"]),
+    );
+    assert_eq!(startup(&repo, &work, &[])["advisory_handoff"]["file"], file);
+    stdout(repo.arc(&work).args(["journal", "archive", next]));
+    assert_eq!(
+        startup(&repo, &work, &["--journal", next])["advisory_handoff"]["origin"],
+        "derived"
+    );
+    let events = dir.join("events.jsonl");
+    let foreign = fs::read_to_string(&events)
+        .unwrap()
+        .replace(&repository_id, "foreign-repository");
+    fs::write(events, foreign).unwrap();
+    assert!(startup(&repo, &work, &[])["advisory_handoff"].is_null());
+    assert_eq!(
+        startup(&repo, &work, &["--journal", &file])["linked_changes"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn derived_handoff_links_keep_the_spooled_observation_and_withhold_oversize_names() {
+    let repo = Repo::new();
+    let (change, work, head) = change_with_patchset(&repo, "delayed");
+    let topic = "x".repeat(80);
+    stdout(repo.arc(&work).args([
+        "journal", "handoff", &topic, "--derive", "--title", "CANARY", "--spool",
+    ]));
+    repo.commit(&work, "later", "later", "test: advance before promotion");
+    stdout(repo.arc(&work).args(["journal", "spool", "--promote"]));
+    let note = recorded_journal_event(&repo);
+    let file = note["file"].as_str().unwrap();
+    assert!(file.len() > 96);
+    assert_eq!(note["schema"], "journal-events/2");
+    assert_eq!(note["handoff_link"]["observed_head"], head);
+    assert_eq!(note["handoff_link"]["change_id"], change);
+    for view in [
+        startup(&repo, &work, &[]),
+        startup(&repo, &repo.root, &["--journal", file]),
+    ] {
+        assert!(view["advisory_handoff"]["file"].is_null(), "{view}");
+        assert_eq!(
+            view["advisory_handoff"]["head_status"], "mismatch",
+            "{view}"
+        );
+        assert!(view["gaps"].to_string().contains("source-name-omitted"));
+        assert!(!view.to_string().contains(&topic));
+    }
+    assert!(stdout(repo.arc(&work).arg("resume")).contains(file));
+}

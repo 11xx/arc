@@ -221,6 +221,7 @@ impl Evidence {
             ("linked_changes", Fact::Claim),
             ("questions", Fact::Waits),
             ("sources", Fact::Sources),
+            ("advisory_handoff", Fact::Sources),
             ("activity", Fact::Activity),
             ("recovery", Fact::Routing),
         ] {

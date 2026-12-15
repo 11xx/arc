@@ -344,6 +344,15 @@ impl Local {
     }
 }
 
+fn show_handoff(view: &mut View, handoff: journal::handoffs::Advisory) {
+    let mut row = json!(handoff);
+    if valid_artifact_file(&handoff.file).is_none() {
+        view.gap("source-name-omitted");
+        row["file"] = Value::Null;
+    }
+    view.facts.insert("advisory_handoff", row);
+}
+
 pub(super) fn inspect(ctx: &Ctx, anchor: Anchor<'_>, view: &mut View) {
     view.selection = "invalid-subject";
     view.safe_read = "journal";
@@ -472,6 +481,25 @@ pub(super) fn inspect(ctx: &Ctx, anchor: Anchor<'_>, view: &mut View) {
     let mut links = Links::default();
     if let Anchor::Artifact(file) = anchor {
         links.source(&local, file, None, json!({"at":"artifact","index":0}), view);
+        if let Some(store) = store.as_ref().filter(|_| {
+            links
+                .files
+                .get(file)
+                .is_some_and(|body| body.digest.is_some())
+        }) {
+            let handoffs = journal::handoffs::Index::new(&local.events, &store.repository_id);
+            if let Some(id) = handoffs.subject(file) {
+                if let Some(state) = states.get(id) {
+                    let head = super::change_head(&ctx.cwd, state);
+                    if let Some(link) = handoffs.advisory(file, head.as_deref()) {
+                        links.changes.insert(id.to_owned());
+                        show_handoff(view, link);
+                    }
+                } else {
+                    view.gap("linked-change-unavailable");
+                }
+            }
+        }
         let mut evidence = std::mem::take(&mut view.evidence);
         view.rows(
             "questions",
@@ -563,6 +591,11 @@ pub(super) fn change(
     links.changes.insert(state.change_id.clone());
     let local = match journal::resolve_dir(&ctx.cwd).and_then(Local::read) {
         Ok(Some(local)) => {
+            let handoffs = journal::handoffs::Index::new(&local.events, &store.repository_id);
+            let head = view.facts.get("head").and_then(Value::as_str);
+            if let Some(link) = handoffs.latest(&local.dir, &state.change_id, head) {
+                show_handoff(view, link);
+            }
             links.provenance(&local, state, view);
             links.items(&local, states, None, Some(&state.change_id), view);
             Some(local)
