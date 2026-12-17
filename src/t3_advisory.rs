@@ -2,16 +2,21 @@
 //!
 //! T3 Code's `statev2.sqlite` holds a mutable host projection of thread
 //! delegates (`orchestration_v2_projection_subagents`). This module exposes
-//! compact status counts and a fixed `tapes exchange --delegates` drill-down
-//! command strictly as non-authoritative advisory metadata for `arc rescue`
-//! and `arc catchup`. It never participates in `arc resume --startup`,
+//! compact status counts, running-delegate projections, and a fixed
+//! `tapes exchange --delegates` drill-down command strictly as non-authoritative
+//! advisory metadata (`basis: "t3-projection"`, `authoritative: false`) for
+//! `arc rescue`, `arc catchup`, `arc coordinate`, and `arc status` / `arc show`.
+//! It never participates in `arc resume --startup`, gate decisions, `next_action`,
 //! identity attribution, or native subagent stop-evidence checks.
 
 use crate::model::ExternalThreadRef;
 use crate::session_store::RecentSession;
 use crate::state::{ChangeState, ClaimIdentity};
 use agent_tapes_core::t3::{self, T3Store};
-use agent_tapes_core::t3_exchange::{self, DelegateSummary, EXCHANGE_BASIS};
+use agent_tapes_core::t3_exchange::{
+    self, DelegateSummary, ExchangeDelegate, ExchangeNativeSession, ExchangeOptions,
+    EXCHANGE_BASIS, MAX_MAX_BYTES,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,18 +25,34 @@ use std::collections::{BTreeMap, BTreeSet};
 /// for a large `--sessions` window.
 const MAX_CATCHUP_T3_SESSIONS: usize = 5;
 
+/// Cap on unmatched running delegates listed per thread in status/coordinate output.
+const MAX_THREAD_RUNNING_DISPLAY: usize = 16;
+
+/// Cap on highlighted delegates listed in session-level rescue output.
+const MAX_SESSION_HIGHLIGHTED_DELEGATES: usize = 20;
+
+const T3_DRIVER_HARNESSES: &[&str] = &["antigravity", "claude", "codex", "opencode", "pi"];
+
 fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
 /// Non-authoritative advisory rollup of T3 host-projected delegates for one
-/// T3 thread (`basis: "t3-projection"`, `authoritative: false`).
+/// T3 thread or one provider session on that thread (`basis: "t3-projection"`,
+/// `authoritative: false`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct T3DelegateAdvisory {
     pub(crate) thread_id: String,
     pub(crate) basis: &'static str,
     pub(crate) authoritative: bool,
+    /// `"session"` when counts are scoped to one provider session on the thread;
+    /// omitted when counts are thread-wide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) scope: Option<&'static str>,
     pub(crate) total: usize,
+    /// Total delegates recorded across the entire T3 thread when `scope == Some("session")`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) thread_total: Option<usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) by_status: BTreeMap<String, usize>,
     pub(crate) app_owned: usize,
@@ -50,12 +71,52 @@ impl T3DelegateAdvisory {
             thread_id,
             basis: EXCHANGE_BASIS,
             authoritative: false,
+            scope: None,
             total: summary.total,
+            thread_total: None,
             by_status: summary.by_status,
             app_owned: summary.app_owned,
             provider_native: summary.provider_native,
             other_origin: summary.other_origin,
             drill_down_command: summary.drill_down_command,
+        })
+    }
+
+    fn from_session_delegates(
+        thread_id: String,
+        delegates: &[&ExchangeDelegate],
+        thread_total: usize,
+        drill_down_command: String,
+    ) -> Option<Self> {
+        if delegates.is_empty() {
+            return None;
+        }
+        let mut by_status: BTreeMap<String, usize> = BTreeMap::new();
+        let mut app_owned = 0usize;
+        let mut provider_native = 0usize;
+        let mut other_origin = 0usize;
+        for delegate in delegates {
+            if !delegate.status.is_empty() {
+                *by_status.entry(delegate.status.clone()).or_insert(0) += 1;
+            }
+            match delegate.origin.as_str() {
+                "app_owned" => app_owned += 1,
+                "provider_native" => provider_native += 1,
+                _ => other_origin += 1,
+            }
+        }
+        Some(Self {
+            thread_id,
+            basis: EXCHANGE_BASIS,
+            authoritative: false,
+            scope: Some("session"),
+            total: delegates.len(),
+            thread_total: Some(thread_total),
+            by_status,
+            app_owned,
+            provider_native,
+            other_origin,
+            drill_down_command,
         })
     }
 
@@ -83,29 +144,261 @@ impl T3DelegateAdvisory {
 
     /// Bullet lines for `arc rescue` text output.
     pub(crate) fn rescue_lines(&self) -> Vec<String> {
-        vec![
-            "Non-authoritative host projection metadata (`authoritative: false`; never attribution or stop evidence)".to_string(),
-            format!("Thread: `{}`", self.thread_id),
-            format!(
+        let counts = match (self.scope, self.thread_total) {
+            (Some("session"), Some(thread_total)) if thread_total != self.total => format!(
+                "Recorded counts (session): {} total ({}; {}) [thread: {} total]",
+                self.total,
+                self.format_status_counts(),
+                self.format_origin_counts(),
+                thread_total
+            ),
+            (Some("session"), _) => format!(
+                "Recorded counts (session): {} total ({}; {})",
+                self.total,
+                self.format_status_counts(),
+                self.format_origin_counts()
+            ),
+            _ => format!(
                 "Recorded counts: {} total ({}; {})",
                 self.total,
                 self.format_status_counts(),
                 self.format_origin_counts()
             ),
+        };
+        vec![
+            "Non-authoritative host projection metadata (`authoritative: false`; never attribution or stop evidence)".to_string(),
+            format!("Thread: `{}`", self.thread_id),
+            counts,
             format!("Inspect: `{}`", self.drill_down_command),
         ]
     }
 
     /// Single compact advisory line for `arc catchup` text output.
     pub(crate) fn catchup_line(&self) -> String {
-        format!(
-            "t3 delegates (advisory, {}): {} total ({}) — {}",
-            self.basis,
-            self.total,
-            self.format_status_counts(),
-            self.drill_down_command
-        )
+        match (self.scope, self.thread_total) {
+            (Some("session"), Some(thread_total)) if thread_total != self.total => format!(
+                "t3 delegates (advisory, {}, session): {} total ({}) [thread: {} total] — {}",
+                self.basis,
+                self.total,
+                self.format_status_counts(),
+                thread_total,
+                self.drill_down_command
+            ),
+            (Some("session"), _) => format!(
+                "t3 delegates (advisory, {}, session): {} total ({}) — {}",
+                self.basis,
+                self.total,
+                self.format_status_counts(),
+                self.drill_down_command
+            ),
+            _ => format!(
+                "t3 delegates (advisory, {}): {} total ({}) — {}",
+                self.basis,
+                self.total,
+                self.format_status_counts(),
+                self.drill_down_command
+            ),
+        }
     }
+}
+
+/// Compact non-authoritative projection of one T3 delegate row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ActiveT3Delegate {
+    pub subagent_id: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_link: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    pub updated_at: String,
+    /// How this delegate was associated (`"child_session"`, `"title_match"`,
+    /// `"thread_active"`, or `"session_delegate"`).
+    pub matched_by: &'static str,
+}
+
+impl ActiveT3Delegate {
+    fn from_exchange(delegate: &ExchangeDelegate, matched_by: &'static str) -> Self {
+        Self {
+            subagent_id: delegate.subagent_id.clone(),
+            status: delegate.status.clone(),
+            driver: delegate.driver.clone(),
+            provider_instance_id: delegate.provider_instance_id.clone(),
+            child_thread_id: delegate.child_thread_id.clone(),
+            child_title: delegate.child_title.clone(),
+            child_link: delegate.child_link.clone(),
+            started_at: delegate.started_at.clone(),
+            updated_at: delegate.updated_at.clone(),
+            matched_by,
+        }
+    }
+
+    /// Compact single-line description for text surfaces.
+    pub fn compact_label(&self) -> String {
+        let driver = self.driver.as_deref().unwrap_or("unknown");
+        let title = self
+            .child_title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| format!(" \"{t}\""))
+            .unwrap_or_default();
+        let locator = self
+            .child_link
+            .as_deref()
+            .or(self.child_thread_id.as_deref())
+            .unwrap_or(self.subagent_id.as_str());
+        format!("{} {driver}{title} ({locator})", self.status)
+    }
+}
+
+/// Non-authoritative advisory view of running T3 delegates for one open change
+/// (`arc status` / `arc show`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ChangeT3Advisory {
+    pub basis: &'static str,
+    pub authoritative: bool,
+    pub thread_id: String,
+    pub running_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched: Vec<ActiveT3Delegate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_running: Vec<ActiveT3Delegate>,
+    pub drill_down_command: String,
+}
+
+/// Non-authoritative advisory summary of running T3 delegates on one originating
+/// T3 thread in `arc coordinate`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ThreadActiveT3Delegates {
+    pub basis: &'static str,
+    pub authoritative: bool,
+    pub thread_id: String,
+    pub running_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmatched: Vec<ActiveT3Delegate>,
+    pub drill_down_command: String,
+}
+
+/// Non-authoritative advisory delegate view for session-level `arc rescue`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct SessionT3Delegates {
+    #[serde(flatten)]
+    pub(crate) summary: T3DelegateAdvisory,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) highlighted: Vec<ActiveT3Delegate>,
+}
+
+/// One open change supplied to `coordinate_delegates`.
+pub(crate) struct CoordinateChangeSubject<'a> {
+    pub(crate) repository_id: &'a str,
+    pub(crate) change_id: &'a str,
+    pub(crate) state: &'a ChangeState,
+    pub(crate) series_item_ids: Vec<String>,
+}
+
+/// Result of projecting active T3 delegates across an `arc coordinate` scope.
+#[derive(Default)]
+pub(crate) struct CoordinateT3Projection {
+    pub(crate) by_change: BTreeMap<(String, String), Vec<ActiveT3Delegate>>,
+    pub(crate) threads: Vec<ThreadActiveT3Delegates>,
+}
+
+enum ThreadDelegateData {
+    Full {
+        summary: DelegateSummary,
+        native_sessions: Vec<ExchangeNativeSession>,
+        delegates: Vec<ExchangeDelegate>,
+    },
+    DelegatesOnly {
+        summary: DelegateSummary,
+        delegates: Vec<ExchangeDelegate>,
+    },
+    SummaryOnly(DelegateSummary),
+}
+
+impl ThreadDelegateData {
+    fn summary(&self) -> &DelegateSummary {
+        match self {
+            Self::Full { summary, .. }
+            | Self::DelegatesOnly { summary, .. }
+            | Self::SummaryOnly(summary) => summary,
+        }
+    }
+
+    fn delegates(&self) -> &[ExchangeDelegate] {
+        match self {
+            Self::Full { delegates, .. } | Self::DelegatesOnly { delegates, .. } => delegates,
+            Self::SummaryOnly(_) => &[],
+        }
+    }
+
+    /// Resolve a session-scoped advisory if `provider_thread_id` maps and rows carry
+    /// `parent_provider_thread_id`; omit (`None`) if the session dispatched 0 delegates
+    /// on a thread that records parent attribution; fall back to thread-wide otherwise.
+    fn advisory_for_session(
+        &self,
+        thread_id: &str,
+        harness: Option<&str>,
+        session: &str,
+    ) -> Option<(T3DelegateAdvisory, Vec<ExchangeDelegate>)> {
+        let summary = self.summary();
+        if summary.total == 0 {
+            return None;
+        }
+        if let Self::Full {
+            summary,
+            native_sessions,
+            delegates,
+        } = self
+        {
+            let matching_pts = matching_provider_threads(native_sessions, harness, session);
+            let has_parent_attribution = delegates
+                .iter()
+                .any(|d| d.parent_provider_thread_id.is_some());
+            if !matching_pts.is_empty() && has_parent_attribution {
+                let scoped: Vec<&ExchangeDelegate> = delegates
+                    .iter()
+                    .filter(|d| {
+                        d.parent_provider_thread_id
+                            .as_deref()
+                            .is_some_and(|pt| matching_pts.contains(pt))
+                    })
+                    .collect();
+                let advisory = T3DelegateAdvisory::from_session_delegates(
+                    thread_id.to_owned(),
+                    &scoped,
+                    summary.total,
+                    summary.drill_down_command.clone(),
+                )?;
+                return Some((advisory, scoped.into_iter().cloned().collect()));
+            }
+        }
+        let advisory = T3DelegateAdvisory::from_summary(thread_id.to_owned(), summary.clone())?;
+        Some((advisory, self.delegates().to_vec()))
+    }
+}
+
+fn matching_provider_threads<'a>(
+    native_sessions: &'a [ExchangeNativeSession],
+    harness: Option<&str>,
+    session: &str,
+) -> BTreeSet<&'a str> {
+    native_sessions
+        .iter()
+        .filter(|ns| {
+            ns.native_id.as_deref() == Some(session)
+                && harness.is_none_or(|h| ns.harness.as_deref() == Some(h))
+        })
+        .map(|ns| ns.provider_thread_id.as_str())
+        .collect()
 }
 
 /// Discover the local T3 store without spawning any subprocess when absent.
@@ -216,6 +509,57 @@ fn summarize_thread(store: &T3Store, thread_id: &str) -> Option<T3DelegateAdviso
     T3DelegateAdvisory::from_summary(thread_id.to_owned(), summary)
 }
 
+/// Read full exchange native-session + delegate metadata when the T3 schema
+/// supports `t3_exchange::read`, falling back cleanly to `read_thread_delegates`
+/// and then `summarize_thread_delegates` on minimal or partial schemas.
+fn read_thread_data(store: &T3Store, thread_id: &str) -> Option<ThreadDelegateData> {
+    if thread_id.trim().is_empty() {
+        return None;
+    }
+    crate::perf::count("t3_advisory_reads", 1);
+    let options = ExchangeOptions {
+        prompts: 0,
+        delegates: true,
+        max_bytes: MAX_MAX_BYTES,
+        ..ExchangeOptions::default()
+    };
+    if let Ok(view) = t3_exchange::read(store, thread_id, &options) {
+        let summary = view.delegates_summary?;
+        if summary.total == 0 {
+            return None;
+        }
+        let delegates = view.delegates.unwrap_or_default();
+        return Some(ThreadDelegateData::Full {
+            summary,
+            native_sessions: view.thread.native_sessions,
+            delegates,
+        });
+    }
+    if let Ok(td) = t3_exchange::read_thread_delegates(store, thread_id) {
+        if td.summary.total == 0 {
+            return None;
+        }
+        return Some(ThreadDelegateData::DelegatesOnly {
+            summary: td.summary,
+            delegates: td.delegates,
+        });
+    }
+    let summary = t3_exchange::summarize_thread_delegates(store, thread_id).ok()?;
+    if summary.total == 0 {
+        return None;
+    }
+    Some(ThreadDelegateData::SummaryOnly(summary))
+}
+
+fn read_delegates_only(store: &T3Store, thread_id: &str) -> Option<t3_exchange::ThreadDelegates> {
+    if thread_id.trim().is_empty() {
+        return None;
+    }
+    crate::perf::count("t3_advisory_reads", 1);
+    let td = t3_exchange::read_thread_delegates(store, thread_id).ok()?;
+    (td.summary.total > 0).then_some(td)
+}
+
 /// Look up a recorded T3 thread id on `state` associated with `(harness, session)`.
 fn recorded_t3_thread_for_session(
     state: &ChangeState,
@@ -270,7 +614,7 @@ fn recorded_t3_thread_for_session(
     None
 }
 
-/// Resolve the most relevant T3 thread for a change being rescued, checking the
+/// Resolve the most relevant T3 thread for a change, checking the
 /// rescued/claimed owner first and falling back to recorded change metadata.
 fn resolve_rescue_thread(
     store: &T3Store,
@@ -333,7 +677,173 @@ fn resolve_rescue_thread(
     None
 }
 
-/// Read an advisory T3 delegate summary for `arc rescue`.
+/// Collect recorded T3 thread IDs and fallback native `(harness, session)` pairs
+/// from a `ChangeState` without performing SQLite reads yet (for deduplication).
+fn collect_change_thread_hints(
+    state: &ChangeState,
+    store_env: Option<&str>,
+) -> (BTreeSet<String>, BTreeSet<(String, String)>) {
+    let mut threads = BTreeSet::new();
+    let mut native_pairs = BTreeSet::new();
+    if let Some(link) = state.opened_session_link.as_deref() {
+        if let Some(tid) = parse_t3_session_link(link, store_env) {
+            threads.insert(tid);
+        }
+    }
+    if let (Some(h), Some(s)) = (
+        state.opened_harness.as_deref(),
+        state.opened_session.as_deref(),
+    ) {
+        if has_t3_driver(h) && !s.trim().is_empty() {
+            native_pairs.insert((h.to_owned(), s.to_owned()));
+        }
+    }
+    if let Some(claim) = &state.claim {
+        if has_t3_driver(&claim.owner.harness) && !claim.owner.session.trim().is_empty() {
+            native_pairs.insert((claim.owner.harness.clone(), claim.owner.session.clone()));
+        }
+    }
+    if let Some(patchset) = state.patchsets.last() {
+        if let Some(tid) = patchset
+            .thread
+            .as_ref()
+            .and_then(|t| parse_t3_external_thread(t, store_env))
+        {
+            threads.insert(tid);
+        }
+        if let Some(tid) = patchset
+            .session_link
+            .as_deref()
+            .and_then(|l| parse_t3_session_link(l, store_env))
+        {
+            threads.insert(tid);
+        }
+        if let (Some(h), Some(s)) = (patchset.harness.as_deref(), patchset.session.as_deref()) {
+            if has_t3_driver(h) && !s.trim().is_empty() {
+                native_pairs.insert((h.to_owned(), s.to_owned()));
+            }
+        }
+    }
+    (threads, native_pairs)
+}
+
+/// Case-insensitive token-bounded substring check: the characters immediately
+/// adjacent to the match (if any) must not be ASCII alphanumeric.
+fn contains_token_ci(haystack: &str, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let hay = haystack.to_ascii_lowercase();
+    let ndl = needle.to_ascii_lowercase();
+    let bytes = hay.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = hay[start..].find(&ndl) {
+        let pos = start + rel;
+        let end = pos + ndl.len();
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+        while start < bytes.len() && !hay.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+/// Extract a trailing slice token such as `s1`, `s7`, or `slice-2` from a slug.
+fn trailing_slice_token(slug: &str) -> Option<&str> {
+    let lower = slug.trim();
+    if let Some((_, tail)) = lower.rsplit_once('-') {
+        let mut chars = tail.chars();
+        if let Some(first) = chars.next() {
+            if matches!(first, 's' | 'S' | 'i' | 'I')
+                && !chars.as_str().is_empty()
+                && chars.all(|c| c.is_ascii_digit())
+            {
+                return Some(tail);
+            }
+        }
+    }
+    None
+}
+
+/// Sessions recorded as working on a change (claim owner, patchsets, messages).
+/// Excludes `opened_session` alone because that is typically the orchestrating
+/// parent thread rather than a delegated child session.
+fn change_worker_sessions(state: &ChangeState) -> BTreeSet<(&str, &str)> {
+    let mut sessions = BTreeSet::new();
+    if let Some(claim) = &state.claim {
+        if !claim.owner.session.trim().is_empty() {
+            sessions.insert((claim.owner.harness.as_str(), claim.owner.session.as_str()));
+        }
+    }
+    for patchset in &state.patchsets {
+        if let (Some(h), Some(s)) = (patchset.harness.as_deref(), patchset.session.as_deref()) {
+            if !s.trim().is_empty() {
+                sessions.insert((h, s));
+            }
+        }
+    }
+    for msg in &state.messages {
+        if let (Some(h), Some(s)) = (msg.harness.as_deref(), msg.session.as_deref()) {
+            if !s.trim().is_empty() {
+                sessions.insert((h, s));
+            }
+        }
+    }
+    sessions
+}
+
+/// Match one `ExchangeDelegate` to a change via child native session or child title.
+fn match_delegate_to_change(
+    delegate: &ExchangeDelegate,
+    state: &ChangeState,
+    series_item_ids: &[String],
+) -> Option<&'static str> {
+    let workers = change_worker_sessions(state);
+    if !workers.is_empty()
+        && delegate.child_native_sessions.iter().any(|ns| {
+            matches!(
+                (ns.harness.as_deref(), ns.native_id.as_deref()),
+                (Some(h), Some(s)) if workers.contains(&(h, s))
+            )
+        })
+    {
+        return Some("child_session");
+    }
+    let title = delegate.child_title.as_deref()?;
+    if contains_token_ci(title, &state.change_id) {
+        return Some("title_match");
+    }
+    if state.slug.len() >= 3 && contains_token_ci(title, &state.slug) {
+        return Some("title_match");
+    }
+    if let Some((_, branch_suffix)) = state.branch.rsplit_once('/') {
+        if branch_suffix.len() >= 3
+            && branch_suffix != state.slug
+            && contains_token_ci(title, branch_suffix)
+        {
+            return Some("title_match");
+        }
+    }
+    if let Some(slice_tok) = trailing_slice_token(&state.slug) {
+        if contains_token_ci(title, slice_tok) {
+            return Some("title_match");
+        }
+    }
+    for item_id in series_item_ids {
+        if item_id.len() >= 2 && contains_token_ci(title, item_id) {
+            return Some("title_match");
+        }
+    }
+    None
+}
+
+/// Read an advisory T3 delegate summary for `arc rescue` on a change.
 ///
 /// Returns `None` cleanly whenever no T3 store exists, no T3 thread matches,
 /// the thread has zero delegates, or the store is unreadable/schema-mismatched.
@@ -347,12 +857,227 @@ pub(crate) fn rescue_delegates(
     summarize_thread(&store, &thread_id)
 }
 
+/// Read an advisory T3 delegate summary and highlighted active/failed delegates
+/// for session-level `arc rescue`.
+pub(crate) fn session_delegates(
+    harness: Option<&str>,
+    session: &str,
+    session_links: &[String],
+) -> Option<SessionT3Delegates> {
+    let store = discover_store()?;
+    let store_env = store.environment_id();
+    let thread_id = session_links
+        .iter()
+        .rev()
+        .find_map(|link| parse_t3_session_link(link, store_env.as_deref()))
+        .or_else(|| match harness {
+            Some(h) => lookup_thread_for_native(&store, h, session),
+            None => T3_DRIVER_HARNESSES
+                .iter()
+                .find_map(|h| lookup_thread_for_native(&store, h, session)),
+        })?;
+    let data = read_thread_data(&store, &thread_id)?;
+    let (summary, delegates) = data.advisory_for_session(&thread_id, harness, session)?;
+    let highlighted = select_highlighted_delegates(&delegates);
+    Some(SessionT3Delegates {
+        summary,
+        highlighted,
+    })
+}
+
+fn delegate_highlight_rank(status: &str) -> Option<u8> {
+    if status.eq_ignore_ascii_case("running") {
+        Some(0)
+    } else if status.eq_ignore_ascii_case("failed")
+        || status.eq_ignore_ascii_case("interrupted")
+        || status.eq_ignore_ascii_case("error")
+    {
+        Some(1)
+    } else if status.eq_ignore_ascii_case("waiting") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn select_highlighted_delegates(delegates: &[ExchangeDelegate]) -> Vec<ActiveT3Delegate> {
+    let mut ranked: Vec<(u8, &ExchangeDelegate)> = delegates
+        .iter()
+        .filter_map(|d| Some((delegate_highlight_rank(&d.status)?, d)))
+        .collect();
+    ranked.sort_by(|(rank_a, a), (rank_b, b)| {
+        rank_a
+            .cmp(rank_b)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.subagent_id.cmp(&b.subagent_id))
+    });
+    ranked
+        .into_iter()
+        .take(MAX_SESSION_HIGHLIGHTED_DELEGATES)
+        .map(|(_, d)| ActiveT3Delegate::from_exchange(d, "session_delegate"))
+        .collect()
+}
+
+/// Read advisory running T3 delegates for one open change (`arc status` / `arc show`).
+///
+/// Returns `None` whenever no T3 store exists, no T3 thread resolves, or zero
+/// delegates are currently `running`. Never called from `arc resume --startup`.
+pub(crate) fn change_delegates(state: &ChangeState) -> Option<ChangeT3Advisory> {
+    if state.is_closed() {
+        return None;
+    }
+    let store = discover_store()?;
+    let store_env = store.environment_id();
+    let owner = state.claim.as_ref().map(|c| &c.owner);
+    let thread_id = resolve_rescue_thread(&store, state, owner, store_env.as_deref())?;
+    let td = read_delegates_only(&store, &thread_id)?;
+    let running: Vec<&ExchangeDelegate> = td
+        .delegates
+        .iter()
+        .filter(|d| d.status.eq_ignore_ascii_case("running"))
+        .collect();
+    if running.is_empty() {
+        return None;
+    }
+    let mut matched = Vec::new();
+    let mut thread_running = Vec::new();
+    for delegate in &running {
+        if let Some(kind) = match_delegate_to_change(delegate, state, &[]) {
+            matched.push(ActiveT3Delegate::from_exchange(delegate, kind));
+        } else if thread_running.len() < MAX_THREAD_RUNNING_DISPLAY {
+            thread_running.push(ActiveT3Delegate::from_exchange(delegate, "thread_active"));
+        }
+    }
+    Some(ChangeT3Advisory {
+        basis: EXCHANGE_BASIS,
+        authoritative: false,
+        thread_id,
+        running_count: running.len(),
+        matched,
+        thread_running,
+        drill_down_command: td.summary.drill_down_command,
+    })
+}
+
+/// Project advisory running T3 delegates onto open changes and originating threads
+/// in `arc coordinate`.
+pub(crate) fn coordinate_delegates(
+    subjects: &[CoordinateChangeSubject<'_>],
+    extra_sessions: &[(String, String)],
+) -> CoordinateT3Projection {
+    if subjects.is_empty() && extra_sessions.is_empty() {
+        return CoordinateT3Projection::default();
+    }
+    let Some(store) = discover_store() else {
+        return CoordinateT3Projection::default();
+    };
+    let store_env = store.environment_id();
+
+    let mut thread_ids = BTreeSet::new();
+    let mut native_pairs = BTreeSet::new();
+    for subject in subjects {
+        let (tids, pairs) = collect_change_thread_hints(subject.state, store_env.as_deref());
+        thread_ids.extend(tids);
+        native_pairs.extend(pairs);
+    }
+    for (h, s) in extra_sessions {
+        if has_t3_driver(h) && !s.trim().is_empty() {
+            native_pairs.insert((h.clone(), s.clone()));
+        }
+    }
+
+    if !native_pairs.is_empty() {
+        let resolved_threads: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = native_pairs
+                .into_iter()
+                .map(|(h, s)| {
+                    let store = &store;
+                    scope.spawn(move || lookup_thread_for_native(store, &h, &s))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok().flatten())
+                .collect()
+        });
+        thread_ids.extend(resolved_threads);
+    }
+
+    if thread_ids.is_empty() {
+        return CoordinateT3Projection::default();
+    }
+
+    let thread_results: Vec<(String, t3_exchange::ThreadDelegates)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = thread_ids
+            .into_iter()
+            .map(|tid| {
+                let store = &store;
+                scope.spawn(move || {
+                    let td = read_delegates_only(store, &tid);
+                    (tid, td)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .filter_map(|(tid, td)| Some((tid, td?)))
+            .collect()
+    });
+
+    let mut projection = CoordinateT3Projection::default();
+    for (thread_id, td) in thread_results {
+        let running: Vec<&ExchangeDelegate> = td
+            .delegates
+            .iter()
+            .filter(|d| d.status.eq_ignore_ascii_case("running"))
+            .collect();
+        if running.is_empty() {
+            continue;
+        }
+        let mut unmatched = Vec::new();
+        for delegate in &running {
+            let mut matched_any = false;
+            for subject in subjects {
+                if let Some(kind) =
+                    match_delegate_to_change(delegate, subject.state, &subject.series_item_ids)
+                {
+                    let key = (
+                        subject.repository_id.to_owned(),
+                        subject.change_id.to_owned(),
+                    );
+                    let entry = projection.by_change.entry(key).or_default();
+                    if !entry.iter().any(|d| d.subagent_id == delegate.subagent_id) {
+                        entry.push(ActiveT3Delegate::from_exchange(delegate, kind));
+                    }
+                    matched_any = true;
+                }
+            }
+            if !matched_any && unmatched.len() < MAX_THREAD_RUNNING_DISPLAY {
+                unmatched.push(ActiveT3Delegate::from_exchange(delegate, "thread_active"));
+            }
+        }
+        projection.threads.push(ThreadActiveT3Delegates {
+            basis: EXCHANGE_BASIS,
+            authoritative: false,
+            thread_id,
+            running_count: running.len(),
+            unmatched,
+            drill_down_command: td.summary.drill_down_command,
+        });
+    }
+    projection
+}
+
 /// Read bounded advisory T3 delegate summaries for `arc catchup`'s shown recent
 /// sessions, keyed by `(harness, session)`.
 ///
 /// Never runs when `sessions` is empty (including `--sessions 0`) or when no
 /// T3 store exists. Bounded to `MAX_CATCHUP_T3_SESSIONS` sessions and
-/// deduplicated by thread id; errors and empty summaries are omitted cleanly.
+/// deduplicated by thread id. When provider-session mapping and
+/// `parent_provider_thread_id` attribution are available, counts are scoped per
+/// session (omitting sessions that dispatched 0 delegates); otherwise falls
+/// back cleanly to thread-level totals.
 pub(crate) fn catchup_delegates(
     sessions: &[RecentSession],
     states: &BTreeMap<String, ChangeState>,
@@ -408,28 +1133,34 @@ pub(crate) fn catchup_delegates(
         return BTreeMap::new();
     }
 
-    let summaries: BTreeMap<String, T3DelegateAdvisory> = std::thread::scope(|scope| {
+    let thread_data: BTreeMap<String, ThreadDelegateData> = std::thread::scope(|scope| {
         let handles: Vec<_> = unique_threads
             .into_iter()
             .map(|thread_id| {
                 let store = &store;
                 scope.spawn(move || {
-                    let advisory = summarize_thread(store, &thread_id);
-                    (thread_id, advisory)
+                    let data = read_thread_data(store, &thread_id);
+                    (thread_id, data)
                 })
             })
             .collect();
         handles
             .into_iter()
             .filter_map(|handle| handle.join().ok())
-            .filter_map(|(thread_id, advisory)| Some((thread_id, advisory?)))
+            .filter_map(|(thread_id, data)| Some((thread_id, data?)))
             .collect()
     });
 
     let mut by_session = BTreeMap::new();
     for (key, thread_id) in resolved {
-        if let Some(advisory) = thread_id.and_then(|id| summaries.get(&id)) {
-            by_session.insert(key, advisory.clone());
+        let Some(thread_id) = thread_id else {
+            continue;
+        };
+        let Some(data) = thread_data.get(&thread_id) else {
+            continue;
+        };
+        if let Some((advisory, _)) = data.advisory_for_session(&thread_id, Some(&key.0), &key.1) {
+            by_session.insert(key, advisory);
         }
     }
     by_session
@@ -438,6 +1169,34 @@ pub(crate) fn catchup_delegates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_delegate(
+        id: &str,
+        status: &str,
+        origin: &str,
+        parent_pt: Option<&str>,
+        child_title: Option<&str>,
+    ) -> ExchangeDelegate {
+        ExchangeDelegate {
+            subagent_id: id.to_string(),
+            child_thread_id: Some(format!("child-{id}")),
+            origin: origin.to_string(),
+            native_lineage: origin == "provider_native",
+            driver: Some("antigravity".to_string()),
+            provider_instance_id: Some("inst-1".to_string()),
+            status: status.to_string(),
+            started_at: Some("2026-12-13T00:01:00Z".to_string()),
+            completed_at: None,
+            updated_at: "2026-12-13T00:02:00Z".to_string(),
+            completion_delivery_state: Some("pending".to_string()),
+            parent_provider_thread_id: parent_pt.map(str::to_owned),
+            child_provider_thread_id: None,
+            child_link: Some(format!("t3-thread://v2/env-1/child-{id}")),
+            child_title: child_title.map(str::to_owned),
+            child_deleted: None,
+            child_native_sessions: Vec::new(),
+        }
+    }
 
     #[test]
     fn session_link_parser_accepts_t3_links_and_rejects_non_t3_urls() {
@@ -533,6 +1292,7 @@ mod tests {
         .unwrap();
         assert!(!advisory.authoritative);
         assert_eq!(advisory.basis, "t3-projection");
+        assert_eq!(advisory.scope, None);
         assert_eq!(
             advisory.catchup_line(),
             "t3 delegates (advisory, t3-projection): 3 total (completed: 2, running: 1) — tapes exchange --delegates t3-thread://v2/env-1/t3-lead-1"
@@ -550,5 +1310,113 @@ mod tests {
                 .any(|line| line
                     .contains("tapes exchange --delegates t3-thread://v2/env-1/t3-lead-1"))
         );
+    }
+
+    #[test]
+    fn session_scoped_advisory_separates_sessions_and_omits_zero_delegate_session() {
+        let mut by_status = BTreeMap::new();
+        by_status.insert("completed".to_string(), 2);
+        by_status.insert("running".to_string(), 1);
+        let data = ThreadDelegateData::Full {
+            summary: DelegateSummary {
+                total: 3,
+                by_status,
+                app_owned: 3,
+                provider_native: 0,
+                other_origin: 0,
+                drill_down_command: "tapes exchange --delegates t3-thread://v2/env-1/t3-shared"
+                    .to_string(),
+            },
+            native_sessions: vec![
+                ExchangeNativeSession {
+                    provider_thread_id: "pt-opus".to_string(),
+                    driver: Some("claudeAgent".to_string()),
+                    harness: Some("claude".to_string()),
+                    native_id: Some("opus-sess".to_string()),
+                    last_run_ordinal: Some(1),
+                    active: false,
+                },
+                ExchangeNativeSession {
+                    provider_thread_id: "pt-agy".to_string(),
+                    driver: Some("antigravity".to_string()),
+                    harness: Some("antigravity".to_string()),
+                    native_id: Some("agy-sess".to_string()),
+                    last_run_ordinal: Some(2),
+                    active: true,
+                },
+            ],
+            delegates: vec![
+                sample_delegate("d1", "running", "app_owned", Some("pt-opus"), Some("s1")),
+                sample_delegate("d2", "completed", "app_owned", Some("pt-old"), None),
+                sample_delegate("d3", "completed", "app_owned", Some("pt-old"), None),
+            ],
+        };
+
+        let (opus_adv, opus_rows) = data
+            .advisory_for_session("t3-shared", Some("claude"), "opus-sess")
+            .expect("opus dispatched 1 delegate");
+        assert_eq!(opus_adv.scope, Some("session"));
+        assert_eq!(opus_adv.total, 1);
+        assert_eq!(opus_adv.thread_total, Some(3));
+        assert_eq!(opus_rows.len(), 1);
+        assert_eq!(
+            opus_adv.catchup_line(),
+            "t3 delegates (advisory, t3-projection, session): 1 total (running: 1) [thread: 3 total] — tapes exchange --delegates t3-thread://v2/env-1/t3-shared"
+        );
+
+        assert!(
+            data.advisory_for_session("t3-shared", Some("antigravity"), "agy-sess")
+                .is_none(),
+            "incoming session with 0 dispatched delegates must omit advisory"
+        );
+    }
+
+    #[test]
+    fn legacy_null_parent_provider_thread_falls_back_to_thread_scope() {
+        let mut by_status = BTreeMap::new();
+        by_status.insert("completed".to_string(), 1);
+        let data = ThreadDelegateData::Full {
+            summary: DelegateSummary {
+                total: 1,
+                by_status,
+                app_owned: 1,
+                provider_native: 0,
+                other_origin: 0,
+                drill_down_command: "tapes exchange --delegates t3-thread://v2/env-1/t3-legacy"
+                    .to_string(),
+            },
+            native_sessions: vec![ExchangeNativeSession {
+                provider_thread_id: "pt-1".to_string(),
+                driver: Some("codex".to_string()),
+                harness: Some("codex".to_string()),
+                native_id: Some("sess-1".to_string()),
+                last_run_ordinal: Some(1),
+                active: true,
+            }],
+            delegates: vec![sample_delegate("d1", "completed", "app_owned", None, None)],
+        };
+        let (adv, _) = data
+            .advisory_for_session("t3-legacy", Some("codex"), "sess-1")
+            .expect("legacy null parent_provider_thread_id falls back to thread scope");
+        assert_eq!(adv.scope, None);
+        assert_eq!(adv.total, 1);
+        assert_eq!(adv.thread_total, None);
+    }
+
+    #[test]
+    fn token_matching_is_case_insensitive_and_respects_boundaries() {
+        assert!(contains_token_ci(
+            "Implement ext-report-s1 reporting fix",
+            "ext-report-s1"
+        ));
+        assert!(contains_token_ci("Slice S1: reporting fix", "s1"));
+        assert!(!contains_token_ci("Slice S10: reporting fix", "s1"));
+        assert!(!contains_token_ci(
+            "Implement ext-report-s12",
+            "ext-report-s1"
+        ));
+        assert_eq!(trailing_slice_token("ext-report-s1"), Some("s1"));
+        assert_eq!(trailing_slice_token("ext-report-s12"), Some("s12"));
+        assert_eq!(trailing_slice_token("plain-slug"), None);
     }
 }

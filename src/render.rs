@@ -611,6 +611,16 @@ pub fn markdown(
         let _ = writeln!(w, "- {line}");
     }
     let _ = writeln!(w, "- Next step: {}", next_step(report));
+    if let Some(t3) = &report.t3_delegates {
+        let _ = writeln!(
+            w,
+            "- Advisory ({}): {} running T3 delegate{} on thread `{}` (`authoritative: false`; see T3 Delegates below)",
+            t3.basis,
+            t3.running_count,
+            if t3.running_count == 1 { "" } else { "s" },
+            t3.thread_id
+        );
+    }
 
     if !report.blocker_status.blockers_ready.is_empty() {
         let _ = writeln!(w, "\n## Blocked by\n");
@@ -696,6 +706,31 @@ pub fn markdown(
         if let Some(reason) = &claim.displaced_reason {
             let _ = writeln!(w, "- displaced before its budget: {reason}");
         }
+    }
+
+    if let Some(t3) = &report.t3_delegates {
+        let _ = writeln!(w, "\n## T3 Delegates (advisory, {})\n", t3.basis);
+        let _ = writeln!(
+            w,
+            "- Non-authoritative host projection (`authoritative: false`; never alters readiness, `next_action`, or ownership)"
+        );
+        let _ = writeln!(
+            w,
+            "- Thread: `{}` ({} running)",
+            t3.thread_id, t3.running_count
+        );
+        for delegate in &t3.matched {
+            let _ = writeln!(
+                w,
+                "- Matched: {} [{}]",
+                delegate.compact_label(),
+                delegate.matched_by
+            );
+        }
+        for delegate in &t3.thread_running {
+            let _ = writeln!(w, "- Other running on thread: {}", delegate.compact_label());
+        }
+        let _ = writeln!(w, "- Inspect: `{}`", t3.drill_down_command);
     }
 
     if !state.contribution_roles.is_empty() || !state.role_corrections.is_empty() {

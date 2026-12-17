@@ -95,6 +95,8 @@ pub(crate) struct Coordination {
     pub(crate) series: Vec<Track>,
     pub(crate) changes: Vec<Change>,
     pub(crate) dispatches: Vec<Span>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) t3_delegates: Vec<crate::t3_advisory::ThreadActiveT3Delegates>,
     pub(crate) unknown: Vec<Gap>,
 }
 
@@ -214,6 +216,8 @@ pub(crate) struct Change {
     pub(crate) blocked_by: Vec<String>,
     pub(crate) lands_with: Vec<String>,
     pub(crate) cross_repo_lands_with: Vec<crate::landing::CrossRepoLandsWithPartner>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) t3_delegates: Vec<crate::t3_advisory::ActiveT3Delegate>,
 }
 
 #[derive(Serialize)]
@@ -337,6 +341,7 @@ struct Observation<'a> {
     home: &'a Registered,
     registry: &'a Registry,
     selected: BTreeMap<&'a Path, (&'a Registered, Selection)>,
+    open_change_states: Vec<(String, String, state::ChangeState)>,
     report: Coordination,
 }
 
@@ -635,7 +640,7 @@ impl<'a> Observation<'a> {
             }
         }
         let patchset = state.latest_patchset();
-        self.report.changes.push(Change {
+        let change_row = Change {
             repository_id: repository_id.to_string(),
             change_id: id.to_string(),
             patchset: patchset.map(|p| p.id.clone()),
@@ -647,18 +652,25 @@ impl<'a> Observation<'a> {
                     .map(|landing| landing.target_after.clone())
                     .or_else(|| closure.integrated_commit.clone())
             }),
-            branch: state.branch,
-            worktree: state.worktree,
-            base: state.base,
-            assigned_to: state.assigned_to,
-            closure: state.closure.map(|closure| closure.outcome),
+            branch: state.branch.clone(),
+            worktree: state.worktree.clone(),
+            base: state.base.clone(),
+            assigned_to: state.assigned_to.clone(),
+            closure: state.closure.as_ref().map(|closure| closure.outcome),
             claim: state
                 .claim
+                .clone()
                 .map(|claim| Claim::at(claim, self.report.observed_at)),
-            blocked_by: state.blocked_by,
-            lands_with: state.lands_with,
-            cross_repo_lands_with: state.cross_repo_lands_with,
-        });
+            blocked_by: state.blocked_by.clone(),
+            lands_with: state.lands_with.clone(),
+            cross_repo_lands_with: state.cross_repo_lands_with.clone(),
+            t3_delegates: Vec::new(),
+        };
+        if state.closure.is_none() {
+            self.open_change_states
+                .push((repository_id.to_string(), id.to_string(), state));
+        }
+        self.report.changes.push(change_row);
         Ok(())
     }
 
@@ -895,7 +907,72 @@ impl<'a> Observation<'a> {
                 self.gap(&project.slug, format!("ledger unreadable: {error:#}"));
             }
         }
+        self.attach_t3_advisory();
         Ok(self.report)
+    }
+
+    /// Attach non-authoritative running T3 host-projected delegates to open
+    /// changes and originating T3 threads (`basis: "t3-projection"`,
+    /// `authoritative: false`). Never alters readiness, liveness, or ownership.
+    fn attach_t3_advisory(&mut self) {
+        let mut item_ids_by_change: BTreeMap<(Option<String>, String), Vec<String>> =
+            BTreeMap::new();
+        for track in &self.report.series {
+            for item in &track.items {
+                if let Some(change_id) = &item.change {
+                    item_ids_by_change
+                        .entry((item.repository_id.clone(), change_id.clone()))
+                        .or_default()
+                        .push(item.id.clone());
+                }
+            }
+        }
+        let subjects: Vec<crate::t3_advisory::CoordinateChangeSubject<'_>> = self
+            .open_change_states
+            .iter()
+            .map(|(repo_id, change_id, state)| {
+                let mut item_ids = item_ids_by_change
+                    .get(&(Some(repo_id.clone()), change_id.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(unqualified) = item_ids_by_change.get(&(None, change_id.clone())) {
+                    item_ids.extend(unqualified.iter().cloned());
+                }
+                crate::t3_advisory::CoordinateChangeSubject {
+                    repository_id: repo_id.as_str(),
+                    change_id: change_id.as_str(),
+                    state,
+                    series_item_ids: item_ids,
+                }
+            })
+            .collect();
+        let mut extra_sessions = Vec::new();
+        for span in &self.report.dispatches {
+            if let (Some(h), Some(s)) = (
+                span.caller.harness.as_deref(),
+                span.caller.session.as_deref(),
+            ) {
+                extra_sessions.push((h.to_owned(), s.to_owned()));
+            }
+        }
+        for project in &self.report.projects {
+            for lane in &project.lanes {
+                extra_sessions.push((lane.owner.harness.clone(), lane.owner.session.clone()));
+            }
+        }
+        let mut projection = crate::t3_advisory::coordinate_delegates(&subjects, &extra_sessions);
+        for change in &mut self.report.changes {
+            if change.closure.is_some() {
+                continue;
+            }
+            if let Some(matched) = projection
+                .by_change
+                .remove(&(change.repository_id.clone(), change.change_id.clone()))
+            {
+                change.t3_delegates = matched;
+            }
+        }
+        self.report.t3_delegates = projection.threads;
     }
 }
 
@@ -945,6 +1022,7 @@ fn build_with(
         home,
         registry: &registry,
         selected: BTreeMap::new(),
+        open_change_states: Vec::new(),
         report: Coordination {
             schema: COORDINATION_SCHEMA,
             observed_at: now,
@@ -958,6 +1036,7 @@ fn build_with(
             series: Vec::new(),
             changes: Vec::new(),
             dispatches: Vec::new(),
+            t3_delegates: Vec::new(),
             unknown: Vec::new(),
         },
     };

@@ -1285,3 +1285,170 @@ fn series_coordinate_collapses_integrated_changes_by_default_and_keeps_json_full
     );
     assert_eq!(json["dispatches"].as_array().unwrap().len(), 2, "{json}");
 }
+
+/// Claim: `arc coordinate --series` surfaces non-authoritative running T3
+/// host-projected delegates matched by child title or child session (plus any
+/// unmatched running delegates on the originating T3 thread) without altering
+/// `liveness == "unknown"` or the `liveness unknown` banner.
+#[test]
+fn series_coordinate_projects_advisory_running_t3_delegates_without_altering_liveness() {
+    let repo = Repo::new();
+    let env_id = "44444444-2222-4333-8444-555555555555";
+    let lead_thread = "t3-series-lead";
+    let lead_session = "11111111-2222-4333-8444-000000000010";
+    let child_s2_session = "019f0000-0000-7000-8000-000000000052";
+    let lead_link = format!("t3-thread://v2/{env_id}/{lead_thread}");
+
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "reporting",
+        "--title",
+        "Extension Reporting Fixes",
+        "--item",
+        "Slice 1",
+        "--item",
+        "Slice 2",
+        "--item",
+        "Slice 3",
+    ]));
+
+    let open_slice = |slug: &str, item: &str| -> String {
+        let out = stdout(
+            repo.arc(&repo.root)
+                .env("ARC_HARNESS", "claude")
+                .env("ARC_SESSION", lead_session)
+                .env("ARC_SESSION_LINK", &lead_link)
+                .args(["begin", slug, "--item", &format!("reporting:{item}")]),
+        );
+        opened_change_id(&out)
+    };
+    let c1 = open_slice("ext-report-s1", "i1");
+    let c2 = open_slice("ext-report-s2", "i2");
+    let c3 = open_slice("ext-report-s3", "i3");
+
+    // Child delegate claims c2 under its own native session.
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "worker-s2")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", child_s2_session)
+        .args(["claim", &c2])
+        .assert()
+        .success();
+
+    // Seed T3 SQLite DB with child threads (titles + child provider thread for s2) and subagents.
+    let userdata = repo.home.join(".t3/userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::write(userdata.join("environment-id"), format!("{env_id}\n")).unwrap();
+    let db = userdata.join("statev2.sqlite");
+    let sql = format!(
+        "CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            default_provider TEXT,
+            active_provider_thread_id TEXT,
+            deleted_at TEXT,
+            updated_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_provider_threads (
+            provider_thread_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            last_run_ordinal INTEGER,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            run_id TEXT,
+            provider_thread_id TEXT,
+            child_thread_id TEXT,
+            origin TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL,
+            driver TEXT,
+            provider_instance_id TEXT,
+            completion_delivery_state TEXT
+         );
+         INSERT INTO orchestration_v2_projection_threads VALUES
+            ('{lead_thread}', 'Lead Thread', 'claudeAgent', 'pt-lead', NULL, '2026-12-13T00:00:00Z', '{{}}'),
+            ('child-s1', 'Implement ext-report-s1 reporting fix', 'antigravity', 'pt-c1', NULL, '2026-12-13T00:01:00Z', '{{}}'),
+            ('child-s2', 'Generic worker title', 'codex', 'pt-c2', NULL, '2026-12-13T00:01:00Z', '{{}}'),
+            ('child-unmatched', 'Investigate unrelated metrics', 'antigravity', 'pt-cu', NULL, '2026-12-13T00:01:00Z', '{{}}'),
+            ('child-done', 'Completed ext-report-s3 run', 'antigravity', 'pt-cd', NULL, '2026-12-13T00:01:00Z', '{{}}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('pt-lead', '{lead_thread}', 1, '{{\"nativeThreadRef\":{{\"driver\":\"claudeAgent\",\"nativeId\":\"{lead_session}\"}}}}'),
+            ('pt-c2', 'child-s2', 1, '{{\"nativeThreadRef\":{{\"driver\":\"codex\",\"nativeId\":\"{child_s2_session}\"}}}}');
+         INSERT INTO orchestration_v2_projection_subagents VALUES
+            ('sub-s1', '{lead_thread}', 'r1', 'pt-lead', 'child-s1', 'app_owned', 'running', '2026-12-13T00:01:00Z', NULL, '2026-12-13T00:02:00Z', 'antigravity', 'inst-1', 'pending'),
+            ('sub-s2', '{lead_thread}', 'r1', 'pt-lead', 'child-s2', 'app_owned', 'running', '2026-12-13T00:01:00Z', NULL, '2026-12-13T00:02:00Z', 'codex', 'inst-2', 'pending'),
+            ('sub-unmatched', '{lead_thread}', 'r1', 'pt-lead', 'child-unmatched', 'app_owned', 'running', '2026-12-13T00:01:00Z', NULL, '2026-12-13T00:02:00Z', 'antigravity', 'inst-1', 'pending'),
+            ('sub-done', '{lead_thread}', 'r1', 'pt-lead', 'child-done', 'app_owned', 'completed', '2026-12-13T00:01:00Z', '2026-12-13T00:03:00Z', '2026-12-13T00:03:00Z', 'antigravity', 'inst-1', 'delivered');"
+    );
+    let status = Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap();
+    assert!(status.success());
+
+    let doc = report(&repo, "--series", "reporting");
+    let changes = doc["changes"].as_array().unwrap();
+    let find_change = |id: &str| changes.iter().find(|c| c["change_id"] == id).unwrap();
+
+    let ch1 = find_change(&c1);
+    assert_eq!(ch1["t3_delegates"].as_array().unwrap().len(), 1, "{ch1}");
+    assert_eq!(ch1["t3_delegates"][0]["subagent_id"], "sub-s1", "{ch1}");
+    assert_eq!(ch1["t3_delegates"][0]["matched_by"], "title_match", "{ch1}");
+
+    let ch2 = find_change(&c2);
+    assert_eq!(ch2["t3_delegates"].as_array().unwrap().len(), 1, "{ch2}");
+    assert_eq!(ch2["t3_delegates"][0]["subagent_id"], "sub-s2", "{ch2}");
+    assert_eq!(
+        ch2["t3_delegates"][0]["matched_by"], "child_session",
+        "{ch2}"
+    );
+
+    let ch3 = find_change(&c3);
+    assert!(
+        ch3.get("t3_delegates").is_none(),
+        "completed delegate must not project as running: {ch3}"
+    );
+
+    let threads = doc["t3_delegates"].as_array().unwrap();
+    assert_eq!(threads.len(), 1, "{doc}");
+    assert_eq!(threads[0]["basis"], "t3-projection");
+    assert_eq!(threads[0]["authoritative"], false);
+    assert_eq!(threads[0]["thread_id"], lead_thread);
+    assert_eq!(threads[0]["running_count"], 3);
+    let unmatched = threads[0]["unmatched"].as_array().unwrap();
+    assert_eq!(unmatched.len(), 1, "{threads:?}");
+    assert_eq!(unmatched[0]["subagent_id"], "sub-unmatched");
+    assert_eq!(
+        threads[0]["drill_down_command"],
+        format!("tapes exchange --delegates {lead_link}")
+    );
+
+    let text = stdout(
+        repo.arc(&repo.root)
+            .args(["coordinate", "--series", "reporting"]),
+    );
+    assert!(text.contains("liveness unknown"), "{text}");
+    assert!(
+        text.contains("t3 delegate (advisory, t3-projection): running antigravity \"Implement ext-report-s1 reporting fix\""),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "t3 delegate (advisory, t3-projection): running codex \"Generic worker title\""
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("t3 delegates (advisory, t3-projection): 3 running on thread t3-series-lead"),
+        "{text}"
+    );
+    assert!(text.contains("Investigate unrelated metrics"), "{text}");
+    assert!(
+        text.contains(&format!("tapes exchange --delegates {lead_link}")),
+        "{text}"
+    );
+}

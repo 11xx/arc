@@ -1065,3 +1065,576 @@ fn env_and_writes_never_use_t3_delegates_as_attribution_or_stop_evidence() {
         String::from_utf8_lossy(&note_out.stderr)
     );
 }
+
+/// Claim: When multiple native sessions share a single T3 thread with full
+/// projection tables, `arc catchup` scopes delegate counts to each session's
+/// `parent_provider_thread_id` and omits the advisory for sessions on the same
+/// thread that dispatched zero delegates.
+#[test]
+fn catchup_scopes_t3_delegates_per_session_on_shared_t3_thread() {
+    let repo = Repo::new();
+    let env_id = "55555555-2222-4333-8444-555555555555";
+    let thread_id = "t3-shared-lead";
+    let opus_session = "11111111-2222-3333-4444-000000000077";
+    let codex_session = "019f0000-0000-7000-8000-000000000088";
+
+    // Write native recordings for both sessions in this project so `arc catchup` shows both.
+    let claude_dir = repo.home.join(".claude/projects/-fixture");
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::write(
+        claude_dir.join(format!("{opus_session}.jsonl")),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": opus_session,
+                "cwd": repo.root,
+                "timestamp": "2026-12-13T00:05:00Z",
+                "message": { "role": "user", "content": "lead work" }
+            })
+        ),
+    )
+    .unwrap();
+    let codex_dir = repo.home.join(".codex/sessions/2026/12/13");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::write(
+        codex_dir.join(format!("rollout-2026-12-13T00-06-00-{codex_session}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "timestamp": "2026-12-13T00:06:00Z",
+                "type": "session_meta",
+                "payload": { "id": codex_session, "cwd": repo.root }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-13T00:06:01Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "incoming lead" }]
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    // Full T3 projection schema (including turn_items & runs) with two provider sessions on one thread.
+    let userdata = repo.home.join(".t3/userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::write(userdata.join("environment-id"), format!("{env_id}\n")).unwrap();
+    let db = userdata.join("statev2.sqlite");
+    let sql = format!(
+        "CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            default_provider TEXT,
+            active_provider_thread_id TEXT,
+            deleted_at TEXT,
+            updated_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_provider_threads (
+            provider_thread_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            last_run_ordinal INTEGER,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_messages (
+            message_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_turn_items (
+            turn_item_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            provider_thread_id TEXT,
+            provider_turn_id TEXT,
+            ordinal INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_runs (
+            run_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            provider_thread_id TEXT
+         );
+         CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            run_id TEXT,
+            provider_thread_id TEXT,
+            child_thread_id TEXT,
+            origin TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL,
+            driver TEXT,
+            provider_instance_id TEXT,
+            completion_delivery_state TEXT
+         );
+         INSERT INTO orchestration_v2_projection_threads VALUES
+            ('{thread_id}', 'Shared Lead Thread', 'codex', 'pt-codex', NULL, '2026-12-13T00:06:00Z', '{{}}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('pt-old', '{thread_id}', 1, '{{\"nativeThreadRef\":{{\"driver\":\"claudeAgent\",\"nativeId\":\"old-sess\"}}}}'),
+            ('pt-opus', '{thread_id}', 2, '{{\"nativeThreadRef\":{{\"driver\":\"claudeAgent\",\"nativeId\":\"{opus_session}\"}}}}'),
+            ('pt-codex', '{thread_id}', 3, '{{\"nativeThreadRef\":{{\"driver\":\"codex\",\"nativeId\":\"{codex_session}\"}}}}');
+         INSERT INTO orchestration_v2_projection_messages VALUES
+            ('m1', '{thread_id}', 'user', '2026-12-13T00:00:00Z', '{{\"text\":\"CANARY-T3-MSG\"}}');
+         INSERT INTO orchestration_v2_projection_runs VALUES
+            ('run-old', '{thread_id}', 'pt-old'),
+            ('run-opus', '{thread_id}', 'pt-opus');
+         INSERT INTO orchestration_v2_projection_subagents VALUES
+            ('sub-old-1', '{thread_id}', 'run-old', 'pt-old', NULL, 'app_owned', 'completed', '2026-12-13T00:01:00Z', '2026-12-13T00:02:00Z', '2026-12-13T00:02:00Z', 'codex', 'inst-1', 'delivered'),
+            ('sub-old-2', '{thread_id}', 'run-old', 'pt-old', NULL, 'app_owned', 'completed', '2026-12-13T00:01:00Z', '2026-12-13T00:02:00Z', '2026-12-13T00:02:00Z', 'codex', 'inst-1', 'delivered'),
+            ('sub-old-3', '{thread_id}', 'run-old', 'pt-old', NULL, 'app_owned', 'completed', '2026-12-13T00:01:00Z', '2026-12-13T00:02:00Z', '2026-12-13T00:02:00Z', 'codex', 'inst-1', 'delivered'),
+            ('sub-opus-1', '{thread_id}', 'run-opus', 'pt-opus', NULL, 'app_owned', 'running', '2026-12-13T00:05:00Z', NULL, '2026-12-13T00:05:30Z', 'antigravity', 'inst-1', 'pending'),
+            ('sub-opus-2', '{thread_id}', 'run-opus', 'pt-opus', NULL, 'app_owned', 'running', '2026-12-13T00:05:00Z', NULL, '2026-12-13T00:05:30Z', 'antigravity', 'inst-1', 'pending');"
+    );
+    let status = Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap();
+    assert!(status.success());
+
+    let json_out = stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("CODEX_HOME", repo.home.join(".codex"))
+            .args(["catchup", "--json"]),
+    );
+    assert!(!json_out.contains("CANARY-T3-MSG"), "{json_out}");
+    let val: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    let sessions = val["recent_sessions"].as_array().unwrap();
+
+    let opus_row = sessions
+        .iter()
+        .find(|r| r["harness"] == "claude" && r["session"] == opus_session)
+        .unwrap_or_else(|| panic!("missing opus session in {val}"));
+    let opus_adv = &opus_row["t3_delegates"];
+    assert_eq!(opus_adv["scope"], "session", "{opus_row}");
+    assert_eq!(opus_adv["total"], 2, "{opus_row}");
+    assert_eq!(opus_adv["thread_total"], 5, "{opus_row}");
+    assert_eq!(opus_adv["by_status"]["running"], 2, "{opus_row}");
+
+    let codex_row = sessions
+        .iter()
+        .find(|r| r["harness"] == "codex" && r["session"] == codex_session)
+        .unwrap_or_else(|| panic!("missing codex session in {val}"));
+    assert!(
+        codex_row.get("t3_delegates").is_none(),
+        "incoming session with 0 delegates must not inherit thread-wide counts: {codex_row}"
+    );
+
+    let text_out = stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("CODEX_HOME", repo.home.join(".codex"))
+            .arg("catchup"),
+    );
+    assert!(
+        text_out.contains(
+            "t3 delegates (advisory, t3-projection, session): 2 total (running: 2) [thread: 5 total]"
+        ),
+        "{text_out}"
+    );
+    assert!(!text_out.contains("CANARY-T3-MSG"), "{text_out}");
+}
+
+/// Claim: `arc status` and `arc show` surface non-authoritative running T3
+/// delegates for open changes without altering `next_action`, ownership, or
+/// `arc resume --startup`'s zero-T3-read boundary.
+#[test]
+fn status_and_show_surface_advisory_running_t3_delegates_without_affecting_next_action() {
+    let repo = Repo::new();
+    let env_id = "66666666-2222-4333-8444-555555555555";
+    let thread_id = "t3-status-lead";
+    let lead_session = "11111111-2222-4333-8444-000000000066";
+    let link = format!("t3-thread://v2/{env_id}/{thread_id}");
+
+    let out = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", lead_session)
+            .env("ARC_SESSION_LINK", &link)
+            .args(["begin", "ext-report-s1"]),
+    );
+    let change_id = opened_change_id(&out);
+    let wt = repo.home.join(".worktrees/repo-ext-report-s1");
+
+    let userdata = repo.home.join(".t3/userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::write(userdata.join("environment-id"), format!("{env_id}\n")).unwrap();
+    let db = userdata.join("statev2.sqlite");
+    let sql = format!(
+        "CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            default_provider TEXT,
+            active_provider_thread_id TEXT,
+            deleted_at TEXT,
+            updated_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_provider_threads (
+            provider_thread_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            last_run_ordinal INTEGER,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            run_id TEXT,
+            provider_thread_id TEXT,
+            child_thread_id TEXT,
+            origin TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL,
+            driver TEXT,
+            provider_instance_id TEXT,
+            completion_delivery_state TEXT
+         );
+         INSERT INTO orchestration_v2_projection_threads VALUES
+            ('{thread_id}', 'Lead', 'claudeAgent', 'pt-lead', NULL, '2026-12-13T00:00:00Z', '{{}}'),
+            ('child-s1', 'Implement ext-report-s1 fix', 'antigravity', 'pt-c1', NULL, '2026-12-13T00:01:00Z', '{{}}'),
+            ('child-s2', 'Implement ext-report-s2 fix', 'antigravity', 'pt-c2', NULL, '2026-12-13T00:01:00Z', '{{}}'),
+            ('child-done', 'Finished ext-report-s1 check', 'antigravity', 'pt-c3', NULL, '2026-12-13T00:01:00Z', '{{}}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('pt-lead', '{thread_id}', 1, '{{\"nativeThreadRef\":{{\"driver\":\"claudeAgent\",\"nativeId\":\"{lead_session}\"}}}}');
+         INSERT INTO orchestration_v2_projection_subagents VALUES
+            ('sub-1', '{thread_id}', 'r1', 'pt-lead', 'child-s1', 'app_owned', 'running', '2026-12-13T00:01:00Z', NULL, '2026-12-13T00:02:00Z', 'antigravity', 'inst-1', 'pending'),
+            ('sub-2', '{thread_id}', 'r1', 'pt-lead', 'child-s2', 'app_owned', 'running', '2026-12-13T00:01:00Z', NULL, '2026-12-13T00:02:00Z', 'antigravity', 'inst-1', 'pending'),
+            ('sub-3', '{thread_id}', 'r1', 'pt-lead', 'child-done', 'app_owned', 'completed', '2026-12-13T00:00:30Z', '2026-12-13T00:01:00Z', '2026-12-13T00:01:00Z', 'antigravity', 'inst-1', 'delivered');"
+    );
+    let status_cmd = Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap();
+    assert!(status_cmd.success());
+
+    let status_json: serde_json::Value =
+        serde_json::from_str(&stdout(repo.arc(&repo.root).args(["status", &change_id]))).unwrap();
+    assert_eq!(status_json["schema"], "arc-status/27");
+    assert_eq!(status_json["next_action"], "snapshot");
+    assert!(status_json["assigned_to"].is_null());
+    assert!(status_json["claim"].is_null());
+    let t3 = &status_json["t3_delegates"];
+    assert_eq!(t3["basis"], "t3-projection", "{status_json}");
+    assert_eq!(t3["authoritative"], false, "{status_json}");
+    assert_eq!(t3["thread_id"], thread_id, "{status_json}");
+    assert_eq!(t3["running_count"], 2, "{status_json}");
+    assert_eq!(t3["matched"].as_array().unwrap().len(), 1, "{t3}");
+    assert_eq!(t3["matched"][0]["subagent_id"], "sub-1", "{t3}");
+    assert_eq!(t3["matched"][0]["matched_by"], "title_match", "{t3}");
+    assert_eq!(t3["thread_running"].as_array().unwrap().len(), 1, "{t3}");
+    assert_eq!(t3["thread_running"][0]["subagent_id"], "sub-2", "{t3}");
+    assert_eq!(
+        t3["drill_down_command"],
+        format!("tapes exchange --delegates {link}")
+    );
+
+    let show_md = stdout(repo.arc(&repo.root).args(["show", &change_id]));
+    assert!(
+        show_md.contains("Advisory (t3-projection): 2 running T3 delegates"),
+        "{show_md}"
+    );
+    assert!(
+        show_md.contains("## T3 Delegates (advisory, t3-projection)"),
+        "{show_md}"
+    );
+    assert!(show_md.contains("Implement ext-report-s1 fix"), "{show_md}");
+    assert!(show_md.contains("Implement ext-report-s2 fix"), "{show_md}");
+    assert!(
+        show_md.contains(&format!("tapes exchange --delegates {link}")),
+        "{show_md}"
+    );
+
+    let show_json: serde_json::Value = serde_json::from_str(&stdout(
+        repo.arc(&repo.root).args(["show", &change_id, "--json"]),
+    ))
+    .unwrap();
+    assert_eq!(show_json["t3_delegates"]["running_count"], 2, "{show_json}");
+
+    // `arc resume --startup` MUST still make zero T3 reads and emit no `t3_delegates`.
+    let startup_out = repo
+        .arc(&wt)
+        .env("ARC_TRACE", "1")
+        .args(["resume", "--startup", "--json"])
+        .output()
+        .unwrap();
+    assert!(startup_out.status.success(), "{startup_out:?}");
+    let startup_stdout = String::from_utf8_lossy(&startup_out.stdout);
+    let startup_stderr = String::from_utf8_lossy(&startup_out.stderr);
+    assert!(!startup_stdout.contains("t3_delegates"), "{startup_stdout}");
+    assert!(
+        !startup_stderr.contains("t3_advisory_reads"),
+        "{startup_stderr}"
+    );
+}
+
+/// Claim: Session-level `arc rescue --session` and bare `arc rescue` fallback
+/// surface session identity, recent journal artifacts, open workbenches (with
+/// recent files on disk), artifact claims, active lanes, advisory T3 delegates
+/// (running and failed first), and optional `--transcript`, while refusing
+/// `--take` cleanly and keeping missing explicit change errors intact.
+#[test]
+fn session_rescue_surfaces_planning_context_and_refuses_take() {
+    let repo = Repo::new();
+    let env_id = "77777777-2222-4333-8444-555555555555";
+    let thread_id = "t3-planning-lead";
+    let lead_session = "opus-planning-session-1";
+    let link = format!("t3-thread://v2/{env_id}/{thread_id}");
+
+    // Write a plan and a discussion under the interrupted lead session.
+    let plan_out = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", lead_session)
+            .env("ARC_SESSION_LINK", &link)
+            .args(["journal", "plan", "onboard-fixes", "--body-file", "-"])
+            .write_stdin("# Onboard Fixes Plan\n\nFix onboarding friction.\n"),
+    );
+    let plan_file = Path::new(plan_out.lines().last().unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", lead_session)
+            .args([
+                "journal",
+                "note",
+                "rescue-design",
+                "--kind",
+                "discussion",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Rescue Design\n\nSession-level rescue.\n"),
+    );
+
+    // Open a workbench under the lead session and drop a scratch file into it.
+    let wb_out = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", lead_session)
+            .args([
+                "journal",
+                "workbench",
+                "planning-scratch",
+                "--purpose",
+                "Prototype rescue design",
+            ]),
+    );
+    let wb_path = wb_out.lines().last().unwrap().trim().to_string();
+    fs::write(Path::new(&wb_path).join("notes.md"), "in-flight notes\n").unwrap();
+
+    // Claim the plan artifact and open a lane under the lead session.
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", lead_session)
+        .args(["claim", &plan_file])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", lead_session)
+        .args(["journal", "lane", "open", "onboard-planning"])
+        .assert()
+        .success();
+
+    // Write a native Claude recording for `--transcript`.
+    let claude_dir = repo.home.join(".claude/projects/-fixture");
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::write(
+        claude_dir.join(format!("{lead_session}.jsonl")),
+        concat!(
+            "{\"type\":\"user\",\"timestamp\":\"2026-12-13T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"draft the rescue plan\"}}\n",
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-13T00:00:05Z\",\"message\":{\"role\":\"assistant\",\"content\":\"started workbench and dispatched slices\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    // Seed T3 SQLite DB with running, failed, and completed delegates.
+    let userdata = repo.home.join(".t3/userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::write(userdata.join("environment-id"), format!("{env_id}\n")).unwrap();
+    let db = userdata.join("statev2.sqlite");
+    let sql = format!(
+        "CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            default_provider TEXT,
+            active_provider_thread_id TEXT,
+            deleted_at TEXT,
+            updated_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_provider_threads (
+            provider_thread_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            last_run_ordinal INTEGER,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            run_id TEXT,
+            provider_thread_id TEXT,
+            child_thread_id TEXT,
+            origin TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL,
+            driver TEXT,
+            provider_instance_id TEXT,
+            completion_delivery_state TEXT
+         );
+         INSERT INTO orchestration_v2_projection_threads VALUES
+            ('{thread_id}', 'Planning Lead', 'claudeAgent', 'pt-lead', NULL, '2026-12-13T00:00:00Z', '{{}}'),
+            ('child-run', 'Slice 1 worker', 'antigravity', 'pt-r', NULL, '2026-12-13T00:01:00Z', '{{}}'),
+            ('child-fail', 'Slice 2 worker', 'codex', 'pt-f', NULL, '2026-12-13T00:01:00Z', '{{}}'),
+            ('child-ok', 'Slice 3 worker', 'codex', 'pt-o', NULL, '2026-12-13T00:01:00Z', '{{}}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('pt-lead', '{thread_id}', 1, '{{\"nativeThreadRef\":{{\"driver\":\"claudeAgent\",\"nativeId\":\"{lead_session}\"}}}}');
+         INSERT INTO orchestration_v2_projection_subagents VALUES
+            ('sub-fail', '{thread_id}', 'r1', 'pt-lead', 'child-fail', 'app_owned', 'failed', '2026-12-13T00:01:00Z', '2026-12-13T00:02:00Z', '2026-12-13T00:02:00Z', 'codex', 'inst-1', 'pending'),
+            ('sub-run', '{thread_id}', 'r1', 'pt-lead', 'child-run', 'app_owned', 'running', '2026-12-13T00:01:00Z', NULL, '2026-12-13T00:03:00Z', 'antigravity', 'inst-2', 'pending'),
+            ('sub-ok', '{thread_id}', 'r1', 'pt-lead', 'child-ok', 'app_owned', 'completed', '2026-12-13T00:00:30Z', '2026-12-13T00:01:00Z', '2026-12-13T00:01:00Z', 'codex', 'inst-1', 'delivered');"
+    );
+    let status_cmd = Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap();
+    assert!(status_cmd.success());
+
+    // 1. Explicit `--session` rescue invoked by a different incoming lead.
+    let json_out = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "antigravity")
+            .env("ARC_SESSION", "agy-incoming-lead")
+            .args([
+                "rescue",
+                "--session",
+                lead_session,
+                "--transcript",
+                "--json",
+            ]),
+    );
+    let val: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(val["schema"], "arc-rescue/5", "{val}");
+    assert_eq!(val["mode"], "session", "{val}");
+    assert_eq!(val["session"]["harness"], "claude", "{val}");
+    assert_eq!(val["session"]["session"], lead_session, "{val}");
+    assert!(
+        val["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["file"] == plan_file),
+        "{val}"
+    );
+    let wbs = val["workbenches"].as_array().unwrap();
+    assert_eq!(wbs.len(), 1, "{val}");
+    assert_eq!(wbs[0]["opened_by_session"], true, "{val}");
+    assert!(
+        wbs[0]["recent_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "notes.md"),
+        "{val}"
+    );
+    assert!(
+        val["artifact_claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["file"] == plan_file && c["owned_by_session"] == true),
+        "{val}"
+    );
+    assert!(
+        val["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["topic"] == "onboard-planning" && l["owned_by_session"] == true),
+        "{val}"
+    );
+    let t3 = &val["t3_delegates"];
+    assert_eq!(t3["basis"], "t3-projection", "{t3}");
+    assert_eq!(t3["authoritative"], false, "{t3}");
+    let highlighted = t3["highlighted"].as_array().unwrap();
+    assert_eq!(highlighted.len(), 2, "{t3}");
+    assert_eq!(
+        highlighted[0]["status"], "running",
+        "running must list first: {t3}"
+    );
+    assert_eq!(highlighted[1]["status"], "failed", "{t3}");
+    assert_eq!(val["transcript"]["source"], "tapes", "{val}");
+    assert_eq!(val["transcript"]["count"], 2, "{val}");
+
+    // 2. Bare `arc rescue` on master (no open change inferable) falls back to the predecessor session.
+    let fallback_text = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "antigravity")
+            .env("ARC_SESSION", "agy-incoming-lead")
+            .arg("rescue"),
+    );
+    assert!(
+        fallback_text.contains(&format!("# Session Rescue (`claude/{lead_session}`)")),
+        "{fallback_text}"
+    );
+    assert!(
+        fallback_text.contains("## Open Workbenches"),
+        "{fallback_text}"
+    );
+    assert!(fallback_text.contains("notes.md"), "{fallback_text}");
+    assert!(
+        fallback_text.contains("## Artifact Claims"),
+        "{fallback_text}"
+    );
+    assert!(fallback_text.contains("## Active Lanes"), "{fallback_text}");
+    assert!(
+        fallback_text.contains("## T3 Delegates (advisory, t3-projection)"),
+        "{fallback_text}"
+    );
+    assert!(fallback_text.contains("Slice 1 worker"), "{fallback_text}");
+
+    // 3. `--take` is refused cleanly on session-level rescue.
+    repo.arc(&repo.root)
+        .args(["rescue", "--session", lead_session, "--take"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "--take only applies to change or artifact claims",
+        ));
+
+    // 4. Explicit missing change still fails cleanly.
+    repo.arc(&repo.root)
+        .args(["rescue", "nonexistent-change-xyz"])
+        .assert()
+        .failure();
+}
+
+/// Claim: `arc rescue --transcript` recognizes `antigravity` as a supported
+/// session-store harness rather than rejecting it as `unknown-identity`.
+#[test]
+fn rescue_transcript_recognizes_antigravity_harness() {
+    let repo = Repo::new();
+    let agy_session = "11111111-2222-4333-8444-555555555555";
+    let (_, worktree) = begin(&repo, "agy-transcript-rescue");
+    claim_from_session(&repo, "agy-transcript-rescue", "antigravity", agy_session);
+
+    let out = stdout(
+        repo.arc(&worktree)
+            .args(["rescue", "--transcript", "--json"]),
+    );
+    let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        val["transcript"]["cause"], "no-recording",
+        "antigravity must resolve through session_store rather than failing as unknown-identity: {val}"
+    );
+}

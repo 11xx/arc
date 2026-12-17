@@ -3130,7 +3130,14 @@ enum Cmd {
     },
     /// Recover work abandoned by another session
     ///
-    /// When a local T3 host projection holds delegates for the change's thread,
+    /// Rescues an abandoned change, journal artifact, or interrupted planning
+    /// session. Pass `--session <ID>` (with optional `--harness <HARNESS>`) to
+    /// rescue a session directly without an open change; when invoked with no
+    /// positional change and no change can be inferred from cwd/branch, falls
+    /// back to rescuing the most recent interrupted/active planning session
+    /// when open workbenches, open journal artifacts, or recent sessions exist.
+    ///
+    /// When a local T3 host projection holds delegates for the rescued thread,
     /// prints a non-authoritative `T3 Delegates` section (`t3_delegates` in
     /// `--json`, `basis: "t3-projection"`, `authoritative: false`) with
     /// recorded status counts and a `tapes exchange --delegates` drill-down
@@ -3139,13 +3146,19 @@ enum Cmd {
         /// A bare `.md` filename held only by another known journal is refused,
         /// naming its owning journal and project.
         /// Change to act on. Omitted, it is inferred from the current branch,
-        /// then from the worktree the command runs in
+        /// then from the worktree the command runs in; if none can be inferred
+        /// and planning context exists, falls back to session-level rescue
         change: Option<String>,
+        /// Rescue an interrupted session directly without an open change
+        /// (session-level rescue mode; refuses `--take`)
+        #[arg(long, value_name = "ID", env = "ARC_SESSION")]
+        session: Option<String>,
         /// Emit the machine-readable JSON view instead of text
         #[arg(long)]
         json: bool,
-        /// Include an exact claimed session's sensitive transcript, or a
-        /// cause and reason (one bounded line) when its recording cannot be
+        /// Include an exact claimed or rescued session's sensitive transcript
+        /// (supports `antigravity`, `claude`, `codex`, `opencode`, and `pi`),
+        /// or a cause and reason (one bounded line) when its recording cannot be
         /// read; file reads take the newest 4 MiB. For Claude sessions with
         /// unfinished children lacking stop evidence or unreadable lineage,
         /// reports the diagnostic under `Subagents:` and
@@ -3155,9 +3168,12 @@ enum Cmd {
         /// Maximum operator turns to include from the operator projection
         #[arg(long, default_value_t = 5, requires = "transcript")]
         tail: usize,
-        /// Take over another session's stale or expired claim
+        /// Take over another session's stale or expired claim (change or artifact only)
         #[arg(long)]
         take: bool,
+        /// Populated by `parse_cli` when `--harness` was passed explicitly on the command line
+        #[arg(skip)]
+        target_harness: Option<String>,
     },
     /// Print one stable statusline summary for the current change
     ///
@@ -7276,6 +7292,31 @@ fn parse_cli() -> Result<(Cli, bool), clap::Error> {
             }
         }
     }
+    if let Some(Cmd::Rescue {
+        change,
+        session,
+        target_harness,
+        ..
+    }) = cli.cmd.as_mut()
+    {
+        let rescue = matches.subcommand_matches("rescue");
+        let explicit_change = change.is_some() || cli.change.is_some();
+        if !typed_on_command_line(rescue, "session") || explicit_change {
+            *session = None;
+        } else {
+            // `--session` targets the rescued session rather than overriding the
+            // rescuing caller's acting identity from the environment.
+            if typed_on_command_line(rescue, "harness") {
+                *target_harness = cli.harness.clone();
+                cli.harness = std::env::var("ARC_HARNESS")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty());
+            }
+            cli.session = std::env::var("ARC_SESSION")
+                .ok()
+                .filter(|value| !value.trim().is_empty());
+        }
+    }
     if let Some(Cmd::Journal {
         cmd: journal::JournalCmd::Filed { session, .. },
         ..
@@ -9142,25 +9183,85 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         }
         Cmd::Rescue {
             change,
+            session,
             json,
             transcript,
             tail,
             take,
-        } => match artifact(&ctx, change.as_deref())? {
-            Some(file) => {
-                if transcript {
-                    bail!(
-                        "--transcript reads the session recorded against a change; \
-                         an artifact's record of what happened is its checkpoints"
-                    );
+            target_harness,
+        } => {
+            let explicit = select(change)?;
+            if session.is_some() && explicit.is_none() {
+                commands::rescue(
+                    &ctx,
+                    None,
+                    session.as_deref(),
+                    target_harness.as_deref(),
+                    None,
+                    json,
+                    take,
+                    transcript,
+                    tail,
+                )
+            } else {
+                match artifact(&ctx, explicit.as_deref())? {
+                    Some(file) => {
+                        if transcript {
+                            bail!(
+                                "--transcript reads the session recorded against a change; \
+                                 an artifact's record of what happened is its checkpoints"
+                            );
+                        }
+                        journal::rescue_artifact(&ctx, &file, json, take)
+                    }
+                    None => match explicit {
+                        Some(reference) => {
+                            let change = infer(Some(&reference))?;
+                            commands::rescue(
+                                &ctx,
+                                Some(&change),
+                                None,
+                                None,
+                                None,
+                                json,
+                                take,
+                                transcript,
+                                tail,
+                            )
+                        }
+                        None => match infer(None) {
+                            Ok(change) => commands::rescue(
+                                &ctx,
+                                Some(&change),
+                                None,
+                                None,
+                                None,
+                                json,
+                                take,
+                                transcript,
+                                tail,
+                            ),
+                            Err(infer_err) => {
+                                if take {
+                                    return Err(infer_err);
+                                }
+                                commands::rescue(
+                                    &ctx,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(infer_err),
+                                    json,
+                                    false,
+                                    transcript,
+                                    tail,
+                                )
+                            }
+                        },
+                    },
                 }
-                journal::rescue_artifact(&ctx, &file, json, take)
             }
-            None => {
-                let change = infer(change.as_deref())?;
-                commands::rescue(&ctx, &change, json, take, transcript, tail)
-            }
-        },
+        }
         Cmd::Prompt { change } => {
             context::prompt(&ctx, select(change)?.as_deref())?;
             Ok(0)

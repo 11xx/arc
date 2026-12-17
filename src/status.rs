@@ -2550,6 +2550,12 @@ pub struct StatusReport {
     pub forge: Option<crate::forge::ForgeStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forge_view: Option<serde_json::Value>,
+    /// Advisory running T3 host-projected delegates for open changes in
+    /// `arc status` / `arc show` (`basis: "t3-projection"`, `authoritative: false`).
+    /// Never populated during `arc resume --startup` and never affects readiness
+    /// or `next_action`. Additive in `arc-status/27`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_delegates: Option<crate::t3_advisory::ChangeT3Advisory>,
     #[serde(skip)]
     pub provenance_check_enabled: bool,
 }
@@ -5040,6 +5046,7 @@ fn build_report(
         post_integration_verifications: state.post_integration_verifications.clone(),
         forge,
         forge_view: None,
+        t3_delegates: None,
         provenance_check_enabled,
     };
     report.review_guards = crate::review_guards::derive(state, &report, policy, target_unreadable);

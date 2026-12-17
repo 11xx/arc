@@ -1,6 +1,6 @@
 use super::{Claim, Coordination, RunOutcome, RunSubject, TrackRole};
 use crate::model::Closure;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn show_claim(claim: &Claim) {
     let status = if claim.expired {
@@ -25,6 +25,18 @@ fn show_claim(claim: &Claim) {
 
 pub(super) fn print_report(report: &Coordination, all: bool) {
     let active_only = report.scope.kind == "series" && !all;
+    let delegates_by_change: BTreeMap<(&str, &str), &[crate::t3_advisory::ActiveT3Delegate]> =
+        report
+            .changes
+            .iter()
+            .filter(|c| !c.t3_delegates.is_empty())
+            .map(|c| {
+                (
+                    (c.repository_id.as_str(), c.change_id.as_str()),
+                    c.t3_delegates.as_slice(),
+                )
+            })
+            .collect();
     println!(
         "{} {}  observed {}  (non-atomic, process liveness unknown)",
         report.scope.kind, report.scope.reference, report.observed_at
@@ -72,6 +84,17 @@ pub(super) fn print_report(report: &Coordination, all: bool) {
                         .or(item.project_slug.as_deref())
                         .unwrap_or("unknown")
                 );
+                if let Some(repo_id) = item.repository_id.as_deref() {
+                    if let Some(delegates) = delegates_by_change.get(&(repo_id, id.as_str())) {
+                        for delegate in *delegates {
+                            println!(
+                                "    t3 delegate (advisory, t3-projection): {} [{}]",
+                                delegate.compact_label(),
+                                delegate.matched_by
+                            );
+                        }
+                    }
+                }
             }
             if let Some(source) = &item.source {
                 println!(
@@ -178,6 +201,13 @@ pub(super) fn print_report(report: &Coordination, all: bool) {
                 peer.partner_repository_id, peer.partner_change_id
             );
         }
+        for delegate in &change.t3_delegates {
+            println!(
+                "  t3 delegate (advisory, t3-projection): {} [{}]",
+                delegate.compact_label(),
+                delegate.matched_by
+            );
+        }
     }
     match (collapsed_integrated, collapsed_other) {
         (0, 0) => {}
@@ -257,6 +287,15 @@ pub(super) fn print_report(report: &Coordination, all: bool) {
         }
         if let Some(head) = &span.reviewed_head {
             println!("  reviewed head {head}");
+        }
+    }
+    for thread in &report.t3_delegates {
+        println!(
+            "t3 delegates (advisory, {}): {} running on thread {} — {}",
+            thread.basis, thread.running_count, thread.thread_id, thread.drill_down_command
+        );
+        for delegate in &thread.unmatched {
+            println!("  {} [unmatched]", delegate.compact_label());
         }
     }
     for gap in &report.unknown {
