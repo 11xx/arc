@@ -54,6 +54,31 @@ fn valid_series_file(file: &str) -> Option<&str> {
         .filter(|f| series::bare_artifact_kind(f).as_deref() == Some(series::KIND))
 }
 
+fn valid_question_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn valid_session_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+#[derive(Default)]
+pub(super) struct ExitsInfo {
+    /// Active series bare filename (validated <= 96 B) per linked local change ID.
+    pub(super) change_series: BTreeMap<String, String>,
+    /// True when active planning context exists (series, workbenches, open items,
+    /// open questions, or active lanes).
+    pub(super) has_planning_context: bool,
+}
+
 fn item_complete(item: &series::Item, states: &States) -> bool {
     if let Some(id) = local_change(item) {
         states
@@ -65,7 +90,11 @@ fn item_complete(item: &series::Item, states: &States) -> bool {
     }
 }
 
-fn series_rows(local: &Local, states: &States, view: &mut View) -> usize {
+fn series_rows(
+    local: &Local,
+    states: &States,
+    view: &mut View,
+) -> (usize, BTreeMap<String, String>) {
     let (active, retired): (Vec<_>, Vec<_>) = series::series_files(&local.events)
         .iter()
         .filter_map(|file| series::replay(&local.events, file))
@@ -119,6 +148,18 @@ fn series_rows(local: &Local, states: &States, view: &mut View) -> usize {
             .then_with(|| b.4.cmp(&a.4))
             .then_with(|| a.0.file.cmp(&b.0.file))
     });
+    let mut change_series: BTreeMap<String, String> = BTreeMap::new();
+    for (plan, ..) in &entries {
+        if let Some(file) = valid_series_file(&plan.file) {
+            for item in plan.items.iter().filter(|i| i.stands()) {
+                if let Some(id) = local_change(item) {
+                    change_series
+                        .entry(id.to_owned())
+                        .or_insert_with(|| file.to_owned());
+                }
+            }
+        }
+    }
     let rows = entries
         .into_iter()
         .map(|(plan, open, total, _, _, consumed_open)| {
@@ -169,7 +210,297 @@ fn series_rows(local: &Local, states: &States, view: &mut View) -> usize {
         });
         view.rows("recent_retirements", rows);
     }
-    total_active
+    (total_active, change_series)
+}
+
+/// Replay compact planning signals from in-memory local journal events only:
+/// open primary actionable items, unanswered questions, live lanes, and the
+/// most recent writing session. Never reads artifact bodies or walks workbenches.
+fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize) {
+    struct SessionAcc<'a> {
+        last_ts: Option<DateTime<Utc>>,
+        last_idx: usize,
+        artifacts: BTreeSet<&'a str>,
+        workbenches: BTreeSet<String>,
+    }
+
+    struct PosedQuestion {
+        ts: Option<DateTime<Utc>>,
+        idx: usize,
+        settle_by: &'static str,
+    }
+
+    struct OpenQuestionRow<'a> {
+        file: &'a str,
+        qid: String,
+        ts: Option<DateTime<Utc>>,
+        idx: usize,
+        settle_by: &'static str,
+    }
+
+    let consumed = journal::consumed_files(&local.events);
+    let answered = journal::answered_questions_in(&local.events);
+    let mut last_activity: BTreeMap<&str, (Option<DateTime<Utc>>, usize)> = BTreeMap::new();
+    let mut archived: BTreeSet<&str> = BTreeSet::new();
+    let mut pinned: BTreeSet<&str> = BTreeSet::new();
+    let mut relocated: BTreeSet<&str> = BTreeSet::new();
+    let mut parked: BTreeSet<&str> = BTreeSet::new();
+    let mut notes: BTreeSet<&str> = BTreeSet::new();
+    let mut transitions: Vec<&str> = Vec::new();
+    let mut published_transitions: BTreeSet<String> = BTreeSet::new();
+    let mut posed_questions: BTreeMap<(&str, String), PosedQuestion> = BTreeMap::new();
+    let mut sessions: BTreeMap<(&str, &str), SessionAcc<'_>> = BTreeMap::new();
+
+    for (idx, event) in local.events.iter().enumerate() {
+        if !event.known() {
+            continue;
+        }
+        let ts = event.timestamp();
+        if let Some(file) = event.file.as_deref() {
+            last_activity
+                .entry(file)
+                .and_modify(|(best_ts, best_idx)| {
+                    *best_ts = (*best_ts).max(ts);
+                    *best_idx = idx;
+                })
+                .or_insert((ts, idx));
+            match event.event.as_str() {
+                "note" => {
+                    notes.insert(file);
+                }
+                "transition" => {
+                    transitions.push(file);
+                }
+                "archived" => {
+                    archived.insert(file);
+                }
+                "unarchived" => {
+                    archived.remove(file);
+                }
+                "pinned" => {
+                    pinned.insert(file);
+                }
+                "unpinned" => {
+                    pinned.remove(file);
+                }
+                "relocated" => {
+                    relocated.insert(file);
+                }
+                "parked" => {
+                    parked.insert(file);
+                }
+                "unparked" => {
+                    parked.remove(file);
+                }
+                "storage-completed" => {
+                    if let Ok(raw) = serde_json::to_value(event) {
+                        match raw.get("storage_operation").and_then(Value::as_str) {
+                            Some("archive") => {
+                                archived.insert(file);
+                            }
+                            Some("unarchive") => {
+                                archived.remove(file);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "consumed" => {
+                    if let Ok(raw) = serde_json::to_value(event) {
+                        if raw.get("outcome").and_then(Value::as_str) == Some("superseded") {
+                            if let Some(target) = raw
+                                .get("note")
+                                .and_then(Value::as_str)
+                                .and_then(|n| n.strip_prefix("transitioned to "))
+                            {
+                                published_transitions.insert(target.to_owned());
+                            }
+                        }
+                    }
+                }
+                "question" => {
+                    if let Ok(raw) = serde_json::to_value(event) {
+                        if let Some(qid) = raw.get("question_id").and_then(Value::as_str) {
+                            let settle_by = match event.settle_by.as_deref() {
+                                None | Some("person") => "person",
+                                Some("anyone") => "anyone",
+                                Some(by) if by.starts_with("delegate:") => "delegate",
+                                _ => "unknown",
+                            };
+                            posed_questions.insert(
+                                (file, qid.to_owned()),
+                                PosedQuestion { ts, idx, settle_by },
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let (Some(harness), Some(session)) = (event.harness(), event.session()) {
+            let acc = sessions
+                .entry((harness, session))
+                .or_insert_with(|| SessionAcc {
+                    last_ts: ts,
+                    last_idx: idx,
+                    artifacts: BTreeSet::new(),
+                    workbenches: BTreeSet::new(),
+                });
+            acc.last_ts = acc.last_ts.max(ts);
+            acc.last_idx = idx;
+            if matches!(event.event.as_str(), "note" | "transition") {
+                if let Some(file) = event.file.as_deref() {
+                    acc.artifacts.insert(file);
+                }
+            } else if matches!(
+                event.event.as_str(),
+                "workbench-opened" | "workbench-adopted" | "workbench-linked"
+            ) {
+                if let Ok(raw) = serde_json::to_value(event) {
+                    if let Some(wb) = raw.get("workbench").and_then(Value::as_str) {
+                        acc.workbenches.insert(wb.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    for file in transitions {
+        if published_transitions.contains(file) {
+            notes.insert(file);
+        }
+    }
+
+    // 1. Open actionable items (primary planning kinds, newest first, cap 6).
+    let mut open_items: Vec<(&str, String, Option<DateTime<Utc>>, usize)> = notes
+        .into_iter()
+        .filter(|file| {
+            !consumed.contains(file)
+                && !archived.contains(file)
+                && !pinned.contains(file)
+                && !relocated.contains(file)
+                && !parked.contains(file)
+        })
+        .filter_map(|file| {
+            let (_, _, kind) = journal::parse_artifact_name(file)?;
+            if !matches!(
+                kind.as_str(),
+                "discussion" | "plan" | "handoff" | "todo" | "inbox"
+            ) {
+                return None;
+            }
+            let (ts, idx) = last_activity.get(file).copied().unwrap_or((None, 0));
+            Some((file, kind, ts, idx))
+        })
+        .collect();
+    open_items.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| b.0.cmp(a.0))
+    });
+    let open_items_count = open_items.len();
+    if open_items_count > 0 {
+        view.rows_capped(
+            "open_items",
+            6,
+            open_items.into_iter().map(|(file, kind, _, _)| {
+                valid_artifact_file(file).map_or(Value::Null, |f| {
+                    json!({
+                        "kind": kind,
+                        "file": f,
+                    })
+                })
+            }),
+        );
+    }
+
+    // 2. Open unanswered questions on open artifacts (newest first, cap 6).
+    let mut open_questions: Vec<OpenQuestionRow<'_>> = posed_questions
+        .into_iter()
+        .filter(|((file, qid), _)| {
+            !consumed.contains(file)
+                && !archived.contains(file)
+                && !relocated.contains(file)
+                && !answered.contains(&(*file, qid.as_str()))
+        })
+        .map(|((file, qid), posed)| OpenQuestionRow {
+            file,
+            qid,
+            ts: posed.ts,
+            idx: posed.idx,
+            settle_by: posed.settle_by,
+        })
+        .collect();
+    open_questions.sort_by(|a, b| {
+        b.ts.cmp(&a.ts)
+            .then_with(|| b.idx.cmp(&a.idx))
+            .then_with(|| a.file.cmp(b.file))
+            .then_with(|| a.qid.cmp(&b.qid))
+    });
+    let open_questions_count = open_questions.len();
+    if open_questions_count > 0 {
+        view.rows_capped(
+            "open_questions",
+            6,
+            open_questions.into_iter().map(|row| {
+                match (valid_artifact_file(row.file), valid_question_id(&row.qid)) {
+                    (Some(f), true) => json!({
+                        "id": row.qid,
+                        "file": f,
+                        "settle_by": row.settle_by,
+                    }),
+                    _ => Value::Null,
+                }
+            }),
+        );
+    }
+
+    // 3. Active live lanes (validated bare slugs, newest activity first, cap 6).
+    let mut lanes = journal::live_lanes_in(&local.events, local.now);
+    lanes.sort_by(|a, b| {
+        b.last_activity
+            .cmp(&a.last_activity)
+            .then_with(|| a.topic.cmp(&b.topic))
+    });
+    let active_lanes_count = lanes.len();
+    if active_lanes_count > 0 {
+        view.rows_capped(
+            "active_lanes",
+            6,
+            lanes.into_iter().map(|lane| {
+                if valid_slug(&lane.topic) {
+                    Value::String(lane.topic)
+                } else {
+                    Value::Null
+                }
+            }),
+        );
+    }
+
+    // 4. Most recent writing session from journal events (strictly typed, validated IDs).
+    if let Some(((harness, session), acc)) = sessions.into_iter().max_by(|a, b| {
+        a.1.last_ts
+            .cmp(&b.1.last_ts)
+            .then_with(|| a.1.last_idx.cmp(&b.1.last_idx))
+            .then_with(|| a.0.cmp(&b.0))
+    }) {
+        if valid_slug(harness) && valid_session_id(session) {
+            if let Some(ts) = acc.last_ts {
+                view.facts.insert(
+                    "recent_session",
+                    json!({
+                        "harness": harness,
+                        "session": session,
+                        "last_activity": ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        "artifacts": acc.artifacts.len(),
+                        "workbenches": acc.workbenches.len(),
+                    }),
+                );
+            }
+        }
+    }
+
+    (open_items_count, open_questions_count, active_lanes_count)
 }
 
 /// Replay open workbenches from recorded local journal events only, never
@@ -252,7 +583,12 @@ fn open_workbench_rows(local: &Local) -> (usize, Vec<Value>) {
     (total_open, rows)
 }
 
-pub(super) fn exits(ctx: &Ctx, direct_dir: Option<PathBuf>, view: &mut View, states: &States) {
+pub(super) fn exits(
+    ctx: &Ctx,
+    direct_dir: Option<PathBuf>,
+    view: &mut View,
+    states: &States,
+) -> ExitsInfo {
     let dir = match direct_dir {
         Some(dir) => Ok(Some(dir)),
         None => journal::resolve_dir(&ctx.cwd).map(Some),
@@ -272,18 +608,33 @@ pub(super) fn exits(ctx: &Ctx, direct_dir: Option<PathBuf>, view: &mut View, sta
             None
         }
     };
-    let (active_series, open_workbenches) = match (&local, view.journal) {
-        (Some(local), _) => {
-            let series_count = series_rows(local, states, view);
-            let (workbench_count, workbench_rows) = open_workbench_rows(local);
-            if workbench_count > 0 {
-                view.rows("workbenches", workbench_rows.into_iter());
+    let mut info = ExitsInfo::default();
+    let (active_series, open_workbenches, open_items, open_questions, active_lanes) =
+        match (&local, view.journal) {
+            (Some(local), _) => {
+                let (series_count, change_series) = series_rows(local, states, view);
+                info.change_series = change_series;
+                let (workbench_count, workbench_rows) = open_workbench_rows(local);
+                if workbench_count > 0 {
+                    view.rows("workbenches", workbench_rows.into_iter());
+                }
+                let (items_count, questions_count, lanes_count) = planning_signals(local, view);
+                info.has_planning_context = series_count > 0
+                    || workbench_count > 0
+                    || items_count > 0
+                    || questions_count > 0
+                    || lanes_count > 0;
+                (
+                    Some(series_count),
+                    Some(workbench_count),
+                    Some(items_count),
+                    Some(questions_count),
+                    Some(lanes_count),
+                )
             }
-            (Some(series_count), Some(workbench_count))
-        }
-        (None, "missing") => (Some(0), Some(0)),
-        (None, _) => (None, None),
-    };
+            (None, "missing") => (Some(0), Some(0), Some(0), Some(0), Some(0)),
+            (None, _) => (None, None, None, None, None),
+        };
     let open = states.values().filter(|state| !state.is_closed());
     let now = Utc::now();
     view.facts.insert(
@@ -296,6 +647,9 @@ pub(super) fn exits(ctx: &Ctx, direct_dir: Option<PathBuf>, view: &mut View, sta
                 .count(),
             "active_series": active_series,
             "open_workbenches": open_workbenches,
+            "open_items": open_items,
+            "open_questions": open_questions,
+            "active_lanes": active_lanes,
             "progress": "progress",
             "coordinate": "coordinate",
             "workbenches": "journal workbench list",
@@ -304,6 +658,7 @@ pub(super) fn exits(ctx: &Ctx, direct_dir: Option<PathBuf>, view: &mut View, sta
             "artifacts": "journal open",
         }),
     );
+    info
 }
 
 struct Local {

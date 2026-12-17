@@ -423,14 +423,15 @@ FROM A WORKSPACE ROOT (outside a project)
 
 ORIENT INSIDE A PROJECT (start here, in this order)
   arc resume --startup [CHANGE] [--json]
-    First read after a context switch. No handoff or recording required.
-    CHANGE or --change selects a local change, including a closed one. If
-    both appear they must resolve to the same ID. An invalid or ambiguous
-    subject never falls through to inference. Otherwise one open change
-    must match both branch and canonical checkout with no competing match.
-    Recorded ownership tokens and slot leases must agree. A chooser lists
-    local IDs, newest ledger activity first, to pass back explicitly. Recency
-    and role never select work.
+    First read after a context switch or when onboarding a cold session. No
+    handoff or recording required. CHANGE or --change selects a local change,
+    including a closed one. If both appear they must resolve to the same ID. An
+    invalid or ambiguous subject never falls through to inference. Otherwise
+    one open change must match both branch and canonical checkout with no
+    competing match. Recorded ownership tokens and slot leases must agree. A
+    chooser lists local IDs grouped by active series with typed stage, newest
+    ledger activity first, to pass back explicitly. Recency and role never
+    select work.
 
     Both forms fit 8192 UTF-8 bytes including the newline. A successful read
     can return no selection or incomplete evidence. Check selection, gaps,
@@ -463,7 +464,9 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     evidence stays unknown. Each active guard reports its decision state,
     action, remaining prerequisite and event reference when known. Inspect
     review_guards in status for actor, rationale reference and history.
-    Use ordinary resume for the full brief and journal context.
+    Use ordinary `arc resume` for the full brief and journal context; without
+    a matching change (or outside Git with a bound journal), bare `arc resume`
+    falls back to planning context (`mode: "planning"` on `arc-resume/8`).
 
     For advisory_handoff, inspect `arc journal show FILE`. --journal
     shows its reverse link even after archival. See arc guide ending.
@@ -475,8 +478,10 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     item ID. These selectors exclude each other, CHANGE, --change and
     --subject-only. They never select a linked change for you. For safe_read
     artifact, use `arc journal show FILE`. For an item use `arc progress <series>`.
-    Without a selection, local events supply active series, open workbenches
-    and four recent_retirements with standing item counts and conclusions.
+    Without a selection, local events supply active series, open workbenches,
+    four recent_retirements, and compact planning signals (`open_items`,
+    `open_questions`, `active_lanes`, `recent_session`) with pointers to
+    `arc resume`, `arc catchup`, or `arc rescue --session <id>`.
     Open rows can have consumed local sources (open_with_consumed_source).
     Retirement and source consumption are separate from completion. Foreign
     and missing links count as unknown on retired rows. Check arc progress.

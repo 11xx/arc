@@ -18,7 +18,7 @@ const SECTIONS: &[Section] = &[
     Section { name: "identity-events", family: "identity", title: "Event ordering, cursors and read-only commands", start: "  Local change, repository and replica IDs are totally ordered by issuance" },
     Section { name: "identity-sessions", family: "identity", title: "Harness and session detection", start: "  Claude Code's Remote Control supplies `CLAUDE_CODE_BRIDGE_SESSION_ID` to" },
     Section { name: "workspace", family: "workspace", title: "Workspace orientation", start: "FROM A WORKSPACE ROOT (outside a project)" },
-    Section { name: "orient", family: "orient", title: "Project orientation and plans", start: "ORIENT INSIDE A PROJECT (start here, in this order)" },
+    Section { name: "orient", family: "orient", title: "Project orientation, onboarding and plans", start: "ORIENT INSIDE A PROJECT (start here, in this order)" },
     Section { name: "journal-lookup", family: "journal", title: "Artifact lookup, archival and project queues", start: "  Shelve a discussion with journal archive FILE --unresolved --note REASON." },
     Section { name: "sandbox", family: "sandbox", title: "Destructive rehearsals", start: "SANDBOX (rehearse something destructive)" },
     Section { name: "questions", family: "questions", title: "Discussions, questions and decisions", start: "SETTLE A QUESTION (before it is work)" },

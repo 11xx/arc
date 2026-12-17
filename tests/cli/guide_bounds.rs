@@ -154,3 +154,37 @@ fn bounded_plans_topic_is_indexed_within_ceiling_and_back_referenced() {
         );
     }
 }
+
+/// Claim: `arc guide --search onboard` matches `arc guide orient`, `orient`
+/// stays within the 16,384-byte topic ceiling while documenting planning
+/// resume fallback and startup planning signals, and the map stays within
+/// its 80-line / 6,144-byte ceiling.
+#[test]
+fn orient_guide_matches_onboard_search_and_stays_within_ceiling() {
+    let repo = Repo::new();
+    let search = stdout(repo.arc(&repo.home).args(["guide", "--search", "onboard"]));
+    assert!(
+        search.contains("arc guide orient:"),
+        "expected `arc guide --search onboard` to match `orient`:\n{search}"
+    );
+    let orient = stdout(repo.arc(&repo.home).args(["guide", "orient"]));
+    assert!(
+        orient.len() <= 16_384,
+        "orient exceeds 16,384 bytes: {}",
+        orient.len()
+    );
+    for needle in [
+        "onboarding",
+        "`arc resume`",
+        "open_items",
+        "open_questions",
+        "active_lanes",
+        "recent_session",
+        "`arc rescue --session <id>`",
+    ] {
+        assert!(orient.contains(needle), "orient omits {needle}");
+    }
+    let map = stdout(&mut repo.arc(&repo.home));
+    assert!(map.lines().count() <= 80);
+    assert!(map.len() <= 6_144);
+}

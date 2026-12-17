@@ -80,9 +80,13 @@ impl View {
     }
 
     fn rows(&mut self, key: &'static str, rows: impl Iterator<Item = Value>) {
+        self.rows_capped(key, 12, rows);
+    }
+
+    fn rows_capped(&mut self, key: &'static str, cap: usize, rows: impl Iterator<Item = Value>) {
         let mut shown = Vec::new();
         for row in rows {
-            if row.is_null() || shown.len() == 12 {
+            if row.is_null() || shown.len() == cap {
                 *self.omitted.entry(key).or_default() += 1;
                 self.incomplete = true;
             } else {
@@ -124,6 +128,16 @@ impl View {
                 Some(series) => Cow::Owned(format!("arc progress {series}")),
                 None => Cow::Borrowed("arc progress <SERIES>"),
             },
+            "planning" => match self
+                .facts
+                .get("recent_session")
+                .and_then(|s| s["session"].as_str())
+            {
+                Some(id) => Cow::Owned(format!(
+                    "arc resume  (or arc catchup; arc rescue --session {id})"
+                )),
+                None => Cow::Borrowed("arc resume  (or arc catchup)"),
+            },
             _ => Cow::Borrowed("arc guide orient"),
         };
         let _ = writeln!(out, "Inspect only: {read}");
@@ -131,30 +145,16 @@ impl View {
             let reason = if !self.gaps.is_empty() {
                 self.gaps.join(", ")
             } else if !self.omitted.is_empty() {
-                "references omitted".to_string()
+                let keys: Vec<&str> = self.omitted.keys().copied().collect();
+                format!("references omitted ({})", keys.join(", "))
+            } else if self.safe_read == "planning" {
+                "no open change; active planning context present".to_string()
             } else {
                 self.selection.to_string()
             };
             let _ = writeln!(out, "Context incomplete: {reason}");
         }
-        for row in &self.choices {
-            let id = row["change_id"].as_str().unwrap_or_default();
-            let mut flags = Vec::new();
-            if row["branch_matches"] == Value::Bool(true) {
-                flags.push("branch=true");
-            }
-            if row["worktree_matches"] == Value::Bool(true) {
-                flags.push("worktree=true");
-            }
-            if row["lease_names_change"] == Value::Bool(true) {
-                flags.push("lease=true");
-            }
-            if flags.is_empty() {
-                let _ = writeln!(out, "  {id}");
-            } else {
-                let _ = writeln!(out, "  {id}  {}", flags.join(" "));
-            }
-        }
+        render_choices(&self.choices, &mut out);
         for key in [
             "comparison",
             "claim",
@@ -181,9 +181,52 @@ impl View {
             "recent_retirements",
             "series",
             "workbenches",
+            "open_items",
+            "open_questions",
+            "active_lanes",
+            "recent_session",
             "exits",
         ] {
             if let Some(value) = self.facts.get(key) {
+                if key == "open_items" {
+                    let rendered = value
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|row| {
+                            format!(
+                                "{} {}",
+                                row["kind"].as_str().unwrap_or_default(),
+                                row["file"].as_str().unwrap_or_default()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if !rendered.is_empty() {
+                        let _ = writeln!(out, "open_items: {rendered}");
+                    }
+                    continue;
+                }
+                if key == "open_questions" {
+                    let rendered = value
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|row| {
+                            format!(
+                                "{} ({}, {})",
+                                row["id"].as_str().unwrap_or_default(),
+                                row["file"].as_str().unwrap_or_default(),
+                                row["settle_by"].as_str().unwrap_or("person")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if !rendered.is_empty() {
+                        let _ = writeln!(out, "open_questions: {rendered}");
+                    }
+                    continue;
+                }
                 if matches!(key, "recent_retirements" | "series") {
                     let title = if key == "series" {
                         "Active series"
@@ -279,6 +322,9 @@ impl View {
                 "items",
                 "runs",
                 "operator_corrections",
+                "open_questions",
+                "open_items",
+                "active_lanes",
                 "workbenches",
                 "recent_retirements",
                 "series",
@@ -301,6 +347,8 @@ impl View {
                 *self.omitted.entry(key).or_default() += 1;
             } else if self.choices.pop().is_some() {
                 *self.omitted.entry("choices").or_default() += 1;
+            } else if self.facts.remove("recent_session").is_some() {
+                *self.omitted.entry("recent_session").or_default() += 1;
             } else {
                 if self.subject_only {
                     return if json {
@@ -318,6 +366,129 @@ impl View {
             }
         }
     }
+}
+
+fn render_choice_line(row: &Value, indent: &str, out: &mut String) {
+    let id = row["change_id"].as_str().unwrap_or_default();
+    let status = match (row["stage"].as_str(), row["has_patchset"].as_bool()) {
+        (Some("opened"), _) | (_, Some(false)) => Some("no-patchset"),
+        (Some(stage), _) => Some(stage),
+        (None, _) => None,
+    };
+    let mut flags = Vec::new();
+    if row["branch_matches"] == Value::Bool(true) {
+        flags.push("branch=true");
+    }
+    if row["worktree_matches"] == Value::Bool(true) {
+        flags.push("worktree=true");
+    }
+    if row["lease_names_change"] == Value::Bool(true) {
+        flags.push("lease=true");
+    }
+    let _ = write!(out, "{indent}{id}");
+    if let Some(status) = status {
+        let _ = write!(out, "  [{status}]");
+    }
+    if !flags.is_empty() {
+        let _ = write!(out, "  {}", flags.join(" "));
+    }
+    out.push('\n');
+}
+
+fn render_choices(choices: &[Value], out: &mut String) {
+    if choices.is_empty() {
+        return;
+    }
+    let has_series = choices.iter().any(|row| row["series"].as_str().is_some());
+    if !has_series {
+        for row in choices {
+            render_choice_line(row, "  ", out);
+        }
+        return;
+    }
+    let mut order: Vec<&str> = Vec::new();
+    let mut slug_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for row in choices {
+        if let Some(file) = row["series"].as_str() {
+            if !order.contains(&file) {
+                order.push(file);
+                if let Some((_, topic, _)) = journal::parse_artifact_name(file) {
+                    *slug_counts.entry(topic).or_default() += 1;
+                }
+            }
+        }
+    }
+    for file in order {
+        let label = journal::parse_artifact_name(file)
+            .map(|(_, topic, _)| topic)
+            .filter(|topic| slug_counts.get(topic).copied().unwrap_or(0) == 1)
+            .unwrap_or_else(|| file.to_owned());
+        let _ = writeln!(out, "series {label}:");
+        for row in choices
+            .iter()
+            .filter(|row| row["series"].as_str() == Some(file))
+        {
+            render_choice_line(row, "  ", out);
+        }
+    }
+    let ungrouped: Vec<&Value> = choices
+        .iter()
+        .filter(|row| row["series"].as_str().is_none())
+        .collect();
+    if !ungrouped.is_empty() {
+        let _ = writeln!(out, "ungrouped:");
+        for row in ungrouped {
+            render_choice_line(row, "  ", out);
+        }
+    }
+}
+
+pub(super) fn choice_stage(state: &ChangeState) -> &'static str {
+    if let Some(closure) = &state.closure {
+        return if closure.outcome == crate::model::Closure::Integrated {
+            "integrated"
+        } else {
+            "closed"
+        };
+    }
+    let Some(patchset) = state.latest_patchset() else {
+        return "opened";
+    };
+    if let Some(verdict) = state
+        .latest_verdict()
+        .filter(|verdict| verdict.patchset_id == patchset.id)
+    {
+        return match verdict.verdict {
+            crate::model::Verdict::Approved => "approved",
+            crate::model::Verdict::ChangesRequested => "changes-requested",
+            crate::model::Verdict::CommentOnly => "comment-only",
+        };
+    }
+    if verified_at_head(state, &patchset.head) {
+        "verified"
+    } else {
+        "snapshotted"
+    }
+}
+
+fn verified_at_head(state: &ChangeState, head: &str) -> bool {
+    let mut latest: BTreeMap<&str, crate::model::VerifyResult> = BTreeMap::new();
+    for entry in &state.verifications {
+        let Some(gate) = entry.gate.as_deref() else {
+            continue;
+        };
+        if entry.recorded_revision != head
+            || entry.probe.is_some()
+            || entry.result == crate::model::VerifyResult::NotAdmitted
+        {
+            continue;
+        }
+        latest.insert(gate, entry.result);
+    }
+    !latest.is_empty()
+        && latest
+            .values()
+            .all(|result| *result == crate::model::VerifyResult::Pass)
 }
 
 fn is_zero(value: &Value) -> bool {
@@ -358,7 +529,8 @@ fn omit_text_field(
             "activity",
             "open" | "ended" | "unbound" | "conflicts" | "open_deferrals" | "fork_provenance",
         )
-        | ("exits", "active_claims")
+        | ("exits", "active_claims" | "open_items" | "open_questions" | "active_lanes")
+        | ("recent_session", "artifacts" | "workbenches")
         | ("brief", "required_probes" | "required_reads")
         | ("guards", "history_count")
         | ("status", "holds" | "open_findings" | "blocking_findings" | "unproved_items")
@@ -626,7 +798,10 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         Ok(None) => {
             view.selection = "no-ledger";
             if !view.subject_only && arg.or(flag).is_none() {
-                activity::exits(ctx, None, view, &States::new());
+                let info = activity::exits(ctx, None, view, &States::new());
+                if info.has_planning_context {
+                    view.safe_read = "planning";
+                }
             }
             return Ok(());
         }
@@ -643,7 +818,10 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
             view.safe_read = "journal";
             if let Some(dir) = bound {
                 if !view.subject_only && arg.or(flag).is_none() {
-                    activity::exits(ctx, Some(dir), view, &States::new());
+                    let info = activity::exits(ctx, Some(dir), view, &States::new());
+                    if info.has_planning_context {
+                        view.safe_read = "planning";
+                    }
                 }
             }
             return Ok(());
@@ -725,9 +903,11 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
         }
     };
     let Some(state) = selected else {
-        if !view.subject_only && arg.or(flag).is_none() {
-            activity::exits(ctx, None, view, &states);
-        }
+        let exits_info = if !view.subject_only && arg.or(flag).is_none() {
+            activity::exits(ctx, None, view, &states)
+        } else {
+            activity::ExitsInfo::default()
+        };
         let mut full_candidates: Vec<ChangeState> = Vec::new();
         if !candidates.is_empty() {
             view.safe_read = "choose";
@@ -757,6 +937,8 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
                         .then_with(|| a.change_id.cmp(&b.change_id))
                 });
             }
+        } else if exits_info.has_planning_context {
+            view.safe_read = "planning";
         }
         for s in candidates {
             if view.choices.len() == 24 || ids::validate_id_component(&s.change_id).is_err() {
@@ -764,10 +946,18 @@ fn observe(ctx: &Ctx, arg: Option<&str>, flag: Option<&str>, view: &mut View) ->
                 continue;
             }
             let (branch, path) = checkout.matches(s);
-            view.choices.push(json!({
-                "change_id": s.change_id, "branch_matches": branch, "worktree_matches": path,
+            let mut row = json!({
+                "change_id": s.change_id,
+                "stage": choice_stage(s),
+                "has_patchset": s.latest_patchset().is_some(),
+                "branch_matches": branch,
+                "worktree_matches": path,
                 "lease_names_change": holder.map(|id| id == s.change_id),
-            }));
+            });
+            if let Some(series) = exits_info.change_series.get(&s.change_id) {
+                row["series"] = Value::String(series.clone());
+            }
+            view.choices.push(row);
         }
         return Ok(());
     };

@@ -5579,3 +5579,512 @@ fn derived_handoff_links_keep_the_spooled_observation_and_withhold_oversize_name
     }
     assert!(stdout(repo.arc(&work).arg("resume")).contains(file));
 }
+
+#[test]
+fn startup_choices_group_by_active_series_report_typed_stage_and_name_omitted_category() {
+    let repo = Repo::new();
+    let open_no_ps = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "slice-open",
+        "--title",
+        "CANARY open change",
+    ])));
+    let (approved_id, approved_work, _) = change_with_patchset(&repo, "slice-approved");
+    stdout(
+        repo.arc(&approved_work)
+            .args(["review", "--verdict", "approved"]),
+    );
+    let (ungrouped_id, _, _) = change_with_patchset(&repo, "solo-snap");
+
+    let series_file = stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "onboard-wave",
+        "--title",
+        "CANARY series title",
+        "--item",
+        "CANARY open item",
+        "--item",
+        "CANARY approved item",
+    ]))
+    .lines()
+    .next()
+    .unwrap()
+    .to_owned();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "onboard-wave", "i1", &open_no_ps]),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "onboard-wave", "i2", &approved_id]),
+    );
+
+    // Add 13 open workbenches so `workbenches` overflows its 12-row cap while
+    // all 3 open changes fit cleanly in `choices`.
+    for i in 0..13 {
+        stdout(repo.arc(&repo.root).args([
+            "journal",
+            "workbench",
+            &format!("wb-{i:02}"),
+            "--purpose",
+            "CANARY workbench purpose",
+        ]));
+    }
+
+    let view = startup(&repo, &repo.root, &[]);
+    assert_eq!(view["selection"], "no-match", "{view}");
+    assert_eq!(view["safe_read"], "choose", "{view}");
+    assert!(view["omitted"]["choices"].is_null(), "{view}");
+    assert_eq!(view["omitted"]["workbenches"], 1, "{view}");
+
+    let choices = view["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 3, "{view}");
+    let find_choice = |id: &str| {
+        choices
+            .iter()
+            .find(|c| c["change_id"] == id)
+            .unwrap_or_else(|| panic!("missing choice {id}: {view}"))
+    };
+    let c_open = find_choice(&open_no_ps);
+    assert_eq!(c_open["series"], series_file, "{c_open}");
+    assert_eq!(c_open["stage"], "opened", "{c_open}");
+    assert_eq!(c_open["has_patchset"], false, "{c_open}");
+
+    let c_approved = find_choice(&approved_id);
+    assert_eq!(c_approved["series"], series_file, "{c_approved}");
+    assert_eq!(c_approved["stage"], "approved", "{c_approved}");
+    assert_eq!(c_approved["has_patchset"], true, "{c_approved}");
+
+    let c_ungrouped = find_choice(&ungrouped_id);
+    assert!(c_ungrouped.get("series").is_none(), "{c_ungrouped}");
+    assert_eq!(c_ungrouped["stage"], "snapshotted", "{c_ungrouped}");
+    assert_eq!(c_ungrouped["has_patchset"], true, "{c_ungrouped}");
+
+    let text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    assert!(text.len() <= 8192, "exceeded 8 KiB: {}", text.len());
+    assert!(!text.contains("CANARY"), "leaked canary:\n{text}");
+    for (i, line) in text.lines().enumerate() {
+        assert_eq!(
+            line,
+            line.trim_end(),
+            "trailing ws on line {}:\n{text}",
+            i + 1
+        );
+    }
+    assert!(
+        text.contains("Context incomplete: references omitted (workbenches)"),
+        "{text}"
+    );
+    assert!(text.contains("series onboard-wave:\n"), "{text}");
+    assert!(
+        text.contains(&format!("  {open_no_ps}  [no-patchset]\n")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("  {approved_id}  [approved]\n")),
+        "{text}"
+    );
+    assert!(text.contains("ungrouped:\n"), "{text}");
+    assert!(
+        text.contains(&format!("  {ungrouped_id}  [snapshotted]\n")),
+        "{text}"
+    );
+}
+
+#[test]
+fn startup_planning_only_surfaces_open_items_questions_lanes_and_recent_session_without_leaking_prose(
+) {
+    let repo = Repo::new();
+    let sess = "019f0000-0000-7000-8000-000000000099";
+
+    // Write planning artifacts under an explicit harness + session, with CANARY prose.
+    let write_artifact = |topic: &str, kind: &str, body: &str| -> String {
+        let src = repo.home.join(format!("{topic}-{kind}.md"));
+        fs::write(&src, body).unwrap();
+        let out = stdout(
+            repo.arc(&repo.root)
+                .env("ARC_HARNESS", "claude")
+                .env("ARC_SESSION", sess)
+                .args([
+                    "journal",
+                    "note",
+                    topic,
+                    "--kind",
+                    kind,
+                    "--body-file",
+                    src.to_str().unwrap(),
+                ]),
+        );
+        Path::new(out.trim())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let disc = write_artifact(
+        "design-call",
+        "discussion",
+        "# CANARY discussion title\n\nCANARY body\n",
+    );
+    let plan = write_artifact(
+        "rollout-plan",
+        "plan",
+        "# CANARY plan title\n\nCANARY plan\n",
+    );
+    let handoff = write_artifact(
+        "mid-flight",
+        "handoff",
+        "# CANARY handoff\n\nCANARY details\n",
+    );
+    let todo = write_artifact("open-follow", "todo", "# CANARY todo\n");
+    let consumed_todo = write_artifact("done-follow", "todo", "# CANARY consumed\n");
+    stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", sess)
+            .args(["journal", "consume", &consumed_todo, "--outcome", "done"]),
+    );
+
+    stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", sess)
+            .args([
+                "journal",
+                "question",
+                &disc,
+                "--placement",
+                "opening",
+                "--option",
+                "alpha",
+                "--option",
+                "beta",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("CANARY question body\n"),
+    );
+    let q1 = recorded_journal_event(&repo)["question_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", sess)
+            .args([
+                "journal",
+                "question",
+                &disc,
+                "--placement",
+                "opening",
+                "--option",
+                "yes",
+                "--option",
+                "no",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("CANARY answered question\n"),
+    );
+    let q2 = recorded_journal_event(&repo)["question_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", sess)
+            .args([
+                "journal",
+                "answer",
+                &disc,
+                "--question",
+                &q2,
+                "--option",
+                "yes",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("CANARY answer\n"),
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", sess)
+            .args([
+                "journal",
+                "lane",
+                "open",
+                "planning-lane",
+                "--status",
+                "CANARY lane status",
+            ]),
+    );
+    let wb_path = PathBuf::from(
+        stdout(
+            repo.arc(&repo.root)
+                .env("ARC_HARNESS", "claude")
+                .env("ARC_SESSION", sess)
+                .args([
+                    "journal",
+                    "workbench",
+                    "design-bench",
+                    "--purpose",
+                    "CANARY purpose",
+                ]),
+        )
+        .lines()
+        .last()
+        .unwrap()
+        .trim(),
+    );
+    // Lock workbench directory so any accidental FS walk would fail or leak.
+    fs::write(wb_path.join("CANARY.txt"), "secret").unwrap();
+    fs::set_permissions(&wb_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let view = startup(&repo, &repo.root, &[]);
+    let text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    fs::set_permissions(&wb_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(view["selection"], "no-ledger", "{view}");
+    assert_eq!(view["safe_read"], "planning", "{view}");
+    assert_eq!(view["exits"]["open_items"], 4, "{view}");
+    assert_eq!(view["exits"]["open_questions"], 1, "{view}");
+    assert_eq!(view["exits"]["active_lanes"], 1, "{view}");
+    assert_eq!(view["exits"]["open_workbenches"], 1, "{view}");
+
+    let open_files: Vec<&str> = view["open_items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["file"].as_str().unwrap())
+        .collect();
+    for expected in [&disc, &plan, &handoff, &todo] {
+        assert!(
+            open_files.contains(&expected.as_str()),
+            "missing {expected} in {view}"
+        );
+    }
+    assert!(
+        !open_files.contains(&consumed_todo.as_str()),
+        "consumed leaked: {view}"
+    );
+
+    assert_eq!(
+        view["open_questions"],
+        serde_json::json!([{"id": q1, "file": disc, "settle_by": "person"}]),
+        "{view}"
+    );
+    assert_eq!(
+        view["active_lanes"],
+        serde_json::json!(["planning-lane"]),
+        "{view}"
+    );
+    assert_eq!(view["recent_session"]["harness"], "claude", "{view}");
+    assert_eq!(view["recent_session"]["session"], sess, "{view}");
+    assert_eq!(view["recent_session"]["workbenches"], 1, "{view}");
+    assert!(
+        view["recent_session"]["artifacts"].as_u64().unwrap() >= 4,
+        "{view}"
+    );
+
+    assert!(text.len() <= 8192 && !text.contains("CANARY"), "{text}");
+    for (i, line) in text.lines().enumerate() {
+        assert_eq!(
+            line,
+            line.trim_end(),
+            "trailing ws on line {}:\n{text}",
+            i + 1
+        );
+    }
+    assert!(
+        text.contains("Context incomplete: no open change; active planning context present"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "Inspect only: arc resume  (or arc catchup; arc rescue --session {sess})"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("open_items:"), "{text}");
+    assert!(text.contains("open_questions:"), "{text}");
+    assert!(text.contains("active_lanes: planning-lane"), "{text}");
+    assert!(text.contains("recent_session:"), "{text}");
+
+    // Also verify with a closed change (selection == "no-match") that planning
+    // context stays surfaced with safe_read == "planning".
+    let closed_id = begin_change(&repo, "already-done", None);
+    stdout(
+        repo.arc(&repo.root)
+            .args(["close", &closed_id, "--abandoned"]),
+    );
+    let nm = startup(&repo, &repo.root, &[]);
+    assert_eq!(nm["selection"], "no-match", "{nm}");
+    assert_eq!(nm["safe_read"], "planning", "{nm}");
+    assert_eq!(nm["exits"]["open_changes"], 0, "{nm}");
+    assert_eq!(nm["exits"]["open_items"], 4, "{nm}");
+}
+
+#[test]
+fn resume_without_matching_change_falls_back_to_planning_context_and_keeps_explicit_strict() {
+    let repo = Repo::new();
+
+    // (a) Git repo with no ledger / no open changes, only planning context.
+    let (_, disc) = journal_artifact(
+        &repo,
+        "arch-choice",
+        "discussion",
+        "# Architecture Choice\n\nBody.\n",
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "question",
+                &disc,
+                "--placement",
+                "opening",
+                "--option",
+                "one",
+                "--option",
+                "two",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("Pick one or two?\n"),
+    );
+    let q_arch = recorded_journal_event(&repo)["question_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    stdout(repo.arc(&repo.root).args([
+        "progress",
+        "start",
+        "prep-series",
+        "--title",
+        "Prep Series",
+        "--item",
+        "Draft design",
+    ]));
+    stdout(repo.arc(&repo.root).args([
+        "journal",
+        "workbench",
+        "prep-bench",
+        "--purpose",
+        "Scratch exploration",
+    ]));
+    stdout(repo.arc(&repo.root).args([
+        "journal",
+        "lane",
+        "open",
+        "prep-lane",
+        "--status",
+        "scoping",
+    ]));
+
+    assert!(!repo.root.join(".git/arc").exists());
+    let md = stdout(repo.arc(&repo.root).arg("resume"));
+    assert!(
+        !repo.root.join(".git/arc").exists(),
+        "bare resume planning fallback must not create .git/arc"
+    );
+    for expected in [
+        "# Planning Context",
+        "## Active Series",
+        "Prep Series",
+        "## Open Workbenches",
+        "Scratch exploration",
+        "## Open Journal Items",
+        &disc,
+        "## Open Questions",
+        &q_arch,
+        "## Lanes",
+        "prep-lane",
+        "## Recent Sessions",
+    ] {
+        assert!(md.contains(expected), "missing `{expected}` in:\n{md}");
+    }
+
+    let j = json_stdout(repo.arc(&repo.root).args(["resume", "--json"]));
+    assert_eq!(j["schema"], "arc-resume/8", "{j}");
+    assert_eq!(j["mode"], "planning", "{j}");
+    assert_eq!(j["open_changes"], serde_json::json!([]), "{j}");
+    assert_eq!(j["active_series"].as_array().unwrap().len(), 1, "{j}");
+    assert_eq!(j["open_workbenches"].as_array().unwrap().len(), 1, "{j}");
+    assert_eq!(j["open_items"].as_array().unwrap().len(), 1, "{j}");
+    assert_eq!(j["open_questions"].as_array().unwrap().len(), 1, "{j}");
+    assert_eq!(j["lanes"].as_array().unwrap().len(), 1, "{j}");
+    assert!(!j["recent_sessions"].as_array().unwrap().is_empty(), "{j}");
+    assert_eq!(
+        stdout(repo.arc(&repo.root).args(["resume", "--get", "mode"]))
+            .trim()
+            .trim_matches('"'),
+        "planning"
+    );
+
+    // (b) Git repo with multiple open changes in other worktrees: bare `arc resume`
+    // from repo root succeeds and lists open_changes instead of failing.
+    let c1 = begin_change(&repo, "alpha-work", None);
+    let (c2, wt2, _) = change_with_patchset(&repo, "beta-work");
+    stdout(
+        repo.arc(&repo.root)
+            .args(["progress", "link", "prep-series", "i1", &c1]),
+    );
+    let root_md = stdout(repo.arc(&repo.root).arg("resume"));
+    assert!(root_md.contains("## Open Changes"), "{root_md}");
+    assert!(root_md.contains(&c1), "{root_md}");
+    assert!(root_md.contains(&c2), "{root_md}");
+    assert!(root_md.contains("no-patchset"), "{root_md}");
+    assert!(root_md.contains("snapshotted"), "{root_md}");
+
+    let root_json = json_stdout(repo.arc(&repo.root).args(["resume", "--json"]));
+    assert_eq!(root_json["schema"], "arc-resume/8", "{root_json}");
+    assert_eq!(root_json["mode"], "planning", "{root_json}");
+    assert_eq!(
+        root_json["open_changes"].as_array().unwrap().len(),
+        2,
+        "{root_json}"
+    );
+
+    // Inside a change worktree, `arc resume --json` still resolves that change.
+    let wt_json = json_stdout(repo.arc(&wt2).args(["resume", "--json"]));
+    assert_eq!(wt_json["schema"], "arc-resume/8", "{wt_json}");
+    assert_eq!(wt_json["mode"], "change", "{wt_json}");
+    assert_eq!(wt_json["status"]["change_id"], c2, "{wt_json}");
+
+    // (c) Explicit missing change still errors cleanly.
+    repo.arc(&repo.root)
+        .args(["resume", "nonexistent-change"])
+        .assert()
+        .failure();
+
+    // (d) Outside Git: bound local journal succeeds in planning mode; unbound fails.
+    let bound = repo.home.join("bound-planning");
+    fs::create_dir(&bound).unwrap();
+    stdout(repo.arc(&bound).args(["journal", "bind"]));
+    let note_src = repo.home.join("bound-todo.md");
+    fs::write(&note_src, "# Bound Todo\n").unwrap();
+    stdout(repo.arc(&bound).args([
+        "journal",
+        "todo",
+        "bound-task",
+        "--body-file",
+        note_src.to_str().unwrap(),
+    ]));
+    let bound_json = json_stdout(repo.arc(&bound).args(["resume", "--json"]));
+    assert_eq!(bound_json["schema"], "arc-resume/8", "{bound_json}");
+    assert_eq!(bound_json["mode"], "planning", "{bound_json}");
+    assert_eq!(
+        bound_json["open_items"].as_array().unwrap().len(),
+        1,
+        "{bound_json}"
+    );
+
+    let unbound = repo.home.join("unbound-planning");
+    fs::create_dir(&unbound).unwrap();
+    repo.arc(&unbound).arg("resume").assert().failure();
+}

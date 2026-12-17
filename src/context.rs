@@ -855,8 +855,82 @@ pub(crate) fn shell_quote(value: &str) -> String {
 #[derive(Serialize)]
 struct ResumeOutput {
     schema: &'static str,
+    mode: &'static str,
     status: StatusOutput,
     journal: journal::ContextJournal,
+}
+
+#[derive(Serialize)]
+struct PlanningSeries {
+    file: String,
+    title: String,
+    open: usize,
+    total: usize,
+}
+
+#[derive(Serialize)]
+struct PlanningWorkbench {
+    name: String,
+    purpose: String,
+    facts: String,
+    stale: bool,
+}
+
+#[derive(Serialize)]
+struct PlanningOpenItem {
+    file: String,
+    kind: String,
+    topic: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heading: Option<String>,
+    tier: &'static str,
+}
+
+#[derive(Serialize)]
+struct PlanningQuestion {
+    file: String,
+    question: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heading: Option<String>,
+    settle_by: String,
+    asked_at: String,
+}
+
+#[derive(Serialize)]
+struct PlanningChange {
+    change_id: String,
+    title: String,
+    branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<String>,
+    stage: &'static str,
+    has_patchset: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    series: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PlanningSession {
+    harness: String,
+    session: String,
+    last_activity: String,
+    artifacts: usize,
+    workbenches: usize,
+}
+
+#[derive(Serialize)]
+struct PlanningResumeOutput {
+    schema: &'static str,
+    mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal_dir: Option<String>,
+    active_series: Vec<PlanningSeries>,
+    open_workbenches: Vec<PlanningWorkbench>,
+    open_items: Vec<PlanningOpenItem>,
+    open_questions: Vec<PlanningQuestion>,
+    lanes: Vec<journal::LaneEntry>,
+    open_changes: Vec<PlanningChange>,
+    recent_sessions: Vec<PlanningSession>,
 }
 
 pub fn resume(
@@ -866,17 +940,50 @@ pub fn resume(
     get: Option<&str>,
     fields: Option<&str>,
 ) -> Result<()> {
-    let store = ctx.store()?;
-    let change_id = resolve_change_or_infer(&store, &ctx.cwd, reference)?;
-    let (_, state) = ctx.load_state(&store, &change_id)?;
-    let status = commands::status_output(ctx, &store, &state)?;
+    if let Some(reference) = reference {
+        let store = ctx.store()?;
+        let change_id = store.resolve_change(reference)?;
+        return resume_change(ctx, &store, &change_id, json, get, fields);
+    }
+
+    match Store::discover_existing_for_reading(&ctx.cwd) {
+        Ok(Some(store)) => {
+            if let Some(change_id) = infer_change(&store, &ctx.cwd)? {
+                let store = ctx.store()?;
+                return resume_change(ctx, &store, &change_id, json, get, fields);
+            }
+            resume_planning(ctx, Some(&store), json, get, fields)
+        }
+        Ok(None) => resume_planning(ctx, None, json, get, fields),
+        Err(error) if not_inside_git_repository(&error) => {
+            if journal::resolve_dir(&ctx.cwd).is_ok() {
+                resume_planning(ctx, None, json, get, fields)
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn resume_change(
+    ctx: &Ctx,
+    store: &Store,
+    change_id: &str,
+    json: bool,
+    get: Option<&str>,
+    fields: Option<&str>,
+) -> Result<()> {
+    let (_, state) = ctx.load_state(store, change_id)?;
+    let status = commands::status_output(ctx, store, &state)?;
     let journal =
-        journal::context_for_change(ctx, &store, &state, status.report.current_head.as_deref())?;
+        journal::context_for_change(ctx, store, &state, status.report.current_head.as_deref())?;
 
     if json || get.is_some() || fields.is_some() {
         commands::print_projected(
             serde_json::to_value(ResumeOutput {
                 schema: "arc-resume/8",
+                mode: "change",
                 status,
                 journal,
             })?,
@@ -1040,6 +1147,375 @@ pub fn resume(
         journal.render_markdown();
     }
     Ok(())
+}
+
+fn resume_planning(
+    ctx: &Ctx,
+    store: Option<&Store>,
+    json: bool,
+    get: Option<&str>,
+    fields: Option<&str>,
+) -> Result<()> {
+    let states = match store {
+        Some(store) => store.readable_states()?,
+        None => BTreeMap::new(),
+    };
+    let journal_dir = journal::resolve_dir(&ctx.cwd).ok();
+    let events = journal_dir
+        .as_deref()
+        .and_then(|dir| journal::local_events(dir).ok().flatten())
+        .unwrap_or_default();
+
+    let mut change_series: BTreeMap<String, String> = BTreeMap::new();
+    let mut active_series: Vec<PlanningSeries> = journal::series::active_in(&events)
+        .into_iter()
+        .map(|plan| {
+            let mut total = 0usize;
+            let mut open = 0usize;
+            for item in plan.items.iter().filter(|item| item.stands()) {
+                total += 1;
+                let complete =
+                    if let Some(id) = item.change.as_deref().filter(|_| item.project.is_none()) {
+                        change_series
+                            .entry(id.to_owned())
+                            .or_insert_with(|| plan.file.clone());
+                        states
+                            .get(id)
+                            .and_then(|s| s.closure.as_ref())
+                            .is_some_and(|c| c.outcome == crate::model::Closure::Integrated)
+                    } else {
+                        item.change.is_none() && item.state == journal::series::ItemState::Done
+                    };
+                if !complete {
+                    open += 1;
+                }
+            }
+            PlanningSeries {
+                file: plan.file,
+                title: plan.title,
+                open,
+                total,
+            }
+        })
+        .collect();
+    active_series.sort_by(|a, b| {
+        (a.open == 0)
+            .cmp(&(b.open == 0))
+            .then_with(|| b.file.cmp(&a.file))
+    });
+
+    let mut open_workbenches = Vec::new();
+    let mut open_items = Vec::new();
+    let mut open_questions = Vec::new();
+    if journal_dir.is_some() {
+        if let Ok(collected) = journal::collect_open(ctx, None, true) {
+            open_workbenches = collected
+                .workbenches
+                .iter()
+                .map(|wb| PlanningWorkbench {
+                    name: wb.name().to_owned(),
+                    purpose: wb.purpose().to_owned(),
+                    facts: wb.facts(),
+                    stale: wb.is_stale(),
+                })
+                .collect();
+            let tiers = journal::TierSelection::of(&collected, None);
+            for (tier, entries) in [
+                ("primary", tiers.open),
+                ("later", tiers.later),
+                ("feature-request", tiers.feature_requests),
+                ("feedback", tiers.feedback),
+            ] {
+                for entry in entries {
+                    open_items.push(PlanningOpenItem {
+                        file: entry.file.clone(),
+                        kind: entry.kind.clone().unwrap_or_default(),
+                        topic: entry.topic.clone(),
+                        heading: entry.heading.clone(),
+                        tier,
+                    });
+                }
+            }
+            open_questions = collected
+                .questions
+                .into_iter()
+                .filter(|q| q.disposition == journal::QuestionDisposition::Open)
+                .map(|q| PlanningQuestion {
+                    file: q.question.file,
+                    question: q.question.question,
+                    heading: q.question.heading,
+                    settle_by: q.question.settle_by.unwrap_or_else(|| "person".to_owned()),
+                    asked_at: q.question.asked_at,
+                })
+                .collect();
+        }
+    }
+
+    let mut lanes = journal::lanes_from_journal(&events, chrono::Utc::now());
+    lanes.sort_by(|a, b| {
+        (a.state != "live")
+            .cmp(&(b.state != "live"))
+            .then_with(|| b.last_activity.cmp(&a.last_activity))
+            .then_with(|| a.topic.cmp(&b.topic))
+    });
+
+    let mut open_change_states: Vec<&ChangeState> =
+        states.values().filter(|state| !state.is_closed()).collect();
+    open_change_states.sort_by(|a, b| {
+        startup::latest_activity(b)
+            .cmp(&startup::latest_activity(a))
+            .then_with(|| a.change_id.cmp(&b.change_id))
+    });
+    let open_changes: Vec<PlanningChange> = open_change_states
+        .into_iter()
+        .map(|state| PlanningChange {
+            change_id: state.change_id.clone(),
+            title: state.title.clone(),
+            branch: state.branch.clone(),
+            worktree: state.worktree.clone(),
+            stage: startup::choice_stage(state),
+            has_patchset: state.latest_patchset().is_some(),
+            series: change_series.get(&state.change_id).cloned(),
+        })
+        .collect();
+
+    let recent_sessions = planning_recent_sessions(&events);
+
+    let output = PlanningResumeOutput {
+        schema: "arc-resume/8",
+        mode: "planning",
+        journal_dir: journal_dir.map(|dir| dir.display().to_string()),
+        active_series,
+        open_workbenches,
+        open_items,
+        open_questions,
+        lanes,
+        open_changes,
+        recent_sessions,
+    };
+
+    if json || get.is_some() || fields.is_some() {
+        commands::print_projected(serde_json::to_value(output)?, get, fields)?;
+        return Ok(());
+    }
+
+    println!("# Planning Context");
+    println!("\n- No open change matches `{}`.", ctx.cwd.display());
+    if let Some(dir) = &output.journal_dir {
+        println!("- Journal: `{dir}`");
+    }
+
+    let empty = output.open_changes.is_empty()
+        && output.active_series.is_empty()
+        && output.open_workbenches.is_empty()
+        && output.open_items.is_empty()
+        && output.open_questions.is_empty()
+        && output.lanes.is_empty();
+    if empty {
+        println!("\n- No open changes, active series, workbenches, or open journal items found.");
+    }
+
+    if !output.open_changes.is_empty() {
+        println!("\n## Open Changes\n");
+        for change in &output.open_changes {
+            let status = if !change.has_patchset {
+                "no-patchset"
+            } else {
+                change.stage
+            };
+            let series = change
+                .series
+                .as_deref()
+                .and_then(|file| journal::parse_artifact_name(file).map(|(_, topic, _)| topic))
+                .map(|slug| format!(" (series {slug})"))
+                .unwrap_or_default();
+            let wt = change
+                .worktree
+                .as_deref()
+                .map(|path| format!(" — `{path}`"))
+                .unwrap_or_default();
+            println!(
+                "- `{}` [{status}]{series}: {}{wt}",
+                change.change_id,
+                crate::render::one_line(&change.title)
+            );
+        }
+    }
+
+    if !output.active_series.is_empty() {
+        println!("\n## Active Series\n");
+        for series in &output.active_series {
+            println!(
+                "- `{}` — {} ({}/{} open)",
+                series.file,
+                crate::render::one_line(&series.title),
+                series.open,
+                series.total
+            );
+        }
+    }
+
+    if !output.open_workbenches.is_empty() {
+        println!("\n## Open Workbenches\n");
+        for wb in &output.open_workbenches {
+            let stale = if wb.stale { " [stale]" } else { "" };
+            println!(
+                "- `{}`{stale} — {} ({})",
+                wb.name,
+                crate::render::one_line(&wb.purpose),
+                wb.facts
+            );
+        }
+    }
+
+    if !output.open_items.is_empty() {
+        println!("\n## Open Journal Items\n");
+        for item in &output.open_items {
+            let label = item.heading.as_deref().unwrap_or(&item.topic);
+            let tier = if item.tier == "primary" {
+                String::new()
+            } else {
+                format!(" ({})", item.tier)
+            };
+            println!(
+                "- `{}` [{}]{tier} — {}",
+                item.file,
+                item.kind,
+                crate::render::one_line(label)
+            );
+        }
+    }
+
+    if !output.open_questions.is_empty() {
+        println!("\n## Open Questions\n");
+        for q in &output.open_questions {
+            let text = q
+                .heading
+                .as_deref()
+                .map(crate::render::one_line)
+                .unwrap_or_else(|| "(no heading)".to_owned());
+            println!(
+                "- `{}` `{}` [settle: {}] — {text}",
+                q.file, q.question, q.settle_by
+            );
+        }
+    }
+
+    if !output.lanes.is_empty() {
+        println!("\n## Lanes\n");
+        for lane in &output.lanes {
+            let status = lane
+                .status
+                .as_deref()
+                .map(|s| format!(" — {}", crate::render::one_line(s)))
+                .unwrap_or_default();
+            println!(
+                "- `{}` [{}] ({}){status}",
+                lane.topic, lane.state, lane.owner
+            );
+        }
+    }
+
+    if !output.recent_sessions.is_empty() {
+        println!("\n## Recent Sessions\n");
+        for session in &output.recent_sessions {
+            println!(
+                "- `{}` `{}` — last activity {} ({} artifacts, {} workbenches)",
+                session.harness,
+                session.session,
+                session.last_activity,
+                session.artifacts,
+                session.workbenches
+            );
+        }
+    }
+
+    if !output.open_changes.is_empty() {
+        println!(
+            "\nNext step: `arc resume <CHANGE>` (or cd to a change worktree; `arc catchup` for the full queue)"
+        );
+    } else if !output.active_series.is_empty() {
+        println!("\nNext step: `arc progress` (or `arc catchup`; `arc journal open`)");
+    } else if !output.open_items.is_empty() || !output.open_workbenches.is_empty() {
+        println!("\nNext step: `arc journal open` (or `arc catchup`)");
+    } else {
+        println!("\nNext step: `arc catchup` (or `arc guide orient`)");
+    }
+    Ok(())
+}
+
+fn planning_recent_sessions(events: &[journal::JournalEvent]) -> Vec<PlanningSession> {
+    struct Acc<'a> {
+        last_ts: Option<chrono::DateTime<chrono::Utc>>,
+        last_idx: usize,
+        artifacts: BTreeSet<&'a str>,
+        workbenches: BTreeSet<String>,
+    }
+    let mut sessions: BTreeMap<(&str, &str), Acc<'_>> = BTreeMap::new();
+    for (idx, event) in events.iter().enumerate() {
+        if !event.known() {
+            continue;
+        }
+        let (Some(harness), Some(session)) = (event.harness(), event.session()) else {
+            continue;
+        };
+        let ts = event.timestamp();
+        let acc = sessions.entry((harness, session)).or_insert_with(|| Acc {
+            last_ts: ts,
+            last_idx: idx,
+            artifacts: BTreeSet::new(),
+            workbenches: BTreeSet::new(),
+        });
+        acc.last_ts = acc.last_ts.max(ts);
+        acc.last_idx = idx;
+        if matches!(event.event.as_str(), "note" | "transition") {
+            if let Some(file) = event.file.as_deref() {
+                acc.artifacts.insert(file);
+            }
+        } else if matches!(
+            event.event.as_str(),
+            "workbench-opened" | "workbench-adopted" | "workbench-linked"
+        ) {
+            if let Ok(raw) = serde_json::to_value(event) {
+                if let Some(wb) = raw.get("workbench").and_then(serde_json::Value::as_str) {
+                    acc.workbenches.insert(wb.to_owned());
+                }
+            }
+        }
+    }
+    let mut ordered: Vec<_> = sessions
+        .into_iter()
+        .filter_map(|((harness, session), acc)| {
+            let ts = acc.last_ts?;
+            Some((
+                ts,
+                acc.last_idx,
+                harness,
+                session,
+                acc.artifacts.len(),
+                acc.workbenches.len(),
+            ))
+        })
+        .collect();
+    ordered.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(b.2))
+            .then_with(|| a.3.cmp(b.3))
+    });
+    ordered
+        .into_iter()
+        .take(5)
+        .map(
+            |(ts, _, harness, session, artifacts, workbenches)| PlanningSession {
+                harness: harness.to_owned(),
+                session: session.to_owned(),
+                last_activity: ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                artifacts,
+                workbenches,
+            },
+        )
+        .collect()
 }
 
 pub fn prompt(ctx: &Ctx, reference: Option<&str>) -> Result<()> {
