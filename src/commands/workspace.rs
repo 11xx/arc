@@ -242,6 +242,7 @@ fn observe_changes(ctx: &Ctx, store: &Store, anchor: &Path) -> Result<crate::inb
 /// project to appear, not a case for the empty filter.
 fn inbox_has_rows(inbox: &crate::inbox::Inbox) -> bool {
     !inbox.needs_review.is_empty()
+        || !inbox.opened.is_empty()
         || !inbox.iterating.is_empty()
         || !inbox.changes_requested.is_empty()
         || !inbox.ready_to_integrate.is_empty()
@@ -1298,6 +1299,7 @@ impl ProjectBacklog {
         !self.needs_review.is_empty()
             || !self.no_patchset.is_empty()
             || !self.changes.needs_review.is_empty()
+            || !self.changes.opened.is_empty()
             || !self.changes.iterating.is_empty()
             || !self.changes.changes_requested.is_empty()
             || !self.changes.ready_to_integrate.is_empty()
