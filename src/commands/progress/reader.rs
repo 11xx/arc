@@ -132,6 +132,9 @@ pub(crate) struct ItemRow {
     /// Names of covering probes on the shipped brief that proved this item.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) proved_by: Vec<String>,
+    /// Latest recorded activity timestamp from the linked change (when linked).
+    #[serde(skip)]
+    pub(crate) last_activity_at: Option<DateTime<Utc>>,
 }
 
 /// One unsatisfied prerequisite or wave barrier blocking an item.
@@ -288,6 +291,7 @@ impl ItemRow {
             proof_required: false,
             proved: false,
             proved_by: Vec::new(),
+            last_activity_at: None,
         }
     }
 
@@ -377,6 +381,10 @@ pub(crate) struct SeriesReport {
     pub(crate) counts: Counts,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_integration: Option<Integration>,
+    /// Newest activity timestamp across this series's journal events and its
+    /// linked changes, used to order series newest-activity-first.
+    #[serde(skip)]
+    pub(crate) last_activity_at: Option<DateTime<Utc>>,
 }
 
 /// A related series from another project, in compact form.
@@ -586,6 +594,7 @@ impl Ledger {
                 .then(|| format!("{} via {}", claim.owner.actor, claim.owner.harness))
         });
         row.stage = recorded_stage(&state, &mut row);
+        row.last_activity_at = Some(change_last_activity(&state));
         if self.coordination {
             return Ok(row);
         }
@@ -600,6 +609,17 @@ impl Ledger {
         }
         if row.in_flight() {
             row.dispatch = self.open_dispatch(change)?;
+            if let Some(dispatch_at) = row
+                .dispatch
+                .as_ref()
+                .and_then(|d| DateTime::parse_from_rfc3339(&d.at).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+            {
+                row.last_activity_at = Some(
+                    row.last_activity_at
+                        .map_or(dispatch_at, |prev| prev.max(dispatch_at)),
+                );
+            }
         }
         Ok(row)
     }
@@ -1685,12 +1705,68 @@ pub(crate) fn last_integration(rows: &[ItemRow]) -> Option<Integration> {
         .max_by(|left, right| left.at.cmp(&right.at))
 }
 
+/// Latest recorded timestamp across a change's lifecycle events.
+fn change_last_activity(state: &ChangeState) -> DateTime<Utc> {
+    let mut latest = state.opened_at;
+    let bump = |latest: &mut DateTime<Utc>, ts: DateTime<Utc>| {
+        if ts > *latest {
+            *latest = ts;
+        }
+    };
+    for patchset in &state.patchsets {
+        bump(&mut latest, patchset.created_at);
+    }
+    for brief in &state.briefs {
+        bump(&mut latest, brief.ts);
+    }
+    for verification in &state.verifications {
+        bump(&mut latest, verification.created_at);
+    }
+    for verdict in &state.verdicts {
+        bump(&mut latest, verdict.created_at);
+    }
+    for message in &state.messages {
+        bump(&mut latest, message.created_at);
+    }
+    if let Some(claim) = &state.claim {
+        bump(&mut latest, claim.last_activity_at);
+    }
+    if let Some(closure) = &state.closure {
+        bump(&mut latest, closure.created_at);
+    }
+    latest
+}
+
+/// Sort series reports newest-activity-first with a deterministic tiebreak on
+/// filename descending.
+pub(crate) fn sort_series_newest_first(reports: &mut [SeriesReport]) {
+    reports.sort_by(|a, b| {
+        b.last_activity_at
+            .cmp(&a.last_activity_at)
+            .then_with(|| b.file.cmp(&a.file))
+    });
+}
+
 pub(crate) fn series_report(
     series: &Series,
     reader: &Reader,
     relations: Vec<Relation>,
 ) -> Result<SeriesReport> {
     let rows = reader.rows(series)?;
+    let last_landing = last_integration(&rows);
+    let mut last_activity_at = series.last_event_at;
+    for row in &rows {
+        if let Some(ts) = row.last_activity_at {
+            last_activity_at = Some(last_activity_at.map_or(ts, |prev| prev.max(ts)));
+        }
+    }
+    if let Some(ts) = last_landing
+        .as_ref()
+        .and_then(|landing| DateTime::parse_from_rfc3339(&landing.at).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+    {
+        last_activity_at = Some(last_activity_at.map_or(ts, |prev| prev.max(ts)));
+    }
     Ok(SeriesReport {
         file: series.file.clone(),
         title: series.title.clone(),
@@ -1702,7 +1778,8 @@ pub(crate) fn series_report(
         waves: series.waves.clone(),
         related: relations,
         counts: counts(series, &rows),
-        last_integration: last_integration(&rows),
+        last_integration: last_landing,
+        last_activity_at,
         items: rows,
     })
 }
@@ -1848,6 +1925,9 @@ pub(crate) fn build(ctx: &Ctx, name: Option<&str>, ready_only: bool) -> Result<P
         }
         reports.push(series_rep);
     }
+    if name.is_none() {
+        sort_series_newest_first(&mut reports);
+    }
     let related = reads
         .into_iter()
         .map(|(relation, read, from)| related_report(&registry, read, &relation.file, from, now))
@@ -1943,7 +2023,7 @@ pub(crate) fn project_series(
         &questions,
         now,
     );
-    let reports = active
+    let mut reports: Vec<SeriesReport> = active
         .iter()
         .map(|series| {
             let relations = series
@@ -1961,9 +2041,10 @@ pub(crate) fn project_series(
                 .collect();
             series_report(series, &reader, relations)
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
+    sort_series_newest_first(&mut reports);
     dependencies.extend(reader.take_touched_projects());
-    reports
+    Ok(reports)
 }
 
 /// Fill each relation's `mutual` from the series this command read: `true`

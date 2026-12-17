@@ -35,8 +35,9 @@ const WORKSPACE_PROGRESS_SCHEMA: &str = "arc-workspace-progress/1";
 pub struct ProgressArgs {
     #[command(subcommand)]
     command: Option<ProgressCmd>,
-    /// A series, by filename or topic. Omitted, every series of this project
-    /// that is not retired
+    /// A series, by filename or topic. Omitted, every unretired series of this
+    /// project, ordered newest-activity-first; series with 0 open and 0 in
+    /// flight collapse into a `ready to retire` section after active work
     series: Option<String>,
     /// Print the complete text, one fact per line and never painted,
     /// instead of the terminal view
@@ -49,8 +50,8 @@ pub struct ProgressArgs {
     /// not waiting on a person)
     #[arg(long)]
     ready: bool,
-    /// Expand 100%-complete unretired series in the terminal listing instead of
-    /// collapsing each to one summary line
+    /// Expand retired-candidate series (`0 open`, `0 in flight`) and folded
+    /// settled items in the terminal listing instead of collapsing them
     #[arg(long, conflicts_with = "settlement")]
     all: bool,
     /// Trace intent for one named series, including removed items and
@@ -82,10 +83,14 @@ impl Form {
 
 #[derive(Subcommand)]
 pub enum ProgressCmd {
-    /// List every active (non-retired) series of this project
+    /// List every active (non-retired) series of this project, newest-activity-first
     ///
     /// Equivalent to bare `arc progress`, accepting `--plain`, `--json`,
-    /// `--ready`, and `--all`.
+    /// `--ready`, and `--all`. In the default terminal view, series with
+    /// remaining open or in-flight work appear first (folding settled rows
+    /// when listing multiple active series or many settled items), and
+    /// unretired `0 open` / `0 in flight` series collapse into a separate
+    /// `ready to retire` section.
     List {
         /// Print the complete text, one fact per line and never painted,
         /// instead of the terminal view
@@ -98,8 +103,8 @@ pub enum ProgressCmd {
         /// not waiting on a person)
         #[arg(long)]
         ready: bool,
-        /// Expand 100%-complete unretired series in the terminal listing
-        /// instead of collapsing each to one summary line
+        /// Expand retired-candidate series (`0 open`, `0 in flight`) and folded
+        /// settled items in the terminal listing instead of collapsing them
         #[arg(long)]
         all: bool,
     },

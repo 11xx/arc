@@ -19,6 +19,10 @@ const DETAIL: usize = 20;
 /// Maximum open person questions shown inline in a default terminal listing
 /// before pointing to `arc journal questions` or `--all`.
 const WAITING_QUESTIONS_DEFAULT_LIMIT: usize = 5;
+/// Maximum settled rows shown inline for a single active series in bare
+/// `arc progress` before folding them into a compact summary line. When
+/// multiple active series are listed, settled rows always fold.
+const SETTLED_INLINE_LIMIT: usize = 3;
 
 pub(super) struct View {
     look: Look,
@@ -40,22 +44,46 @@ impl View {
     }
 
     /// One project's report: its series, the related series of other
-    /// projects, then the questions that wait on a person. When
-    /// `collapse_complete` is set, 100%-complete unretired series collapse to
-    /// one line with a retire hint and verbose waiting-question lists cap to
-    /// a compact preview.
-    pub(super) fn project(&mut self, report: &ProgressReport, collapse_complete: bool) {
+    /// projects, then the questions that wait on a person. When `compact` is
+    /// set, active series with remaining work appear first (folding settled
+    /// items when multiple active series are shown or many items are settled),
+    /// unretired series with `0 open` and `0 in flight` collapse into a
+    /// separate `ready to retire` section with retire hints, and verbose
+    /// waiting-question lists cap to a compact preview.
+    pub(super) fn project(&mut self, report: &ProgressReport, compact: bool) {
         if report.series.is_empty() {
             self.lines.push(
                 "no active progress series; start one with `arc progress start <topic> --title <title>`"
                     .to_string(),
             );
         }
-        for series in &report.series {
-            self.blank();
-            if collapse_complete && is_complete_unretired(series) {
-                self.series_collapsed(series);
-            } else {
+        if compact {
+            let (retire_candidates, active): (Vec<&SeriesReport>, Vec<&SeriesReport>) = report
+                .series
+                .iter()
+                .partition(|series| is_retire_candidate(series));
+            let multiple_active = active.len() > 1;
+            for series in &active {
+                self.blank();
+                let settled_count = series
+                    .items
+                    .iter()
+                    .filter(|row| is_settled_row(row))
+                    .count();
+                let fold_settled =
+                    settled_count > 0 && (multiple_active || settled_count > SETTLED_INLINE_LIMIT);
+                self.series_with_mode(series, fold_settled);
+            }
+            if !retire_candidates.is_empty() {
+                self.section(&format!("ready to retire ({})", retire_candidates.len()));
+                self.blank();
+                for series in &retire_candidates {
+                    self.series_collapsed(series);
+                }
+            }
+        } else {
+            for series in &report.series {
+                self.blank();
                 self.series(series);
             }
         }
@@ -72,7 +100,7 @@ impl View {
                 report.waiting_on_person.len()
             ));
             self.blank();
-            let shown = if collapse_complete {
+            let shown = if compact {
                 report
                     .waiting_on_person
                     .len()
@@ -147,25 +175,59 @@ impl View {
     }
 
     fn series_collapsed(&mut self, series: &SeriesReport) {
-        self.lines.push(format!(
-            "{} {}  {}  {}",
-            self.look.paint(GREEN, "✓"),
-            self.look.paint(BOLD, &series.title),
-            self.look.paint(
-                GREEN,
-                &format!(
-                    "{} of {} · 100%",
-                    series.counts.complete, series.counts.items
-                )
-            ),
-            self.dim(&format!(
-                "complete — arc progress retire {} (or pass --all)",
-                topic(&series.file)
-            ))
-        ));
+        let name = topic(&series.file);
+        if series.counts.items > 0 && series.counts.complete == series.counts.items {
+            self.lines.push(format!(
+                "{} {}  {}  {}",
+                self.look.paint(GREEN, "✓"),
+                self.look.paint(BOLD, &series.title),
+                self.look.paint(
+                    GREEN,
+                    &format!(
+                        "{} of {} · 100%",
+                        series.counts.complete, series.counts.items
+                    )
+                ),
+                self.dim(&format!(
+                    "complete — arc progress retire {name} (or pass --all)"
+                ))
+            ));
+        } else if series.counts.items == 0 {
+            self.lines.push(format!(
+                "{} {}  {}  {}",
+                self.dim("·"),
+                self.look.paint(BOLD, &series.title),
+                self.dim("no items"),
+                self.dim(&format!(
+                    "0 open — arc progress retire {name} (or pass --all)"
+                ))
+            ));
+        } else {
+            let pct = series.counts.percent.unwrap_or(0);
+            let mut summary = format!(
+                "{} of {} · {pct}%",
+                series.counts.complete, series.counts.items
+            );
+            if series.counts.closed > 0 {
+                summary.push_str(&format!(" · {} closed", series.counts.closed));
+            }
+            self.lines.push(format!(
+                "{} {}  {}  {}",
+                self.dim("·"),
+                self.look.paint(BOLD, &series.title),
+                self.dim(&summary),
+                self.dim(&format!(
+                    "0 open — arc progress retire {name} (or pass --all)"
+                ))
+            ));
+        }
     }
 
     fn series(&mut self, series: &SeriesReport) {
+        self.series_with_mode(series, false);
+    }
+
+    fn series_with_mode(&mut self, series: &SeriesReport, fold_settled: bool) {
         let series_proof_required = series.proof == Some(crate::journal::ProofMode::Required);
         if series_proof_required {
             self.lines.push(format!(
@@ -224,7 +286,27 @@ impl View {
         self.facts(&facts);
         if !series.items.is_empty() {
             self.blank();
-            self.rows(&series.items, series_proof_required);
+            if fold_settled {
+                let (settled, visible): (Vec<&ItemRow>, Vec<&ItemRow>) =
+                    series.items.iter().partition(|row| is_settled_row(row));
+                if !visible.is_empty() {
+                    self.rows_refs(&visible, series_proof_required);
+                }
+                if !settled.is_empty() {
+                    let breakdown = settled_breakdown(&settled);
+                    let noun = if settled.len() == 1 { "item" } else { "items" };
+                    self.lines.push(format!(
+                        "  {}",
+                        self.dim(&format!(
+                            "... {} settled {noun} hidden ({breakdown}) — pass {} or --all to show",
+                            settled.len(),
+                            topic(&series.file)
+                        ))
+                    ));
+                }
+            } else {
+                self.rows(&series.items, series_proof_required);
+            }
         }
     }
 
@@ -337,9 +419,14 @@ impl View {
     /// wider than its column continues under itself, and the question an
     /// item waits on and a note each take lines of their own there.
     fn rows(&mut self, rows: &[ItemRow], series_proof_required: bool) {
+        let refs: Vec<&ItemRow> = rows.iter().collect();
+        self.rows_refs(&refs, series_proof_required);
+    }
+
+    fn rows_refs(&mut self, rows: &[&ItemRow], series_proof_required: bool) {
         let ids = rows.iter().map(|row| row.id.len()).max().unwrap_or(0);
         let indent = ids + 6;
-        let staged = || rows.iter().filter(|row| shown(row) != "open");
+        let staged = || rows.iter().copied().filter(|row| shown(row) != "open");
         let stages = staged().map(|row| shown(row).len()).max().unwrap_or(0);
         let column = self.look.width.map_or(TITLE_COLUMN, |width| {
             width
@@ -363,7 +450,7 @@ impl View {
                 None
             }
         };
-        for row in rows {
+        for &row in rows {
             let stage = shown(row);
             let (mark, style) = mark(stage);
             let override_tag = proof_override(row);
@@ -564,12 +651,32 @@ impl View {
     }
 }
 
-/// Whether a series is 100%-complete and still unretired, eligible for
-/// single-line collapsing in default terminal listings.
-fn is_complete_unretired(series: &SeriesReport) -> bool {
-    series.retired.is_none()
-        && series.counts.items > 0
-        && series.counts.complete == series.counts.items
+/// Whether an unretired series has no remaining open or in-flight work
+/// (`0 open` and `0 in flight`), eligible for collapsing into the `ready to
+/// retire` section of default terminal listings.
+fn is_retire_candidate(series: &SeriesReport) -> bool {
+    series.retired.is_none() && series.counts.open == 0 && series.counts.in_flight == 0
+}
+
+/// Whether an item row is already settled (complete or inactive) and can be
+/// folded into a summary line in compact multi-series terminal listings.
+fn is_settled_row(row: &ItemRow) -> bool {
+    matches!(
+        row.stage,
+        "integrated" | "done" | "dropped" | "split" | "transferred"
+    )
+}
+
+fn settled_breakdown(rows: &[&ItemRow]) -> String {
+    let stages = ["integrated", "done", "dropped", "split", "transferred"];
+    stages
+        .iter()
+        .filter_map(|&stage| {
+            let count = rows.iter().filter(|row| row.stage == stage).count();
+            (count > 0).then(|| format!("{count} {stage}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The topic a series is named by on the command line, or its filename when
@@ -694,6 +801,7 @@ mod tests {
             proof_required: false,
             proved: false,
             proved_by: Vec::new(),
+            last_activity_at: None,
         }
     }
 
@@ -740,6 +848,7 @@ mod tests {
                 },
             },
             last_integration: None,
+            last_activity_at: None,
             items,
         }
     }
@@ -1082,6 +1191,96 @@ ship-it · 1 added since the start
         assert!(
             !expanded_text.contains("arc progress retire done-work"),
             "expanded view should not emit collapsed retire hint:\n{expanded_text}"
+        );
+    }
+
+    /// Retired-candidate series (`0 open` and `0 in flight`, including
+    /// `closed > 0` and `items == 0`) collapse into a separated `ready to
+    /// retire` section after active series, and multi-series compact listings
+    /// fold settled rows into a single summary line per active series.
+    #[test]
+    fn retire_candidates_separate_and_multi_series_folds_settled_rows() {
+        let mut empty = series(vec![]);
+        empty.file = "20260101T000000Z-empty-series-progress.md".to_string();
+        empty.title = "Empty series".to_string();
+
+        let mut closed_only = series(vec![
+            row("i1", "Landed step", "integrated"),
+            row("i2", "Abandoned step", "closed"),
+        ]);
+        closed_only.file = "20260101T010000Z-closed-only-progress.md".to_string();
+        closed_only.title = "Closed only".to_string();
+
+        let mut active_a = series(vec![
+            row("i1", "Old done", "done"),
+            row("i2", "Old dropped", "dropped"),
+            row("i3", "Open A", "open"),
+        ]);
+        active_a.file = "20260102T010000Z-active-a-progress.md".to_string();
+        active_a.title = "Active A".to_string();
+
+        let mut active_b = series(vec![
+            row("i1", "Shipped B", "integrated"),
+            row("i2", "Open B", "open"),
+        ]);
+        active_b.file = "20260102T000000Z-active-b-progress.md".to_string();
+        active_b.title = "Active B".to_string();
+
+        let report = ProgressReport {
+            schema: "arc-progress/1",
+            journal_dir: "/journal".to_string(),
+            series: vec![empty, active_a, closed_only, active_b],
+            related: Vec::new(),
+            waiting_on_person: Vec::new(),
+        };
+
+        let mut compact = View::new(look(false, None), now());
+        compact.project(&report, true);
+        let text = compact.finish();
+
+        let pos_a = text.find("Active A").expect(&text);
+        let pos_b = text.find("Active B").expect(&text);
+        let pos_retire = text.find("── ready to retire (2)").expect(&text);
+        let pos_empty = text.find("Empty series").expect(&text);
+        let pos_closed = text.find("Closed only").expect(&text);
+        assert!(pos_a < pos_b && pos_b < pos_retire, "{text}");
+        assert!(pos_retire < pos_empty && pos_retire < pos_closed, "{text}");
+
+        assert!(
+            text.contains(
+                "Empty series  no items  0 open — arc progress retire empty-series (or pass --all)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Closed only  1 of 2 · 50% · 1 closed  0 open — arc progress retire closed-only (or pass --all)"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Abandoned step") && !text.contains("Landed step"),
+            "retire candidates should omit per-item rows:\n{text}"
+        );
+        assert!(
+            text.contains("Open A") && text.contains("Open B"),
+            "open items should stay visible:\n{text}"
+        );
+        assert!(
+            !text.contains("Old done")
+                && !text.contains("Old dropped")
+                && !text.contains("Shipped B"),
+            "settled rows should fold when listing multiple active series:\n{text}"
+        );
+        assert!(
+            text.contains(
+                "... 2 settled items hidden (1 done, 1 dropped) — pass active-a or --all to show"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "... 1 settled item hidden (1 integrated) — pass active-b or --all to show"
+            ),
+            "{text}"
         );
     }
 }

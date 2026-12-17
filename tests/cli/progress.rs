@@ -6266,3 +6266,233 @@ fn progress_list_collapses_complete_unretired_series_by_default_and_keeps_json_f
         "{active_json}"
     );
 }
+
+/// Claim: bare `arc progress` (and `arc progress list`) orders active series
+/// newest-activity-first (across journal events and linked changes), separates
+/// and collapses all `0 open` && `0 in_flight` unretired series (including
+/// 100%-complete, `closed > 0`, and `items == 0`) into a `ready to retire`
+/// section after active work, and folds settled rows in multi-series default
+/// output while `--all`, named `<series>`, `--plain`, and `arc-progress/1`
+/// JSON preserve every series and item in full.
+#[test]
+fn progress_orders_newest_activity_first_separates_retire_candidates_and_folds_settled_rows() {
+    let repo = Repo::new();
+    let dir = journal_dir(&repo, &repo.root);
+
+    // 1. `older-active`: started first, has 1 settled (`done`), 1 open, and 1 linked change.
+    let older_active = start(
+        &repo,
+        &repo.root,
+        "older-active",
+        &["Older settled step", "Older open step", "Older linked step"],
+    );
+    progress(&repo, &repo.root, &["done", "older-active", "i1"]);
+
+    // 2. `empty-series`: 0 items (`items == 0`, `0 open`, `0 in_flight`).
+    let empty_series = start(&repo, &repo.root, "empty-series", &[]);
+
+    // 3. `closed-only`: 1 done + 1 linked to an abandoned change (`closed == 1`, `0 open`, `0 in_flight`).
+    let closed_only = start(
+        &repo,
+        &repo.root,
+        "closed-only",
+        &["Closed series done", "Closed series abandoned"],
+    );
+    progress(&repo, &repo.root, &["done", "closed-only", "i1"]);
+    let abandoned = begin_change(&repo, "drop-work", None);
+    progress(
+        &repo,
+        &repo.root,
+        &["link", "closed-only", "i2", &abandoned],
+    );
+    stdout(
+        repo.arc(&repo.root)
+            .args(["close", &abandoned, "--abandoned"]),
+    );
+
+    // 4. `complete-only`: 100% complete unretired series.
+    let complete_only = start(&repo, &repo.root, "complete-only", &["Finished item"]);
+    progress(&repo, &repo.root, &["done", "complete-only", "i1"]);
+
+    // 5. `newer-active`: started after `older-active`, has 2 settled (`done` + `dropped`) + 1 open.
+    let newer_active = start(
+        &repo,
+        &repo.root,
+        "newer-active",
+        &["Newer done step", "Newer dropped step", "Newer open step"],
+    );
+    progress(&repo, &repo.root, &["done", "newer-active", "i1"]);
+    progress(
+        &repo,
+        &repo.root,
+        &["drop", "newer-active", "i2", "--reason", "out of scope"],
+    );
+
+    // Rewrite journal event timestamps so `newer-active` has newer journal events
+    // than `older-active` (e.g. 2026-01-01..2026-01-05), while every series is
+    // deterministically separated in time.
+    let events_path = dir.join("events.jsonl");
+    let raw = fs::read_to_string(&events_path).unwrap();
+    let mut rewritten = String::new();
+    for line in raw.lines() {
+        let mut ev: serde_json::Value = serde_json::from_str(line).unwrap();
+        let ts = match ev["file"].as_str() {
+            Some(f) if f == older_active => "2026-01-01T00:00:00Z",
+            Some(f) if f == empty_series => "2026-01-02T00:00:00Z",
+            Some(f) if f == closed_only => "2026-01-03T00:00:00Z",
+            Some(f) if f == complete_only => "2026-01-04T00:00:00Z",
+            Some(f) if f == newer_active => "2026-01-05T00:00:00Z",
+            _ => "2026-01-01T00:00:00Z",
+        };
+        ev["ts"] = serde_json::json!(ts);
+        rewritten.push_str(&serde_json::to_string(&ev).unwrap());
+        rewritten.push('\n');
+    }
+    fs::write(&events_path, rewritten).unwrap();
+
+    // Now link a fresh open change to `older-active:i3` (its ledger event timestamp
+    // is `now` > 2026-01-05), making `older-active` the newest-activity series
+    // even though it was started first!
+    let linked = begin_change(&repo, "fresh-touch", None);
+    progress(&repo, &repo.root, &["link", "older-active", "i3", &linked]);
+    // Keep the `item-linked` journal event backdated too so this proves linked-change
+    // activity alone drives newest-activity-first ordering.
+    let raw = fs::read_to_string(&events_path).unwrap();
+    let mut backdated = String::new();
+    for line in raw.lines() {
+        let mut ev: serde_json::Value = serde_json::from_str(line).unwrap();
+        if ev["file"].as_str() == Some(older_active.as_str()) {
+            ev["ts"] = serde_json::json!("2026-01-01T00:00:00Z");
+        }
+        backdated.push_str(&serde_json::to_string(&ev).unwrap());
+        backdated.push('\n');
+    }
+    fs::write(&events_path, backdated).unwrap();
+
+    let bare = progress(&repo, &repo.root, &[]);
+    let listed = progress(&repo, &repo.root, &["list"]);
+    assert_eq!(bare, listed);
+
+    // 1. Active series come first in newest-activity-first order:
+    //    `older-active` (fresh linked change) precedes `newer-active` (2026-01-05),
+    //    and both precede the separated `ready to retire` section.
+    let pos_older = bare.find("older-active").expect(&bare);
+    let pos_newer = bare.find("newer-active").expect(&bare);
+    let pos_retire = bare.find("── ready to retire (3)").expect(&bare);
+    let pos_complete = bare.find("complete-only").expect(&bare);
+    let pos_closed = bare.find("closed-only").expect(&bare);
+    let pos_empty = bare.find("empty-series").expect(&bare);
+    assert!(
+        pos_older < pos_newer && pos_newer < pos_retire,
+        "expected newest-activity active series before retire candidates:\n{bare}"
+    );
+    assert!(
+        pos_retire < pos_complete && pos_retire < pos_closed && pos_retire < pos_empty,
+        "expected all 0-open/0-in-flight series inside ready-to-retire section:\n{bare}"
+    );
+
+    // 2. All three retire candidates collapse with retire hints and hide their items.
+    assert!(
+        bare.contains("arc progress retire complete-only (or pass --all)"),
+        "{bare}"
+    );
+    assert!(
+        bare.contains("arc progress retire closed-only (or pass --all)"),
+        "{bare}"
+    );
+    assert!(
+        bare.contains("arc progress retire empty-series (or pass --all)"),
+        "{bare}"
+    );
+    assert!(
+        !bare.contains("Finished item")
+            && !bare.contains("Closed series done")
+            && !bare.contains("Closed series abandoned"),
+        "collapsed retire candidates should omit item rows:\n{bare}"
+    );
+
+    // 3. Active series keep open/in-flight rows visible and fold settled rows.
+    assert!(
+        bare.contains("Older open step")
+            && bare.contains("Older linked step")
+            && bare.contains("Newer open step"),
+        "open and in-flight items must remain visible:\n{bare}"
+    );
+    assert!(
+        !bare.contains("Older settled step")
+            && !bare.contains("Newer done step")
+            && !bare.contains("Newer dropped step"),
+        "settled items should fold in multi-series bare listing:\n{bare}"
+    );
+    assert!(
+        bare.contains("... 1 settled item hidden (1 done) — pass older-active or --all to show"),
+        "{bare}"
+    );
+    assert!(
+        bare.contains(
+            "... 2 settled items hidden (1 done, 1 dropped) — pass newer-active or --all to show"
+        ),
+        "{bare}"
+    );
+
+    // 4. `--all`, named `<series>`, `--plain`, and `--json` preserve every detail.
+    let all = progress(&repo, &repo.root, &["--all"]);
+    assert!(
+        all.contains("Older settled step")
+            && all.contains("Newer done step")
+            && all.contains("Newer dropped step")
+            && all.contains("Finished item")
+            && all.contains("Closed series abandoned"),
+        "`--all` must expand all series and settled items:\n{all}"
+    );
+    assert!(
+        !all.contains("ready to retire") && !all.contains("settled item"),
+        "`--all` must not collapse or fold:\n{all}"
+    );
+
+    let named = progress(&repo, &repo.root, &["newer-active"]);
+    assert!(
+        named.contains("Newer done step")
+            && named.contains("Newer dropped step")
+            && named.contains("Newer open step"),
+        "named series read must show all items:\n{named}"
+    );
+
+    let plain = progress(&repo, &repo.root, &["--plain"]);
+    assert!(
+        plain.contains("Older settled step")
+            && plain.contains("Newer dropped step")
+            && plain.contains("Closed series abandoned"),
+        "`--plain` must show all items:\n{plain}"
+    );
+
+    let json = report(&repo, &repo.root, &[]);
+    assert_eq!(json["schema"], "arc-progress/1", "{json}");
+    let files: Vec<&str> = json["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["file"].as_str().unwrap())
+        .collect();
+    // `older-active` (linked change opened last, at `now`) ->
+    // `closed-only` (linked change abandoned at `now`, just before `fresh-touch`) ->
+    // `newer-active` (2026-01-05) -> `complete-only` (2026-01-04) -> `empty-series` (2026-01-02).
+    assert_eq!(
+        files,
+        vec![
+            older_active.as_str(),
+            closed_only.as_str(),
+            newer_active.as_str(),
+            complete_only.as_str(),
+            empty_series.as_str(),
+        ],
+        "JSON series order should be newest-activity-first: {json}"
+    );
+    assert_eq!(
+        series(&json, &newer_active)["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}

@@ -880,6 +880,8 @@ pub(crate) struct Series {
     pub(crate) title: String,
     pub(crate) follows: Option<String>,
     pub(crate) started_at: Option<String>,
+    /// Timestamp of the newest journal event targeting this series file.
+    pub(crate) last_event_at: Option<chrono::DateTime<Utc>>,
     pub(crate) retired: Option<Retirement>,
     /// Whether waves declared on this series act as barriers by default.
     pub(crate) gated_waves: bool,
@@ -1016,12 +1018,19 @@ struct ActiveRetirement {
 pub(crate) fn replay(events: &[JournalEvent], file: &str) -> Option<Series> {
     let mut series: Option<Series> = None;
     let mut added = 0;
+    let mut last_event_at: Option<chrono::DateTime<Utc>> = None;
     let mut active_retirements: Vec<ActiveRetirement> = Vec::new();
     for (order, event) in events
         .iter()
         .filter(|e| e.file.as_deref() == Some(file))
         .enumerate()
     {
+        if let Some(ts) = event.timestamp() {
+            last_event_at = Some(match last_event_at {
+                Some(prev) => prev.max(ts),
+                None => ts,
+            });
+        }
         if event.event == "note" {
             let topic = parse_artifact_name(file).map(|(_, topic, _)| topic)?;
             series.get_or_insert(Series {
@@ -1032,6 +1041,7 @@ pub(crate) fn replay(events: &[JournalEvent], file: &str) -> Option<Series> {
                     .unwrap_or_else(|| heading_from_topic(&topic)),
                 follows: event.series.follows.clone(),
                 started_at: Some(event.ts.clone()),
+                last_event_at: None,
                 retired: None,
                 gated_waves: event.series.gated_waves,
                 proof: event.series.proof.unwrap_or(ProofMode::None),
@@ -1332,6 +1342,7 @@ pub(crate) fn replay(events: &[JournalEvent], file: &str) -> Option<Series> {
     }
     if let Some(series) = series.as_mut() {
         series.added = added;
+        series.last_event_at = last_event_at;
         if let Some(title) = super::Amendments::collect(events, file).title() {
             series.title = title.to_string();
         }
@@ -3833,6 +3844,7 @@ mod tsv_tests {
             title: "Bounded Plans".to_string(),
             follows: None,
             started_at: Some("2026-12-02T00:00:00Z".to_string()),
+            last_event_at: None,
             retired: None,
             gated_waves: false,
             proof: ProofMode::None,
