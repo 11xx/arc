@@ -10276,6 +10276,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 WorkspaceCmd::Backlog {
                     since,
                     items,
+                    active,
+                    all,
                     under,
                     here,
                     global: _,
@@ -10287,6 +10289,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     commands::WorkspaceView::Backlog {
                         since,
                         items,
+                        active,
+                        all,
                         scope: workspace_scope(under, here)?,
                         show_unreachable: unreachable,
                         show_retired: retired,

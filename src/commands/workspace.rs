@@ -82,6 +82,8 @@ pub enum WorkspaceView {
     Backlog {
         since: Option<String>,
         items: bool,
+        active: bool,
+        all: bool,
         scope: WorkspaceScope,
         show_unreachable: bool,
         show_retired: bool,
@@ -348,6 +350,7 @@ struct BacklogSelection {
     scope: BacklogScopeRef,
     /// The parsed cutoff in replayable RFC 3339 form, when one was supplied.
     since: Option<String>,
+    active: bool,
     show_unreachable: bool,
     show_retired: bool,
     /// The ranking basis the report used. The replay names it when it is not
@@ -383,6 +386,9 @@ impl BacklogSelection {
         }
         if let Some(since) = &self.since {
             parts.push(format!("--since {}", shell_quote(since)));
+        }
+        if self.active {
+            parts.push("--active".to_string());
         }
         if self.show_unreachable {
             parts.push("--unreachable".to_string());
@@ -431,6 +437,8 @@ pub fn workspace(ctx: &Ctx, view: WorkspaceView, json: bool) -> Result<i32> {
         WorkspaceView::Backlog {
             since,
             items,
+            active,
+            all,
             scope,
             show_unreachable,
             show_retired,
@@ -439,6 +447,8 @@ pub fn workspace(ctx: &Ctx, view: WorkspaceView, json: bool) -> Result<i32> {
             ctx,
             since.as_deref(),
             items,
+            active,
+            all,
             scope,
             Listed {
                 unreachable: show_unreachable,
@@ -469,6 +479,7 @@ pub fn workspace(ctx: &Ctx, view: WorkspaceView, json: bool) -> Result<i32> {
                 items: true,
                 library,
                 progress,
+                series_summary: false,
                 milestones,
             },
             json,
@@ -490,6 +501,7 @@ pub fn workspace(ctx: &Ctx, view: WorkspaceView, json: bool) -> Result<i32> {
                 items: true,
                 library,
                 progress,
+                series_summary: false,
                 milestones,
             },
         ),
@@ -1121,6 +1133,19 @@ enum DebtMissingBasis {
     LegacyDefault,
 }
 
+/// Compact summary of one active (unretired) progress series for
+/// `workspace backlog` text output and `--active` filtering.
+#[derive(Clone, Debug)]
+struct ActiveSeriesSummary {
+    topic: String,
+    title: String,
+    complete: usize,
+    items: usize,
+    in_flight: usize,
+    open: usize,
+    closed: usize,
+}
+
 #[derive(Serialize)]
 struct ProjectBacklog {
     #[serde(skip)]
@@ -1129,6 +1154,10 @@ struct ProjectBacklog {
     /// them and the project has any.
     #[serde(skip)]
     progress: Option<serde_json::Value>,
+    /// Compact summaries of active (unretired) progress series for backlog
+    /// text output and `--active` filtering.
+    #[serde(skip)]
+    active_series: Vec<ActiveSeriesSummary>,
     /// The project's active milestones, when the read was asked for them and
     /// the project has any.
     #[serde(skip)]
@@ -1252,6 +1281,7 @@ impl ProjectBacklog {
             && self.coverage == 0
             && !inbox_has_rows(&self.changes)
             && self.no_patchset.is_empty()
+            && self.active_series.is_empty()
             && self.open_items == 0
             && self.later_items == 0
             && self.feature_requests == 0
@@ -1259,6 +1289,26 @@ impl ProjectBacklog {
             && self.open_questions.is_empty()
             && self.fork_count == 0
             && self.workbenches.is_empty()
+    }
+
+    /// Whether this project holds live active work: open changes, active
+    /// progress series, or open workbenches. Historical review debt alone
+    /// does not qualify.
+    fn has_active_work(&self) -> bool {
+        !self.needs_review.is_empty()
+            || !self.no_patchset.is_empty()
+            || !self.changes.needs_review.is_empty()
+            || !self.changes.iterating.is_empty()
+            || !self.changes.changes_requested.is_empty()
+            || !self.changes.ready_to_integrate.is_empty()
+            || !self.changes.blocked.is_empty()
+            || !self.changes.held.is_empty()
+            || !self.changes.in_progress.is_empty()
+            || !self.changes.stalled.is_empty()
+            || !self.changes.unclassified.is_empty()
+            || !self.changes.deferred.is_empty()
+            || !self.active_series.is_empty()
+            || !self.workbenches.is_empty()
     }
 }
 
@@ -1797,6 +1847,7 @@ struct RowRead {
     items: bool,
     library: bool,
     progress: bool,
+    series_summary: bool,
     milestones: bool,
 }
 
@@ -1829,7 +1880,7 @@ fn project_row(
         }),
         None => LedgerQueues::default(),
     };
-    let (changes, (open_queue, forks, library, progress, milestones)) =
+    let (changes, (open_queue, forks, library, progress, series_summary, milestones)) =
         std::thread::scope(|scope| {
             let beside = scope.spawn(|| {
                 (
@@ -1847,6 +1898,32 @@ fn project_row(
                             &mut dependencies,
                         )
                     }),
+                    if journal.series_summary {
+                        super::progress::project_series(
+                            &project.journal_dir,
+                            Some(anchor),
+                            shared,
+                            chrono::Utc::now(),
+                            &mut BTreeSet::new(),
+                        )
+                        .ok()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|series| ActiveSeriesSummary {
+                            topic: crate::journal::parse_artifact_name(&series.file)
+                                .map(|(_, topic, _)| topic)
+                                .unwrap_or_else(|| series.file.clone()),
+                            title: series.title,
+                            complete: series.counts.complete,
+                            items: series.counts.items,
+                            in_flight: series.counts.in_flight,
+                            open: series.counts.open,
+                            closed: series.counts.closed,
+                        })
+                        .collect()
+                    } else {
+                        Vec::new()
+                    },
                     journal.milestones.then(|| {
                         super::milestone::project_milestones(
                             &project.journal_dir,
@@ -2021,6 +2098,7 @@ fn project_row(
     ProjectBacklog {
         library,
         progress,
+        active_series: series_summary,
         milestones,
         dependencies,
         project: project.label(),
@@ -2174,6 +2252,7 @@ fn assemble_backlog(
             }
         },
         since: cutoff.map(normalized_cutoff),
+        active: false,
         show_unreachable,
         show_retired,
         rank_by: rank_by.as_str(),
@@ -2319,10 +2398,13 @@ fn assemble_backlog(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn workspace_backlog(
     ctx: &Ctx,
     since: Option<&str>,
     show_items: bool,
+    active: bool,
+    all: bool,
     scope: WorkspaceScope,
     listed: Listed,
     rank_by: RankBasis,
@@ -2330,9 +2412,9 @@ fn workspace_backlog(
 ) -> Result<i32> {
     let show_unreachable = listed.unreachable;
     let CollectedBacklog {
-        backlog,
+        mut backlog,
         scope,
-        selection,
+        mut selection,
         partial,
         ..
     } = collect_backlog(
@@ -2343,6 +2425,7 @@ fn workspace_backlog(
             items: show_items,
             library: false,
             progress: false,
+            series_summary: true,
             milestones: false,
         },
         scope,
@@ -2350,6 +2433,19 @@ fn workspace_backlog(
         rank_by,
         false,
     )?;
+    selection.active = active;
+    if active {
+        backlog.projects.retain(ProjectBacklog::has_active_work);
+        for project in &mut backlog.projects {
+            project.debt_owed.clear();
+            project.shared_surfaces.clear();
+            project.coverage = 0;
+            project.changes.debt_owed.clear();
+            project.changes.debt_owed_by_kind.clear();
+            project.changes.debt_owed_by_importance.clear();
+        }
+        backlog.summary = BacklogSummary::derive(&backlog.projects, &backlog.unreachable);
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&backlog)?);
         return Ok(if partial { 16 } else { 0 });
@@ -2365,6 +2461,9 @@ fn workspace_backlog(
 
     println!("scope: {}", scope.text());
     println!("ordering: {} (descending)", rank_by.as_str());
+    if active {
+        println!("filter: active (open changes, active series, open workbenches)");
+    }
     render_collection(&collection);
     if let Some(raw) = since {
         println!("since {raw}: journal counts are what was filed since, not what is outstanding");
@@ -2378,7 +2477,11 @@ fn workspace_backlog(
     summary.render();
     render_retired(&retired);
     if projects.is_empty() && unreachable.is_empty() {
-        println!("nothing outstanding in this workspace scope");
+        if active {
+            println!("nothing active in this workspace scope");
+        } else {
+            println!("nothing outstanding in this workspace scope");
+        }
         // Over an empty scope too: this is when a reader is likeliest to
         // wonder whether the query found nothing or the report was trimmed.
         println!("detail: {}", selection.detail_command());
@@ -2389,8 +2492,35 @@ fn workspace_backlog(
     let registered = crate::config::load()
         .and_then(|cfg| crate::registry::projects(&cfg))
         .unwrap_or_default();
+    let change_limit = if all {
+        usize::MAX
+    } else {
+        BACKLOG_CHANGES_DEFAULT_LIMIT
+    };
+    let series_limit = if all {
+        usize::MAX
+    } else {
+        BACKLOG_SERIES_DEFAULT_LIMIT
+    };
+    let question_limit = if all {
+        usize::MAX
+    } else {
+        BACKLOG_QUESTIONS_DEFAULT_LIMIT
+    };
+    let debt_limit = if all {
+        usize::MAX
+    } else {
+        BACKLOG_DEBT_DEFAULT_LIMIT
+    };
+    let surface_limit = if all {
+        usize::MAX
+    } else {
+        SHARED_SURFACES_SHOWN
+    };
     for project in &projects {
         println!("# {} ({})", project.project, project.anchor);
+
+        // 1. Active open changes first (needs-review, inbox open buckets, no-patchset).
         let buckets: Vec<String> = project
             .changes
             .sections()
@@ -2412,7 +2542,18 @@ fn workspace_backlog(
                 }
             );
         }
+        let review_titles: BTreeMap<&str, &str> = project
+            .changes
+            .needs_review
+            .iter()
+            .map(|row| (row.change_id.as_str(), row.title.as_str()))
+            .collect();
+        let no_patchset_set: BTreeSet<&str> =
+            project.no_patchset.iter().map(String::as_str).collect();
+        let mut open_change_lines: Vec<String> = Vec::new();
+        let mut listed_change_ids: BTreeSet<&str> = BTreeSet::new();
         for change in &project.needs_review {
+            listed_change_ids.insert(change.change_id.as_str());
             let seen = match &change.superseded_verdict {
                 Some(verdict) => format!(", {verdict} superseded"),
                 None => String::new(),
@@ -2427,8 +2568,14 @@ fn workspace_backlog(
                 Some(paths) => format!(", {} overlapping paths", paths.len()),
                 None => ", target path overlap unknown".to_string(),
             };
-            println!(
-                "  needs-review  {}  waiting {}d{seen}{stale}{overlap}, {}",
+            let title = review_titles
+                .get(change.change_id.as_str())
+                .copied()
+                .filter(|t| !t.is_empty())
+                .map(|t| format!(" — {t}"))
+                .unwrap_or_default();
+            open_change_lines.push(format!(
+                "  needs-review  {}  waiting {}d{seen}{stale}{overlap}, {}{title}",
                 change.change_id,
                 change.waiting_days,
                 identity_text(
@@ -2439,79 +2586,95 @@ fn workspace_backlog(
                     change.recorded_harness.as_deref(),
                     change.recorded_session.as_deref(),
                 )
-            );
+            ));
+        }
+        let active_buckets: [(&str, &[crate::inbox::InboxRow]); 8] = [
+            ("ready-to-integrate", &project.changes.ready_to_integrate),
+            ("changes-requested", &project.changes.changes_requested),
+            ("iterating", &project.changes.iterating),
+            ("in-progress", &project.changes.in_progress),
+            ("blocked", &project.changes.blocked),
+            ("held", &project.changes.held),
+            ("stalled", &project.changes.stalled),
+            ("unclassified", &project.changes.unclassified),
+        ];
+        for (bucket, rows) in active_buckets {
+            for row in rows {
+                listed_change_ids.insert(row.change_id.as_str());
+                let no_ps = if no_patchset_set.contains(row.change_id.as_str()) {
+                    " (no patchset)"
+                } else {
+                    ""
+                };
+                open_change_lines.push(format!(
+                    "  {bucket:<18}  {}  {}{no_ps}",
+                    row.change_id, row.title
+                ));
+            }
         }
         for change in &project.no_patchset {
-            println!("  no-patchset   {change}  open, nothing recorded to review");
+            if !listed_change_ids.contains(change.as_str()) {
+                open_change_lines.push(format!(
+                    "  no-patchset   {change}  open, nothing recorded to review"
+                ));
+            }
         }
-        for change in &project.debt_owed {
-            println!(
-                "  debt-owed     {}  [{}] {}d, {}, {}{}{}",
-                change.change_id,
-                change.importance.as_str(),
-                change.age_days,
-                crate::render::debt_line(
-                    Some(change.effective_missing),
-                    change.production.as_ref(),
-                    change.coverage.as_deref(),
-                    change.ineligible.as_ref()
-                )
-                .trim_end_matches(','),
-                if change.missing_basis == DebtMissingBasis::LegacyDefault {
-                    " (legacy event, no kind recorded), "
-                } else {
-                    ""
-                },
-                identity_text(
-                    "declared",
-                    &change.declared_by,
-                    change.on_behalf_of.as_deref(),
-                    change.declared_model.as_deref(),
-                    change.declared_harness.as_deref(),
-                    change.declared_session.as_deref(),
-                ),
-                if change.surfaces.is_none() {
-                    ", surfaces unknown"
-                } else {
-                    ""
-                }
-            );
+        for line in open_change_lines.iter().take(change_limit) {
+            println!("{line}");
         }
-        // The text view is read to decide what to open next, so it names the
-        // most-carried paths and counts the rest. `--json` carries them all.
-        let mut shared: Vec<_> = project.shared_surfaces.iter().collect();
-        shared.sort_by(|(left_path, left), (right_path, right)| {
-            right
-                .len()
-                .cmp(&left.len())
-                .then_with(|| left_path.cmp(right_path))
-        });
-        for (surface, changes) in shared.iter().take(SHARED_SURFACES_SHOWN) {
-            println!(
-                "  shared        {surface}  unread by {} changes: {}",
-                changes.len(),
-                changes.join(", ")
-            );
-        }
-        if let Some(rest) = shared
+        if let Some(omitted) = open_change_lines
             .len()
-            .checked_sub(SHARED_SURFACES_SHOWN)
-            .filter(|rest| *rest > 0)
+            .checked_sub(change_limit)
+            .filter(|omitted| *omitted > 0)
         {
-            println!("  shared        +{rest} more paths carried by more than one obligation");
+            println!("  changes       (+{omitted} more open changes — pass --all to expand)");
         }
-        let age = match project.oldest_open_days {
-            Some(days) => format!(", oldest {days}d"),
-            None => String::new(),
-        };
-        println!(
-            "  journal       {} open, {} later, {} feature-request{}",
-            project.open_items, project.later_items, project.feature_requests, age
-        );
-        if project.pending_transitions > 0 {
+
+        // 2. Active progress series summary per project.
+        for series in project.active_series.iter().take(series_limit) {
+            let status = if series.items == 0 {
+                "no items (0 open)".to_string()
+            } else if series.open == 0 && series.in_flight == 0 {
+                if series.closed > 0 {
+                    format!(
+                        "{}/{} ({} closed, 0 open — ready to retire)",
+                        series.complete, series.items, series.closed
+                    )
+                } else {
+                    format!(
+                        "{}/{} (100% — ready to retire)",
+                        series.complete, series.items
+                    )
+                }
+            } else {
+                format!(
+                    "{}/{} ({} open, {} in flight)",
+                    series.complete, series.items, series.open, series.in_flight
+                )
+            };
             println!(
-                "  recovery      {} pending transitions",
-                project.pending_transitions
+                "  series        {}  {}  {status}",
+                series.topic, series.title
+            );
+        }
+        if let Some(omitted) = project
+            .active_series
+            .len()
+            .checked_sub(series_limit)
+            .filter(|omitted| *omitted > 0)
+        {
+            println!(
+                "  series        (+{omitted} more active series — pass --all or arc progress)"
+            );
+        }
+
+        // 3. Open workbenches, unanswered questions (capped unless --all), forks, and journal counts.
+        for workbench in &project.workbenches {
+            println!(
+                "  workbench     {}  {}; {}",
+                workbench.name(),
+                workbench.facts(),
+                workbench.purpose()
             );
         }
         if project.decision_questions > 0 || !project.open_questions.is_empty() {
@@ -2522,7 +2685,16 @@ fn workspace_backlog(
                 project.closing_question_count,
                 project.open_questions.len() - project.decision_questions,
             );
-            for question in &project.open_questions {
+            let mut ordered_questions: Vec<&crate::journal::WorkspaceQuestion> =
+                project.open_questions.iter().collect();
+            ordered_questions.sort_by_key(|q| {
+                if q.disposition == crate::journal::QuestionDisposition::Open {
+                    0
+                } else {
+                    1
+                }
+            });
+            for question in ordered_questions.iter().take(question_limit) {
                 let disposition = match question.disposition {
                     crate::journal::QuestionDisposition::Open => "open",
                     crate::journal::QuestionDisposition::Consumed => "consumed",
@@ -2537,13 +2709,26 @@ fn workspace_backlog(
                     question.question.heading.as_deref().unwrap_or(""),
                 );
             }
+            if let Some(omitted) = ordered_questions
+                .len()
+                .checked_sub(question_limit)
+                .filter(|omitted| *omitted > 0)
+            {
+                println!("    (+{omitted} more question(s) — pass --all to expand)");
+            }
         }
-        for workbench in &project.workbenches {
+        let age = match project.oldest_open_days {
+            Some(days) => format!(", oldest {days}d"),
+            None => String::new(),
+        };
+        println!(
+            "  journal       {} open, {} later, {} feature-request{}",
+            project.open_items, project.later_items, project.feature_requests, age
+        );
+        if project.pending_transitions > 0 {
             println!(
-                "  workbench     {}  {}; {}",
-                workbench.name(),
-                workbench.facts(),
-                workbench.purpose()
+                "  recovery      {} pending transitions",
+                project.pending_transitions
             );
         }
         for fork in &project.forks {
@@ -2576,6 +2761,132 @@ fn workspace_backlog(
                         ),
                     );
                 }
+            }
+        }
+
+        // 4. Bounded historical debt-owed summary at the bottom of each project block.
+        if !active && !project.debt_owed.is_empty() {
+            let by_kind = crate::inbox::debt_kind_counts(
+                project
+                    .debt_owed
+                    .iter()
+                    .map(|debt| Some(debt.effective_missing)),
+            );
+            let by_importance = crate::inbox::debt_importance_counts(
+                project.debt_owed.iter().map(|debt| debt.importance),
+            );
+            let legacy = project
+                .debt_owed
+                .iter()
+                .filter(|debt| debt.missing_basis == DebtMissingBasis::LegacyDefault)
+                .count();
+            let legacy_note = if legacy > 0 {
+                format!(", {legacy} legacy-untyped")
+            } else {
+                String::new()
+            };
+            let (mut within_7d, mut days_8_to_30, mut over_30d, mut oldest_days) =
+                (0usize, 0usize, 0usize, 0u64);
+            for debt in &project.debt_owed {
+                oldest_days = oldest_days.max(debt.age_days);
+                if debt.age_days <= 7 {
+                    within_7d += 1;
+                } else if debt.age_days <= 30 {
+                    days_8_to_30 += 1;
+                } else {
+                    over_30d += 1;
+                }
+            }
+            let mut age_parts = Vec::new();
+            if within_7d > 0 {
+                age_parts.push(format!("<=7d {within_7d}"));
+            }
+            if days_8_to_30 > 0 {
+                age_parts.push(format!("8-30d {days_8_to_30}"));
+            }
+            if over_30d > 0 {
+                age_parts.push(format!(">30d {over_30d}"));
+            }
+            println!(
+                "  debt-summary  {} outstanding{} ({}); importance: {}; age: {} (oldest {}d)",
+                project.debt_owed.len(),
+                legacy_note,
+                crate::inbox::DebtKindCount::render(&by_kind),
+                crate::inbox::DebtImportanceCount::render(&by_importance),
+                age_parts.join(", "),
+                oldest_days,
+            );
+            for change in project.debt_owed.iter().take(debt_limit) {
+                println!(
+                    "  debt-owed     {}  [{}] {}d, {}, {}{}{}",
+                    change.change_id,
+                    change.importance.as_str(),
+                    change.age_days,
+                    crate::render::debt_line(
+                        Some(change.effective_missing),
+                        change.production.as_ref(),
+                        change.coverage.as_deref(),
+                        change.ineligible.as_ref()
+                    )
+                    .trim_end_matches(','),
+                    if change.missing_basis == DebtMissingBasis::LegacyDefault {
+                        " (legacy event, no kind recorded), "
+                    } else {
+                        ""
+                    },
+                    identity_text(
+                        "declared",
+                        &change.declared_by,
+                        change.on_behalf_of.as_deref(),
+                        change.declared_model.as_deref(),
+                        change.declared_harness.as_deref(),
+                        change.declared_session.as_deref(),
+                    ),
+                    if change.surfaces.is_none() {
+                        ", surfaces unknown"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            if let Some(omitted) = project
+                .debt_owed
+                .len()
+                .checked_sub(debt_limit)
+                .filter(|omitted| *omitted > 0)
+            {
+                println!("  debt-owed     (+{omitted} more — pass --all or arc debt-list)");
+            }
+            // The text view is read to decide what to open next, so it names the
+            // most-carried paths and counts the rest. `--json` carries them all.
+            let mut shared: Vec<_> = project.shared_surfaces.iter().collect();
+            shared.sort_by(|(left_path, left), (right_path, right)| {
+                right
+                    .len()
+                    .cmp(&left.len())
+                    .then_with(|| left_path.cmp(right_path))
+            });
+            for (surface, changes) in shared.iter().take(surface_limit) {
+                let carriers = if all || changes.len() <= BACKLOG_SHARED_SURFACE_CHANGES_LIMIT {
+                    changes.join(", ")
+                } else {
+                    format!(
+                        "{}, +{} more",
+                        changes[..BACKLOG_SHARED_SURFACE_CHANGES_LIMIT].join(", "),
+                        changes.len() - BACKLOG_SHARED_SURFACE_CHANGES_LIMIT
+                    )
+                };
+                println!(
+                    "  shared        {surface}  unread by {} changes: {carriers}",
+                    changes.len(),
+                );
+            }
+            if let Some(rest) = shared
+                .len()
+                .checked_sub(surface_limit)
+                .filter(|rest| *rest > 0)
+            {
+                println!("  shared        +{rest} more paths carried by more than one obligation");
             }
         }
     }
@@ -3635,6 +3946,12 @@ fn target_movements<'a>(
 
 /// How many shared paths the text view names before it starts counting.
 const SHARED_SURFACES_SHOWN: usize = 3;
+/// Default caps per project in `arc workspace backlog` text output (uncapped with `--all`).
+const BACKLOG_CHANGES_DEFAULT_LIMIT: usize = 8;
+const BACKLOG_SERIES_DEFAULT_LIMIT: usize = 5;
+const BACKLOG_QUESTIONS_DEFAULT_LIMIT: usize = 5;
+const BACKLOG_DEBT_DEFAULT_LIMIT: usize = 3;
+const BACKLOG_SHARED_SURFACE_CHANGES_LIMIT: usize = 5;
 
 /// The wire spelling of a serde enum, so the report never carries a second
 /// hand-written copy of a name the model already defines.

@@ -171,6 +171,13 @@ pub(crate) enum WorkspaceCmd {
     /// Ledger and journal backlog across every project, ranked by what is blocked on a
     /// decision rather than on work.
     ///
+    /// Default text output puts active work first per project (open changes, active
+    /// progress series, open workbenches, unanswered questions, and journal counts)
+    /// and summarizes historical `debt-owed` at the bottom behind a bounded preview.
+    /// Pass `--active` to keep only projects with active open changes, active progress
+    /// series, or open workbenches (omitting debt-only projects and debt rows); pass
+    /// `--all` to expand all change lists, active series, questions, and debt-owed rows.
+    ///
     /// Debt rows carry their verbatim `reason` and optional `patchset_id`, and list only
     /// debt that is owed: one declared on a change that has not integrated, or already
     /// discharged, is not backlog. Each project lists its open workbenches with purpose,
@@ -195,6 +202,14 @@ pub(crate) enum WorkspaceCmd {
         /// Pending successors supply no actionable counts.
         #[arg(long)]
         items: bool,
+        /// Show only projects with active open changes, active progress series,
+        /// or open workbenches, omitting historical-debt-only projects and debt rows
+        #[arg(long)]
+        active: bool,
+        /// Expand full uncapped change lists, active series, questions, and
+        /// debt-owed rows in text output
+        #[arg(long)]
+        all: bool,
         /// Report only projects whose canonical anchor is beneath this path
         #[arg(long, value_name = "PATH", conflicts_with_all = ["here", "global"])]
         under: Option<PathBuf>,

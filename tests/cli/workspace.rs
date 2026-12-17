@@ -3946,3 +3946,209 @@ fn workspace_report_library_carries_every_artifact_and_fate() {
     );
     assert!(excluded["projects"].as_array().unwrap().is_empty());
 }
+
+/// Claim: default `arc workspace backlog --here` puts active open changes and
+/// active progress series ahead of historical `debt-owed` and caps per-project
+/// debt rows behind a compact summary; `--active` filters out debt-only
+/// projects and omits debt rows; `--all` expands full uncapped debt rows; and
+/// `--json` preserves the full `arc-workspace-backlog/19` contract.
+#[test]
+fn workspace_backlog_caps_debt_puts_active_work_first_and_supports_active_and_all() {
+    let repo = Repo::new();
+    let workspace = repo.home.join("projects");
+    let active_root = workspace.join("active-app");
+    let debt_only_root = workspace.join("legacy-lib");
+
+    for root in [&active_root, &debt_only_root] {
+        fs::create_dir_all(root).unwrap();
+        git(root, &["init", "-b", "master"]);
+        git(root, &["config", "user.name", "Tester"]);
+        git(root, &["config", "user.email", "tester@example.invalid"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("README.md"), "init\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "init"]);
+    }
+
+    let add_debt = |root: &Path, slug: &str| {
+        repo.arc(root)
+            .args(["begin", slug, "--no-worktree", "--target", "master"])
+            .assert()
+            .success();
+        fs::write(root.join(format!("{slug}.txt")), format!("{slug}\n")).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-m", &format!("feat: {slug}")]);
+        repo.arc(root).args(["snapshot"]).assert().success();
+        repo.arc(root)
+            .args(["debt", slug, "--reason", "historical review owed"])
+            .assert()
+            .success();
+        git(root, &["checkout", "master"]);
+        repo.arc(root).args(["integrate", slug]).assert().success();
+    };
+
+    // 8 historical debt obligations on active-app, 5 on legacy-lib.
+    for index in 0..8 {
+        add_debt(&active_root, &format!("hist-active-{index:02}"));
+    }
+    for index in 0..5 {
+        add_debt(&debt_only_root, &format!("hist-legacy-{index:02}"));
+    }
+
+    // Active work on active-app: one needs-review change, one open in-progress
+    // (no-patchset) change, and one active progress series.
+    repo.arc(&active_root)
+        .args([
+            "begin",
+            "feat-review-me",
+            "--title",
+            "Reviewable feature",
+            "--no-worktree",
+            "--target",
+            "master",
+        ])
+        .assert()
+        .success();
+    fs::write(active_root.join("review_me.txt"), "work\n").unwrap();
+    git(&active_root, &["add", "-A"]);
+    git(&active_root, &["commit", "-m", "feat: review me"]);
+    repo.arc(&active_root).args(["snapshot"]).assert().success();
+    git(&active_root, &["checkout", "master"]);
+
+    repo.arc(&active_root)
+        .args([
+            "begin",
+            "feat-in-flight",
+            "--title",
+            "In-flight work",
+            "--no-worktree",
+            "--target",
+            "master",
+        ])
+        .assert()
+        .success();
+    git(&active_root, &["checkout", "master"]);
+
+    repo.arc(&active_root)
+        .args([
+            "progress",
+            "start",
+            "release-prep",
+            "--title",
+            "Release prep",
+            "--item",
+            "Cut notes",
+            "--item",
+            "Publish tag",
+        ])
+        .assert()
+        .success();
+    repo.arc(&active_root)
+        .args(["progress", "done", "release-prep", "i1"])
+        .assert()
+        .success();
+
+    // 1. Default `arc workspace backlog --here`: active work precedes bounded debt.
+    let default_text = stdout(
+        repo.arc(&workspace)
+            .args(["workspace", "backlog", "--here"]),
+    );
+    let pos_review = default_text
+        .find("feat-review-me-")
+        .unwrap_or_else(|| panic!("needs-review change missing:\n{default_text}"));
+    let pos_in_flight = default_text
+        .find("feat-in-flight-")
+        .unwrap_or_else(|| panic!("open change missing:\n{default_text}"));
+    let pos_series = default_text
+        .find("  series        release-prep  Release prep  1/2 (1 open, 0 in flight)")
+        .unwrap_or_else(|| panic!("active series summary missing:\n{default_text}"));
+    let pos_debt_summary = default_text
+        .find("  debt-summary  8 outstanding")
+        .unwrap_or_else(|| panic!("bounded debt-summary missing:\n{default_text}"));
+    assert!(
+        pos_review < pos_series && pos_in_flight < pos_series && pos_series < pos_debt_summary,
+        "expected open changes and active series ahead of historical debt:\n{default_text}"
+    );
+    assert!(
+        default_text.contains("(+5 more — pass --all or arc debt-list)"),
+        "expected active-app debt list capped at 3 (+5 more):\n{default_text}"
+    );
+    assert!(
+        default_text.contains("(+2 more — pass --all or arc debt-list)"),
+        "expected legacy-lib debt list capped at 3 (+2 more):\n{default_text}"
+    );
+    let default_debt_rows = default_text
+        .lines()
+        .filter(|line| line.starts_with("  debt-owed     ") && !line.contains("(+"))
+        .count();
+    assert_eq!(
+        default_debt_rows, 6,
+        "expected 3 capped debt rows per project (6 total):\n{default_text}"
+    );
+
+    // 2. `--all` expands all 13 debt rows without truncation and is larger than default.
+    let all_text = stdout(
+        repo.arc(&workspace)
+            .args(["workspace", "backlog", "--here", "--all"]),
+    );
+    let all_debt_rows = all_text
+        .lines()
+        .filter(|line| line.starts_with("  debt-owed     ") && !line.contains("(+"))
+        .count();
+    assert_eq!(
+        all_debt_rows, 13,
+        "expected all 13 debt rows with --all:\n{all_text}"
+    );
+    assert!(
+        !all_text.contains("pass --all or arc debt-list"),
+        "`--all` should not truncate debt rows:\n{all_text}"
+    );
+    assert!(
+        default_text.len() < all_text.len(),
+        "default text ({} bytes) should be smaller than --all ({} bytes)",
+        default_text.len(),
+        all_text.len()
+    );
+
+    // 3. `--active` keeps active-app (with open changes + series) and skips legacy-lib & debt rows.
+    let active_text =
+        stdout(
+            repo.arc(&workspace)
+                .args(["workspace", "backlog", "--here", "--active"]),
+        );
+    assert!(active_text.contains("active-app"), "{active_text}");
+    assert!(active_text.contains("feat-review-me-"), "{active_text}");
+    assert!(active_text.contains("feat-in-flight-"), "{active_text}");
+    assert!(active_text.contains("release-prep"), "{active_text}");
+    assert!(
+        !active_text.contains("legacy-lib"),
+        "`--active` must omit historical-debt-only projects:\n{active_text}"
+    );
+    assert!(
+        !active_text.contains("debt-summary") && !active_text.contains("  debt-owed"),
+        "`--active` must omit historical debt rows:\n{active_text}"
+    );
+
+    let active_json = json_stdout(repo.arc(&workspace).args([
+        "workspace",
+        "backlog",
+        "--here",
+        "--active",
+        "--json",
+    ]));
+    assert_eq!(active_json["schema"], "arc-workspace-backlog/19");
+    assert_backlog_summary_matches_rows(&active_json);
+    assert_eq!(active_json["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(active_json["summary"]["debt_owed"], 0);
+
+    // 4. Default `--json` preserves full `arc-workspace-backlog/19` contract with all 13 debts.
+    let full_json =
+        json_stdout(
+            repo.arc(&workspace)
+                .args(["workspace", "backlog", "--here", "--json"]),
+        );
+    assert_eq!(full_json["schema"], "arc-workspace-backlog/19");
+    assert_backlog_summary_matches_rows(&full_json);
+    assert_eq!(full_json["projects"].as_array().unwrap().len(), 2);
+    assert_eq!(full_json["summary"]["debt_owed"], 13);
+}
