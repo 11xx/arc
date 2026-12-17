@@ -8138,10 +8138,11 @@ SLOTS
 
 PROGRESS
   `arc progress` (alias: `arc series`) answers "where does this series of work stand?" for whoever
-  asks. Reports are pulled, never pushed: `status`, `check`, `catchup`,
-  advisories and hooks never print series summaries; only opt-in
-  `proof = required` items in active local series surface in readiness as
-  `items-unproved` until covered by a discriminating probe. The
+  asks. `status`, `check`, advisories and hooks never print series
+  summaries; `catchup` shows a compact active-series overview pointing to
+  `arc progress`, and opt-in `proof = required` items in active local
+  series surface in readiness as `items-unproved` until covered by a
+  discriminating probe. The
   journal's own history, read by name (`arc journal catchup` and
   `arc journal events`), lists item edits as the journal events they are.
 

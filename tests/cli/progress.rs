@@ -335,12 +335,11 @@ pub(super) fn without_timestamps(text: &str) -> String {
     out
 }
 
-/// Claim: progress is pulled, never pushed: `arc status`, `arc check` and
-/// `arc catchup` print byte for byte the same, timestamps aside, before and
+/// Claim: progress items do not alter change readiness reads: `arc status`
+/// and `arc check` print byte for byte the same, timestamps aside, before and
 /// after a series' items are added, linked to the change those commands
-/// read, marked done and dropped. The series is started before the first
-/// read, since filing any artifact is session activity catchup reports for
-/// every kind. Rejects any of them carrying a line of progress.
+/// read, marked done and dropped. Meanwhile `arc catchup` summarizes active
+/// series counts accurately in text and JSON.
 #[test]
 fn progress_prints_nothing_into_status_check_or_catchup() {
     let repo = Repo::new();
@@ -351,8 +350,6 @@ fn progress_prints_nothing_into_status_check_or_catchup() {
             vec!["status", change.as_str()],
             vec!["status", change.as_str(), "--json"],
             vec!["check", change.as_str()],
-            vec!["catchup"],
-            vec!["catchup", "--json"],
         ]
         .iter()
         .map(|args| {
@@ -378,9 +375,29 @@ fn progress_prints_nothing_into_status_check_or_catchup() {
     for (before, after) in before.iter().zip(&after) {
         assert_eq!(
             before, after,
-            "a read carried progress it was not asked for"
+            "status or check carried progress it was not asked for"
         );
     }
+
+    let catchup_text = stdout_any_status(repo.arc(&repo.root).args(["catchup"]));
+    assert!(
+        catchup_text.contains("active series (1):"),
+        "expected active series block in catchup:\n{catchup_text}"
+    );
+    assert!(
+        catchup_text.contains("quiet-series  1/2 complete (1 in flight)"),
+        "expected updated series counts in catchup:\n{catchup_text}"
+    );
+    let catchup_json: serde_json::Value = serde_json::from_str(&stdout_any_status(
+        repo.arc(&repo.root).args(["catchup", "--json"]),
+    ))
+    .unwrap();
+    let active_series = catchup_json["active_series"].as_array().unwrap();
+    assert_eq!(active_series.len(), 1);
+    assert_eq!(active_series[0]["topic"], "quiet-series");
+    assert_eq!(active_series[0]["complete"], 1);
+    assert_eq!(active_series[0]["total"], 2);
+    assert_eq!(active_series[0]["in_flight"], 1);
 }
 
 /// Claim: with several active series in one project, bare `arc progress`
