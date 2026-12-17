@@ -788,3 +788,363 @@ fn catchup_previews_large_memory_lists_with_an_explicit_expansion() {
     );
     assert_eq!(expanded.matches("Memory title").count(), 6, "{expanded}");
 }
+
+#[test]
+fn unsnapshotted_changes_land_in_opened_not_needs_review() {
+    let repo = Repo::new();
+    let opened = stdout(repo.arc(&repo.root).args(["begin", "fresh-open"]));
+    let change_id = opened
+        .lines()
+        .find_map(|line| line.strip_prefix("change: "))
+        .unwrap()
+        .to_string();
+    let worktree = repo.home.join(".worktrees/repo-fresh-open");
+
+    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert!(
+        inbox["needs-review"].as_array().unwrap().is_empty(),
+        "unsnapshotted change must not enter needs-review: {inbox}"
+    );
+    assert!(
+        inbox["unclassified"].as_array().unwrap().is_empty(),
+        "unsnapshotted change must not be unclassified: {inbox}"
+    );
+    let opened_rows = inbox["opened"].as_array().unwrap();
+    assert_eq!(opened_rows.len(), 1, "{inbox}");
+    assert_eq!(opened_rows[0]["change_id"], change_id);
+    assert_eq!(opened_rows[0]["next_actor"], "implementer");
+
+    let catchup_text = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    assert!(catchup_text.contains("opened (1):"), "{catchup_text}");
+    assert!(!catchup_text.contains("needs-review ("), "{catchup_text}");
+
+    // Active claim on an unsnapshotted change keeps it in `in-progress` without duplicating into `opened` or `needs-review`.
+    repo.arc(&worktree)
+        .args(["claim", &change_id])
+        .assert()
+        .success();
+    let claimed_inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert_eq!(claimed_inbox["in-progress"].as_array().unwrap().len(), 1);
+    assert!(claimed_inbox["opened"].as_array().unwrap().is_empty());
+    assert!(claimed_inbox["needs-review"].as_array().unwrap().is_empty());
+
+    // Once snapshotted, the change leaves `opened` and enters `needs-review`.
+    repo.commit(&worktree, "work.txt", "hello\n", "feat: work");
+    stdout(repo.arc(&worktree).args(["snapshot", &change_id]));
+    let snap_inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    assert!(snap_inbox["opened"].as_array().unwrap().is_empty());
+    assert_eq!(snap_inbox["needs-review"].as_array().unwrap().len(), 1);
+    assert_eq!(snap_inbox["needs-review"][0]["change_id"], change_id);
+}
+
+#[test]
+fn catchup_surfaces_active_series_summary_and_omits_when_none() {
+    let repo = Repo::new();
+    let empty_json =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["catchup", "--sessions", "0", "--json"]),
+        );
+    assert!(empty_json.get("active_series").is_none(), "{empty_json}");
+    let empty_text = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    assert!(!empty_text.contains("active series"), "{empty_text}");
+
+    for index in 1..=6 {
+        let slug = format!("series-{index:02}");
+        repo.arc(&repo.root)
+            .args([
+                "progress",
+                "start",
+                &slug,
+                "--title",
+                &format!("Series {index:02}"),
+                "--item",
+                "First step",
+                "--item",
+                "Second step",
+            ])
+            .assert()
+            .success();
+    }
+    // Mark one item done on series-06 and link another item to an open change.
+    repo.arc(&repo.root)
+        .args(["progress", "done", "series-06", "i1"])
+        .assert()
+        .success();
+    let change_out = stdout(repo.arc(&repo.root).args(["begin", "linked-step"]));
+    let change_id = change_out
+        .lines()
+        .find_map(|line| line.strip_prefix("change: "))
+        .unwrap()
+        .to_string();
+    repo.arc(&repo.root)
+        .args(["progress", "link", "series-06", "i2", &change_id])
+        .assert()
+        .success();
+
+    let default_text = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    assert!(
+        default_text.contains("active series (6):"),
+        "expected active series header:\n{default_text}"
+    );
+    assert!(
+        default_text.contains("series-06  1/2 complete (1 in flight)"),
+        "expected series-06 counts:\n{default_text}"
+    );
+    assert!(
+        default_text.contains("(+1 more — arc progress)"),
+        "expected default cap at 5:\n{default_text}"
+    );
+
+    let all_text = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "0", "--all"]),
+    );
+    assert!(all_text.contains("series-01"), "{all_text}");
+    assert!(!all_text.contains("(+1 more — arc progress)"), "{all_text}");
+
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "0", "--json"]),
+    );
+    let active = json["active_series"].as_array().unwrap();
+    assert_eq!(active.len(), 6, "{json}");
+    assert_eq!(active[0]["topic"], "series-06", "{active:?}");
+    assert_eq!(active[0]["complete"], 1);
+    assert_eq!(active[0]["in_flight"], 1);
+    assert_eq!(active[0]["open"], 0);
+    assert_eq!(active[0]["total"], 2);
+}
+
+#[test]
+fn catchup_surfaces_sibling_activity_when_current_repo_has_no_open_changes() {
+    let fixture = Repo::new();
+    let workspace = fixture.home.join("work");
+    let current_root = workspace.join("repo-idle");
+    let sibling_root = workspace.join("sibling-active");
+    for root in [&current_root, &sibling_root] {
+        fs::create_dir_all(root).unwrap();
+        git(root, &["init", "-b", "master"]);
+        git(root, &["config", "user.name", "Tester"]);
+        git(root, &["config", "user.email", "tester@example.test"]);
+        fs::write(root.join("README.md"), "init\n").unwrap();
+        git(root, &["add", "README.md"]);
+        git(root, &["commit", "-m", "init"]);
+    }
+
+    // Open two changes in the sibling repo under the same parent directory and sandbox.
+    fixture
+        .arc(&sibling_root)
+        .args(["begin", "sib-one", "--no-worktree"])
+        .assert()
+        .success();
+    git(&sibling_root, &["checkout", "master"]);
+    fixture
+        .arc(&sibling_root)
+        .args(["begin", "sib-two", "--no-worktree"])
+        .assert()
+        .success();
+    git(&sibling_root, &["checkout", "master"]);
+
+    let text = stdout(
+        fixture
+            .arc(&current_root)
+            .args(["catchup", "--sessions", "0"]),
+    );
+    assert!(
+        text.contains(
+            "sibling activity (2 open across 1 sibling project — arc workspace backlog --here):"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("sibling-active: 2 open changes"), "{text}");
+
+    let json =
+        json_stdout(
+            fixture
+                .arc(&current_root)
+                .args(["catchup", "--sessions", "0", "--json"]),
+        );
+    let siblings = json["sibling_activity"].as_array().unwrap();
+    assert_eq!(siblings.len(), 1, "{json}");
+    assert_eq!(siblings[0]["project"], "sibling-active");
+    assert_eq!(siblings[0]["open_changes"], 2);
+
+    // Once current_root has its own open change, sibling_activity is omitted.
+    fixture
+        .arc(&current_root)
+        .args(["begin", "own-work", "--no-worktree"])
+        .assert()
+        .success();
+    let own_json =
+        json_stdout(
+            fixture
+                .arc(&current_root)
+                .args(["catchup", "--sessions", "0", "--json"]),
+        );
+    assert!(own_json.get("sibling_activity").is_none(), "{own_json}");
+}
+
+#[test]
+fn catchup_prefers_newer_open_plan_over_older_handoff_and_collapses_scan_bounds() {
+    let repo = Repo::new();
+    let sess = "33333333-4444-5555-6666-777777777777";
+
+    // Older handoff created first, then newer open plan created by the same session.
+    let handoff = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", sess)
+            .env("ARC_MODEL", "gpt-6.3-astra#xhigh")
+            .args([
+                "journal",
+                "handoff",
+                "old-handoff",
+                "--title",
+                "Old handoff",
+            ]),
+    );
+    let handoff_file = Path::new(handoff.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let plan = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", sess)
+            .env("ARC_MODEL", "gpt-6.3-astra#xhigh")
+            .args(["journal", "plan", "fresh-plan", "--title", "Fresh plan"]),
+    );
+    let plan_file = Path::new(plan.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Populate older codex recordings first, then write `sess`'s newer codex
+    // recording with NO model (model: None) last so it stays inside ceiling=2
+    // and exercises B4 backfill from the earlier journal event.
+    let codex_dir = repo.home.join(".codex/sessions/2026/12/17");
+    fs::create_dir_all(&codex_dir).unwrap();
+    for i in 0..3 {
+        let id = format!("55555555-6666-7777-8888-00000000000{i}");
+        let ts = (chrono::Utc::now() - chrono::Duration::seconds(60 + i)).to_rfc3339();
+        let meta = serde_json::json!({
+            "type": "session_meta",
+            "timestamp": ts,
+            "payload": {"id": id, "cwd": repo.root}
+        });
+        let path = codex_dir.join(format!("rollout-2026-12-16T00-00-0{i}-{id}.jsonl"));
+        fs::write(&path, format!("{meta}\n")).unwrap();
+        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(60 + i as u64);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(older))
+            .unwrap();
+    }
+    let future_ts = (chrono::Utc::now() + chrono::Duration::seconds(5)).to_rfc3339();
+    let meta = serde_json::json!({
+        "type": "session_meta",
+        "timestamp": future_ts,
+        "payload": {"id": sess, "cwd": repo.root}
+    });
+    fs::write(
+        codex_dir.join(format!("rollout-2026-12-17T00-00-00-{sess}.jsonl")),
+        format!("{meta}\n"),
+    )
+    .unwrap();
+
+    // And populate 4 claude recordings with ceiling=2 so both claude and codex hit the scan bound.
+    let claude = repo.home.join(".claude/projects/-fixture");
+    fs::create_dir_all(&claude).unwrap();
+    for i in 0..4 {
+        let id = format!("44444444-5555-6666-7777-00000000000{i}");
+        let ts = chrono::Utc::now().to_rfc3339();
+        let row = serde_json::json!({
+            "type": "assistant",
+            "sessionId": id,
+            "cwd": repo.root,
+            "timestamp": ts,
+            "message": {"role": "assistant", "model": "claude-opus-5-5", "content": "ok"}
+        });
+        fs::write(claude.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
+    }
+
+    let default_text = stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("CODEX_HOME", repo.home.join(".codex"))
+            .env("ARC_TEST_SESSION_DISCOVERY_CEILING", "2")
+            .args(["catchup", "--sessions", "10"]),
+    );
+    // Fresh open plan surfaces under the session instead of the older handoff.
+    let sessions_section = default_text
+        .split("journal:")
+        .next()
+        .unwrap_or(&default_text);
+    assert!(
+        sessions_section.contains(&plan_file),
+        "expected newer open plan in session summary:\n{sessions_section}"
+    );
+    assert!(
+        !sessions_section.contains(&handoff_file),
+        "stale older handoff should be suppressed in default view when newer open plan exists:\n{sessions_section}"
+    );
+    // Multiple scan-bound warnings collapse into one compact line.
+    let bound_lines: Vec<&str> = default_text
+        .lines()
+        .filter(|line| line.contains("scan bound reached"))
+        .collect();
+    assert_eq!(bound_lines.len(), 1, "{default_text}");
+    assert!(
+        bound_lines[0].contains("claude: 2") && bound_lines[0].contains("codex: 2"),
+        "{bound_lines:?}"
+    );
+
+    // `--all` retains both the plan, the older handoff, and verbose scan-bound errors.
+    let all_text = stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("CODEX_HOME", repo.home.join(".codex"))
+            .env("ARC_TEST_SESSION_DISCOVERY_CEILING", "2")
+            .args(["catchup", "--sessions", "10", "--all"]),
+    );
+    assert!(all_text.contains(&plan_file), "{all_text}");
+    assert!(all_text.contains(&handoff_file), "{all_text}");
+    assert_eq!(
+        all_text
+            .lines()
+            .filter(|line| line.contains("incomplete session coverage after 2 candidates"))
+            .count(),
+        2,
+        "{all_text}"
+    );
+
+    // JSON carries backfilled model (B4) and `recent_artifacts` (A5).
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("CODEX_HOME", repo.home.join(".codex"))
+            .env("ARC_TEST_SESSION_DISCOVERY_CEILING", "2")
+            .args(["catchup", "--sessions", "10", "--json"]),
+    );
+    let row = json["recent_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["session"] == sess)
+        .unwrap_or_else(|| panic!("session missing: {json}"));
+    assert_eq!(
+        row["model"], "gpt-6.3-astra#xhigh",
+        "newer recording with model: None must backfill from earlier journal event: {row}"
+    );
+    assert_eq!(
+        row["recent_artifacts"],
+        serde_json::json!([plan_file]),
+        "{row}"
+    );
+}

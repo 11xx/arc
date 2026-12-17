@@ -9987,7 +9987,10 @@ fn discussion_json_separates_the_actor_from_the_subject() {
         .lines()
         .find(|line| line.starts_with("### Position "))
         .expect("the position wrote a heading");
-    assert!(!heading.contains("executor-x"), "{heading}");
+    assert!(
+        heading.contains("executor-x (filed by tester"),
+        "heading must show represented subject and filer: {heading}"
+    );
 }
 
 fn append_journal_event(dir: &Path, event: serde_json::Value) {
@@ -24161,13 +24164,15 @@ fn position_author_stays_visible_when_model_is_missing_and_never_uses_planned_ro
         headings[0]
     );
     assert!(
-        !headings[1].contains("sess-worker") && headings[1].contains("lead-alice"),
-        "heading names filer without erasing it: {}",
+        headings[1].contains("claude:sess-worker (filed by lead-alice via claude/sess-lead)"),
+        "heading must show represented subject and filer: {}",
         headings[1]
     );
     assert!(
-        !headings[2].contains("gpt-6.1-sol#xhigh via claude"),
-        "heading must never pair subject model with lead harness: {}",
+        headings[2]
+            .contains("gpt-6.1-sol#xhigh via codex (filed by lead-alice via claude/sess-lead)")
+            && !headings[2].contains("gpt-6.1-sol#xhigh via claude"),
+        "heading must show subject with subject harness and filer without mixing: {}",
         headings[2]
     );
     assert!(
@@ -25339,4 +25344,139 @@ fn park_and_unpark_negative_controls_concurrency_and_cache_invalidation() {
         .collect();
     assert!(codes.contains(&"dangling-artifact-reference"), "{doc_bad}");
     assert!(codes.contains(&"unknown-jsonl-event"), "{doc_bad}");
+}
+
+#[test]
+fn catchup_surfaces_workbench_activity_on_recent_sessions_and_clears_unfiled() {
+    let repo = Repo::new();
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "wb-sess-01")
+        .env("ARC_MODEL", "gpt-6.3-astra#xhigh")
+        .args([
+            "journal",
+            "workbench",
+            "audit-scratch",
+            "--purpose",
+            "Compare parser traces",
+        ])
+        .assert()
+        .success();
+
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "10", "--json"]),
+    );
+    let session = json["recent_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session"] == "wb-sess-01")
+        .unwrap_or_else(|| panic!("workbench session missing: {json}"));
+    assert_eq!(session["unfiled"], false, "{session}");
+    assert_eq!(session["workbench_acts"], 1, "{session}");
+    let workbenches = session["workbenches"].as_array().unwrap();
+    assert_eq!(workbenches.len(), 1, "{session}");
+    let wb_name = workbenches[0].as_str().unwrap();
+    assert!(
+        wb_name.starts_with("audit-scratch-"),
+        "unexpected workbench name: {session}"
+    );
+
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "10"]));
+    assert!(
+        text.contains(&format!("workbench {wb_name}")),
+        "expected workbench slug in recent sessions output:\n{text}"
+    );
+    let session_line = text
+        .lines()
+        .find(|line| line.contains("wb-sess-"))
+        .unwrap_or_else(|| panic!("missing session line:\n{text}"));
+    assert!(
+        !session_line.contains("[unfiled]"),
+        "workbench session must not be marked unfiled: {session_line}"
+    );
+}
+
+#[test]
+fn on_behalf_of_headings_match_subject_and_filer_across_position_and_evidence() {
+    let repo = Repo::new();
+    let claude = repo.home.join(".claude/projects/-fixture");
+    fs::create_dir_all(&claude).unwrap();
+    let lead_session = "22222222-3333-4444-5555-666666666666";
+    let ts = chrono::Utc::now().to_rfc3339();
+    let lead_rec = serde_json::json!({
+        "type": "assistant",
+        "sessionId": lead_session,
+        "cwd": repo.root,
+        "timestamp": ts,
+        "message": {"role": "assistant", "model": "claude-opus-5-5#high", "content": "lead"}
+    });
+    fs::write(
+        claude.join(format!("{lead_session}.jsonl")),
+        format!("{lead_rec}\n"),
+    )
+    .unwrap();
+
+    let disc = discussion_named(&repo, "behalf-headings", "# Debate\n\n## Positions\n");
+    repo.arc(&repo.root)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .env("ARC_ACTOR", "lead-alice")
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", lead_session)
+        .args([
+            "journal",
+            "position",
+            &disc,
+            "--on-behalf-of",
+            "codex:sess-sub:gpt-6.3-astra#xhigh",
+            "--stance",
+            "for",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Represented codex position.\n")
+        .assert()
+        .success();
+
+    repo.arc(&repo.root)
+        .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+        .env("ARC_ACTOR", "lead-alice")
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", lead_session)
+        .args([
+            "journal",
+            "evidence",
+            &disc,
+            "--on-behalf-of",
+            "codex:sess-sub:gpt-6.3-astra#xhigh",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin("Represented codex evidence.\n")
+        .assert()
+        .success();
+
+    let body = artifact_body(&repo, &disc);
+    let pos_heading = body
+        .lines()
+        .find(|line| line.starts_with("### Position "))
+        .unwrap_or_else(|| panic!("missing position heading:\n{body}"));
+    let evd_heading = body
+        .lines()
+        .find(|line| line.starts_with("### Evidence "))
+        .unwrap_or_else(|| panic!("missing evidence heading:\n{body}"));
+
+    for heading in [pos_heading, evd_heading] {
+        assert!(
+            heading.contains(
+                "gpt-6.3-astra#xhigh via codex (filed by claude-opus-5-5#high via claude)"
+            ),
+            "expected subject via subject harness and filer model via filer harness: {heading}"
+        );
+        assert!(
+            !heading.contains("gpt-6.3-astra#xhigh via claude"),
+            "must never mix subject model with filer harness: {heading}"
+        );
+    }
 }

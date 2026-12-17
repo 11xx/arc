@@ -537,6 +537,25 @@ pub(crate) struct RecentSession {
     pub(crate) journal_items: usize,
     pub(crate) handoffs: Vec<String>,
     pub(crate) conclusions: Vec<String>,
+    /// Open actionable journal artifacts (`plan`, `discussion`, `todo`,
+    /// `progress`) created by this session that remain hot and unconsumed.
+    pub(crate) recent_artifacts: Vec<String>,
+    /// Workbench slugs this session acted on (`workbench-opened`,
+    /// `workbench-adopted`, `workbench-linked`, `workbench-closed`,
+    /// `workbench-archived`, `workbench-unarchived`).
+    pub(crate) workbenches: Vec<String>,
+    /// Count of well-formed workbench events recorded by this session.
+    pub(crate) workbench_acts: usize,
+    /// Latest `(timestamp, event_index)` of an open artifact creation or open
+    /// workbench act, used to prefer fresh open work over older/consumed
+    /// handoffs in default `catchup` text output (even within the same second).
+    pub(crate) latest_open_artifact_at: Option<(Option<chrono::DateTime<chrono::Utc>>, usize)>,
+    /// Latest `(timestamp, event_index)` of a handoff or conclusion associated
+    /// with this session.
+    pub(crate) latest_handoff_or_conclusion_at:
+        Option<(Option<chrono::DateTime<chrono::Utc>>, usize)>,
+    /// Whether the session's newest handoff is still hot and unconsumed.
+    pub(crate) latest_handoff_is_open: bool,
     pub(crate) unfiled: bool,
 }
 
@@ -551,6 +570,15 @@ impl Serialize for RecentSession {
         map.serialize_entry("journal_items", &self.journal_items)?;
         map.serialize_entry("handoffs", &self.handoffs)?;
         map.serialize_entry("conclusions", &self.conclusions)?;
+        if !self.recent_artifacts.is_empty() {
+            map.serialize_entry("recent_artifacts", &self.recent_artifacts)?;
+        }
+        if !self.workbenches.is_empty() {
+            map.serialize_entry("workbenches", &self.workbenches)?;
+        }
+        if self.workbench_acts > 0 {
+            map.serialize_entry("workbench_acts", &self.workbench_acts)?;
+        }
         map.serialize_entry("unfiled", &self.unfiled)?;
         if !crate::coordinate::model_recorded(self.model.as_deref(), Some(&self.session)) {
             map.serialize_entry("model_recorded", &false)?;
@@ -569,6 +597,12 @@ impl RecentSession {
             journal_items: 0,
             handoffs: Vec::new(),
             conclusions: Vec::new(),
+            recent_artifacts: Vec::new(),
+            workbenches: Vec::new(),
+            workbench_acts: 0,
+            latest_open_artifact_at: None,
+            latest_handoff_or_conclusion_at: None,
+            latest_handoff_is_open: false,
             unfiled: false,
         }
     }
@@ -578,10 +612,18 @@ impl RecentSession {
         activity: Option<chrono::DateTime<chrono::Utc>>,
         model: Option<&str>,
     ) {
-        if activity >= self.last_activity {
+        let incoming_recorded = crate::coordinate::model_recorded(model, Some(&self.session));
+        let current_recorded =
+            crate::coordinate::model_recorded(self.model.as_deref(), Some(&self.session));
+        let is_newer_or_equal = activity >= self.last_activity;
+        if activity > self.last_activity {
             self.last_activity = activity;
-            if let Some(model) = model {
-                self.model = Some(model.to_string());
+        }
+        if incoming_recorded && (!current_recorded || is_newer_or_equal) {
+            self.model = model.map(str::to_string);
+        } else if !current_recorded && is_newer_or_equal {
+            if let Some(raw) = model {
+                self.model = Some(raw.to_string());
             }
         }
     }
@@ -1530,7 +1572,12 @@ pub(crate) fn project_sessions(
                         harness, cached.scanned
                     ));
                 }
-                unavailable.extend(cached.unavailable);
+                unavailable.extend(
+                    cached
+                        .unavailable
+                        .into_iter()
+                        .filter(|line| keep_unavailable_line(harness, cached.scan_truncated, line)),
+                );
                 for session in cached.sessions {
                     let mut row = RecentSession::new(harness, &session.id);
                     row.observe(session.last_activity, session.model.as_deref());
@@ -1549,7 +1596,13 @@ pub(crate) fn project_sessions(
                         harness, cached.scanned
                     ));
                 }
-                unavailable.extend(cached.unavailable.iter().cloned());
+                unavailable.extend(
+                    cached
+                        .unavailable
+                        .iter()
+                        .filter(|line| keep_unavailable_line(harness, cached.scan_truncated, line))
+                        .cloned(),
+                );
                 for session in &cached.sessions {
                     let mut row = RecentSession::new(harness, &session.id);
                     row.observe(session.last_activity, session.model.as_deref());
@@ -1595,12 +1648,7 @@ pub(crate) fn project_sessions(
                     let filtered_unavailable: Vec<String> = listing
                         .unavailable
                         .into_iter()
-                        .filter(|line| {
-                            !(listing.scan_truncated
-                                && line.ends_with(
-                                    ": discovery bound exhausted (candidate enumeration limit)",
-                                ))
-                        })
+                        .filter(|line| keep_unavailable_line(harness, listing.scan_truncated, line))
                         .collect();
                     unavailable.extend(filtered_unavailable.iter().cloned());
                     for session in listing.sessions {
@@ -1641,6 +1689,19 @@ pub(crate) fn project_sessions(
         }
     }
     Ok((sessions, unavailable))
+}
+
+/// Retain genuine discovery failures while suppressing redundant bound-hit
+/// notices and zero-step Antigravity stubs that never recorded a turn.
+fn keep_unavailable_line(harness: &str, scan_truncated: bool, line: &str) -> bool {
+    if scan_truncated && line.ends_with(": discovery bound exhausted (candidate enumeration limit)")
+    {
+        return false;
+    }
+    if harness == "antigravity" && line.contains("conversation has no recorded steps") {
+        return false;
+    }
+    true
 }
 
 /// Request candidates up to `ceiling` in one scan with no result-count
@@ -2333,6 +2394,67 @@ mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn recent_session_observe_backfills_model_from_earlier_event_and_never_clobbers() {
+        use chrono::{TimeZone, Utc};
+        let t1 = Some(Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap());
+        let t2 = Some(Utc.with_ymd_and_hms(2026, 12, 1, 11, 0, 0).unwrap());
+        let t3 = Some(Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap());
+
+        // Newer recording without a model gets backfilled by an earlier journal/ledger event.
+        let mut row = RecentSession::new("codex", "sess-123");
+        row.observe(t2, None);
+        assert_eq!(row.last_activity, t2);
+        assert_eq!(row.model, None);
+        row.observe(t1, Some("gpt-6.3-astra#xhigh"));
+        assert_eq!(row.last_activity, t2);
+        assert_eq!(row.model.as_deref(), Some("gpt-6.3-astra#xhigh"));
+
+        // A newer event with None or an unrecorded placeholder/session-id never clobbers a recorded model.
+        row.observe(t3, None);
+        assert_eq!(row.last_activity, t3);
+        assert_eq!(row.model.as_deref(), Some("gpt-6.3-astra#xhigh"));
+        row.observe(t3, Some("unknown"));
+        assert_eq!(row.model.as_deref(), Some("gpt-6.3-astra#xhigh"));
+        row.observe(t3, Some("sess-123"));
+        assert_eq!(row.model.as_deref(), Some("gpt-6.3-astra#xhigh"));
+
+        // A newer event with a valid recorded model updates it.
+        row.observe(t3, Some("gpt-6.4-nova#high"));
+        assert_eq!(row.model.as_deref(), Some("gpt-6.4-nova#high"));
+
+        // An unrecorded placeholder is replaced when an earlier event carries a recorded model.
+        let mut placeholder = RecentSession::new("codex", "sess-456");
+        placeholder.observe(t2, Some("unknown"));
+        assert_eq!(placeholder.model.as_deref(), Some("unknown"));
+        placeholder.observe(t1, Some("gpt-6.3-astra#xhigh"));
+        assert_eq!(placeholder.model.as_deref(), Some("gpt-6.3-astra#xhigh"));
+    }
+
+    #[test]
+    fn keep_unavailable_line_filters_empty_antigravity_stubs_only() {
+        assert!(!keep_unavailable_line(
+            "antigravity",
+            false,
+            "antigravity: Antigravity session abc transcript unavailable: conversation has no recorded steps"
+        ));
+        assert!(keep_unavailable_line(
+            "antigravity",
+            false,
+            "antigravity: Antigravity session abc transcript unavailable: malformed protobuf payload"
+        ));
+        assert!(keep_unavailable_line(
+            "claude",
+            false,
+            "claude: session abc transcript unavailable: conversation has no recorded steps"
+        ));
+        assert!(!keep_unavailable_line(
+            "claude",
+            true,
+            "claude: discovery bound exhausted (candidate enumeration limit)"
+        ));
+    }
 
     #[test]
     fn recent_producer_json_marks_missing_models() {

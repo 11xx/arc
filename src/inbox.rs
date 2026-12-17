@@ -213,6 +213,11 @@ pub struct Inbox {
     #[serde(rename = "in-progress")]
     pub in_progress: Vec<InboxRow>,
     pub stalled: Vec<InboxRow>,
+    /// Open changes with no recorded patchset yet (and not actively claimed or
+    /// iterating): waiting on the implementer to commit and snapshot work,
+    /// kept out of `needs-review` so base-only changes never read as review
+    /// backlog.
+    pub opened: Vec<InboxRow>,
     /// Changes owing a review nobody has recorded. The only bucket holding
     /// integrated changes: the obligation outlives the change, and a queue
     /// that dropped it at closure would lose exactly the work it exists to
@@ -276,6 +281,7 @@ impl Inbox {
             held: Vec::new(),
             in_progress: Vec::new(),
             stalled: Vec::new(),
+            opened: Vec::new(),
             debt_owed: Vec::new(),
             debt_owed_by_kind: Vec::new(),
             debt_owed_by_importance: Vec::new(),
@@ -297,7 +303,7 @@ impl Inbox {
     }
 
     /// Bucket names paired with their rows, in rendering order.
-    pub fn sections(&self) -> [(&'static str, &Vec<InboxRow>); 10] {
+    pub fn sections(&self) -> [(&'static str, &Vec<InboxRow>); 11] {
         [
             ("needs-review", &self.needs_review),
             ("iterating", &self.iterating),
@@ -307,6 +313,7 @@ impl Inbox {
             ("held", &self.held),
             ("in-progress", &self.in_progress),
             ("stalled", &self.stalled),
+            ("opened", &self.opened),
             ("debt-owed", &self.debt_owed),
             ("unclassified", &self.unclassified),
         ]
@@ -385,7 +392,8 @@ impl Inbox {
             self.blocked.push(row("wait"));
             classified = true;
         }
-        if let Some(claim) = report.claim.as_ref().filter(|claim| claim.active) {
+        let active_claim = report.claim.as_ref().filter(|claim| claim.active);
+        if let Some(claim) = active_claim {
             if claim.stale {
                 self.stalled.push(claim_row(claim));
             } else {
@@ -412,10 +420,13 @@ impl Inbox {
             // who owns the subsequent review or repair decision.
             let triage_to_lead = report.at_review_round_limit()
                 || (report.scope_growth_tripped() && !report.integrate_ready());
-            if needs_review(state) && !ready_without_review {
-                let actor = if state.latest_patchset().is_none() {
-                    "implementer"
-                } else if triage_to_lead
+            if state.latest_patchset().is_none() {
+                if active_claim.is_none() {
+                    self.opened.push(row("implementer"));
+                    classified = true;
+                }
+            } else if needs_review(state) && !ready_without_review {
+                let actor = if triage_to_lead
                     || report.reviewed_with_findings.is_some()
                     || report.next_action == "declare_debt"
                 {
@@ -468,6 +479,8 @@ impl Inbox {
         self.in_progress
             .sort_by_key(|row| std::cmp::Reverse(row.priority));
         self.stalled
+            .sort_by_key(|row| std::cmp::Reverse(row.priority));
+        self.opened
             .sort_by_key(|row| std::cmp::Reverse(row.priority));
         self.debt_owed.sort_by(|a, b| {
             debt_sort_key(

@@ -6962,16 +6962,63 @@ fn declared_actor(ctx: &Ctx) -> Option<String> {
 /// How an appended block names who wrote it.
 ///
 /// A model is the primary attribution wherever one is known, because the
-/// record exists to say which model argued what. Without one, a declared actor
-/// is a person acting directly and is named as such; with neither, only the
-/// harness is known, and with no harness either nobody is named.
+/// record exists to say which model argued what. When `--on-behalf-of` names a
+/// represented subject, the subject leads and the filer is named beside it
+/// without ever pairing the subject's model with the filer's harness. Without
+/// a model, a declared actor is a person acting directly and is named as such;
+/// with neither, only the harness is known, and with no harness either nobody
+/// is named.
 fn attribution(ctx: &Ctx, harness: Option<&str>) -> Option<String> {
-    match ctx
-        .resolve_model()
-        .model
+    let resolved = ctx.resolve_model();
+    let on_behalf_of = ctx
+        .on_behalf_of
         .as_deref()
-        .filter(|value| !value.is_empty())
-    {
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(subject) = on_behalf_of {
+        let parsed = crate::coordinate::ModelSubject::parse(subject);
+        let filer_model = if parsed.is_some() {
+            ctx.invoker_attribution
+                .get()
+                .and_then(|invoker| invoker.model.as_deref())
+        } else {
+            resolved.model.as_deref()
+        };
+        let filer = if crate::coordinate::model_recorded(filer_model, ctx.session.as_deref()) {
+            Some(crate::coordinate::display_model(
+                harness,
+                filer_model,
+                ctx.session.as_deref(),
+                crate::coordinate::ModelStyle::Via,
+            ))
+        } else {
+            proven_filer_label(
+                declared_actor(ctx).as_deref(),
+                harness,
+                ctx.session.as_deref(),
+            )
+        };
+        let subject_label = if let Some(parsed) = parsed {
+            let subject_session = parsed.session.or(ctx.session.as_deref());
+            if crate::coordinate::model_recorded(resolved.model.as_deref(), subject_session) {
+                crate::coordinate::display_model(
+                    Some(parsed.harness),
+                    resolved.model.as_deref(),
+                    subject_session,
+                    crate::coordinate::ModelStyle::Via,
+                )
+            } else {
+                subject.to_string()
+            }
+        } else {
+            subject.to_string()
+        };
+        return Some(match filer {
+            Some(filer) if filer != subject_label => format!("{subject_label} (filed by {filer})"),
+            _ => subject_label,
+        });
+    }
+    match resolved.model.as_deref().filter(|value| !value.is_empty()) {
         Some(model) => Some(crate::coordinate::display_model(
             harness,
             Some(model),
@@ -9586,7 +9633,9 @@ pub(crate) fn recent_sessions_from(
     let creations: Vec<_> = events
         .iter()
         .map(|event| {
-            let created = dir.as_deref().is_some_and(|dir| event.creates_artifact(dir, &events));
+            let created = dir
+                .as_deref()
+                .is_some_and(|dir| event.creates_artifact(dir, &events));
             if created {
                 if let Some(file) = event.file.as_deref() {
                     published.insert(file);
@@ -9601,28 +9650,82 @@ pub(crate) fn recent_sessions_from(
             created
         })
         .collect();
+    let consumed = consumed_files(&events);
+    let mut open_workbenches: HashSet<&str> = HashSet::new();
+    for event in &events {
+        let Some(name) = event.workbench.as_deref() else {
+            continue;
+        };
+        if !workbench::well_formed(event) {
+            continue;
+        }
+        match event.event.as_str() {
+            "workbench-opened" | "workbench-adopted" | "workbench-unarchived" => {
+                open_workbenches.insert(name);
+            }
+            "workbench-closed" | "workbench-archived" => {
+                open_workbenches.remove(name);
+            }
+            _ => {}
+        }
+    }
+    let is_hot_open = |file: &str| {
+        !consumed.contains(file) && dir.as_deref().is_some_and(|d| d.join(file).is_file())
+    };
     let mut filed = HashSet::new();
-    for (event, created) in events.iter().zip(&creations) {
+    for (event_index, (event, created)) in events.iter().zip(&creations).enumerate() {
         let (Some(harness), Some(session)) = (event.harness(), event.session()) else {
             continue;
         };
         let row = rows
             .entry((harness.to_string(), session.to_string()))
             .or_insert_with(|| RecentSession::new(harness, session));
-        row.observe(event.timestamp(), event.model.as_deref());
+        let event_ts = event.timestamp();
+        let event_pos = Some((event_ts, event_index));
+        row.observe(event_ts, event.model.as_deref());
         if *created {
-            if let Some(file) = event
+            if let Some((file, (_, _, kind))) = event
                 .file
                 .as_deref()
-                .filter(|file| parse_artifact_name(file).is_some())
+                .and_then(|file| parse_artifact_name(file).map(|parsed| (file, parsed)))
             {
                 if filed.insert(file.to_string()) {
                     row.journal_items += 1;
                 }
+                if ["plan", "discussion", "todo", "progress"].contains(&kind.as_str())
+                    && is_hot_open(file)
+                {
+                    if !row.recent_artifacts.iter().any(|name| name == file) {
+                        row.recent_artifacts.push(file.to_string());
+                    }
+                    if event_pos > row.latest_open_artifact_at {
+                        row.latest_open_artifact_at = event_pos;
+                    }
+                }
+            }
+        }
+        if matches!(
+            event.event.as_str(),
+            "workbench-opened"
+                | "workbench-adopted"
+                | "workbench-linked"
+                | "workbench-closed"
+                | "workbench-archived"
+                | "workbench-unarchived"
+        ) && workbench::well_formed(event)
+        {
+            row.workbench_acts += 1;
+            if let Some(wb) = event.workbench.as_deref() {
+                if !row.workbenches.iter().any(|name| name == wb) {
+                    row.workbenches.push(wb.to_string());
+                }
+                if open_workbenches.contains(wb) && event_pos > row.latest_open_artifact_at {
+                    row.latest_open_artifact_at = event_pos;
+                }
             }
         }
     }
-    for (event, created) in events.iter().zip(&creations) {
+    for (event_index, (event, created)) in events.iter().zip(&creations).enumerate() {
         let Some(file) = event.file.as_deref() else {
             continue;
         };
@@ -9634,6 +9737,7 @@ pub(crate) fn recent_sessions_from(
         {
             continue;
         }
+        let event_pos = Some((event.timestamp(), event_index));
         let mut named = Vec::new();
         if let (true, Some(harness), Some(session)) = (*created, event.harness(), event.session()) {
             named.push((harness, session));
@@ -9656,15 +9760,20 @@ pub(crate) fn recent_sessions_from(
             if !names.iter().any(|name| name == file) {
                 names.push(file.to_string());
             }
+            if event_pos > row.latest_handoff_or_conclusion_at {
+                row.latest_handoff_or_conclusion_at = event_pos;
+            }
         }
     }
     let mut rows: Vec<_> = rows.into_values().collect();
     let now = Utc::now();
     for row in &mut rows {
+        row.latest_handoff_is_open = row.handoffs.last().is_some_and(|file| is_hot_open(file));
         row.unfiled = row
             .last_activity
             .is_some_and(|activity| activity >= now - chrono::Duration::days(7))
             && row.journal_items == 0
+            && row.workbench_acts == 0
             && row.handoffs.is_empty()
             && row.conclusions.is_empty();
     }
@@ -9676,6 +9785,113 @@ pub(crate) fn recent_sessions_from(
     });
     rows.truncate(limit);
     Ok((rows, unavailable))
+}
+
+/// Compact summary of one active (unretired) progress series for `arc catchup`.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ActiveSeriesSummary {
+    pub(crate) file: String,
+    pub(crate) topic: String,
+    pub(crate) title: String,
+    pub(crate) complete: usize,
+    pub(crate) in_flight: usize,
+    pub(crate) open: usize,
+    pub(crate) total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_activity: Option<chrono::DateTime<Utc>>,
+}
+
+/// Active progress series in this project's journal, newest activity first.
+/// Best-effort: returns an empty list when the journal cannot be read.
+pub(crate) fn active_series_summary(
+    ctx: &Ctx,
+    states: &std::collections::BTreeMap<String, crate::state::ChangeState>,
+) -> Vec<ActiveSeriesSummary> {
+    let Ok(dir) = resolve_dir(&ctx.cwd) else {
+        return Vec::new();
+    };
+    let Ok(events) = read_events(&dir) else {
+        return Vec::new();
+    };
+    let active = series::active_in(&events);
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let mut latest_by_file: HashMap<&str, chrono::DateTime<Utc>> = HashMap::new();
+    for event in &events {
+        if let (Some(file), Some(ts)) = (event.file.as_deref(), event.timestamp()) {
+            latest_by_file
+                .entry(file)
+                .and_modify(|prev| {
+                    if ts > *prev {
+                        *prev = ts;
+                    }
+                })
+                .or_insert(ts);
+        }
+    }
+    let mut rows: Vec<ActiveSeriesSummary> = active
+        .into_iter()
+        .map(|s| {
+            let topic = parse_artifact_name(&s.file)
+                .map(|(_, topic, _)| topic)
+                .unwrap_or_else(|| s.file.clone());
+            let mut total = 0;
+            let mut complete = 0;
+            let mut in_flight = 0;
+            let mut open = 0;
+            for item in s.items.iter().filter(|item| item.stands()) {
+                total += 1;
+                if item.state == series::ItemState::Done {
+                    complete += 1;
+                } else if let Some(change_id) = item.change.as_deref() {
+                    if item.project.is_none() {
+                        match states.get(change_id) {
+                            Some(st)
+                                if st.closure.as_ref().is_some_and(|c| {
+                                    c.outcome == crate::model::Closure::Integrated
+                                }) =>
+                            {
+                                complete += 1;
+                            }
+                            Some(st) if !st.is_closed() => {
+                                in_flight += 1;
+                            }
+                            _ => {
+                                open += 1;
+                            }
+                        }
+                    } else {
+                        in_flight += 1;
+                    }
+                } else {
+                    open += 1;
+                }
+            }
+            let last_activity = latest_by_file.get(s.file.as_str()).copied().or_else(|| {
+                s.started_at
+                    .as_deref()
+                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+            });
+            ActiveSeriesSummary {
+                file: s.file,
+                topic,
+                title: s.title,
+                complete,
+                in_flight,
+                open,
+                total,
+                last_activity,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.last_activity
+            .cmp(&a.last_activity)
+            .then_with(|| b.file.cmp(&a.file))
+    });
+    rows
 }
 
 /// Add a position to a live artifact and emit a typed `position` event.
@@ -24188,39 +24404,89 @@ fn position_author_label(event: &JournalEvent, amendments: Option<&Amendments>) 
     }
 }
 
-/// Filer attribution for a Markdown `### Position` heading.
+/// Attribution for a Markdown `### Position` heading.
 ///
-/// Answers who filed the block (never substituting `--on-behalf-of` or a
-/// planned route). When no model was established for the filer, keeps the
-/// proven actor or harness/session visible and attaches any non-storeless
-/// bounded unavailable cause with local paths stripped so the heading stays
+/// When `--on-behalf-of` names a represented subject, shows the represented
+/// subject first (using the subject's own harness, never the filer's) and
+/// names the filer beside it as `(filed by ...)`, matching
+/// [`position_author_label`]. When no model was established, keeps the proven
+/// actor or harness/session visible and attaches any non-storeless bounded
+/// unavailable cause with local paths stripped so the heading stays
 /// publishable and never collapses to a bare timestamp.
 fn position_heading_who(event: &JournalEvent, ctx: &Ctx, local_roots: &[PathBuf]) -> String {
-    let filer_model = if event
+    let strip_cause = |raw: Option<String>| {
+        raw.map(|cause| {
+            let scanner = private_text::Scanner::new(local_roots.iter().cloned());
+            scanner.strip(&cause)
+        })
+    };
+    let on_behalf_of = event
         .on_behalf_of
         .as_deref()
-        .and_then(crate::coordinate::ModelSubject::parse)
-        .is_some()
-    {
-        ctx.invoker_attribution
-            .get()
-            .and_then(|invoker| invoker.model.as_deref())
-    } else {
-        event.model.as_deref()
-    };
-    if crate::coordinate::model_recorded(filer_model, event.session()) {
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(subject) = on_behalf_of {
+        let parsed = crate::coordinate::ModelSubject::parse(subject);
+        let filer_model = if parsed.is_some() {
+            ctx.invoker_attribution
+                .get()
+                .and_then(|invoker| invoker.model.as_deref())
+        } else {
+            event.model.as_deref()
+        };
+        let filer = if crate::coordinate::model_recorded(filer_model, event.session()) {
+            Some(crate::coordinate::display_model(
+                event.harness(),
+                filer_model,
+                event.session(),
+                crate::coordinate::ModelStyle::Via,
+            ))
+        } else {
+            proven_filer_label(event.actor.as_deref(), event.harness(), event.session())
+        };
+        let (subject_label, subject_has_model) = if let Some(parsed) = parsed {
+            let subject_session = parsed.session.or(event.session());
+            if crate::coordinate::model_recorded(event.model.as_deref(), subject_session) {
+                (
+                    crate::coordinate::display_model(
+                        Some(parsed.harness),
+                        event.model.as_deref(),
+                        subject_session,
+                        crate::coordinate::ModelStyle::Via,
+                    ),
+                    true,
+                )
+            } else {
+                (subject.to_string(), false)
+            }
+        } else {
+            (
+                subject.to_string(),
+                crate::coordinate::model_recorded(event.model.as_deref(), event.session()),
+            )
+        };
+        let combined = match filer {
+            Some(filer) if filer != subject_label => format!("{subject_label} (filed by {filer})"),
+            _ => subject_label,
+        };
+        if subject_has_model {
+            return combined;
+        }
+        return match strip_cause(position_unavailable_cause(event, false)) {
+            Some(cause) => format!("{combined} [model unavailable: {cause}]"),
+            None => combined,
+        };
+    }
+
+    if crate::coordinate::model_recorded(event.model.as_deref(), event.session()) {
         return crate::coordinate::display_model(
             event.harness(),
-            filer_model,
+            event.model.as_deref(),
             event.session(),
             crate::coordinate::ModelStyle::Via,
         );
     }
-    let raw_cause = position_unavailable_cause(event, false);
-    let cause = raw_cause.map(|cause| {
-        let scanner = private_text::Scanner::new(local_roots.iter().cloned());
-        scanner.strip(&cause)
-    });
+    let cause = strip_cause(position_unavailable_cause(event, false));
     if let Some(actor) = event
         .actor
         .as_deref()

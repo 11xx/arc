@@ -2704,12 +2704,12 @@ fn workspace_inbox_and_backlog_select_the_same_projects() {
     );
     assert_eq!(inbox["repos"].as_array().unwrap().len(), 1, "{inbox}");
     assert_eq!(
-        inbox["repos"][0]["needs-review"].as_array().unwrap().len(),
+        inbox["repos"][0]["opened"].as_array().unwrap().len(),
         1,
         "{inbox}"
     );
     assert!(
-        inbox["repos"][0]["needs-review"][0]["change_id"]
+        inbox["repos"][0]["opened"][0]["change_id"]
             .as_str()
             .unwrap()
             .starts_with("scope-first"),
@@ -3185,7 +3185,7 @@ fn workspace_rollups_skip_an_unreadable_project_with_a_warning() {
     let repos = value["repos"].as_array().unwrap();
     assert_eq!(repos.len(), 1, "{value}");
     assert!(
-        repos[0]["needs-review"][0]["change_id"]
+        repos[0]["opened"][0]["change_id"]
             .as_str()
             .unwrap()
             .starts_with("inbox-healthy"),
@@ -3396,7 +3396,7 @@ fn workspace_report_counts_changes_once_across_buckets() {
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0]["buckets"],
-        serde_json::json!(["held", "needs-review", "no-patchset"])
+        serde_json::json!(["held", "no-patchset", "opened"])
     );
 }
 

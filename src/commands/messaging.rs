@@ -1463,6 +1463,259 @@ fn render_waiting_spools(ctx: &Ctx, states: &BTreeMap<String, crate::state::Chan
 /// Maximum number of primary open journal items shown inline in default
 /// `arc catchup` text output before pointing to `arc journal open`.
 const CATCHUP_JOURNAL_PREVIEW_LIMIT: usize = 3;
+/// Maximum number of active progress series shown inline in default
+/// `arc catchup` text output before pointing to `arc progress`.
+const CATCHUP_SERIES_LIMIT: usize = 5;
+/// Maximum number of sibling registered projects inspected or rendered for
+/// cross-repo activity hints when the current project has no open changes.
+const CATCHUP_SIBLING_SCAN_LIMIT: usize = 32;
+const CATCHUP_SIBLING_RENDER_LIMIT: usize = 5;
+
+#[derive(Debug, Clone, Serialize)]
+struct SiblingActivityRow {
+    project: String,
+    anchor: String,
+    open_changes: usize,
+}
+
+/// Resolve a checkout's Git common dir purely from `.git` metadata without
+/// spawning a `git` subprocess.
+fn git_common_dir_no_spawn(start: &Path) -> Option<PathBuf> {
+    let mut cursor = start.to_path_buf();
+    loop {
+        let dot_git = cursor.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+            if meta.is_dir() {
+                return Some(dot_git);
+            }
+            if meta.is_file() {
+                let raw = std::fs::read_to_string(&dot_git).ok()?;
+                let gitdir_raw = raw.lines().next()?.strip_prefix("gitdir:")?.trim();
+                let gitdir = if Path::new(gitdir_raw).is_absolute() {
+                    PathBuf::from(gitdir_raw)
+                } else {
+                    cursor.join(gitdir_raw)
+                };
+                let commondir_file = gitdir.join("commondir");
+                if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
+                    let trimmed = common_raw.trim();
+                    return Some(if Path::new(trimmed).is_absolute() {
+                        PathBuf::from(trimmed)
+                    } else {
+                        gitdir.join(trimmed)
+                    });
+                }
+                return Some(gitdir);
+            }
+            return None;
+        }
+        if !cursor.pop() {
+            return None;
+        }
+    }
+}
+
+/// Resolve the checkout root containing `start` purely by walking up for `.git`,
+/// falling back to `start` for journal-only projects.
+fn project_root_no_spawn(start: &Path) -> PathBuf {
+    let mut cursor = start.to_path_buf();
+    loop {
+        if cursor.join(".git").exists() {
+            return cursor;
+        }
+        if !cursor.pop() {
+            return start.to_path_buf();
+        }
+    }
+}
+
+fn sibling_ledger_root_no_spawn(cfg: &crate::config::Config, anchor: &Path) -> Option<PathBuf> {
+    if let Some(common) = git_common_dir_no_spawn(anchor) {
+        return Some(crate::store::Store::root_for_common_dir(cfg, &common));
+    }
+    cfg.data_root
+        .as_ref()
+        .map(|root| root.join(crate::config::path_slug(anchor)))
+}
+
+/// Best-effort scan for open changes in sibling registered projects sharing the
+/// same parent directory. Runs only when the current project has zero open
+/// changes, spawns zero `git` subprocesses, and respects sandbox confinement.
+fn collect_sibling_activity(
+    ctx: &Ctx,
+    states: &BTreeMap<String, ChangeState>,
+) -> Vec<SiblingActivityRow> {
+    if states.values().any(|state| state.closure.is_none()) {
+        return Vec::new();
+    }
+    let current_root = crate::config::resolved(&project_root_no_spawn(&ctx.cwd));
+    let Some(parent) = current_root.parent() else {
+        return Vec::new();
+    };
+    let Ok(cfg) = crate::config::load() else {
+        return Vec::new();
+    };
+    let mut gaps = Vec::new();
+    let Ok(discovery) = crate::registry::scoped_journal_projects(&cfg, Some(parent), &mut gaps)
+    else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    let mut scanned = 0usize;
+    for project in discovery.projects {
+        if scanned >= CATCHUP_SIBLING_SCAN_LIMIT {
+            break;
+        }
+        if !project.reachable || project.retired.is_some() {
+            continue;
+        }
+        let Some(anchor) = project.anchor.as_deref() else {
+            continue;
+        };
+        if !crate::config::admits_path(&current_root, anchor) {
+            continue;
+        }
+        let resolved_anchor = crate::config::resolved(anchor);
+        if resolved_anchor == current_root || resolved_anchor.parent() != Some(parent) {
+            continue;
+        }
+        scanned += 1;
+        let Some(ledger_root) = sibling_ledger_root_no_spawn(&cfg, anchor) else {
+            continue;
+        };
+        if !crate::config::admits_path(&current_root, &ledger_root) {
+            continue;
+        }
+        let Ok(Some(sibling_store)) = crate::store::Store::open_at_for(&ledger_root, anchor) else {
+            continue;
+        };
+        let Ok(sibling_states) = sibling_store.readable_orientation_states_shared() else {
+            continue;
+        };
+        let open_changes = sibling_states
+            .values()
+            .filter(|state| state.closure.is_none())
+            .count();
+        if open_changes > 0 {
+            rows.push(SiblingActivityRow {
+                project: project.label(),
+                anchor: anchor.display().to_string(),
+                open_changes,
+            });
+        }
+    }
+    rows.sort_by(|a, b| {
+        b.open_changes
+            .cmp(&a.open_changes)
+            .then_with(|| a.project.cmp(&b.project))
+    });
+    rows
+}
+
+fn render_active_series(series: &[crate::journal::ActiveSeriesSummary], limit: usize, all: bool) {
+    if series.is_empty() {
+        return;
+    }
+    println!("active series ({}):", series.len());
+    let shown = if all {
+        series.len()
+    } else {
+        limit.min(CATCHUP_SERIES_LIMIT)
+    };
+    for row in series.iter().take(shown) {
+        let mut details = Vec::new();
+        if row.in_flight > 0 {
+            details.push(format!("{} in flight", row.in_flight));
+        }
+        if row.open > 0 {
+            details.push(format!("{} open", row.open));
+        }
+        let counts = if row.total == 0 {
+            "0 items".to_string()
+        } else if details.is_empty() {
+            format!("{}/{} complete", row.complete, row.total)
+        } else {
+            format!(
+                "{}/{} complete ({})",
+                row.complete,
+                row.total,
+                details.join(", ")
+            )
+        };
+        println!("  {}  {}  {}", row.topic, counts, row.file);
+    }
+    let omitted = series.len().saturating_sub(shown);
+    if omitted > 0 {
+        println!("  (+{omitted} more — arc progress)");
+    }
+}
+
+fn render_sibling_activity(rows: &[SiblingActivityRow], all: bool) {
+    if rows.is_empty() {
+        return;
+    }
+    let total_open: usize = rows.iter().map(|row| row.open_changes).sum();
+    let proj_word = if rows.len() == 1 {
+        "sibling project"
+    } else {
+        "sibling projects"
+    };
+    println!(
+        "sibling activity ({total_open} open across {} {proj_word} — arc workspace backlog --here):",
+        rows.len()
+    );
+    let shown = if all {
+        rows.len()
+    } else {
+        rows.len().min(CATCHUP_SIBLING_RENDER_LIMIT)
+    };
+    for row in rows.iter().take(shown) {
+        let word = if row.open_changes == 1 {
+            "change"
+        } else {
+            "changes"
+        };
+        println!("  {}: {} open {word}", row.project, row.open_changes);
+    }
+    let omitted = rows.len().saturating_sub(shown);
+    if omitted > 0 {
+        println!("  (+{omitted} more — arc workspace backlog --here)");
+    }
+}
+
+fn parse_scan_bound_error(line: &str) -> Option<(&str, &str)> {
+    let (harness, rest) = line.split_once(": incomplete session coverage after ")?;
+    let count =
+        rest.strip_suffix(" candidates; ranking may omit sessions outside the backend scan bound")?;
+    Some((harness, count))
+}
+
+fn render_session_discovery_errors(errors: &[String], all: bool) {
+    if all {
+        for error in errors {
+            println!("  sessions: {error}");
+        }
+        return;
+    }
+    let mut bounds: Vec<String> = Vec::new();
+    let mut other: Vec<&str> = Vec::new();
+    for error in errors {
+        if let Some((harness, count)) = parse_scan_bound_error(error) {
+            bounds.push(format!("{harness}: {count}"));
+        } else {
+            other.push(error.as_str());
+        }
+    }
+    if !bounds.is_empty() {
+        println!(
+            "  sessions: scan bound reached ({}); ranking may omit older sessions",
+            bounds.join(", ")
+        );
+    }
+    for error in other {
+        println!("  sessions: {error}");
+    }
+}
 
 #[derive(Serialize)]
 struct CatchupSession<'a> {
@@ -1515,58 +1768,78 @@ pub fn catchup(
             states: &states,
             all_readable: store.has_clean_shared_orientation_states(),
         });
-    let (inbox_and_reports, forks, worktrees, journal, filed, debts) =
-        std::thread::scope(|scope| {
-            let debts_handle = scope.spawn(|| collect_debts(ctx, &states));
-            let journal_handle = scope.spawn(|| {
-                let journal = crate::journal::orientation_with_states(ctx, shared_hint);
-                let filed = crate::journal::filed_report_with_states(
-                    ctx,
-                    None,
-                    14,
-                    store.as_ref().map(|store| (store.root.as_path(), &states)),
-                );
-                (journal, filed)
-            });
-            let surface_handle = scope.spawn(|| {
-                let forks = crate::commands::fork::list_entries(ctx).unwrap_or_default();
-                let unowned = store
-                    .is_some()
-                    .then(|| crate::context::unowned_surface_with(ctx, &states, &forks).ok())
-                    .flatten();
-                let worktrees = store.as_ref().map(|_| {
-                    crate::worktree_usage::measure(
-                        &ctx.cwd,
-                        &states,
-                        &crate::commands::fork::checkouts(&forks),
-                    )
-                });
-                (forks, unowned, worktrees)
-            });
-            let inbox_and_reports = match &store {
-                Some(store) => collect_inbox_with_reports(ctx, store, None),
-                None => Ok((crate::inbox::Inbox::new(None), BTreeMap::new())),
-            };
-            let (forks, unowned, worktrees) = surface_handle
-                .join()
-                .unwrap_or_else(|_| (Vec::new(), None, None));
-            let inbox_and_reports = inbox_and_reports.map(|(mut inbox, reports)| {
-                if let Some(unowned) = unowned {
-                    inbox.absorb_unowned(unowned);
-                }
-                (inbox, reports)
-            });
-            let (journal, filed) = journal_handle.join().unwrap_or_else(|_| {
-                (
-                    Err(anyhow::anyhow!("journal orientation panicked")),
-                    Err(anyhow::anyhow!("filed report panicked")),
+    let (
+        inbox_and_reports,
+        forks,
+        worktrees,
+        journal,
+        filed,
+        active_series,
+        sibling_activity,
+        debts,
+    ) = std::thread::scope(|scope| {
+        let debts_handle = scope.spawn(|| collect_debts(ctx, &states));
+        let journal_handle = scope.spawn(|| {
+            let journal = crate::journal::orientation_with_states(ctx, shared_hint);
+            let filed = crate::journal::filed_report_with_states(
+                ctx,
+                None,
+                14,
+                store.as_ref().map(|store| (store.root.as_path(), &states)),
+            );
+            let active_series = crate::journal::active_series_summary(ctx, &states);
+            (journal, filed, active_series)
+        });
+        let surface_handle = scope.spawn(|| {
+            let forks = crate::commands::fork::list_entries(ctx).unwrap_or_default();
+            let unowned = store
+                .is_some()
+                .then(|| crate::context::unowned_surface_with(ctx, &states, &forks).ok())
+                .flatten();
+            let worktrees = store.as_ref().map(|_| {
+                crate::worktree_usage::measure(
+                    &ctx.cwd,
+                    &states,
+                    &crate::commands::fork::checkouts(&forks),
                 )
             });
-            let debts = debts_handle
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("debt collection panicked")));
-            (inbox_and_reports, forks, worktrees, journal, filed, debts)
+            let sibling_activity = collect_sibling_activity(ctx, &states);
+            (forks, unowned, worktrees, sibling_activity)
         });
+        let inbox_and_reports = match &store {
+            Some(store) => collect_inbox_with_reports(ctx, store, None),
+            None => Ok((crate::inbox::Inbox::new(None), BTreeMap::new())),
+        };
+        let (forks, unowned, worktrees, sibling_activity) = surface_handle
+            .join()
+            .unwrap_or_else(|_| (Vec::new(), None, None, Vec::new()));
+        let inbox_and_reports = inbox_and_reports.map(|(mut inbox, reports)| {
+            if let Some(unowned) = unowned {
+                inbox.absorb_unowned(unowned);
+            }
+            (inbox, reports)
+        });
+        let (journal, filed, active_series) = journal_handle.join().unwrap_or_else(|_| {
+            (
+                Err(anyhow::anyhow!("journal orientation panicked")),
+                Err(anyhow::anyhow!("filed report panicked")),
+                Vec::new(),
+            )
+        });
+        let debts = debts_handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("debt collection panicked")));
+        (
+            inbox_and_reports,
+            forks,
+            worktrees,
+            journal,
+            filed,
+            active_series,
+            sibling_activity,
+            debts,
+        )
+    });
     let (inbox, reports) = inbox_and_reports?;
     let debts = debts?;
     let (recent_sessions, session_discovery_errors) = match discovery {
@@ -1625,6 +1898,12 @@ pub fn catchup(
         if let Some(debt_summary) = debts.json_view() {
             payload["debt_summary"] = serde_json::to_value(debt_summary)?;
         }
+        if !active_series.is_empty() {
+            payload["active_series"] = serde_json::to_value(&active_series)?;
+        }
+        if !sibling_activity.is_empty() {
+            payload["sibling_activity"] = serde_json::to_value(&sibling_activity)?;
+        }
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(0);
     }
@@ -1654,8 +1933,29 @@ pub fn catchup(
             .map(|activity| activity.to_rfc3339())
             .unwrap_or_else(|| "unknown".to_string());
         let mark = if row.unfiled { " [unfiled]" } else { "" };
+        let wb_summary = if row.workbenches.is_empty() {
+            String::new()
+        } else {
+            let shown_wb = if all {
+                row.workbenches.len()
+            } else {
+                row.workbenches.len().min(3)
+            };
+            let names = row.workbenches[..shown_wb].join(", ");
+            let more = if row.workbenches.len() > shown_wb {
+                format!(" (+{} more)", row.workbenches.len() - shown_wb)
+            } else {
+                String::new()
+            };
+            let label = if row.workbenches.len() == 1 {
+                "workbench"
+            } else {
+                "workbenches"
+            };
+            format!("; {label} {names}{more}")
+        };
         println!(
-            "  {id} {} {activity} — {} journal items; {} handoffs, {} conclusions{mark}",
+            "  {id} {} {activity} — {} journal items; {} handoffs, {} conclusions{wb_summary}{mark}",
             crate::coordinate::display_model(
                 Some(&row.harness),
                 row.model.as_deref(),
@@ -1670,19 +1970,46 @@ pub fn catchup(
         if let Some(advisory) = t3_delegates.get(&(row.harness.clone(), row.session.clone())) {
             println!("    {}", advisory.catchup_line());
         }
-        for files in [&row.handoffs, &row.conclusions] {
-            let shown = if all { files.len() } else { files.len().min(1) };
-            for file in files.iter().rev().take(shown) {
+        let open_supersedes = !row.recent_artifacts.is_empty()
+            && ((row.handoffs.is_empty() && row.conclusions.is_empty())
+                || row.latest_open_artifact_at > row.latest_handoff_or_conclusion_at
+                || (!row.handoffs.is_empty()
+                    && !row.latest_handoff_is_open
+                    && row.conclusions.is_empty()));
+        if open_supersedes {
+            let shown = if all {
+                row.recent_artifacts.len()
+            } else {
+                row.recent_artifacts.len().min(2)
+            };
+            for file in row.recent_artifacts.iter().rev().take(shown) {
                 println!("    {file}");
             }
-            if files.len() > shown {
-                println!("    (+{} more — arc catchup --all)", files.len() - shown);
+            if row.recent_artifacts.len() > shown {
+                println!(
+                    "    (+{} more — arc catchup --all)",
+                    row.recent_artifacts.len() - shown
+                );
+            }
+        }
+        if all || !open_supersedes {
+            for files in [&row.handoffs, &row.conclusions] {
+                let shown = if all { files.len() } else { files.len().min(1) };
+                for file in files.iter().rev().take(shown) {
+                    println!("    {file}");
+                }
+                if files.len() > shown {
+                    println!("    (+{} more — arc catchup --all)", files.len() - shown);
+                }
+            }
+            if all && !open_supersedes && !row.recent_artifacts.is_empty() {
+                for file in row.recent_artifacts.iter().rev() {
+                    println!("    {file}");
+                }
             }
         }
     }
-    for error in &session_discovery_errors {
-        println!("  sessions: {error}");
-    }
+    render_session_discovery_errors(&session_discovery_errors, all);
     let render_journal = |preview| match &journal {
         Ok(journal) => journal.render(preview),
         Err(error) => println!("journal: unavailable ({error:#})"),
@@ -1690,6 +2017,7 @@ pub fn catchup(
     if !all {
         render_journal(Some(limit.min(CATCHUP_JOURNAL_PREVIEW_LIMIT)));
     }
+    render_active_series(&active_series, limit, all);
     match &store {
         Some(store) => println!("ledger: {}", store.root.display()),
         None => println!("ledger: none (journal project without Git)"),
@@ -1772,6 +2100,7 @@ pub fn catchup(
     if !any && store.is_some() {
         println!("  no open changes");
     }
+    render_sibling_activity(&sibling_activity, all);
     print!("{}", crate::guide::blocker_pointers(&instruction_blockers));
     match &filed {
         Ok(report) if report.stale_count > 0 => println!(
