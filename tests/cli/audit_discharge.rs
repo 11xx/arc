@@ -1,5 +1,5 @@
 use super::common::*;
-use super::ineligible_review::{assessment, debt_of, repo_forbidding_self_approval, snapshotted};
+use super::ineligible_review::{debt_of, repo_forbidding_self_approval, snapshotted};
 
 const AUDITOR_MODEL: &str = "fixture-other#high";
 
@@ -83,44 +83,6 @@ fn a_comment_only_read_leaves_the_debt_owed_and_a_refusing_read_discharges_it() 
     assert_eq!(debt["discharged_by_event_id"], event_of(&output), "{debt}");
 }
 
-/// Claim: an audit routing assessed `ineligible` discharges no kind of debt,
-/// and `arc audit` names the assessment as the reason. Rejects an approving
-/// audit under a distinct actor clearing the debt despite a bound
-/// `same-model`/`same-family` assessment saying it does not count.
-#[test]
-fn an_ineligible_assessment_leaves_every_kind_owed() {
-    for kind in [None, Some("independent-review"), Some("contributor-only")] {
-        let repo = repo_forbidding_self_approval();
-        let extra: Vec<&str> = kind.map(|kind| vec!["--kind", kind]).unwrap_or_default();
-        integrated_owing(&repo, "assessed", &extra);
-        let file = assessment(
-            &repo,
-            "assessed.json",
-            "ineligible",
-            &["same-model", "same-family"],
-        );
-        let output = audit(
-            &repo,
-            "assessed",
-            "Auditor",
-            "approved",
-            &["--assessment", file.to_str().unwrap()],
-        );
-        assert!(!output.contains("debt discharged"), "{kind:?}: {output}");
-        assert!(output.contains("the debt still owes"), "{kind:?}: {output}");
-        assert!(
-            output.contains("routing assessed this auditor ineligible (same-model, same-family)"),
-            "{kind:?}: {output}"
-        );
-        assert_owed(&repo, "assessed", &event_of(&output));
-
-        // Without an assessment the actor and model rule decides, as before.
-        let output = audit(&repo, "assessed", "Second", "approved", &[]);
-        assert!(output.contains("debt discharged"), "{kind:?}: {output}");
-        assert_eq!(debt_of(&repo, "assessed")["standing"], "discharged");
-    }
-}
-
 /// Claim: a debt already discharged is not re-announced by every later audit.
 /// Rejects a non-approving audit printing `debt discharged` when an earlier
 /// read settled the debt.
@@ -145,18 +107,11 @@ fn a_later_audit_names_the_read_that_discharged_the_debt() {
 fn an_ineligible_review_debt_names_a_post_integration_audit() {
     let repo = repo_forbidding_self_approval();
     integrated_owing(&repo, "late-read", &[]);
-    let file = assessment(&repo, "late.json", "ineligible", &["same-model"]);
-    let read = event_of(&audit(
-        &repo,
-        "late-read",
-        "Auditor",
-        "approved",
-        &["--assessment", file.to_str().unwrap()],
-    ));
+    let read = event_of(&audit(&repo, "late-read", "Auditor", "comment-only", &[]));
     repo.arc(&repo.root)
         .args(["debt", "late-read", "--reason", "same-model read only"])
         .args(["--kind", "ineligible-review", "--read", &read])
-        .args(["--assessment", file.to_str().unwrap()])
+        .args(["--qualifier", "same-model"])
         .assert()
         .success();
     let debt = debt_of(&repo, "late-read");
@@ -188,13 +143,7 @@ fn an_ineligible_review_debt_names_a_post_integration_audit() {
     );
 
     // Omitted, the read is the latest audit when no verdict exists.
-    let second = event_of(&audit(
-        &repo,
-        "late-read",
-        "Second",
-        "changes-requested",
-        &["--assessment", file.to_str().unwrap()],
-    ));
+    let second = event_of(&audit(&repo, "late-read", "Second", "comment-only", &[]));
     repo.arc(&repo.root)
         .args(["debt", "late-read", "--reason", "same-model reads only"])
         .args(["--kind", "ineligible-review", "--qualifier", "same-model"])
@@ -206,10 +155,6 @@ fn an_ineligible_review_debt_names_a_post_integration_audit() {
     );
 }
 
-/// Claim: an independent refusing audit with an eligible, bound assessment
-/// discharges ineligible-review debt, and the remedy offers that read.
-/// Rejects requiring approval after a review found defects, or accepting
-/// a comment-only, unassessed or ineligible read as its substitute.
 #[test]
 fn eligible_refusing_audit_discharges_ineligible_review() {
     let repo = repo_forbidding_self_approval();
@@ -227,61 +172,11 @@ fn eligible_refusing_audit_discharges_ineligible_review() {
         ])
         .assert()
         .success();
-    let file =
-        super::ineligible_review::assessment_v2(&repo, "eligible.json", "eligible", true, &[]);
-    let output = audit(
-        &repo,
-        "ineligible",
-        "Auditor",
-        "comment-only",
-        &["--assessment", file.to_str().unwrap()],
-    );
+    let output = audit(&repo, "ineligible", "Auditor", "comment-only", &[]);
     assert_owed(&repo, "ineligible", &event_of(&output));
-    assert!(
-        output.contains("an audit that approves or requests changes"),
-        "{output}"
-    );
-    for (topic, remedy) in [
-        (
-            "debt-obligations",
-            "a read recorded since the declaration that approves or requests changes",
-        ),
-        (
-            "debt-recovery",
-            "that approves it or requests changes discharges it",
-        ),
-    ] {
-        let guide = stdout(repo.arc(&repo.root).args(["guide", topic]));
-        let prose = guide.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(prose.contains(remedy), "{topic}: {guide}");
-    }
-
+    let output = audit(&repo, "ineligible", "tester", "changes-requested", &[]);
+    assert_owed(&repo, "ineligible", &event_of(&output));
     let output = audit(&repo, "ineligible", "Auditor", "changes-requested", &[]);
-    assert_owed(&repo, "ineligible", &event_of(&output));
-    let ineligible = assessment(&repo, "ineligible.json", "ineligible", &["same-model"]);
-    let output = audit(
-        &repo,
-        "ineligible",
-        "Auditor",
-        "changes-requested",
-        &["--assessment", ineligible.to_str().unwrap()],
-    );
-    assert_owed(&repo, "ineligible", &event_of(&output));
-    let output = audit(
-        &repo,
-        "ineligible",
-        "tester",
-        "changes-requested",
-        &["--assessment", file.to_str().unwrap()],
-    );
-    assert_owed(&repo, "ineligible", &event_of(&output));
-    let output = audit(
-        &repo,
-        "ineligible",
-        "Auditor",
-        "changes-requested",
-        &["--assessment", file.to_str().unwrap()],
-    );
     assert!(output.contains("debt discharged"), "{output}");
     let debt = debt_of(&repo, "ineligible");
     assert_eq!(debt["standing"], "discharged", "{debt}");

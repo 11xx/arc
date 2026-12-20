@@ -479,12 +479,6 @@ pub struct VerdictEntry {
     /// Why this verdict is owed corroboration, when the caller said it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisional: Option<String>,
-    /// The routing version that selected the reviewer. Absent means unrouted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_version: Option<String>,
-    /// Routing's assessment of the reviewer, when the verdict carried one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assessment: Option<AuditAssessment>,
     pub actor: String,
     /// Subject the verdict was cast for, when a lead reviewed on behalf of one.
     pub on_behalf_of: Option<String>,
@@ -1006,7 +1000,7 @@ pub struct DebtRead {
 }
 
 impl DebtRead {
-    /// One line naming what the read was and what routing said of it.
+    /// The reader and the reason the read did not clear.
     pub fn label(&self) -> String {
         let reviewer = match (&self.reviewer, &self.reviewer_model) {
             (Some(reviewer), Some(model)) => format!("{reviewer} ({model})"),
@@ -1014,13 +1008,9 @@ impl DebtRead {
             (None, _) => "reviewer unavailable".to_string(),
         };
         let mut line = format!(
-            "ineligible read: {}; reviewer {reviewer}; {}",
-            self.record.reasons(),
-            self.record.assessment.as_str()
+            "ineligible read: {}; reviewer {reviewer}",
+            self.record.reasons()
         );
-        if let Some(version) = &self.record.route_version {
-            line.push_str(&format!("; route {version}"));
-        }
         if !self.later_reads.is_empty() {
             line.push_str(&format!(
                 "; {} later read{} did not clear it",
@@ -1126,19 +1116,6 @@ pub struct LaterRead {
     /// The audit's session, which a model is judged against.
     #[serde(skip)]
     pub session: Option<String>,
-    /// Routing's reading, when the audit carried an assessment.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub independence: Option<Independence>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub qualifiers: Vec<ReviewQualifier>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub route_version: Option<String>,
-    /// Whether the assessment describes the auditor that recorded it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub binding: Option<AuditorBinding>,
-    /// The implementer models the assessment leaves out.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub uncovered_authors: Vec<String>,
 }
 
 impl Debt {
@@ -1228,12 +1205,6 @@ pub struct AuditVerdictEntry {
     /// The originating session used to validate the recorded model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
-    /// The routing version that selected the auditor. Absent means unrouted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_version: Option<String>,
-    /// Routing's assessment of the auditor, when the caller supplied one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assessment: Option<AuditAssessment>,
     /// The non-authoring roles the auditor held on the audited work.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_roles: Vec<crate::model::ReviewRole>,
@@ -1877,14 +1848,11 @@ fn captured_coverage(
                 verdict.effective_author().to_string(),
                 verdict.model.clone(),
                 verdict.session.clone(),
-                verdict.route_version.clone(),
             )
         })
         .collect();
     let same_identity = |entry: &DebtCoverage, verdict: &DebtCoverage| {
-        entry.reviewer == verdict.reviewer
-            && entry.model == verdict.model
-            && entry.route_version == verdict.route_version
+        entry.reviewer == verdict.reviewer && entry.model == verdict.model
     };
     captured
         .iter()
@@ -3801,8 +3769,6 @@ pub fn reduce_with_repository(
                 body,
                 findings,
                 relation,
-                route_version,
-                assessment,
                 dispositions,
                 receipt,
             } => {
@@ -3847,8 +3813,6 @@ pub fn reduce_with_repository(
                     observed_model: ev.observed_model(),
                     session: ev.session.clone(),
                     provisional: provisional.clone(),
-                    route_version: route_version.clone(),
-                    assessment: assessment.clone(),
                     actor: ev.actor.clone(),
                     on_behalf_of: ev.on_behalf_of.clone(),
                     actor_source: ev.actor_source,
@@ -4066,8 +4030,6 @@ pub fn reduce_with_repository(
                 verdict,
                 body,
                 findings,
-                route_version,
-                assessment,
                 held_roles,
                 dispositions,
                 receipt,
@@ -4108,8 +4070,6 @@ pub fn reduce_with_repository(
                     model: ev.model.clone(),
                     observed_model: ev.observed_model(),
                     session: ev.session.clone(),
-                    route_version: route_version.clone(),
-                    assessment: assessment.clone(),
                     held_roles: held_roles.clone(),
                     actor: ev.actor.clone(),
                     on_behalf_of: ev.on_behalf_of.clone(),
@@ -5583,10 +5543,6 @@ impl ChangeState {
                     && verdict.patchset_id == reviewed.id
                     && verdict.verdict == Verdict::Approved
                     && !verdict.author_assumed()
-                    && !verdict.assessment.as_ref().is_some_and(|assessment| {
-                        assessment.independence == Independence::Ineligible
-                            || assessment.clears == Some(false)
-                    })
                     && (!self.verdict_uses_assessed(verdict, self.review_clearance)
                         || self.verdict_clearance_gap(verdict).is_none())
                     && self
@@ -5648,10 +5604,6 @@ impl ChangeState {
         self.read_clearance_gap(&Read::verdict(verdict))
     }
 
-    pub fn audit_clearance_gap(&self, audit: &AuditVerdictEntry) -> Option<FindingsReason> {
-        self.read_clearance_gap(&Read::audit(audit))
-    }
-
     pub fn verdict_ladder_clearance(&self, verdict: &VerdictEntry) -> Option<LadderClearance> {
         self.ladder_clearance(&Read::verdict(verdict))
     }
@@ -5662,10 +5614,6 @@ impl ChangeState {
         fallback: crate::policy::ReviewClearance,
     ) -> bool {
         self.read_uses_assessed(&Read::verdict(verdict), fallback)
-    }
-
-    pub fn audit_uses_assessed(&self, audit: &AuditVerdictEntry) -> bool {
-        self.read_uses_assessed(&Read::audit(audit), self.review_clearance)
     }
 
     pub fn has_assessed_clearance(&self) -> bool {
@@ -5702,7 +5650,7 @@ impl ChangeState {
     fn read_clearance_gap(&self, read: &Read<'_>) -> Option<FindingsReason> {
         self.ladder_clearance(read)
             .map(|clearance| clearance.gap)
-            .unwrap_or_else(|| clearance_gap(read.author, read.model, read.assessment))
+            .unwrap_or_else(|| clearance_gap(read.author, read.model))
     }
 
     fn ladder_clearance(&self, read: &Read<'_>) -> Option<LadderClearance> {
@@ -5729,20 +5677,7 @@ impl ChangeState {
             })
         } else {
             match judgment {
-                Some(judgment) if judgment.clears == Some(true) => read
-                    .assessment
-                    .filter(|_| !crate::coordinate::is_person(read.author))
-                    .filter(|assessment| assessment.binding != Some(AuditorBinding::Bound))
-                    .map(|assessment| FindingsReason::Ladder {
-                        code: "unbound",
-                        message: format!(
-                            "assessment does not bind the read: {}",
-                            assessment
-                                .binding
-                                .and_then(|binding| binding.failure())
-                                .unwrap_or("binding not recorded")
-                        ),
-                    }),
+                Some(judgment) if judgment.clears == Some(true) => None,
                 Some(judgment) => Some(FindingsReason::Ladder {
                     code: judgment.reason.unwrap_or("not-established"),
                     message: judgment
@@ -5766,9 +5701,7 @@ impl ChangeState {
     /// "assessed"`, finds without clearing, as the `ineligible-review` record
     /// a debt declared for it names: the sole approving verdict tip on
     /// `subject` when it does not clear, else, with no verdict tip on
-    /// `subject`, the newest external approval of its head, which carries no
-    /// assessment. `None` when a clearing approval stands or nothing
-    /// approves.
+    /// `subject`, the newest external approval of its head.
     pub fn findings_approval(&self, subject: &Patchset) -> Option<IneligibleRead> {
         let tips = self.eligible_verdict_tips();
         let on_subject: Vec<_> = tips
@@ -5780,25 +5713,10 @@ impl ChangeState {
                 return None;
             }
             let why = self.verdict_clearance_gap(verdict)?;
-            let assessment = verdict.assessment.as_ref();
             return Some(IneligibleRead {
                 read: verdict.event_id.clone(),
-                qualifiers: if matches!(&why, FindingsReason::Ladder { .. }) {
-                    why.qualifiers()
-                } else {
-                    assessment
-                        .map(|assessed| assessed.qualifiers.clone())
-                        .unwrap_or_default()
-                },
+                qualifiers: why.qualifiers(),
                 findings: Some(why.as_str().to_string()),
-                route_version: assessment
-                    .and_then(|assessed| assessed.route_version.clone())
-                    .or_else(|| verdict.route_version.clone()),
-                assessment: if assessment.is_some() {
-                    AssessmentBasis::Assessed
-                } else {
-                    AssessmentBasis::Unassessed
-                },
             });
         }
         if !on_subject.is_empty() {
@@ -5815,9 +5733,7 @@ impl ChangeState {
             .map(|external| IneligibleRead {
                 read: external.event_id.clone(),
                 qualifiers: Vec::new(),
-                findings: Some(FindingsReason::NoAssessment.as_str().to_string()),
-                route_version: None,
-                assessment: AssessmentBasis::Unassessed,
+                findings: Some("not-established".into()),
             })
     }
 
@@ -5832,7 +5748,6 @@ impl ChangeState {
                     verdict.effective_author().to_string(),
                     verdict.model.clone(),
                     verdict.session.clone(),
-                    verdict.route_version.clone(),
                 )
             })
             .collect()
@@ -6260,23 +6175,6 @@ impl ChangeState {
                         ))
                         .then_some(false),
                         session: audit.session.clone(),
-                        independence: audit.assessment.as_ref().map(|a| a.independence),
-                        qualifiers: audit
-                            .assessment
-                            .as_ref()
-                            .map(|a| a.qualifiers.clone())
-                            .unwrap_or_default(),
-                        route_version: audit
-                            .assessment
-                            .as_ref()
-                            .and_then(|a| a.route_version.clone())
-                            .or_else(|| audit.route_version.clone()),
-                        binding: audit.assessment.as_ref().and_then(|a| a.binding),
-                        uncovered_authors: audit
-                            .assessment
-                            .as_ref()
-                            .map(|a| a.uncovered_authors.clone())
-                            .unwrap_or_default(),
                     })
                     .collect(),
             }
@@ -6370,7 +6268,6 @@ impl ChangeState {
                     audit.effective_author().to_string(),
                     audit.model.clone(),
                     audit.session.clone(),
-                    audit.route_version.clone(),
                 ),
             ));
         }
@@ -6395,7 +6292,6 @@ impl ChangeState {
                         verdict.effective_author().to_string(),
                         verdict.model.clone(),
                         verdict.session.clone(),
-                        verdict.route_version.clone(),
                     ),
                 )
             })
@@ -6627,7 +6523,6 @@ impl ChangeState {
             return Some(DischargeBar::CommentOnly);
         }
         self.judged_bar(
-            debt.missing,
             debt.production.as_ref(),
             shipped,
             read,
@@ -6635,17 +6530,10 @@ impl ChangeState {
         )
     }
 
-    /// Whether the read `event_id` on `shipped`, judged under `assessment`
-    /// in place of the one it recorded, would discharge an
-    /// `ineligible-review` debt naming `extent` under `clearance`, the
-    /// destination's review clearance policy: every bar of discharge,
-    /// coverage last, except that the read predates the declaration.
-    /// `false` when there is no such read or its judgment is not
-    /// established.
+    /// Whether the named read meets the destination's clearance, independence and coverage rules.
     pub fn read_would_clear(
         &self,
         event_id: &str,
-        assessment: &AuditAssessment,
         shipped: &Patchset,
         production: Option<&DebtProduction>,
         extent: Option<&crate::extent::Extent>,
@@ -6662,20 +6550,13 @@ impl ChangeState {
                     .find(|audit| audit.event_id == event_id)
                     .map(Read::audit)
             });
-        let Some(mut read) = read else {
+        let Some(read) = read else {
             return false;
         };
-        read.assessment = Some(assessment);
         self.review_eligible(read.event_id, read.origin)
             && read.verdict != Verdict::CommentOnly
             && self
-                .judged_bar(
-                    Some(DebtMissing::IneligibleReview),
-                    production,
-                    shipped,
-                    &read,
-                    clearance,
-                )
+                .judged_bar(production, shipped, &read, clearance)
                 .is_none()
             && !matches!(
                 self.coverage_against(extent, read.extent),
@@ -6683,11 +6564,9 @@ impl ChangeState {
             )
     }
 
-    /// Why `read`, judged by its reader's identity, model and assessment,
-    /// does not discharge a debt of kind `missing` under `clearance`.
+    /// Why the reader cannot discharge a debt under the destination policy.
     fn judged_bar(
         &self,
-        missing: Option<DebtMissing>,
         production: Option<&DebtProduction>,
         shipped: &Patchset,
         read: &Read<'_>,
@@ -6721,40 +6600,6 @@ impl ChangeState {
             if let Some(why) = self.read_clearance_gap(read) {
                 return Some(DischargeBar::FindingsRead(why));
             }
-            // Persons retain the eligible bound assessment requirement for
-            // ineligible-review; a clearing ladder agent needs no assessment.
-            let eligible = read.assessment.is_some_and(|assessment| {
-                assessment.independence == Independence::Eligible
-                    && assessment.binding == Some(AuditorBinding::Bound)
-            });
-            let ladder_agent =
-                self.ladder_clearance(read).is_some() && !crate::coordinate::is_person(read.author);
-            if missing == Some(DebtMissing::IneligibleReview) && !eligible && !ladder_agent {
-                return Some(DischargeBar::NoEligibleAssessment);
-            }
-            if read.author_assumed {
-                return Some(DischargeBar::AuthorAssumed);
-            }
-            return self
-                .authorship_match(shipped, production, read.author, models)
-                .map(DischargeBar::Authored);
-        }
-        if let Some(assessment) = read
-            .assessment
-            .filter(|assessment| assessment.independence == Independence::Ineligible)
-        {
-            return Some(DischargeBar::AssessedIneligible(
-                assessment.qualifiers.clone(),
-            ));
-        }
-        // Routing's word that the auditor is independent of the authors, in
-        // an assessment that describes the model the audit recorded.
-        let cleared = read.assessment.is_some_and(|assessment| {
-            assessment.independence == Independence::Eligible
-                && assessment.binding == Some(AuditorBinding::Bound)
-        });
-        if missing == Some(DebtMissing::IneligibleReview) && !cleared {
-            return Some(DischargeBar::NoEligibleAssessment);
         }
         if read.author_assumed {
             return Some(DischargeBar::AuthorAssumed);
@@ -6781,8 +6626,6 @@ struct Read<'a> {
     origin: &'a str,
     created_at: chrono::DateTime<chrono::Utc>,
     verdict: Verdict,
-    /// Routing's assessment of the reader, when the read recorded one.
-    assessment: Option<&'a AuditAssessment>,
     author_assumed: bool,
     author: &'a str,
     model: Option<&'a str>,
@@ -6804,7 +6647,6 @@ impl<'a> Read<'a> {
             origin: &audit.origin_replica_id,
             created_at: audit.created_at,
             verdict: audit.verdict,
-            assessment: audit.assessment.as_ref(),
             author_assumed: audit.author_assumed(),
             author: audit.effective_author(),
             model: audit.model.as_deref(),
@@ -6824,7 +6666,6 @@ impl<'a> Read<'a> {
             origin: &verdict.origin_replica_id,
             created_at: verdict.created_at,
             verdict: verdict.verdict,
-            assessment: verdict.assessment.as_ref(),
             author_assumed: verdict.author_assumed(),
             author: verdict.effective_author(),
             model: verdict.model.as_deref(),
@@ -6836,39 +6677,18 @@ impl<'a> Read<'a> {
     }
 }
 
-/// The assessment-only fallback when no applicable target ladder exists: why
-/// a read by `author` at `model` under `assessment` is a findings read
-/// under `review_clearance = "assessed"`, or `None` when it clears. A person
-/// subject (`Name <email>`) clears on authorship alone; an agent clears only
-/// with a recorded `model#effort` and a bound assessment whose `clears` is
-/// true.
-pub fn clearance_gap(
-    author: &str,
-    model: Option<&str>,
-    assessment: Option<&AuditAssessment>,
-) -> Option<FindingsReason> {
+/// Without a target ladder only a person can clear an assessed read.
+pub fn clearance_gap(author: &str, model: Option<&str>) -> Option<FindingsReason> {
     if crate::coordinate::is_person(author) {
         return None;
     }
     let Some(model) = model.filter(|model| !model.trim().is_empty()) else {
         return Some(FindingsReason::ModelUnrecorded);
     };
-    let Some(assessment) = assessment else {
-        return Some(FindingsReason::NoAssessment);
-    };
-    match assessment.clears {
-        None => return Some(FindingsReason::FirstSchema),
-        Some(false) => return Some(FindingsReason::NotClearing(assessment.qualifiers.clone())),
-        Some(true) => {}
-    }
-    match assessment.binding {
-        Some(AuditorBinding::Bound) => {}
-        binding => return Some(FindingsReason::Unbound(binding)),
-    }
     if crate::model::model_effort(model).is_none() {
         return Some(FindingsReason::EffortUnrecorded);
     }
-    None
+    Some(FindingsReason::NoLadder)
 }
 
 #[derive(Debug, Clone)]
@@ -6886,32 +6706,20 @@ pub enum FindingsReason {
     },
     /// The read records no model for its agent subject.
     ModelUnrecorded,
-    /// The read carries no routing assessment.
-    NoAssessment,
-    /// The assessment is `agent-routing-assessment/1`, which has no
-    /// clearance answer.
-    FirstSchema,
-    /// Routing assessed the read as not clearing, for these reasons.
-    NotClearing(Vec<ReviewQualifier>),
-    /// The assessment does not describe this reader or its authors.
-    Unbound(Option<AuditorBinding>),
-    /// The recorded model names no effort, so the assessed effort is not
-    /// established.
+    NoLadder,
     EffortUnrecorded,
 }
 
 impl FindingsReason {
     pub fn remedy(&self) -> &'static str {
-        if matches!(self, Self::Ladder { .. }) {
-            "a clearing read under the target review ladder"
-        } else {
-            CLEARANCE_REMEDY
+        match self {
+            Self::Ladder { .. } => "a clearing read under the target review ladder",
+            _ => "a person's review or a clearing read under a target review ladder",
         }
     }
 
     pub fn qualifiers(&self) -> Vec<ReviewQualifier> {
         match self {
-            Self::NotClearing(qualifiers) => qualifiers.clone(),
             Self::Ladder {
                 code: "same-family",
                 ..
@@ -6933,10 +6741,7 @@ impl FindingsReason {
         match self {
             Self::Ladder { code, .. } => code,
             Self::ModelUnrecorded => "model-unrecorded",
-            Self::NoAssessment => "no-assessment",
-            Self::FirstSchema => "assessment-without-clearance",
-            Self::NotClearing(_) => "not-clearing",
-            Self::Unbound(_) => "unbound",
+            Self::NoLadder => "no-ladder",
             Self::EffortUnrecorded => "effort-unrecorded",
         }
     }
@@ -6948,26 +6753,7 @@ impl FindingsReason {
                 format!("has a ladder judgment that does not clear: {message}")
             }
             Self::ModelUnrecorded => "records no model for its agent subject".into(),
-            Self::NoAssessment => "carries no routing assessment".into(),
-            Self::FirstSchema => {
-                "carries an agent-routing-assessment/1, which answers no clearance".into()
-            }
-            Self::NotClearing(qualifiers) if qualifiers.is_empty() => {
-                "was assessed as not clearing".into()
-            }
-            Self::NotClearing(qualifiers) => format!(
-                "was assessed as not clearing ({})",
-                qualifiers
-                    .iter()
-                    .map(|qualifier| qualifier.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Self::Unbound(Some(binding)) => format!(
-                "carries an assessment not bound to it: {}",
-                binding.failure().unwrap_or("unbound")
-            ),
-            Self::Unbound(None) => "carries an assessment bound to no reader".into(),
+            Self::NoLadder => "has no applicable review ladder".into(),
             Self::EffortUnrecorded => {
                 "records a model without an effort, so the assessed effort is unestablished".into()
             }
@@ -6975,14 +6761,9 @@ impl FindingsReason {
     }
 }
 
-/// The command that answers whether a reader clears.
-pub const CLEARANCE_REMEDY: &str = "agent-routing assess --purpose clearance --json";
-
 /// Why a recorded read leaves review debt owed. A debt is discharged by a
 /// read that approves or requests changes, recorded after it was declared, by an identity the ledger
-/// does not credit with the work, that routing did not assess `ineligible`;
-/// an `ineligible-review` debt also needs routing's eligible, bound
-/// assessment on that read, an audit's or a verdict's.
+/// does not credit with the work, subject to clearance and coverage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DischargeBar {
     /// The read came from a replica this ledger grants no review authority.
@@ -6991,11 +6772,6 @@ pub enum DischargeBar {
     BeforeDeclaration,
     /// The read judged nothing: `comment-only`.
     CommentOnly,
-    /// Routing assessed the reader ineligible, for these reasons.
-    AssessedIneligible(Vec<ReviewQualifier>),
-    /// The debt is `ineligible-review` and the read carries no eligible,
-    /// bound assessment.
-    NoEligibleAssessment,
     /// arc assumed the reader's identity; nobody declared it.
     AuthorAssumed,
     /// The reader is this identity the ledger credits with the work.
@@ -7016,8 +6792,6 @@ impl DischargeBar {
             Self::NoReviewAuthority => "no-review-authority",
             Self::BeforeDeclaration => "before-declaration",
             Self::CommentOnly => "comment-only",
-            Self::AssessedIneligible(_) => "assessed-ineligible",
-            Self::NoEligibleAssessment => "no-eligible-assessment",
             Self::AuthorAssumed => "author-assumed",
             Self::Authored(_) => "authored",
             Self::FindingsRead(_) => "findings-read",
@@ -7036,20 +6810,6 @@ impl DischargeBar {
             Self::CommentOnly => "is comment-only: a read that neither approves nor requests \
                                   changes discharges no debt"
                 .into(),
-            Self::AssessedIneligible(qualifiers) if qualifiers.is_empty() => {
-                "is not independent: routing assessed this auditor ineligible".into()
-            }
-            Self::AssessedIneligible(qualifiers) => format!(
-                "is not independent: routing assessed this auditor ineligible ({})",
-                qualifiers
-                    .iter()
-                    .map(|qualifier| qualifier.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Self::NoEligibleAssessment => {
-                "carries no eligible assessment bound to the model it recorded".into()
-            }
             Self::AuthorAssumed => "is by an identity arc assumed rather than one declared".into(),
             Self::Authored(Authorship {
                 identity,
@@ -7072,15 +6832,10 @@ impl DischargeBar {
                 gap.as_str(),
                 gap.reason()
             ),
-            Self::FindingsRead(why) if matches!(why, FindingsReason::Ladder { .. }) => format!(
+            Self::FindingsRead(why) => format!(
                 "is a findings read: it {}; obtain {}",
                 why.reason(),
                 why.remedy()
-            ),
-            Self::FindingsRead(why) => format!(
-                "is a findings read: it {}; review_clearance = \"assessed\" clears only a bound \
-                 assessment from `{CLEARANCE_REMEDY}` that says it clears",
-                why.reason()
             ),
         }
     }
@@ -8833,8 +8588,6 @@ mod tests {
                         verdict: Verdict::Approved,
                         body: None,
                         findings: vec![],
-                        route_version: None,
-                        assessment: None,
                         held_roles: Vec::new(),
                         extent: None,
                     },
@@ -9260,8 +9013,6 @@ mod tests {
                 findings: Vec::new(),
                 relation,
                 provisional: None,
-                route_version: None,
-                assessment: None,
             },
         )
     }
@@ -10008,7 +9759,7 @@ mod tests {
         reduce(&events).unwrap()
     }
 
-    fn independent_audit(assessment: Option<AuditAssessment>) -> Event {
+    fn independent_audit() -> Event {
         let mut audit = ev(
             "fix",
             Payload::AuditVerdictRecorded {
@@ -10021,8 +9772,6 @@ mod tests {
                 verdict: Verdict::Approved,
                 body: None,
                 findings: vec![],
-                route_version: None,
-                assessment,
                 held_roles: Vec::new(),
                 extent: None,
             },
@@ -10177,38 +9926,7 @@ mod tests {
     }
 
     #[test]
-    fn a_below_clearance_approval_cannot_retire_debt_on_an_earlier_patchset() {
-        let events = stale_debt_history(|approval| {
-            let Payload::VerdictRecorded { assessment, .. } = &mut approval.payload else {
-                unreachable!();
-            };
-            *assessment = Some(AuditAssessment {
-                independence: Independence::Eligible,
-                findings: Some(Independence::Eligible),
-                clears: Some(false),
-                qualifiers: vec![crate::model::ReviewQualifier::BelowClearance],
-                route_version: None,
-                binding: Some(AuditorBinding::Bound),
-                uncovered_authors: Vec::new(),
-            });
-        });
-        for clearance in [
-            crate::policy::ReviewClearance::Legacy,
-            crate::policy::ReviewClearance::Assessed,
-        ] {
-            let mut state = reduce(&events).unwrap();
-            state.review_clearance = clearance;
-            state.apply_privilege_scope(std::sync::Arc::new(debt_test_scope("repo")), &events);
-            assert_eq!(
-                standing_of(&state),
-                Some(DebtStanding::Owed),
-                "{clearance:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn applying_assessed_clearance_restores_debt_when_the_approval_lacks_an_assessment() {
+    fn applying_assessed_clearance_restores_debt_without_a_ladder() {
         let events = stale_debt_history(|_| {});
         let mut state = reduce(&events).unwrap();
         let scope = std::sync::Arc::new(debt_test_scope("repo"));
@@ -10221,7 +9939,7 @@ mod tests {
         let read = &state.verdicts[0];
         assert_eq!(
             state.verdict_clearance_gap(read),
-            Some(FindingsReason::NoAssessment)
+            Some(FindingsReason::NoLadder)
         );
     }
 
@@ -10239,7 +9957,7 @@ mod tests {
         assert_eq!(standing_of(&owed), Some(DebtStanding::Owed));
         assert!(owed.debt_outstanding());
 
-        let discharged = change_with_debt(versioned_debt(), true, vec![independent_audit(None)]);
+        let discharged = change_with_debt(versioned_debt(), true, vec![independent_audit()]);
         assert_eq!(standing_of(&discharged), Some(DebtStanding::Discharged));
         assert!(!discharged.debt_outstanding());
         assert_eq!(
@@ -10277,7 +9995,7 @@ mod tests {
     }
 
     #[test]
-    fn a_verdict_never_clears_an_ineligible_review_debt() {
+    fn independent_reads_clear_ineligible_review_debt_under_legacy_policy() {
         let declared = ev(
             "fix",
             Payload::DebtDeclared {
@@ -10290,8 +10008,6 @@ mod tests {
                     read: "01READ".into(),
                     qualifiers: vec![ReviewQualifier::SameFamily],
                     findings: None,
-                    route_version: None,
-                    assessment: AssessmentBasis::Declared,
                 }),
                 replayed: None,
                 extent: None,
@@ -10300,11 +10016,10 @@ mod tests {
         let mut review = verdict("fix", "ps-01", None);
         review.actor = "reader".into();
         let owed = change_with_debt(declared.clone(), true, vec![review]);
-        assert_eq!(standing_of(&owed), Some(DebtStanding::Owed));
-        assert!(owed.debt_outstanding());
+        assert_eq!(standing_of(&owed), Some(DebtStanding::Discharged));
 
-        let plain_audit = change_with_debt(declared.clone(), true, vec![independent_audit(None)]);
-        assert_eq!(standing_of(&plain_audit), Some(DebtStanding::Owed));
+        let plain_audit = change_with_debt(declared.clone(), true, vec![independent_audit()]);
+        assert_eq!(standing_of(&plain_audit), Some(DebtStanding::Discharged));
 
         let open = change_with_debt(declared, false, vec![]);
         assert_eq!(standing_of(&open), Some(DebtStanding::Declared));
@@ -10339,7 +10054,7 @@ mod tests {
         assert_eq!(standing_of(&reviewed), Some(DebtStanding::Owed));
         assert!(reviewed.debt.as_ref().unwrap().findings_reads.is_empty());
 
-        let audited = change_with_debt(declared, true, vec![independent_audit(None)]);
+        let audited = change_with_debt(declared, true, vec![independent_audit()]);
         assert_eq!(standing_of(&audited), Some(DebtStanding::Discharged));
         assert_eq!(
             audited
@@ -10374,7 +10089,7 @@ mod tests {
     /// it owed: from an audit and from a verdict alike.
     #[test]
     fn a_read_that_judges_the_work_discharges_review_debt() {
-        let audit = with_verdict(independent_audit(None), Verdict::CommentOnly);
+        let audit = with_verdict(independent_audit(), Verdict::CommentOnly);
         let state = change_with_debt(versioned_debt(), true, vec![audit]);
         assert_eq!(standing_of(&state), Some(DebtStanding::Owed));
         assert_eq!(state.audit_verdicts.len(), 1, "the read stays recorded");
@@ -10388,7 +10103,7 @@ mod tests {
             let audited = change_with_debt(
                 versioned_debt(),
                 true,
-                vec![with_verdict(independent_audit(None), outcome)],
+                vec![with_verdict(independent_audit(), outcome)],
             );
             assert_eq!(
                 standing_of(&audited),
@@ -10405,20 +10120,8 @@ mod tests {
         }
     }
 
-    /// Rejects an audit routing assessed `ineligible` discharging any kind of
-    /// debt because its declared actor differs from the author's; the same
-    /// audit without an assessment is judged by authorship alone.
     #[test]
-    fn an_ineligible_assessment_discharges_no_kind_of_debt() {
-        let ineligible = AuditAssessment {
-            independence: Independence::Ineligible,
-            findings: None,
-            clears: None,
-            qualifiers: vec![ReviewQualifier::SameModel, ReviewQualifier::SameFamily],
-            route_version: None,
-            binding: Some(AuditorBinding::Bound),
-            uncovered_authors: Vec::new(),
-        };
+    fn independent_audits_clear_ordinary_debts() {
         for missing in DebtMissing::ALL
             .into_iter()
             .filter(|missing| *missing != DebtMissing::IneligibleReview)
@@ -10438,17 +10141,7 @@ mod tests {
                     },
                 )
             };
-            let assessed = change_with_debt(
-                debt(),
-                true,
-                vec![independent_audit(Some(ineligible.clone()))],
-            );
-            assert_eq!(
-                standing_of(&assessed),
-                Some(DebtStanding::Owed),
-                "{missing:?}"
-            );
-            let unassessed = change_with_debt(debt(), true, vec![independent_audit(None)]);
+            let unassessed = change_with_debt(debt(), true, vec![independent_audit()]);
             assert_eq!(
                 standing_of(&unassessed),
                 Some(DebtStanding::Discharged),
@@ -10531,8 +10224,6 @@ mod tests {
                 verdict: Verdict::Approved,
                 body: None,
                 findings: vec![],
-                route_version: None,
-                assessment: None,
                 held_roles: Vec::new(),
                 extent: Some(extent),
             },

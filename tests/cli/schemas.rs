@@ -16,8 +16,7 @@ const MINIMUM_SCHEMAS: usize = 10;
 #[test]
 fn every_schema_constant_is_registered_in_the_guide() {
     let repo = Repo::new();
-    let guide =
-        crate::common::instruction_topics(&repo, &["schemas", "assurance", "debt-obligations"]);
+    let guide = crate::common::instruction_topics(&repo, &["schemas", "debt-obligations"]);
 
     let schemas = schema_constants();
     assert!(

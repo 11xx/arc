@@ -3568,8 +3568,6 @@ mod tests {
                     findings: Vec::new(),
                     relation: None,
                     provisional: None,
-                    route_version: None,
-                    assessment: None,
                 },
             ),
         ];
@@ -4126,8 +4124,6 @@ mod tests {
                 findings: Vec::new(),
                 relation: None,
                 provisional: None,
-                route_version: None,
-                assessment: None,
             },
         )
     }

@@ -160,17 +160,7 @@ pub(crate) fn self_approval_rejection(
 
 /// Why an approval that only finds does not gate under the clearance policy.
 pub(crate) fn findings_rejection(why: &crate::state::FindingsReason) -> String {
-    if matches!(why, crate::state::FindingsReason::Ladder { .. }) {
-        return format!("approval is a findings read: it {}; obtain {} or record the review owed with `arc integrate --debt`", why.reason(), why.remedy());
-    }
-    format!(
-        "approval is a findings read: it {}; review_clearance = \"assessed\" gates only on a \
-         clearing approval, a person's or an agent's bound assessment from `{}` that says it \
-         clears (`arc review --assessment`); or record the review owed with \
-         `arc integrate --debt`",
-        why.reason(),
-        crate::state::CLEARANCE_REMEDY
-    )
+    format!("approval is a findings read: it {}; obtain {} or record the review owed with `arc integrate --debt`", why.reason(), why.remedy())
 }
 
 fn short_revision(revision: &str) -> &str {
@@ -188,7 +178,7 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
     // approval and never supplies one, whatever policy says of self-approval.
     // A repository that declares no danger paths has none; its uniform gate
     // refuses an external approval alone only where independence is owed.
-    // An external verdict carries no assessment, so under the clearance
+    // An external verdict lacks a local clearance judgment, so under the clearance
     // policy it is a findings read and never supplies an approval alone.
     let external_approval_needs_local = requires_independent_review
         || facts.review_clearance.is_assessed()
@@ -238,11 +228,9 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
         })
         .and_then(|verdict| match &facts.ladder_clearance {
             Some(clearance) => clearance.gap.clone(),
-            None => crate::state::clearance_gap(
-                verdict.effective_author(),
-                verdict.model.as_deref(),
-                verdict.assessment.as_ref(),
-            ),
+            None => {
+                crate::state::clearance_gap(verdict.effective_author(), verdict.model.as_deref())
+            }
         });
     let would_reject_findings = clearance_gap.is_some();
     let rejected_findings = would_reject_findings && !debt_waives_current_head;
@@ -408,8 +396,7 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
             {
                 Some(format!(
                     "external approval by {} at {} (reference {}) is a findings read: it carries \
-                     no assessment, and review_clearance = \"assessed\" gates only on a \
-                     clearing approval; record one with `arc review --assessment`, or record \
+                     no local clearance judgment. Record a clearing approval with `arc review`, or record \
                      the review owed with `arc integrate --debt`",
                     external.decided_by,
                     short_revision(&external.revision),
@@ -677,8 +664,6 @@ mod tests {
             observed_model: None,
             session: None,
             provisional: None,
-            route_version: None,
-            assessment: None,
             actor: actor.into(),
             on_behalf_of: None,
             actor_source: Some(ActorSource::Flag),

@@ -426,13 +426,6 @@ pub fn markdown(
             for detail in judgment.details.iter().chain(&judgment.conservative_bounds) {
                 let _ = writeln!(w, "  - {detail}");
             }
-            if let Some(disagreement) = &judgment.assessment_disagreement {
-                let _ = writeln!(
-                    w,
-                    "  - assessment-disagreement: assessment clears {}; ladder clears {:?}",
-                    disagreement.assessment_clears, disagreement.ladder_clears
-                );
-            }
         }
     }
 
@@ -2719,9 +2712,6 @@ fn debt_coverage_label(coverage: &DebtCoverage) -> String {
             label.push_str(effort);
         }
     }
-    if let Some(route) = &coverage.route_version {
-        let _ = write!(label, " [route {route}]");
-    }
     label
 }
 
@@ -2797,9 +2787,9 @@ pub(crate) fn debt_production_label(production: &DebtProduction) -> String {
 }
 
 /// One audit that left an `ineligible-review` obligation open, as the
-/// reviewer and model it recorded and what routing said of it, when it said.
+/// reviewer and model it recorded.
 pub fn later_read_label(later: &crate::state::LaterRead) -> String {
-    let mut label = format!(
+    format!(
         "audit `{}` by {} ({})",
         later.event_id,
         later.reviewer,
@@ -2809,35 +2799,7 @@ pub fn later_read_label(later: &crate::state::LaterRead) -> String {
             later.session.as_deref(),
             crate::coordinate::ModelStyle::Coordinate,
         )
-    );
-    match later.independence {
-        Some(independence) => {
-            let _ = write!(label, "; {}", independence.as_str());
-            if !later.qualifiers.is_empty() {
-                let _ = write!(
-                    label,
-                    ": {}",
-                    later
-                        .qualifiers
-                        .iter()
-                        .map(|qualifier| qualifier.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            }
-        }
-        None => label.push_str("; no assessment"),
-    }
-    if let Some(note) = later
-        .binding
-        .and_then(|binding| binding.failure_note(&later.uncovered_authors))
-    {
-        let _ = write!(label, "; assessment {note}");
-    }
-    if let Some(version) = &later.route_version {
-        let _ = write!(label, "; route {version}");
-    }
-    label
+    )
 }
 
 /// One obligation as a line: what kind of deficit, who produced the work it
@@ -3606,10 +3568,9 @@ pub(crate) fn event_kind_summary(payload: &Payload) -> (&'static str, String) {
                 ineligible
                     .as_ref()
                     .map(|read| format!(
-                        "; read {} ({}; {})",
+                        "; read {} ({})",
                         read.read,
                         read.reasons(),
-                        read.assessment.as_str()
                     ))
                     .unwrap_or_default(),
                 replayed
@@ -4790,11 +4751,6 @@ mod recorded_model_tests {
             model: Some(model.into()),
             model_recorded: None,
             session: Some("019a0000-0000-7000-8000-000000000001".into()),
-            independence: None,
-            qualifiers: Vec::new(),
-            route_version: None,
-            binding: None,
-            uncovered_authors: Vec::new(),
         };
         for defective in ["unknown", "019a0000-0000-7000-8000-000000000001"] {
             let label = later_read_label(&later(defective));

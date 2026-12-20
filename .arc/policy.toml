@@ -256,9 +256,6 @@ paths = [
   # list and bundle land together or are taken back. A defect leaves a bundle
   # binding a sidecar that is missing, or replaces a file the caller kept.
   "src/commands/bundle_output.rs",
-  # The binding that decides whether an audit's assessment clears an
-  # `ineligible-review` debt. A defect clears a debt the auditor did not earn.
-  "src/assessment.rs",
   # Dated capability registries and their publication.
   "src/review_ladder.rs",
   "src/review_context.rs",
@@ -460,12 +457,6 @@ acknowledged_safe = [
   # Identifies a native child a dispatch binding names, for measurement, as
   # `src/commands/run.rs` records the binding itself.
   "src/commands/native_child.rs",
-  # Review assurance reads the verdicts and audits the ledger holds, git blame
-  # at a revision, and routing's frontier, keeping only a per-change blame
-  # cache. It reports how a change was read; nothing reads it to authorize work.
-  "src/assurance.rs",
-  "src/assurance_live.rs",
-  "src/assurance_routing.rs",
   # A pass records what a caller says it opened and nothing reads it to decide
   # whether work ships.
   "src/commands/pass.rs",

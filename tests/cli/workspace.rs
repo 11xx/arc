@@ -1690,8 +1690,6 @@ fn workspace_backlog_debt_rows_carry_the_kind_and_its_coordinates() {
             "feat-owed",
             "--verdict",
             "approved",
-            "--route-version",
-            "2026.09",
         ])
         .assert()
         .success();
@@ -1716,7 +1714,6 @@ fn workspace_backlog_debt_rows_carry_the_kind_and_its_coordinates() {
     assert_eq!(debt["coverage"][0]["reviewer"], "Reviewer", "{debt}");
     assert_eq!(debt["coverage"][0]["model"], "gpt-5.6-terra#low", "{debt}");
     assert_eq!(debt["coverage"][0]["effort"], "low", "{debt}");
-    assert_eq!(debt["coverage"][0]["route_version"], "2026.09", "{debt}");
     assert_eq!(debt["production"]["planner"]["actor"], "Planner", "{debt}");
     assert_eq!(debt["production"]["brief_version"], 1, "{debt}");
     assert_eq!(debt["production"]["implementer"]["effort"], "max", "{debt}");
@@ -1735,7 +1732,7 @@ fn workspace_backlog_debt_rows_carry_the_kind_and_its_coordinates() {
         text.contains(
             "debt: independent-review; planned by Planner@high (brief v1), \
 implemented by tester@max (no Implemented-by trailers), integrated by test (model not recorded); \
-coverage: Reviewer@low [route 2026.09]"
+coverage: Reviewer@low"
         ),
         "{text}"
     );

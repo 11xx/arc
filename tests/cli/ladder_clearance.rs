@@ -22,7 +22,7 @@ fn table() -> Value {
         ]
     }]})
 }
-fn repo(assessed: bool, ladder: bool, since: Option<&str>) -> Repo {
+pub(super) fn repo(assessed: bool, ladder: bool, since: Option<&str>) -> Repo {
     let repo = Repo::new();
     fs::create_dir_all(repo.root.join(".arc")).unwrap();
     let mut policy = "[policy]\nforbid_self_approval = true\n".to_string();
@@ -76,16 +76,13 @@ fn owed(repo: &Repo, slug: &str, author: Option<&str>, trailers: &str) -> PathBu
         .success();
     wt
 }
-fn audit(repo: &Repo, slug: &str, model: Option<&str>, file: Option<&Path>) -> String {
+fn audit(repo: &Repo, slug: &str, model: Option<&str>) -> String {
     let mut cmd = repo.arc(&repo.root);
     cmd.env("ARC_ACTOR", "Reader");
     if let Some(model) = model {
         cmd.args(["--model", model]);
     }
     cmd.args(["audit", slug, "--verdict", "approved"]);
-    if let Some(file) = file {
-        cmd.arg("--assessment").arg(file);
-    }
     stdout(&mut cmd)
 }
 fn show(repo: &Repo, slug: &str) -> Value {
@@ -97,22 +94,10 @@ fn judgment(value: &Value) -> &Value {
         .unwrap();
     &value["review_context"]["judgments"][event]
 }
-fn assessment(repo: &Repo, name: &str, model: &str, clears: bool) -> PathBuf {
-    let (model, effort) = model.rsplit_once('#').unwrap();
-    let path = repo.home.join(name);
-    fs::write(&path,json!({
-        "schema":"agent-routing-assessment/2","independence":if clears {"eligible"}else{"ineligible"},"findings":if clears {"eligible"}else{"ineligible"},"clears":clears,
-        "qualifiers":if clears {vec![]} else {vec!["below-floor"]},
-        "reviewer":{"identities":[model],"effort":effort},"authors":[]
-    }).to_string()).unwrap();
-    path
-}
-
-/// A capable reader discharges without an assessment or any routing executable.
 #[test]
-fn a_clearing_read_needs_neither_routing_nor_an_assessment() {
+fn a_cross_family_reader_clears_with_only_git_on_path() {
     let repo = repo(true, true, None);
-    owed(&repo, "no-routing", Some(SOL), "");
+    owed(&repo, "git-only", Some(SOL), "");
     let bin = repo.home.join("git-only");
     fs::create_dir(&bin).unwrap();
     std::os::unix::fs::symlink("/usr/bin/git", bin.join("git")).unwrap();
@@ -123,14 +108,14 @@ fn a_clearing_read_needs_neither_routing_nor_an_assessment() {
             "--model",
             FABLE,
             "audit",
-            "no-routing",
+            "git-only",
             "--verdict",
             "approved",
         ])
         .assert()
         .success()
         .stdout(predicates::str::contains("debt discharged"));
-    let value = show(&repo, "no-routing");
+    let value = show(&repo, "git-only");
     assert!(!value["debt"]["discharged_by"].is_null());
     assert_eq!(judgment(&value)["clears"], true);
 }
@@ -139,67 +124,29 @@ fn a_clearing_read_needs_neither_routing_nor_an_assessment() {
 fn an_unseated_same_family_reader_finds_without_clearing() {
     let repo = repo(true, true, None);
     owed(&repo, "family", Some(OPUS), "");
-    audit(&repo, "family", Some(FABLE), None);
+    audit(&repo, "family", Some(FABLE));
     let value = show(&repo, "family");
     let j = judgment(&value);
     assert_eq!(j["findings_eligible"], true);
     assert_eq!(j["clears"], false);
     assert_eq!(j["reason"], "same-family");
     assert!(value["debt"]["discharged_by"].is_null());
-    audit(&repo, "family", Some(SOL), None);
+    audit(&repo, "family", Some(SOL));
     assert!(!show(&repo, "family")["debt"]["discharged_by"].is_null());
-}
-#[test]
-fn a_true_assessment_cannot_overrule_a_nonclearing_ladder() {
-    let repo = repo(true, true, None);
-    owed(&repo, "true-file", Some(OPUS), "");
-    let file = assessment(&repo, "true.json", FABLE, true);
-    audit(&repo, "true-file", Some(FABLE), Some(&file));
-    let value = show(&repo, "true-file");
-    assert!(value["debt"]["discharged_by"].is_null());
-    assert_eq!(
-        judgment(&value)["assessment_disagreement"]["assessment_clears"],
-        true
-    );
-    assert_eq!(
-        judgment(&value)["assessment_disagreement"]["ladder_clears"],
-        false
-    );
-    let text = stdout(repo.arc(&repo.root).args(["show", "true-file"]));
-    assert!(text.contains("assessment-disagreement"), "{text}");
-}
-#[test]
-fn a_false_bound_assessment_cannot_veto_a_clearing_ladder() {
-    let repo = repo(true, true, None);
-    owed(&repo, "false-file", Some(SOL), "");
-    let file = assessment(&repo, "false.json", FABLE, false);
-    audit(&repo, "false-file", Some(FABLE), Some(&file));
-    let value = show(&repo, "false-file");
-    assert!(!value["debt"]["discharged_by"].is_null());
-    assert_eq!(
-        judgment(&value)["assessment_disagreement"]["assessment_clears"],
-        false
-    );
-    assert_eq!(
-        judgment(&value)["assessment_disagreement"]["ladder_clears"],
-        true
-    );
-    let text = stdout(repo.arc(&repo.root).args(["show", "false-file"]));
-    assert!(text.contains("assessment-disagreement"), "{text}");
 }
 /// Both controls pin the exact activation boundary.
 #[test]
-fn assessed_without_a_ladder_keeps_assessment_only_judgment() {
+fn assessed_without_a_ladder_keeps_the_debt_open() {
     let repo = repo(true, false, None);
     owed(&repo, "no-ladder", Some(SOL), "");
-    audit(&repo, "no-ladder", Some(FABLE), None);
+    audit(&repo, "no-ladder", Some(FABLE));
     assert!(show(&repo, "no-ladder")["debt"]["discharged_by"].is_null());
 }
 #[test]
 fn a_ladder_without_assessed_policy_changes_no_clearance() {
     let repo = repo(false, true, None);
     owed(&repo, "no-policy", Some(OPUS), "");
-    audit(&repo, "no-policy", Some(FABLE), None);
+    audit(&repo, "no-policy", Some(FABLE));
     assert!(!show(&repo, "no-policy")["debt"]["discharged_by"].is_null());
 }
 #[test]
@@ -211,19 +158,18 @@ fn a_read_must_answer_every_labs_author() {
         Some(SOL),
         "Implemented-by: claude:claude-opus-5-5#high",
     );
-    audit(&repo, "mixed-labs", Some(FABLE), None);
+    audit(&repo, "mixed-labs", Some(FABLE));
     let value = show(&repo, "mixed-labs");
     assert_eq!(judgment(&value)["findings_eligible"], true);
     assert_eq!(judgment(&value)["clears"], false);
-    audit(&repo, "mixed-labs", Some(GEMINI), None);
+    audit(&repo, "mixed-labs", Some(GEMINI));
     assert!(!show(&repo, "mixed-labs")["debt"]["discharged_by"].is_null());
 }
 #[test]
-fn an_unknown_author_cannot_be_cleared_by_a_true_assessment() {
+fn an_unknown_author_prevents_clearance() {
     let repo = repo(true, true, None);
     owed(&repo, "unknown-writer", None, "");
-    let file = assessment(&repo, "unknown-true.json", FABLE, true);
-    audit(&repo, "unknown-writer", Some(FABLE), Some(&file));
+    audit(&repo, "unknown-writer", Some(FABLE));
     let value = show(&repo, "unknown-writer");
     assert!(value["debt"]["discharged_by"].is_null());
     assert_eq!(judgment(&value)["kind"], "not-established");
@@ -256,7 +202,7 @@ fn a_lower_effort_same_model_verdict_is_not_findings_eligible() {
 fn an_unknown_effort_is_named_not_established() {
     let repo = repo(true, true, None);
     owed(&repo, "outside-effort", Some(SOL), "");
-    audit(&repo, "outside-effort", Some("fable-5.1#max"), None);
+    audit(&repo, "outside-effort", Some("fable-5.1#max"));
     let value = show(&repo, "outside-effort");
     let j = judgment(&value);
     assert_eq!(j["kind"], "not-established");
@@ -266,7 +212,7 @@ fn an_unknown_effort_is_named_not_established() {
 fn an_effortless_legacy_reviewer_uses_the_complete_rows_minimum() {
     let repo = repo(true, true, Some("2099-01-01T00:00:00Z"));
     owed(&repo, "effortless-reader", Some(SOL), "");
-    audit(&repo, "effortless-reader", Some("fable-5.1"), None);
+    audit(&repo, "effortless-reader", Some("fable-5.1"));
     let value = show(&repo, "effortless-reader");
     let j = judgment(&value);
     assert_eq!(j["reason"], "below-floor");
@@ -278,7 +224,7 @@ fn an_effortless_legacy_reviewer_uses_the_complete_rows_minimum() {
 fn an_effortless_author_uses_the_complete_rows_maximum() {
     let repo = repo(true, true, None);
     owed(&repo, "effortless-writer", Some("claude-opus-5-5"), "");
-    audit(&repo, "effortless-writer", Some("gemini-test#medium"), None);
+    audit(&repo, "effortless-writer", Some("gemini-test#medium"));
     let value = show(&repo, "effortless-writer");
     let j = judgment(&value);
     assert_eq!(j["reason"], "below-floor");
@@ -331,20 +277,6 @@ fn ladder_clearance_does_not_replace_extent_coverage() {
         .unwrap()
         .is_empty());
 }
-/// Optional assessment evidence must still bind the actual coordinate.
-#[test]
-fn ladder_clearance_does_not_replace_assessment_binding() {
-    let repo = repo(true, true, None);
-    owed(&repo, "wrong-binding", Some(SOL), "");
-    let file = assessment(&repo, "wrong.json", GEMINI, true);
-    audit(&repo, "wrong-binding", Some(FABLE), Some(&file));
-    let value = show(&repo, "wrong-binding");
-    assert_eq!(judgment(&value)["clears"], true);
-    assert!(value["debt"]["discharged_by"].is_null());
-    assert!(value["debt"]["findings_reads"]
-        .to_string()
-        .contains("unbound"));
-}
 /// A ladder cannot confer permission on an actor who wrote the subject.
 #[test]
 fn ladder_clearance_does_not_replace_actor_independence() {
@@ -371,7 +303,7 @@ fn ladder_clearance_does_not_replace_actor_independence() {
     assert_eq!(status["has_valid_approval"], false);
 }
 
-/// A clearing approval gates actual integration without a debt or assessment.
+/// A clearing approval gates integration without debt.
 #[test]
 fn a_ladder_clearing_approval_authorizes_integration() {
     let repo = repo(true, true, None);
@@ -444,10 +376,8 @@ fn a_candidate_cannot_raise_its_approving_readers_rank() {
         .failure();
 }
 
-/// A ladder clearing read discharges ineligible-review for an agent; the
-/// current person assessment requirement remains independent of capability.
 #[test]
-fn composed_ineligible_debt_keeps_the_person_requirement_but_allows_a_ladder_agent() {
+fn an_independent_person_clears_ineligible_review_debt() {
     let repo = repo(true, true, None);
     let wt = subject(&repo, "ineligible", Some(OPUS), "");
     repo.arc(&wt)
@@ -480,20 +410,16 @@ fn composed_ineligible_debt_keeps_the_person_requirement_but_allows_a_ladder_age
         .args(["audit", "ineligible", "--verdict", "approved"])
         .assert()
         .success();
-    assert!(show(&repo, "ineligible")["debt"]["discharged_by"].is_null());
-    audit(&repo, "ineligible", Some(SOL), None);
     assert!(!show(&repo, "ineligible")["debt"]["discharged_by"].is_null());
 }
-/// The assessment must bind the observed coordinate even when both the
-/// declared and observed models meet the ladder capability bar.
+/// A model disagreement is preserved when both coordinates clear.
 #[test]
-fn composed_observed_model_binding_cannot_be_bypassed_by_a_capable_declaration() {
+fn capable_declared_and_observed_models_clear_together() {
     let repo = repo(true, true, None);
     owed(&repo, "observed", Some(SOL), "");
     let mut row = super::model_resolution::assistant("answer", "2026-11-01T00:00:00Z", "high");
     row["message"]["model"] = json!("gemini-test");
     super::model_resolution::recording(&repo, &[row]);
-    let file = assessment(&repo, "declared.json", FABLE, true);
     super::model_resolution::acting(&repo)
         .env("ARC_ACTOR", "Reader")
         .args([
@@ -503,17 +429,12 @@ fn composed_observed_model_binding_cannot_be_bypassed_by_a_capable_declaration()
             "observed",
             "--verdict",
             "approved",
-            "--assessment",
         ])
-        .arg(file)
         .assert()
         .success();
     let value = show(&repo, "observed");
     assert_eq!(judgment(&value)["clears"], true);
-    assert!(value["debt"]["discharged_by"].is_null());
-    assert!(value["debt"]["findings_reads"]
-        .to_string()
-        .contains("unbound"));
+    assert!(!value["debt"]["discharged_by"].is_null());
 }
 
 /// The sender stamped the commits during integration. Admitting that rewrite
@@ -555,7 +476,7 @@ fn import_stamped_review(receiver: &Repo, bundle: &Path, reader: &str, trusted: 
 fn composed_import_authority_cannot_be_supplied_by_the_ladder() {
     let source = repo(true, true, None);
     owed(&source, "foreign", Some(SOL), "");
-    audit(&source, "foreign", Some(FABLE), None);
+    audit(&source, "foreign", Some(FABLE));
     let bundle = source.home.join("foreign.json");
     source
         .arc(&source.root)
@@ -750,7 +671,7 @@ fn integrated_ladder_change() -> (Repo, PathBuf, String) {
 #[test]
 fn reviewed_ladder_change_audit_uses_the_prechange_registry() {
     let (repo, _, before) = integrated_ladder_change();
-    audit(&repo, "ladder-debt", Some(FABLE), None);
+    audit(&repo, "ladder-debt", Some(FABLE));
     let value = show(&repo, "ladder-debt");
     assert_eq!(value["debt"]["standing"], "owed");
     assert!(value["debt"]["discharged_by"].is_null());
@@ -792,7 +713,7 @@ fn assert_checkout_clearance_is_not_loosened(commit_policy: bool) {
         assert!(value["debt"]["discharged_by"].is_null());
         assert!(value["debt"]["findings_reads"]
             .to_string()
-            .contains("no-assessment"));
+            .contains("no-ladder"));
         let status = json_stdout(
             repo.arc(&wt)
                 .args(["status", "checkout-clearance", "--json"]),
@@ -873,7 +794,7 @@ fn reviewed_ladder_change_without_a_closure_basis_stays_unestablished() {
         event["outcome"] = json!("integrated");
         event.as_object_mut().unwrap().remove("target_before");
     });
-    audit(&repo, "ladder-debt", Some(FABLE), None);
+    audit(&repo, "ladder-debt", Some(FABLE));
     let value = show(&repo, "ladder-debt");
     assert_eq!(value["debt"]["standing"], "owed");
     assert_eq!(judgment(&value)["kind"], "not-established");
@@ -887,7 +808,7 @@ fn reviewed_ladder_change_without_a_closure_basis_stays_unestablished() {
 #[test]
 fn reviewed_ladder_change_keeps_its_registry_from_a_subdirectory() {
     let (repo, _, _) = integrated_ladder_change();
-    audit(&repo, "ladder-debt", Some(FABLE), None);
+    audit(&repo, "ladder-debt", Some(FABLE));
     let shown = show(&repo, "ladder-debt");
     let event = shown["audit_verdicts"].as_array().unwrap().last().unwrap()["event_id"]
         .as_str()
@@ -929,7 +850,7 @@ fn reviewed_replayed_ladder_change_keeps_verdict_and_audit_under_prior_authority
         .args(["land", "ladder-debt", "--debt", "fixture ladder unread"])
         .assert()
         .success();
-    audit(&repo, "ladder-debt", Some(FABLE), None);
+    audit(&repo, "ladder-debt", Some(FABLE));
     let value = show(&repo, "ladder-debt");
     assert_eq!(value["debt"]["standing"], "owed");
     assert_eq!(value["closure"]["target_before"], before);
@@ -970,7 +891,7 @@ fn a_missing_basis_does_not_activate_clearance_for_legacy_policy() {
         event["outcome"] = json!("integrated");
         event.as_object_mut().unwrap().remove("target_before");
     });
-    audit(&repo, "ladder-debt", Some(FABLE), None);
+    audit(&repo, "ladder-debt", Some(FABLE));
     let value = show(&repo, "ladder-debt");
     assert_eq!(value["debt"]["standing"], "discharged");
     assert!(value["review_context"]["judgments"].is_null());
@@ -1293,7 +1214,7 @@ mod basis_time {
     fn basis_direct_and_legacy_reads_distinguish_recorded_from_inferred() {
         let repo = dated_repo();
         owed(&repo, "legacy-time", Some(SOL), "");
-        audit(&repo, "legacy-time", Some(FABLE), None);
+        audit(&repo, "legacy-time", Some(FABLE));
         let shown = show(&repo, "legacy-time");
         assert_eq!(judged(&shown, true)["basis_source"], "recorded");
         assert_eq!(
@@ -1356,9 +1277,7 @@ mod basis_time {
     }
 }
 
-/// Approve `slug` as Reader at `model`, then declare `ineligible-review` at
-/// integration with `file`, an assessment of that reader.
-fn declare_with(repo: &Repo, slug: &str, model: &str, file: &Path) -> assert_cmd::assert::Assert {
+fn declare_with(repo: &Repo, slug: &str, model: &str) -> assert_cmd::assert::Assert {
     let wt = subject(repo, slug, Some(OPUS), "");
     repo.arc(&repo.root)
         .env("ARC_ACTOR", "Reader")
@@ -1374,29 +1293,23 @@ fn declare_with(repo: &Repo, slug: &str, model: &str, file: &Path) -> assert_cmd
             "--kind",
             "ineligible-review",
         ])
-        .arg("--assessment")
-        .arg(file)
+        .args(["--qualifier", "same-family"])
         .assert()
 }
 
-/// Claim: under a ladder, an `ineligible-review` declaration is refused when
-/// the ladder clears its read for the authors, whatever the assessment's
-/// `clears` says, and recorded when the ladder does not. Rejects a refusal
-/// decided by the assessment's own answers where the ladder owns capability.
+/// An explicit qualifier cannot override a clearing judgment.
 #[test]
 fn a_declaration_under_a_ladder_is_refused_only_where_the_ladder_clears() {
     // Identical subject commits made in one second can share an object ID.
     // Keep the refused branch out of the successful rewrite's repository.
     let cross_lab = repo(true, true, None);
-    let file = assessment(&cross_lab, "sol.json", SOL, false);
-    declare_with(&cross_lab, "cross-lab", SOL, &file)
+    declare_with(&cross_lab, "cross-lab", SOL)
         .failure()
         .stderr(predicates::str::contains("no ineligible read to record"));
     assert!(show(&cross_lab, "cross-lab")["debt"].is_null());
 
     let repo = repo(true, true, None);
-    let file = assessment(&repo, "fable.json", FABLE, true);
-    declare_with(&repo, "same-lab", FABLE, &file).success();
+    declare_with(&repo, "same-lab", FABLE).success();
     assert_eq!(
         show(&repo, "same-lab")["debt"]["missing"],
         "ineligible-review"
@@ -1421,36 +1334,24 @@ fn repo_with_a_release_without_a_ladder() -> Repo {
     repo
 }
 
-/// A change on `master` authored at OPUS and approved by Reader at SOL,
-/// whom the ladder clears, under a bound assessment that does not clear.
-fn approved_by_sol(repo: &Repo, slug: &str) -> (PathBuf, PathBuf) {
-    let file = assessment(repo, &format!("{slug}.json"), SOL, false);
+fn approved_by_sol(repo: &Repo, slug: &str) -> PathBuf {
     let wt = subject(repo, slug, Some(OPUS), "");
     repo.arc(&repo.root)
         .env("ARC_ACTOR", "Reader")
-        .args([
-            "--model",
-            SOL,
-            "review",
-            slug,
-            "--verdict",
-            "approved",
-            "--assessment",
-        ])
-        .arg(&file)
+        .args(["--model", SOL, "review", slug, "--verdict", "approved"])
         .assert()
         .success();
-    (wt, file)
+    wt
 }
 
 /// Claim: `integrate --into` judges a declaration, and derives its kind,
 /// under the destination's review context: a branch without a ladder judges
-/// a reader by assessment alone though the recorded target's ladder clears
+/// the read as findings only though the recorded target's ladder clears
 /// it. Rejects a judgment made under the recorded target's ladder.
 #[test]
 fn integrating_into_a_branch_without_a_ladder_judges_by_its_context() {
     let repo = repo_with_a_release_without_a_ladder();
-    let (wt, file) = approved_by_sol(&repo, "declared");
+    let wt = approved_by_sol(&repo, "declared");
     let status = json_stdout(repo.arc(&wt).args(["status", "declared", "--json"]));
     assert_eq!(status["has_valid_approval"], true);
     repo.arc(&wt)
@@ -1492,8 +1393,12 @@ fn integrating_into_a_branch_without_a_ladder_judges_by_its_context() {
             "--debt",
             "ladder read",
         ])
-        .args(["--kind", "ineligible-review", "--assessment"])
-        .arg(&file)
+        .args([
+            "--kind",
+            "ineligible-review",
+            "--qualifier",
+            "floor-unknown",
+        ])
         .assert()
         .success();
     assert_eq!(
@@ -1502,7 +1407,7 @@ fn integrating_into_a_branch_without_a_ladder_judges_by_its_context() {
     );
 
     let repo = repo_with_a_release_without_a_ladder();
-    let (wt, _) = approved_by_sol(&repo, "derived");
+    let wt = approved_by_sol(&repo, "derived");
     repo.arc(&wt)
         .args([
             "integrate",

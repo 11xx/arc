@@ -298,3 +298,30 @@ fn journal_questions_and_answer_help_document_wait_reporting() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn review_and_audit_direct_readers_to_the_target_ladder() {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let mut cli = Cli::command();
+            for name in ["review", "audit"] {
+                let help = cli
+                    .find_subcommand_mut(name)
+                    .unwrap()
+                    .render_long_help()
+                    .to_string();
+                assert!(
+                    help.contains("ladder") && help.contains("arc guide debt-clearance"),
+                    "{name}: {help}"
+                );
+            }
+            let ladder = cli.find_subcommand("review-ladder").unwrap();
+            for verb in ["import", "show"] {
+                assert!(ladder.find_subcommand(verb).is_some(), "{verb}");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

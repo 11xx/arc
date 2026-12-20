@@ -6,7 +6,6 @@
 mod absent_actor;
 mod absent_identity;
 mod accept;
-mod assurance;
 mod audit;
 mod audit_discharge;
 mod base_pass;

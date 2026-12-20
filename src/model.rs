@@ -1300,8 +1300,7 @@ pub enum DebtMissing {
     ReplayedUnread,
     /// Verdicts on the shipped patchset, all of them from its contributors.
     ContributorOnly,
-    /// A read happened, by a reviewer routing does not count as independent
-    /// of the author; the record names the read and why.
+    /// A read did not clear review. The record names the read and why.
     IneligibleReview,
     /// A read by somebody independent, which nobody supplied. Also what an
     /// obligation recorded before kinds existed means.
@@ -1394,10 +1393,8 @@ impl DebtImportance {
     }
 }
 
-/// Why routing does not count a read as independent of its author. A closed
-/// set arc validates and never computes: routing assesses a reviewer against
-/// the authors, and arc keeps the names it was given. Declaration order is
-/// the order a record lists them in.
+/// Reasons for an ineligible read, declared by the caller or derived from
+/// a ladder judgment. Declaration order determines their display order.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, clap::ValueEnum,
 )]
@@ -1445,74 +1442,23 @@ impl ReviewQualifier {
     }
 }
 
-/// Whether routing's assessment of a read came from routing or from the
-/// caller's own declaration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AssessmentBasis {
-    /// The qualifiers came from an `agent-routing assess --json` file.
-    Assessed,
-    /// The caller named the qualifiers; nothing corroborates them.
-    Declared,
-    /// arc derived the record from a findings read that carried no
-    /// assessment, so routing named no qualifier.
-    Unassessed,
-}
-
-impl AssessmentBasis {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Assessed => "assessed",
-            Self::Declared => "declared",
-            Self::Unassessed => "unassessed",
-        }
-    }
-}
-
-/// Routing's reading of whether a reviewer counts as independent of the
-/// authors it read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Independence {
-    Eligible,
-    Ineligible,
-}
-
-impl Independence {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Eligible => "eligible",
-            Self::Ineligible => "ineligible",
-        }
-    }
-}
-
-/// The read an `ineligible-review` debt names, and why routing did not count
-/// it. Model strings and tiers are not here: the verdict or audit event
-/// carries the reviewer's model verbatim, and a tier is routing's reading at
-/// read time.
+/// The read an `ineligible-review` debt names and why it does not count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IneligibleRead {
     /// The verdict, post-integration audit, or external verdict event the
     /// read recorded.
     pub read: String,
-    /// Empty only on a findings read routing did not qualify, whose
-    /// `findings` says why it does not clear.
+    /// Derived findings may name a reason without a qualifier.
     pub qualifiers: Vec<ReviewQualifier>,
     /// Why the read does not clear under `review_clearance = "assessed"`,
     /// when arc derived this record from a findings read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings: Option<String>,
-    /// The routing version that assessed the read, as a coordinate and
-    /// nothing else.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_version: Option<String>,
-    pub assessment: AssessmentBasis,
 }
 
 impl IneligibleRead {
     /// Why the read does not count, for a line that lists it: its
-    /// qualifiers, or the findings reason when routing named none.
+    /// qualifiers or the findings reason.
     pub fn reasons(&self) -> String {
         let qualifiers = self
             .qualifiers
@@ -1528,124 +1474,7 @@ impl IneligibleRead {
     }
 }
 
-/// Whether an assessment describes the auditor that recorded it: the audit
-/// event's model against the model strings routing accepts for the assessed
-/// reviewer. Only the outcome is kept, never the strings compared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AuditorBinding {
-    /// The recorded model is one the assessed reviewer answers to, at the
-    /// effort the assessment names where both sides name one.
-    Bound,
-    ModelMismatch,
-    EffortMismatch,
-    /// The audit recorded no model, as when a person audits.
-    ModelUnrecorded,
-    /// The assessment lists no model strings for its reviewer.
-    IdentitiesUnstated,
-    /// The assessment's authors do not answer for the model and effort of
-    /// every `Implemented-by` line in the audited range; the audit lists the
-    /// coordinates it leaves out.
-    AuthorsUncovered,
-    /// The audited range's `Implemented-by` lines could not be established:
-    /// the production record kept no list and the range did not read. Never
-    /// treated as an empty list.
-    AuthorsUnread,
-}
-
-impl AuditorBinding {
-    /// The fixed sentence for a binding that failed.
-    pub fn failure(self) -> Option<&'static str> {
-        match self {
-            Self::Bound => None,
-            Self::ModelMismatch => {
-                Some("the auditor's recorded model is not one the assessed reviewer answers to")
-            }
-            Self::EffortMismatch => {
-                Some("the auditor's recorded effort differs from the assessed reviewer's")
-            }
-            Self::ModelUnrecorded => Some("the audit records no model to bind the assessment to"),
-            Self::IdentitiesUnstated => {
-                Some("the assessment names no model identities for its reviewer")
-            }
-            Self::AuthorsUncovered => Some(
-                "the assessment's authors omit a coordinate the range's Implemented-by lines name",
-            ),
-            Self::AuthorsUnread => Some(
-                "the range's Implemented-by lines could not be read, so its authors are unknown",
-            ),
-        }
-    }
-
-    /// What a binding that failed says of the assessment, as the remainder of
-    /// a sentence that begins with "assessment": where the models an
-    /// assessment's authors omit are known, they are named.
-    pub fn failure_note(self, uncovered: &[String]) -> Option<String> {
-        let reason = self.failure()?;
-        Some(match self {
-            Self::AuthorsUncovered if !uncovered.is_empty() => {
-                format!(
-                    "not bound to the audited work: {reason}: {}",
-                    uncovered.join(", ")
-                )
-            }
-            Self::AuthorsUncovered | Self::AuthorsUnread => {
-                format!("not bound to the audited work: {reason}")
-            }
-            _ => format!("not bound to this auditor: {reason}"),
-        })
-    }
-}
-
-/// The slice of a routing assessment a read keeps: enough to tell whether
-/// the reader counts as independent, whether its read clears, and whether the
-/// assessment describes it, never the tiers behind the answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditAssessment {
-    pub independence: Independence,
-    /// The assessment's findings-eligibility opinion. Absent
-    /// on a read assessed by `agent-routing-assessment/1`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub findings: Option<Independence>,
-    /// The assessment's capability-clearance opinion. Absent on /1 files;
-    /// assessment-only clearance requires a /2 true answer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clears: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub qualifiers: Vec<ReviewQualifier>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_version: Option<String>,
-    /// Absent on an assessment recorded without one, which binds nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binding: Option<AuditorBinding>,
-    /// The `model[#effort]` coordinates of the range's `Implemented-by`
-    /// lines that no author of the assessment answers for. Empty unless the
-    /// binding is `authors-uncovered`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub uncovered_authors: Vec<String>,
-}
-
-/// Whether `version` is a route version arc will record: one token, no
-/// whitespace or control characters.
-pub fn validate_route_version(version: &str) -> anyhow::Result<()> {
-    if version.is_empty()
-        || version.len() > 64
-        || version
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        anyhow::bail!(
-            "route version {version:?} is not well formed: one token of at most 64 characters, \
-             without whitespace"
-        );
-    }
-    Ok(())
-}
-
 /// The effort a model string names in a trailing `#suffix`, when it names one.
-///
-/// A reading of the string, never a replacement for it: routing writes model
-/// and effort as one token, and the whole token is what was recorded.
 pub fn model_effort(model: &str) -> Option<&str> {
     model
         .rsplit_once('#')
@@ -1654,9 +1483,6 @@ pub fn model_effort(model: &str) -> Option<&str> {
 }
 
 /// One verdict's recorded review identity and the coordinates it was cast at.
-///
-/// Coordinates only: no routing tier is derived from the identity or from any
-/// configuration, and no ordering is implied between two of these.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct DebtCoverage {
     pub reviewer: String,
@@ -1670,9 +1496,6 @@ pub struct DebtCoverage {
     /// carries one. The model string above stays whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The routing version that selected the reviewer. Absent means unrouted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_version: Option<String>,
 }
 
 impl Serialize for DebtCoverage {
@@ -1684,7 +1507,6 @@ impl Serialize for DebtCoverage {
             ("session", &self.session),
             ("model", &self.model),
             ("effort", &self.effort),
-            ("route_version", &self.route_version),
         ] {
             if let Some(value) = value {
                 map.serialize_entry(key, value)?;
@@ -1700,19 +1522,13 @@ impl Serialize for DebtCoverage {
 impl DebtCoverage {
     /// Coverage from one recorded review identity, reading the effort off the
     /// model string.
-    pub fn new(
-        reviewer: String,
-        model: Option<String>,
-        session: Option<String>,
-        route_version: Option<String>,
-    ) -> Self {
+    pub fn new(reviewer: String, model: Option<String>, session: Option<String>) -> Self {
         let effort = model.as_deref().and_then(model_effort).map(str::to_owned);
         DebtCoverage {
             reviewer,
             session,
             model,
             effort,
-            route_version,
         }
     }
 }
@@ -2279,18 +2095,6 @@ pub enum Payload {
         /// routing opinion arc does not have.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provisional: Option<String>,
-        /// The routing version that selected this reviewer, as the caller
-        /// declared it. Absent means the review was unrouted: arc never infers
-        /// a version, because knowing which roster produced an identity would
-        /// mean holding the roster.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        route_version: Option<String>,
-        /// Routing's assessment of this reviewer against the patchset's
-        /// authors, when the caller supplied one. Under
-        /// `review_clearance = "assessed"` an agent's verdict clears only
-        /// with one that is bound and says it clears when no target ladder applies.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        assessment: Option<AuditAssessment>,
         /// Dispositions of review findings published with this verdict.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         dispositions: Vec<InlineDisposition>,
@@ -2424,15 +2228,6 @@ pub enum Payload {
         body: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         findings: Vec<InlineFinding>,
-        /// The routing version that selected this auditor, as the caller
-        /// declared it. Absent means the audit was unrouted.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        route_version: Option<String>,
-        /// Routing's assessment of this auditor against the authors, when the
-        /// caller supplied one. An `ineligible-review` debt is discharged only
-        /// by an audit whose assessment is eligible.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        assessment: Option<AuditAssessment>,
         /// The non-authoring roles the auditor held on the audited work: a
         /// dirty-context fact for routing to score, never a refusal here.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5734,15 +5529,26 @@ mod tests {
         );
     }
 
-    /// An audit assessment recorded before the authors were compared reads as
-    /// naming no uncovered author and writes back without the key.
     #[test]
-    fn an_assessment_without_uncovered_authors_reads_and_writes_unchanged() {
-        let old = serde_json::json!({"independence": "eligible", "binding": "bound"});
-        let assessment: AuditAssessment = serde_json::from_value(old).unwrap();
-        assert!(assessment.uncovered_authors.is_empty());
-        let written = serde_json::to_value(&assessment).unwrap();
-        assert!(written.get("uncovered_authors").is_none(), "{written}");
+    fn historical_read_events_accept_legacy_metadata_without_using_it() {
+        for kind in ["verdict-recorded", "audit-verdict-recorded"] {
+            let mut row = serde_json::json!({
+                "schema_version": 7, "event_id": "read", "repository_id": "repo",
+                "change_id": "fix", "actor": "reviewer", "created_at": "2026-10-10T00:00:00Z",
+                "event_type": kind, "verdict": "approved", "route_version": "2026.10.10",
+                "assessment": {"independence": "eligible", "qualifiers": [], "binding": "bound",
+                               "clears": true, "route_version": "2026.10.10"}
+            });
+            if kind == "verdict-recorded" {
+                row["patchset_id"] = "ps-01".into();
+            } else {
+                row["revision"] = "h1".into();
+            }
+            let event: Event = serde_json::from_str(&row.to_string()).unwrap();
+            row.as_object_mut().unwrap().remove("assessment");
+            row.as_object_mut().unwrap().remove("route_version");
+            assert_eq!(serde_json::to_value(event).unwrap(), row);
+        }
     }
 
     /// Events recorded before the read fields existed carry neither key, read
@@ -5766,12 +5572,6 @@ mod tests {
         let audit = serde_json::json!({
             "event_type": "audit-verdict-recorded", "revision": "h1", "verdict": "approved"
         });
-        let Payload::AuditVerdictRecorded { assessment, .. } =
-            serde_json::from_value::<Payload>(audit.clone()).unwrap()
-        else {
-            panic!("not an audit");
-        };
-        assert_eq!(assessment, None);
         let rewritten =
             serde_json::to_value(serde_json::from_value::<Payload>(audit).unwrap()).unwrap();
         assert!(rewritten.get("assessment").is_none(), "{rewritten}");
@@ -5801,14 +5601,6 @@ mod tests {
     }
 
     #[test]
-    fn route_versions_are_one_token() {
-        assert!(validate_route_version("2026.10.12").is_ok());
-        assert!(validate_route_version("").is_err());
-        assert!(validate_route_version("a b").is_err());
-        assert!(validate_route_version(&"x".repeat(65)).is_err());
-    }
-
-    #[test]
     fn coverage_session_relative_model_is_unrecorded() {
         let coverage: crate::model::DebtCoverage = serde_json::from_value(serde_json::json!({
             "reviewer": "reader", "model": "fixture-recording#high",
@@ -5831,7 +5623,7 @@ mod tests {
     fn coverage_json_retains_raw_models_and_marks_defects() {
         for model in [Some("unknown"), Some("m#none"), None] {
             let coverage =
-                super::DebtCoverage::new("reader".into(), model.map(str::to_string), None, None);
+                super::DebtCoverage::new("reader".into(), model.map(str::to_string), None);
             let value = serde_json::to_value(&coverage).unwrap();
             assert_eq!(value["model_recorded"], false);
             assert_eq!(
@@ -5839,7 +5631,7 @@ mod tests {
                 model
             );
         }
-        let coverage = super::DebtCoverage::new("reader".into(), Some("m#high".into()), None, None);
+        let coverage = super::DebtCoverage::new("reader".into(), Some("m#high".into()), None);
         assert!(serde_json::to_value(coverage)
             .unwrap()
             .get("model_recorded")

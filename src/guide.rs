@@ -2189,8 +2189,8 @@ RUN A CHANGE
   a different parent even if the edit is identical. Completion records the
   approval, recorded base and landed parent (`arc guide debt-obligations`).
   For a member without approval, `--debt` follows `arc integrate --debt`,
-  including an ineligible read's event, findings reason, qualifiers and
-  assessment basis. With or without debt, landing requires integration
+  including an ineligible read's event, findings reason and qualifiers.
+  With or without debt, landing requires integration
   authority. Each required gate must cover the combined head under its
   binding.
 
@@ -3813,11 +3813,11 @@ REVIEW COVERAGE AND DEBT
   `arc integrate --debt ... --dry-run` plans the integration as it reads once
   the debt is declared, and writes no event. The plan says `would declare
   debt` with its kind, reason, bound patchset and, for `ineligible-review`, the
-  named read, qualifiers and assessment basis; a debt the change already
+  named read and qualifiers. A debt the change already
   carries reads `debt already declared` with its event. A declaration the
   execution would refuse is refused by the plan with the same message and
-  exit code: an unknown qualifier, no verdict to name, an assessment under
-  which the read clears, a read flag on another kind. The plan never invents an approval, and a
+  exit code for an unknown qualifier, missing read, clearing ladder judgment
+  or read flag on another kind. The plan never invents an approval, and a
   changes-requested verdict on the exact head still refuses it. `--json`
   carries the debt as `debt` in `arc-integration-plan/1`, with
   `disposition` `would-declare` or `already-declared`; a plan that would
@@ -3876,82 +3876,21 @@ REVIEW COVERAGE AND DEBT
                  same-family, below-floor, floor-unknown, reviewer-unseated
                  (a reviewer holding no seated review tier), below-clearance
                  (a tier below the clearance floor)
-    assessment   `assessed` when `--assessment <file>` supplied them,
-                 `declared` when `--qualifier <q>` flags did
-    route_version  `--route-version`, or the assessment's, as a coordinate
 
-  The assessment file is `agent-routing assess --json` output, schema
-  `agent-routing-assessment/1` or `agent-routing-assessment/2`. `/2` keeps
-  `independence` with its `/1` meaning and adds `findings` (`eligible` or
-  `ineligible`) and `clears` (true or false); arc stores both beside
-  `independence`, and a `/1` file leaves them absent. arc keeps its
-  `independence`, `qualifiers` and `route_version`, never a tier or a model
-  string (it compares only the reviewer it describes with the read's model
-  and its authors with the range's coordinates, below), and validates shape only: qualifier names from the closed set, a
-  one-token route version, and answers that agree. In `/1` qualifiers are
-  present exactly when the independence is `ineligible`; in `/2` a file that
-  clears is eligible on both answers, names no qualifier and names its
-  reviewer's effort, and one that does not clear names a qualifier. An
-  assessment under which the named read would discharge the debt is refused
-  on this kind, and one under which it would not is recorded: without
-  `review_clearance` its `independence` decides, under it the read's
-  clearance (`arc guide debt-clearance`) does, and a judgment arc cannot
-  establish records the debt. A tier is
-  routing's reading at the time it is read, so every read shows the record
-  as its route version and basis say, never as current. Within the kind,
+  Supply at least one `--qualifier` for an explicit declaration. Under
+  assessed policy, arc refuses a declaration if the named read clears the
+  declared scope under the destination's policy. An unestablished judgment
+  leaves the obligation intact. Within the kind,
   `arc query --debt`, the inbox, catchup and the workspace backlog put a
   `below-floor` read first.
 
-  Under assessed ladder policy, a clearing agent read discharges it without
-  an assessment. Other cases retain the assessment requirements below; the
-  clearance rule and all independent bars are in `arc guide debt-clearance`.
+  A later independent verdict on the shipped patchset or audit of its
+  revision can discharge this debt. The clearance and coverage rules in
+  `arc guide debt-clearance` and `arc guide debt-obligations` apply.
 
-  It clears with a read recorded since the declaration that approves or
-  requests changes under an assessment of its own with `independence:
-  eligible`: an audit (`arc audit --assessment <file>`) or a verdict on the
-  patchset that shipped (`arc review --assessment <file>`), by a reader who
-  is also independent of the contributors and whom the assessment
-  describes. `arc review` records only on an open change and `arc audit` only
-  on an integrated one, so a debt `arc debt` declares before integration
-  clears with a verdict recorded since on the patchset that then ships, or an
-  audit after integration, and a debt `arc integrate --debt` declares clears
-  only with an audit. This eligible, bound assessment is required for a person's read
-  too. The assessment covers the
-  work: the `authors` it lists answer, through their `identities`,
-  to the model of every `Implemented-by` line in the integrated range, at
-  that line's effort. An author entry without an `effort` covers its model at
-  any effort; a line that names no effort is covered only by such an entry. An
-  assessment that omits one is recorded with binding `authors-uncovered` and
-  the omitted `model[#effort]` coordinates in `uncovered_authors`, and leaves
-  the debt open;
-  readers list them beside the obligation. A range read and found to have no
-  `Implemented-by` line asks nothing of the authors; a range whose lines
-  cannot be established (no list kept with the production record, and the
-  range does not read) is not an empty one, and its audit is recorded with
-  binding `authors-unread` and leaves the debt open. No other kind has this
-  rule. The
-  assessment describes the auditor when the auditor's model is among the
-  reviewer's `identities` (every model string routing accepts for it) and,
-  where both name an effort, the effort equals the reviewer's `effort`. The
-  auditor's model is the one its session store observed wherever the store
-  has one, else the one its audit event recorded; a declared model the store
-  contradicts is recorded with the observed one beside it and binds nothing,
-  for a hand-recorded read as for a receipt item, and a verdict's assessment
-  binds the same way. arc keeps only the outcome on the audit's assessment: `bound`,
-  `model-mismatch`, `effort-mismatch`, `model-unrecorded` (an audit by a
-  person records no model), `identities-unstated` (the file lists none) or
-  `authors-uncovered` (the authors it lists omit a coordinate of the range,
-  named beside it) or `authors-unread` (the range's authors could not be read). An
-  audit without an assessment, with an `ineligible` one, or
-  whose binding is not `bound` is recorded, says why, and is listed beside the
-  obligation, which stays open; a verdict in the same case leaves it open,
-  listed with its reason among the findings reads where assessed clearance
-  applies (`arc guide debt-recovery`).
   `arc query --debt`, `arc catchup --all`, `arc inbox`, the workspace backlog, the
   debt advisory, `arc show` and `arc explain` show the qualifiers, the read's
-  reviewer and model as its verdict recorded them, whether the assessment
-  was assessed or declared, the route version, and the later reads that
-  left it open.
+  reviewer and model as recorded, and the later reads that left it open.
 
   Production names who set the contract, who implemented it, and the
   orchestrator and integrator when the ledger records them. The planner is the
@@ -3973,9 +3912,8 @@ REVIEW COVERAGE AND DEBT
   is empty or disagrees with the ledger's implementer.
 
   Coverage names each verdict's reviewer, the model string it was cast under
-  kept whole, the effort that string's trailing `#suffix` names, and the
-  routing version `arc review --route-version` or `arc audit --route-version`
-  declared. Production names who set the contract, who implemented it, and
+  kept whole and the effort its trailing `#suffix` names.
+  Production names who set the contract, who implemented it, and
   the orchestrator and integrator the ledger records. Arc records
   coordinates; `arc guide boundaries` says what it never judges of them.
 
@@ -4102,8 +4040,7 @@ REVIEW COVERAGE AND DEBT
   shipped patchset as its authorization, a waiver bound to an earlier
   patchset stays in the event history and creates no shipped obligation.
   The approval must have receiver review authority and satisfy applicable
-  clearance. An assessment that explicitly denies clearance cannot retire
-  the earlier waiver. When retired this way, the projection carries no
+  clearance. When retired this way, the projection carries no
   current debt: `debt` is omitted from `arc show --json` and `arc status
   --json` (along with `debt_standing` on `status --json` and `chain
   --review --json`), `debt_outstanding` is `false`, and the change is
@@ -4121,8 +4058,7 @@ REVIEW COVERAGE AND DEBT
   `changes-requested` read is that review; its findings carry what remains.
   A `comment-only` read judged nothing: it is kept as a read and the debt
   stays owed. Clearance follows `arc guide debt-clearance`. Without assessed
-  ladder policy, an ineligible assessment leaves debt owed; a read without
-  assessed policy or an assessment is judged by actor and model authorship. `arc audit` prints `debt
+  policy, actor and model authorship decide independence. `arc audit` prints `debt
   discharged` only when its own read discharged the debt, and otherwise what
   the debt still owes and why this read leaves it owed.
   A debt that carries no production record still has its shipped patchset's
@@ -4132,19 +4068,14 @@ REVIEW COVERAGE AND DEBT
   head is its integrated commit, else the latest one recorded before the
   closure. Only a range with no patchset at all has nothing to compare: its
   read is recorded, and declared trailers alone neither discharge nor refuse
-  it. An ineligible-review debt also asks the read, audit or verdict alike,
-  for an eligible, bound assessment of its own: `arc guide debt-obligations`
-  states that rule, and `arc guide debt-clearance` the ladder agents it
-  exempts.
+  it.
 
   Under `review_clearance = "assessed"` (`arc guide debt-clearance`) only a
   clearing read discharges a debt of any kind. Every other read since the
   declaration is a findings read: its verdict and findings stand, the debt
   stays owed, and `arc status`, `arc show` and `arc check` list it beside the
   obligation as `debt.findings_reads`, with kind `findings`, its reason and
-  remedy. Ladder reasons name family, floor, explicit lower effort, binding
-  or missing evidence. Without a ladder, assessment-only reasons and the
-  `agent-routing assess --purpose clearance --json` remedy apply. A
+  remedy. Ladder reasons name family, floor, lower effort or missing evidence. A
   `comment-only` read remains a read that judged nothing.
 
   Coverage is judged last: a read that every rule above lets discharge the
@@ -4261,9 +4192,7 @@ IMPORTANCE
   `debt_importance_history` (on `arc show --json`).
 
 REVIEW CLEARANCE
-  Without `[policy] review_clearance = "assessed"`, identity, independence
-  and the existing assessment-independence checks decide; an assessment's
-  `clears` answer is retained without deciding clearance.
+  Without `[policy] review_clearance = "assessed"`, identity and independence decide.
 
   Under assessed policy, integration answers to the destination's committed
   policy and authorizing ladder. That source is the target head while open,
@@ -4284,14 +4213,11 @@ REVIEW CLEARANCE
   Read-time debt projections (`show`, `status`, `catchup`, `query --debt`
   and the inbox) use assessed clearance when either the invoking checkout's
   policy or the applicable target registry requires it. A target registry
-  under legacy policy cannot loosen an assessed checkout: the assessment-only
-  rule applies there. Integration uses the destination's committed policy.
+  under legacy policy cannot loosen an assessed checkout. Integration uses
+  the destination's committed policy.
 
-  With no applicable ladder file, an agent clears only with its recorded
-  model and effort and a bound `agent-routing-assessment/2` whose `clears`
-  is true. Missing models, missing assessments, `/1` files, false answers and
-  failed bindings remain findings reads. This assessment-only rule does not
-  require a ladder producer or an external process.
+  Without an applicable ladder, an agent's read records findings only.
+  A person can clear by identity under the independence rules below.
 
   With an applicable ladder, arc owns capability. At the read's basis time,
   it selects the latest version whose `effective_from` is at or before that
@@ -4341,22 +4267,14 @@ REVIEW CLEARANCE
   cannot use the family exception. Otherwise a two-lab author set needs a third-lab reader or a person;
   several whole-change reads from the authors' labs do not combine. Both
   recorded and disagreeing observed reviewer models must satisfy the bar.
-  Actor/self-review independence, observed-model assessment binding, receiver
+  Actor and model independence, receiver
   review authority and required extent coverage remain independent bars.
   No ladder answer grants an imported read authority or covers an unread
   extent. A reader matching an author identity does not clear.
 
-  An optional assessment still has to bind the read, including its observed
-  coordinate and range authors. Its capability answers do not decide the
-  ladder judgment. Where `clears` disagrees in either direction, the ladder
-  decides capability and `arc show` names `assessment-disagreement`. Binding
-  failures still bar the read even when the capability answer is clearing.
-
   Persons are exempt from model-coordinate enforcement and capability floors;
-  their identities must remain independent of the complete author set. A
-  person's read of ineligible-review answers the assessment requirement in
-  `arc guide debt-obligations`. A clearing ladder agent needs no assessment to discharge that
-  kind. No read before the debt declaration or without required coverage
+  their identities must remain independent of the complete author set.
+  No read before the debt declaration or without required coverage
   discharges it. An approval that only finds cannot gate integration;
   `arc integrate --debt` derives `ineligible-review` naming that read.
   Changes-requested findings, failed gates and other refusals remain binding.
@@ -4375,8 +4293,7 @@ REVIEW CLEARANCE
   capability clearance, reasons, missing pieces, basis and conservative bounds.
   State, status, review and check projections share the same clearance path.
   Debt is rejudged by the receiver's registry; a recorded integration's
-  authorization remains its recorded fact. Assurance counts only clearing
-  reads; its freshness assessment is separate from debt.
+  authorization remains its recorded fact.
 
   LADDER REGISTRY. `arc review-ladder import <file>` validates
   `arc-review-ladder/1` JSON or TOML and writes TOML at
@@ -4448,115 +4365,6 @@ REVIEW CLEARANCE
   clearance; CLEARANCE defines the review requirements. Repositories that
   govern ladder changes through independent review declare
   `.arc/review-ladder.toml` in `[danger] paths`.
-
-REVIEW ASSURANCE
-  Every integrated change carries a dated assurance record: the reads it
-  received, each with its model string as recorded, its effort, whether it was
-  a verdict or an audit, when it was recorded, and the route version that
-  selected the reviewer where one was recorded. A clean independent approval
-  is the zero-balance case of the same record, not an exit from it.
-
-  The record is derived, never written. It is a read-time projection of the
-  verdict and audit events the ledger already holds, so every past
-  integration has one without migration, and no tier, family, price or score
-  is ever stored.
-
-    arc query --assurance           one row per integrated change: its reads
-                                    and where its debt stands
-    arc query --assurance --stale   ask routing now, and list every change
-                                    not known fresh, stale work first
-    --json                          `arc-assurance/1`
-
-  Staleness is a question for routing at read time, never a stored fact. A
-  clearance goes stale when `agent-routing frontier` seats an eligible
-  reviewer stronger than every read the change received, re-read under the
-  current route version:
-
-  - The authors are the models of the shipped work's `Implemented-by` lines,
-    read from the debt's production record, else from the shipped range, else
-    the recorded patchset model. A change with several authors is stale when
-    it is stale for any one of them. An `Implemented-by` entry appended after
-    approval is part of the shipped range and is read as written.
-  - A read counts only when routing assesses it eligible. A verdict counts
-    when it approves the shipped patchset, an audit when it approves. An
-    approval carried across a role-addition rewrite (`arc guide
-    rewrites-evidence`) still approves that patchset. Under
-    `review_clearance = "assessed"` (`arc guide debt-clearance`) a read counts
-    only when it also clears; every read carries `read_kind` `clearing` or
-    `findings`, and a findings read its `findings_reason` and `counts: false`.
-    Under any policy a read counts only when its `coverage` is `whole`, a
-    whole read of the shipped subject that also covers the debt's extent
-    (`arc guide debt-obligations`), or `not-established`, an audit or verdict
-    naming no extent beside a debt naming none. A `partial` read is listed
-    and never refreshes the change. A change whose closure records a replayed
-    landing (`arc guide change-landing`) lists every verdict with coverage
-    `edit-only`: the verdict read the original patchset, never the range that
-    landed, so it never counts; an audit reads that range. Declaring another
-    debt does not alter which range landed or make those verdicts count.
-    Standing compares tiers only, so a same-family read at the frontier tier
-    still does not count: a change with no eligible read is `owed`, which its
-    debt view already says, and is never `stale`.
-  - A change is `fresh` when an eligible read stands at or above the
-    frontier, `stale` when every eligible read stands below it, `owed` with no
-    eligible read, and `unknown` when an answer is missing. `no-live-lines`
-    is a stale change none of whose lines remain.
-  - Absent or contested is not zero. A read with no recorded model or effort,
-    a read whose recorded model disagrees with the coordinate its session store
-    observed (`model-contested`), an author nobody recorded, a read routing
-    refuses, a routing that is missing, failing or malformed, a floor routing
-    has not established, an unreadable range and an unreadable policy each
-    leave that standing or component `unknown` with a fixed reason. A contested
-    read preserves both its recorded `model` and `observed_model` (with
-    `observed_effort` where carried) and marks
-    `unassessed_reason: "model-contested"` in `arc-assurance/1` (and prints
-    both coordinates in text); it is never sent to routing and never
-    establishes a tier or `fresh` standing, regardless of which coordinate
-    routing would rank higher. Identical declared and observed coordinates and
-    a distinct recorder model on a delegated subject do not contest a read.
-    None is ever `fresh`, and one failure never hides another row. A change is
-    stale only when every counting read was assessed, since one routing never
-    saw may stand at the frontier.
-  - Routing is asked once per distinct author and set of reads, not once per
-    change. Arc reads its answer as `agent-routing-frontier/1`, and a refusal
-    as `agent-routing-refusal/1`; a refused reviewer coordinate costs only
-    the read it names, a refused author costs the change its standing. Its
-    own error text and paths never reach the view.
-
-  Routing requests and their output pipes share a 30-second deadline.
-  Responses larger than 1 MiB or invalid UTF-8 are malformed; Arc prints
-  only fixed failure reasons.
-
-  With `--stale` each row shows four components, in this order, each
-  displayed and none stored. A change's diff, its commits and the range its
-  authors' `Implemented-by` values are read from are its shipped patchset's
-  `base..head`, except for a change closed by a landing, which reads its own
-  landed range (`arc guide change-landing`): for a member landed by replay,
-  the commits it landed as, which the target holds, never the commits it was
-  snapshotted as.
-
-  - frontier gap: the frontier's tier minus the best eligible read's tier, as
-    routing answered it now;
-  - live fraction: the share of the lines the change's diff added that
-    `git blame` still attributes to the change's own commits at HEAD, with a
-    file moved since followed. The answer is cached under the ledger's
-    `cache/assurance` directory, one entry per change recording the HEAD it was
-    read at and the paths it read. A later HEAD reuses the entry when that HEAD
-    descends from the recorded one and nothing between touched those paths, a
-    move included; otherwise the change is blamed again and the entry
-    rewritten in place, so the cache never outgrows the changes. A change whose range is not
-    reachable from HEAD has an unknown fraction, not a zero;
-  - exposure: whether the change's diff touches the declared `[danger]
-    paths`, and how many of them;
-  - age: since the newest read.
-
-  Stale changes order by frontier gap, then live fraction, then exposure,
-  then age: calendar age only orders changes whose other components are
-  equal, and date alone creates no debt. Only live code accrues: a stale
-  change whose lines were all rewritten or deleted has nothing to refresh and
-  is listed as `no-live-lines`, never as stale.
-
-  Staleness never gates anything. No readiness, integration or waiver path
-  reads it; it is a queue to sweep with spare quota.
 
 REVIEW AND REPAIR
   finding and review accept repeatable --forge-source OBS:GENERATION. Exact
@@ -4781,7 +4589,7 @@ RECEIPTS
   and length of its file, whose bytes the ledger keeps in custody. An export's
   custody sidecar carries them as it carries other custody bytes, and `arc
   doctor` names a cited receipt the ledger does not hold. Independence,
-  clearance and assessment binding judge an item exactly as they judge a
+  clearance and coverage judge an item exactly as they judge a
   hand-recorded read.
 
   A receipt-wide error refuses everything and writes nothing. The template's
@@ -8795,8 +8603,7 @@ BOUNDED PLANS
     `arc snapshot`, inspect readiness with `arc check`, record user-visible
     changes with `arc changelog`, and land with `arc integrate --cleanup` (or
     `arc land` for atomic multi-change landings). Defer review-debt clearance
-    eligibility to Arc's clearance policy and `agent-routing assess` rather than
-    hard-coding blanket model rules; declare `arc debt` whenever independent
+    eligibility to Arc's clearance policy. Declare `arc debt` whenever independent
     review is skipped, deferred, or ineligible.
 
 SCHEMAS
@@ -8820,7 +8627,6 @@ SCHEMAS
     `arc-trailers/1` arc trailers --json
     `arc-roles/1` arc roles --show --json
     `arc-status/27` arc status (review_guards, see repair)
-    `arc-assurance/1` arc query --assurance --json
     `arc-debt-list/1` arc debt-list --json
     `arc-audit-packet/1` arc debt-list --packet
     `arc-check/4` arc check --json
@@ -9058,7 +8864,6 @@ SCHEMAS
     `arc-sandbox/2`                  .arc-sandbox.json
     `arc-slot-pool/1`, `arc-slot/1` slot pool.json, slot-NN.json
     `arc-exclusive-admission/1` exclusive receipts
-    assurance blame cache <ledger>/cache/assurance/<change>.json
     Codex model checkpoint format 1 <ai-home>/arc/cache/model-lookups/<key>.json
     `journal-binding/1` bindings.jsonl
 
@@ -9383,7 +9188,7 @@ GO DEEPER
   arc --help                     every root command
   arc instructions git           contribution rules for Git
   Topics: overview identity workspace orient sandbox questions change delivery
-  replicas journal ending profiles forge debt assurance repair contributions
+  replicas journal ending profiles forge debt repair contributions
   rewrites history candidates context rules cost probes cleanup exit-codes files
   gates gates-together base-passes slots progress milestones schemas boundaries
 "#;
@@ -9909,10 +9714,9 @@ mod route_tests {
                             .next()
                             .is_some_and(|ch| ch.is_ascii_alphabetic())
                         && !flag_names.contains(&flag)
-                        // Git, tapes and agent-routing options, and the schematic --flag placeholder, are separate namespaces.
+                        // Git and tapes options and the schematic --flag placeholder have separate namespaces.
                         && ![
                             "flag",
-                            "purpose",
                             "continue",
                             "recurse-submodules",
                             "no-checkout",

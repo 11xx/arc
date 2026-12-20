@@ -4060,62 +4060,8 @@ fn coverage_reads_the_effort_and_keeps_the_model_string_whole() {
     let coverage = &status["debt"]["coverage"][0];
     assert_eq!(coverage["model"], "gpt-5.6-sol#low", "{status}");
     assert_eq!(coverage["effort"], "low", "{status}");
-    assert!(coverage.get("route_version").is_none(), "{status}");
     let human = stdout(repo.arc(&repo.root).args(["show", "effort"]));
     assert!(human.contains("Reviewer@low (gpt-5.6-sol#low)"), "{human}");
-}
-
-/// A verdict says who read the work; the route version says which roster
-/// produced them. Arc records it and joins it against nothing, and an absent
-/// one means unrouted rather than unknown-and-guessable.
-#[test]
-fn a_route_version_reaches_coverage_from_review_and_from_audit() {
-    let repo = repo_forbidding_self_approval();
-    snapshotted_change(&repo, "routed");
-    repo.arc(&repo.root)
-        .env("ARC_ACTOR", "Reviewer")
-        .args([
-            "--model",
-            "gpt-5.6-sol#low",
-            "review",
-            "routed",
-            "--verdict",
-            "approved",
-            "--route-version",
-            "2026.09",
-        ])
-        .assert()
-        .success();
-    repo.arc(&repo.root)
-        .args(["integrate", "routed", "--debt", "a second pass is owed"])
-        .assert()
-        .success();
-
-    let status = json_stdout(repo.arc(&repo.root).args(["status", "routed", "--json"]));
-    assert_eq!(status["debt"]["coverage"][0]["route_version"], "2026.09");
-    let human = stdout(repo.arc(&repo.root).args(["show", "routed"]));
-    assert!(
-        human.contains("Reviewer@low [route 2026.09] (gpt-5.6-sol#low)"),
-        "{human}"
-    );
-
-    repo.arc(&repo.root)
-        .env("ARC_ACTOR", "Auditor")
-        .args([
-            "--model",
-            "gpt-5.6-terra#high",
-            "audit",
-            "routed",
-            "--verdict",
-            "approved",
-            "--route-version",
-            "2026.10",
-        ])
-        .assert()
-        .success();
-    let after = json_stdout(repo.arc(&repo.root).args(["status", "routed", "--json"]));
-    assert_eq!(after["debt"]["discharged_by"]["route_version"], "2026.10");
-    assert_eq!(after["debt"]["discharged_by"]["effort"], "high");
 }
 
 /// Who set the contract and who answered it are separate facts, and a reader

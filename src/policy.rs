@@ -818,17 +818,14 @@ fn config_declares_git_identity(path: &Path) -> Result<bool> {
         .is_some_and(|table| table.contains_key("git_identity")))
 }
 
-/// What a recorded read must show before it clears review: discharges debt,
-/// satisfies the approval an integration needs, and counts toward assurance.
+/// What a read must show to discharge debt or authorize integration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReviewClearance {
-    /// No key declared: independence and authorship decide, and an
-    /// assessment's `clears` answer is kept but not read.
+    /// Independence and authorship decide.
     #[default]
     Legacy,
-    /// The applicable target ladder decides agent capability; without one,
-    /// a bound clearing assessment is required. Persons are judged by identity.
+    /// Agent capability requires an applicable target ladder. Persons are judged by identity.
     Assessed,
 }
 

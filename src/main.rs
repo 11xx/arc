@@ -2,10 +2,6 @@
 
 mod approval;
 mod artifacts;
-mod assessment;
-mod assurance;
-mod assurance_live;
-mod assurance_routing;
 mod base_pass;
 mod blockers;
 mod bundle;
@@ -626,8 +622,7 @@ enum Cmd {
     /// Filter changes and print matching IDs (or JSON)
     ///
     /// Unreadable changes are named with their errors on stderr; readable changes remain in
-    /// the output. With --assurance the output is the dated review assurance of each
-    /// integrated change instead
+    /// the output.
     Query {
         /// open | closed | integrated | abandoned | superseded
         #[arg(long)]
@@ -687,38 +682,7 @@ enum Cmd {
         /// approval of the same patchset, or from an audit
         #[arg(long)]
         provisional: bool,
-        /// One row per integrated change: the reads it received (model,
-        /// effort, observed model when contested, verdict or audit, time, route
-        /// version) and where its debt stands. Reads are derived from recorded
-        /// verdict and audit events; nothing is written and no tier, price or
-        /// score is ever stored. A read whose recorded model disagrees with the
-        /// coordinate its session store observed carries both coordinates and
-        /// `model-contested`. A replayed landing's verdicts cover only the
-        /// original edit and never count, regardless of later debt
-        /// declarations; audits read the landed range.
-        /// Narrow with --target, --tag, --actor or --harness
-        #[arg(
-            long,
-            conflicts_with_all = ["commit", "forge", "status", "verdict", "debt", "provisional"]
-        )]
-        assurance: bool,
-        /// With --assurance: ask agent-routing now whether a stronger eligible
-        /// reviewer than every read a change holds can be seated, and list
-        /// each change that is not known fresh, stale work first. A read
-        /// counts only when routing assesses it eligible; a change with no
-        /// eligible read is owed, and one routing cannot place — including a
-        /// read whose recorded and observed models disagree (`model-contested`)
-        /// — is unknown with a reason, never fresh. Each row shows the
-        /// frontier gap, the share of its added lines still live at HEAD (git
-        /// blame, cached once per change and reused until a commit touches a
-        /// path it read), exposure to the policy's dangerous paths, and the age
-        /// of its newest read; stale rows order by those, in that order. A
-        /// change with no live lines is listed as no-live-lines, never stale.
-        /// Staleness gates nothing
-        #[arg(long, requires = "assurance")]
-        stale: bool,
         /// Emit the machine-readable JSON view instead of text
-        /// (`arc-assurance/1` with --assurance)
         #[arg(long)]
         json: bool,
     },
@@ -2382,8 +2346,7 @@ enum Cmd {
     /// one.
     ///
     /// Under assessed policy an approval gates only when it clears. A target
-    /// ladder decides capability when present; otherwise the agent needs a
-    /// recorded model with effort and a bound assessment saying it clears.
+    /// ladder must establish agent capability.
     /// Other approvals are findings reads. Integration requires declared debt
     /// over such a read and derives ineligible-review; all other bars remain.
     #[command(group(clap::ArgGroup::new("snapshot_attribution").args(["contributors", "solo"]).requires("snapshot")))]
@@ -2397,8 +2360,7 @@ enum Cmd {
     /// With a registry file, bindings and author facts appear as
     /// `review_context`; see `arc guide debt-clearance`.
     /// Under assessed policy with a target ladder, arc decides capability
-    /// from rank, author floors and families. Assessments remain binding
-    /// evidence; their capability opinion cannot override the ladder. The
+    /// from rank, author floors and families. The
     /// complete rule and coordinate cutoff are in `arc guide debt-clearance`.
     Review {
         /// Change to act on. Omitted, it is inferred from the current branch,
@@ -2484,34 +2446,17 @@ enum Cmd {
         /// hold
         #[arg(long, value_name = "REASON")]
         provisional: Option<String>,
-        /// The routing version that selected this reviewer. Recorded as a
-        /// coordinate and nothing else: arc joins it against no roster and
-        /// reads no quality from it. Omitted, the review is unrouted
-        #[arg(long = "route-version", value_name = "VERSION")]
-        route_version: Option<String>,
-        /// Routing's assessment of this reviewer: an `agent-routing assess
-        /// --json` file, validated, kept and bound to the reviewer's model
-        /// and to the reviewed patchset's `Implemented-by` coordinates
-        /// exactly as `arc audit --assessment` binds one; a binding that
-        /// fails is recorded and said. With assessed ladder policy, arc
-        /// decides findings eligibility and capability clearance; the file's
-        /// opinion is retained and disagreements are named. Without a ladder,
-        /// assessed clearance requires a bound /2 file saying clears: true.
-        /// Every supplied file still has to bind the coordinate and authors
-        #[arg(long = "assessment", value_name = "FILE", requires = "verdict")]
-        assessment: Option<PathBuf>,
         /// Record every verdict item of an `arc-review-receipt/1` file from
         /// `arc receipt template --verdict`, each on its own change, for the
         /// reviewer the receipt names (`arc receipt --help` has the shape).
         /// Each item is recorded as `--verdict` records one: the receipt's
         /// reviewer is the represented subject and the invoker the writer,
-        /// under the same locks, independence, clearance and assessment
-        /// binding. A receipt holding audit items, or both kinds, is
+        /// under the same locks, independence and clearance rules. A receipt holding audit items, or both kinds, is
         /// refused. `--json` emits `arc-receipt-result/1`. Exits 1 when any
         /// item was refused; the others still record
         #[arg(long, value_name = "FILE", conflicts_with_all = [
             "change", "verdict", "start", "snapshot", "patchset", "cause", "forge_source",
-            "findings_json", "provisional", "route_version", "assessment", "body", "body_file",
+            "findings_json", "provisional", "body", "body_file",
         ])]
         receipt: Option<PathBuf>,
     },
@@ -2540,9 +2485,7 @@ enum Cmd {
     /// a verdict item an optional `path` and `line` anchoring it to the
     /// head), `dispositions` (each naming a `finding` by finding id or
     /// finding event id, a `disposition` of `fixed`, `still-open` or
-    /// `not-a-defect`, and optional `evidence`), and `assessment`, an
-    /// embedded `agent-routing-assessment` object or a path relative to the
-    /// receipt. An audit item also carries `extent`, what its reader
+    /// `not-a-defect`, and optional `evidence`). An audit item also carries `extent`, what its reader
     /// covered: null when not established, `{"whole": true}`, or `{"paths":
     /// [<glob>...]}` with optional `"exclude": [<glob>...]`, either with an
     /// optional `"domain"` of `diff` (the default) or `tree`. Its globs
@@ -2590,7 +2533,7 @@ enum Cmd {
     /// A recorded read that clears nothing is not refused; its bar is
     /// reported. Where the reviewer's session store holds the session, the
     /// model it observed is compared with the receipt's: a difference is
-    /// recorded on each read and the assessment binds the observed model.
+    /// recorded on each read and both coordinates are judged.
     ///
     /// A receipt's basis uses an existing reviewer session reply naming the
     /// exact item key and verdict, else bounded `judged_at`, else recording
@@ -3434,7 +3377,7 @@ enum Cmd {
         /// the dry run and execution; a refusal prints the blocker on stderr
         /// and nothing on stdout. With `--debt`, the plan's `debt` object names
         /// the kind, reason, bound patchset and, for `ineligible-review`, the read,
-        /// qualifiers and assessment basis, with `disposition` `would-declare`
+        /// and qualifiers, with `disposition` `would-declare`
         /// or `already-declared`; a debt not yet declared has no event in
         /// `authorization`. Provisional retries identify a completed
         /// preparation through reuse_event_id and reuse_commit, with merge_commit
@@ -3504,8 +3447,7 @@ enum Cmd {
         /// What kind of deficit the debt records. Omitted, arc derives it from
         /// the ledger; a declared kind wins, because arc cannot tell a merge
         /// resolution from a repair. `ineligible-review` records that a read
-        /// happened by a reviewer routing does not count as independent of
-        /// the author. Declared, it takes why from `--assessment` or
+        /// did not clear. A declaration takes the reason from
         /// `--qualifier`, and the read from `--read`; arc derives it only
         /// under `review_clearance = "assessed"`, for an approval that finds
         /// without clearing.
@@ -3520,17 +3462,8 @@ enum Cmd {
         /// of its verdicts
         #[arg(long = "read", value_name = "EVENT", requires = "debt")]
         read: Option<String>,
-        /// Why routing did not count that read: an `agent-routing assess
-        /// --json` file (schema `agent-routing-assessment/1` or `/2`). arc
-        /// keeps its qualifiers, route version and independence, and never
-        /// its tiers; it validates the shape and computes no family, tier or
-        /// floor. The record reads as assessed. A file under which that read
-        /// would discharge the debt is refused: without `review_clearance`
-        /// its independence decides, under it the read's clearance does
-        #[arg(long = "assessment", value_name = "FILE", requires = "debt", conflicts_with_all = ["qualifiers", "route_version"])]
-        assessment: Option<PathBuf>,
         /// A qualifier named by hand, repeatable: `same-model`, `same-family`,
-        /// `below-floor`, `floor-unknown`, `reviewer-unseated`. The record
+        /// `below-floor`, `floor-unknown`, `reviewer-unseated`, `below-clearance`. The record
         /// reads as declared, which nothing corroborates
         #[arg(
             long = "qualifier",
@@ -3539,10 +3472,6 @@ enum Cmd {
             requires = "debt"
         )]
         qualifiers: Vec<ReviewQualifier>,
-        /// The routing version that assessed the read, with `--qualifier`.
-        /// Recorded as a coordinate and nothing else
-        #[arg(long = "route-version", value_name = "VERSION", requires = "debt")]
-        route_version: Option<String>,
         /// Skip automatic contribution trailer stamping on this integration.
         /// By default (`[trailers] auto = true`), fast-forward integration
         /// stamps applicable missing projected role trailers (`Planned-by`,
@@ -3749,8 +3678,7 @@ enum Cmd {
         /// What kind of deficit this records. Omitted, arc derives it from the
         /// ledger; a declared kind wins, because arc cannot tell a merge
         /// resolution from a repair. `ineligible-review` records that a read
-        /// happened by a reviewer routing does not count as independent of
-        /// the author. Declared, it takes why from `--assessment` or
+        /// did not clear. A declaration takes the reason from
         /// `--qualifier`, and the read from `--read`; arc derives it only
         /// under `review_clearance = "assessed"`, for an approval that finds
         /// without clearing.
@@ -3766,17 +3694,8 @@ enum Cmd {
         /// neither, or the event is not one of them
         #[arg(long = "read", value_name = "EVENT", requires = "reason")]
         read: Option<String>,
-        /// Why routing did not count that read: an `agent-routing assess
-        /// --json` file (schema `agent-routing-assessment/1` or `/2`). arc
-        /// keeps its qualifiers, route version and independence, and never
-        /// its tiers; it validates the shape and computes no family, tier or
-        /// floor. The record reads as assessed. A file under which that read
-        /// would discharge the debt is refused: without `review_clearance`
-        /// its independence decides, under it the read's clearance does
-        #[arg(long = "assessment", value_name = "FILE", requires = "reason", conflicts_with_all = ["qualifiers", "route_version"])]
-        assessment: Option<PathBuf>,
         /// A qualifier named by hand, repeatable: `same-model`, `same-family`,
-        /// `below-floor`, `floor-unknown`, `reviewer-unseated`. The record
+        /// `below-floor`, `floor-unknown`, `reviewer-unseated`, `below-clearance`. The record
         /// reads as declared, which nothing corroborates
         #[arg(
             long = "qualifier",
@@ -3785,10 +3704,6 @@ enum Cmd {
             requires = "reason"
         )]
         qualifiers: Vec<ReviewQualifier>,
-        /// The routing version that assessed the read, with `--qualifier`.
-        /// Recorded as a coordinate and nothing else
-        #[arg(long = "route-version", value_name = "VERSION", requires = "reason")]
-        route_version: Option<String>,
         /// What the owed review must cover: the whole subject, which is the
         /// patchset the debt binds to (once the change closed, what shipped;
         /// for a member landed by replay, the range it landed as), in the
@@ -3844,42 +3759,13 @@ enum Cmd {
     /// records those roles beside the verdict. A `changes-requested` audit is
     /// the review the debt owed; its findings carry what remains. A
     /// `comment-only` audit judged nothing: it is listed as a read and the
-    /// debt stays owed. An audit whose `--assessment` says
-    /// `ineligible` discharges no debt of any kind, whatever actor records
-    /// it. For either verdict, a debt of kind `ineligible-review` also needs
-    /// routing's word that the auditor is eligible: `--assessment <file>` with `independence:
-    /// eligible`. Without one, the audit is recorded and listed beside the
-    /// obligation, which stays open. The assessment must also describe the
-    /// auditor that records the audit: the audit's recorded model, and its
-    /// effort where both name one, must match the reviewer's `identities` and
-    /// `effort`. Otherwise the audit is recorded, says why, and is listed
-    /// beside the obligation, which stays open. Every other kind, read
-    /// without an assessment, is judged by that authorship rule alone.
-    ///
-    /// Without an applicable ladder, under `[policy] review_clearance = "assessed"` an audit discharges a
-    /// debt of any kind only when it clears: a person's audit by the
-    /// authorship rule alone (an `ineligible-review` debt still needs an
-    /// eligible, bound assessment); an agent's only when it records a model with an
-    /// effort and its `--assessment` (`agent-routing-assessment/2`) says
-    /// `clears: true` and is `bound`. Any other audit is a findings read:
-    /// recorded with its verdict and findings, listed beside the obligation
-    /// with kind `findings`, and naming the remedy `agent-routing assess
-    /// --purpose clearance --json`. `independence` is not read there.
+    /// debt stays owed. Under assessed policy, an agent needs a clearing judgment
+    /// from the applicable review ladder. Other agent reads record findings only.
     ///
     /// After writing, the audit prints `debt discharged` when it discharged
     /// the debt, `debt already discharged by <event>` when an earlier read
     /// had, and otherwise what the debt still owes and why this read leaves
     /// it owed.
-    ///
-    /// A supplied assessment under assessed policy, and the assessment an
-    /// ineligible-review debt otherwise requires, binds only when its authors answer for the
-    /// model and effort of every `Implemented-by` line in the audited range:
-    /// an author entry covers a line at its own effort, or at any effort
-    /// when it names none. An assessment that omits one is recorded with
-    /// binding `authors-uncovered`, names the omitted `model[#effort]`
-    /// coordinates, and leaves the debt open. When the range's `Implemented-by` lines cannot be established
-    /// (the production record kept none and the range does not read) the
-    /// binding is `authors-unread` and the debt stays open too.
     ///
     /// Unless the dated tie-break election in `arc guide debt-review` applies,
     /// an approving audit recorded under the model of the ledger's implementer
@@ -3917,9 +3803,7 @@ enum Cmd {
     /// discharges a debt only when that extent covers the debt's, and is otherwise listed
     /// beside the obligation as partial coverage, as is an audit naming no
     /// extent against a debt that names one (`arc guide debt-obligations`).
-    /// Under assessed ladder policy, a clearing agent discharges debt without
-    /// an assessment. A person auditing ineligible-review still needs an
-    /// eligible bound assessment. Audits of a ladder-changing range use its
+    /// Audits of a ladder-changing range use its
     /// pre-integration registry; other audits use the destination head. Read-time
     /// debt projection keeps the stricter checkout or target clearance policy.
     /// `arc guide debt-clearance` defines the complete rule and cutoff.
@@ -3946,30 +3830,6 @@ enum Cmd {
         /// `anchor`: an audited revision has no patchset diff to anchor to
         #[arg(long = "findings-json")]
         findings_json: Option<String>,
-        /// The routing version that selected this auditor. Recorded as a
-        /// coordinate and nothing else. Omitted, the audit is unrouted
-        #[arg(long = "route-version", value_name = "VERSION")]
-        route_version: Option<String>,
-        /// Routing's assessment of this auditor: an `agent-routing assess
-        /// --json` file (schema `agent-routing-assessment/1` or `/2`). arc
-        /// keeps its independence, qualifiers and route version, a `/2`
-        /// file's `findings` and `clears` beside them, never its tiers, and
-        /// whether its reviewer `identities` (every model string routing
-        /// accepts for the reviewer) and `effort` match the auditor's model:
-        /// the one the auditor's session store observed wherever it has one,
-        /// else the one this audit records. A declared model the store
-        /// contradicts is recorded with the observed one beside it and binds
-        /// nothing. Only the outcome is kept: `bound`, `model-mismatch`,
-        /// `effort-mismatch`, `model-unrecorded` (a person, for example) or
-        /// `identities-unstated`. A debt of kind `ineligible-review` is
-        /// discharged only by an audit whose assessment says `eligible` and
-        /// is `bound`; otherwise the audit is recorded and listed beside the
-        /// obligation, which stays open. The auditor must also be independent
-        /// of the ledger's authorship, as for any audit. An `ineligible`
-        /// assessment leaves a debt of every kind owed; other kinds need no
-        /// assessment
-        #[arg(long = "assessment", value_name = "FILE")]
-        assessment: Option<PathBuf>,
         /// What the auditor read: the whole subject, which is what the change
         /// shipped (its patchset, or for a member landed by replay the range
         /// the landing replayed it as), in the domain `--extent-domain` names. With
@@ -4009,8 +3869,8 @@ enum Cmd {
         /// items, or both kinds, is refused. Exits 1 when any item was
         /// refused; the others still record
         #[arg(long, value_name = "FILE", conflicts_with_all = [
-            "change", "verdict", "body", "body_file", "findings_json", "route_version",
-            "assessment", "extent", "extent_paths", "extent_exclude", "extent_domain",
+            "change", "verdict", "body", "body_file", "findings_json",
+            "extent", "extent_paths", "extent_exclude", "extent_domain",
         ])]
         receipt: Option<PathBuf>,
         /// With --receipt, emit `arc-receipt-result/1`
@@ -8000,8 +7860,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             importance,
             min_importance,
             provisional,
-            assurance,
-            stale,
             json,
         } => {
             if let Some(commit) = commit {
@@ -8021,8 +7879,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                         debt_importance: importance,
                         debt_min_importance: min_importance,
                         provisional,
-                        assurance,
-                        stale,
                         json,
                     },
                 )?;
@@ -8927,8 +8783,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             forge_source,
             findings_json,
             provisional,
-            route_version,
-            assessment,
             receipt,
         } => {
             if let Some(receipt) = receipt {
@@ -8962,9 +8816,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                         contributors: attribution.contributors,
                         solo: attribution.solo,
                         provisional,
-                        route_version,
-                        assessment,
-                        assessed: None,
                         findings: Vec::new(),
                     },
                 )?;
@@ -9376,9 +9227,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             debt_importance,
             debt_kind,
             read,
-            assessment,
             qualifiers,
-            route_version,
             no_trailers,
         } => {
             // A list names its own members; `--change` names one, and mixing
@@ -9430,12 +9279,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     debt: debt.map(|reason| commands::DebtDeclaration {
                         reason,
                         kind: debt_kind,
-                        read: commands::IneligibleInputs {
-                            read,
-                            assessment,
-                            qualifiers,
-                            route_version,
-                        },
+                        read: commands::IneligibleInputs { read, qualifiers },
                         importance: debt_importance,
                     }),
                     no_trailers,
@@ -9453,20 +9297,13 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             note,
             kind,
             read,
-            assessment,
             qualifiers,
-            route_version,
             extent,
             extent_paths,
             extent_exclude,
             extent_domain,
         } => {
-            let inputs = commands::IneligibleInputs {
-                read,
-                assessment,
-                qualifiers,
-                route_version,
-            };
+            let inputs = commands::IneligibleInputs { read, qualifiers };
             let extent = crate::extent::ExtentInput::from_flags(
                 extent.is_some(),
                 extent_paths,
@@ -9492,8 +9329,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             body,
             body_file,
             findings_json,
-            route_version,
-            assessment,
             extent,
             extent_paths,
             extent_exclude,
@@ -9525,9 +9360,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     verdict,
                     body,
                     findings_json,
-                    route_version,
-                    assessment,
-                    assessed: None,
                     findings: Vec::new(),
                     extent: crate::extent::ExtentInput::from_flags(
                         extent.is_some(),

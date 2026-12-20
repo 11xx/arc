@@ -75,8 +75,6 @@ fn declared_ineligible(repo: &Repo, slug: &str) -> String {
             "ineligible-review",
             "--qualifier",
             "same-family",
-            "--route-version",
-            "2026.10.12",
         ])
         .assert()
         .success();
@@ -86,47 +84,6 @@ fn declared_ineligible(repo: &Repo, slug: &str) -> String {
 fn integrate(repo: &Repo, slug: &str) {
     repo.arc(&repo.root)
         .args(["integrate", slug])
-        .assert()
-        .success();
-}
-
-fn eligible_assessment(repo: &Repo, name: &str) -> PathBuf {
-    let path = repo.home.join(name);
-    fs::write(
-        &path,
-        serde_json::json!({
-            "schema": "agent-routing-assessment/1",
-            "independence": "eligible",
-            "qualifiers": [],
-            "route_version": "2026.10.12",
-            "reviewer": {
-                "model": SAME_FAMILY_REVIEWER,
-                "review_tier": 2,
-                "identities": ["fixture-other"],
-                "effort": "high",
-            },
-            "authors": [{"model": "fixture-opus#high", "author_floor": 3}],
-        })
-        .to_string(),
-    )
-    .unwrap();
-    path
-}
-
-fn audit_with_eligible_assessment(repo: &Repo, slug: &str) {
-    let file = eligible_assessment(repo, &format!("{slug}-assessment.json"));
-    repo.arc(&repo.root)
-        .env("ARC_ACTOR", "Auditor")
-        .args([
-            "--model",
-            "fixture-other#high",
-            "audit",
-            slug,
-            "--verdict",
-            "approved",
-            "--assessment",
-            file.to_str().unwrap(),
-        ])
         .assert()
         .success();
 }
@@ -455,19 +412,8 @@ fn an_integrated_ineligible_review_debt_is_owed_until_an_eligible_audit() {
     integrate(&repo, "owed-ineligible");
     assert_standing(&repo, "owed-ineligible", &id, Standing::Owed);
 
-    // An audit with no assessment is recorded beside the debt and does not
-    // clear this kind.
     audit_independently(&repo, "owed-ineligible");
-    assert_standing(&repo, "owed-ineligible", &id, Standing::Owed);
-}
-
-#[test]
-fn an_eligible_audit_discharges_an_integrated_debt_with_its_discharger() {
-    let repo = repo_forbidding_self_approval();
-    let id = declared_ineligible(&repo, "cleared-ineligible");
-    integrate(&repo, "cleared-ineligible");
-    audit_with_eligible_assessment(&repo, "cleared-ineligible");
-    assert_standing(&repo, "cleared-ineligible", &id, Standing::Discharged);
+    assert_standing(&repo, "owed-ineligible", &id, Standing::Discharged);
 }
 
 #[test]
@@ -521,9 +467,7 @@ fn chain_reports_the_standing_beside_the_outstanding_flag() {
     assert!(text.contains("audit: owed, not yet discharged"), "{text}");
 }
 
-/// Approve `slug` as `reviewer` at `fixture-other#high`, under an eligible
-/// assessment of that reviewer when `assessed`.
-fn review_at_other(repo: &Repo, slug: &str, reviewer: &str, assessed: bool) {
+fn review_at_other(repo: &Repo, slug: &str, reviewer: &str) {
     let mut command = repo.arc(&repo.root);
     command.env("ARC_ACTOR", reviewer).args([
         "--model",
@@ -533,24 +477,14 @@ fn review_at_other(repo: &Repo, slug: &str, reviewer: &str, assessed: bool) {
         "--verdict",
         "approved",
     ]);
-    if assessed {
-        let file = eligible_assessment(repo, &format!("{slug}-{reviewer}.json"));
-        command.arg("--assessment").arg(file);
-    }
     command.assert().success();
 }
 
-/// Claim: an `ineligible-review` debt is discharged by a verdict on the
-/// shipped patchset, recorded after the declaration, that carries its own
-/// eligible, bound assessment, as an audit with one would; a verdict without
-/// one leaves the debt owed. Rejects a reader that only lets an audit
-/// discharge this kind, and one that lets any independent verdict do it.
 #[test]
-fn an_assessed_verdict_since_the_declaration_discharges_ineligible_review() {
+fn an_independent_verdict_since_the_declaration_discharges_ineligible_review() {
     let repo = repo_forbidding_self_approval();
     let id = declared_ineligible(&repo, "verdict-cleared");
-    review_at_other(&repo, "verdict-cleared", "Plain", false);
-    review_at_other(&repo, "verdict-cleared", "Auditor", true);
+    review_at_other(&repo, "verdict-cleared", "Auditor");
     integrate(&repo, "verdict-cleared");
     assert_standing(&repo, "verdict-cleared", &id, Standing::Discharged);
     let status = json_stdout(
@@ -561,9 +495,4 @@ fn an_assessed_verdict_since_the_declaration_discharges_ineligible_review() {
         status["debt"]["discharged_by"]["reviewer"], "Auditor",
         "{status}"
     );
-
-    let id = declared_ineligible(&repo, "verdict-unassessed");
-    review_at_other(&repo, "verdict-unassessed", "Plain", false);
-    integrate(&repo, "verdict-unassessed");
-    assert_standing(&repo, "verdict-unassessed", &id, Standing::Owed);
 }

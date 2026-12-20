@@ -10,25 +10,19 @@ use crate::operation_println as println;
 use crate::state::{ChangeState, Debt, Patchset};
 
 /// What an `ineligible-review` debt is declared with: which read it names,
-/// and why routing did not count it, as the caller supplied them.
+/// and why the caller considers it insufficient.
 #[derive(Debug, Default, Clone)]
 pub struct IneligibleInputs {
     /// The verdict or audit event of the read. Omitted, the latest verdict
     /// on the bound patchset, else its latest audit.
     pub read: Option<String>,
-    /// An `agent-routing assess --json` file.
-    pub assessment: Option<PathBuf>,
     /// Qualifiers named by hand, which makes the record declared.
     pub qualifiers: Vec<ReviewQualifier>,
-    pub route_version: Option<String>,
 }
 
 impl IneligibleInputs {
     fn is_empty(&self) -> bool {
-        self.read.is_none()
-            && self.assessment.is_none()
-            && self.qualifiers.is_empty()
-            && self.route_version.is_none()
+        self.read.is_none() && self.qualifiers.is_empty()
     }
 
     /// The record these inputs declare, or `None` for any kind that takes no
@@ -39,44 +33,23 @@ impl IneligibleInputs {
         st: &ChangeState,
         subject: Option<&Patchset>,
         kind: Option<DebtMissing>,
-        judge: &ReadJudge<'_>,
+        clearance: crate::policy::ReviewClearance,
+        production: Option<&crate::model::DebtProduction>,
+        extent: Option<&crate::extent::Extent>,
     ) -> Result<Option<IneligibleRead>> {
         if kind != Some(DebtMissing::IneligibleReview) {
             if !self.is_empty() {
                 bail!(
-                    "--read, --assessment, --qualifier and --route-version describe an \
+                    "--read and --qualifier describe an \
                      ineligible read: they go with --kind ineligible-review"
                 );
             }
             return Ok(None);
         }
-        let assessed = self
-            .assessment
-            .as_deref()
-            .map(crate::assessment::read)
-            .transpose()?;
-        let (qualifiers, route_version, assessment) = match &assessed {
-            Some(assessed) => (
-                assessed.qualifiers.clone(),
-                assessed.route_version.clone(),
-                AssessmentBasis::Assessed,
-            ),
-            None if self.qualifiers.is_empty() => bail!(
-                "--kind ineligible-review needs why the read does not count: \
-                 --assessment <agent-routing assess --json file>, or --qualifier <{}> \
-                 (repeatable)",
-                ReviewQualifier::NAMES.replace(", ", "|")
-            ),
-            None => (
-                ReviewQualifier::normalized(self.qualifiers.iter().copied()),
-                None,
-                AssessmentBasis::Declared,
-            ),
-        };
-        if let Some(version) = &self.route_version {
-            crate::model::validate_route_version(version)?;
+        if self.qualifiers.is_empty() {
+            bail!("--kind ineligible-review needs why the read does not count: --qualifier <{}> (repeatable)", ReviewQualifier::NAMES.replace(", ", "|"));
         }
-        let route_version = self.route_version.clone().or(route_version);
+        let qualifiers = ReviewQualifier::normalized(self.qualifiers.iter().copied());
         let verdicts = || {
             st.verdicts
                 .iter()
@@ -120,14 +93,12 @@ impl IneligibleInputs {
                     )
                 })?,
         };
-        if let (Some(assessed), Some(subject)) = (assessed, subject) {
-            if judge.would_clear(st, &read, assessed, subject) {
+        if let Some(subject) = subject {
+            if clearance.is_assessed()
+                && st.read_would_clear(&read, subject, production, extent, clearance)
+            {
                 bail!(
-                    "under this assessment read {read} clears the review an ineligible-review \
-                     debt would owe ({}), so there is no ineligible read to record; declare \
-                     the debt without --kind, --read, --assessment, --qualifier and \
-                     --route-version to record the kind the ledger derives",
-                    judge.clearance_name()
+                    "read {read} clears the review an ineligible-review debt would owe, so there is no ineligible read to record; declare the debt without --kind, --read and --qualifier to record the kind the ledger derives",
                 );
             }
         }
@@ -135,69 +106,13 @@ impl IneligibleInputs {
             read,
             qualifiers,
             findings: None,
-            route_version,
-            assessment,
         }))
-    }
-}
-
-/// What judges whether a named read would clear a declared debt: the
-/// destination's review clearance policy, the production the declaration
-/// records, and the `Implemented-by` values of the range it covers.
-pub(super) struct ReadJudge<'a> {
-    clearance: crate::policy::ReviewClearance,
-    production: Option<&'a crate::model::DebtProduction>,
-    implementers: Option<&'a [String]>,
-    extent: Option<&'a crate::extent::Extent>,
-}
-
-impl ReadJudge<'_> {
-    /// Whether `read`, under `assessed` bound to its own observed or
-    /// recorded model and to the range's authors, discharges an
-    /// `ineligible-review` debt on `subject`. An undetermined judgment
-    /// answers `false`, which records the debt.
-    fn would_clear(
-        &self,
-        st: &ChangeState,
-        read: &str,
-        assessed: crate::assessment::Assessment,
-        subject: &Patchset,
-    ) -> bool {
-        let model = st
-            .verdicts
-            .iter()
-            .find(|verdict| verdict.event_id == read)
-            .map(|verdict| verdict.observed_model.clone().or(verdict.model.clone()))
-            .or_else(|| {
-                st.audit_verdicts
-                    .iter()
-                    .find(|audit| audit.event_id == read)
-                    .map(|audit| audit.observed_model.clone().or(audit.model.clone()))
-            })
-            .flatten();
-        let bound = bind_assessment_to(model.as_deref(), assessed, self.implementers);
-        st.read_would_clear(
-            read,
-            &bound,
-            subject,
-            self.production,
-            self.extent,
-            self.clearance,
-        )
-    }
-
-    fn clearance_name(&self) -> &'static str {
-        if self.clearance.is_assessed() {
-            "review_clearance = \"assessed\""
-        } else {
-            "independence decides without review_clearance"
-        }
     }
 }
 
 /// The `Implemented-by` values of the commits a patchset ships, or `None`
 /// when the range cannot be read, which is said once and never a refusal.
-pub(super) fn range_implementers(ctx: &Ctx, patchset: &Patchset) -> Option<Vec<String>> {
+fn range_implementers(ctx: &Ctx, patchset: &Patchset) -> Option<Vec<String>> {
     match crate::trailers::range_implementers(&ctx.cwd, &patchset.base, &patchset.head) {
         Ok(values) => Some(values),
         Err(error) => {
@@ -230,46 +145,6 @@ fn shipped_implementers(ctx: &Ctx, st: &ChangeState, patchset: &Patchset) -> Opt
     }
 }
 
-/// The `Implemented-by` values of the work an audit judges: the list the
-/// debt's production record kept, else the shipped commits'.
-fn audited_implementers(ctx: &Ctx, st: &ChangeState) -> Option<Vec<String>> {
-    let recorded = st
-        .debt
-        .as_ref()
-        .and_then(|debt| debt.production.as_ref())
-        .and_then(|production| production.trailer_implementers.clone());
-    recorded.or_else(|| {
-        st.debt_subject_patchset()
-            .or_else(|| st.latest_patchset())
-            .and_then(|patchset| shipped_implementers(ctx, st, patchset))
-    })
-}
-
-/// The assessment at `path`, kept as the read the invoking context records
-/// will keep it; see [`bind_assessment`].
-fn read_assessment(
-    ctx: &Ctx,
-    path: &Path,
-    implementers: Option<&[String]>,
-) -> Result<AuditAssessment> {
-    Ok(bind_assessment(
-        ctx,
-        crate::assessment::read(path)?,
-        implementers,
-    ))
-}
-
-/// `assessed` as a read keeps it: bound to the reader's model (see
-/// [`binding_model`]), and to every author coordinate of `implementers`, the
-/// range's `Implemented-by` values, or `None` when they could not be read.
-pub(super) fn bind_assessment(
-    ctx: &Ctx,
-    assessed: crate::assessment::Assessment,
-    implementers: Option<&[String]>,
-) -> AuditAssessment {
-    bind_assessment_to(binding_model(ctx).as_deref(), assessed, implementers)
-}
-
 /// The model a read binds to: the one the reader's session store observed
 /// wherever the store has one, else the declared model. A declared model the
 /// store contradicts is recorded beside the observed one and binds nothing.
@@ -281,52 +156,14 @@ pub(super) fn binding_model(ctx: &Ctx) -> Option<String> {
     }
 }
 
-/// Say that the reader's session store contradicts the declared model, which
-/// the read records and its assessment does not bind.
+/// Report both models when the session store contradicts the declaration.
 pub(super) fn warn_model_disagreement(ctx: &Ctx, declaration: &str) {
     if let Some(disagreement) = ctx.resolve_model().provenance.model_disagreement {
         eprintln!(
             "warning: the reader's session store records model {}, {declaration} declares {}; \
-             the read records the disagreement, and an assessment binds the observed model",
+             the read records the disagreement",
             disagreement.observed, disagreement.declared
         );
-    }
-}
-
-/// `assessed` bound to the reader's `model` and to every author coordinate
-/// of `implementers`; see [`bind_assessment`].
-fn bind_assessment_to(
-    model: Option<&str>,
-    assessed: crate::assessment::Assessment,
-    implementers: Option<&[String]>,
-) -> AuditAssessment {
-    let mut binding = assessed.bind(model);
-    let mut uncovered_authors = Vec::new();
-    if binding == AuditorBinding::Bound {
-        // A list nobody could read is not an empty list: with no authors
-        // established, nothing was covered.
-        match implementers {
-            None => binding = AuditorBinding::AuthorsUnread,
-            Some(values) => {
-                uncovered_authors = assessed.uncovered(
-                    values
-                        .iter()
-                        .filter_map(|value| crate::trailers::coordinate_model_effort(value)),
-                );
-                if !uncovered_authors.is_empty() {
-                    binding = AuditorBinding::AuthorsUncovered;
-                }
-            }
-        }
-    }
-    AuditAssessment {
-        independence: assessed.independence,
-        findings: assessed.findings,
-        clears: assessed.clears,
-        binding: Some(binding),
-        qualifiers: assessed.qualifiers,
-        route_version: assessed.route_version,
-        uncovered_authors,
     }
 }
 
@@ -654,7 +491,7 @@ fn plan_debt_of(
     // change recorded. Both are read only where a judgment needs them.
     let destination;
     let (clearance, judged) =
-        if (kind.is_none() && subject.is_some()) || inputs.assessment.is_some() {
+        if subject.is_some() && matches!(kind, None | Some(DebtMissing::IneligibleReview)) {
             let declarations = ctx.declarations(st)?;
             let mut state = st.clone();
             state.set_review_context(declarations.review_context);
@@ -667,14 +504,9 @@ fn plan_debt_of(
         judged,
         subject,
         kind,
-        &ReadJudge {
-            clearance,
-            production: production.as_ref(),
-            implementers: production
-                .as_ref()
-                .and_then(|production| production.trailer_implementers.as_deref()),
-            extent: extent.as_ref(),
-        },
+        clearance,
+        production.as_ref(),
+        extent.as_ref(),
     )?;
     // Under the clearance policy an approval that only finds is the read the
     // obligation names, so the review it did not supply is owed as
@@ -883,15 +715,6 @@ pub struct AuditArgs {
     pub verdict: Verdict,
     pub body: Option<String>,
     pub findings_json: Option<String>,
-    /// The routing version that selected the auditor, as the caller declared
-    /// it. `None` records an unrouted audit.
-    pub route_version: Option<String>,
-    /// An `agent-routing assess --json` file for the auditor. An
-    /// `ineligible-review` debt is discharged only by an audit whose
-    /// assessment is eligible.
-    pub assessment: Option<PathBuf>,
-    /// An assessment already read, bound as `assessment` would be.
-    pub assessed: Option<crate::assessment::Assessment>,
     /// Findings already read, recorded when `findings_json` names none.
     pub findings: Vec<InlineFinding>,
     /// What the auditor read, resolved against the shipped patchset before
@@ -982,7 +805,6 @@ pub(super) fn record_audit(
             })
         }
     };
-    let implementers = audited_implementers(ctx, &st);
     let recorded_at = chrono::Utc::now();
     let tiebreak_lookup = st
         .debt_subject_patchset()
@@ -1009,17 +831,6 @@ pub(super) fn record_audit(
         bail!("cannot approve while recording blocking findings in the same audit");
     }
     let finding_ids: Vec<String> = inline.iter().map(|f| f.finding_id.clone()).collect();
-    let assessment = match (args.assessment.as_deref(), args.assessed) {
-        (Some(path), _) => Some(read_assessment(ctx, path, implementers.as_deref())?),
-        (None, Some(assessed)) => Some(bind_assessment(ctx, assessed, implementers.as_deref())),
-        (None, None) => None,
-    };
-    let binding = assessment.as_ref().and_then(|assessed| assessed.binding);
-    let uncovered_authors = assessment
-        .as_ref()
-        .map(|assessed| assessed.uncovered_authors.clone())
-        .unwrap_or_default();
-
     let shipped = st.debt_subject_patchset();
     let production = st.debt.as_ref().and_then(|debt| debt.production.as_ref());
     // A production summary is not the only ledger authorship a debt can have:
@@ -1073,8 +884,6 @@ pub(super) fn record_audit(
         verdict: args.verdict,
         body: args.body,
         findings: inline,
-        route_version: args.route_version,
-        assessment,
         held_roles,
         dispositions: admitted
             .as_ref()
@@ -1094,9 +903,6 @@ pub(super) fn record_audit(
     println!("event: {}", event.event_id);
     if let Some(error) = tiebreak_error {
         eprintln!("warning: audit {} is recorded; tie-break election unavailable, so no exception applies: {error}", event.event_id);
-    }
-    if let Some(note) = binding.and_then(|binding| binding.failure_note(&uncovered_authors)) {
-        println!("assessment {note}");
     }
     // Report independence separately from permission to record the read.
     let named_auditor = st
@@ -1167,25 +973,10 @@ pub(super) fn record_audit(
             .as_ref()
             .and_then(|debt| debt.discharged_by_event_id.as_deref());
         if after.debt_outstanding() {
-            let owed = match after.debt.as_ref().and_then(|debt| debt.missing) {
-                _ if after
-                    .review_context
-                    .as_ref()
-                    .is_some_and(|context| context.registry(true).assessed() == Some(true)) =>
-                {
-                    "a clearing read under the applicable review ladder"
-                }
-                _ if after.has_assessed_clearance() => {
-                    "a clearing read: an audit by a person, or by an agent with --assessment \
-                     <file> from `agent-routing assess --purpose clearance --json` that says \
-                     it clears and describes the model and effort it recorded"
-                }
-                Some(DebtMissing::IneligibleReview) => {
-                    "an eligible read: an audit that approves or requests changes with \
-                     --assessment <file> saying the auditor is eligible and describing the \
-                     model it recorded"
-                }
-                _ => "an independent review",
+            let owed = if after.has_assessed_clearance() {
+                "a clearing read under the applicable review policy"
+            } else {
+                "an independent review"
             };
             match after.audit_discharge_bar(&event.event_id) {
                 Some(bar) => println!(

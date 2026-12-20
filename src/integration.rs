@@ -404,16 +404,7 @@ impl PlannedDebt {
             _ => format!("would declare debt{subject} ({kind}): {}", self.reason),
         }];
         if let Some(read) = &self.ineligible {
-            let mut line = format!(
-                "  names read {}: {}; {}",
-                read.read,
-                read.reasons(),
-                read.assessment.as_str()
-            );
-            if let Some(version) = &read.route_version {
-                line.push_str(&format!("; route {version}"));
-            }
-            lines.push(line);
+            lines.push(format!("  names read {}: {}", read.read, read.reasons()));
         }
         if let Some(rank) = self.importance {
             lines.push(format!("  would rank {}", rank.as_str()));

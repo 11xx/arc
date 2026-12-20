@@ -1,7 +1,6 @@
 use super::common::*;
 use super::ineligible_review::{
-    assessment, assessment_for, debt_of, read_by, read_change, repo_forbidding_self_approval,
-    snapshotted,
+    debt_of, read_by, read_change, repo_forbidding_self_approval, snapshotted,
 };
 
 const REASON: &str = "review owed";
@@ -86,7 +85,7 @@ fn a_dry_run_derives_the_kind_the_real_run_would_record() {
 }
 
 #[test]
-fn a_dry_run_shows_the_named_read_qualifiers_and_assessment_source() {
+fn a_dry_run_shows_the_named_read_and_qualifiers() {
     let repo = repo_forbidding_self_approval();
     let read = read_change(&repo, "ineligible");
     let before = ledger_events(&repo);
@@ -97,8 +96,6 @@ fn a_dry_run_shows_the_named_read_qualifiers_and_assessment_source() {
         "same-family",
         "--qualifier",
         "below-floor",
-        "--route-version",
-        "2026.10.12",
     ];
     let out = text(&integrate(&repo, "ineligible", true, &args).stdout);
     assert!(
@@ -107,7 +104,6 @@ fn a_dry_run_shows_the_named_read_qualifiers_and_assessment_source() {
     );
     assert!(out.contains(&read), "{out}");
     assert!(out.contains("same-family, below-floor"), "{out}");
-    assert!(out.contains("declared"), "{out}");
 
     let mut json_args = vec![
         "integrate",
@@ -132,24 +128,6 @@ fn a_dry_run_shows_the_named_read_qualifiers_and_assessment_source() {
         serde_json::json!(["same-family", "below-floor"]),
         "{plan}"
     );
-    assert_eq!(record["assessment"], "declared", "{plan}");
-    assert_eq!(record["route_version"], "2026.10.12", "{plan}");
-    assert_eq!(ledger_events(&repo), before);
-
-    let file = assessment(&repo, "assess.json", "ineligible", &["same-model"]);
-    let assessed = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
-        "ineligible",
-        "--debt",
-        REASON,
-        "--kind",
-        "ineligible-review",
-        "--assessment",
-        file.to_str().unwrap(),
-        "--dry-run",
-        "--json",
-    ]));
-    assert_eq!(assessed["debt"]["ineligible"]["assessment"], "assessed");
     assert_eq!(ledger_events(&repo), before);
 }
 
@@ -175,26 +153,11 @@ fn read_by_approved(repo: &Repo, slug: &str) {
 fn a_dry_run_reports_the_refusal_the_real_run_gives_and_writes_nothing() {
     let repo = repo_forbidding_self_approval();
     snapshotted(&repo, "unread");
-    read_change(&repo, "eligible");
     read_change(&repo, "shape");
-    // Bound to the read's model, so the read clears and nothing is owed.
-    let eligible = assessment_for(
-        &repo,
-        "eligible.json",
-        "eligible",
-        &[],
-        Some(&["fixture-opus"]),
-        Some("medium"),
-    );
-    let eligible = eligible.to_str().unwrap();
     let cases: Vec<(&str, Vec<&str>)> = vec![
         (
             "unread",
             vec!["--kind", "ineligible-review", "--qualifier", "same-model"],
-        ),
-        (
-            "eligible",
-            vec!["--kind", "ineligible-review", "--assessment", eligible],
         ),
         ("shape", vec!["--kind", "ineligible-review"]),
         (

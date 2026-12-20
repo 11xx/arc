@@ -1,10 +1,6 @@
 //! Capability judgments under the target-owned dated ladder.
 
-use crate::{
-    model::{AuditAssessment, ReaderModel},
-    review_authors::Authors,
-    review_ladder::Ladder,
-};
+use crate::{model::ReaderModel, review_authors::Authors, review_ladder::Ladder};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -44,12 +40,6 @@ pub fn record_basis(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Disagreement {
-    pub assessment_clears: bool,
-    pub ladder_clears: Option<bool>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Judgment {
     pub kind: &'static str,
     pub findings_eligible: Option<bool>,
@@ -63,8 +53,6 @@ pub struct Judgment {
     pub details: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conservative_bounds: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub assessment_disagreement: Option<Disagreement>,
 }
 
 pub struct Facts<'a> {
@@ -76,7 +64,6 @@ pub struct Facts<'a> {
     pub models: &'a [ReaderModel],
     pub at: DateTime<Utc>,
     pub basis: Option<&'a Basis>,
-    pub assessment: Option<&'a AuditAssessment>,
 }
 
 pub fn coordinates(recorded: Option<&str>, observed: Option<&str>) -> Vec<ReaderModel> {
@@ -116,19 +103,8 @@ pub fn judge(facts: Facts<'_>) -> Judgment {
         reason: Some("not-established"),
         details: Vec::new(),
         conservative_bounds: Vec::new(),
-        assessment_disagreement: None,
     };
     evaluate(&facts, &mut judgment);
-    if let Some(answer) = facts.assessment.and_then(|assessment| assessment.clears) {
-        if judgment.clears.is_some_and(|clears| clears != answer)
-            || (answer && judgment.clears.is_none())
-        {
-            judgment.assessment_disagreement = Some(Disagreement {
-                assessment_clears: answer,
-                ladder_clears: judgment.clears,
-            });
-        }
-    }
     judgment
 }
 
@@ -426,7 +402,7 @@ fn effort_order(effort: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{AuditorBinding, DebtIdentity, Independence, ReviewQualifier};
+    use crate::model::DebtIdentity;
     use serde_json::{json, Value};
 
     fn table() -> Value {
@@ -467,12 +443,7 @@ mod tests {
     fn at(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
-    fn read(
-        table: &Ladder,
-        authors: &Authors,
-        model: Option<&str>,
-        assessment: Option<&AuditAssessment>,
-    ) -> Judgment {
+    fn read(table: &Ladder, authors: &Authors, model: Option<&str>) -> Judgment {
         judge(Facts {
             tiebreak: false,
             ladder: Some(table),
@@ -482,53 +453,25 @@ mod tests {
             models: &ReaderModel::judged(model, None),
             basis: None,
             at: at("2026-10-10T00:00:00Z"),
-            assessment,
         })
     }
-    fn assessment(clears: bool) -> AuditAssessment {
-        AuditAssessment {
-            independence: Independence::Eligible,
-            findings: Some(Independence::Eligible),
-            clears: Some(clears),
-            binding: Some(AuditorBinding::Bound),
-            qualifiers: if clears {
-                vec![]
-            } else {
-                vec![ReviewQualifier::BelowFloor]
-            },
-            route_version: None,
-            uncovered_authors: vec![],
-        }
-    }
-
-    /// Cross-family capability needs no routing seat or assessment.
     #[test]
-    fn a_known_cross_family_reader_clears_without_an_assessment() {
-        let j = read(
-            &ladder(),
-            &authors("writer#xhigh"),
-            Some("reader#high"),
-            None,
-        );
+    fn a_known_cross_family_reader_clears() {
+        let j = read(&ladder(), &authors("writer#xhigh"), Some("reader#high"));
         assert_eq!((j.findings_eligible, j.clears), (Some(true), Some(true)));
         assert_eq!(j.basis_version.as_deref(), Some("v1"));
     }
     /// A sufficiently strong reader in the author's lab finds but cannot clear.
     #[test]
     fn same_family_is_findings_eligible_but_not_clearing() {
-        let j = read(&ladder(), &authors("writer#xhigh"), Some("peer#high"), None);
+        let j = read(&ladder(), &authors("writer#xhigh"), Some("peer#high"));
         assert_eq!((j.findings_eligible, j.clears), (Some(true), Some(false)));
         assert_eq!(j.reason, Some("same-family"));
     }
     /// Every author floor must be met; a known weak coordinate is not missing evidence.
     #[test]
     fn a_known_rank_below_floor_is_ineligible() {
-        let j = read(
-            &ladder(),
-            &authors("writer#xhigh"),
-            Some("bounded#high"),
-            None,
-        );
+        let j = read(&ladder(), &authors("writer#xhigh"), Some("bounded#high"));
         assert_eq!((j.findings_eligible, j.clears), (Some(false), Some(false)));
         assert_eq!(j.reason, Some("below-floor"));
     }
@@ -539,19 +482,13 @@ mod tests {
             &ladder(),
             &authors("writer-alias#xhigh"),
             Some("writer#medium"),
-            None,
         );
         assert_eq!(j.findings_eligible, Some(false));
         assert_eq!(j.reason, Some("same-model-lower-effort"));
     }
     #[test]
     fn an_effort_outside_the_row_is_an_unknown_reviewer_coordinate() {
-        let j = read(
-            &ladder(),
-            &authors("writer#xhigh"),
-            Some("reader#max"),
-            None,
-        );
+        let j = read(&ladder(), &authors("writer#xhigh"), Some("reader#max"));
         assert_eq!(j.kind, "not-established");
         assert!(j
             .details
@@ -560,7 +497,7 @@ mod tests {
     }
     #[test]
     fn an_effort_outside_the_author_row_is_not_established() {
-        let j = read(&ladder(), &authors("writer#max"), Some("reader#high"), None);
+        let j = read(&ladder(), &authors("writer#max"), Some("reader#high"));
         assert!(j
             .details
             .iter()
@@ -568,7 +505,7 @@ mod tests {
     }
     #[test]
     fn an_unrecorded_reviewer_names_its_missing_model() {
-        let j = read(&ladder(), &authors("writer#xhigh"), None, None);
+        let j = read(&ladder(), &authors("writer#xhigh"), None);
         assert!(j.details.iter().any(|d| d.contains("reviewer model")));
     }
     #[test]
@@ -576,7 +513,7 @@ mod tests {
         let mut a = authors("writer#xhigh");
         a.status = "not-established";
         a.missing = vec!["author model not established for Author".into()];
-        let j = read(&ladder(), &a, Some("reader#high"), None);
+        let j = read(&ladder(), &a, Some("reader#high"));
         assert!(j.details.iter().any(|d| d.contains("author model")));
     }
     #[test]
@@ -588,12 +525,12 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let j = read(&table, &authors("writer#xhigh"), Some("reader#high"), None);
+        let j = read(&table, &authors("writer#xhigh"), Some("reader#high"));
         assert!(j.details.iter().any(|d| d.contains("ladder-gap")));
     }
     #[test]
     fn an_effortless_reviewer_uses_its_minimum_rank() {
-        let j = read(&ladder(), &authors("writer#xhigh"), Some("reader"), None);
+        let j = read(&ladder(), &authors("writer#xhigh"), Some("reader"));
         assert_eq!(j.reason, Some("below-floor"));
         assert!(j
             .conservative_bounds
@@ -602,7 +539,7 @@ mod tests {
     }
     #[test]
     fn an_effortless_author_uses_its_maximum_floor() {
-        let j = read(&ladder(), &authors("writer"), Some("bounded#high"), None);
+        let j = read(&ladder(), &authors("writer"), Some("bounded#high"));
         assert_eq!(j.reason, Some("below-floor"));
         assert!(j
             .conservative_bounds
@@ -631,24 +568,12 @@ mod tests {
                 models: &models,
                 basis: None,
                 at: at(time),
-                assessment: None,
             })
         };
         assert_eq!(run("2026-10-31T23:59:59.999999999Z").clears, Some(true));
         let j = run("2026-11-01T00:00:00Z");
         assert_eq!(j.basis_version.as_deref(), Some("v2"));
         assert_eq!(j.clears, Some(false));
-    }
-    #[test]
-    fn the_ladder_reports_both_assessment_disagreement_directions() {
-        let table = ladder();
-        let a = authors("writer#xhigh");
-        let yes = read(&table, &a, Some("reader#high"), Some(&assessment(false)));
-        assert_eq!(yes.clears, Some(true));
-        assert!(!yes.assessment_disagreement.unwrap().assessment_clears);
-        let no = read(&table, &a, Some("peer#high"), Some(&assessment(true)));
-        assert_eq!(no.clears, Some(false));
-        assert!(no.assessment_disagreement.unwrap().assessment_clears);
     }
     #[test]
     fn matching_an_author_identity_never_clears_even_across_models() {
@@ -664,7 +589,6 @@ mod tests {
             models: &models,
             basis: None,
             at: at("2026-10-10T00:00:00Z"),
-            assessment: None,
         });
         assert_eq!(j.reason, Some("self-review"));
         assert_eq!(j.clears, Some(false));
@@ -683,7 +607,6 @@ mod tests {
             models: &models,
             basis: None,
             at: at("2026-10-10T00:00:00Z"),
-            assessment: None,
         });
         assert_eq!(j.reason, Some("below-floor"));
         assert_eq!(j.clears, Some(false));

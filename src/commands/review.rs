@@ -1797,14 +1797,6 @@ pub struct ReviewArgs {
     /// Attribution of the patchset `snapshot_first` records.
     pub contributors: Option<Vec<String>>,
     pub solo: bool,
-    /// The routing version that selected the reviewer, as the caller declared
-    /// it. `None` records an unrouted review.
-    pub route_version: Option<String>,
-    /// An `agent-routing assess --json` file for the reviewer, bound as
-    /// `arc audit --assessment` binds one.
-    pub assessment: Option<PathBuf>,
-    /// An assessment already read, bound as `assessment` would be.
-    pub assessed: Option<crate::assessment::Assessment>,
     /// Findings already read, recorded when `findings_json` names none.
     pub findings: Vec<FindingInput>,
 }
@@ -1843,9 +1835,6 @@ pub(super) fn record_verdict(
         snapshot_first,
         contributors,
         solo,
-        route_version,
-        assessment,
-        assessed,
         findings,
     } = args;
     causes.sort_unstable();
@@ -1887,10 +1876,6 @@ pub(super) fn record_verdict(
     if snapshot_first && patchset.is_some() {
         bail!("--snapshot cannot be combined with --patchset");
     }
-    let assessed = match assessment.as_deref() {
-        Some(path) => Some(crate::assessment::read(path)?),
-        None => assessed,
-    };
     let requested_contributors = if snapshot_first {
         contributor_declaration(ctx, contributors, solo)?
     } else {
@@ -2023,19 +2008,6 @@ pub(super) fn record_verdict(
         .collect();
 
     let finding_ids: Vec<String> = inline.iter().map(|f| f.finding_id.clone()).collect();
-    let assessment = assessed.map(|assessed| {
-        let implementers = st
-            .patchsets
-            .iter()
-            .find(|candidate| candidate.id == patchset_id)
-            .and_then(|reviewed| super::audit::range_implementers(ctx, reviewed));
-        super::audit::bind_assessment(ctx, assessed, implementers.as_deref())
-    });
-    let unbound = assessment.as_ref().and_then(|assessed| {
-        assessed
-            .binding
-            .and_then(|binding| binding.failure_note(&assessed.uncovered_authors))
-    });
     if let Some(relation) = relation.as_ref() {
         println!("relation: {}", format_verdict_relation(relation));
     }
@@ -2075,8 +2047,6 @@ pub(super) fn record_verdict(
         findings: inline,
         relation,
         provisional: provisional.clone(),
-        route_version,
-        assessment,
         dispositions: admitted
             .as_ref()
             .map(|admitted| admitted.dispositions.clone())
@@ -2097,9 +2067,6 @@ pub(super) fn record_verdict(
     println!("event: {}", ev.event_id);
     if let Some(error) = tiebreak_error {
         eprintln!("warning: verdict {} is recorded; tie-break election unavailable, so no exception applies: {error}", ev.event_id);
-    }
-    if let Some(note) = unbound {
-        println!("assessment {note}");
     }
     // Everything below is advice about a verdict that already stands, so a
     // failure to evaluate it is a warning and never the review's result.

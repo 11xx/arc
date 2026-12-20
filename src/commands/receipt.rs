@@ -382,7 +382,6 @@ pub(super) fn template_item(
         "body": null,
         "findings": [],
         "dispositions": [],
-        "assessment": null,
     });
     if kind == ItemKind::Audit {
         item["extent"] = serde_json::Value::Null;
@@ -433,7 +432,6 @@ struct RawItem {
     body: Option<String>,
     findings: Vec<RawFinding>,
     dispositions: Vec<RawDisposition>,
-    assessment: Option<serde_json::Value>,
     extent: Option<RawExtent>,
 }
 
@@ -1032,7 +1030,6 @@ fn reviewer_ctx(ctx: &Ctx, subject: String) -> Result<Ctx> {
 struct Item {
     raw: RawItem,
     guard: ItemGuard,
-    assessed: Option<crate::assessment::Assessment>,
     extent: Option<crate::extent::ExtentInput>,
     dropped_causes: Vec<String>,
     warnings: Vec<String>,
@@ -1279,15 +1276,13 @@ fn dropped_causes_warning(index: usize, dropped: &[String]) -> String {
     )
 }
 
-/// Parse and check what an item says on its own, before any lock: shape,
-/// contradictions within it, and its assessment.
+/// Check the shape and internal consistency of an item before taking a lock.
 fn prepare(
     index: usize,
     kind: ItemKind,
     value: &serde_json::Value,
     issued_at: &str,
     receipt: &crate::custody::Content,
-    receipt_dir: &Path,
 ) -> Result<Item> {
     let item_path = format!("items[{index}]");
     if kind == ItemKind::Verdict && value.get("extent").is_some() {
@@ -1313,7 +1308,6 @@ fn prepare(
             "body",
             "findings",
             "dispositions",
-            "assessment",
             "extent",
         ],
     )?;
@@ -1361,7 +1355,6 @@ fn prepare(
         false,
         parse_raw_disposition,
     )?;
-    let assessment = map.get("assessment").cloned();
     let raw_extent = match map.get("extent") {
         None | Some(serde_json::Value::Null) => None,
         Some(val) => Some(parse_raw_extent(&format!("{item_path}.extent"), val)?),
@@ -1375,7 +1368,6 @@ fn prepare(
         body,
         findings,
         dispositions,
-        assessment,
         extent: raw_extent,
     };
     let Some(verdict) = raw.verdict else {
@@ -1458,55 +1450,7 @@ fn prepare(
             ));
         }
     }
-    let mut digest_input = canonical_string(value);
-    let assessed = match &raw.assessment {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(path)) => {
-            let path = receipt_dir.join(path);
-            let bytes = fs::read(&path).map_err(|error| {
-                refuse(
-                    "invalid",
-                    format!(
-                        "{item_path}.assessment: cannot read assessment {}: {error}",
-                        path.display()
-                    ),
-                )
-            })?;
-            digest_input.push_str("\nassessment ");
-            digest_input.push_str(&hex::encode(Sha256::digest(&bytes)));
-            let text = String::from_utf8(bytes).map_err(|_| {
-                refuse(
-                    "invalid",
-                    format!(
-                        "{item_path}.assessment: assessment {} is not UTF-8",
-                        path.display()
-                    ),
-                )
-            })?;
-            Some(crate::assessment::parse(&text).map_err(|error| {
-                refuse(
-                    "invalid",
-                    format!(
-                        "{item_path}.assessment: assessment {}: {error:#}",
-                        path.display()
-                    ),
-                )
-            })?)
-        }
-        Some(object @ serde_json::Value::Object(_)) => Some(
-            crate::assessment::parse(&object.to_string())
-                .map_err(|error| refuse("invalid", format!("{item_path}.assessment: {error:#}")))?,
-        ),
-        Some(_) => {
-            return Err(refuse(
-                "invalid",
-                format!(
-                    "{item_path}.assessment: assessment must be an agent-routing-assessment \
-                     object or a path"
-                ),
-            ))
-        }
-    };
+    let digest_input = canonical_string(value);
     let warnings = if dropped_causes.is_empty() {
         Vec::new()
     } else {
@@ -1529,7 +1473,6 @@ fn prepare(
     Ok(Item {
         raw,
         guard,
-        assessed,
         extent,
         dropped_causes,
         warnings,
@@ -1562,10 +1505,6 @@ struct ItemResult {
     dropped_causes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    binding: Option<AuditorBinding>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    uncovered_authors: Vec<String>,
     /// Why a recorded read clears nothing, when it does not: a findings read
     /// under the clearance policy, or what keeps an audit from discharging.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1605,8 +1544,6 @@ impl ItemResult {
             findings: Vec::new(),
             dropped_causes: Vec::new(),
             warnings: Vec::new(),
-            binding: None,
-            uncovered_authors: Vec::new(),
             bar: None,
             debt_discharged: None,
             output: String::new(),
@@ -1627,16 +1564,10 @@ fn describe(result: &mut ItemResult, kind: ItemKind, st: &ChangeState, event_id:
                 .filter(|finding| finding.origin_event == event_id)
                 .map(|finding| finding.id.clone())
                 .collect();
-            if let Some(assessment) = &verdict.assessment {
-                result.binding = assessment.binding;
-                result.uncovered_authors = assessment.uncovered_authors.clone();
-            }
-            if st.review_clearance.is_assessed() && verdict.verdict != Verdict::CommentOnly {
-                if let Some(why) = crate::state::clearance_gap(
-                    verdict.effective_author(),
-                    verdict.model.as_deref(),
-                    verdict.assessment.as_ref(),
-                ) {
+            if st.verdict_uses_assessed(verdict, st.review_clearance)
+                && verdict.verdict != Verdict::CommentOnly
+            {
+                if let Some(why) = st.verdict_clearance_gap(verdict) {
                     result.bar = Some(Bar {
                         code: format!("findings-read:{}", why.as_str()),
                         reason: format!(
@@ -1649,7 +1580,7 @@ fn describe(result: &mut ItemResult, kind: ItemKind, st: &ChangeState, event_id:
             }
         }
         ItemKind::Audit => {
-            let Some(audit) = st.audit_verdicts.iter().find(|a| a.event_id == event_id) else {
+            if !st.audit_verdicts.iter().any(|a| a.event_id == event_id) {
                 return;
             };
             result.findings = st
@@ -1658,10 +1589,6 @@ fn describe(result: &mut ItemResult, kind: ItemKind, st: &ChangeState, event_id:
                 .filter(|finding| finding.origin_event == event_id)
                 .map(|finding| finding.id.clone())
                 .collect();
-            if let Some(assessment) = &audit.assessment {
-                result.binding = assessment.binding;
-                result.uncovered_authors = assessment.uncovered_authors.clone();
-            }
             if let Some(debt) = &st.debt {
                 let discharger = debt.discharged_by_event_id.as_deref();
                 result.debt_discharged = Some(discharger == Some(event_id));
@@ -1739,15 +1666,9 @@ pub fn ingest(ctx: &Ctx, kind: ItemKind, path: &Path, json: bool) -> Result<i32>
     crate::custody::Custody::at(&store.root)
         .install(&content, path)
         .with_context(|| format!("cannot keep receipt {} in custody", path.display()))?;
-    let receipt_dir = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .to_path_buf();
-
     let mut results = Vec::new();
     for (index, value) in envelope.items.iter().enumerate() {
-        let mut item = match prepare(index, kind, value, &issued_at, &content, &receipt_dir) {
+        let mut item = match prepare(index, kind, value, &issued_at, &content) {
             Ok(item) => item,
             Err(error) => {
                 let mut result = ItemResult::refused(index, &error);
@@ -1782,8 +1703,6 @@ pub fn ingest(ctx: &Ctx, kind: ItemKind, path: &Path, json: bool) -> Result<i32>
                     findings: Vec::new(),
                     dropped_causes,
                     warnings,
-                    binding: None,
-                    uncovered_authors: Vec::new(),
                     bar: None,
                     debt_discharged: None,
                     output: String::new(),
@@ -1865,11 +1784,7 @@ fn record(
     item: Item,
 ) -> Result<super::review::Recorded> {
     let Item {
-        raw,
-        guard,
-        assessed,
-        extent,
-        ..
+        raw, guard, extent, ..
     } = item;
     let verdict = raw.verdict.expect("prepare refuses an unfilled verdict");
     match kind {
@@ -1911,9 +1826,6 @@ fn record(
                     snapshot_first: false,
                     contributors: None,
                     solo: false,
-                    route_version: None,
-                    assessment: None,
-                    assessed,
                     findings,
                 },
                 Some(&guard),
@@ -1941,9 +1853,6 @@ fn record(
                     verdict,
                     body: raw.body,
                     findings_json: None,
-                    route_version: None,
-                    assessment: None,
-                    assessed,
                     findings,
                     extent,
                 },

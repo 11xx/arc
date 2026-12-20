@@ -43,7 +43,6 @@ const SECTIONS: &[Section] = &[
     Section { name: "debt-obligations", family: "debt", title: "Debt declarations, coverage and corroboration", start: "  A debt is declared with `arc debt <change> --reason <why>`, or at the merge" },
     Section { name: "debt-recovery", family: "debt", title: "Owed work, audits and findings after integration", start: "  Coming back to owed work:" },
     Section { name: "debt-clearance", family: "debt", title: "Dated ladder capability and clearance", start: "REVIEW CLEARANCE" },
-    Section { name: "assurance", family: "assurance", title: "Review assurance and staleness", start: "REVIEW ASSURANCE" },
     Section { name: "repair", family: "repair", title: "Finding repair and bounded rounds", start: "REVIEW AND REPAIR" },
     Section { name: "contributions", family: "contributions", title: "Contribution roles and canonical Git trailers", start: "CONTRIBUTION TRAILERS" },
     Section { name: "rewrites-operations", family: "rewrites", title: "Signing, trailer edits and tags", start: "HISTORY REWRITES" },

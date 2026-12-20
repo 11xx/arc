@@ -540,8 +540,6 @@ mod tests {
                 findings: Vec::new(),
                 relation: None,
                 provisional: None,
-                route_version: None,
-                assessment: None,
                 dispositions: Vec::new(),
                 receipt: None,
             },

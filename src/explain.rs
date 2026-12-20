@@ -9,9 +9,9 @@
 
 use crate::commands::{self, Ctx};
 use crate::model::{
-    AuditAssessment, AuthorizationBasis, BriefCause, CaptureState, DebtCoverage, DebtMissing,
-    DebtProduction, DeclaredRelation, DeclaredTarget, Event, JournalRefVia, Payload,
-    PlannerIdentity, ReadCoverage, RelationSubject,
+    AuthorizationBasis, BriefCause, CaptureState, DebtCoverage, DebtMissing, DebtProduction,
+    DeclaredRelation, DeclaredTarget, Event, JournalRefVia, Payload, PlannerIdentity, ReadCoverage,
+    RelationSubject,
 };
 use crate::relations::Relations;
 use crate::state::{
@@ -368,9 +368,6 @@ pub enum Detail {
         model_recorded: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         session: Option<String>,
-        /// Routing's assessment of the auditor, when the audit carried one.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        assessment: Option<AuditAssessment>,
     },
     AuditFinding {
         event_id: String,
@@ -1685,7 +1682,6 @@ fn later_knowledge(events: &[Event], discharge: Option<&Discharge>, at: Option<&
                 revision,
                 verdict,
                 findings,
-                assessment,
                 ..
             } => {
                 rows.push(row(
@@ -1702,7 +1698,6 @@ fn later_knowledge(events: &[Event], discharge: Option<&Discharge>, at: Option<&
                         ))
                         .then_some(false),
                         session: event.session.clone(),
-                        assessment: assessment.clone(),
                     },
                 ));
                 for finding in findings {
@@ -2275,28 +2270,15 @@ fn describe(detail: &Detail) -> String {
             reviewer,
             model,
             session,
-            assessment,
             ..
         } => format!(
-            "audit {verdict} `{event_id}` at {revision} by {reviewer} ({}){}",
+            "audit {verdict} `{event_id}` at {revision} by {reviewer} ({})",
             crate::coordinate::display_model(
                 None,
                 model.as_deref(),
                 session.as_deref(),
                 crate::coordinate::ModelStyle::Coordinate
             ),
-            assessment
-                .as_ref()
-                .map(|assessment| format!(
-                    "; routing assessed {}{}",
-                    assessment.independence.as_str(),
-                    assessment
-                        .binding
-                        .and_then(|binding| binding.failure_note(&assessment.uncovered_authors))
-                        .map(|note| format!(", but the assessment is {note}"))
-                        .unwrap_or_default()
-                ))
-                .unwrap_or_default()
         ),
         Detail::AuditFinding {
             event_id,
