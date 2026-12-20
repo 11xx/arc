@@ -216,7 +216,7 @@ fn series_rows(
 /// Replay compact planning signals from in-memory local journal events only:
 /// open primary actionable items, unanswered questions, live lanes, and the
 /// most recent writing session. Never reads artifact bodies or walks workbenches.
-fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize) {
+fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize, usize) {
     struct SessionAcc<'a> {
         last_ts: Option<DateTime<Utc>>,
         last_idx: usize,
@@ -238,8 +238,17 @@ fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize) {
         settle_by: &'static str,
     }
 
+    struct OpenItemRow<'a> {
+        file: &'a str,
+        kind: String,
+        ts: Option<DateTime<Utc>>,
+        idx: usize,
+        concluded_by: Option<&'a str>,
+    }
+
     let consumed = journal::consumed_files(&local.events);
     let answered = journal::answered_questions_in(&local.events);
+    let mut created_at: BTreeMap<&str, (Option<DateTime<Utc>>, usize)> = BTreeMap::new();
     let mut last_activity: BTreeMap<&str, (Option<DateTime<Utc>>, usize)> = BTreeMap::new();
     let mut archived: BTreeSet<&str> = BTreeSet::new();
     let mut pinned: BTreeSet<&str> = BTreeSet::new();
@@ -267,9 +276,11 @@ fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize) {
             match event.event.as_str() {
                 "note" => {
                     notes.insert(file);
+                    created_at.entry(file).or_insert((ts, idx));
                 }
                 "transition" => {
                     transitions.push(file);
+                    created_at.entry(file).or_insert((ts, idx));
                 }
                 "archived" => {
                     archived.insert(file);
@@ -371,8 +382,41 @@ fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize) {
         }
     }
 
-    // 1. Open actionable items (primary planning kinds, newest first, cap 6).
-    let mut open_items: Vec<(&str, String, Option<DateTime<Utc>>, usize)> = notes
+    // Track the newest local conclusion per exact topic so open plans sharing
+    // a topic with a newer conclusion are flagged without extra I/O.
+    let mut latest_conclusion: BTreeMap<String, (Option<DateTime<Utc>>, usize, &str)> =
+        BTreeMap::new();
+    for &file in &notes {
+        if relocated.contains(file) {
+            continue;
+        }
+        let Some(valid_file) = valid_artifact_file(file) else {
+            continue;
+        };
+        let Some((_, topic, kind)) = journal::parse_artifact_name(valid_file) else {
+            continue;
+        };
+        if kind != "conclusion" {
+            continue;
+        }
+        let (ts, idx) = created_at
+            .get(file)
+            .copied()
+            .or_else(|| last_activity.get(file).copied())
+            .unwrap_or((None, 0));
+        let candidate = (ts, idx, valid_file);
+        latest_conclusion
+            .entry(topic)
+            .and_modify(|best| {
+                if candidate > *best {
+                    *best = candidate;
+                }
+            })
+            .or_insert(candidate);
+    }
+
+    // 1. Open actionable items (primary planning kinds, unconcluded and newest first, cap 6).
+    let mut open_items: Vec<OpenItemRow<'_>> = notes
         .into_iter()
         .filter(|file| {
             !consumed.contains(file)
@@ -382,7 +426,7 @@ fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize) {
                 && !parked.contains(file)
         })
         .filter_map(|file| {
-            let (_, _, kind) = journal::parse_artifact_name(file)?;
+            let (_, topic, kind) = journal::parse_artifact_name(file)?;
             if !matches!(
                 kind.as_str(),
                 "discussion" | "plan" | "handoff" | "todo" | "inbox"
@@ -390,25 +434,51 @@ fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize) {
                 return None;
             }
             let (ts, idx) = last_activity.get(file).copied().unwrap_or((None, 0));
-            Some((file, kind, ts, idx))
+            let concluded_by = if kind == "plan" {
+                let (plan_ts, plan_idx) = created_at.get(file).copied().unwrap_or((ts, idx));
+                latest_conclusion
+                    .get(&topic)
+                    .filter(|(c_ts, c_idx, _)| (*c_ts, *c_idx) > (plan_ts, plan_idx))
+                    .map(|(_, _, c_file)| *c_file)
+            } else {
+                None
+            };
+            Some(OpenItemRow {
+                file,
+                kind,
+                ts,
+                idx,
+                concluded_by,
+            })
         })
         .collect();
     open_items.sort_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| b.3.cmp(&a.3))
-            .then_with(|| b.0.cmp(a.0))
+        a.concluded_by
+            .is_some()
+            .cmp(&b.concluded_by.is_some())
+            .then_with(|| b.ts.cmp(&a.ts))
+            .then_with(|| b.idx.cmp(&a.idx))
+            .then_with(|| b.file.cmp(a.file))
     });
     let open_items_count = open_items.len();
+    let unconcluded_items_count = open_items
+        .iter()
+        .filter(|row| row.concluded_by.is_none())
+        .count();
     if open_items_count > 0 {
         view.rows_capped(
             "open_items",
             6,
-            open_items.into_iter().map(|(file, kind, _, _)| {
-                valid_artifact_file(file).map_or(Value::Null, |f| {
-                    json!({
-                        "kind": kind,
+            open_items.into_iter().map(|row| {
+                valid_artifact_file(row.file).map_or(Value::Null, |f| {
+                    let mut obj = json!({
+                        "kind": row.kind,
                         "file": f,
-                    })
+                    });
+                    if let Some(conclusion) = row.concluded_by {
+                        obj["concluded_by"] = Value::String(conclusion.to_owned());
+                    }
+                    obj
                 })
             }),
         );
@@ -500,7 +570,12 @@ fn planning_signals(local: &Local, view: &mut View) -> (usize, usize, usize) {
         }
     }
 
-    (open_items_count, open_questions_count, active_lanes_count)
+    (
+        open_items_count,
+        unconcluded_items_count,
+        open_questions_count,
+        active_lanes_count,
+    )
 }
 
 /// Replay open workbenches from recorded local journal events only, never
@@ -618,10 +693,11 @@ pub(super) fn exits(
                 if workbench_count > 0 {
                     view.rows("workbenches", workbench_rows.into_iter());
                 }
-                let (items_count, questions_count, lanes_count) = planning_signals(local, view);
+                let (items_count, unconcluded_items_count, questions_count, lanes_count) =
+                    planning_signals(local, view);
                 info.has_planning_context = series_count > 0
                     || workbench_count > 0
-                    || items_count > 0
+                    || unconcluded_items_count > 0
                     || questions_count > 0
                     || lanes_count > 0;
                 (

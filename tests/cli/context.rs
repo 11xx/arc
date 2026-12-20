@@ -6088,3 +6088,138 @@ fn resume_without_matching_change_falls_back_to_planning_context_and_keeps_expli
     fs::create_dir(&unbound).unwrap();
     repo.arc(&unbound).arg("resume").assert().failure();
 }
+
+#[test]
+fn startup_flags_concluded_plans_without_leaking_prose_or_claiming_active_planning() {
+    let repo = Repo::new();
+    let sess = "019f0000-0000-7000-8000-0000000000c1";
+
+    let write_artifact = |topic: &str, kind: &str, body: &str| -> String {
+        let src = repo.home.join(format!("{topic}-{kind}.md"));
+        fs::write(&src, body).unwrap();
+        let out = stdout(
+            repo.arc(&repo.root)
+                .env("ARC_HARNESS", "claude")
+                .env("ARC_SESSION", sess)
+                .args([
+                    "journal",
+                    "note",
+                    topic,
+                    "--kind",
+                    kind,
+                    "--body-file",
+                    src.to_str().unwrap(),
+                ]),
+        );
+        Path::new(out.trim())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    // Plant an unreachable T3 userdata directory to confirm startup never touches T3.
+    let t3_dir = repo.home.join(".t3");
+    fs::create_dir_all(&t3_dir).unwrap();
+    fs::write(t3_dir.join("CANARY.db"), "secret-t3-data").unwrap();
+    fs::set_permissions(&t3_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let plan = write_artifact(
+        "fari-overlay",
+        "plan",
+        "# CANARY overlay plan\n\nCANARY plan prose\n",
+    );
+    let conclusion = write_artifact(
+        "fari-overlay",
+        "conclusion",
+        "# CANARY overlay conclusion\n\nCANARY conclusion prose\n",
+    );
+
+    let view = startup(&repo, &repo.root, &[]);
+    let text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+
+    assert_eq!(view["schema"], "arc-startup/1", "{view}");
+    assert_eq!(view["selection"], "no-ledger", "{view}");
+    assert_eq!(
+        view["safe_read"], "orient",
+        "only concluded plans must not claim active planning context: {view}"
+    );
+    assert_eq!(view["exits"]["open_items"], 1, "{view}");
+    assert_eq!(
+        view["open_items"],
+        serde_json::json!([{
+            "kind": "plan",
+            "file": plan,
+            "concluded_by": conclusion,
+        }]),
+        "{view}"
+    );
+    assert_eq!(view["recent_session"]["session"], sess, "{view}");
+
+    let wire = serde_json::to_string(&view).unwrap();
+    assert!(wire.len() < 8192 && !wire.contains("CANARY"), "{wire}");
+    assert!(text.len() <= 8192 && !text.contains("CANARY"), "{text}");
+    for (i, line) in text.lines().enumerate() {
+        assert_eq!(
+            line,
+            line.trim_end(),
+            "trailing ws on line {}:\n{text}",
+            i + 1
+        );
+    }
+    assert!(
+        text.contains(&format!("plan {plan} [concluded: {conclusion}]")),
+        "text output must annotate concluded plan:\n{text}"
+    );
+    assert!(
+        !text.contains("active planning context present"),
+        "text output must not claim active planning when only concluded plans exist:\n{text}"
+    );
+
+    // An older conclusion on a topic must not mark a newer plan on that topic concluded,
+    // and non-plan items sharing a concluded topic stay unconcluded.
+    let _old_conclusion = write_artifact("next-wave", "conclusion", "# CANARY old conclusion\n");
+    let fresh_plan = write_artifact("next-wave", "plan", "# CANARY fresh plan\n");
+    let follow_todo = write_artifact("fari-overlay", "todo", "# CANARY follow-up todo\n");
+
+    let view2 = startup(&repo, &repo.root, &[]);
+    let text2 = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    fs::set_permissions(&t3_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(view2["safe_read"], "planning", "{view2}");
+    let items = view2["open_items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{view2}");
+
+    // Unconcluded items sort ahead of concluded plans.
+    assert!(items[0].get("concluded_by").is_none(), "{view2}");
+    assert!(items[1].get("concluded_by").is_none(), "{view2}");
+    assert_eq!(items[2]["file"], plan, "{view2}");
+    assert_eq!(items[2]["concluded_by"], conclusion, "{view2}");
+
+    let fresh_row = items
+        .iter()
+        .find(|row| row["file"] == fresh_plan)
+        .expect("fresh plan present");
+    assert!(
+        fresh_row.get("concluded_by").is_none(),
+        "older conclusion must not mark newer plan concluded: {view2}"
+    );
+    let todo_row = items
+        .iter()
+        .find(|row| row["file"] == follow_todo)
+        .expect("follow-up todo present");
+    assert!(
+        todo_row.get("concluded_by").is_none(),
+        "todo sharing concluded topic must not be marked concluded: {view2}"
+    );
+
+    assert!(text2.len() <= 8192 && !text2.contains("CANARY"), "{text2}");
+    assert!(
+        text2.contains(&format!("plan {plan} [concluded: {conclusion}]")),
+        "{text2}"
+    );
+    assert!(
+        text2.contains("Context incomplete: no open change; active planning context present"),
+        "{text2}"
+    );
+}

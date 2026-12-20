@@ -188,3 +188,86 @@ fn orient_guide_matches_onboard_search_and_stays_within_ceiling() {
     assert!(map.lines().count() <= 80);
     assert!(map.len() <= 6_144);
 }
+
+/// Claim: onboarding guide fixes keep MAP within its 80-line / 6,144-byte
+/// ceiling while naming ARC_ROLE values and discussion creation, keep
+/// `questions`, `ending`, and `journal-resolution` within 16,384 bytes, and
+/// make opening a discussion discoverable via `arc guide --search`.
+#[test]
+fn onboarding_guide_contracts_are_searchable_and_within_ceilings() {
+    let repo = Repo::new();
+
+    let map = stdout(&mut repo.arc(&repo.home));
+    assert!(
+        map.lines().count() <= 80,
+        "MAP exceeds 80 lines: {}",
+        map.lines().count()
+    );
+    assert!(map.len() <= 6_144, "MAP exceeds 6,144 bytes: {}", map.len());
+    let role_line = map
+        .lines()
+        .find(|line| line.contains("ARC_ROLE"))
+        .expect("MAP must mention ARC_ROLE");
+    for role in ["implementer", "reviewer", "lead"] {
+        assert!(
+            role_line.contains(role),
+            "ARC_ROLE line omits {role}: {role_line}"
+        );
+    }
+    assert!(
+        map.contains("arc journal note --kind discussion"),
+        "MAP must name how to open a discussion:\n{map}"
+    );
+
+    let search = stdout(
+        repo.arc(&repo.home)
+            .args(["guide", "--search", "open a discussion"]),
+    );
+    assert!(
+        search.contains("arc guide questions:"),
+        "expected `arc guide --search \"open a discussion\"` to match `questions`:\n{search}"
+    );
+    assert!(
+        search.contains("arc journal note"),
+        "expected search hit to name `arc journal note`:\n{search}"
+    );
+
+    let questions = stdout(repo.arc(&repo.home).args(["guide", "questions"]));
+    assert!(
+        questions.len() <= 16_384,
+        "questions exceeds 16,384 bytes: {}",
+        questions.len()
+    );
+    assert!(
+        questions.contains("Open a discussion with `arc journal note <topic> --kind discussion`."),
+        "questions omits explicit open-discussion command"
+    );
+
+    let ending = stdout(repo.arc(&repo.home).args(["guide", "ending"]));
+    assert!(
+        ending.len() <= 16_384,
+        "ending exceeds 16,384 bytes: {}",
+        ending.len()
+    );
+    for needle in ["triage", "recommendation", "before yielding"] {
+        assert!(ending.contains(needle), "ending omits {needle}");
+    }
+
+    let resolution = stdout(repo.arc(&repo.home).args(["guide", "journal-resolution"]));
+    assert!(
+        resolution.len() <= 16_384,
+        "journal-resolution exceeds 16,384 bytes: {}",
+        resolution.len()
+    );
+    for needle in [
+        "Symlink canonicalization",
+        "rebind",
+        ".git/arc",
+        "git worktree repair",
+    ] {
+        assert!(
+            resolution.contains(needle),
+            "journal-resolution omits {needle}"
+        );
+    }
+}

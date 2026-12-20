@@ -194,11 +194,14 @@ impl View {
                         .into_iter()
                         .flatten()
                         .map(|row| {
-                            format!(
-                                "{} {}",
-                                row["kind"].as_str().unwrap_or_default(),
-                                row["file"].as_str().unwrap_or_default()
-                            )
+                            let kind = row["kind"].as_str().unwrap_or_default();
+                            let file = row["file"].as_str().unwrap_or_default();
+                            match row["concluded_by"].as_str() {
+                                Some(conclusion) => {
+                                    format!("{kind} {file} [concluded: {conclusion}]")
+                                }
+                                None => format!("{kind} {file}"),
+                            }
                         })
                         .collect::<Vec<_>>()
                         .join(", ");

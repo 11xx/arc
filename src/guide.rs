@@ -1066,12 +1066,11 @@ SETTLE A QUESTION (before it is work)
   request: `arc fr` files it, `arc journal open` lists it back, and `begin
   --from-journal` turns it into work when its turn comes.
 
-  Every kind is a verb under `arc journal`, so the closed set is legible from
-  `--help` rather than from a flag's values; `note --kind <k>` remains the
-  same write underneath. `discussion` has no write verb on purpose — one is
-  argued and read far more often than created, so `position`, `question`,
-  `answer` and the `discussion` summary are its surface, and `note --kind
-  discussion` opens one.
+  Every kind is a verb under `arc journal` (`--help` lists the closed set),
+  with `note --kind <k>` underneath. `discussion` has no write verb because it
+  is argued and read via `position`, `question`, `answer` and `discussion` far
+  more often than created.
+  Open a discussion with `arc journal note <topic> --kind discussion`.
 
   Below its heading, a discussion holds its conventions, then the opening
   body under `## The question`, then `## Positions`. `position` appends at
@@ -1081,11 +1080,10 @@ SETTLE A QUESTION (before it is work)
   with, on its first non-blank line, stays the artifact's first line, above
   the template, and the rest of the body takes the template's place.
 
-  Every artifact opens on a heading, because a queue row reads its description
-  from there and a row that names nothing is a row nobody picks up. `--title`
-  sets it; a body that already opens on a heading keeps its own; a body that
-  opens on prose is headed from its topic slug and the write says so, leaving
-  a name worth correcting rather than a blank one to discover later.
+  Every artifact opens on a heading, from which queue rows read their
+  description. `--title` sets it; a body starting on a heading keeps its own;
+  prose is headed from its topic slug (with a notice), leaving a name to
+  correct rather than a blank row.
 
   An item distilled out of a recorded session carries where it came from.
   Every write verb and `journal log` take `--source 'harness=<h>
@@ -3180,6 +3178,13 @@ END A SESSION (what the next one reads)
   naming this session and an `--item-key`), not saved up for the end, so a
   later scan of the same recording finds it already filed. The end of a
   session checks that nothing is left; it is not when filing happens.
+
+  When a turn produces a substantive triage, root-cause analysis, or
+  recommendation set, record it in the journal (a `discussion`, `note`, or
+  `workbench` entry) before yielding, even when the operator has not yet
+  chosen an option. A successor picking up after a model switch or
+  interruption can then read the findings and options directly from the
+  journal instead of reconstructing them from chat history.
 
 CHECKPOINTS (a revision handed over for testing)
   arc checkpoint record <name> [--rev REV] [--tag] [--note TEXT]
@@ -9276,6 +9281,29 @@ const JOURNAL_RESOLUTION: &str = r#"JOURNAL DIRECTORY RESOLUTION
   `arc journal rebind <journal-dir>` adopts an existing journal and records
   the move to this project's anchor. It refuses when both journals hold
   content. Read `arc journal rebind --help` for its input contract.
+
+  Renaming or moving a repository:
+  - Symlink canonicalization: arc canonicalizes `cwd`, Git's
+    `--git-common-dir`, and `[journals.dirs]` prefixes through symlinks before
+    deriving `<repo-path-slug>` or matching configured directories. Commands
+    run through a compatibility symlink (`/old` -> `/new`) resolve to the
+    canonical repository's journal (`/new`) instead of creating a split-brain
+    journal.
+  - What `arc journal rebind <journal-dir>` does on disk: it appends a
+    `rebound` record to `<source>/bindings.jsonl`, renames `<source>-archive`
+    to `<target>-archive` when present, clears an empty binding-only
+    destination, and moves `<source>` to `<target>`. The workspace registry is
+    derived from journal directories and `bindings.jsonl` on read, so there is
+    no separate registry file to edit. Compatibility symlinks pointing to the
+    new canonical repository are recognized as the same repository.
+  - `.git/arc` and `~/.worktrees`: standard `.git/arc` ledgers live inside the
+    repository's Git common directory and move automatically with the
+    repository. Existing Git linked worktrees under `~/.worktrees` store
+    absolute paths in their `.git` pointers; run `git worktree repair` after
+    moving a repository that has active linked worktrees.
+  - Historical artifacts: pre-rename memories, open questions, and closed-change
+    debt surfaces preserve their historical wording and paths; `arc catchup`
+    flags debt surfaces absent at `HEAD`.
 "#;
 
 pub const MAP: &str = r#"arc keeps the shared account of agentic work over plain Git: what is in progress,
@@ -9330,11 +9358,11 @@ WORK BESIDE OTHERS
   Snapshots attribute completed bound executor work; `arc guide debt-review`
   defines the evidence. Override with --contributors, --solo or --on-behalf-of.
   arc roles records planners and orchestrators.
-  ARC_ROLE bounds a delegated run. Integration belongs to the lead.
+  ARC_ROLE (implementer|reviewer|lead) bounds a delegated run; lead integrates.
 
 KEEP WHAT YOU LEARN
   arc keep                       a checked premise or rejected approach, as it arises
-  arc journal todo, arc fr       separate work; arc feedback <project> for tool friction
+  arc journal todo, arc fr       separate work; `arc journal note --kind discussion` opens a discussion; arc feedback <project>
   arc journal memory             project facts; --global for operator practices
   arc journal workbench <slug>   working material for later sessions; cache dirs are rebuildable
   arc coordinate                 assignments, leases and dependencies in one scope
@@ -9894,6 +9922,7 @@ mod route_tests {
                             "abort",
                             "ff-only",
                             "batch-command",
+                            "git-common-dir",
                             "no-renames",
                             "numstat",
                             "delegates",
