@@ -1640,6 +1640,81 @@ pub(crate) fn current_t3_session_link(ctx_session_link: Option<&str>) -> Option<
     }
 }
 
+/// Collect deduplicated stderr settle cues for recorded `t3-thread://...` links
+/// on `states`.
+///
+/// Emits nothing when `json` is true or when `current_thread_id` is absent,
+/// empty, or fails `is_safe_t3_link_segment`. Never queries `statev2.sqlite`.
+pub(crate) fn collect_settle_cues(
+    states: &[&ChangeState],
+    json: bool,
+    current_thread_id: Option<&str>,
+    current_session_link: Option<&str>,
+) -> Vec<String> {
+    if json {
+        return Vec::new();
+    }
+    let Some(current_thread_id) = current_thread_id.filter(|id| is_safe_t3_link_segment(id)) else {
+        return Vec::new();
+    };
+    let canonical_current = current_session_link.and_then(parse_app_thread_link);
+    let mut seen = BTreeSet::new();
+    let mut cues = Vec::new();
+
+    for state in states {
+        let recorded = state.opened_session_link.as_deref().into_iter().chain(
+            state
+                .patchsets
+                .iter()
+                .filter_map(|ps| ps.session_link.as_deref()),
+        );
+        for raw in recorded {
+            let Some(parsed) = parse_app_thread_link(raw) else {
+                continue;
+            };
+            let link = crate::render::one_line(&parsed.raw);
+            let is_same = canonical_current
+                .as_ref()
+                .is_some_and(|cur| cur.raw == link)
+                || parsed.thread_id == current_thread_id;
+            let cue = if is_same {
+                "t3 thread linked (current thread); settle with t3_thread_organize if done"
+                    .to_string()
+            } else {
+                format!("t3 thread linked: {link}; settle with t3_thread_organize if done")
+            };
+            if seen.insert(cue.clone()) {
+                cues.push(cue);
+            }
+        }
+    }
+
+    cues
+}
+
+/// Emit stderr settle cues for recorded `t3-thread://...` links on closed or
+/// landed changes when invoked inside a live T3 thread outside `--json` mode.
+pub(crate) fn emit_settle_cues(states: &[&ChangeState], json: bool) {
+    if json {
+        return;
+    }
+    let Ok(current_thread_id) = std::env::var("T3CODE_THREAD_ID") else {
+        return;
+    };
+    if !is_safe_t3_link_segment(&current_thread_id) {
+        return;
+    }
+    let current_link = current_t3_session_link(None);
+    for cue in collect_settle_cues(
+        states,
+        json,
+        Some(&current_thread_id),
+        current_link.as_deref(),
+    ) {
+        eprintln!("{cue}");
+    }
+}
+
 /// Parse `--thread [<link>|t3:<id>]` strictly. Refuses bare IDs, malformed
 /// links, and missing current thread context with a teaching message naming the
 /// accepted forms (`t3-thread://v2/<env>/<thread>` or `t3:<id>`).
@@ -3542,5 +3617,174 @@ mod tests {
         );
         assert_eq!(normalize_t3_native_id("pi", "pi-sess-1"), "pi-sess-1");
         assert_eq!(normalize_t3_native_id("codex", "codex-123"), "codex-123");
+    }
+
+    #[test]
+    fn collect_settle_cues_enforces_confinement_dedup_and_link_matching() {
+        use crate::model::{ActorSource, Event, Payload, SCHEMA_VERSION};
+
+        let make_event = |change_id: &str, session_link: Option<&str>, payload: Payload| Event {
+            schema_version: SCHEMA_VERSION,
+            event_id: crate::ids::new_event_id().unwrap(),
+            repository_id: "repo".into(),
+            change_id: change_id.into(),
+            actor: "tester".into(),
+            actor_source: Some(ActorSource::Flag),
+            operator: None,
+            on_behalf_of: None,
+            model: None,
+            model_provenance: Default::default(),
+            harness: None,
+            session: None,
+            session_link: session_link.map(str::to_string),
+            session_resolution: None,
+            session_resolution_reason: None,
+            invocation_id: None,
+            invocation_elapsed_ms: None,
+            invocation_gated_ms: None,
+            created_at: chrono::Utc::now(),
+            payload,
+        };
+
+        let opened = |change_id: &str, session_link: Option<&str>| {
+            make_event(
+                change_id,
+                session_link,
+                Payload::ChangeOpened {
+                    milestone_review_rounds: None,
+                    review_rounds: None,
+                    review_rounds_unlimited: false,
+                    final_round_max_lines: None,
+                    milestone_final_round_max_lines: None,
+                    dangerous: false,
+                    slug: change_id.into(),
+                    title: change_id.into(),
+                    profile: "local".into(),
+                    target_branch: "master".into(),
+                    branch: format!("arc/{change_id}"),
+                    base: "b0".into(),
+                    worktree: None,
+                    worktree_created: false,
+                    worktree_owner_token: None,
+                    blocked_by: Vec::new(),
+                    tags: Vec::new(),
+                    journal_ref: None,
+                    journal_ref_digest: None,
+                    from_fork: None,
+                    inherited_brief_scaffold: None,
+                    inherited_must_read: Vec::new(),
+                    branch_created: None,
+                    checkout_host: None,
+                },
+            )
+        };
+
+        let patchset = |change_id: &str, id: &str, session_link: Option<&str>| {
+            make_event(
+                change_id,
+                session_link,
+                Payload::PatchsetAdded {
+                    budget_raise_ids: Vec::new(),
+                    patchset_id: id.into(),
+                    base: "b0".into(),
+                    head: "h1".into(),
+                    merge_base: None,
+                    replayed_identical_from: None,
+                    brief_ref: None,
+                    author_name: None,
+                    author_email: None,
+                    committer_name: None,
+                    committer_email: None,
+                    contributors: Vec::new(),
+                    claim_id: None,
+                    claim_actor: None,
+                    journal_refs: Vec::new(),
+                    thread: None,
+                    candidate: None,
+                    inherited_authors: Vec::new(),
+                    rebase_started_at: None,
+                    footprint: None,
+                },
+            )
+        };
+
+        let st1 = crate::state::reduce(&[
+            opened("c1", Some("  <t3-thread://v2/env-1/thr-cur>  ")),
+            patchset("c1", "ps-01", Some("https://claude.ai/code/session_01")),
+            patchset("c1", "ps-02", Some("t3-thread://v2/env-1/thr-other")),
+        ])
+        .unwrap();
+
+        let st2 = crate::state::reduce(&[
+            opened("c2", Some("t3-thread://v2/env-1/thr-other")),
+            patchset("c2", "ps-01", Some("t3-thread://v1/thr-cur")),
+        ])
+        .unwrap();
+
+        let states = [&st1, &st2];
+
+        // json=true emits nothing.
+        assert!(collect_settle_cues(
+            &states,
+            true,
+            Some("thr-cur"),
+            Some("t3-thread://v2/env-1/thr-cur"),
+        )
+        .is_empty());
+
+        // Missing or unsafe T3CODE_THREAD_ID emits nothing.
+        for bad in [
+            None,
+            Some(""),
+            Some("a/b"),
+            Some("has space"),
+            Some("<thr-cur>"),
+            Some("thr\ncur"),
+            Some("thr\"cur"),
+        ] {
+            assert!(
+                collect_settle_cues(&states, false, bad, Some("t3-thread://v2/env-1/thr-cur"),)
+                    .is_empty(),
+                "expected empty cues for {bad:?}"
+            );
+        }
+
+        // Same thread omits link, different thread echoes canonical link,
+        // non-T3 links are ignored, and cues deduplicate across states.
+        assert_eq!(
+            collect_settle_cues(
+                &states,
+                false,
+                Some("thr-cur"),
+                Some("t3-thread://v2/env-1/thr-cur"),
+            ),
+            vec![
+                "t3 thread linked (current thread); settle with t3_thread_organize if done",
+                "t3 thread linked: t3-thread://v2/env-1/thr-other; settle with t3_thread_organize if done",
+            ]
+        );
+
+        // Even when current_session_link is unavailable, thread_id equality marks current thread.
+        assert_eq!(
+            collect_settle_cues(&[&st1], false, Some("thr-cur"), None),
+            vec![
+                "t3 thread linked (current thread); settle with t3_thread_organize if done",
+                "t3 thread linked: t3-thread://v2/env-1/thr-other; settle with t3_thread_organize if done",
+            ]
+        );
+
+        // Exact current_session_link match marks current thread even if thread_id differs.
+        assert_eq!(
+            collect_settle_cues(
+                &[&st2],
+                false,
+                Some("different-env-id"),
+                Some("t3-thread://v2/env-1/thr-other"),
+            ),
+            vec![
+                "t3 thread linked (current thread); settle with t3_thread_organize if done",
+                "t3 thread linked: t3-thread://v1/thr-cur; settle with t3_thread_organize if done",
+            ]
+        );
     }
 }

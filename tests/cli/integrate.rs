@@ -7282,3 +7282,265 @@ fn rounds_namespace_maps_parity_and_role_boundaries() {
         .assert()
         .success();
 }
+
+fn setup_t3_env(repo: &Repo, env_id: &str) -> PathBuf {
+    let t3_home = repo.home.join(".t3");
+    let userdata = t3_home.join("userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::write(userdata.join("environment-id"), format!("{env_id}\n")).unwrap();
+    t3_home
+}
+
+fn approved_change_with_t3(
+    repo: &Repo,
+    t3_home: &Path,
+    thread_id: &str,
+    slug: &str,
+    blocked_by: &[&str],
+    base: Option<&str>,
+) -> (String, PathBuf) {
+    let mut args = vec!["begin", slug, "--tag", "series"];
+    if let Some(base) = base {
+        args.extend(["--base", base]);
+    }
+    for blocker in blocked_by {
+        args.push("--blocked-by");
+        args.push(blocker);
+    }
+    let session_link = format!("t3-thread://v2/env-1/{thread_id}");
+    let change_id = opened_change_id(&stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", t3_home)
+            .env("T3CODE_THREAD_ID", thread_id)
+            .env("ARC_SESSION_LINK", &session_link)
+            .args(&args),
+    ));
+    let worktree = repo.home.join(".worktrees").join(format!("repo-{slug}"));
+    let file = format!("{slug}.txt");
+    fs::write(worktree.join(&file), format!("{slug}\n")).unwrap();
+    git(&worktree, &["add", "-f", "--", &file]);
+    git(&worktree, &["commit", "-m", &format!("feat: {slug}")]);
+    stdout(
+        repo.arc(&worktree)
+            .env("T3CODE_HOME", t3_home)
+            .env("T3CODE_THREAD_ID", thread_id)
+            .env("ARC_SESSION_LINK", &session_link)
+            .args(["snapshot", slug]),
+    );
+    repo.arc(&worktree)
+        .args(["verify", slug, "--gate", "smoke"])
+        .assert()
+        .success();
+    repo.arc(&worktree)
+        .args(["review", slug, "--verdict", "approved"])
+        .assert()
+        .success();
+    (change_id, worktree)
+}
+
+#[test]
+fn integrate_queue_emits_confined_t3_settle_cues() {
+    let repo = repo_with_gates();
+    let t3_home = setup_t3_env(&repo, "env-1");
+
+    // 1. Same thread: silent on --dry-run --json; stderr cue without echoing link otherwise.
+    let (same_id, _same_wt) =
+        approved_change_with_t3(&repo, &t3_home, "thr-same", "t3-same", &[], None);
+    let same_link = "t3-thread://v2/env-1/thr-same";
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["show", &same_id, "--json"]))["opened_session_link"],
+        same_link
+    );
+    let dry_json = repo
+        .arc(&repo.root)
+        .env("T3CODE_HOME", &t3_home)
+        .env("T3CODE_THREAD_ID", "thr-same")
+        .args(["integrate", &same_id, "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry_json.status.success());
+    let _: serde_json::Value = serde_json::from_slice(&dry_json.stdout).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&dry_json.stderr).contains("t3 thread linked"),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&dry_json.stderr)
+    );
+    let same_out = repo
+        .arc(&repo.root)
+        .env("T3CODE_HOME", &t3_home)
+        .env("T3CODE_THREAD_ID", "thr-same")
+        .args(["integrate", &same_id])
+        .output()
+        .unwrap();
+    assert!(
+        same_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&same_out.stderr)
+    );
+    let same_stdout = String::from_utf8_lossy(&same_out.stdout);
+    let same_stderr = String::from_utf8_lossy(&same_out.stderr);
+    assert!(!same_stdout.contains("t3 thread linked"), "{same_stdout}");
+    assert!(
+        same_stderr
+            .contains("t3 thread linked (current thread); settle with t3_thread_organize if done"),
+        "{same_stderr}"
+    );
+    assert!(!same_stderr.contains(same_link), "{same_stderr}");
+
+    // 2. Different thread: stderr cue names the recorded t3-thread:// link.
+    let (diff_id, _diff_wt) =
+        approved_change_with_t3(&repo, &t3_home, "thr-origin", "t3-diff", &[], None);
+    let diff_out = repo
+        .arc(&repo.root)
+        .env("T3CODE_HOME", &t3_home)
+        .env("T3CODE_THREAD_ID", "thr-other")
+        .args(["integrate", &diff_id])
+        .output()
+        .unwrap();
+    assert!(
+        diff_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let diff_stdout = String::from_utf8_lossy(&diff_out.stdout);
+    let diff_stderr = String::from_utf8_lossy(&diff_out.stderr);
+    assert!(!diff_stdout.contains("t3 thread linked"), "{diff_stdout}");
+    assert!(
+        diff_stderr.contains(
+            "t3 thread linked: t3-thread://v2/env-1/thr-origin; settle with t3_thread_organize if done"
+        ),
+        "{diff_stderr}"
+    );
+
+    // 3. Unset T3CODE_THREAD_ID: silent even when opened_session_link is recorded.
+    let (silent_id, _silent_wt) =
+        approved_change_with_t3(&repo, &t3_home, "thr-silent", "t3-silent", &[], None);
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["show", &silent_id, "--json"]))
+            ["opened_session_link"],
+        "t3-thread://v2/env-1/thr-silent"
+    );
+    let silent_out = repo
+        .arc(&repo.root)
+        .args(["integrate", &silent_id])
+        .output()
+        .unwrap();
+    assert!(
+        silent_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&silent_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&silent_out.stdout).contains("t3 thread linked"),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&silent_out.stdout)
+    );
+    assert!(
+        !String::from_utf8_lossy(&silent_out.stderr).contains("t3 thread linked"),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&silent_out.stderr)
+    );
+}
+
+#[test]
+fn integrate_together_deduplicates_t3_settle_cues_and_respects_confinement() {
+    let repo = repo_with_gates();
+    let t3_home = setup_t3_env(&repo, "env-1");
+    let (a_id, a_wt) =
+        approved_change_with_t3(&repo, &t3_home, "thr-shared", "t3-stack-a", &[], None);
+    let a_head = repo.head(&a_wt);
+    let (b_id, _b_wt) = approved_change_with_t3(
+        &repo,
+        &t3_home,
+        "thr-shared",
+        "t3-stack-b",
+        &[&a_id],
+        Some(&a_head),
+    );
+
+    // Silent under --dry-run --json even when T3CODE_THREAD_ID is set.
+    let dry_json = repo
+        .arc(&repo.root)
+        .env("T3CODE_HOME", &t3_home)
+        .env("T3CODE_THREAD_ID", "thr-acting")
+        .args([
+            "integrate",
+            "--together",
+            &a_id,
+            &b_id,
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_json.status.success());
+    let _: serde_json::Value = serde_json::from_slice(&dry_json.stdout).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&dry_json.stderr).contains("t3 thread linked"),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&dry_json.stderr)
+    );
+
+    // Single deduplicated stderr cue across two changes sharing one T3 thread.
+    let out = repo
+        .arc(&repo.root)
+        .env("T3CODE_HOME", &t3_home)
+        .env("T3CODE_THREAD_ID", "thr-acting")
+        .args(["integrate", "--together", &a_id, &b_id])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out_stdout = String::from_utf8_lossy(&out.stdout);
+    let out_stderr = String::from_utf8_lossy(&out.stderr);
+    let expected =
+        "t3 thread linked: t3-thread://v2/env-1/thr-shared; settle with t3_thread_organize if done";
+    assert!(!out_stdout.contains("t3 thread linked"), "{out_stdout}");
+    assert_eq!(
+        out_stderr.matches(expected).count(),
+        1,
+        "expected exactly one deduplicated cue in stderr:\n{out_stderr}"
+    );
+
+    // Silent when T3CODE_THREAD_ID is unset.
+    let repo2 = repo_with_gates();
+    let t3_home2 = setup_t3_env(&repo2, "env-1");
+    let (c_id, c_wt) =
+        approved_change_with_t3(&repo2, &t3_home2, "thr-quiet", "t3-quiet-c", &[], None);
+    let c_head = repo2.head(&c_wt);
+    let (d_id, _d_wt) = approved_change_with_t3(
+        &repo2,
+        &t3_home2,
+        "thr-quiet",
+        "t3-quiet-d",
+        &[&c_id],
+        Some(&c_head),
+    );
+    assert_eq!(
+        json_stdout(repo2.arc(&repo2.root).args(["show", &c_id, "--json"]))["opened_session_link"],
+        "t3-thread://v2/env-1/thr-quiet"
+    );
+    let quiet = repo2
+        .arc(&repo2.root)
+        .args(["integrate", "--together", &c_id, &d_id])
+        .output()
+        .unwrap();
+    assert!(
+        quiet.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&quiet.stdout).contains("t3 thread linked"),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&quiet.stdout)
+    );
+    assert!(
+        !String::from_utf8_lossy(&quiet.stderr).contains("t3 thread linked"),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+}

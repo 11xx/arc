@@ -4358,3 +4358,117 @@ fn close_abandoned_cleanup_enforces_i10_worktree_branch_and_slot_guards() {
     );
     assert!(branch_exists("arc/slot-dirty"));
 }
+
+#[test]
+fn close_abandoned_cleanup_emits_confined_t3_settle_cues() {
+    let repo = Repo::new();
+    let t3_home = repo.home.join(".t3");
+    let userdata = t3_home.join("userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::write(userdata.join("environment-id"), "env-1\n").unwrap();
+
+    // 1. Different thread: stderr cue names the recorded t3-thread:// link.
+    let diff_id = opened_change_id(&stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("T3CODE_THREAD_ID", "thr-close-orig")
+            .env("ARC_SESSION_LINK", "t3-thread://v2/env-1/thr-close-orig")
+            .args(["begin", "close-t3-diff"]),
+    ));
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["show", &diff_id, "--json"]))["opened_session_link"],
+        "t3-thread://v2/env-1/thr-close-orig"
+    );
+    let diff_out = repo
+        .arc(&repo.root)
+        .env("T3CODE_HOME", &t3_home)
+        .env("T3CODE_THREAD_ID", "thr-close-other")
+        .args(["close", &diff_id, "--abandoned", "--cleanup"])
+        .output()
+        .unwrap();
+    assert!(
+        diff_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&diff_out.stdout).contains("t3 thread linked"),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&diff_out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&diff_out.stderr).contains(
+            "t3 thread linked: t3-thread://v2/env-1/thr-close-orig; settle with t3_thread_organize if done"
+        ),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+
+    // 2. Same thread: stderr cue says (current thread) without repeating the link.
+    let same_id = opened_change_id(&stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("T3CODE_THREAD_ID", "thr-close-same")
+            .env("ARC_SESSION_LINK", "t3-thread://v2/env-1/thr-close-same")
+            .args(["begin", "close-t3-same"]),
+    ));
+    let same_link = "t3-thread://v2/env-1/thr-close-same";
+    let same_out = repo
+        .arc(&repo.root)
+        .env("T3CODE_HOME", &t3_home)
+        .env("T3CODE_THREAD_ID", "thr-close-same")
+        .args(["close", &same_id, "--abandoned", "--cleanup"])
+        .output()
+        .unwrap();
+    assert!(
+        same_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&same_out.stderr)
+    );
+    let same_stderr = String::from_utf8_lossy(&same_out.stderr);
+    assert!(
+        !String::from_utf8_lossy(&same_out.stdout).contains("t3 thread linked"),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&same_out.stdout)
+    );
+    assert!(
+        same_stderr
+            .contains("t3 thread linked (current thread); settle with t3_thread_organize if done"),
+        "stderr:\n{same_stderr}"
+    );
+    assert!(!same_stderr.contains(same_link), "stderr:\n{same_stderr}");
+
+    // 3. Unset T3CODE_THREAD_ID: silent even when opened_session_link is recorded.
+    let silent_id = opened_change_id(&stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("T3CODE_THREAD_ID", "thr-close-silent")
+            .env("ARC_SESSION_LINK", "t3-thread://v2/env-1/thr-close-silent")
+            .args(["begin", "close-t3-silent"]),
+    ));
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["show", &silent_id, "--json"]))
+            ["opened_session_link"],
+        "t3-thread://v2/env-1/thr-close-silent"
+    );
+    let silent_out = repo
+        .arc(&repo.root)
+        .args(["close", &silent_id, "--abandoned", "--cleanup"])
+        .output()
+        .unwrap();
+    assert!(
+        silent_out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&silent_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&silent_out.stdout).contains("t3 thread linked"),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&silent_out.stdout)
+    );
+    assert!(
+        !String::from_utf8_lossy(&silent_out.stderr).contains("t3 thread linked"),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&silent_out.stderr)
+    );
+}

@@ -10392,6 +10392,7 @@ fn integrate_one(
         &format!("integrated {change_id} at {merged}"),
     );
     advise_plan_promotions(&store, &st);
+    crate::host::t3::emit_settle_cues(&[&st], json);
     super::slots::release_change_slot(ctx, &store, &st, Some(&merged), Some(&st.branch));
 
     if selection.cleanup.enabled {
@@ -11912,6 +11913,7 @@ pub fn close(ctx: &Ctx, reference: &str, args: CloseArgs) -> Result<()> {
     }
     crate::journal::auto_log(ctx, &st.slug, &format!("closed change {change_id}"));
     advise_plan_promotions(&store, &st);
+    crate::host::t3::emit_settle_cues(&[&st], false);
     super::slots::release_change_slot(ctx, &store, &st, None, None);
     if cleanup {
         let style = crate::style::resolved_style(

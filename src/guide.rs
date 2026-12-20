@@ -2521,6 +2521,13 @@ RUN A CHANGE
   branches holding extra unrecorded commits are kept with a manual `git branch
   -D` command.
 
+  After integration, atomic landing, or `arc close`, when `T3CODE_THREAD_ID`
+  is set to a valid segment and `--json` is not requested, arc prints one
+  deduplicated stderr cue per linked `t3-thread://` recorded on the closed
+  changes, naming the link for another thread or `(current thread)` without
+  repeating it for the acting thread, to settle with `t3_thread_organize`.
+  Plain terminals, CI, and `--json` output emit nothing.
+
   Release copy is recorded per change and rendered at release; arc imposes
   no file convention. While an open change has no changelog record, `arc
   status` and `arc check` advise one under the code `no-changelog-entry`,

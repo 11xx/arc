@@ -4598,7 +4598,7 @@ fn commit(
     drop(_transitions);
     drop(_graph);
     drop(_target);
-    finish_with_cleanup(ctx, store, &intent, args.cleanup, args.discard)?;
+    finish_with_cleanup(ctx, store, &intent, args.cleanup, args.discard, args.json)?;
     Ok(0)
 }
 
@@ -4681,7 +4681,7 @@ fn record_baseline(ctx: &Ctx, store: &Store, intent: &landing::Intent) -> Result
 /// Cleanup after publication: the applied ref, the intent, and each member's
 /// retention pins.
 fn finish(ctx: &Ctx, store: &Store, intent: &landing::Intent) -> Result<()> {
-    finish_with_cleanup(ctx, store, intent, None, None)
+    finish_with_cleanup(ctx, store, intent, None, None, false)
 }
 
 fn finish_with_cleanup(
@@ -4690,6 +4690,7 @@ fn finish_with_cleanup(
     intent: &landing::Intent,
     cleanup: Option<bool>,
     discard: Option<crate::style::Discard>,
+    json: bool,
 ) -> Result<()> {
     let completion = intent
         .completion
@@ -4717,6 +4718,8 @@ fn finish_with_cleanup(
         }
     }
     super::gatekeeping::advise_plan_promotions_for(store, &landed_states);
+    let landed_refs: Vec<&ChangeState> = landed_states.iter().collect();
+    crate::host::t3::emit_settle_cues(&landed_refs, json);
     let applied = landing::applied_ref(&intent.attempt);
     if gitio::fresh_read(|| gitio::ref_value(&ctx.cwd, &applied))?.is_some() {
         gitio::delete_ref(&ctx.cwd, &applied)?;
