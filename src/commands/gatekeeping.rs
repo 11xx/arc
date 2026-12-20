@@ -11625,6 +11625,7 @@ pub struct CloseArgs {
     pub abandoned: bool,
     pub superseded_by: Option<String>,
     pub external_reference: Option<String>,
+    pub cleanup: bool,
 }
 
 pub fn close(ctx: &Ctx, reference: &str, args: CloseArgs) -> Result<()> {
@@ -11638,6 +11639,7 @@ pub fn close(ctx: &Ctx, reference: &str, args: CloseArgs) -> Result<()> {
         abandoned,
         superseded_by,
         external_reference,
+        cleanup,
     } = args;
     let store = ctx.store()?;
     let change_id = store.resolve_change(reference)?;
@@ -11683,6 +11685,7 @@ pub fn close(ctx: &Ctx, reference: &str, args: CloseArgs) -> Result<()> {
             bail!("--external-reference requires --assert-integrated");
         }
     }
+    let is_asserted = assert_integrated.is_some();
     let (payload, integrated_rev, derived_summary) =
         match (assert_integrated, abandoned, superseded_by) {
             (Some(rev), false, None) => {
@@ -11839,7 +11842,7 @@ pub fn close(ctx: &Ctx, reference: &str, args: CloseArgs) -> Result<()> {
                 None,
                 None,
             ),
-            (None, false, Some(other)) => {
+            (None, _, Some(other)) => {
                 let other_id = store.resolve_change(&other)?;
                 (
                     Payload::ChangeClosed {
@@ -11852,7 +11855,7 @@ pub fn close(ctx: &Ctx, reference: &str, args: CloseArgs) -> Result<()> {
                 )
             }
             _ => bail!(
-            "provide exactly one of --assert-integrated <rev>, --abandoned, --superseded <change>"
+            "provide --assert-integrated <rev>, --abandoned, or --superseded/--superseded-by <change>"
         ),
         };
     let mut ev = ctx.event(&store, &change_id, payload)?;
@@ -11878,6 +11881,40 @@ pub fn close(ctx: &Ctx, reference: &str, args: CloseArgs) -> Result<()> {
     crate::journal::auto_log(ctx, &st.slug, &format!("closed change {change_id}"));
     advise_plan_promotions(&store, &st);
     super::slots::release_change_slot(ctx, &store, &st, None, None);
+    if cleanup {
+        let style = crate::style::resolved_style(
+            &ctx.cwd,
+            &st.target_branch,
+            crate::style::StyleFlags::default(),
+        )
+        .map(|resolved| CleanupStyle::from(&resolved))
+        .unwrap_or(CleanupStyle {
+            enabled: true,
+            discard: crate::style::Discard::Artifacts,
+            disposable: Vec::new(),
+        });
+        match gitio::primary_worktree(&ctx.cwd) {
+            Ok(target) => {
+                let result = if is_asserted {
+                    cleanup::cleanup_integrated_change(ctx, &st, &target, &ctx.cwd, &style)
+                } else {
+                    cleanup::cleanup_abandoned_change(ctx, &st, &target, &ctx.cwd, &style)
+                };
+                if let Err(error) = result {
+                    eprintln!(
+                        "warning: closure recorded; cleanup for branch {} failed: {error:#}",
+                        st.branch
+                    );
+                    println!("kept branch {}: cleanup could not complete", st.branch);
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "warning: closure recorded; cleanup skipped (cannot locate primary worktree): {error:#}"
+                );
+            }
+        }
+    }
     Ok(())
 }
 

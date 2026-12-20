@@ -1866,3 +1866,248 @@ fn duplicate_folds_cover_status_line_is_blocked_list_and_message_list() {
         repo.arc(&repo.root).args(bad).assert().failure();
     }
 }
+
+/// Claim: `catchup` emits non-authoritative disposition evidence (`authoritative:
+/// false`) for drifted/superseded open changes and stale (>14d) open journal
+/// todos and handoffs with copyable commands, caps text rows at 5 unless `--all`
+/// is passed, and mutates neither ledger nor journal state.
+#[test]
+fn catchup_reports_non_authoritative_disposition_evidence_for_changes_and_artifacts() {
+    let repo = Repo::new();
+    let worktree_of = |out: &str| {
+        PathBuf::from(
+            out.lines()
+                .find_map(|line| line.strip_prefix("worktree: "))
+                .unwrap_or_else(|| panic!("no worktree line in {out}")),
+        )
+    };
+    let jdir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+
+    // Write a stale (>14d) todo and handoff by backdating their filename stamp
+    // and events.jsonl records inside the isolated fixture journal.
+    let body = repo.home.join("disp-body.md");
+    fs::write(&body, "aged item body\n").unwrap();
+    let todo_path = PathBuf::from(
+        stdout(repo.arc(&repo.root).args([
+            "journal",
+            "todo",
+            "aged-todo",
+            "--body-file",
+            body.to_str().unwrap(),
+        ]))
+        .trim()
+        .to_string(),
+    );
+    let handoff_path = PathBuf::from(
+        stdout(repo.arc(&repo.root).args([
+            "journal",
+            "handoff",
+            "aged-handoff",
+            "--body-file",
+            body.to_str().unwrap(),
+        ]))
+        .trim()
+        .to_string(),
+    );
+    let orig_todo = todo_path.file_name().unwrap().to_str().unwrap().to_string();
+    let orig_handoff = handoff_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let old_dt = chrono::Utc::now() - chrono::Duration::days(20);
+    let old_stamp = old_dt.format("%Y%m%dT%H%M%SZ").to_string();
+    let old_rfc3339 = old_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let aged_todo = format!("{old_stamp}-aged-todo-todo.md");
+    let aged_handoff = format!("{old_stamp}-aged-handoff-handoff.md");
+    fs::rename(&todo_path, jdir.join(&aged_todo)).unwrap();
+    fs::rename(&handoff_path, jdir.join(&aged_handoff)).unwrap();
+    let events_file = jdir.join("events.jsonl");
+    let updated_events: String = fs::read_to_string(&events_file)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+            if value["file"] == orig_todo {
+                value["file"] = serde_json::json!(aged_todo);
+                value["ts"] = serde_json::json!(old_rfc3339);
+            } else if value["file"] == orig_handoff {
+                value["file"] = serde_json::json!(aged_handoff);
+                value["ts"] = serde_json::json!(old_rfc3339);
+            }
+            serde_json::to_string(&value).unwrap()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&events_file, updated_events).unwrap();
+
+    // Open a winner change that modifies shared.rs and cites the aged todo,
+    // snapshot it, and close it as integrated on master so master drifts ahead.
+    let winner_out = stdout(repo.arc(&repo.root).args(["begin", "winner"]));
+    let winner_id = opened_change_id(&winner_out);
+    let winner_wt = worktree_of(&winner_out);
+    fs::write(winner_wt.join("shared.rs"), "winner v1\n").unwrap();
+    git(&winner_wt, &["add", "shared.rs"]);
+    git(&winner_wt, &["commit", "-m", "feat: winner updates shared"]);
+    repo.arc(&winner_wt)
+        .args(["snapshot", &winner_id, "--journal-ref", &aged_todo])
+        .assert()
+        .success();
+    let winner_head = repo.head(&winner_wt);
+
+    // Open drifted-dup BEFORE master advances, also touching shared.rs and
+    // citing the same aged todo via snapshot --journal-ref.
+    let dup_out = stdout(repo.arc(&repo.root).args(["begin", "drifted-dup"]));
+    let dup_id = opened_change_id(&dup_out);
+    let dup_wt = worktree_of(&dup_out);
+    fs::write(dup_wt.join("shared.rs"), "dup v1\n").unwrap();
+    git(&dup_wt, &["add", "shared.rs"]);
+    git(&dup_wt, &["commit", "-m", "feat: dup updates shared"]);
+    repo.arc(&dup_wt)
+        .args(["snapshot", &dup_id, "--journal-ref", &aged_todo])
+        .assert()
+        .success();
+
+    // Open four extra drifted changes so total disposition rows exceed 5.
+    for idx in 0..4 {
+        let slug = format!("extra-drift-{idx}");
+        let out = stdout(repo.arc(&repo.root).args(["begin", &slug]));
+        let wt = worktree_of(&out);
+        fs::write(wt.join(format!("extra-{idx}.txt")), "x\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", "feat: extra"]);
+    }
+
+    // Fast-forward master to winner_head and assert winner integrated.
+    git(&repo.root, &["merge", "--ff-only", &winner_head]);
+    repo.arc(&repo.root)
+        .args(["close", &winner_id, "--assert-integrated", &winner_head])
+        .assert()
+        .success();
+
+    let events_before = fs::read_to_string(&events_file).unwrap();
+    let dup_before = json_stdout(repo.arc(&repo.root).args(["show", &dup_id, "--json"]));
+
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "0", "--json"]),
+    );
+    assert_eq!(json["schema"], "arc-catchup/12", "{json}");
+    let disp = &json["disposition"];
+    assert_eq!(disp["authoritative"], false, "{disp}");
+
+    let dup_row = disp["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["change_id"] == dup_id)
+        .unwrap_or_else(|| panic!("missing {dup_id} in {disp}"));
+    assert!(
+        dup_row["base_drift_commits"].as_u64().unwrap_or(0) >= 1,
+        "{dup_row}"
+    );
+    assert!(
+        dup_row["target_path_overlap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "shared.rs"),
+        "{dup_row}"
+    );
+    assert!(
+        dup_row["supersession_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["change_id"] == winner_id),
+        "{dup_row}"
+    );
+    assert!(
+        dup_row["range_diff_hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("git range-diff")),
+        "{dup_row}"
+    );
+    assert!(
+        dup_row["suggested_commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cmd| cmd.as_str().is_some_and(|c| c.contains(&format!(
+                "arc close {dup_id} --abandoned --cleanup --superseded-by {winner_id}"
+            )))),
+        "{dup_row}"
+    );
+
+    let artifacts = disp["artifacts"].as_array().unwrap();
+    let todo_row = artifacts
+        .iter()
+        .find(|row| row["file"] == aged_todo)
+        .unwrap_or_else(|| panic!("missing {aged_todo} in {disp}"));
+    assert!(todo_row["age_days"].as_u64().unwrap() >= 14, "{todo_row}");
+    assert_eq!(todo_row["claimed"], false, "{todo_row}");
+    assert!(
+        todo_row["supersession_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == &winner_id),
+        "{todo_row}"
+    );
+    assert!(
+        todo_row["suggested_commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cmd| cmd
+                .as_str()
+                .is_some_and(|c| c.contains("arc journal consume") && c.contains("superseded"))),
+        "{todo_row}"
+    );
+
+    let handoff_row = artifacts
+        .iter()
+        .find(|row| row["file"] == aged_handoff)
+        .unwrap_or_else(|| panic!("missing {aged_handoff} in {disp}"));
+    assert!(
+        handoff_row["age_days"].as_u64().unwrap() >= 14,
+        "{handoff_row}"
+    );
+    assert_eq!(handoff_row["claimed"], false, "{handoff_row}");
+    assert!(
+        handoff_row["suggested_commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cmd| cmd
+                .as_str()
+                .is_some_and(|c| c == format!("arc claim {aged_handoff}"))),
+        "{handoff_row}"
+    );
+
+    // Default text output caps disposition rows at 5; --all shows all 7.
+    let capped = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    assert!(
+        capped.contains("disposition evidence (non-authoritative, 5 change(s), 2 artifact(s)):"),
+        "{capped}"
+    );
+    assert!(capped.contains("(+2 more: arc catchup --all)"), "{capped}");
+    let expanded = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "0", "--all"]),
+    );
+    assert!(expanded.contains(&aged_todo), "{expanded}");
+    assert!(expanded.contains(&aged_handoff), "{expanded}");
+    assert!(
+        !expanded.contains("(+2 more: arc catchup --all)"),
+        "{expanded}"
+    );
+
+    // Read-only guarantee: neither journal events nor ledger state changed.
+    assert_eq!(fs::read_to_string(&events_file).unwrap(), events_before);
+    let dup_after = json_stdout(repo.arc(&repo.root).args(["show", &dup_id, "--json"]));
+    assert_eq!(dup_after["closure"], dup_before["closure"]);
+    assert_eq!(dup_after["claim"], dup_before["claim"]);
+}

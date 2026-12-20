@@ -2501,6 +2501,17 @@ RUN A CHANGE
   keeps branches recorded with `branch_created: false` (`kept branch <branch>:
   not created by arc`), while `true` or legacy absent values still delete.
 
+  `arc close <CHANGE> --abandoned --cleanup [--superseded-by <CHANGE>]`
+  applies the same worktree ownership, symlink, sandbox, and cleanliness guards
+  after recording closure (`--superseded-by` is an alias for `--superseded`;
+  combining it with `--abandoned` records `superseded`). Without `--cleanup`,
+  `close` removes neither worktrees nor branches. Clean leased slots release
+  and detach while dirty or busy slots stay leased with release instructions.
+  With `--cleanup`, an unmerged branch is force-deleted only when
+  `branch_created: true` and its tip equals `base` or a recorded patchset head;
+  branches holding extra unrecorded commits are kept with a manual `git branch
+  -D` command.
+
   Release copy is recorded per change and rendered at release; arc imposes
   no file convention. While an open change has no changelog record, `arc
   status` and `arc check` advise one under the code `no-changelog-entry`,
@@ -3204,7 +3215,11 @@ END A SESSION (what the next one reads)
   --note`), since a deferral living only in a transcript was dropped rather
   than deferred. A session stopping midstream writes a handoff (`journal
   handoff --derive`), which is cheap enough to write at any interruption
-  because only what was learned has to be written by hand. And anything worth
+  because only what was learned has to be written by hand. Adding
+  `--release-claims` releases live claims held by the acting session on open
+  ledger changes (when a repository ledger exists) and unconsumed journal
+  artifacts (with outcome `paused`), printing `released claim: <id-or-file>` or
+  `released claims: none` when none are held. And anything worth
   doing that is not this change's work — a gap in another tool, a proposal, a
   field datum about a model — is filed in the owning project's journal when
   it is noticed (`journal todo` or `journal feature-request`, with `--source`

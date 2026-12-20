@@ -4104,3 +4104,257 @@ fn t3_worktree_non_adopting_edge_cases_proceed_with_hints() {
     assert_eq!(tgt_state["branch_created"], true);
     assert!(tgt_state["checkout_host"].is_null(), "{tgt_state}");
 }
+
+/// Claim: `arc close --abandoned --cleanup [--superseded-by <winner>]` enforces
+/// I10 worktree, slot, and branch guards: removes clean arc-owned worktrees and
+/// recorded-head arc-created branches, releases clean leased slots while
+/// keeping dirty ones, keeps dirty worktrees, keeps branches with unrecorded
+/// commits beyond patchsets, keeps T3 host-owned worktrees, and keeps adopted
+/// branches (`branch_created: false`) with exact messages.
+#[test]
+fn close_abandoned_cleanup_enforces_i10_worktree_branch_and_slot_guards() {
+    let repo = Repo::new();
+
+    // Helper closures for parsing worktree paths and checking branch existence.
+    let worktree_of = |out: &str| {
+        PathBuf::from(
+            out.lines()
+                .find_map(|line| line.strip_prefix("worktree: "))
+                .unwrap_or_else(|| panic!("no worktree line in {out}")),
+        )
+    };
+    let branch_exists = |name: &str| {
+        Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{name}"),
+            ])
+            .current_dir(&repo.root)
+            .status()
+            .unwrap()
+            .success()
+    };
+
+    // 1. --cleanup without a closure mode refuses cleanly and leaves the change open.
+    let no_mode_out = stdout(repo.arc(&repo.root).args(["begin", "no-mode"]));
+    let no_mode_id = opened_change_id(&no_mode_out);
+    let no_mode_wt = worktree_of(&no_mode_out);
+    repo.arc(&repo.root)
+        .args(["close", &no_mode_id, "--cleanup"])
+        .assert()
+        .failure();
+    assert!(no_mode_wt.exists());
+    assert!(branch_exists("arc/no-mode"));
+
+    // 2. Default close --abandoned without --cleanup leaves worktree and branch intact.
+    repo.arc(&repo.root)
+        .args(["close", &no_mode_id, "--abandoned"])
+        .assert()
+        .success();
+    assert!(no_mode_wt.exists());
+    assert!(branch_exists("arc/no-mode"));
+
+    // 3. Clean arc-owned worktree at base: --abandoned --cleanup removes both.
+    let clean_base_out = stdout(repo.arc(&repo.root).args(["begin", "clean-base"]));
+    let clean_base_id = opened_change_id(&clean_base_out);
+    let clean_base_wt = worktree_of(&clean_base_out);
+    let clean_base_msg =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["close", &clean_base_id, "--abandoned", "--cleanup"]),
+        );
+    assert!(
+        clean_base_msg.contains(&format!("removed worktree {}", clean_base_wt.display())),
+        "{clean_base_msg}"
+    );
+    assert!(
+        clean_base_msg.contains("deleted branch arc/clean-base"),
+        "{clean_base_msg}"
+    );
+    assert!(!clean_base_wt.exists());
+    assert!(!branch_exists("arc/clean-base"));
+
+    // 4. Clean arc-owned worktree at recorded patchset head with --abandoned
+    // --cleanup --superseded-by records superseded and removes worktree + branch.
+    let winner_id = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "winner-ref"])));
+    let ps_out = stdout(repo.arc(&repo.root).args(["begin", "clean-ps"]));
+    let ps_id = opened_change_id(&ps_out);
+    let ps_wt = worktree_of(&ps_out);
+    fs::write(ps_wt.join("ps.txt"), "recorded\n").unwrap();
+    git(&ps_wt, &["add", "ps.txt"]);
+    git(&ps_wt, &["commit", "-m", "feat: recorded commit"]);
+    repo.arc(&ps_wt)
+        .args(["snapshot", &ps_id])
+        .assert()
+        .success();
+    let ps_msg = stdout(repo.arc(&repo.root).args([
+        "close",
+        &ps_id,
+        "--abandoned",
+        "--cleanup",
+        "--superseded-by",
+        &winner_id,
+    ]));
+    assert!(
+        ps_msg.contains(&format!("removed worktree {}", ps_wt.display())),
+        "{ps_msg}"
+    );
+    assert!(ps_msg.contains("deleted branch arc/clean-ps"), "{ps_msg}");
+    assert!(!ps_wt.exists());
+    assert!(!branch_exists("arc/clean-ps"));
+    let ps_state = json_stdout(repo.arc(&repo.root).args(["show", &ps_id, "--json"]));
+    assert_eq!(ps_state["closure"]["outcome"], "superseded", "{ps_state}");
+    assert_eq!(
+        ps_state["closure"]["superseded_by"], winner_id,
+        "{ps_state}"
+    );
+
+    // 5. Dirty arc-owned worktree: keeps worktree and branch.
+    let dirty_out = stdout(repo.arc(&repo.root).args(["begin", "dirty-drop"]));
+    let dirty_id = opened_change_id(&dirty_out);
+    let dirty_wt = worktree_of(&dirty_out);
+    fs::write(dirty_wt.join("untracked.txt"), "keep me\n").unwrap();
+    let dirty_msg =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["close", &dirty_id, "--abandoned", "--cleanup"]),
+        );
+    assert!(
+        dirty_msg.contains(&format!("kept worktree {}", dirty_wt.display()))
+            && dirty_msg.contains("holds local content"),
+        "{dirty_msg}"
+    );
+    assert!(
+        dirty_msg.contains("kept branch arc/dirty-drop: checked out in kept worktree"),
+        "{dirty_msg}"
+    );
+    assert!(dirty_wt.join("untracked.txt").exists());
+    assert!(branch_exists("arc/dirty-drop"));
+
+    // 6. Clean arc-owned worktree with unrecorded extra commit beyond patchsets:
+    // removes worktree and keeps branch with exact manual deletion message.
+    let extra_out = stdout(repo.arc(&repo.root).args(["begin", "extra-commit"]));
+    let extra_id = opened_change_id(&extra_out);
+    let extra_wt = worktree_of(&extra_out);
+    fs::write(extra_wt.join("one.txt"), "1\n").unwrap();
+    git(&extra_wt, &["add", "one.txt"]);
+    git(&extra_wt, &["commit", "-m", "feat: recorded"]);
+    repo.arc(&extra_wt)
+        .args(["snapshot", &extra_id])
+        .assert()
+        .success();
+    fs::write(extra_wt.join("two.txt"), "2\n").unwrap();
+    git(&extra_wt, &["add", "two.txt"]);
+    git(&extra_wt, &["commit", "-m", "feat: unrecorded"]);
+    let unrecorded_tip = repo.head(&extra_wt);
+    let extra_msg =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["close", &extra_id, "--abandoned", "--cleanup"]),
+        );
+    assert!(
+        extra_msg.contains(&format!("removed worktree {}", extra_wt.display())),
+        "{extra_msg}"
+    );
+    assert!(
+        extra_msg.contains(
+            "kept branch arc/extra-commit: holds commits beyond recorded patchsets; delete manually with git branch -D arc/extra-commit"
+        ),
+        "{extra_msg}"
+    );
+    assert!(!extra_wt.exists());
+    assert_eq!(
+        git_out(&repo.root, &["rev-parse", "arc/extra-commit"]),
+        unrecorded_tip
+    );
+
+    // 7. T3 host-owned worktree + adopted branch: keeps worktree with exact message.
+    let t3_home = repo.home.join(".t3");
+    let t3_wt = add_t3_worktree(&repo, &t3_home, "t3-drop", Some("t3/drop-host"));
+    let t3_out = stdout(
+        repo.arc(&t3_wt)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["begin", "t3-drop-change"]),
+    );
+    let t3_id = opened_change_id(&t3_out);
+    let t3_msg = stdout(
+        repo.arc(&repo.root)
+            .args(["close", &t3_id, "--abandoned", "--cleanup"]),
+    );
+    assert!(
+        t3_msg.contains(&format!(
+            "kept worktree {}: host-owned (t3); settling the T3 thread releases it",
+            t3_wt.display()
+        )),
+        "{t3_msg}"
+    );
+    assert!(t3_wt.exists());
+    assert!(branch_exists("t3/drop-host"));
+
+    // 8. Adopted branch (branch_created: false) with no worktree: keeps branch
+    // with exact not-created-by-arc message.
+    git(&repo.root, &["branch", "adopted-ext"]);
+    let adopted_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "adopted-drop",
+        "--adopt",
+        "adopted-ext",
+    ])));
+    let adopted_msg =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["close", &adopted_id, "--abandoned", "--cleanup"]),
+        );
+    assert!(
+        adopted_msg.contains("kept branch adopted-ext: not created by arc"),
+        "{adopted_msg}"
+    );
+    assert!(branch_exists("adopted-ext"));
+
+    // 9. Slot pool: clean leased slot releases and deletes its recorded-head branch;
+    // dirty leased slot stays leased with release instructions.
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/worktrees.toml"),
+        "[slots]\nsize = 2\nretain = [\"target\"]\n",
+    )
+    .unwrap();
+    git(&repo.root, &["checkout", "master"]);
+    git(&repo.root, &["add", ".arc/worktrees.toml"]);
+    git(&repo.root, &["commit", "-m", "test: declare slot pool"]);
+
+    let slot_clean_out = stdout(repo.arc(&repo.root).args(["begin", "slot-clean", "--slot"]));
+    let slot_clean_id = opened_change_id(&slot_clean_out);
+    let slot_clean_msg =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["close", &slot_clean_id, "--abandoned", "--cleanup"]),
+        );
+    assert!(
+        slot_clean_msg.contains("released slot "),
+        "{slot_clean_msg}"
+    );
+    assert!(
+        slot_clean_msg.contains("deleted branch arc/slot-clean"),
+        "{slot_clean_msg}"
+    );
+    assert!(!branch_exists("arc/slot-clean"));
+
+    let slot_dirty_out = stdout(repo.arc(&repo.root).args(["begin", "slot-dirty", "--slot"]));
+    let slot_dirty_id = opened_change_id(&slot_dirty_out);
+    let slot_dirty_wt = worktree_of(&slot_dirty_out);
+    fs::write(slot_dirty_wt.join("wip.txt"), "dirty slot\n").unwrap();
+    let slot_dirty_msg =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["close", &slot_dirty_id, "--abandoned", "--cleanup"]),
+        );
+    assert!(slot_dirty_msg.contains("kept slot "), "{slot_dirty_msg}");
+    assert!(
+        slot_dirty_msg.contains("arc slots release "),
+        "{slot_dirty_msg}"
+    );
+    assert!(branch_exists("arc/slot-dirty"));
+}

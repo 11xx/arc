@@ -356,6 +356,10 @@ acknowledged_safe = [
   # it, and a defect shows up as a wrong screen rather than a wrong merge.
   "src/commands/debt_list.rs",
   "src/commands/diff.rs",
+  # Non-authoritative disposition evidence for `arc catchup`: reports stale or
+  # drifted changes and aged journal items with copyable commands and authorizes
+  # nothing.
+  "src/commands/disposition.rs",
   "src/commands/findings.rs",
   "src/commands/observe.rs",
   "src/commands/stats.rs",

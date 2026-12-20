@@ -4096,8 +4096,12 @@ enum Cmd {
         #[arg(long)]
         abandoned: bool,
         /// Superseded by another change
-        #[arg(long)]
+        #[arg(long, visible_alias = "superseded-by")]
         superseded: Option<String>,
+        /// Clean up the closed change's worktree, branch, and slot lease when
+        /// safe (requires --abandoned, --superseded, or --assert-integrated)
+        #[arg(long)]
+        cleanup: bool,
         /// Opaque upstream reference for an external approval at this patchset
         #[arg(long = "external-reference")]
         external_reference: Option<String>,
@@ -10308,6 +10312,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             derive_correspondence,
             abandoned,
             superseded,
+            cleanup,
             external_reference,
         } => {
             commands::close(
@@ -10323,6 +10328,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     abandoned,
                     superseded_by: superseded,
                     external_reference,
+                    cleanup,
                 },
             )?;
             Ok(0)

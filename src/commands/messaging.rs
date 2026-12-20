@@ -1724,6 +1724,79 @@ fn render_sibling_activity(rows: &[SiblingActivityRow], all: bool) {
     }
 }
 
+fn render_disposition(disposition: &crate::commands::disposition::DispositionEvidence, all: bool) {
+    if disposition.is_empty() {
+        return;
+    }
+    println!(
+        "disposition evidence (non-authoritative, {} change(s), {} artifact(s)):",
+        disposition.changes.len(),
+        disposition.artifacts.len()
+    );
+    let total = disposition.changes.len() + disposition.artifacts.len();
+    let cap = if all { total } else { 5 };
+    let mut shown = 0usize;
+    for row in &disposition.changes {
+        if shown >= cap {
+            break;
+        }
+        shown += 1;
+        let mut details = vec![
+            format!("age {}d", row.age_days),
+            format!("claim {}", row.claim_liveness),
+        ];
+        if let Some(drift) = row.base_drift_commits.filter(|count| *count > 0) {
+            details.push(format!("drift +{drift}"));
+        }
+        if !row.target_path_overlap.is_empty() {
+            details.push(format!("overlap: {}", row.target_path_overlap.join(", ")));
+        }
+        println!(
+            "  change {} ({}): {}",
+            row.change_id,
+            row.slug,
+            details.join(", ")
+        );
+        for candidate in &row.supersession_candidates {
+            println!(
+                "    superseded candidate: {} ({})",
+                candidate.change_id,
+                candidate.reasons.join(", ")
+            );
+        }
+        if let Some(hint) = &row.range_diff_hint {
+            println!("    range-diff: {hint}");
+        }
+        if !row.suggested_commands.is_empty() {
+            println!("    next: {}", row.suggested_commands.join(" | "));
+        }
+    }
+    for row in &disposition.artifacts {
+        if shown >= cap {
+            break;
+        }
+        shown += 1;
+        let claimed = if row.claimed { "yes" } else { "no" };
+        println!(
+            "  {} {}: age {}d, claimed {claimed}",
+            row.kind, row.file, row.age_days
+        );
+        if !row.supersession_candidates.is_empty() {
+            println!(
+                "    cited by integrated: {}",
+                row.supersession_candidates.join(", ")
+            );
+        }
+        if !row.suggested_commands.is_empty() {
+            println!("    next: {}", row.suggested_commands.join(" | "));
+        }
+    }
+    let omitted = total.saturating_sub(shown);
+    if omitted > 0 {
+        println!("  (+{omitted} more: arc catchup --all)");
+    }
+}
+
 fn parse_scan_bound_error(line: &str) -> Option<(&str, &str)> {
     let (harness, rest) = line.split_once(": incomplete session coverage after ")?;
     let count =
@@ -1979,6 +2052,16 @@ pub fn catchup(
         .map(crate::gate_suspension::in_force_on)
         .transpose()?
         .unwrap_or_default();
+    let disposition = crate::commands::disposition::collect(
+        &ctx.cwd,
+        has_git,
+        &states,
+        journal
+            .as_ref()
+            .map(crate::journal::Orientation::open_entries)
+            .unwrap_or(&[]),
+        chrono::Utc::now(),
+    );
     let intake = intake.finish();
 
     if json {
@@ -2027,6 +2110,9 @@ pub fn catchup(
         }
         if !sibling_activity.is_empty() {
             payload["sibling_activity"] = serde_json::to_value(&sibling_activity)?;
+        }
+        if !disposition.is_empty() {
+            payload["disposition"] = serde_json::to_value(&disposition)?;
         }
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(0);
@@ -2271,6 +2357,7 @@ pub fn catchup(
         println!("  no open changes");
     }
     render_sibling_activity(&sibling_activity, all);
+    render_disposition(&disposition, all);
     print!("{}", crate::guide::blocker_pointers(&instruction_blockers));
     match &filed {
         Ok(report) if report.stale_count > 0 => println!(

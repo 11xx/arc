@@ -19,6 +19,7 @@ mod cost_read;
 mod cost_table;
 pub(crate) mod debt_list;
 mod diff;
+pub mod disposition;
 mod doctor;
 mod external;
 pub mod feedback;

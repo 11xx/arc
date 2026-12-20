@@ -26489,3 +26489,146 @@ fn journal_list_filters_match_memories_filed_and_inventory() {
         .assert()
         .code(2);
 }
+
+/// Claim: `arc journal handoff --derive --release-claims` releases every live
+/// claim held by the acting session on open ledger changes and open journal
+/// artifacts (with outcome `paused`), leaves other sessions' claims untouched,
+/// and succeeds with `released claims: none` when zero claims are held.
+#[test]
+fn journal_handoff_release_claims_releases_only_acting_session_claims() {
+    let repo = Repo::new();
+    let body = repo.home.join("handoff-release.md");
+    fs::write(&body, "stopping midstream\n").unwrap();
+
+    let chg_a = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "rel-a"])));
+    let chg_b = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "rel-b"])));
+
+    let todo_a_path = PathBuf::from(
+        stdout(repo.arc(&repo.root).args([
+            "journal",
+            "todo",
+            "rel-todo-a",
+            "--body-file",
+            body.to_str().unwrap(),
+        ]))
+        .trim()
+        .to_string(),
+    );
+    let todo_b_path = PathBuf::from(
+        stdout(repo.arc(&repo.root).args([
+            "journal",
+            "todo",
+            "rel-todo-b",
+            "--body-file",
+            body.to_str().unwrap(),
+        ]))
+        .trim()
+        .to_string(),
+    );
+    let todo_a = todo_a_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let todo_b = todo_b_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Session A claims chg_a and todo_a; Session B (same actor, different session)
+    // claims chg_b and todo_b.
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "alice")
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-a")
+        .args(["claim", &chg_a])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "alice")
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-a")
+        .args(["claim", &todo_a])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "alice")
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-b")
+        .args(["claim", &chg_b])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "alice")
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", "sess-b")
+        .args(["claim", &todo_b])
+        .assert()
+        .success();
+
+    let out = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "alice")
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", "sess-a")
+            .args([
+                "journal",
+                "handoff",
+                "pause-a",
+                "--derive",
+                "--release-claims",
+                "--body-file",
+                body.to_str().unwrap(),
+            ]),
+    );
+    assert!(out.contains(&format!("released claim: {chg_a}")), "{out}");
+    assert!(out.contains(&format!("released claim: {todo_a}")), "{out}");
+    assert!(!out.contains(&chg_b), "{out}");
+    assert!(!out.contains(&todo_b), "{out}");
+
+    // Change A claim released; Change B claim still held by sess-b.
+    let show_a = json_stdout(repo.arc(&repo.root).args(["show", &chg_a, "--json"]));
+    assert!(show_a["claim"].is_null(), "{show_a}");
+    let show_b = json_stdout(repo.arc(&repo.root).args(["show", &chg_b, "--json"]));
+    assert_eq!(show_b["claim"]["owner"]["session"], "sess-b", "{show_b}");
+
+    // Artifact todo_a released with outcome paused; todo_b stays claimed by sess-b.
+    let jdir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+    let events: Vec<serde_json::Value> = fs::read_to_string(jdir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        events.iter().any(|ev| {
+            ev["event"] == "claim-released" && ev["file"] == todo_a && ev["outcome"] == "paused"
+        }),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|ev| { ev["event"] == "claim-released" && ev["file"] == todo_b }),
+        "{events:?}"
+    );
+
+    // Repeating closeout when session A holds zero claims succeeds cleanly.
+    let second = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "alice")
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", "sess-a")
+            .args([
+                "journal",
+                "handoff",
+                "pause-a-again",
+                "--release-claims",
+                "--body-file",
+                body.to_str().unwrap(),
+            ]),
+    );
+    assert!(second.contains("released claims: none"), "{second}");
+}

@@ -1027,6 +1027,11 @@ pub enum JournalCmd {
         /// records no checkpoint by that name, and with `--global`
         #[arg(long, value_name = "NAME")]
         checkpoint: Option<String>,
+        /// Release live claims held by the acting session on open changes in
+        /// the local ledger (when present) and open journal artifacts (with
+        /// outcome `paused`)
+        #[arg(long = "release-claims")]
+        release_claims: bool,
     },
     /// Attach an advisory change and observed head to an unlinked local handoff
     ///
@@ -2759,7 +2764,15 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             write,
             derive,
             checkpoint,
-        } => handoff(ctx, write, derive, checkpoint.as_deref()),
+            release_claims,
+        } => handoff(
+            ctx,
+            write,
+            derive,
+            checkpoint.as_deref(),
+            release_claims,
+            !global,
+        ),
         JournalCmd::LinkHandoff { file, change, head } => {
             handoffs::declare(ctx, &file, &change, &head)
         }
@@ -7594,7 +7607,14 @@ fn standing_observed_rounds(amendments: &Amendments, pos_events: &[&JournalEvent
 ///
 /// A named checkpoint is resolved first too, so a name this repository does
 /// not record refuses before anything is written.
-fn handoff(ctx: &Ctx, write: KindWrite, derive: bool, checkpoint: Option<&str>) -> Result<i32> {
+fn handoff(
+    ctx: &Ctx,
+    write: KindWrite,
+    derive: bool,
+    checkpoint: Option<&str>,
+    release_claims: bool,
+    scan_ledger: bool,
+) -> Result<i32> {
     let checkpoint = checkpoint
         .map(|name| crate::commands::checkpoint_handoff_line(&ctx.cwd, name))
         .transpose()?;
@@ -7608,14 +7628,138 @@ fn handoff(ctx: &Ctx, write: KindWrite, derive: bool, checkpoint: Option<&str>) 
         (Some(state), Some(line)) => Some(format!("{state}\n{line}")),
         (state, line) => state.or(line),
     };
-    note(
+    let code = note(
         ctx,
         JournalKind::Handoff,
         &write,
         prelude.as_deref(),
         None,
         link,
-    )
+    )?;
+    if code == 0 && release_claims {
+        release_session_claims(ctx, scan_ledger)?;
+    }
+    Ok(code)
+}
+
+/// Release every live claim held by the acting session across open ledger
+/// changes (when a repository ledger exists and `scan_ledger` is true) and
+/// unconsumed journal artifacts (recording `outcome = "paused"`).
+fn release_session_claims(ctx: &Ctx, scan_ledger: bool) -> Result<()> {
+    let (caller_harness, caller_session) = identity(ctx);
+    let caller_actor = claim_actor(ctx);
+    if caller_harness.is_none() && caller_session.is_none() && caller_actor.is_none() {
+        println!("released claims: none");
+        return Ok(());
+    }
+    let owns = |owner: &ClaimIdentity| -> bool {
+        if let (Some(harness), Some(session)) =
+            (caller_harness.as_deref(), caller_session.as_deref())
+        {
+            owner.harness == harness && owner.session == session
+        } else {
+            caller_actor
+                .as_deref()
+                .is_some_and(|actor| owner.actor == actor)
+        }
+    };
+    let now = Utc::now();
+    let mut released: Vec<String> = Vec::new();
+
+    if scan_ledger {
+        if let Ok(root) = Store::resolve_root(&ctx.cwd) {
+            if let Ok(Some(store)) = Store::open_at_for(&root, &ctx.cwd) {
+                if let Ok(states) = store.readable_states() {
+                    let mut candidate_ids: Vec<(String, String)> = states
+                        .values()
+                        .filter(|state| !state.is_closed())
+                        .filter_map(|state| {
+                            let claim = state.claim.as_ref()?;
+                            let timing = state::claim_timing_at(claim, now);
+                            (timing.active && owns(&claim.owner))
+                                .then(|| (state.change_id.clone(), claim.claim_id.clone()))
+                        })
+                        .collect();
+                    candidate_ids.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (change_id, expected_claim_id) in candidate_ids {
+                        let _transition = store.lock_transition(&change_id)?;
+                        let state = store.state(&change_id)?;
+                        if state.is_closed() {
+                            continue;
+                        }
+                        let Some(existing) = state.claim.as_ref() else {
+                            continue;
+                        };
+                        if existing.claim_id != expected_claim_id
+                            || !state::claim_timing_at(existing, now).active
+                            || !owns(&existing.owner)
+                        {
+                            continue;
+                        }
+                        let mut event = ctx.event_at(
+                            &store,
+                            &change_id,
+                            now,
+                            crate::model::Payload::ClaimReleased {
+                                claim_id: existing.claim_id.clone(),
+                            },
+                        )?;
+                        event.actor = existing.owner.actor.clone();
+                        event.harness = Some(existing.owner.harness.clone());
+                        event.session = Some(existing.owner.session.clone());
+                        store.append_local_event(&mut event)?;
+                        released.push(change_id);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(dir) = resolve_dir(&ctx.cwd) {
+        if dir.is_dir() {
+            let _lock = lock_journal_transition(&dir)?;
+            let events = read_events(&dir)?;
+            let consumed = consumed_files(&events);
+            let mut claimed_files: BTreeMap<String, String> = BTreeMap::new();
+            for event in &events {
+                if event.event == "claim-set" {
+                    if let Some(file) = event.file.as_deref() {
+                        if !consumed.contains(file) {
+                            claimed_files
+                                .entry(file.to_string())
+                                .or_insert_with(|| event.topic.clone());
+                        }
+                    }
+                }
+            }
+            for (file, fallback_topic) in claimed_files {
+                let open = open_artifact_claims(&events, &file);
+                let Some(mine) = open.iter().rev().find(|claim| {
+                    state::claim_timing_at(&claim.state, now).active && owns(&claim.state.owner)
+                }) else {
+                    continue;
+                };
+                let topic = parse_artifact_name(&file)
+                    .map(|(_, topic, _)| topic)
+                    .unwrap_or(fallback_topic);
+                let mut event = JournalEvent::base(ctx, now, &topic, "claim-released");
+                event.file = Some(file.clone());
+                event.claim_id = Some(mine.state.claim_id.clone());
+                event.outcome = Some("paused".to_string());
+                append_event(ctx, &dir, &event)?;
+                released.push(file);
+            }
+        }
+    }
+
+    if released.is_empty() {
+        println!("released claims: none");
+    } else {
+        for item in released {
+            println!("released claim: {item}");
+        }
+    }
+    Ok(())
 }
 
 /// The mechanical half of a handoff, read from the repository at the moment
@@ -29431,6 +29575,10 @@ fn memory_preview(memories: &[ArtifactEntry], compact: bool, render: fn(&[Artifa
 }
 
 impl Orientation {
+    pub(crate) fn open_entries(&self) -> &[ArtifactEntry] {
+        &self.queue.open
+    }
+
     pub(crate) fn render(&self, queue_preview_limit: Option<usize>) {
         if let Some(error) = &self.project_journal_error {
             println!(

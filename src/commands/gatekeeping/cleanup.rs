@@ -1,7 +1,98 @@
-//! Release a landed checkout only after accounting for all local content.
+//! Release a landed or abandoned checkout only after accounting for all local content.
 
 use super::*;
 use crate::operation_println as println;
+
+/// Shared I10 worktree cleanup guard used by both integration cleanup and
+/// `arc close --cleanup`. Returns `Ok(true)` when branch cleanup may proceed,
+/// or `Ok(false)` when removing a clean owned worktree failed.
+fn cleanup_worktree_if_safe(
+    ctx: &Ctx,
+    st: &ChangeState,
+    target: &Path,
+    checkout: &Path,
+    style: &CleanupStyle,
+    label: &str,
+) -> Result<bool> {
+    if let Some(wt_path) = &st.worktree {
+        let path = PathBuf::from(wt_path);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            let reason = if !st.worktree_created {
+                if st.checkout_host.as_deref() == Some("t3") {
+                    Some("host-owned (t3); settling the T3 thread releases it".to_string())
+                } else {
+                    Some("not created by arc".to_string())
+                }
+            } else if meta.file_type().is_symlink() {
+                Some(
+                    "the recorded path is a symlink, so its contents are not inspected".to_string(),
+                )
+            } else {
+                let canonical_path = path.canonicalize()?;
+                if canonical_path == gitio::toplevel(checkout)?.canonicalize()?
+                    || canonical_path == target.canonicalize()?
+                {
+                    Some("is the integration checkout".to_string())
+                } else if let Some(prefix) = ctx.excluded_by_sandbox(&path)? {
+                    Some(format!("outside the sandbox at {}", prefix.display()))
+                } else if !gitio::worktree_inventory(target)?.iter().any(|entry| {
+                    !entry.prunable
+                        && entry.branch.as_deref() == Some(st.branch.as_str())
+                        && entry.path.canonicalize().ok().as_ref() == Some(&canonical_path)
+                }) || !gitio::worktree_owner_matches(
+                    &path,
+                    &st.change_id,
+                    st.worktree_owner_token.as_deref(),
+                ) {
+                    Some("ownership cannot be established".to_string())
+                } else {
+                    let (content, artifacts) =
+                        cleanup_local_content(&path, &style.disposable, style.discard)?;
+                    if let Some(content) = content {
+                        Some(format!("holds local content not in the branch: {content}"))
+                    } else {
+                        if let Err(error) =
+                            worktree_removal::remove(target, &path, &st.branch, false)
+                        {
+                            eprintln!(
+                                "warning: {label} recorded; cleanup worktree {wt_path} failed: {error:#}"
+                            );
+                            println!(
+                                "skipped branch deletion for {}: worktree removal failed",
+                                st.branch
+                            );
+                            return Ok(false);
+                        }
+                        for artifact in artifacts {
+                            println!("discarded {} ({})", artifact.path, artifact.identified_by);
+                        }
+                        println!("removed worktree {wt_path}");
+                        None
+                    }
+                }
+            };
+            if let Some(reason) = reason {
+                println!("kept worktree {wt_path}: {reason}");
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn delete_branch(target: &Path, branch: &str, force: bool, label: &str) {
+    let flag = if force { "-D" } else { "-d" };
+    match gitio::git(target, &["branch", flag, branch]) {
+        Ok(_) => println!("deleted branch {branch}"),
+        Err(error) => {
+            let message = format!("{error:#}")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            eprintln!("warning: {label} recorded; cleanup branch {branch} failed: {message}");
+            println!("kept branch {branch}: Git refused: {message}");
+        }
+    }
+}
 
 pub(super) fn cleanup_integrated_change(
     ctx: &Ctx,
@@ -16,61 +107,8 @@ pub(super) fn cleanup_integrated_change(
         println!("kept slot checkout {}", record.path);
         return Ok(());
     }
-    if let Some(wt_path) = &st.worktree {
-        let path = PathBuf::from(wt_path);
-        if path.exists() {
-            let canonical_path = path.canonicalize()?;
-            let reason = if !st.worktree_created {
-                if st.checkout_host.as_deref() == Some("t3") {
-                    Some("host-owned (t3); settling the T3 thread releases it".to_string())
-                } else {
-                    Some("not created by arc".to_string())
-                }
-            } else if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
-                Some(
-                    "the recorded path is a symlink, so its contents are not inspected".to_string(),
-                )
-            } else if canonical_path == gitio::toplevel(checkout)?.canonicalize()?
-                || canonical_path == target.canonicalize()?
-            {
-                Some("is the integration checkout".to_string())
-            } else if let Some(prefix) = ctx.excluded_by_sandbox(&path)? {
-                Some(format!("outside the sandbox at {}", prefix.display()))
-            } else if !gitio::worktree_inventory(target)?.iter().any(|entry| {
-                !entry.prunable
-                    && entry.branch.as_deref() == Some(st.branch.as_str())
-                    && entry.path.canonicalize().ok().as_ref() == Some(&canonical_path)
-            }) || !gitio::worktree_owner_matches(
-                &path,
-                &st.change_id,
-                st.worktree_owner_token.as_deref(),
-            ) {
-                Some("ownership cannot be established".to_string())
-            } else {
-                let (content, artifacts) =
-                    cleanup_local_content(&path, &style.disposable, style.discard)?;
-                if let Some(content) = content {
-                    Some(format!("holds local content not in the branch: {content}"))
-                } else {
-                    if let Err(error) = worktree_removal::remove(target, &path, &st.branch, false) {
-                        eprintln!("warning: integration recorded; cleanup worktree {wt_path} failed: {error:#}");
-                        println!(
-                            "skipped branch deletion for {}: worktree removal failed",
-                            st.branch
-                        );
-                        return Ok(());
-                    }
-                    for artifact in artifacts {
-                        println!("discarded {} ({})", artifact.path, artifact.identified_by);
-                    }
-                    println!("removed worktree {wt_path}");
-                    None
-                }
-            };
-            if let Some(reason) = reason {
-                println!("kept worktree {wt_path}: {reason}");
-            }
-        }
+    if !cleanup_worktree_if_safe(ctx, st, target, checkout, style, "integration")? {
+        return Ok(());
     }
     if let Some(path) = gitio::worktree_for_branch(target, &st.branch)? {
         println!(
@@ -81,20 +119,64 @@ pub(super) fn cleanup_integrated_change(
     } else if st.branch_created == Some(false) {
         println!("kept branch {}: not created by arc", st.branch);
     } else {
-        match gitio::git(target, &["branch", "-d", &st.branch]) {
-            Ok(_) => println!("deleted branch {}", st.branch),
+        delete_branch(target, &st.branch, false, "integration");
+    }
+    Ok(())
+}
+
+/// Clean up an abandoned or superseded change under the I10 safety guards.
+/// An unmerged branch is force-deleted only when arc created it and its tip
+/// matches `base` or a recorded patchset head so unrecorded commits survive.
+pub(super) fn cleanup_abandoned_change(
+    ctx: &Ctx,
+    st: &ChangeState,
+    target: &Path,
+    checkout: &Path,
+    style: &CleanupStyle,
+) -> Result<()> {
+    if let Some(record) = &st.slot {
+        println!("kept slot checkout {}", record.path);
+    } else if !cleanup_worktree_if_safe(ctx, st, target, checkout, style, "closure")? {
+        return Ok(());
+    }
+    if let Some(path) = gitio::worktree_for_branch(target, &st.branch)? {
+        println!(
+            "kept branch {}: checked out in kept worktree {}",
+            st.branch,
+            path.display()
+        );
+    } else if st.branch_created == Some(false) {
+        println!("kept branch {}: not created by arc", st.branch);
+    } else if !gitio::branch_exists(target, &st.branch) {
+        return Ok(());
+    } else if gitio::is_ancestor(target, &st.branch, &st.target_branch).unwrap_or(false) {
+        delete_branch(target, &st.branch, false, "closure");
+    } else if st.branch_created == Some(true) {
+        match gitio::branch_head(target, &st.branch) {
+            Ok(head) => {
+                let recorded = head == st.base || st.patchsets.iter().any(|p| p.head == head);
+                if recorded {
+                    delete_branch(target, &st.branch, true, "closure");
+                } else {
+                    println!(
+                        "kept branch {}: holds commits beyond recorded patchsets; delete manually with git branch -D {}",
+                        st.branch, st.branch
+                    );
+                }
+            }
             Err(error) => {
                 let message = format!("{error:#}")
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                eprintln!(
-                    "warning: integration recorded; cleanup branch {} failed: {message}",
-                    st.branch
-                );
-                println!("kept branch {}: Git refused: {message}", st.branch);
+                println!("kept branch {}: cannot inspect tip: {message}", st.branch);
             }
         }
+    } else {
+        println!(
+            "kept branch {}: branch creation authority not recorded; delete manually with git branch -D {}",
+            st.branch, st.branch
+        );
     }
     Ok(())
 }
