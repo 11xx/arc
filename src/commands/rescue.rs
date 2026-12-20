@@ -42,7 +42,7 @@ struct RescueOutput<'a> {
     claim: Option<RescueClaim<'a>>,
     abandoned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    t3_delegates: Option<crate::t3_advisory::T3DelegateAdvisory>,
+    t3_delegates: Option<crate::host::t3::T3DelegateAdvisory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transcript: Option<RescueTranscript>,
     #[serde(skip)]
@@ -71,7 +71,7 @@ struct SessionRescueOutput {
     artifact_claims: Vec<SessionArtifactClaim>,
     lanes: Vec<SessionLaneEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    t3_delegates: Option<crate::t3_advisory::SessionT3Delegates>,
+    t3_delegates: Option<crate::host::t3::SessionT3Delegates>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transcript: Option<RescueTranscript>,
 }
@@ -541,7 +541,7 @@ fn rescue_change(
     let transcript_owner = rescued_owner
         .as_ref()
         .or_else(|| state.claim.as_ref().map(|claim| &claim.owner));
-    let t3_delegates = crate::t3_advisory::rescue_delegates(&state, transcript_owner);
+    let t3_delegates = crate::host::t3::rescue_delegates(&state, transcript_owner);
     let transcript = include_transcript
         .then(|| read_transcript(transcript_owner, tail))
         .transpose()?;
@@ -1594,7 +1594,7 @@ fn rescue_session(
     // Advisory T3 delegates for the rescued session/thread, partitioned
     // relative to the session's last activity timestamp.
     let t3_delegates = target_sess_id.and_then(|sess| {
-        crate::t3_advisory::session_delegates(
+        crate::host::t3::session_delegates(
             effective_harness.as_deref(),
             sess,
             &session_links,

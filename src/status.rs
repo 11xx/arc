@@ -2555,7 +2555,7 @@ pub struct StatusReport {
     /// Never populated during `arc resume --startup` and never affects readiness
     /// or `next_action`. Additive in `arc-status/27`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub t3_delegates: Option<crate::t3_advisory::ChangeT3Advisory>,
+    pub t3_delegates: Option<crate::host::t3::ChangeT3Advisory>,
     #[serde(skip)]
     pub provenance_check_enabled: bool,
 }

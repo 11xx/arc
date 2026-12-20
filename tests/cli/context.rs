@@ -5245,9 +5245,13 @@ fn startup_surfaces_compact_privacy_safe_decision_basis_and_tracks_corrections()
     );
 }
 
-/// Negative control: `arc resume --startup` must make ZERO T3 projection reads
-/// and emit NO `t3_delegates` or T3 host projection data, even when a populated
-/// T3 SQLite database matches the active session and change `session_link`.
+/// Invariant I12: `arc resume --startup` must stay within its read-only,
+/// host-agnostic boundary: zero T3 projection reads, zero `t3_advisory_reads`,
+/// and no `t3_delegates`, `t3-thread://`, or host-projection data in stdout or
+/// stderr, even when a populated T3 SQLite database and `T3CODE_THREAD_ID`
+/// match the active session and change `session_link`.
+/// Bad state rejected: startup consulting host projections or leaking host
+/// thread references across the startup boundary.
 #[test]
 fn startup_makes_zero_t3_projection_reads_and_emits_no_t3_delegates() {
     use std::os::unix::fs::PermissionsExt;
@@ -5311,6 +5315,7 @@ fn startup_makes_zero_t3_projection_reads_and_emits_no_t3_delegates() {
             .env("ARC_HARNESS", "codex")
             .env("ARC_SESSION", native_session)
             .env("ARC_SESSION_LINK", &link)
+            .env("T3CODE_THREAD_ID", thread_id)
             .env("ARC_TRACE", "1")
             .env("PATH", &trap_path)
             .args(&args)
@@ -5327,9 +5332,14 @@ fn startup_makes_zero_t3_projection_reads_and_emits_no_t3_delegates() {
             !err_text.contains("t3_advisory_reads"),
             "arc {args:?} recorded T3 advisory reads: {err_text}"
         );
+        assert!(
+            !err_text.contains("t3-thread://"),
+            "arc {args:?} leaked `t3-thread://` to stderr:\n{err_text}"
+        );
         for forbidden in [
             "t3_delegates",
             "t3-projection",
+            "t3-thread://",
             "tapes exchange",
             thread_id,
             "CANARY-T3-MSG",

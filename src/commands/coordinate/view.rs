@@ -25,18 +25,17 @@ fn show_claim(claim: &Claim) {
 
 pub(super) fn print_report(report: &Coordination, all: bool) {
     let active_only = report.scope.kind == "series" && !all;
-    let delegates_by_change: BTreeMap<(&str, &str), &[crate::t3_advisory::ActiveT3Delegate]> =
-        report
-            .changes
-            .iter()
-            .filter(|c| !c.t3_delegates.is_empty())
-            .map(|c| {
-                (
-                    (c.repository_id.as_str(), c.change_id.as_str()),
-                    c.t3_delegates.as_slice(),
-                )
-            })
-            .collect();
+    let delegates_by_change: BTreeMap<(&str, &str), &[crate::host::t3::ActiveT3Delegate]> = report
+        .changes
+        .iter()
+        .filter(|c| !c.t3_delegates.is_empty())
+        .map(|c| {
+            (
+                (c.repository_id.as_str(), c.change_id.as_str()),
+                c.t3_delegates.as_slice(),
+            )
+        })
+        .collect();
     println!(
         "{} {}  observed {}  (non-atomic, process liveness unknown)",
         report.scope.kind, report.scope.reference, report.observed_at

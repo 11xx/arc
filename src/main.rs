@@ -42,6 +42,7 @@ mod gitio;
 mod guide;
 #[cfg(test)]
 mod harness_entry;
+mod host;
 mod ids;
 mod import_authorization;
 mod inbox;
@@ -83,7 +84,6 @@ mod state;
 mod status;
 mod store;
 mod style;
-mod t3_advisory;
 mod terminal;
 mod trailers;
 mod verification_output;

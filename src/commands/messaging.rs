@@ -1763,7 +1763,7 @@ struct CatchupSession<'a> {
     #[serde(flatten)]
     session: &'a crate::session_store::RecentSession,
     #[serde(skip_serializing_if = "Option::is_none")]
-    t3_delegates: Option<&'a crate::t3_advisory::T3DelegateAdvisory>,
+    t3_delegates: Option<&'a crate::host::t3::T3DelegateAdvisory>,
 }
 
 fn render_catchup_unreadable_warnings(
@@ -1957,7 +1957,7 @@ pub fn catchup(
         None => crate::journal::recent_sessions(ctx, fetch_sessions)?,
     };
     let t3_delegates = if sessions > 0 && !recent_sessions.is_empty() {
-        crate::t3_advisory::catchup_delegates(&recent_sessions, &states)
+        crate::host::t3::catchup_delegates(&recent_sessions, &states)
     } else {
         BTreeMap::new()
     };

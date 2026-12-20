@@ -96,7 +96,7 @@ pub(crate) struct Coordination {
     pub(crate) changes: Vec<Change>,
     pub(crate) dispatches: Vec<Span>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) t3_delegates: Vec<crate::t3_advisory::ThreadActiveT3Delegates>,
+    pub(crate) t3_delegates: Vec<crate::host::t3::ThreadActiveT3Delegates>,
     pub(crate) unknown: Vec<Gap>,
 }
 
@@ -217,7 +217,7 @@ pub(crate) struct Change {
     pub(crate) lands_with: Vec<String>,
     pub(crate) cross_repo_lands_with: Vec<crate::landing::CrossRepoLandsWithPartner>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) t3_delegates: Vec<crate::t3_advisory::ActiveT3Delegate>,
+    pub(crate) t3_delegates: Vec<crate::host::t3::ActiveT3Delegate>,
 }
 
 #[derive(Serialize)]
@@ -927,7 +927,7 @@ impl<'a> Observation<'a> {
                 }
             }
         }
-        let subjects: Vec<crate::t3_advisory::CoordinateChangeSubject<'_>> = self
+        let subjects: Vec<crate::host::t3::CoordinateChangeSubject<'_>> = self
             .open_change_states
             .iter()
             .map(|(repo_id, change_id, state)| {
@@ -938,7 +938,7 @@ impl<'a> Observation<'a> {
                 if let Some(unqualified) = item_ids_by_change.get(&(None, change_id.clone())) {
                     item_ids.extend(unqualified.iter().cloned());
                 }
-                crate::t3_advisory::CoordinateChangeSubject {
+                crate::host::t3::CoordinateChangeSubject {
                     repository_id: repo_id.as_str(),
                     change_id: change_id.as_str(),
                     state,
@@ -960,7 +960,7 @@ impl<'a> Observation<'a> {
                 extra_sessions.push((lane.owner.harness.clone(), lane.owner.session.clone()));
             }
         }
-        let mut projection = crate::t3_advisory::coordinate_delegates(&subjects, &extra_sessions);
+        let mut projection = crate::host::t3::coordinate_delegates(&subjects, &extra_sessions);
         for change in &mut self.report.changes {
             if change.closure.is_some() {
                 continue;

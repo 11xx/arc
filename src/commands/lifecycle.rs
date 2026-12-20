@@ -2171,7 +2171,7 @@ pub fn status_cmd(
             let st = store.state(&change_id)?;
             let mut output = status_output(ctx, &store, &st)?;
             super::doctor::advise_unclassified_additions(ctx, &st, &mut output.report);
-            output.report.t3_delegates = crate::t3_advisory::change_delegates(&st);
+            output.report.t3_delegates = crate::host::t3::change_delegates(&st);
             output
         }
     };
@@ -2451,7 +2451,7 @@ fn show(
             value["landing_time"] = serde_json::to_value(
                 super::gate_reports::landing::Costs::of_change(&store, &change_id)?,
             )?;
-            if let Some(t3_delegates) = crate::t3_advisory::change_delegates(&st) {
+            if let Some(t3_delegates) = crate::host::t3::change_delegates(&st) {
                 value["t3_delegates"] = serde_json::to_value(&t3_delegates)?;
             }
         }
@@ -2479,7 +2479,7 @@ fn show(
         let states = store.readable_states()?;
         let mut report = view_report(ctx, &store, &st, at)?;
         if at.is_none() {
-            report.t3_delegates = crate::t3_advisory::change_delegates(&st);
+            report.t3_delegates = crate::host::t3::change_delegates(&st);
         }
         let alternatives = if report.blocker_status.blocked {
             find_unblocked_changes(&st.change_id, &states)

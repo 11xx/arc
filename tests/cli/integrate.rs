@@ -600,6 +600,71 @@ fn a_change_with_no_checkout_keeps_the_missing_worktree_refusal() {
         .stderr(predicates::str::contains("no worktree has"));
 }
 
+/// Invariant I10: integrating when no worktree holds the target branch must
+/// refuse rather than switching a linked worktree Arc did not create onto the
+/// target branch.
+/// Bad state rejected: a change adopted on an externally created linked
+/// worktree while the primary checkout stands on a different non-target branch
+/// having that linked worktree taken over and switched onto the target branch.
+#[test]
+fn integrate_refuses_in_place_takeover_of_linked_worktree_not_created_by_arc() {
+    let repo = Repo::new();
+    let master_before = git_out(&repo.root, &["rev-parse", "master"]);
+    let linked = repo.home.join("linked-external");
+    git(
+        &repo.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "external-topic",
+            linked.to_str().unwrap(),
+            "master",
+        ],
+    );
+    repo.commit(&linked, "topic.txt", "topic\n", "feat: external topic");
+    let linked_head_before = repo.head(&linked);
+    // Primary checkout stands on a non-target branch so no worktree holds master.
+    git(&repo.root, &["checkout", "-q", "-b", "other"]);
+
+    let change_id = opened_change_id(&stdout(repo.arc(&linked).args([
+        "begin",
+        "external-adopt",
+        "--adopt",
+        "external-topic",
+        "--target",
+        "master",
+        "--no-worktree",
+    ])));
+    stdout(repo.arc(&linked).args(["snapshot", &change_id]));
+    repo.arc(&linked)
+        .args(["review", &change_id, "--verdict", "approved"])
+        .assert()
+        .success();
+
+    repo.arc(&repo.root)
+        .args(["integrate", &change_id])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no worktree has"));
+    assert_eq!(
+        git_out(&linked, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "external-topic",
+        "external linked worktree must stay on its branch"
+    );
+    assert_eq!(
+        repo.head(&linked),
+        linked_head_before,
+        "external linked worktree HEAD must stay unchanged"
+    );
+    assert_eq!(
+        git_out(&repo.root, &["rev-parse", "master"]),
+        master_before,
+        "target branch must stay unchanged"
+    );
+}
+
 #[test]
 fn the_switch_onto_the_target_does_not_overwrite_an_ignored_file() {
     let repo = repo_with_gates();

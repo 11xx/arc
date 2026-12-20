@@ -286,6 +286,7 @@ impl Repo {
             // host that exports one would otherwise have the fixture read its
             // real store. A test that needs one sets it explicitly.
             "T3CODE_HOME",
+            "T3CODE_THREAD_ID",
             "CODEX_HOME",
             "CLAUDE_CONFIG_DIR",
             "PI_CODING_AGENT_SESSION_DIR",

@@ -9484,11 +9484,13 @@ enum ClosedBehavior {
 /// Resolve the checkout the merge into `target` runs in.
 ///
 /// A worktree holding the target is authoritative. When none does, the one
-/// shape arc still merges in is the checkout `begin --no-worktree` moved onto
-/// the change's branch in place: the change's recorded worktree is the
-/// worktree holding the change branch, so checking the target out there puts
-/// the checkout back on the branch it stood on before `begin`. Any other
-/// shape refuses, naming the missing target checkout.
+/// shape arc still merges in is the primary checkout `begin --no-worktree`
+/// moved onto the change's branch in place (or, in a bare repository, an
+/// explicit bare checkout not created by arc): the change's recorded worktree
+/// is the worktree holding the change branch, so checking the target out there
+/// puts the checkout back on the branch it stood on before `begin`. Any other
+/// shape, including a linked worktree arc did not create, refuses, naming the
+/// missing target checkout.
 pub(super) fn target_checkout(ctx: &Ctx, st: &ChangeState, target: &str) -> Result<TargetCheckout> {
     if let Some(path) = gitio::worktree_for_branch(&ctx.cwd, target)? {
         return Ok(TargetCheckout {
@@ -9497,11 +9499,17 @@ pub(super) fn target_checkout(ctx: &Ctx, st: &ChangeState, target: &str) -> Resu
         });
     }
     let recorded = st.worktree.as_deref().map(PathBuf::from);
-    let in_place_eligible = !gitio::is_bare_common_repo(&ctx.cwd)
-        || (!st.worktree_created
+    let in_place_eligible = if gitio::is_bare_common_repo(&ctx.cwd) {
+        !st.worktree_created
             && recorded
                 .as_deref()
-                .is_some_and(|path| gitio::explicit_bare_checkout(path).is_some()));
+                .is_some_and(|path| gitio::explicit_bare_checkout(path).is_some())
+    } else {
+        !st.worktree_created
+            && recorded.as_deref().is_some_and(|path| {
+                gitio::primary_worktree(&ctx.cwd).is_ok_and(|primary| same_path(&primary, path))
+            })
+    };
     let holds_change = match recorded.as_deref() {
         Some(path) if in_place_eligible => gitio::worktree_for_branch(&ctx.cwd, &st.branch)?
             .is_some_and(|holding| same_path(&holding, path)),
