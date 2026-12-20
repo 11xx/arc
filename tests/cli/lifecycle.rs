@@ -4069,7 +4069,7 @@ fn t3_worktree_non_adopting_edge_cases_proceed_with_hints() {
     let second_id = opened_change_id(&second_out);
     assert!(
         second_out.contains(&format!(
-            "note: this checkout holds {first_id}; run `arc catchup {first_id}` to resume it"
+            "note: this checkout holds {first_id}; run `arc resume {first_id}` to resume it"
         )),
         "{second_out}"
     );

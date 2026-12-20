@@ -291,7 +291,7 @@ pub fn begin(
                     Some(current) => {
                         if let Some(owner_id) = open_change_by_branch.get(&current) {
                             t3_note = Some(format!(
-                                "note: this checkout holds {owner_id}; run `arc catchup {owner_id}` to resume it"
+                                "note: this checkout holds {owner_id}; run `arc resume {owner_id}` to resume it"
                             ));
                         } else if super::fork::fork_slug_for_branch(&ctx.cwd, &current)?.is_none() {
                             auto_adopted_t3 = Some(current.clone());
