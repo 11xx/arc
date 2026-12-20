@@ -153,6 +153,89 @@ pub fn owned_here(cwd: &Path, root: &Path) -> bool {
     owned_by(root, &common)
 }
 
+/// Whether `recorded_path` is a real, non-symlink checkout of a pool slot
+/// owned by this repository, whose on-disk lease still matches `slot.token`
+/// and `change_id`, and whose Git admin directory and owner marker match what
+/// the pool registered. Takes no lock and never follows metadata symlinks.
+pub fn owns_leased_checkout(
+    cwd: &Path,
+    slot: &crate::state::SlotRecord,
+    change_id: &str,
+    recorded_path: &Path,
+) -> bool {
+    if !slot.held() {
+        return false;
+    }
+    if fs::symlink_metadata(recorded_path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    let root_path = Path::new(&slot.root);
+    if fs::symlink_metadata(root_path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    let Ok(common) = gitio::common_dir(cwd).and_then(|dir| Ok(fs::canonicalize(dir)?)) else {
+        return false;
+    };
+    let Ok(root) = fs::canonicalize(root_path) else {
+        return false;
+    };
+    let Ok(Some(pool_text)) = read_metadata(&root.join(POOL_FILE)) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_str::<PoolRecord>(&pool_text) else {
+        return false;
+    };
+    if record.schema != POOL_SCHEMA || Path::new(&record.repository) != common {
+        return false;
+    }
+    let pool = Pool {
+        root,
+        id: record.id,
+        size: record.size,
+    };
+    if !pool.names().contains(&slot.slot) {
+        return false;
+    }
+    let Ok(Some(slot_text)) = read_metadata(&pool.state_path(&slot.slot)) else {
+        return false;
+    };
+    let Ok(state) = serde_json::from_str::<SlotState>(&slot_text) else {
+        return false;
+    };
+    if state.schema != SLOT_SCHEMA || state.name != slot.slot {
+        return false;
+    }
+    let lease_matches = state.lease.as_ref().is_some_and(|lease| {
+        lease.token == slot.token && lease.change_id.as_deref() == Some(change_id)
+    });
+    if !lease_matches {
+        return false;
+    }
+    let Ok(checkout) = pool.require_owned(cwd, &state) else {
+        return false;
+    };
+    if fs::symlink_metadata(&checkout)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    let (Ok(canon_checkout), Ok(canon_recorded), Ok(canon_slot_path)) = (
+        fs::canonicalize(&checkout),
+        fs::canonicalize(recorded_path),
+        fs::canonicalize(Path::new(&slot.path)),
+    ) else {
+        return false;
+    };
+    canon_checkout == canon_recorded && canon_slot_path == canon_recorded
+}
+
 fn owned_by(root: &Path, common: &Path) -> bool {
     let Ok(root) = fs::canonicalize(root) else {
         return false;

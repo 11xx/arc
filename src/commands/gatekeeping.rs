@@ -9519,10 +9519,7 @@ pub(super) fn target_checkout(ctx: &Ctx, st: &ChangeState, target: &str) -> Resu
                     st.worktree_owner_token.as_deref(),
                 );
             let owned_slot = st.slot.as_ref().is_some_and(|slot| {
-                slot.held()
-                    && not_symlink
-                    && same_path(Path::new(&slot.path), path)
-                    && crate::slots::owned_here(&ctx.cwd, Path::new(&slot.root))
+                crate::slots::owns_leased_checkout(&ctx.cwd, slot, &st.change_id, path)
             });
             owned_arc_worktree
                 || owned_slot

@@ -315,6 +315,92 @@ fn integration_takeover_refuses_shared_slot_use_without_changing_checkout_or_tar
     assert!(lease_of(&repo, 0).is_null());
 }
 
+/// Invariant I10: integrating when no worktree holds the target branch must
+/// refuse rather than taking over a slot path whose checkout was replaced
+/// outside Arc (missing pool admin/owner registration) or whose on-disk lease
+/// token no longer matches the change.
+/// Bad state rejected: (1) a leased slot removed and recreated externally at
+/// the same path on the change branch, or (2) a leased slot whose on-disk
+/// lease token changed, having that checkout switched onto the target branch.
+#[test]
+fn integration_takeover_refuses_replaced_or_stale_leased_slot() {
+    // Case 1: slot checkout replaced externally at the same path without pool
+    // admin/owner registration.
+    let repo = pool(1, "");
+    let (change, worktree) = begin(&repo, "replaced-slot");
+    repo.commit(&worktree, "feature.txt", "feature\n", "feat: add a feature");
+    stdout(repo.arc(&worktree).args(["snapshot", &change]));
+    stdout(
+        repo.arc(&worktree)
+            .args(["review", &change, "--verdict", "approved"]),
+    );
+    let branch = git_out(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let head = repo.head(&worktree);
+    let target = git_out(&repo.root, &["rev-parse", "master"]);
+    git(&repo.root, &["switch", "--detach"]);
+    git(
+        &repo.root,
+        &["worktree", "remove", "--force", worktree.to_str().unwrap()],
+    );
+    git(
+        &repo.root,
+        &["worktree", "add", "-q", worktree.to_str().unwrap(), &branch],
+    );
+    let user_file = worktree.join("untracked-note.txt");
+    fs::write(&user_file, "keep me\n").unwrap();
+
+    repo.arc(&repo.root)
+        .args(["integrate", &change])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no worktree has"));
+    assert_eq!(git_out(&repo.root, &["rev-parse", "master"]), target);
+    assert_eq!(
+        git_out(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch
+    );
+    assert_eq!(repo.head(&worktree), head);
+    assert_eq!(fs::read_to_string(&user_file).unwrap(), "keep me\n");
+
+    // Case 2: real slot checkout still on the change branch, but the on-disk
+    // lease token no longer matches the change's recorded slot token.
+    let stale_repo = pool(1, "");
+    let (stale_change, stale_wt) = begin(&stale_repo, "stale-token-slot");
+    stale_repo.commit(&stale_wt, "stale.txt", "stale\n", "feat: add stale feature");
+    stdout(stale_repo.arc(&stale_wt).args(["snapshot", &stale_change]));
+    stdout(
+        stale_repo
+            .arc(&stale_wt)
+            .args(["review", &stale_change, "--verdict", "approved"]),
+    );
+    let stale_branch = git_out(&stale_wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let stale_head = stale_repo.head(&stale_wt);
+    let stale_target = git_out(&stale_repo.root, &["rev-parse", "master"]);
+    git(&stale_repo.root, &["switch", "--detach"]);
+
+    let state_path = stale_wt.with_extension("json");
+    let mut slot_state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    slot_state["lease"]["token"] = serde_json::Value::String("01STALETOKEN00000000000000".into());
+    fs::write(&state_path, serde_json::to_vec_pretty(&slot_state).unwrap()).unwrap();
+
+    stale_repo
+        .arc(&stale_repo.root)
+        .args(["integrate", &stale_change])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no worktree has"));
+    assert_eq!(
+        git_out(&stale_repo.root, &["rev-parse", "master"]),
+        stale_target
+    );
+    assert_eq!(
+        git_out(&stale_wt, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        stale_branch
+    );
+    assert_eq!(stale_repo.head(&stale_wt), stale_head);
+}
+
 /// Exercise an interrupted begin both before and after its lease event.
 /// A refused recovery must preserve the event set and the entire slot state.
 fn refused_open_recovery(reason: &str) {
