@@ -6388,3 +6388,68 @@ fn startup_flags_concluded_plans_without_leaking_prose_or_claiming_active_planni
         "{text2}"
     );
 }
+
+#[test]
+fn catchup_startup_preserves_privacy_wall_and_skips_t3_reads() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let t3_dir = repo.home.join(".t3");
+    fs::create_dir_all(&t3_dir).unwrap();
+    fs::set_permissions(&t3_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let wt = repo.home.join(".worktrees/repo-startup-catchup");
+    repo.arc(&repo.root)
+        .args(["begin", "startup-catchup"])
+        .assert()
+        .success();
+    repo.arc(&wt)
+        .args([
+            "brief",
+            "startup-catchup",
+            "--title",
+            "CANARY private title",
+            "--body",
+            "CANARY private body with t3-thread://secret-123",
+        ])
+        .assert()
+        .success();
+
+    let output = repo
+        .arc(&wt)
+        .env("T3CODE_HOME", &t3_dir)
+        .env("ARC_SESSION", "ambient-session-ignored")
+        .args(["catchup", "--startup", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    fs::set_permissions(&t3_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        output.len() <= 8192,
+        "startup exceeded 8192 bytes: {}",
+        output.len()
+    );
+    let text = String::from_utf8(output).unwrap();
+    assert!(!text.contains("CANARY"), "prose leaked in startup:\n{text}");
+    assert!(
+        !text.contains("t3-thread://"),
+        "t3-thread link leaked in startup:\n{text}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["schema"], "arc-startup/1", "{parsed}");
+
+    for conflict in [
+        vec!["catchup", "--startup", "--transcript"],
+        vec!["catchup", "--startup", "--workspace"],
+        vec!["catchup", "--startup", "--here"],
+        vec!["catchup", "--startup", "--session", "abc"],
+        vec!["catchup", "--startup", "--journal"],
+        vec!["catchup", "--startup", "--get", "schema"],
+        vec!["catchup", "--startup", "--fields", "schema"],
+    ] {
+        repo.arc(&wt).args(conflict).assert().failure();
+    }
+}

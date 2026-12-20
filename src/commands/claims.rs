@@ -182,17 +182,13 @@ fn claim_inner(
             previous_owner = Some(existing.owner.clone());
             Some(displaced_claim(existing, &timing, because))
         } else if matches!(mode, ClaimMode::RequireAbandoned) {
-            eprintln!(
-                "rescue --take requires a claim owned by another identity that is stale or expired"
-            );
+            eprintln!("--take requires a claim owned by another identity that is stale or expired");
             return Ok((8, None));
         } else {
             None
         }
     } else if matches!(mode, ClaimMode::RequireAbandoned) {
-        eprintln!(
-            "rescue --take requires a claim owned by another identity that is stale or expired"
-        );
+        eprintln!("--take requires a claim owned by another identity that is stale or expired");
         return Ok((8, None));
     } else {
         None

@@ -1598,3 +1598,271 @@ fn catchup_marks_debt_surfaces_missing_at_head() {
         "{json}"
     );
 }
+
+#[test]
+fn catchup_bare_keeps_project_view_and_emits_worktree_hint_without_creating_arc_dir() {
+    let repo = Repo::new();
+    let arc_dir = repo.root.join(".git/arc");
+    assert!(!arc_dir.exists());
+
+    repo.arc(&repo.root)
+        .args(["catchup", "--sessions", "0"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("no arc ledger initialized"));
+    assert!(
+        !arc_dir.exists(),
+        "bare arc catchup must not create .git/arc"
+    );
+
+    let wt = repo.home.join(".worktrees/repo-hint-check");
+    let opened = stdout(repo.arc(&repo.root).args(["begin", "hint-check"]));
+    let change_id = opened_change_id(&opened);
+
+    let text = stdout(repo.arc(&wt).args(["catchup", "--sessions", "0"]));
+    assert!(
+        text.contains("ledger:"),
+        "bare catchup inside change worktree must still render project view:\n{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "hint: this worktree holds {change_id}; run `arc catchup {change_id}` for change summary"
+        )),
+        "bare catchup inside change worktree must emit one-line change hint:\n{text}"
+    );
+}
+
+#[test]
+fn catchup_change_renders_four_part_summary_and_json_selectors() {
+    let repo = Repo::new();
+    let wt = repo.home.join(".worktrees/repo-four-part");
+    let opened = stdout(repo.arc(&repo.root).args(["begin", "four-part"]));
+    let change_id = opened_change_id(&opened);
+    repo.arc(&wt)
+        .args([
+            "brief",
+            &change_id,
+            "--title",
+            "Four-part summary",
+            "--body",
+            "Check orientation",
+        ])
+        .assert()
+        .success();
+    repo.commit(&wt, "work.txt", "hello\n", "feat: add work");
+    repo.arc(&wt).args(["snapshot"]).assert().success();
+    repo.arc(&wt)
+        .args([
+            "keep",
+            &change_id,
+            "--kind",
+            "constraint",
+            "--body",
+            "stay read-only",
+        ])
+        .assert()
+        .success();
+
+    let text = stdout(repo.arc(&repo.root).args(["catchup", &change_id]));
+    for label in [
+        "What:",
+        "Where:",
+        "Blockers:",
+        "Next step:",
+        "Kept context:",
+    ] {
+        assert!(text.contains(label), "missing {label} in:\n{text}");
+    }
+    assert!(text.contains("stay read-only"), "{text}");
+    assert!(text.contains(&change_id), "{text}");
+    assert!(!text.contains('—'), "unexpected em dash in:\n{text}");
+    assert!(!text.contains('·'), "unexpected middle dot in:\n{text}");
+
+    let json = json_stdout(repo.arc(&repo.root).args(["catchup", &change_id, "--json"]));
+    assert_eq!(json["schema"], "arc-resume/8", "{json}");
+    assert_eq!(json["mode"], "change", "{json}");
+    assert_eq!(json["status"]["change_id"], change_id, "{json}");
+
+    let selected_id =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["catchup", &change_id, "--get", "status.change_id"]),
+        );
+    assert_eq!(selected_id.trim(), change_id);
+
+    let fields = json_stdout(repo.arc(&repo.root).args([
+        "catchup",
+        &change_id,
+        "--json",
+        "--fields",
+        "schema,mode",
+    ]));
+    assert_eq!(
+        fields,
+        serde_json::json!({"schema": "arc-resume/8", "mode": "change"})
+    );
+}
+
+#[test]
+fn catchup_journal_and_workspace_views_work_read_only() {
+    let repo = Repo::new();
+    repo.arc(&repo.root)
+        .args(["journal", "memory", "orient-note", "--body-file", "-"])
+        .write_stdin("Remember the read-only boundary.\n")
+        .assert()
+        .success();
+
+    let journal_json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
+    assert_eq!(
+        journal_json["schema"], "arc-journal-catchup/9",
+        "{journal_json}"
+    );
+    let journal_text = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
+    assert!(journal_text.contains("orient-note"), "{journal_text}");
+
+    let ws_json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--workspace", "--json"]),
+    );
+    assert_eq!(ws_json["schema"], "arc-workspace/2", "{ws_json}");
+
+    let here_json = json_stdout(repo.arc(&repo.root).args(["catchup", "--here", "--json"]));
+    assert_eq!(here_json["schema"], "arc-workspace/2", "{here_json}");
+
+    let ws_all =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["catchup", "--workspace", "--all", "--json"]),
+        );
+    assert_eq!(ws_all["schema"], "arc-workspace-backlog/19", "{ws_all}");
+}
+
+#[test]
+fn duplicate_folds_cover_status_line_is_blocked_list_and_message_list() {
+    let repo = Repo::new();
+    let wt_a = repo.home.join(".worktrees/repo-fold-a");
+    let opened_a = stdout(repo.arc(&repo.root).args(["begin", "fold-a"]));
+    let id_a = opened_change_id(&opened_a);
+    repo.arc(&repo.root)
+        .args(["metadata", &id_a, "--tag", "alpha"])
+        .assert()
+        .success();
+    repo.commit(&wt_a, "a.txt", "a\n", "feat: a");
+    repo.arc(&wt_a).args(["snapshot"]).assert().success();
+
+    let opened_b = stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "fold-b", "--blocked-by", &id_a]),
+    );
+    let id_b = opened_change_id(&opened_b);
+
+    // status --line matches prompt and refuses --get
+    let line = stdout(repo.arc(&wt_a).args(["status", "--line"]));
+    let prompt = stdout(repo.arc(&wt_a).args(["prompt"]));
+    assert_eq!(line, prompt);
+    repo.arc(&wt_a)
+        .args(["status", "--line", "--get", "slug"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("JSON"));
+
+    // is-blocked --json emits arc-blocker-status/1 with exit 1 while blocked, 0 once integrated
+    let blocked_out = repo
+        .arc(&repo.root)
+        .args(["is-blocked", &id_b, "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let blocked_json: serde_json::Value = serde_json::from_slice(&blocked_out).unwrap();
+    assert_eq!(
+        blocked_json["schema"], "arc-blocker-status/1",
+        "{blocked_json}"
+    );
+    assert_eq!(blocked_json["blocked"], true, "{blocked_json}");
+
+    // list filters like query and --debt emits arc-debt-list/1
+    let queried = stdout(
+        repo.arc(&repo.root)
+            .args(["list", "--status", "open", "--tag", "alpha"]),
+    );
+    assert_eq!(queried.trim(), id_a);
+
+    repo.arc(&repo.root)
+        .args([
+            "debt",
+            &id_a,
+            "--reason",
+            "audit later",
+            "--kind",
+            "nothing-read",
+        ])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", &id_a])
+        .assert()
+        .success();
+
+    let debt_json = json_stdout(repo.arc(&repo.root).args(["list", "--debt", "--json"]));
+    assert_eq!(debt_json["schema"], "arc-debt-list/1", "{debt_json}");
+    assert_eq!(debt_json["items"][0]["change_id"], id_a, "{debt_json}");
+
+    let ready_out = repo
+        .arc(&repo.root)
+        .args(["is-blocked", &id_b, "--json"])
+        .assert()
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    let ready_json: serde_json::Value = serde_json::from_slice(&ready_out).unwrap();
+    assert_eq!(ready_json["blocked"], false, "{ready_json}");
+
+    // message --list works read-only without actor/harness/session and refuses write flags
+    repo.arc(&repo.root)
+        .args([
+            "message",
+            &id_b,
+            "--type",
+            "note",
+            "--summary",
+            "ready to roll",
+            "--severity",
+            "info",
+        ])
+        .assert()
+        .success();
+    let msg_json_bytes = repo
+        .arc(&repo.root)
+        .env_remove("ARC_ACTOR")
+        .env_remove("ARC_HARNESS")
+        .env_remove("ARC_SESSION")
+        .args(["message", &id_b, "--list", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let msgs: serde_json::Value = serde_json::from_slice(&msg_json_bytes).unwrap();
+    assert_eq!(msgs[0]["summary"], "ready to roll", "{msgs}");
+    let msg_text = stdout(
+        repo.arc(&repo.root)
+            .env_remove("ARC_ACTOR")
+            .env_remove("ARC_HARNESS")
+            .env_remove("ARC_SESSION")
+            .args(["message", &id_b, "--list"]),
+    );
+    assert!(msg_text.contains("ready to roll"), "{msg_text}");
+    for bad in [
+        vec!["message", id_b.as_str(), "--list", "--type", "note"],
+        vec!["message", id_b.as_str(), "--list", "--summary", "nope"],
+        vec!["message", id_b.as_str(), "--list", "--detail", "nope"],
+    ] {
+        repo.arc(&repo.root).args(bad).assert().failure();
+    }
+}

@@ -954,6 +954,230 @@ struct PlanningResumeOutput {
     recent_sessions: Vec<PlanningSession>,
 }
 
+pub(crate) fn catchup_change(
+    ctx: &Ctx,
+    reference: &str,
+    json: bool,
+    get: Option<&str>,
+    fields: Option<&str>,
+) -> Result<()> {
+    let mut store = Store::discover_existing_for_reading(&ctx.cwd)?
+        .ok_or_else(|| anyhow::anyhow!("no arc ledger found in this repository"))?;
+    if let Ok(top) = gitio::toplevel(&ctx.cwd) {
+        store.review_clearance = crate::policy::load(&top)
+            .map(|policy| policy.policy.review_clearance)
+            .unwrap_or(crate::policy::ReviewClearance::Assessed);
+    }
+    let change_id = store.resolve_change(reference)?;
+    let (_, state) = ctx.load_state(&store, &change_id)?;
+    let status = commands::status_output(ctx, &store, &state)?;
+    let journal =
+        journal::context_for_change(ctx, &store, &state, status.report.current_head.as_deref())?;
+
+    if json || get.is_some() || fields.is_some() {
+        commands::print_projected(
+            serde_json::to_value(ResumeOutput {
+                schema: "arc-resume/8",
+                mode: "change",
+                status,
+                journal,
+            })?,
+            get,
+            fields,
+        )?;
+        return Ok(());
+    }
+
+    let report = &status.report;
+    let patchset = report
+        .latest_patchset
+        .as_ref()
+        .map_or("none", |p| p.id.as_str());
+    let stage = report
+        .claim
+        .as_ref()
+        .map_or("unclaimed", |claim| claim.stage.as_str());
+    let mut what_parts = vec![
+        format!(
+            "{} ({})",
+            crate::render::one_line(&state.title),
+            state.change_id
+        ),
+        format!("target {}", state.target_branch),
+    ];
+    if let Some(jref) = state.journal_ref.as_deref() {
+        what_parts.push(format!("journal {jref}"));
+    }
+    if let Some(plan) = state.latest_brief().and_then(|b| b.plan_source.as_ref()) {
+        what_parts.push(format!("plan {}#{}", plan.filename, plan.slice));
+    }
+    what_parts.push(format!("patchset {patchset}"));
+    what_parts.push(format!("stage {stage}"));
+    println!("What: {}", what_parts.join("; "));
+
+    let head = report
+        .current_head
+        .as_deref()
+        .map(crate::render::short_sha)
+        .unwrap_or_else(|| "none".to_string());
+    let drift = match (
+        report.latest_patchset.as_ref(),
+        report.head_matches_latest_patchset,
+    ) {
+        (None, _) => "no patchset",
+        (Some(_), true) => "matches patchset",
+        (Some(_), false) => "moved past patchset",
+    };
+    let wt_path = report.worktree.as_deref().unwrap_or("none");
+    let wt_clean = match report.worktree_dirty {
+        Some(true) => "dirty",
+        Some(false) => "clean",
+        None => "unknown",
+    };
+    let claim = match &report.claim {
+        Some(claim) => format!(
+            "{} via {}/{} ({})",
+            claim.owner.actor, claim.owner.harness, claim.owner.session, claim.stage
+        ),
+        None => "unclaimed".to_string(),
+    };
+    println!(
+        "Where: branch {}; head {} ({drift}); worktree {} ({wt_clean}); claim {claim}",
+        state.branch, head, wt_path
+    );
+
+    let mut blockers = Vec::new();
+    if report.gates.is_empty() {
+        if !state.is_closed() {
+            blockers.push("gates: none recorded".to_string());
+        }
+    } else {
+        let green = report.gates.iter().filter(|g| g.green_at_head).count();
+        let total = report.gates.len();
+        if green < total {
+            let failing: Vec<&str> = report
+                .gates
+                .iter()
+                .filter(|g| !g.green_at_head)
+                .map(|g| g.name.as_str())
+                .collect();
+            blockers.push(format!(
+                "gates: {green}/{total} green (failing: {})",
+                failing.join(", ")
+            ));
+        }
+    }
+    if report.verdict_contested {
+        blockers.push("review: contested verdicts".to_string());
+    } else if !state.is_closed() && !report.has_valid_approval && !report.approval_waived_by_debt {
+        let verdict = report
+            .verdict
+            .as_ref()
+            .map_or("unreviewed", |v| match v.verdict {
+                crate::model::Verdict::Approved => "approved",
+                crate::model::Verdict::ChangesRequested => "changes-requested",
+                crate::model::Verdict::CommentOnly => "comment-only",
+            });
+        if let Some(reason) = &report.approval_rejection_reason {
+            blockers.push(format!(
+                "review: {verdict} ({})",
+                crate::render::one_line(reason)
+            ));
+        } else {
+            blockers.push(format!("review: {verdict}"));
+        }
+    }
+    if !report.open_blocking_findings.is_empty() {
+        blockers.push(format!(
+            "blocking findings: {}",
+            report.open_blocking_findings.len()
+        ));
+    }
+    if report.debt_outstanding {
+        blockers.push("debt: owed".to_string());
+    } else if matches!(
+        report.debt_standing,
+        Some(crate::state::DebtStanding::Declared)
+    ) {
+        blockers.push("debt: declared".to_string());
+    }
+    if !report.holds.is_empty() {
+        blockers.push(format!("holds: {}", report.holds.len()));
+    }
+    let waiting_deps: Vec<String> = report
+        .blocker_status
+        .blockers_ready
+        .iter()
+        .filter(|b| !b.integrated)
+        .map(|b| format!("{} ({})", b.change_id, b.status))
+        .collect();
+    if !waiting_deps.is_empty() {
+        blockers.push(format!("blocked by: {}", waiting_deps.join(", ")));
+    }
+    if let Some(lw) = &report.lands_with {
+        if !lw.open_members.is_empty() {
+            blockers.push(format!("lands with: {}", lw.open_members.join(", ")));
+        }
+        if !lw.wedged_members.is_empty() {
+            blockers.push(format!(
+                "wedged lands-with: {}",
+                lw.wedged_members.join(", ")
+            ));
+        }
+        if !lw.open_cross_repo.is_empty() {
+            blockers.push(format!(
+                "lands with (cross-repo): {}",
+                lw.open_cross_repo.join(", ")
+            ));
+        }
+        if !lw.wedged_cross_repo.is_empty() {
+            blockers.push(format!(
+                "wedged lands-with (cross-repo): {}",
+                lw.wedged_cross_repo.join(", ")
+            ));
+        }
+    }
+    if !report.unproved_items.is_empty() {
+        blockers.push(format!("unproved items: {}", report.unproved_items.len()));
+    }
+    if report.proof_check_error.is_some() {
+        blockers.push("proof check error".to_string());
+    }
+    if blockers.is_empty() {
+        println!("Blockers: none");
+    } else {
+        println!("Blockers: {}", blockers.join("; "));
+    }
+
+    println!("Next step: {}", crate::render::next_step(report));
+    if !report.kept.is_empty() {
+        println!("Kept context:");
+        for kept in &report.kept {
+            println!(
+                "  - [{}] {}{}{}",
+                kept.kind.as_str(),
+                crate::render::one_line(&kept.body),
+                kept.evidence
+                    .as_deref()
+                    .map(|evidence| format!(" (evidence: {})", crate::render::one_line(evidence)))
+                    .unwrap_or_default(),
+                crate::render::kept_citations(&kept.cites)
+            );
+        }
+    }
+    if journal.advisory_handoff.is_some()
+        || !journal.lanes.is_empty()
+        || !journal.open_items.is_empty()
+        || !journal.from_fork_items.is_empty()
+    {
+        journal.render_markdown();
+        if journal.advisory_handoff.is_some() {
+            println!("\nRead the advisory handoff before acting on the next step.");
+        }
+    }
+    Ok(())
+}
+
 pub fn resume(
     ctx: &Ctx,
     reference: Option<&str>,

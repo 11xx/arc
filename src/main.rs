@@ -633,6 +633,69 @@ enum Cmd {
         /// List only changes that are still open
         #[arg(long)]
         open: bool,
+        /// open | closed | integrated | abandoned | superseded
+        #[arg(long)]
+        status: Option<String>,
+        /// Only changes whose integration target is this branch
+        #[arg(long)]
+        target: Option<String>,
+        /// Only changes carrying every tag given (repeatable)
+        #[arg(long)]
+        tag: Vec<String>,
+        /// Only changes whose latest verdict is this
+        #[arg(long, value_enum)]
+        verdict: Option<Verdict>,
+        /// Only changes opened by this actor; filters only when explicitly typed
+        #[arg(long)]
+        actor: Option<String>,
+        /// Only changes opened from this harness; filters only when explicitly typed
+        #[arg(long)]
+        harness: Option<String>,
+        /// Report changes whose patchset, integration, or closure commit matches this revision
+        #[arg(long)]
+        commit: Option<String>,
+        /// Recorded forge identities and related changes: PROVIDER:HOST/OWNER/REPO#NUMBER
+        #[arg(long, conflicts_with = "commit")]
+        forge: Option<String>,
+        /// Only changes that integrated owing a review nobody has recorded yet
+        #[arg(long = "debt")]
+        debt: bool,
+        /// With --debt, only owed obligations matching one of these ranks (repeatable)
+        #[arg(
+            long = "importance",
+            value_enum,
+            value_name = "RANK",
+            requires = "debt",
+            conflicts_with = "min_importance"
+        )]
+        importance: Vec<DebtImportance>,
+        /// With --debt, only owed obligations at or above this rank
+        #[arg(
+            long = "min-importance",
+            value_enum,
+            value_name = "RANK",
+            requires = "debt",
+            conflicts_with = "importance"
+        )]
+        min_importance: Option<DebtImportance>,
+        /// With --debt, missing review kind (repeatable)
+        #[arg(long, value_enum, requires = "debt")]
+        kind: Vec<DebtMissing>,
+        /// With --debt, native session ID of a producer (repeatable)
+        #[arg(long, value_name = "ID", requires = "debt", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        production_session: Vec<String>,
+        /// With --debt, ledger implementer model (repeatable)
+        #[arg(long, value_name = "MODEL", requires = "debt", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        author: Vec<String>,
+        /// With --debt, obligations declared at or after this RFC 3339 timestamp
+        #[arg(long, value_name = "TIMESTAMP", requires = "debt")]
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        /// With --debt, export arc-audit-packet/1 JSON with selected ranges and receipt skeleton
+        #[arg(long, requires = "debt")]
+        packet: bool,
+        /// Only changes whose gating approval still owes corroboration
+        #[arg(long)]
+        provisional: bool,
         /// Emit the machine-readable JSON view instead of text
         #[arg(long)]
         json: bool,
@@ -1337,28 +1400,34 @@ enum Cmd {
         #[arg(long)]
         keep_unrecorded: bool,
     },
-    /// Append a structured cross-change announcement (never policy input)
+    /// Append or list structured cross-change announcements (never policy input)
     Message {
-        /// Change the announcement is recorded against
+        /// Change the announcement is recorded against or listed for
         change: String,
-        /// Announcement class
-        #[arg(long = "type", value_enum)]
-        message_type: MessageType,
-        /// Required single-line summary
-        #[arg(long)]
-        summary: String,
+        /// List messages recorded against this change instead of appending one (read-only)
+        #[arg(
+            long,
+            conflicts_with_all = ["message_type", "summary", "detail", "delivery_file"]
+        )]
+        list: bool,
+        /// Announcement class (required when recording)
+        #[arg(long = "type", value_enum, required_unless_present = "list")]
+        message_type: Option<MessageType>,
+        /// Required single-line summary when recording
+        #[arg(long, required_unless_present = "list")]
+        summary: Option<String>,
         /// Optional longer detail
         #[arg(long)]
         detail: Option<String>,
-        /// Optional JSON object stored verbatim as metadata
-        #[arg(long)]
+        /// With --list, emit JSON output; when recording, optional JSON metadata object
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
         json: Option<String>,
         /// arc-forge-delivery/1 attempt and separate outcome evidence; identical retries are idempotent. Authorizes nothing
         #[arg(long)]
         delivery_file: Option<PathBuf>,
-        /// Advisory severity
-        #[arg(long, value_enum, default_value = "info")]
-        severity: MessageSeverity,
+        /// Advisory severity (defaults to info when recording; filters when listing)
+        #[arg(long, value_enum)]
+        severity: Option<MessageSeverity>,
     },
     /// Scan messages across open and closed changes (newest first)
     ///
@@ -1538,6 +1607,9 @@ enum Cmd {
         /// Accepted for compatibility; status output is always JSON
         #[arg(long)]
         json: bool,
+        /// Print one compact single-line status summary instead of JSON
+        #[arg(long, conflicts_with_all = ["json", "at"])]
+        line: bool,
         /// Replay state as of this event ID ("what did the actor see?")
         #[arg(long)]
         at: Option<String>,
@@ -1559,6 +1631,9 @@ enum Cmd {
         /// Change to act on. Omitted, it is inferred from the current branch,
         /// then from the worktree the command runs in
         change: Option<String>,
+        /// Emit arc-blocker-status/1 JSON while preserving exit codes (0 ready, 1 blocked, 2 error)
+        #[arg(long)]
+        json: bool,
     },
     /// Replay raw ledger events as NDJSON, optionally following new events, or
     /// resolve one exact event by ID (`--id`) without reducing change state
@@ -2041,6 +2116,15 @@ enum Cmd {
         /// expected evidence, and any text is accepted)
         #[arg(long)]
         because: Option<String>,
+        /// Take over another session's stale or expired claim (same takeover as `rescue --take`)
+        #[arg(long, conflicts_with_all = ["ttl", "stage_budget", "takeover", "because", "release", "outcome"])]
+        take: bool,
+        /// Release the advisory executor claim instead of acquiring one
+        #[arg(long, conflicts_with_all = ["ttl", "stage_budget", "takeover", "because", "take"])]
+        release: bool,
+        /// How work on a journal artifact stopped (with --release, artifacts only; default paused)
+        #[arg(long, requires = "release", value_parser = ["paused", "abandoned", "expired"])]
+        outcome: Option<String>,
     },
     /// Release the advisory executor claim on a change or a journal artifact
     ReleaseClaim {
@@ -3161,14 +3245,23 @@ enum Cmd {
         #[command(subcommand)]
         command: Option<ForkCmd>,
     },
-    /// Set an integration hold
+    /// Set or release an integration hold
     Hold {
-        /// Change whose integration is held
+        /// Change whose integration is held or released
         change: String,
-        /// Why integration is being held, recorded with the hold
-        #[arg(long, required_unless_present = "reason_file")]
+        /// Hold event ID to release (unique prefix accepted; with --release unless --hold is given)
+        #[arg(requires = "release")]
+        hold_positional: Option<String>,
+        /// Release an existing hold instead of setting one
+        #[arg(long)]
+        release: bool,
+        /// Hold event ID to release (unique prefix accepted)
+        #[arg(long, requires = "release", conflicts_with = "hold_positional")]
+        hold: Option<String>,
+        /// Why integration is being held or released
+        #[arg(long, required_unless_present_any = ["reason_file", "release"])]
         reason: Option<String>,
-        /// Read the hold reason from a file ('-' for stdin)
+        /// Read the hold or release reason from a file ('-' for stdin)
         #[arg(long, conflicts_with = "reason")]
         reason_file: Option<String>,
     },
@@ -4222,6 +4315,36 @@ enum Cmd {
     /// `intake: <name>: unavailable (<reason>)` and `{name, unavailable}`,
     /// and leaves the exit code alone. Nothing configured prints no intake line.
     Catchup {
+        /// Change to orient on (renders the 4-part summary, or arc-resume/8 JSON with --json)
+        #[arg(conflicts_with_all = ["session", "journal", "workspace", "here", "transcript"])]
+        change: Option<String>,
+        /// Inspect an active or interrupted session read-only (defaults to the most recent session)
+        #[arg(
+            long,
+            value_name = "ID",
+            num_args = 0..=1,
+            default_missing_value = "",
+            conflicts_with_all = ["change", "journal", "startup", "workspace", "here"]
+        )]
+        session: Option<String>,
+        /// Render the project journal orientation view (same read-only view as `arc journal catchup`)
+        #[arg(long, conflicts_with_all = ["change", "session", "startup", "workspace", "here", "transcript"])]
+        journal: bool,
+        /// Emit bounded arc-startup/1 context with zero T3 projection reads
+        #[arg(long, conflicts_with_all = ["transcript", "workspace", "here", "session", "journal", "get", "fields"])]
+        startup: bool,
+        /// Render the cross-project workspace orientation view
+        #[arg(long, conflicts_with_all = ["change", "session", "journal", "startup", "transcript"])]
+        workspace: bool,
+        /// Scope the workspace orientation view to projects under the current directory
+        #[arg(long, conflicts_with_all = ["change", "session", "journal", "startup", "transcript"])]
+        here: bool,
+        /// With --session, include the session's sensitive transcript (opt-in only)
+        #[arg(long, requires = "session", conflicts_with_all = ["change", "journal", "startup", "workspace", "here"])]
+        transcript: bool,
+        /// Maximum operator turns to include from the transcript
+        #[arg(long, default_value_t = 5, requires = "transcript")]
+        tail: usize,
         /// Number of recent sessions, selected after ranking every discovered
         /// candidate by its last recorded activity rather than file modification time.
         /// Backend scan bounds can hide sessions that would rank inside this limit
@@ -4238,6 +4361,9 @@ enum Cmd {
         /// Emit the machine-readable JSON view instead of text
         #[arg(long)]
         json: bool,
+        /// Populated by `parse_cli` when `--harness` was passed explicitly with `--session`
+        #[arg(skip)]
+        target_harness: Option<String>,
     },
     /// File a feature request in the project journal: the discoverable alias for `arc
     /// journal note --kind feature-request`.
@@ -6943,7 +7069,8 @@ fn role_refusal(
             } => Some(("review --receipt", "reviewer or lead")),
             Cmd::External { .. } => Some(("external verdict", "reviewer or lead")),
             Cmd::Resolve { .. } => Some(("resolve", "reviewer or lead")),
-            Cmd::Hold { .. } => Some(("hold", "reviewer or lead")),
+            Cmd::Hold { release: false, .. } => Some(("hold", "reviewer or lead")),
+            Cmd::Hold { release: true, .. } => Some(("hold --release", "reviewer or lead")),
             Cmd::ReleaseHold { .. } => Some(("release-hold", "reviewer or lead")),
             Cmd::Audit { .. } => Some(("audit", "reviewer or lead")),
             Cmd::Debt { .. } => Some(("debt", "lead")),
@@ -7166,6 +7293,9 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
         .and_then(|journal| journal.subcommand_matches("discussion"))
         .and_then(|discussion| discussion.get_one::<String>("topic"))
         .is_some_and(|topic| topic.ends_with(".md"));
+    let message_list = matches
+        .subcommand_matches("message")
+        .is_some_and(|message| message.get_flag("list"));
     let reads_only = (commands::READ_ONLY_COMMANDS.contains(&path.as_str())
         && !concurrent_measurement)
         || forge_observe_example
@@ -7173,7 +7303,8 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
         || progress_add_dry_run
         || verify_dry_run
         || roles_show
-        || journal_discussion_read;
+        || journal_discussion_read
+        || message_list;
     if reads_only && commands::SHARED_READ_COMMANDS.contains(&path.as_str()) {
         store::share_reads();
     }
@@ -7204,6 +7335,35 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
             if !typed_on_command_line(query, id) {
                 *filter = None;
             }
+        }
+    }
+    if let Some(Cmd::List { actor, harness, .. }) = cli.cmd.as_mut() {
+        let list = matches.subcommand_matches("list");
+        for (id, filter) in [("actor", actor), ("harness", harness)] {
+            if !typed_on_command_line(list, id) {
+                *filter = None;
+            }
+        }
+    }
+    if let Some(Cmd::Catchup {
+        session,
+        target_harness,
+        ..
+    }) = cli.cmd.as_mut()
+    {
+        let catchup = matches.subcommand_matches("catchup");
+        if !typed_on_command_line(catchup, "session") {
+            *session = None;
+        } else {
+            if typed_on_command_line(catchup, "harness") {
+                *target_harness = cli.harness.clone();
+                cli.harness = std::env::var("ARC_HARNESS")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty());
+            }
+            cli.session = std::env::var("ARC_SESSION")
+                .ok()
+                .filter(|value| !value.trim().is_empty());
         }
     }
     if let Some(Cmd::Rescue {
@@ -7749,7 +7909,7 @@ fn is_allow_ndjson(cmd: &Option<Cmd>) -> bool {
 fn is_json_by_default(cmd: &Option<Cmd>) -> bool {
     matches!(
         cmd,
-        Some(Cmd::Status { .. })
+        Some(Cmd::Status { line: false, .. })
             | Some(Cmd::Resume { .. })
             | Some(Cmd::Config {
                 check_writable: false,
@@ -7794,6 +7954,9 @@ fn selector_refusal(
     }
     if cmd.as_ref().and_then(bare_group_name).is_some() {
         return Some(format!("{flag} requires JSON output (pass --json)"));
+    }
+    if matches!(cmd, Some(Cmd::Status { line: true, .. })) {
+        return Some(format!("{flag} requires JSON output (not --line)"));
     }
     if !reads_only && !is_json_by_default(cmd) && !json_requested {
         return Some(format!("{flag} requires JSON output (pass --json)"));
@@ -8165,7 +8328,10 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
     let detect = (harness.is_none() || session.is_none())
         && !matches!(
             cmd,
-            Cmd::Env | Cmd::Resume { startup: true, .. } | Cmd::Ledger { .. }
+            Cmd::Env
+                | Cmd::Resume { startup: true, .. }
+                | Cmd::Catchup { startup: true, .. }
+                | Cmd::Ledger { .. }
         )
         && match config::load() {
             Ok(config) => config.identity_detect,
@@ -8378,8 +8544,123 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             commands::roles::print(&ctx, &change, commit.as_deref(), json)?;
             Ok(0)
         }
-        Cmd::List { open, json, format } => {
-            commands::list(&ctx, open, json, format)?;
+        Cmd::List {
+            open,
+            status,
+            target,
+            tag,
+            verdict,
+            actor,
+            harness,
+            commit,
+            forge,
+            debt,
+            importance,
+            min_importance,
+            kind,
+            production_session,
+            author,
+            since,
+            packet,
+            provisional,
+            json,
+            format,
+        } => {
+            let want_json = json || matches!(format, ListFormat::Json);
+            let has_debt_only = !kind.is_empty()
+                || !production_session.is_empty()
+                || !author.is_empty()
+                || since.is_some()
+                || packet;
+            let has_query_filters = status.is_some()
+                || target.is_some()
+                || !tag.is_empty()
+                || verdict.is_some()
+                || actor.is_some()
+                || harness.is_some()
+                || forge.is_some()
+                || provisional;
+            if let Some(commit) = commit {
+                if open
+                    || debt
+                    || has_debt_only
+                    || has_query_filters
+                    || !importance.is_empty()
+                    || min_importance.is_some()
+                {
+                    bail!("--commit cannot be combined with other list filters");
+                }
+                commands::query_commit(&ctx, &commit, want_json)?;
+            } else if debt && !has_query_filters && !open {
+                use clap::{Args as _, FromArgMatches as _};
+                let mut argv = vec!["debt-list".to_string()];
+                for rank in &importance {
+                    argv.push("--importance".to_string());
+                    argv.push(rank.as_str().to_string());
+                }
+                if let Some(rank) = min_importance {
+                    argv.push("--min-importance".to_string());
+                    argv.push(rank.as_str().to_string());
+                }
+                for item in &kind {
+                    argv.push("--kind".to_string());
+                    argv.push(item.as_str().to_string());
+                }
+                for id in &production_session {
+                    argv.push("--production-session".to_string());
+                    argv.push(id.clone());
+                }
+                for model in &author {
+                    argv.push("--author".to_string());
+                    argv.push(model.clone());
+                }
+                if let Some(ts) = since {
+                    argv.push("--since".to_string());
+                    argv.push(ts.to_rfc3339());
+                }
+                if want_json {
+                    argv.push("--json".to_string());
+                }
+                if packet {
+                    argv.push("--packet".to_string());
+                }
+                let debt_cmd =
+                    commands::debt_list::Args::augment_args(clap::Command::new("debt-list"));
+                let debt_matches = debt_cmd.try_get_matches_from(argv)?;
+                let debt_args = commands::debt_list::Args::from_arg_matches(&debt_matches)?;
+                commands::debt_list::run(&ctx, debt_args)?;
+            } else if has_query_filters || debt {
+                if has_debt_only {
+                    bail!(
+                        "--kind, --production-session, --author, --since, and --packet apply to --debt list mode without other change-query filters"
+                    );
+                }
+                if open && status.as_deref().is_some_and(|s| s != "open") {
+                    bail!(
+                        "--open conflicts with --status {}",
+                        status.unwrap_or_default()
+                    );
+                }
+                commands::query(
+                    &ctx,
+                    QueryArgs {
+                        forge,
+                        status: status.or_else(|| open.then(|| "open".to_string())),
+                        target,
+                        tags: tag,
+                        verdict,
+                        actor,
+                        harness,
+                        debt,
+                        debt_importance: importance,
+                        debt_min_importance: min_importance,
+                        provisional,
+                        json: want_json,
+                    },
+                )?;
+            } else {
+                commands::list(&ctx, open, json, format)?;
+            }
             Ok(0)
         }
         Cmd::Query {
@@ -8737,6 +9018,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         ),
         Cmd::Message {
             change,
+            list,
             message_type,
             summary,
             detail,
@@ -8744,14 +9026,37 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             severity,
             delivery_file,
         } => {
+            if list {
+                let list_json = match json.as_deref() {
+                    None => false,
+                    Some("") => true,
+                    Some(_) => bail!("--json takes no value with --list"),
+                };
+                commands::messages(
+                    &ctx,
+                    Some(&change),
+                    None,
+                    severity,
+                    None,
+                    list_json || json_selected,
+                )?;
+                return Ok(0);
+            }
+            let metadata = match json {
+                None => None,
+                Some(raw) if raw.is_empty() => {
+                    bail!("--json requires a JSON object when recording a message")
+                }
+                Some(raw) => Some(raw),
+            };
             commands::message(
                 &ctx,
                 &change,
-                message_type,
-                summary,
+                message_type.context("missing --type")?,
+                summary.context("missing --summary")?,
                 detail,
-                json,
-                severity,
+                metadata,
+                severity.unwrap_or(MessageSeverity::Info),
                 delivery_file,
             )?;
             Ok(0)
@@ -8849,10 +9154,15 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         Cmd::Status {
             change,
             json: _,
+            line,
             at,
         } => {
-            let change = infer(change.as_deref())?;
-            commands::status_cmd(&ctx, &change, None, None, at.as_deref())?;
+            if line {
+                context::prompt(&ctx, select(change)?.as_deref())?;
+            } else {
+                let change = infer(change.as_deref())?;
+                commands::status_cmd(&ctx, &change, None, None, at.as_deref())?;
+            }
             Ok(0)
         }
         Cmd::BlockerStatus { change } => {
@@ -8860,8 +9170,10 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             commands::blocker_status_cmd(&ctx, &change)?;
             Ok(0)
         }
-        Cmd::IsBlocked { change } => {
-            match infer(change.as_deref()).and_then(|change| commands::is_blocked(&ctx, &change)) {
+        Cmd::IsBlocked { change, json } => {
+            match infer(change.as_deref())
+                .and_then(|change| commands::is_blocked(&ctx, &change, json))
+            {
                 Ok(code) => Ok(code),
                 Err(error) => {
                     eprintln!("error: {error:#}");
@@ -9090,7 +9402,48 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             stage_budget,
             takeover,
             because,
+            take,
+            release,
+            outcome,
         } => {
+            if release {
+                return match artifact(&ctx, change.as_deref())? {
+                    Some(file) => journal::release_artifact_claim(
+                        &ctx,
+                        &file,
+                        outcome.as_deref().unwrap_or("paused"),
+                    ),
+                    None => {
+                        if outcome.is_some() {
+                            bail!(
+                                "--outcome applies to a journal artifact; a change claim is \
+                                 released without one because the change records its own lifecycle"
+                            );
+                        }
+                        let change = infer(change.as_deref())?;
+                        commands::release_claim(&ctx, &change)
+                    }
+                };
+            }
+            if take {
+                return match artifact(&ctx, change.as_deref())? {
+                    Some(file) => journal::rescue_artifact(&ctx, &file, false, true),
+                    None => {
+                        let change = infer(change.as_deref())?;
+                        commands::rescue(
+                            &ctx,
+                            Some(&change),
+                            None,
+                            None,
+                            None,
+                            false,
+                            true,
+                            false,
+                            0,
+                        )
+                    }
+                };
+            }
             if because.is_some() && !takeover {
                 bail!(
                     "--because records why a takeover cut a lease short; it applies \
@@ -9685,11 +10038,25 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         },
         Cmd::Hold {
             change,
+            hold_positional,
+            release,
+            hold,
             reason,
             reason_file,
         } => {
-            let reason = commands::read_body(reason, reason_file)?;
-            commands::hold(&ctx, &change, reason)?;
+            if release {
+                let hold_id = hold
+                    .or(hold_positional)
+                    .context("--release requires a hold event ID (positional or --hold <ID>)")?;
+                let reason = match (reason, reason_file) {
+                    (None, None) => None,
+                    (reason, reason_file) => Some(commands::read_body(reason, reason_file)?),
+                };
+                commands::release_hold(&ctx, &change, &hold_id, reason)?;
+            } else {
+                let reason = commands::read_body(reason, reason_file)?;
+                commands::hold(&ctx, &change, reason)?;
+            }
             Ok(0)
         }
         Cmd::ReleaseHold {
@@ -10789,11 +11156,93 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             Ok(0)
         }
         Cmd::Catchup {
-            limit,
+            change,
+            session,
+            journal,
+            startup,
+            workspace,
+            here,
+            transcript,
+            tail,
             sessions,
+            limit,
             all,
             json,
-        } => commands::catchup(&ctx, limit, sessions, all, json),
+            target_harness,
+        } => {
+            if flag_change.is_some() && (journal || session.is_some() || workspace || here) {
+                bail!("--change conflicts with --journal, --session, --workspace, and --here");
+            }
+            if startup {
+                use clap::{Args as _, FromArgMatches as _};
+                let comparison = {
+                    let cmd = context::startup::Comparison::augment_args(
+                        clap::Command::new("startup").arg(
+                            clap::Arg::new("startup")
+                                .long("startup")
+                                .action(clap::ArgAction::SetTrue),
+                        ),
+                    );
+                    let matches = cmd.try_get_matches_from(["startup"])?;
+                    context::startup::Comparison::from_arg_matches(&matches)?
+                };
+                context::startup::print(
+                    &ctx,
+                    role,
+                    (change.as_deref(), flag_change.as_deref()),
+                    None,
+                    false,
+                    json,
+                    comparison,
+                );
+                Ok(0)
+            } else if journal {
+                journal::run(
+                    &ctx,
+                    journal::JournalCmd::Catchup {
+                        limit,
+                        json,
+                        archived: all,
+                    },
+                    false,
+                )
+            } else if let Some(target) = session {
+                let target_session = (!target.is_empty()).then_some(target.as_str());
+                commands::rescue(
+                    &ctx,
+                    None,
+                    target_session,
+                    target_harness.as_deref(),
+                    None,
+                    json,
+                    false,
+                    transcript,
+                    tail,
+                )
+            } else if workspace || here {
+                let scope = workspace_scope(None, here)?;
+                let view = if all {
+                    commands::WorkspaceView::Backlog {
+                        since: None,
+                        items: false,
+                        active: false,
+                        all: true,
+                        scope,
+                        show_unreachable: false,
+                        show_retired: false,
+                        rank_by: commands::RankBasis::Blocking,
+                    }
+                } else {
+                    commands::WorkspaceView::Inbox { scope }
+                };
+                commands::workspace(&ctx, view, json)
+            } else if let Some(reference) = select(change)? {
+                context::catchup_change(&ctx, &reference, json || json_selected, None, None)?;
+                Ok(0)
+            } else {
+                commands::catchup(&ctx, limit, sessions, all, json)
+            }
+        }
         Cmd::Fr { write } => journal::feature_request(&ctx, write),
         Cmd::Feedback(args) => commands::feedback::run(&ctx, args),
         Cmd::Progress(args) => commands::progress::run(&ctx, args),

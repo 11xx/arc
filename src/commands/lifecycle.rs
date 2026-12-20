@@ -291,7 +291,7 @@ pub fn begin(
                     Some(current) => {
                         if let Some(owner_id) = open_change_by_branch.get(&current) {
                             t3_note = Some(format!(
-                                "note: this checkout holds {owner_id}; run `arc resume {owner_id}` to resume it"
+                                "note: this checkout holds {owner_id}; run `arc catchup {owner_id}` to resume it"
                             ));
                         } else if super::fork::fork_slug_for_branch(&ctx.cwd, &current)?.is_none() {
                             auto_adopted_t3 = Some(current.clone());
@@ -2327,11 +2327,15 @@ pub fn blocker_status_cmd(ctx: &Ctx, reference: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn is_blocked(ctx: &Ctx, reference: &str) -> Result<i32> {
+pub fn is_blocked(ctx: &Ctx, reference: &str, json: bool) -> Result<i32> {
     let store = ctx.store()?;
     let (_, state) = ctx.load_state(&store, reference)?;
     let states = store.readable_states()?;
     let blocker_status = dependency_status(&state, &states);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&blocker_status)?);
+        return Ok(if blocker_status.blocked { 1 } else { 0 });
+    }
     if blocker_status.blocked {
         for blocker in blocker_status
             .blockers_ready

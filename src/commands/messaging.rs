@@ -1841,16 +1841,26 @@ pub fn catchup(
             std::thread::spawn(move || crate::session_store::project_sessions(&cwd, fetch_sessions))
         });
     let intake = crate::intake::start(&ctx.cwd);
-    let store = if super::workspace::has_git_repository(&ctx.cwd)? {
-        Some(ctx.store()?)
+    let has_git = super::workspace::has_git_repository(&ctx.cwd)?;
+    let store = if has_git {
+        let mut store = crate::store::Store::discover_existing_for_reading(&ctx.cwd)?;
+        if let Some(store) = store.as_mut() {
+            if let Ok(top) = gitio::toplevel(&ctx.cwd) {
+                store.review_clearance = crate::policy::load(&top)
+                    .map(|policy| policy.policy.review_clearance)
+                    .unwrap_or(crate::policy::ReviewClearance::Assessed);
+            }
+        }
+        store
     } else {
         crate::journal::resolve_dir(&ctx.cwd)?;
         None
     };
-    let git_health = store
-        .as_ref()
-        .map(|_| crate::git_health::problems(&ctx.cwd))
-        .unwrap_or_default();
+    let git_health = if has_git {
+        crate::git_health::problems(&ctx.cwd)
+    } else {
+        Vec::new()
+    };
     let replica = store.as_ref().map(crate::replica::status).transpose()?;
     let (states, local_warnings) = match &store {
         Some(store) => store.readable_orientation_states_with_warnings_shared()?,
@@ -1891,11 +1901,10 @@ pub fn catchup(
         });
         let surface_handle = scope.spawn(|| {
             let forks = crate::commands::fork::list_entries(ctx).unwrap_or_default();
-            let unowned = store
-                .is_some()
+            let unowned = has_git
                 .then(|| crate::context::unowned_surface_with(ctx, &states, &forks).ok())
                 .flatten();
-            let worktrees = store.as_ref().map(|_| {
+            let worktrees = has_git.then(|| {
                 crate::worktree_usage::measure(
                     &ctx.cwd,
                     &states,
@@ -1992,7 +2001,7 @@ pub fn catchup(
         let mut payload = serde_json::json!({
             "schema": "arc-catchup/12",
             "git_health": git_health,
-            "ledger": store.as_ref().map(|_| &inbox),
+            "ledger": has_git.then_some(&inbox),
             "journal": journal.as_ref().ok(),
             "replica": replica,
             "provisional_integrations": provisional_integrations,
@@ -2034,6 +2043,13 @@ pub fn catchup(
         );
     }
     crate::context::render_build_warning(&ctx.cwd);
+    if let Some(store) = &store {
+        if let Ok(Some(change_id)) = crate::context::infer_change(store, &ctx.cwd) {
+            println!(
+                "hint: this worktree holds {change_id}; run `arc catchup {change_id}` for change summary"
+            );
+        }
+    }
     let review_queue = store
         .as_ref()
         .map(|store| collect_review_queue(store, &states))
@@ -2173,6 +2189,7 @@ pub fn catchup(
     render_active_series(&active_series, limit, all);
     match &store {
         Some(store) => println!("ledger: {}", store.root.display()),
+        None if has_git => println!("ledger: none (no arc ledger initialized)"),
         None => println!("ledger: none (journal project without Git)"),
     }
     for suspension in &budget_suspensions {
@@ -2250,7 +2267,7 @@ pub fn catchup(
             }
         }
     }
-    if !any && store.is_some() {
+    if !any && has_git {
         println!("  no open changes");
     }
     render_sibling_activity(&sibling_activity, all);

@@ -578,51 +578,47 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     typed evidence. They grant no permission, approval or lease. A correction
     can stand independently of delivery, acknowledgement and result evidence.
 
-  arc catchup --sessions 5
-    Rank project sessions across harnesses and worktrees by recorded activity.
-    Ledger and journal writers remain visible without a recording. Each backend
-    is queried once. Warnings report failures and scan bounds that may hide
-    higher-ranked sessions. Recent activity (seven days) without filings or
-    ending artifacts reads unfiled. Pending transitions count toward neither.
-    T3 delegate counts are advisory. Inspect with `tapes exchange --delegates`.
-    Use --sessions 0 to skip T3. See catchup --help for preview limits.
+  arc catchup [CHANGE] [--json]
+    Single read-only orientation entry point (never mutates state or creates
+    `.git/arc`). Bare `arc catchup` always renders the project view; inside an
+    open change's worktree it adds a one-line `arc catchup <change>` hint
+    without switching scope. Positional CHANGE renders a 4-part summary (What,
+    Where, Blockers, Next step), plus kept context and journal handoff; `--json`
+    emits `arc-resume/8`. Modes: `--session [ID] [--transcript]` (read-only
+    session view, opt-in transcript), `--journal [--all] [--json]` (journal
+    orientation), `--startup [--json]` (`arc-startup/1`, zero T3 reads), and
+    `--workspace|--here [--all] [--json]` (cross-project view).
+    `arc catchup --sessions 5` ranks sessions across harnesses by recorded
+    activity; writers remain visible without recordings. Each backend runs once;
+    warnings name failures and scan bounds. Seven-day activity without filings
+    or endings reads unfiled; pending transitions count toward neither. T3
+    counts are advisory (`tapes exchange --delegates`; `--sessions 0` skips T3).
+    Text warns when an arc-ledger build differs from HEAD (older, differs, or
+    dirty). Live state covers queue, open deferrals, journal backlog, forks,
+    unowned refs/worktrees, and worktree usage at the configured root (or cwd
+    with a stderr warning if config fails).
+    Write-side takeover lives on `arc claim <change> --take`; release lives on
+    `arc claim --release [--outcome paused|abandoned|expired]` and `arc hold
+    <change> --release`. Single-line statusline: `arc status --line` (text, not
+    JSON). Duplicate folds: `arc is-blocked --json` (`arc-blocker-status/1`
+    with exit codes), `arc list --debt` (plus `--kind`, `--importance`,
+    `--min-importance`, `--production-session`, `--author`, `--since`,
+    `--packet`, `--status`, `--tag`, `--target`, `--verdict`, `--commit`,
+    `--forge`, `--provisional`), and `arc message <change> --list [--json]`
+    (read-only).
   arc journal reconcile --help   Local filing cohorts, overlap and gaps. Pickup and landing leave acceptance open.
   arc journal reconcile FILE --history   Prior reasoning, typed evidence and withdrawals.
   arc journal filed [--session ID] [--stale 14] [--json]
-                         Filed artifacts grouped by writing session, retaining
-                         distillation sources and superseded origins. Direct writes
-                         and published transition successors count, including imported
-                         and spool-promoted artifacts with their original writers.
-                         A transition requires its supersedes link and a complete
-                         staged body match or its source's recorded retirement,
-                         in hot or archived storage. Unverified pending intents
-                         are omitted; journal doctor reports pending transitions.
-                         --session matches the writing or source session id.
-                         Fates are open, taken (with change ids), done, superseded,
-                         discarded, relocated, or stale. Staleness
-                         measures recorded inactivity on open actionable items;
-                         active claims and evidence suppress it. Plain reads
-                         record no activity.
-                         JSON includes fate counts for mining and renderers,
-                         and each item's count of evidence blocks.
-                         Ledger discovery or access failure stops the report.
-                         Catchup and workspace inbox surface the same stale count
-                         or report its unavailability with the cause.
-  arc catchup            Text warns when the build commit differs from HEAD
-                         in an arc-ledger checkout: older for an ancestor,
-                         differs otherwise, and dirty if built with tracked
-                         edits. Unknown revisions and other projects have no
-                         build warning.
-                         Live state: ledger queue, deferrals delegated rounds
-                         left open, journal backlog, forks, unowned branches
-                         and worktrees, and what the change and fork
-                         worktrees occupy — apparent size, with the mount's
-                         free space, measured at the configured worktree root
-                         or, when the configuration cannot be loaded, at the
-                         current checkout, which a stderr warning says. A path
-                         several changes record names them all, and a change
-                         not checked out there carries the command that would
-                         let it gate.
+                         Filed artifacts grouped by writing session (direct
+                         writes, published transition successors, imports, and
+                         spool promotions with original writers). Unverified
+                         pending intents are omitted (`journal doctor` lists
+                         them). `--session` matches writer or source id. Fates:
+                         open, taken, done, superseded, discarded, relocated,
+                         or stale (inactivity on open items; claims and
+                         evidence suppress it). JSON includes fate and evidence
+                         counts; ledger failure stops the report. Catchup and
+                         workspace inbox share the stale count or its error.
   arc fork adopt <slug> [--branch B]
                          Record a branch the operator made by hand as a fork;
                          any local branch, keeping the name it carries.
@@ -9171,12 +9167,12 @@ SAY WHO YOU ARE
   Leave out any value nobody established. Details: arc guide identity
 
 FIND YOUR BEARINGS
-  arc catchup                    inside a project; then read the memories it names
-  arc journal bind [<dir>]        create a journal project outside Git
+  arc catchup [CHANGE]           project view (+ worktree hint), or 4-part change summary
+  arc catchup --startup          bounded arc-startup/1; also --session, --journal, --here
+  arc journal bind [<dir>]       create a journal project outside Git
   arc workspace backlog --here   above several projects
   arc journal open               work waiting for a session
-  arc resume [--startup] [CHANGE]   bounded first read, also --startup --item or --journal
-  arc rescue <change>            where another session stopped; --take to take it over
+  arc claim <change> --take      take over a stale claim; --release releases a claim
   arc journal show <file.md>     known artifact, live then archived; --global for operator
   arc journal dir                only when a path itself is needed
 
@@ -9200,7 +9196,7 @@ REVIEW
   a debt that stays owed.
   Approval binds its patchset. An identical replay can carry it.
   Gates must cover the tree that will ship. See arc guide repair.
-  Owed reviews: arc inbox, arc query --debt, arc debt-list [--packet]. Use arc audit --actor.
+  Owed reviews: arc list --debt [--packet], arc status --line. Use arc audit --actor.
   Findings: arc findings <change> (--audit after integration); arc resolve disposes.
   A read-only reviewer's reading: arc receipt template, then --receipt.
   arc review-ladder              import or inspect dated capability tables.

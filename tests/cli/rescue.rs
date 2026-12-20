@@ -2099,3 +2099,99 @@ fn session_rescue_timestamps_delegates_and_separates_recent_vs_older_failures() 
         "older failure must appear in older section with completed_at and age:\n{older_section}"
     );
 }
+
+#[test]
+fn catchup_session_read_only_and_claim_take_release_and_hold_release() {
+    let repo = Repo::new();
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-prev-1234")
+        .args(["journal", "todo", "resume-me", "--body-file", "-"])
+        .write_stdin("Left mid-flight\n")
+        .assert()
+        .success();
+
+    let session_json = json_stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "sess-next-5678")
+            .args(["catchup", "--session", "--json"]),
+    );
+    assert_eq!(session_json["mode"], "session", "{session_json}");
+    assert_eq!(
+        session_json["session"]["session"], "sess-prev-1234",
+        "{session_json}"
+    );
+    assert!(
+        session_json.get("transcript").is_none_or(|v| v.is_null()),
+        "{session_json}"
+    );
+
+    let opened = stdout(repo.arc(&repo.root).args(["begin", "take-flow"]));
+    let change_id = opened
+        .split_whitespace()
+        .find(|tok| tok.starts_with("take-flow-"))
+        .unwrap()
+        .to_string();
+
+    // First session holds a claim with a 1s launch stage budget.
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "alice")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-prev-1234")
+        .args(["claim", &change_id, "--stage-budget", "launch=1s"])
+        .assert()
+        .success();
+
+    // Non-stale claim refuses --take (exit 8).
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "bob")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-next-5678")
+        .args(["claim", &change_id, "--take"])
+        .assert()
+        .code(8);
+
+    // Once stale, `arc claim --take` displaces the old claim cleanly.
+    age_event(&repo, &change_id, "claim-set", 5);
+    let take_out = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "bob")
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "sess-next-5678")
+            .args(["claim", &change_id, "--take"]),
+    );
+    assert!(take_out.contains(&change_id), "{take_out}");
+    let owner =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["status", &change_id, "--get", "claim.owner.session"]),
+        );
+    assert_eq!(owner.trim(), "sess-next-5678");
+
+    // `arc claim --release` releases the active claim cleanly.
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "bob")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-next-5678")
+        .args(["claim", &change_id, "--release"])
+        .assert()
+        .success();
+
+    // `arc hold --release` lifts a hold cleanly.
+    let hold_out =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["hold", &change_id, "--reason", "waiting on upstream"]),
+        );
+    let hold_id = hold_out.split_whitespace().nth(1).unwrap().to_string();
+    let release_out = stdout(repo.arc(&repo.root).args([
+        "hold",
+        &change_id,
+        "--release",
+        &hold_id,
+        "--reason",
+        "upstream landed",
+    ]));
+    assert!(release_out.contains("released"), "{release_out}");
+}
