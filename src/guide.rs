@@ -8988,7 +8988,7 @@ const IDENTITY_OPTIONS: &str = r#"GLOBAL OPTIONS
     placeholder such as unknown; omit a session nobody established
 
   --session-link
-    Private web link for the acting session; recorded only in arc events
+    Private link for the acting session; recorded only in arc events
 
   --model
     Declare a model slug with optional #effort. Without this flag or
@@ -9032,6 +9032,22 @@ const IDENTITY_OPTIONS: &str = r#"GLOBAL OPTIONS
     Absolute prefix that stands in for the home directory: every root arc
     writes by default (ledger under a data root, journal, registry,
     configuration, worktrees, temp) lives beneath it
+
+  --get <PATH>
+    Select one value from JSON output by dotted object key or array index
+    (for example `next_action` or `blockers.0`). Mutually exclusive with
+    `--fields`. Strings print unquoted; objects and arrays print compact JSON.
+    Finite NDJSON streams (`arc events` without `--follow` or `--id`, and
+    `arc journal events`) are selected line by line, and an empty NDJSON
+    stream exits 0 with no output. Streaming commands (`watch`,
+    `workspace watch`, `events --follow`), bare command groups, and non-JSON
+    writes without `--json` refuse with exit 2 before running; non-JSON
+    stdout on a selected read refuses with exit 2.
+
+  --fields <LIST>
+    Select comma-separated top-level keys from a JSON object, or from each
+    object in a JSON array or finite NDJSON stream. Mutually exclusive with
+    `--get`, with the same streaming, write, empty-NDJSON, and non-JSON rules.
 
 TRACING
   ARC_TRACE=1 writes one `arc-perf/1` JSON line to stderr as arc exits,

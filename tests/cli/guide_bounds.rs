@@ -279,7 +279,8 @@ fn onboarding_guide_contracts_are_searchable_and_within_ceilings() {
 fn phase1_teaching_surface_works_end_to_end() {
     let repo = Repo::new();
 
-    // 1. Short help hides global identity flags and selectors; long help keeps them.
+    // 1. Short help hides global identity flags and selectors; long help keeps them,
+    //    and `arc guide identity-options` documents both selectors.
     let short_help = stdout(repo.arc(&repo.root).arg("-h"));
     let long_help = stdout(repo.arc(&repo.root).arg("--help"));
     assert!(short_help.contains("arc guide identity-options"));
@@ -287,6 +288,19 @@ fn phase1_teaching_surface_works_end_to_end() {
         assert!(!short_help.contains(&format!("  {flag}")), "{flag}");
         assert!(long_help.contains(&format!("  {flag}")), "{flag}");
     }
+    let id_guide = stdout(repo.arc(&repo.root).args(["guide", "identity-options"]));
+    assert!(
+        id_guide.len() <= 16_384,
+        "identity-options: {}",
+        id_guide.len()
+    );
+    for needle in ["--get <PATH>", "--fields <LIST>", "NDJSON", "exit 2"] {
+        assert!(id_guide.contains(needle), "identity-options omits {needle}");
+    }
+
+    // Empty NDJSON streams exit 0 with empty stdout under --get.
+    let empty_events = stdout(repo.arc(&repo.root).args(["events", "--get", "event_type"]));
+    assert!(empty_events.is_empty(), "{empty_events:?}");
 
     // 2. Clap usage errors strip `-- --flag` and keep exit code 2.
     let err = repo
@@ -366,4 +380,49 @@ fn phase1_teaching_surface_works_end_to_end() {
         "event_type",
     ]));
     assert!(event_types.lines().any(|line| !line.trim().is_empty()));
+
+    // 5. Selector stdout capture sets O_CLOEXEC so detached child processes
+    //    cannot inherit the caller's stdout pipe and hang command substitution.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let real_git = String::from_utf8(
+            std::process::Command::new("which")
+                .arg("git")
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let bin = repo.home.join("cloexec-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let wrapper = bin.join("git");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n( sleep 2 </dev/null >/dev/null 2>&1 & )\nexec '{}' \"$@\"\n",
+                real_git.trim()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let started = std::time::Instant::now();
+        let got = stdout(repo.arc(&repo.root).env("PATH", path_env).args([
+            "status",
+            &change_id,
+            "--get",
+            "change_id",
+        ]));
+        let elapsed = started.elapsed();
+        assert_eq!(got.trim(), change_id);
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "selector capture hung on detached grandchild ({elapsed:?})"
+        );
+    }
 }

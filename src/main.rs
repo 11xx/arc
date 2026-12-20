@@ -7800,12 +7800,16 @@ fn capture_stdout<T>(f: impl FnOnce() -> T) -> Result<(T, Vec<u8>)> {
     }
 
     let _ = std::io::stdout().flush();
-    let saved_fd = unsafe { libc::dup(libc::STDOUT_FILENO) };
+    // Set O_CLOEXEC on both the saved stdout copy and the pipe ends so child
+    // processes spawned during a command never inherit the caller's real stdout
+    // or the capture pipe's read end (which would otherwise hang command
+    // substitution if a detached grandchild outlives the child).
+    let saved_fd = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 0) };
     if saved_fd < 0 {
         anyhow::bail!("cannot duplicate stdout for JSON selection");
     }
     let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         unsafe {
             let _ = libc::close(saved_fd);
         }

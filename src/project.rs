@@ -85,6 +85,9 @@ pub fn select_bytes(
         if exit_code != 0 {
             return Ok(SelectedBytes::EmptyNonZero);
         }
+        if allow_ndjson {
+            return Ok(SelectedBytes::Lines(Vec::new()));
+        }
         return Ok(SelectedBytes::NotJson(format!(
             "{flag} received no JSON output (pass --json)"
         )));
@@ -214,6 +217,10 @@ mod tests {
         assert_eq!(
             select_bytes(b"", Some("t"), None, false, 1).unwrap(),
             SelectedBytes::EmptyNonZero
+        );
+        assert_eq!(
+            select_bytes(b"", Some("t"), None, true, 0).unwrap(),
+            SelectedBytes::Lines(Vec::new())
         );
         assert!(matches!(
             select_bytes(b"", Some("t"), None, false, 0).unwrap(),
