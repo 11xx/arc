@@ -271,3 +271,99 @@ fn onboarding_guide_contracts_are_searchable_and_within_ceilings() {
         );
     }
 }
+
+/// Claim: W1.1 short help hides repeated global flags, clap usage errors omit
+/// misleading `-- --flag` tips, bare command groups print concise maps with no
+/// actor or writes, and global `--get`/`--fields` project JSON uniformly.
+#[test]
+fn phase1_teaching_surface_works_end_to_end() {
+    let repo = Repo::new();
+
+    // 1. Short help hides global identity flags and selectors; long help keeps them.
+    let short_help = stdout(repo.arc(&repo.root).arg("-h"));
+    let long_help = stdout(repo.arc(&repo.root).arg("--help"));
+    assert!(short_help.contains("arc guide identity-options"));
+    for flag in ["--actor", "--harness", "--session", "--get", "--fields"] {
+        assert!(!short_help.contains(&format!("  {flag}")), "{flag}");
+        assert!(long_help.contains(&format!("  {flag}")), "{flag}");
+    }
+
+    // 2. Clap usage errors strip `-- --flag` and keep exit code 2.
+    let err = repo
+        .arc(&repo.root)
+        .args(["begin", "--bogus"])
+        .assert()
+        .code(2);
+    let stderr = String::from_utf8(err.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("error: unexpected argument '--bogus' found"));
+    assert!(!stderr.contains("use '-- --bogus'"), "{stderr}");
+    assert!(stderr.contains("Usage: arc begin"), "{stderr}");
+    assert!(
+        stderr.contains("Run `arc begin --help` or `arc guide`."),
+        "{stderr}"
+    );
+
+    // 3. Bare `arc journal` works with no actor and creates neither ledger nor journal.
+    let empty_home = repo.home.join("bare-journal-home");
+    std::fs::create_dir_all(&empty_home).unwrap();
+    let bare = stdout(
+        repo.arc(&empty_home)
+            .env_remove("ARC_ACTOR")
+            .env_remove("ARC_HARNESS")
+            .env_remove("ARC_SESSION")
+            .arg("journal"),
+    );
+    assert!(bare.lines().count() <= 30, "{bare}");
+    assert!(
+        bare.contains("Run `arc journal <command> -h` for usage."),
+        "{bare}"
+    );
+    assert!(!repo.root.join(".git/arc").exists());
+    assert!(!empty_home.join("arc/journals").exists());
+
+    // 4. Unflagged write with --get refuses before creating ledger state.
+    repo.arc(&repo.root)
+        .args(["begin", "refused-sel", "--get", "schema"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("pass --json"));
+    assert!(!repo.root.join(".git/arc").exists());
+
+    // Unflagged read with --get refuses non-JSON output with exit 2.
+    repo.arc(&repo.root)
+        .args(["list", "--get", "0.change_id"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("pass --json"));
+
+    // Uniform JSON selectors work on JSON-by-default, array --json, and NDJSON views.
+    let schema = stdout(repo.arc(&repo.root).args(["config", "--get", "schema"]));
+    assert_eq!(schema.trim(), "arc-config/1");
+
+    let change_id = begin_change(&repo, "selector-demo", None);
+    let projected_list: serde_json::Value =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["list", "--json", "--fields", "change_id,status"]),
+        );
+    let rows = projected_list.as_array().expect("projected list array");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["change_id"], change_id);
+    assert_eq!(rows[0]["status"], "open");
+    assert!(rows[0].get("title").is_none());
+
+    let status_id = stdout(
+        repo.arc(&repo.root)
+            .args(["status", &change_id, "--get", "change_id"]),
+    );
+    assert_eq!(status_id.trim(), change_id);
+
+    let event_types = stdout(repo.arc(&repo.root).args([
+        "events",
+        "--change",
+        &change_id,
+        "--get",
+        "event_type",
+    ]));
+    assert!(event_types.lines().any(|line| !line.trim().is_empty()));
+}

@@ -325,3 +325,343 @@ fn review_and_audit_direct_readers_to_the_target_ladder() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn short_help_hides_global_identity_and_selectors_while_long_help_keeps_them() {
+    const HIDDEN_IN_SHORT: &[&str] = &[
+        "--actor",
+        "--harness",
+        "--session",
+        "--session-link",
+        "--model",
+        "--on-behalf-of",
+        "--role",
+        "--change",
+        "--sandbox",
+        "--get",
+        "--fields",
+    ];
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let mut root = cli_command();
+            let root_short = root.render_help().to_string();
+            let root_long = root.render_long_help().to_string();
+            assert!(
+                root_long.len() <= 12_288,
+                "root --help exceeds 12,288 bytes: {}",
+                root_long.len()
+            );
+            assert!(
+                root_short.contains("arc guide identity-options"),
+                "root -h omits identity-options footer:\n{root_short}"
+            );
+            for flag in HIDDEN_IN_SHORT {
+                assert!(
+                    !root_short.contains(&format!("  {flag}")),
+                    "root -h should hide {flag}:\n{root_short}"
+                );
+                assert!(
+                    root_long.contains(&format!("  {flag}")),
+                    "root --help must keep {flag}:\n{root_long}"
+                );
+            }
+
+            let mut begin = root.find_subcommand_mut("begin").unwrap().clone();
+            let begin_short = begin.render_help().to_string();
+            let begin_long = begin.render_long_help().to_string();
+            assert!(
+                begin_short.contains("arc guide identity-options"),
+                "begin -h omits identity-options footer:\n{begin_short}"
+            );
+            for flag in HIDDEN_IN_SHORT {
+                assert!(
+                    !begin_short.contains(&format!("  {flag}")),
+                    "begin -h should hide {flag}:\n{begin_short}"
+                );
+                assert!(
+                    begin_long.contains(&format!("  {flag}")),
+                    "begin --help must keep {flag}:\n{begin_long}"
+                );
+            }
+
+            let track_add_short = root
+                .find_subcommand_mut("milestone")
+                .unwrap()
+                .find_subcommand_mut("track")
+                .unwrap()
+                .find_subcommand_mut("add")
+                .unwrap()
+                .render_help()
+                .to_string();
+            assert!(
+                track_add_short.contains("--execution-role"),
+                "milestone track add -h should keep --execution-role:\n{track_add_short}"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn usage_errors_strip_dash_tip_and_add_canonical_usage_and_suggestions() {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let root = cli_command();
+
+            let cases: &[(&[&str], &[&str], &[&str])] = &[
+                (
+                    &["begin", "--bogus"],
+                    &[
+                        "error: unexpected argument '--bogus' found",
+                        "Usage: arc begin",
+                        "Run `arc begin --help` or `arc guide`.",
+                    ],
+                    &["to pass '--bogus' as a value, use '-- --bogus'"],
+                ),
+                (
+                    &["status", "--startup"],
+                    &[
+                        "error: unexpected argument '--startup' found",
+                        "Usage: arc status",
+                        "Run `arc status --help` or `arc guide`.",
+                    ],
+                    &["to pass '--startup' as a value, use '-- --startup'"],
+                ),
+                (
+                    &["list", "--formt", "compact"],
+                    &[
+                        "error: unexpected argument '--formt' found",
+                        "a similar argument exists: '--format'",
+                        "Usage: arc list",
+                        "Run `arc list --help` or `arc guide`.",
+                    ],
+                    &["use '-- --formt'"],
+                ),
+                (
+                    &["journal", "not"],
+                    &[
+                        "error: unrecognized subcommand 'not'",
+                        "a similar subcommand exists: 'note'",
+                        "Usage: arc journal",
+                        "Run `arc journal --help` or `arc guide`.",
+                    ],
+                    &[],
+                ),
+                (
+                    &["dir"],
+                    &[
+                        "error: unrecognized subcommand 'dir'",
+                        "it lives under another command: 'arc journal dir'",
+                        "Usage: arc journal dir",
+                        "Run `arc journal dir --help` or `arc guide`.",
+                    ],
+                    &[],
+                ),
+                (
+                    &["begin"],
+                    &[
+                        "required arguments were not provided",
+                        "<SLUG>",
+                        "Usage: arc begin",
+                        "Run `arc begin --help` or `arc guide`.",
+                    ],
+                    &[],
+                ),
+                (
+                    &[
+                        "keep",
+                        "keeper",
+                        "--kind",
+                        "rejected",
+                        "--body",
+                        "x",
+                        "--evidence",
+                        "--at foo",
+                    ],
+                    &[
+                        "error: unexpected argument '--at foo' found",
+                        "attach it: '--evidence=--at foo'",
+                        "Usage: arc keep",
+                    ],
+                    &["use '-- --at foo'"],
+                ),
+            ];
+
+            for (argv, required, forbidden) in cases {
+                let mut full = vec!["arc".to_string()];
+                let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+                full.extend(args.iter().cloned());
+                let err = root.clone().try_get_matches_from(full).unwrap_err();
+                assert_eq!(err.exit_code(), 2, "{argv:?}");
+                let rendered = format_usage_error(&err, &args, &root)
+                    .unwrap_or_else(|| panic!("expected rewritten error for {argv:?}"));
+                for needle in *required {
+                    assert!(
+                        rendered.contains(needle),
+                        "{argv:?}: missing {needle:?} in:\n{rendered}"
+                    );
+                }
+                for needle in *forbidden {
+                    assert!(
+                        !rendered.contains(needle),
+                        "{argv:?}: forbidden {needle:?} in:\n{rendered}"
+                    );
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn bare_command_groups_are_read_only_and_fit_thirty_line_maps() {
+    const GROUPS: &[&str] = &[
+        "replica",
+        "receipt",
+        "external",
+        "slots",
+        "fork",
+        "history",
+        "rewrite",
+        "candidate",
+        "context",
+        "pass",
+        "checkpoint",
+        "run",
+        "cost",
+        "review-ladder",
+        "policy",
+        "forge",
+        "sandbox",
+        "ledger",
+        "hooks",
+        "instructions",
+        "workspace",
+        "journal",
+    ];
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let mut root = cli_command();
+            root.build();
+            for group in GROUPS {
+                assert!(
+                    commands::READ_ONLY_COMMANDS.contains(group),
+                    "{group} must be classified read-only"
+                );
+                let matches = root
+                    .clone()
+                    .try_get_matches_from(["arc", group])
+                    .unwrap_or_else(|err| panic!("bare `arc {group}` failed: {err}"));
+                let cli = Cli::from_arg_matches(&matches).unwrap();
+                assert_eq!(bare_group_name(&cli.cmd.unwrap()), Some(*group));
+
+                let map = render_group_map(group);
+                assert!(
+                    map.lines().count() <= 30,
+                    "{group} map exceeds 30 lines ({}):\n{map}",
+                    map.lines().count()
+                );
+                assert!(
+                    map.ends_with(&format!("Run `arc {group} <command> -h` for usage.")),
+                    "{group} map missing usage footer:\n{map}"
+                );
+                assert!(
+                    !map.contains('\u{2014}') && !map.contains('\u{00b7}'),
+                    "{group} map contains forbidden punctuation:\n{map}"
+                );
+                let subcmd = root.find_subcommand(group).unwrap();
+                for child in subcmd
+                    .get_subcommands()
+                    .filter(|c| !c.is_hide_set() && c.get_name() != "help")
+                {
+                    let name = child.get_name();
+                    assert!(
+                        map.contains(name),
+                        "{group} map omits subcommand {name}:\n{map}"
+                    );
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn global_json_selectors_refuse_streaming_and_unflagged_writes() {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let root = cli_command();
+            let err = root
+                .clone()
+                .try_get_matches_from(["arc", "resume", "--startup", "--get", "schema"])
+                .unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+
+            let watch = Cli::from_arg_matches(
+                &root
+                    .clone()
+                    .try_get_matches_from(["arc", "watch", "--until", "ready", "--get", "schema"])
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                selector_refusal(&watch.cmd, watch.get.as_deref(), None, true, false)
+                    .is_some_and(|msg| msg.contains("streaming"))
+            );
+
+            let write_no_json = Cli::from_arg_matches(
+                &root
+                    .clone()
+                    .try_get_matches_from(["arc", "begin", "demo", "--get", "schema"])
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(selector_refusal(
+                &write_no_json.cmd,
+                write_no_json.get.as_deref(),
+                None,
+                false,
+                false
+            )
+            .is_some_and(|msg| msg.contains("pass --json")));
+
+            let bare_group = Cli::from_arg_matches(
+                &root
+                    .clone()
+                    .try_get_matches_from(["arc", "journal", "--get", "schema"])
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(selector_refusal(
+                &bare_group.cmd,
+                bare_group.get.as_deref(),
+                None,
+                true,
+                false
+            )
+            .is_some_and(|msg| msg.contains("pass --json")));
+
+            let status = Cli::from_arg_matches(
+                &root
+                    .clone()
+                    .try_get_matches_from(["arc", "status", "--fields", "schema,change_id"])
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(is_json_by_default(&status.cmd));
+            assert_eq!(
+                selector_refusal(&status.cmd, None, status.fields.as_deref(), true, false),
+                None
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

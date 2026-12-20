@@ -123,33 +123,54 @@ use std::path::{Path, PathBuf};
 )]
 struct Cli {
     /// Acting identity; see `arc guide identity-options`
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide_short_help = true)]
     actor: Option<String>,
     /// Acting harness; see `arc guide identity-options`
-    #[arg(long, global = true, env = "ARC_HARNESS")]
+    #[arg(long, global = true, hide_short_help = true, env = "ARC_HARNESS")]
     harness: Option<String>,
     /// Native acting session; see `arc guide identity-options`
-    #[arg(long, global = true, env = "ARC_SESSION")]
+    #[arg(long, global = true, hide_short_help = true, env = "ARC_SESSION")]
     session: Option<String>,
     /// Private acting-session link; see `arc guide identity-options`
-    #[arg(long, global = true, env = "ARC_SESSION_LINK")]
+    #[arg(long, global = true, hide_short_help = true, env = "ARC_SESSION_LINK")]
     session_link: Option<String>,
     /// Declared model and effort; see `arc guide identity-options`
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide_short_help = true)]
     model: Option<String>,
     /// Represented subject; an empty declared model or effort refuses;
     /// see `arc guide identity-options`
-    #[arg(long = "on-behalf-of", global = true, env = "ARC_ON_BEHALF_OF")]
+    #[arg(
+        long = "on-behalf-of",
+        global = true,
+        hide_short_help = true,
+        env = "ARC_ON_BEHALF_OF"
+    )]
     on_behalf_of: Option<String>,
     /// Execution boundary; see `arc guide identity-options`
-    #[arg(long, global = true, env = "ARC_ROLE")]
+    #[arg(long, global = true, hide_short_help = true, env = "ARC_ROLE")]
     role: Option<String>,
     /// Change selection; see `arc guide identity-options`
-    #[arg(long = "change", id = "change_flag", global = true)]
+    #[arg(
+        long = "change",
+        id = "change_flag",
+        global = true,
+        hide_short_help = true
+    )]
     change: Option<String>,
     /// Home-directory prefix; see `arc guide identity-options`
-    #[arg(long, global = true, env = config::SANDBOX_VAR)]
+    #[arg(
+        long,
+        global = true,
+        hide_short_help = true,
+        env = config::SANDBOX_VAR
+    )]
     sandbox: Option<String>,
+    /// Print one dotted object-key/array-index path from JSON output
+    #[arg(long, global = true, hide_short_help = true, conflicts_with = "fields")]
+    get: Option<String>,
+    /// Print a top-level JSON field subset from JSON output (maps over arrays)
+    #[arg(long, global = true, hide_short_help = true, conflicts_with = "get")]
+    fields: Option<String>,
     /// Absent prints the bounded capability map.
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -1517,12 +1538,6 @@ enum Cmd {
         /// Accepted for compatibility; status output is always JSON
         #[arg(long)]
         json: bool,
-        /// Print one dotted object-key/array-index path
-        #[arg(long, conflicts_with = "fields")]
-        get: Option<String>,
-        /// Print a top-level JSON field subset
-        #[arg(long, conflicts_with = "get")]
-        fields: Option<String>,
         /// Replay state as of this event ID ("what did the actor see?")
         #[arg(long)]
         at: Option<String>,
@@ -1927,7 +1942,7 @@ enum Cmd {
     /// bindings take precedence; relayed bindings grant no cleanup rights.
     Replica {
         #[command(subcommand)]
-        cmd: ReplicaCmd,
+        cmd: Option<ReplicaCmd>,
     },
     /// Integration preflight under the resolved target shape or --shape; exit code identifies the first blocker.
     ///
@@ -2546,12 +2561,12 @@ enum Cmd {
     /// `arc guide debt-clearance`.
     Receipt {
         #[command(subcommand)]
-        cmd: ReceiptCmd,
+        cmd: Option<ReceiptCmd>,
     },
     /// Record a review decision made outside the local ledger
     External {
         #[command(subcommand)]
-        cmd: ExternalCmd,
+        cmd: Option<ExternalCmd>,
     },
     /// Require publication gates at a local target branch's current head.
     ///
@@ -3072,12 +3087,6 @@ enum Cmd {
         /// Emit the machine-readable JSON view instead of text
         #[arg(long)]
         json: bool,
-        /// Print one dotted object-key/array-index path
-        #[arg(long, conflicts_with = "fields")]
-        get: Option<String>,
-        /// Print a top-level JSON field subset
-        #[arg(long, conflicts_with = "get")]
-        fields: Option<String>,
     },
     /// Recover work abandoned by another session
     ///
@@ -3142,7 +3151,7 @@ enum Cmd {
     /// lease whose holder is gone. Leases never expire: the operator decides.
     Slots {
         #[command(subcommand)]
-        command: SlotsCmd,
+        command: Option<SlotsCmd>,
     },
     /// Fork this repository: a worktree on a fork/<slug> branch, outside the change
     /// lifecycle.
@@ -3150,7 +3159,7 @@ enum Cmd {
     /// Unintegrated by intent; the operator decides what to merge, rebase, or discard
     Fork {
         #[command(subcommand)]
-        command: ForkCmd,
+        command: Option<ForkCmd>,
     },
     /// Set an integration hold
     Hold {
@@ -3952,31 +3961,31 @@ enum Cmd {
     /// Record or withdraw rewrite maps, and resolve recorded revisions
     History {
         #[command(subcommand)]
-        cmd: HistoryCmd,
+        cmd: Option<HistoryCmd>,
     },
     /// Rewrite this repository's history, carrying every recorded revision
     /// forward
     Rewrite {
         #[command(subcommand)]
-        cmd: RewriteCmd,
+        cmd: Option<RewriteCmd>,
     },
     /// Register, show, list, judge, and retire candidates: alternative
     /// answers to a brief, recorded without opening a change
     Candidate {
         #[command(subcommand)]
-        cmd: CandidateCmd,
+        cmd: Option<CandidateCmd>,
     },
     /// Record what a change or a candidate read, declared, and captured:
     /// read records from a tool's record, attributed declarations, and
     /// capture reports
     Context {
         #[command(subcommand)]
-        cmd: ContextCmd,
+        cmd: Option<ContextCmd>,
     },
     /// Record and list caller-declared review passes
     Pass {
         #[command(subcommand)]
-        cmd: PassCmd,
+        cmd: Option<PassCmd>,
     },
     /// Name a revision somebody is testing, with the changes and todos open
     /// at it, and read what landed, closed or was filed since.
@@ -3985,20 +3994,20 @@ enum Cmd {
     /// journal artifact. See `arc guide ending`.
     Checkpoint {
         #[command(subcommand)]
-        cmd: CheckpointCmd,
+        cmd: Option<CheckpointCmd>,
     },
     /// Record delegated run dispatches, the backend sessions that executed
     /// them, and their terminal outcomes
     Run {
         #[command(subcommand)]
-        cmd: RunCmd,
+        cmd: Option<RunCmd>,
     },
     /// Report what the executor sessions bound to a change's or a journal
     /// artifact's runs consumed, retain the facts the report rests on, and
     /// export the evidence its sessions are divided by
     Cost {
         #[command(subcommand)]
-        cmd: CostCmd,
+        cmd: Option<CostCmd>,
     },
     /// Import or inspect the repository's dated review capability registry.
     ///
@@ -4008,12 +4017,12 @@ enum Cmd {
     /// candidate's file. See `arc guide debt-clearance` for the registry contract.
     ReviewLadder {
         #[command(subcommand)]
-        cmd: ReviewLadderCmd,
+        cmd: Option<ReviewLadderCmd>,
     },
     /// Read or write policy kept with this repository's local Arc ledger
     Policy {
         #[command(subcommand)]
-        cmd: PolicyCmd,
+        cmd: Option<PolicyCmd>,
     },
     /// Record local forge facts without contacting providers.
     ///
@@ -4025,7 +4034,7 @@ enum Cmd {
     /// remain unresolved.
     Forge {
         #[command(subcommand)]
-        cmd: ForgeCmd,
+        cmd: Option<ForgeCmd>,
     },
     /// Show resolved paths and style values with sources as arc-config/1 JSON
     ///
@@ -4047,12 +4056,12 @@ enum Cmd {
     /// sandbox prefix
     Sandbox {
         #[command(subcommand)]
-        cmd: SandboxCmd,
+        cmd: Option<SandboxCmd>,
     },
     /// Inspect ledger presence without creating or mutating ledger files
     Ledger {
         #[command(subcommand)]
-        cmd: LedgerCmd,
+        cmd: Option<LedgerCmd>,
     },
     /// Check the append-only ledger for malformed or stale state (read-only)
     ///
@@ -4110,18 +4119,18 @@ enum Cmd {
     /// Manage the opt-in Git hook pack (never installed automatically)
     Hooks {
         #[command(subcommand)]
-        cmd: HooksCmd,
+        cmd: Option<HooksCmd>,
     },
     /// Print a portable convention specification, independent of arc state
     Instructions {
         #[command(subcommand)]
-        cmd: InstructionsCmd,
+        cmd: Option<InstructionsCmd>,
     },
     /// Aggregate changes, inboxes, or backlog across every known project,
     /// and retire or restore a project's registration
     Workspace {
         #[command(subcommand)]
-        cmd: WorkspaceCmd,
+        cmd: Option<WorkspaceCmd>,
     },
     /// Advise (never execute) rebases for open dependents of a change
     ///
@@ -4328,7 +4337,7 @@ enum Cmd {
         #[arg(long, global = true)]
         global: bool,
         #[command(subcommand)]
-        cmd: journal::JournalCmd,
+        cmd: Option<journal::JournalCmd>,
     },
 }
 
@@ -4967,8 +4976,8 @@ enum GatesCmd {
 
 #[derive(Subcommand)]
 enum SandboxCmd {
-    /// Copy this project — repository with its ledger, journal, registry
-    /// entry, and configuration — into the prefix, so the copy answers
+    /// Copy this project (repository with its ledger, journal, registry
+    /// entry, and configuration) into the prefix, so the copy answers
     /// `arc catchup` the way the source does
     ///
     /// Each workbench of the journal is made in the copy as its directory
@@ -6869,7 +6878,7 @@ fn role_refusal(
         if matches!(
             command,
             Cmd::Run {
-                cmd: RunCmd::Correction(_)
+                cmd: Some(RunCmd::Correction(_))
             }
         ) {
             return Some(("run correction", "lead"));
@@ -6914,7 +6923,7 @@ fn role_refusal(
             Cmd::Integrate { .. } => Some(("integrate", "lead")),
             Cmd::Land { .. } => Some(("land", "lead")),
             Cmd::Replica {
-                cmd: ReplicaCmd::Provisional { .. },
+                cmd: Some(ReplicaCmd::Provisional { .. }),
             } => Some(("replica provisional resolve", "lead")),
             Cmd::Debt { .. } => Some(("debt", "lead")),
             Cmd::Close { .. } => Some(("close", "lead")),
@@ -6943,7 +6952,7 @@ fn role_refusal(
             Cmd::Integrate { .. } => Some(("integrate", "lead")),
             Cmd::Land { .. } => Some(("land", "lead")),
             Cmd::Replica {
-                cmd: ReplicaCmd::Provisional { .. },
+                cmd: Some(ReplicaCmd::Provisional { .. }),
             } => Some(("replica provisional resolve", "lead")),
             Cmd::Gates {
                 cmd: Some(GatesCmd::Suspend { .. }),
@@ -7011,6 +7020,8 @@ fn command_path(matches: &clap::ArgMatches) -> String {
     names.join(" ")
 }
 
+const SHORT_HELP_FOOTER: &str = "Identity/session options (--actor, --harness, --session, ...) and JSON selectors (--get, --fields): pass --help or see `arc guide identity-options`.";
+
 /// The command tree. `--version` prints the release and, on a second line,
 /// the build; `-V` prints the release alone.
 fn cli_command() -> clap::Command {
@@ -7022,7 +7033,8 @@ fn cli_command() -> clap::Command {
         .find(|arg| arg.get_id() == "role")
         .expect("global execution role")
         .clone()
-        .long("execution-role");
+        .long("execution-role")
+        .hide_short_help(false);
     let command = command.mut_subcommand("milestone", |milestone| {
         milestone.mut_subcommand("track", |track| {
             track.mut_subcommand("add", |add| add.arg(execution_role))
@@ -7049,6 +7061,17 @@ fn instruction_help(mut command: clap::Command) -> clap::Command {
             .trim_end_matches('.');
         command = command.about(summary.to_string());
     }
+    let existing_after = command.get_after_help().cloned();
+    if command.get_after_long_help().is_none() {
+        command = command.after_long_help(existing_after.clone().unwrap_or_default());
+    }
+    let short_after = match existing_after {
+        Some(existing) if !existing.to_string().is_empty() => {
+            format!("{existing}\n\n{SHORT_HELP_FOOTER}")
+        }
+        _ => SHORT_HELP_FOOTER.to_string(),
+    };
+    command = command.after_help(short_after);
     command = command.mut_args(|arg| arg.hide_env_values(true));
     command = command.mut_subcommands(instruction_help);
     command
@@ -7075,6 +7098,24 @@ fn parse_idle(value: &str) -> std::result::Result<u64, String> {
     Ok(seconds)
 }
 
+struct ParsedCli {
+    cli: Cli,
+    reads_only: bool,
+    json_requested: bool,
+}
+
+fn any_subcommand_flag(matches: &ArgMatches, name: &str) -> bool {
+    let here = matches
+        .try_get_one::<bool>(name)
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false);
+    here || matches
+        .subcommand()
+        .is_some_and(|(_, child)| any_subcommand_flag(child, name))
+}
+
 /// Identity flags such as `--actor` and `--harness` are global and read the
 /// environment, so every command records who is acting without being told. A
 /// command that also filters on one of those names gets a single argument for
@@ -7084,7 +7125,7 @@ fn parse_idle(value: &str) -> std::result::Result<u64, String> {
 ///
 /// Whether the command is read-only is answered here, from the complete
 /// subcommand path, so the table the guide prints is the one dispatch obeys.
-fn parse_cli() -> Result<(Cli, bool), clap::Error> {
+fn parse_cli() -> Result<ParsedCli, clap::Error> {
     let matches = match cli_command().try_get_matches() {
         Ok(matches) => matches,
         Err(error) => {
@@ -7098,6 +7139,7 @@ fn parse_cli() -> Result<(Cli, bool), clap::Error> {
     refuse_change_role_values(&matches)?;
     let path = command_path(&matches);
     perf::command(&path);
+    let json_requested = any_subcommand_flag(&matches, "json");
     let concurrent_measurement = matches
         .subcommand_matches("gates")
         .and_then(|gates| gates.subcommand_matches("measure"))
@@ -7184,7 +7226,7 @@ fn parse_cli() -> Result<(Cli, bool), clap::Error> {
         }
     }
     if let Some(Cmd::Journal {
-        cmd: journal::JournalCmd::Filed { session, .. },
+        cmd: Some(journal::JournalCmd::Filed { session, .. }),
         ..
     }) = cli.cmd.as_mut()
     {
@@ -7196,7 +7238,7 @@ fn parse_cli() -> Result<(Cli, bool), clap::Error> {
         }
     }
     if let Some(Cmd::Journal {
-        cmd: journal::JournalCmd::Reopen { session, .. },
+        cmd: Some(journal::JournalCmd::Reopen { session, .. }),
         ..
     }) = cli.cmd.as_mut()
     {
@@ -7209,7 +7251,11 @@ fn parse_cli() -> Result<(Cli, bool), clap::Error> {
                 .filter(|value| !value.trim().is_empty())
         });
     }
-    Ok((cli, reads_only))
+    Ok(ParsedCli {
+        cli,
+        reads_only,
+        json_requested,
+    })
 }
 
 /// Separate an explicit acting `--session` (typed before `reopen`) from
@@ -7297,32 +7343,16 @@ where
 /// the long option typed before it.
 ///
 /// A value that starts with `-` reads as the next option, so `--evidence
-/// "--at …"` leaves `--at …` unknown, and clap's tips — a similarly spelled
-/// option, or `-- --at …` — pass it as something else. Attached with `=`, it
+/// "--at ..."` leaves `--at ...` unknown, and clap's tips (a similarly spelled
+/// option, or `-- --at ...`) pass it as something else. Attached with `=`, it
 /// is the option's value.
-fn attach_hyphenated_value_tip(error: &mut clap::Error) {
-    use clap::error::{ContextKind, ContextValue};
-    let Some(ContextValue::String(invalid)) = error.get(ContextKind::InvalidArg) else {
-        return;
-    };
-    let invalid = invalid.clone();
-    let args = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    let Some(position) = args.iter().position(|arg| *arg == invalid) else {
-        return;
-    };
-    let Some((option, before)) = args[..position].split_last() else {
-        return;
-    };
-    let Some(long) = option
+fn hyphenated_value_tip(args: &[String], invalid: &str, root: &clap::Command) -> Option<String> {
+    let position = args.iter().position(|arg| arg == invalid)?;
+    let (option, before) = args[..position].split_last()?;
+    let long = option
         .strip_prefix("--")
-        .filter(|name| !name.is_empty() && !name.contains('='))
-    else {
-        return;
-    };
-    let mut command = cli_command();
+        .filter(|name| !name.is_empty() && !name.contains('='))?;
+    let mut command = root.clone();
     command.build();
     for arg in before {
         if let Some(subcommand) = command.find_subcommand(arg).cloned() {
@@ -7333,24 +7363,479 @@ fn attach_hyphenated_value_tip(error: &mut clap::Error) {
         .get_arguments()
         .any(|arg| arg.get_long() == Some(long) && arg.get_action().takes_values());
     if !takes_value {
-        return;
+        return None;
     }
-    error.remove(ContextKind::SuggestedArg);
-    error.insert(
-        ContextKind::Suggested,
-        ContextValue::StyledStrs(vec![format!(
-            concat!(
-                "'{0}' takes a value; to pass one that starts with '-', ",
-                "attach it: '{0}={1}'"
-            ),
-            option, invalid
-        )
-        .into()]),
+    Some(format!(
+        "'{option}' takes a value; to pass one that starts with '-', attach it: '{option}={invalid}'"
+    ))
+}
+
+/// Walk `args` against a built clap command tree to locate the invoked
+/// subcommand path, honoring flags that consume the next argument.
+fn resolve_invoked_subcommand<'a>(
+    root: &'a clap::Command,
+    args: &[String],
+) -> (Vec<&'a str>, &'a clap::Command) {
+    let mut path = vec!["arc"];
+    let mut current = root;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(rest) = arg.strip_prefix("--") {
+            let (name, attached) = match rest.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (rest, None),
+            };
+            let found = current
+                .get_arguments()
+                .find(|opt| opt.get_long() == Some(name));
+            match found {
+                Some(opt) => {
+                    if attached.is_none() && opt.get_action().takes_values() {
+                        let _ = iter.next();
+                    }
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let mut known = true;
+            let mut chars = arg[1..].chars();
+            while let Some(ch) = chars.next() {
+                match current
+                    .get_arguments()
+                    .find(|opt| opt.get_short() == Some(ch))
+                {
+                    Some(opt) => {
+                        if opt.get_action().takes_values() {
+                            if chars.as_str().is_empty() {
+                                let _ = iter.next();
+                            }
+                            break;
+                        }
+                    }
+                    None => {
+                        known = false;
+                        break;
+                    }
+                }
+            }
+            if known {
+                continue;
+            }
+            break;
+        }
+        if let Some(child) = current
+            .get_subcommands()
+            .find(|sub| sub.get_name() == arg || sub.get_all_aliases().any(|alias| alias == arg))
+        {
+            path.push(child.get_name());
+            current = child;
+        } else if !current.has_subcommands() {
+            continue;
+        } else {
+            break;
+        }
+    }
+    (path, current)
+}
+
+fn suggest_nearest<'a>(needle: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let needle = needle.trim();
+    if needle.len() < 2 {
+        return None;
+    }
+    let max_dist = if needle.len() >= 7 { 3 } else { 2 };
+    let mut best: Option<(usize, &str)> = None;
+    for candidate in candidates {
+        if candidate.is_empty() || candidate == needle {
+            continue;
+        }
+        let dist = strsim::damerau_levenshtein(needle, candidate);
+        if dist == 0 || dist > max_dist {
+            continue;
+        }
+        if best.is_none_or(|(best_dist, best_name)| {
+            dist < best_dist || (dist == best_dist && candidate < best_name)
+        }) {
+            best = Some((dist, candidate));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+fn is_misleading_dash_tip(line: &str) -> bool {
+    line.contains("to pass '") && line.contains("as a value, use '-- ")
+}
+
+fn canonical_usage_line(command: &clap::Command) -> String {
+    let usage = command.clone().render_usage().to_string();
+    usage.trim_end().to_string()
+}
+
+fn help_hint_for_path(path: &[&str]) -> String {
+    format!("Run `{} --help` or `arc guide`.", path.join(" "))
+}
+
+/// Format clap usage errors without misleading `-- --flag` tips, adding a
+/// nearest-match suggestion on the invoked subcommand, canonical usage, and an
+/// exact help pointer.
+fn format_usage_error(
+    error: &clap::Error,
+    args: &[String],
+    root: &clap::Command,
+) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let mut built = root.clone();
+    built.build();
+    let kind = error.kind();
+    let (path, subcmd) = resolve_invoked_subcommand(&built, args);
+    match kind {
+        ErrorKind::InvalidSubcommand => {
+            let typed_top = args.first().map(String::as_str);
+            if path.len() == 1 {
+                if let Some(redirect) = nested_subcommand_path(typed_top) {
+                    let mut target = &built;
+                    for segment in redirect.split_whitespace() {
+                        if let Some(child) = target.find_subcommand(segment) {
+                            target = child;
+                        }
+                    }
+                    let usage = canonical_usage_line(target);
+                    return Some(format!(
+                        "error: unrecognized subcommand '{}'\n\n  tip: it lives under another command: 'arc {redirect}'\n\n{usage}\n\nRun `arc {redirect} --help` or `arc guide`.\n",
+                        typed_top.unwrap_or("")
+                    ));
+                }
+            }
+            let invalid = match error.get(ContextKind::InvalidSubcommand) {
+                Some(ContextValue::String(name)) => name.as_str(),
+                _ => return None,
+            };
+            let candidates = subcmd
+                .get_subcommands()
+                .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+                .flat_map(|sub| std::iter::once(sub.get_name()).chain(sub.get_visible_aliases()));
+            let mut out = format!("error: unrecognized subcommand '{invalid}'\n");
+            if let Some(suggestion) = suggest_nearest(invalid, candidates) {
+                out.push_str(&format!(
+                    "\n  tip: a similar subcommand exists: '{suggestion}'\n"
+                ));
+            }
+            out.push_str(&format!(
+                "\n{}\n\n{}\n",
+                canonical_usage_line(subcmd),
+                help_hint_for_path(&path)
+            ));
+            Some(out)
+        }
+        ErrorKind::UnknownArgument => {
+            let invalid = match error.get(ContextKind::InvalidArg) {
+                Some(ContextValue::String(name)) => name.as_str(),
+                _ => return None,
+            };
+            let mut out = format!("error: unexpected argument '{invalid}' found\n");
+            if invalid.starts_with('-') {
+                if let Some(tip) = hyphenated_value_tip(args, invalid, &built) {
+                    out.push_str(&format!("\n  tip: {tip}\n"));
+                } else if let Some(raw_long) = invalid.strip_prefix("--") {
+                    let flag_name = raw_long.split('=').next().unwrap_or(raw_long);
+                    let candidates = subcmd
+                        .get_arguments()
+                        .filter(|arg| !arg.is_hide_set())
+                        .filter_map(|arg| arg.get_long())
+                        .chain(
+                            subcmd
+                                .get_arguments()
+                                .filter(|arg| !arg.is_hide_set())
+                                .filter_map(|arg| arg.get_visible_aliases())
+                                .flatten(),
+                        );
+                    if let Some(suggestion) = suggest_nearest(flag_name, candidates) {
+                        out.push_str(&format!(
+                            "\n  tip: a similar argument exists: '--{suggestion}'\n"
+                        ));
+                    }
+                }
+            }
+            out.push_str(&format!(
+                "\n{}\n\n{}\n",
+                canonical_usage_line(subcmd),
+                help_hint_for_path(&path)
+            ));
+            Some(out)
+        }
+        ErrorKind::MissingRequiredArgument => {
+            let rendered = error.render().to_string();
+            let mut header_lines = Vec::new();
+            for line in rendered.lines() {
+                if line.starts_with("Usage:") || line.starts_with("For more information") {
+                    break;
+                }
+                if is_misleading_dash_tip(line) {
+                    continue;
+                }
+                header_lines.push(line);
+            }
+            while header_lines
+                .last()
+                .is_some_and(|line| line.trim().is_empty())
+            {
+                header_lines.pop();
+            }
+            let mut out = header_lines.join("\n");
+            out.push_str(&format!(
+                "\n\n{}\n\n{}\n",
+                canonical_usage_line(subcmd),
+                help_hint_for_path(&path)
+            ));
+            Some(out)
+        }
+        _ => {
+            let rendered = error.render().to_string();
+            if rendered.lines().any(is_misleading_dash_tip) {
+                let filtered: Vec<&str> = rendered
+                    .lines()
+                    .filter(|line| !is_misleading_dash_tip(line))
+                    .collect();
+                Some(format!("{}\n", filtered.join("\n")))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn bare_group_name(cmd: &Cmd) -> Option<&'static str> {
+    match cmd {
+        Cmd::Replica { cmd: None } => Some("replica"),
+        Cmd::Receipt { cmd: None } => Some("receipt"),
+        Cmd::External { cmd: None } => Some("external"),
+        Cmd::Slots { command: None } => Some("slots"),
+        Cmd::Fork { command: None } => Some("fork"),
+        Cmd::History { cmd: None } => Some("history"),
+        Cmd::Rewrite { cmd: None } => Some("rewrite"),
+        Cmd::Candidate { cmd: None } => Some("candidate"),
+        Cmd::Context { cmd: None } => Some("context"),
+        Cmd::Pass { cmd: None } => Some("pass"),
+        Cmd::Checkpoint { cmd: None } => Some("checkpoint"),
+        Cmd::Run { cmd: None } => Some("run"),
+        Cmd::Cost { cmd: None } => Some("cost"),
+        Cmd::ReviewLadder { cmd: None } => Some("review-ladder"),
+        Cmd::Policy { cmd: None } => Some("policy"),
+        Cmd::Forge { cmd: None } => Some("forge"),
+        Cmd::Sandbox { cmd: None } => Some("sandbox"),
+        Cmd::Ledger { cmd: None } => Some("ledger"),
+        Cmd::Hooks { cmd: None } => Some("hooks"),
+        Cmd::Instructions { cmd: None } => Some("instructions"),
+        Cmd::Workspace { cmd: None } => Some("workspace"),
+        Cmd::Journal { cmd: None, .. } => Some("journal"),
+        _ => None,
+    }
+}
+
+fn render_group_map(group: &str) -> String {
+    if group == "journal" {
+        return [
+            "arc journal: cross-harness project and operator journals over plain Markdown",
+            "  Scope: pass --global for the operator journal from any directory.",
+            "",
+            "  Setup        dir, bind, doctor, stamp, scaffolds",
+            "  Write        note, feature-request, todo, handoff, link-handoff, plan,",
+            "               conclusion, decision, incident, memory, later, review, feedback, log, spool",
+            "  Read         catchup, open, list, inventory, show, latest, memories, filed, events, render",
+            "  Questions    discussion, question, questions, answer, suggest, position, delivered",
+            "  Evidence     source, source-attach, evidence, verified, published, checkpoint, reconcile",
+            "  Pins         pin, unpin, pins",
+            "  Lifecycle    consume, reopen, park, unpark, transition, promote,",
+            "               archive, unarchive, relocate, redact",
+            "  Amendments   correct, retract, reattribute, rebind, export, import",
+            "  Spaces       lane, workbench",
+            "",
+            "Run `arc journal <command> -h` for usage.",
+        ]
+        .join("\n");
+    }
+    let mut root = cli_command();
+    root.build();
+    let Some(subcmd) = root.find_subcommand(group) else {
+        return format!("Run `arc {group} -h` for usage.");
+    };
+    let heading = subcmd
+        .get_about()
+        .map(|about| format!("arc {group}: {about}"))
+        .unwrap_or_else(|| format!("arc {group}"));
+    let children: Vec<_> = subcmd
+        .get_subcommands()
+        .filter(|child| !child.is_hide_set() && child.get_name() != "help")
+        .collect();
+    let width = children
+        .iter()
+        .map(|child| child.get_name().len())
+        .max()
+        .unwrap_or(0)
+        .max(8);
+    let mut lines = vec![heading, String::new()];
+    for child in children {
+        let name = child.get_name();
+        let desc = child
+            .get_about()
+            .map(|about| about.to_string())
+            .unwrap_or_default();
+        let max_desc = 96usize.saturating_sub(width + 4);
+        let desc = truncate_at_word(&desc, max_desc);
+        if desc.is_empty() {
+            lines.push(format!("  {name}"));
+        } else {
+            lines.push(format!("  {name:<width$}  {desc}"));
+        }
+    }
+    lines.push(String::new());
+    lines.push(format!("Run `arc {group} <command> -h` for usage."));
+    lines.join("\n")
+}
+
+fn truncate_at_word(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars || max_chars <= 3 {
+        return text.to_string();
+    }
+    let slice: String = text.chars().take(max_chars - 3).collect();
+    let trimmed = match slice.rfind(' ') {
+        Some(idx) if idx > max_chars / 3 => &slice[..idx],
+        _ => slice.as_str(),
+    };
+    format!(
+        "{}...",
+        trimmed
+            .trim_end_matches(|ch: char| ch.is_whitespace() || ch == ',' || ch == ';' || ch == ':')
+    )
+}
+
+fn is_allow_ndjson(cmd: &Option<Cmd>) -> bool {
+    matches!(
+        cmd,
+        Some(Cmd::Events {
+            follow: false,
+            event_id: None,
+            ..
+        }) | Some(Cmd::Journal {
+            cmd: Some(journal::JournalCmd::Events { .. }),
+            ..
+        })
+    )
+}
+
+fn is_json_by_default(cmd: &Option<Cmd>) -> bool {
+    matches!(
+        cmd,
+        Some(Cmd::Status { .. })
+            | Some(Cmd::Resume { .. })
+            | Some(Cmd::Config {
+                check_writable: false,
+                ..
+            })
+            | Some(Cmd::Receipt {
+                cmd: Some(ReceiptCmd::Template { .. }),
+            })
+            | Some(Cmd::Forge {
+                cmd: Some(ForgeCmd::Observe { example: true, .. }),
+            })
+            | Some(Cmd::Events { follow: false, .. })
+            | Some(Cmd::Journal {
+                cmd: Some(journal::JournalCmd::Events { .. }),
+                ..
+            })
+    )
+}
+
+fn selector_refusal(
+    cmd: &Option<Cmd>,
+    get_path: Option<&str>,
+    field_list: Option<&str>,
+    reads_only: bool,
+    json_requested: bool,
+) -> Option<String> {
+    let flag = match (get_path, field_list) {
+        (Some(_), _) => "--get",
+        (_, Some(_)) => "--fields",
+        (None, None) => return None,
+    };
+    let streaming = matches!(
+        cmd,
+        Some(Cmd::Watch { .. })
+            | Some(Cmd::Workspace {
+                cmd: Some(WorkspaceCmd::Watch { .. }),
+            })
+            | Some(Cmd::Events { follow: true, .. })
     );
-    error.insert(
-        ContextKind::Usage,
-        ContextValue::StyledStr(command.render_usage()),
-    );
+    if streaming {
+        return Some(format!("{flag} does not support streaming output"));
+    }
+    if cmd.as_ref().and_then(bare_group_name).is_some() {
+        return Some(format!("{flag} requires JSON output (pass --json)"));
+    }
+    if !reads_only && !is_json_by_default(cmd) && !json_requested {
+        return Some(format!("{flag} requires JSON output (pass --json)"));
+    }
+    None
+}
+
+fn capture_stdout<T>(f: impl FnOnce() -> T) -> Result<(T, Vec<u8>)> {
+    use std::io::{Read, Write};
+    use std::os::unix::io::FromRawFd;
+
+    struct StdoutGuard {
+        saved_fd: libc::c_int,
+    }
+    impl Drop for StdoutGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::dup2(self.saved_fd, libc::STDOUT_FILENO);
+                let _ = libc::close(self.saved_fd);
+            }
+        }
+    }
+
+    let _ = std::io::stdout().flush();
+    let saved_fd = unsafe { libc::dup(libc::STDOUT_FILENO) };
+    if saved_fd < 0 {
+        anyhow::bail!("cannot duplicate stdout for JSON selection");
+    }
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        unsafe {
+            let _ = libc::close(saved_fd);
+        }
+        anyhow::bail!("cannot open pipe for JSON selection");
+    }
+    if unsafe { libc::dup2(fds[1], libc::STDOUT_FILENO) } < 0 {
+        unsafe {
+            let _ = libc::close(fds[0]);
+            let _ = libc::close(fds[1]);
+            let _ = libc::close(saved_fd);
+        }
+        anyhow::bail!("cannot redirect stdout for JSON selection");
+    }
+    unsafe {
+        let _ = libc::close(fds[1]);
+    }
+    let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        buf
+    });
+    let outcome = {
+        let _guard = StdoutGuard { saved_fd };
+        let value = f();
+        let _ = std::io::stdout().flush();
+        value
+    };
+    let captured = handle.join().unwrap_or_default();
+    Ok((outcome, captured))
 }
 
 /// A contribution flag must not consume a repository change reference as
@@ -7446,40 +7931,20 @@ fn main() {
         std::process::exit(1);
     }
 
-    let (cli, reads_only) = match parse_cli() {
+    let parsed = match parse_cli() {
         Ok(parsed) => parsed,
-        Err(mut error) => {
-            let kind = error.kind();
-            if kind == clap::error::ErrorKind::UnknownArgument {
-                attach_hyphenated_value_tip(&mut error);
-            }
-            let typed = std::env::args().nth(1);
-            // An exact redirect replaces clap's guess rather than printing
-            // beside it. Its similarity search reaches for whatever is
-            // closest in spelling — it answers `questions` with
-            // `completions` — so two tips would leave the caller choosing
-            // between a right one and a wrong one.
-            let redirect = (kind == clap::error::ErrorKind::InvalidSubcommand)
-                .then(|| nested_subcommand_path(typed.as_deref()))
-                .flatten();
-            match redirect {
-                Some(path) => {
-                    eprintln!(
-                        concat!(
-                            "error: unrecognized subcommand '{}'\n\n",
-                            "  tip: it lives under another command: 'arc {}'\n\n",
-                            "For more information, try '--help'.\n"
-                        ),
-                        typed.as_deref().unwrap_or(""),
-                        path
-                    );
+        Err(error) => {
+            let args: Vec<String> = std::env::args_os()
+                .skip(1)
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            match format_usage_error(&error, &args, &cli_command()) {
+                Some(message) => {
+                    eprint!("{message}");
                 }
                 None => {
                     error.print().ok();
                 }
-            }
-            if kind == clap::error::ErrorKind::InvalidSubcommand {
-                eprintln!("Read: arc guide");
             }
             let code = error.exit_code();
             perf::emit(
@@ -7493,7 +7958,53 @@ fn main() {
             std::process::exit(code);
         }
     };
-    let result = run(cli, reads_only);
+    let ParsedCli {
+        cli,
+        reads_only,
+        json_requested,
+    } = parsed;
+    let get_selector = cli.get.clone();
+    let fields_selector = cli.fields.clone();
+    if let Some(reason) = selector_refusal(
+        &cli.cmd,
+        get_selector.as_deref(),
+        fields_selector.as_deref(),
+        reads_only,
+        json_requested,
+    ) {
+        eprintln!("error: {reason}");
+        perf::emit(perf::Outcome::Usage, Some(2));
+        std::process::exit(2);
+    }
+    let allow_ndjson = is_allow_ndjson(&cli.cmd);
+    let result = if get_selector.is_some() || fields_selector.is_some() {
+        match capture_stdout(|| run(cli, reads_only)) {
+            Ok((outcome, captured)) => outcome.and_then(|code| {
+                match project::select_bytes(
+                    &captured,
+                    get_selector.as_deref(),
+                    fields_selector.as_deref(),
+                    allow_ndjson,
+                    code,
+                )? {
+                    project::SelectedBytes::Lines(lines) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                        Ok(code)
+                    }
+                    project::SelectedBytes::EmptyNonZero => Ok(code),
+                    project::SelectedBytes::NotJson(reason) => {
+                        eprintln!("error: {reason}");
+                        Ok(if code != 0 { code } else { 2 })
+                    }
+                }
+            }),
+            Err(error) => Err(error),
+        }
+    } else {
+        run(cli, reads_only)
+    };
     gitio::close_object_readers();
     store::write_read_counts();
     // A command may have reported an interrupted child as one failure among
@@ -7575,6 +8086,11 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         guide::show(topic.as_deref(), *all, search.as_deref(), cli_command())?;
         return Ok(0);
     }
+    if let Some(group) = bare_group_name(&cmd) {
+        println!("{}", render_group_map(group));
+        return Ok(0);
+    }
+    let json_selected = cli.get.is_some() || cli.fields.is_some();
     let cwd = std::env::current_dir()?;
     // The environment is read here rather than through clap's `env`, so that
     // the flag and the variable stay distinguishable even when they carry the
@@ -8311,18 +8827,10 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         Cmd::Status {
             change,
             json: _,
-            get,
-            fields,
             at,
         } => {
             let change = infer(change.as_deref())?;
-            commands::status_cmd(
-                &ctx,
-                &change,
-                get.as_deref(),
-                fields.as_deref(),
-                at.as_deref(),
-            )?;
+            commands::status_cmd(&ctx, &change, None, None, at.as_deref())?;
             Ok(0)
         }
         Cmd::BlockerStatus { change } => {
@@ -8464,7 +8972,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             json,
         )
         .map(|result| result.exit_code),
-        Cmd::Replica { cmd } => match cmd {
+        Cmd::Replica { cmd } => match cmd.expect("bare group returned earlier") {
             ReplicaCmd::Provisional {
                 cmd:
                     ReplicaProvisionalCmd::Resolve {
@@ -8832,7 +9340,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             Ok(0)
         }
         Cmd::Receipt {
-            cmd: ReceiptCmd::Template { verdict, audit },
+            cmd: Some(ReceiptCmd::Template { verdict, audit }),
         } => {
             if verdict.is_empty() {
                 commands::receipt_template(&ctx, commands::ReceiptItemKind::Audit, &audit)?;
@@ -8841,7 +9349,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::External { cmd } => match cmd {
+        Cmd::Receipt { cmd: None } => unreachable!("bare group returned earlier"),
+        Cmd::External { cmd } => match cmd.expect("bare group returned earlier") {
             ExternalCmd::Verdict {
                 change,
                 verdict,
@@ -9029,16 +9538,14 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             startup: false,
             change,
             json,
-            get,
-            fields,
             ..
         } => {
             context::resume(
                 &ctx,
                 select(change)?.as_deref(),
-                json,
-                get.as_deref(),
-                fields.as_deref(),
+                json || json_selected,
+                None,
+                None,
             )?;
             Ok(0)
         }
@@ -9128,7 +9635,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             Ok(0)
         }
         Cmd::Slots { command } => {
-            match command {
+            match command.expect("bare group returned earlier") {
                 SlotsCmd::Status { json } => commands::slots::status(&ctx, json)?,
                 SlotsCmd::Release { slot, token } => commands::slots::release(&ctx, &slot, &token)?,
                 SlotsCmd::Recover { slot, token } => commands::slots::recover(&ctx, &slot, &token)?,
@@ -9138,7 +9645,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Fork { command } => match command {
+        Cmd::Fork { command } => match command.expect("bare group returned earlier") {
             ForkCmd::Begin { slug, from } => fork::begin(&ctx, &slug, from.as_deref()),
             ForkCmd::Adopt {
                 slug,
@@ -9397,7 +9904,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             )?;
             Ok(0)
         }
-        Cmd::Forge { cmd } => match cmd {
+        Cmd::Forge { cmd } => match cmd.expect("bare group returned earlier") {
             ForgeCmd::Show {
                 change,
                 provider,
@@ -9595,7 +10102,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 Ok(0)
             }
         },
-        Cmd::History { cmd } => match cmd {
+        Cmd::History { cmd } => match cmd.expect("bare group returned earlier") {
             HistoryCmd::Withdraw { event_id, reason } => {
                 commands::withdraw_rewrite(&ctx, &event_id, reason)?;
                 Ok(0)
@@ -9606,7 +10113,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             }
             HistoryCmd::Resolve { revision } => commands::resolve_rewritten(&ctx, &revision),
         },
-        Cmd::Rewrite { cmd } => match cmd {
+        Cmd::Rewrite { cmd } => match cmd.expect("bare group returned earlier") {
             RewriteCmd::Sign {
                 key,
                 from,
@@ -9652,7 +10159,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 },
             ),
         },
-        Cmd::Candidate { cmd } => match cmd {
+        Cmd::Candidate { cmd } => match cmd.expect("bare group returned earlier") {
             CandidateCmd::Register {
                 tree,
                 brief,
@@ -9712,7 +10219,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             ),
             CandidateCmd::Promote { selection } => commands::selection::promote(&ctx, &selection),
         },
-        Cmd::Context { cmd } => match cmd {
+        Cmd::Context { cmd } => match cmd.expect("bare group returned earlier") {
             ContextCmd::Read {
                 subject,
                 episode,
@@ -9804,7 +10311,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             )
             .map(|_| 0),
         },
-        Cmd::Pass { cmd } => match cmd {
+        Cmd::Pass { cmd } => match cmd.expect("bare group returned earlier") {
             PassCmd::Open { member, note } => {
                 commands::open_pass(&ctx, member, note)?;
                 Ok(0)
@@ -9819,7 +10326,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             }
             PassCmd::List { json } => commands::list_passes(&ctx, json).map(|_| 0),
         },
-        Cmd::Checkpoint { cmd } => match cmd {
+        Cmd::Checkpoint { cmd } => match cmd.expect("bare group returned earlier") {
             CheckpointCmd::Record {
                 name,
                 rev,
@@ -9834,7 +10341,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             }
             CheckpointCmd::List { json } => commands::list_checkpoints(&ctx, json).map(|_| 0),
         },
-        Cmd::Run { cmd } => match cmd {
+        Cmd::Run { cmd } => match cmd.expect("bare group returned earlier") {
             RunCmd::Correction(args) => commands::run::correction(&ctx, args).map(|_| 0),
             RunCmd::Dispatch {
                 intent,
@@ -9914,7 +10421,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 Ok(0)
             }
         },
-        Cmd::Cost { cmd } => match cmd {
+        Cmd::Cost { cmd } => match cmd.expect("bare group returned earlier") {
             CostCmd::Show {
                 targets,
                 tag,
@@ -9982,7 +10489,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             }
             CostCmd::Retain { target } => commands::retain_cost(&ctx, &target).map(|_| 0),
         },
-        Cmd::ReviewLadder { cmd } => match cmd {
+        Cmd::ReviewLadder { cmd } => match cmd.expect("bare group returned earlier") {
             ReviewLadderCmd::Import { file } => {
                 commands::review_ladder_import(&ctx, &infer(None)?, &file)
             }
@@ -9990,7 +10497,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 commands::review_ladder_show(&ctx, flag_change.as_deref(), json)
             }
         },
-        Cmd::Policy { cmd } => match cmd {
+        Cmd::Policy { cmd } => match cmd.expect("bare group returned earlier") {
             PolicyCmd::Show => commands::policy_show(&ctx),
             PolicyCmd::Path => commands::policy_path(&ctx),
             PolicyCmd::Write { body_file } => {
@@ -10036,7 +10543,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             println!("{}", serde_json::to_string_pretty(&resolved)?);
             Ok(0)
         }
-        Cmd::Sandbox { cmd } => match cmd {
+        Cmd::Sandbox { cmd } => match cmd.expect("bare group returned earlier") {
             SandboxCmd::Clone {
                 prefix,
                 workbench_content,
@@ -10047,15 +10554,15 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             }
             SandboxCmd::Discard { prefix } => commands::sandbox::discard(&ctx, Path::new(&prefix)),
         },
-        Cmd::Ledger { cmd } => match cmd {
+        Cmd::Ledger { cmd } => match cmd.expect("bare group returned earlier") {
             LedgerCmd::Status { json } => commands::ledger_status(&ctx, json),
         },
         Cmd::Doctor { json, verbose } => commands::run_doctor(&ctx, json, verbose),
         Cmd::Instructions { cmd } => {
-            let InstructionsCmd::Git { check } = cmd;
+            let InstructionsCmd::Git { check } = cmd.expect("bare group returned earlier");
             commands::instructions_git(check.as_deref())
         }
-        Cmd::Hooks { cmd } => match cmd {
+        Cmd::Hooks { cmd } => match cmd.expect("bare group returned earlier") {
             HooksCmd::Install { force } => {
                 commands::hooks_install(&ctx, force)?;
                 Ok(0)
@@ -10071,7 +10578,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         },
         Cmd::HookRun { name, args } => Ok(commands::hook_run(&ctx, &name, &args)),
         Cmd::Workspace { cmd } => {
-            let (view, json) = match cmd {
+            let (view, json) = match cmd.expect("bare group returned earlier") {
                 WorkspaceCmd::Gates {
                     under,
                     here,
@@ -10270,7 +10777,9 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         Cmd::Progress(args) => commands::progress::run(&ctx, args),
         Cmd::Coordinate(args) => commands::coordinate::run(&ctx, args),
         Cmd::Milestone(args) => commands::milestone::run(&ctx, args),
-        Cmd::Journal { cmd, global } => journal::run(&ctx, cmd, global),
+        Cmd::Journal { cmd, global } => {
+            journal::run(&ctx, cmd.expect("bare group returned earlier"), global)
+        }
     }
 }
 
