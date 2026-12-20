@@ -71,6 +71,8 @@ struct SessionRescueOutput {
     artifact_claims: Vec<SessionArtifactClaim>,
     lanes: Vec<SessionLaneEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    t3_context: Option<crate::host::t3::T3ThreadContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     t3_delegates: Option<crate::host::t3::SessionT3Delegates>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transcript: Option<RescueTranscript>,
@@ -1601,6 +1603,14 @@ fn rescue_session(
             delegate_reference_time,
         )
     });
+    let t3_context = target_sess_id.and_then(|sess| {
+        crate::host::t3::rescue_thread_context(
+            effective_harness.as_deref(),
+            sess,
+            &session_links,
+            t3_delegates.as_ref().map(|d| d.summary.thread_id.as_str()),
+        )
+    });
 
     let output = SessionRescueOutput {
         schema: RESCUE_SCHEMA,
@@ -1617,6 +1627,7 @@ fn rescue_session(
         workbenches,
         artifact_claims,
         lanes,
+        t3_context,
         t3_delegates,
         transcript: recording.transcript,
     };
@@ -1662,6 +1673,13 @@ fn render_session(output: &SessionRescueOutput) {
     }
     if let Some(last_turn) = output.last_turn.as_ref().filter(|lt| lt.is_notable()) {
         println!("- Last turn: {}", last_turn.render_line());
+    }
+
+    if let Some(t3_ctx) = &output.t3_context {
+        println!("\n## T3 Thread Context (advisory, {})\n", t3_ctx.basis);
+        for line in t3_ctx.render_lines() {
+            println!("- {line}");
+        }
     }
 
     if let Some(t3) = &output.t3_delegates {

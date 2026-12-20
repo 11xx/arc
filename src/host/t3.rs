@@ -36,6 +36,18 @@ const MAX_THREAD_RUNNING_DISPLAY: usize = 16;
 /// Cap on highlighted delegates listed in session-level rescue output.
 const MAX_SESSION_HIGHLIGHTED_DELEGATES: usize = 20;
 
+/// Upper bound on bytes read from a single T3 thread projection query.
+const MAX_THREAD_PROJECTION_BYTES: u64 = 1024 * 1024;
+
+/// Maximum stderr bytes retained from a failing `sqlite3` invocation.
+const MAX_SQLITE_STDERR_BYTES: u64 = 4096;
+
+/// Upper bound on native provider-session rows returned for one T3 thread.
+const MAX_THREAD_PROVIDERS: usize = 64;
+
+/// Upper bound on child delegate provider-session rows returned when `--with-delegates` is set.
+const MAX_DELEGATE_PROVIDERS: usize = 128;
+
 const T3_DRIVER_HARNESSES: &[&str] = &["antigravity", "claude", "codex", "opencode", "pi"];
 
 fn is_zero(value: &usize) -> bool {
@@ -1457,6 +1469,724 @@ pub(crate) fn is_linked_worktree(cwd: &std::path::Path, toplevel: &std::path::Pa
         return false;
     };
     is_linked_worktree_under(&root, cwd, toplevel, &primary)
+}
+
+/// Validated T3 thread reference accepted by `arc catchup --thread`.
+///
+/// App links (`t3-thread://v2/<env>/<thread>`, `t3-thread://v1/<thread>`) and
+/// shorthand references (`t3:<id>`) keep their thread ID verbatim without
+/// percent-decoding so delegated child IDs containing colons and `%3A` match
+/// T3 storage exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedThreadRef {
+    pub(crate) raw: String,
+    pub(crate) environment_id: Option<String>,
+    pub(crate) thread_id: String,
+    pub(crate) from_shorthand: bool,
+}
+
+/// Resolution plan for local T3 projection access on `arc catchup --thread`.
+#[derive(Debug)]
+pub(crate) enum ThreadStorePlan {
+    /// Query the local T3 store once for projection metadata and native sessions.
+    Local {
+        store: T3Store,
+        local_env: Option<String>,
+    },
+    /// Remote `v2` environment (or unverifiable `v2` env without `--with-delegates`):
+    /// match strictly by exact link equality and never query the local T3 store.
+    RemoteExactOnly { local_env: Option<String> },
+    /// `v1` link with no local T3 store and no `--with-delegates`:
+    /// match recorded/declared references without querying SQLite.
+    NoLocalStoreExactOnly,
+    /// Refuse the command with the exact cause message.
+    Refuse(String),
+}
+
+/// Compact active and failed delegate counts from T3's subagents projection.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct T3DelegateCounts {
+    pub(crate) total: usize,
+    pub(crate) active: usize,
+    pub(crate) failed: usize,
+}
+
+/// Compact non-authoritative metadata about one T3 thread
+/// (`basis: "t3-projection"`, `authoritative: false`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct T3ThreadContext {
+    pub(crate) basis: &'static str,
+    pub(crate) authoritative: bool,
+    pub(crate) thread_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) environment_id: Option<String>,
+    pub(crate) link: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) worktree_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) delegate_counts: Option<T3DelegateCounts>,
+    pub(crate) drill_down_command: String,
+}
+
+impl T3ThreadContext {
+    /// Human-readable advisory lines for `arc catchup --thread` and `--session`.
+    pub(crate) fn render_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "Non-authoritative host projection metadata (basis: {}, authoritative: false)",
+            self.basis
+        )];
+        if let Some(title) = self.title.as_deref().and_then(sanitize_projection_line) {
+            lines.push(format!("Title: {title}"));
+        }
+        if let Some(branch) = self.branch.as_deref().and_then(sanitize_projection_line) {
+            lines.push(format!("Branch: {branch}"));
+        }
+        if let Some(wt) = self
+            .worktree_path
+            .as_deref()
+            .and_then(sanitize_projection_line)
+        {
+            lines.push(format!("Worktree: {wt}"));
+        }
+        if let Some(counts) = &self.delegate_counts {
+            lines.push(format!(
+                "Delegates: {} total ({} active, {} failed)",
+                counts.total, counts.active, counts.failed
+            ));
+        }
+        lines.push(format!("Inspect: `{}`", self.drill_down_command));
+        lines
+    }
+}
+
+/// Output of one bounded T3 thread projection query.
+#[derive(Clone, Debug)]
+pub(crate) struct ThreadProjection {
+    pub(crate) context: T3ThreadContext,
+    pub(crate) native_sessions: BTreeSet<(String, String)>,
+    pub(crate) delegate_sessions: BTreeSet<(String, String)>,
+}
+
+/// Explicit failure causes for a local T3 thread projection query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadProjectionError {
+    NoStore { path: std::path::PathBuf },
+    NoSqlite3,
+    ThreadNotFound { thread_id: String },
+    QueryFailed { message: String },
+}
+
+impl std::fmt::Display for ThreadProjectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoStore { path } => write!(f, "no T3 store found at {}", path.display()),
+            Self::NoSqlite3 => write!(f, "sqlite3 not found on PATH"),
+            Self::ThreadNotFound { thread_id } => write!(f, "T3 thread not found: {thread_id}"),
+            Self::QueryFailed { message } => write!(f, "T3 projection query failed: {message}"),
+        }
+    }
+}
+
+fn sanitize_projection_line(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn parse_app_thread_link(raw: &str) -> Option<ParsedThreadRef> {
+    let inner = strip_angle_brackets(raw);
+    if !starts_with_ignore_ascii_case(inner, "t3-thread://") {
+        return None;
+    }
+    let link = t3::parse_link(inner).ok()??;
+    if link.thread_id.is_empty() || link.thread_id.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(env_id) = link.environment_id.as_deref() {
+        if !is_safe_t3_link_segment(env_id) {
+            return None;
+        }
+        return Some(ParsedThreadRef {
+            raw: format!("t3-thread://v2/{env_id}/{}", link.thread_id),
+            environment_id: Some(env_id.to_owned()),
+            thread_id: link.thread_id,
+            from_shorthand: false,
+        });
+    }
+    Some(ParsedThreadRef {
+        raw: format!("t3-thread://v1/{}", link.thread_id),
+        environment_id: None,
+        thread_id: link.thread_id,
+        from_shorthand: false,
+    })
+}
+
+/// Resolve the current T3 `t3-thread://` session link using environment
+/// variables and `userdata/environment-id` only (zero `sqlite3` reads).
+pub(crate) fn current_t3_session_link(ctx_session_link: Option<&str>) -> Option<String> {
+    if let Some(link) = ctx_session_link.and_then(parse_app_thread_link) {
+        return Some(link.raw);
+    }
+    match t3_env_session_link() {
+        T3EnvSessionLink::Resolved { link } => Some(link),
+        T3EnvSessionLink::Absent | T3EnvSessionLink::UnknownEnvironment { .. } => None,
+    }
+}
+
+/// Parse `--thread [<link>|t3:<id>]` strictly. Refuses bare IDs, malformed
+/// links, and missing current thread context with a teaching message naming the
+/// accepted forms (`t3-thread://v2/<env>/<thread>` or `t3:<id>`).
+pub(crate) fn parse_thread_arg(
+    raw: &str,
+    ctx_session_link: Option<&str>,
+) -> Result<ParsedThreadRef, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if let Some(link) = ctx_session_link.and_then(parse_app_thread_link) {
+            return Ok(link);
+        }
+        return match t3_env_session_link() {
+            T3EnvSessionLink::Resolved { link } => parse_app_thread_link(&link).ok_or_else(|| {
+                "invalid current T3 thread link; pass --thread t3-thread://v2/<env>/<thread> or --thread t3:<id>".to_string()
+            }),
+            T3EnvSessionLink::UnknownEnvironment { thread_id } => Err(format!(
+                "T3CODE_THREAD_ID ({thread_id}) is set, but userdata/environment-id is missing or invalid; pass --thread t3-thread://v2/<env>/<thread> or --thread t3:<id>"
+            )),
+            T3EnvSessionLink::Absent => Err(
+                "no current T3 thread link found; pass --thread t3-thread://v2/<env>/<thread> or --thread t3:<id>"
+                    .to_string(),
+            ),
+        };
+    }
+
+    let inner = strip_angle_brackets(trimmed);
+    if starts_with_ignore_ascii_case(inner, "t3-thread://") {
+        return parse_app_thread_link(inner).ok_or_else(|| {
+            format!(
+                "invalid --thread link {inner:?}; pass t3-thread://v2/<env>/<thread> or t3:<id> (t3-thread://v1/<thread> is also accepted)"
+            )
+        });
+    }
+    if let Some(rest) = inner.strip_prefix("t3:").or_else(|| {
+        inner
+            .get(..3)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("t3:"))
+            .map(|_| &inner[3..])
+    }) {
+        let id = rest.trim();
+        if id.is_empty() || id.chars().any(char::is_control) {
+            return Err(format!(
+                "invalid --thread shorthand {inner:?}; pass t3-thread://v2/<env>/<thread> or t3:<id>"
+            ));
+        }
+        return Ok(ParsedThreadRef {
+            raw: format!("t3:{id}"),
+            environment_id: None,
+            thread_id: id.to_owned(),
+            from_shorthand: true,
+        });
+    }
+    Err(format!(
+        "invalid --thread value {inner:?}: bare IDs are refused; pass t3-thread://v2/<env>/<thread> or t3:<id> (t3-thread://v1/<thread> is also accepted)"
+    ))
+}
+
+/// Pure exact string comparison for bare `arc catchup` `[this thread]` marking.
+pub(crate) fn exact_session_link_matches(recorded: &str, current_link: &str) -> bool {
+    strip_angle_brackets(recorded) == current_link
+}
+
+/// Match a recorded `session_link` against a requested `ParsedThreadRef`.
+///
+/// Uses strict exact link equality when the requested environment does not
+/// match the local store; uses parsed thread ID equality (guarding against
+/// mismatched `v2` environment IDs) when environments match.
+pub(crate) fn session_link_matches_thread(
+    recorded: &str,
+    target: &ParsedThreadRef,
+    local_env: Option<&str>,
+    env_matches_local: bool,
+) -> bool {
+    let trimmed = strip_angle_brackets(recorded);
+    if trimmed == target.raw {
+        return true;
+    }
+    if !env_matches_local {
+        return false;
+    }
+    parse_t3_session_link(trimmed, local_env).is_some_and(|tid| tid == target.thread_id)
+}
+
+/// Match a declared `PatchsetAdded.thread` against a requested `ParsedThreadRef`.
+pub(crate) fn external_thread_matches(
+    thread: &ExternalThreadRef,
+    target: &ParsedThreadRef,
+    local_env: Option<&str>,
+    env_matches_local: bool,
+) -> bool {
+    if !thread.scheme.eq_ignore_ascii_case("t3") {
+        return false;
+    }
+    let id = strip_angle_brackets(&thread.id);
+    if id == target.raw {
+        return true;
+    }
+    if !env_matches_local {
+        return false;
+    }
+    parse_t3_external_thread(thread, local_env).is_some_and(|tid| tid == target.thread_id)
+}
+
+/// Decide whether `arc catchup --thread` should query the local T3 store,
+/// restrict matching to exact link equality, or refuse explicitly.
+pub(crate) fn resolve_store_for_thread(
+    target: &ParsedThreadRef,
+    with_delegates: bool,
+) -> ThreadStorePlan {
+    let candidate = store_candidate();
+    let local_env = candidate.as_ref().and_then(T3Store::environment_id);
+    let store_exists = candidate.as_ref().is_some_and(T3Store::exists);
+
+    if let Some(target_env) = target.environment_id.as_deref() {
+        match local_env.as_deref() {
+            Some(local) if local == target_env => match candidate {
+                Some(store) if store.exists() => ThreadStorePlan::Local { store, local_env },
+                Some(store) if with_delegates => ThreadStorePlan::Refuse(format!(
+                    "no T3 store found at {}",
+                    store.database().display()
+                )),
+                _ => ThreadStorePlan::RemoteExactOnly { local_env },
+            },
+            Some(local) => {
+                if with_delegates {
+                    ThreadStorePlan::Refuse(format!(
+                        "environment mismatch: requested thread environment {target_env} differs from local T3 store environment {local}"
+                    ))
+                } else {
+                    ThreadStorePlan::RemoteExactOnly { local_env }
+                }
+            }
+            None => {
+                if with_delegates {
+                    if !store_exists {
+                        let path = candidate
+                            .map(|s| s.database().display().to_string())
+                            .unwrap_or_else(|| "<T3CODE_HOME>/userdata/statev2.sqlite".to_string());
+                        ThreadStorePlan::Refuse(format!("no T3 store found at {path}"))
+                    } else {
+                        ThreadStorePlan::Refuse(format!(
+                            "environment mismatch: local T3 store has no environment-id to verify requested environment {target_env}"
+                        ))
+                    }
+                } else {
+                    ThreadStorePlan::RemoteExactOnly { local_env: None }
+                }
+            }
+        }
+    } else if target.from_shorthand {
+        match candidate {
+            Some(store) if store.exists() => ThreadStorePlan::Local { store, local_env },
+            Some(store) => ThreadStorePlan::Refuse(format!(
+                "no T3 store found at {}",
+                store.database().display()
+            )),
+            None => ThreadStorePlan::Refuse(
+                "no T3 store found: T3CODE_HOME and HOME are unset".to_string(),
+            ),
+        }
+    } else {
+        // `t3-thread://v1/<id>`
+        match candidate {
+            Some(store) if store.exists() => ThreadStorePlan::Local { store, local_env },
+            Some(store) if with_delegates => ThreadStorePlan::Refuse(format!(
+                "no T3 store found at {}",
+                store.database().display()
+            )),
+            None if with_delegates => ThreadStorePlan::Refuse(
+                "no T3 store found: T3CODE_HOME and HOME are unset".to_string(),
+            ),
+            _ => ThreadStorePlan::NoLocalStoreExactOnly,
+        }
+    }
+}
+
+fn driver_to_harness(driver: &str) -> Option<&'static str> {
+    match driver {
+        "antigravity" => Some("antigravity"),
+        "codex" => Some("codex"),
+        "claudeAgent" => Some("claude"),
+        "pi" => Some("pi"),
+        "opencode" => Some("opencode"),
+        _ => None,
+    }
+}
+
+fn normalize_provider_native_id(harness: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if harness == "pi" {
+        if let Some(file) = std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|name| name.to_str())
+        {
+            if let Some(stem) = file.strip_suffix(".jsonl") {
+                if let Some((_, id)) = stem.rsplit_once('_') {
+                    if !id.is_empty() {
+                        return Some(id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    Some(trimmed.to_owned())
+}
+
+fn parse_native_pair_array(value: &serde_json::Value) -> BTreeSet<(String, String)> {
+    let mut pairs = BTreeSet::new();
+    let Some(items) = value.as_array() else {
+        return pairs;
+    };
+    for item in items {
+        let (Some(driver), Some(raw_native)) = (item["driver"].as_str(), item["native"].as_str())
+        else {
+            continue;
+        };
+        let Some(harness) = driver_to_harness(driver) else {
+            continue;
+        };
+        if let Some(native_id) = normalize_provider_native_id(harness, raw_native) {
+            pairs.insert((harness.to_owned(), native_id));
+        }
+    }
+    pairs
+}
+
+fn parse_delegate_counts_array(value: &serde_json::Value) -> T3DelegateCounts {
+    let mut counts = T3DelegateCounts::default();
+    let Some(items) = value.as_array() else {
+        return counts;
+    };
+    for item in items {
+        let n = item["count"].as_u64().unwrap_or(0) as usize;
+        if n == 0 {
+            continue;
+        }
+        counts.total += n;
+        let status = item["status"].as_str().unwrap_or_default();
+        if status.eq_ignore_ascii_case("running")
+            || status.eq_ignore_ascii_case("queued")
+            || status.eq_ignore_ascii_case("pending")
+            || status.eq_ignore_ascii_case("waiting")
+        {
+            counts.active += n;
+        } else if status.eq_ignore_ascii_case("failed")
+            || status.eq_ignore_ascii_case("interrupted")
+            || status.eq_ignore_ascii_case("error")
+        {
+            counts.failed += n;
+        }
+    }
+    counts
+}
+
+fn format_thread_link(thread_id: &str, environment_id: Option<&str>) -> String {
+    match environment_id {
+        Some(env_id) => format!("t3-thread://v2/{env_id}/{thread_id}"),
+        None => format!("t3-thread://v1/{thread_id}"),
+    }
+}
+
+fn run_sqlite_json_once(
+    database: &std::path::Path,
+    sql: &str,
+) -> Result<Vec<serde_json::Value>, ThreadProjectionError> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "sqlite3 reads the local T3 projection read-only with fixed flags, not project code."
+    )]
+    let mut child = match crate::child_command::command("sqlite3")
+        .args(["-readonly", "-batch", "-init", "/dev/null", "-json"])
+        .arg(database)
+        .arg(sql)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ThreadProjectionError::NoSqlite3);
+        }
+        Err(error) => {
+            return Err(ThreadProjectionError::QueryFailed {
+                message: error.to_string(),
+            });
+        }
+    };
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(MAX_SQLITE_STDERR_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let mut stdout = Vec::new();
+    if let Some(pipe) = child.stdout.take() {
+        if let Err(error) = pipe
+            .take(MAX_THREAD_PROJECTION_BYTES + 1)
+            .read_to_end(&mut stdout)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ThreadProjectionError::QueryFailed {
+                message: error.to_string(),
+            });
+        }
+    }
+    if stdout.len() as u64 > MAX_THREAD_PROJECTION_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ThreadProjectionError::QueryFailed {
+            message: format!("response exceeded {MAX_THREAD_PROJECTION_BYTES} bytes"),
+        });
+    }
+    let status = child
+        .wait()
+        .map_err(|error| ThreadProjectionError::QueryFailed {
+            message: error.to_string(),
+        })?;
+    let stderr = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let msg = String::from_utf8_lossy(&stderr);
+        let first = msg.lines().next().unwrap_or_default().trim();
+        return Err(ThreadProjectionError::QueryFailed {
+            message: if first.is_empty() {
+                format!("sqlite3 exited with {status}")
+            } else {
+                first.to_owned()
+            },
+        });
+    }
+    if stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Vec::new());
+    }
+    serde_json::from_slice(&stdout).map_err(|error| ThreadProjectionError::QueryFailed {
+        message: format!("invalid JSON from sqlite3: {error}"),
+    })
+}
+
+fn build_thread_projection_sql(
+    tid_sql: &str,
+    include_subagents: bool,
+    with_delegates: bool,
+) -> String {
+    let delegate_counts_col = if include_subagents {
+        format!(
+            ", (SELECT json_group_array(json_object('status', status, 'count', n)) \
+                FROM (SELECT status, COUNT(*) AS n \
+                      FROM orchestration_v2_projection_subagents \
+                      WHERE thread_id = {tid_sql} \
+                      GROUP BY status \
+                      ORDER BY status)) AS delegate_counts"
+        )
+    } else {
+        String::new()
+    };
+    let delegate_providers_col = if include_subagents && with_delegates {
+        format!(
+            ", (SELECT json_group_array(json_object('driver', driver, 'native', native)) \
+                FROM (SELECT \
+                        CASE WHEN json_valid(cp.payload_json) THEN json_extract(cp.payload_json, '$.nativeThreadRef.driver') END AS driver, \
+                        CASE WHEN json_valid(cp.payload_json) THEN json_extract(cp.payload_json, '$.nativeThreadRef.nativeId') END AS native \
+                      FROM orchestration_v2_projection_subagents AS s \
+                      JOIN orchestration_v2_projection_provider_threads AS cp \
+                        ON cp.thread_id = s.child_thread_id \
+                      WHERE s.thread_id = {tid_sql} \
+                        AND s.child_thread_id IS NOT NULL \
+                        AND s.child_thread_id != {tid_sql} \
+                      ORDER BY cp.last_run_ordinal DESC, cp.provider_thread_id \
+                      LIMIT {MAX_DELEGATE_PROVIDERS})) AS delegate_providers"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT \
+           (SELECT json_object( \
+              'title', t.title, \
+              'branch', CASE WHEN json_valid(t.payload_json) THEN coalesce( \
+                CASE WHEN json_type(t.payload_json, '$.branch') = 'text' THEN json_extract(t.payload_json, '$.branch') END, \
+                CASE WHEN json_type(t.payload_json, '$.gitBranch') = 'text' THEN json_extract(t.payload_json, '$.gitBranch') END, \
+                CASE WHEN json_type(t.payload_json, '$.git.branch') = 'text' THEN json_extract(t.payload_json, '$.git.branch') END \
+              ) END, \
+              'worktree_path', CASE WHEN json_valid(t.payload_json) THEN coalesce( \
+                CASE WHEN json_type(t.payload_json, '$.worktreePath') = 'text' THEN json_extract(t.payload_json, '$.worktreePath') END, \
+                CASE WHEN json_type(t.payload_json, '$.worktree_path') = 'text' THEN json_extract(t.payload_json, '$.worktree_path') END, \
+                CASE WHEN json_type(t.payload_json, '$.worktree') = 'text' THEN json_extract(t.payload_json, '$.worktree') END \
+              ) END \
+            ) FROM orchestration_v2_projection_threads AS t WHERE t.thread_id = {tid_sql}) AS thread, \
+           (SELECT json_group_array(json_object('driver', driver, 'native', native)) \
+            FROM (SELECT \
+                    CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.driver') END AS driver, \
+                    CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END AS native \
+                  FROM orchestration_v2_projection_provider_threads \
+                  WHERE thread_id = {tid_sql} \
+                  ORDER BY last_run_ordinal DESC, provider_thread_id \
+                  LIMIT {MAX_THREAD_PROVIDERS})) AS providers\
+           {delegate_counts_col}{delegate_providers_col}"
+    )
+}
+
+/// Run ONE bounded read-only SQLite query fetching thread metadata, delegate
+/// counts, native `(harness, session)` pairs, and (when `with_delegates` is
+/// set) child delegate threads' native `(harness, session)` pairs.
+pub(crate) fn query_thread_projection(
+    store: &T3Store,
+    thread_id: &str,
+    with_delegates: bool,
+) -> Result<ThreadProjection, ThreadProjectionError> {
+    if !store.exists() {
+        return Err(ThreadProjectionError::NoStore {
+            path: store.database(),
+        });
+    }
+    let tid_sql =
+        t3::sql_literal(thread_id).map_err(|error| ThreadProjectionError::QueryFailed {
+            message: error.to_string(),
+        })?;
+    crate::perf::count("t3_advisory_reads", 1);
+    let sql = build_thread_projection_sql(&tid_sql, true, with_delegates);
+    let (rows, had_subagents) = match run_sqlite_json_once(&store.database(), &sql) {
+        Ok(rows) => (rows, true),
+        Err(ThreadProjectionError::QueryFailed { message })
+            if !with_delegates
+                && message.contains("no such table: orchestration_v2_projection_subagents") =>
+        {
+            crate::perf::count("t3_advisory_reads", 1);
+            let fallback_sql = build_thread_projection_sql(&tid_sql, false, false);
+            (
+                run_sqlite_json_once(&store.database(), &fallback_sql)?,
+                false,
+            )
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(row) = rows.first() else {
+        return Err(ThreadProjectionError::ThreadNotFound {
+            thread_id: thread_id.to_owned(),
+        });
+    };
+    let thread_val = match row["thread"].as_str() {
+        Some(raw) => serde_json::from_str::<serde_json::Value>(raw).map_err(|error| {
+            ThreadProjectionError::QueryFailed {
+                message: format!("invalid thread column JSON: {error}"),
+            }
+        })?,
+        None => {
+            return Err(ThreadProjectionError::ThreadNotFound {
+                thread_id: thread_id.to_owned(),
+            });
+        }
+    };
+    let env_id = store.environment_id();
+    let link = format_thread_link(thread_id, env_id.as_deref());
+    let title = thread_val["title"]
+        .as_str()
+        .and_then(sanitize_projection_line);
+    let branch = thread_val["branch"]
+        .as_str()
+        .and_then(sanitize_projection_line);
+    let worktree_path = thread_val["worktree_path"]
+        .as_str()
+        .and_then(sanitize_projection_line);
+
+    let native_sessions = row["providers"]
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .map(|val| parse_native_pair_array(&val))
+        .unwrap_or_default();
+
+    let delegate_counts = if had_subagents {
+        Some(
+            row["delegate_counts"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .map(|val| parse_delegate_counts_array(&val))
+                .unwrap_or_default(),
+        )
+    } else {
+        None
+    };
+
+    let delegate_sessions = if with_delegates && had_subagents {
+        row["delegate_providers"]
+            .as_str()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .map(|val| parse_native_pair_array(&val))
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+
+    Ok(ThreadProjection {
+        context: T3ThreadContext {
+            basis: EXCHANGE_BASIS,
+            authoritative: false,
+            thread_id: thread_id.to_owned(),
+            environment_id: env_id,
+            drill_down_command: format!("tapes exchange --delegates {link}"),
+            link,
+            title,
+            branch,
+            worktree_path,
+            delegate_counts,
+        },
+        native_sessions,
+        delegate_sessions,
+    })
+}
+
+/// Advisory non-authoritative T3 thread context lookup for `arc catchup --session`
+/// and `arc rescue --session`. Returns `None` silently when absent or unreadable.
+pub(crate) fn rescue_thread_context(
+    harness: Option<&str>,
+    session: &str,
+    session_links: &[String],
+    known_thread_id: Option<&str>,
+) -> Option<T3ThreadContext> {
+    let store = discover_store()?;
+    let store_env = store.environment_id();
+    let thread_id = known_thread_id
+        .map(str::to_owned)
+        .or_else(|| {
+            session_links
+                .iter()
+                .rev()
+                .find_map(|link| parse_t3_session_link(link, store_env.as_deref()))
+        })
+        .or_else(|| match harness {
+            Some(h) => lookup_thread_for_native(&store, h, session),
+            None => T3_DRIVER_HARNESSES
+                .iter()
+                .find_map(|h| lookup_thread_for_native(&store, h, session)),
+        })?;
+    query_thread_projection(&store, &thread_id, false)
+        .ok()
+        .map(|proj| proj.context)
 }
 
 #[cfg(test)]

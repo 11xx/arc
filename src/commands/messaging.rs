@@ -1499,10 +1499,348 @@ const CATCHUP_JOURNAL_PREVIEW_LIMIT: usize = 3;
 /// Maximum number of active progress series shown inline in default
 /// `arc catchup` text output before pointing to `arc progress`.
 const CATCHUP_SERIES_LIMIT: usize = 5;
+/// Maximum number of closed host-owned T3 worktree residue rows shown inline
+/// in default `arc catchup` text output unless `--all` is passed.
+const CATCHUP_T3_RESIDUE_LIMIT: usize = 5;
 /// Maximum number of sibling registered projects inspected or rendered for
 /// cross-repo activity hints when the current project has no open changes.
 const CATCHUP_SIBLING_SCAN_LIMIT: usize = 32;
 const CATCHUP_SIBLING_RENDER_LIMIT: usize = 5;
+
+/// Closed change whose recorded host-owned T3 worktree path still exists on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct T3CheckoutResidue {
+    change_id: String,
+    branch: String,
+    path: String,
+    outcome: &'static str,
+    hint: &'static str,
+}
+
+fn collect_t3_checkout_residue(
+    store: &crate::store::Store,
+    states: &BTreeMap<String, ChangeState>,
+) -> Vec<T3CheckoutResidue> {
+    let mut residue = Vec::new();
+    for state in states.values() {
+        if state.closure.is_none() {
+            continue;
+        }
+        let Some(wt_raw) = state.worktree.as_deref() else {
+            continue;
+        };
+        let wt_path = Path::new(wt_raw);
+        if !wt_path.is_dir() {
+            continue;
+        }
+        // Orientation states load closed changes via CachedClosedSummary, which
+        // omits checkout_host and worktree_created. Re-load the full state only
+        // when a closed change's recorded worktree directory still exists.
+        let Ok(full) = store.state(&state.change_id) else {
+            continue;
+        };
+        let host_owned = full.checkout_host.as_deref() == Some("t3")
+            || (!full.worktree_created && crate::host::t3::is_linked_worktree(wt_path, wt_path));
+        if !host_owned {
+            continue;
+        }
+        let outcome = match full.closure.as_ref().map(|c| c.outcome) {
+            Some(crate::model::Closure::Integrated) => "integrated",
+            Some(crate::model::Closure::Abandoned) => "abandoned",
+            Some(crate::model::Closure::Superseded) => "superseded",
+            None => "closed",
+        };
+        residue.push(T3CheckoutResidue {
+            change_id: full.change_id,
+            branch: full.branch,
+            path: wt_raw.to_string(),
+            outcome,
+            hint: "settle the T3 thread to release",
+        });
+    }
+    residue
+}
+
+fn render_t3_checkout_residue(rows: &[T3CheckoutResidue], all: bool) {
+    if rows.is_empty() {
+        return;
+    }
+    println!("t3 checkout residue ({}):", rows.len());
+    let shown = if all {
+        rows.len()
+    } else {
+        rows.len().min(CATCHUP_T3_RESIDUE_LIMIT)
+    };
+    for row in rows.iter().take(shown) {
+        println!(
+            "  {}  {}  {}  {}",
+            row.change_id, row.branch, row.path, row.hint
+        );
+    }
+    let omitted = rows.len().saturating_sub(shown);
+    if omitted > 0 {
+        println!("  (+{omitted} more: arc catchup --all)");
+    }
+}
+
+fn change_matches_exact_link(state: &ChangeState, current_link: &str) -> bool {
+    let matches = |link: Option<&str>| {
+        link.is_some_and(|raw| crate::host::t3::exact_session_link_matches(raw, current_link))
+    };
+    if matches(state.opened_session_link.as_deref()) {
+        return true;
+    }
+    if state
+        .patchsets
+        .iter()
+        .any(|p| matches(p.session_link.as_deref()))
+    {
+        return true;
+    }
+    if state
+        .briefs
+        .iter()
+        .any(|b| matches(b.session_link.as_deref()))
+    {
+        return true;
+    }
+    if state
+        .messages
+        .iter()
+        .any(|m| matches(m.session_link.as_deref()))
+    {
+        return true;
+    }
+    if state
+        .changelog
+        .as_ref()
+        .is_some_and(|c| matches(c.session_link.as_deref()))
+    {
+        return true;
+    }
+    state
+        .debt
+        .as_ref()
+        .is_some_and(|d| matches(d.session_link.as_deref()))
+}
+
+fn journal_files_matching_exact_link(cwd: &Path, current_link: &str) -> BTreeSet<String> {
+    let Ok(dir) = crate::journal::resolve_dir(cwd) else {
+        return BTreeSet::new();
+    };
+    let Ok(events) = crate::journal::read_events(&dir) else {
+        return BTreeSet::new();
+    };
+    let mut files = BTreeSet::new();
+    for event in &events {
+        let Some(file) = event.file.as_deref() else {
+            continue;
+        };
+        let Ok(value) = serde_json::to_value(event) else {
+            continue;
+        };
+        if value["session_link"]
+            .as_str()
+            .is_some_and(|raw| crate::host::t3::exact_session_link_matches(raw, current_link))
+        {
+            files.insert(file.to_owned());
+        }
+    }
+    files
+}
+
+fn mark_and_sort_json_rows(arr: &mut [serde_json::Value], key: &str, matches: &BTreeSet<String>) {
+    if matches.is_empty() || arr.is_empty() {
+        return;
+    }
+    let mut marked_any = false;
+    for item in arr.iter_mut() {
+        if item[key].as_str().is_some_and(|id| matches.contains(id)) {
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("current_thread".to_string(), serde_json::Value::Bool(true));
+                marked_any = true;
+            }
+        }
+    }
+    if marked_any {
+        arr.sort_by_key(|item| !item["current_thread"].as_bool().unwrap_or(false));
+    }
+}
+
+fn mark_current_thread_in_ledger_json(ledger: &mut serde_json::Value, matches: &BTreeSet<String>) {
+    if matches.is_empty() {
+        return;
+    }
+    for bucket in [
+        "needs-review",
+        "iterating",
+        "changes-requested",
+        "ready-to-integrate",
+        "blocked",
+        "held",
+        "in-progress",
+        "stalled",
+        "opened",
+        "debt-owed",
+        "unclassified",
+    ] {
+        if let Some(arr) = ledger
+            .get_mut(bucket)
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            mark_and_sort_json_rows(arr, "change_id", matches);
+        }
+    }
+}
+
+fn mark_current_thread_in_journal_json(
+    journal: &mut serde_json::Value,
+    matches: &BTreeSet<String>,
+) {
+    if matches.is_empty() {
+        return;
+    }
+    for bucket in ["open", "later", "feature_requests", "feedback", "pending"] {
+        if let Some(arr) = journal
+            .get_mut(bucket)
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            mark_and_sort_json_rows(arr, "file", matches);
+        }
+    }
+}
+
+fn render_journal_preview_current_thread(
+    journal_val: &serde_json::Value,
+    cap: usize,
+    matches: &BTreeSet<String>,
+) {
+    if let Some(pins) = journal_val["pins"].as_array().filter(|a| !a.is_empty()) {
+        println!("pins ({}):", pins.len());
+        for pin in pins {
+            let file = pin["file"].as_str().unwrap_or("");
+            let label = pin["label"]
+                .as_str()
+                .or_else(|| pin["topic"].as_str())
+                .unwrap_or("");
+            println!("  {file}  {label}");
+        }
+    }
+    if let Some(lanes) = journal_val["lanes"].as_array().filter(|a| !a.is_empty()) {
+        println!("active lanes ({}):", lanes.len());
+        for lane in lanes {
+            let topic = lane["topic"].as_str().unwrap_or("");
+            let harness = lane["owner"]["harness"].as_str().unwrap_or("");
+            let session = lane["owner"]["session"].as_str().unwrap_or("");
+            let state = lane["state"].as_str().unwrap_or("");
+            println!("  {topic}  {harness}/{session}  {state}");
+        }
+    }
+    if let Some(workbenches) = journal_val["workbenches"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        println!("open workbenches ({}):", workbenches.len());
+        if let Some(wb) = workbenches.first() {
+            let name = wb["name"].as_str().unwrap_or("");
+            let purpose = wb["purpose"].as_str().unwrap_or("");
+            println!("  {name}  {purpose}");
+        }
+        if workbenches.len() > 1 {
+            println!("  (+{} more: arc catchup --all)", workbenches.len() - 1);
+        }
+    }
+    if let Some(questions) = journal_val["open_questions"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        println!("questions awaiting settlement ({}):", questions.len());
+        for question in questions {
+            let qid = question["question"].as_str().unwrap_or("");
+            let topic = question["topic"].as_str().unwrap_or("");
+            let heading = question["heading"].as_str().unwrap_or("");
+            println!("  {qid}  {topic}  {heading}");
+        }
+        println!("  `arc journal questions` for the options, `journal answer` to settle one");
+    }
+    for (key, label) in [
+        ("memories", "memories"),
+        ("global_memories", "global memories"),
+    ] {
+        if let Some(mems) = journal_val[key].as_array().filter(|a| !a.is_empty()) {
+            println!("{label} ({}):", mems.len());
+            for mem in mems.iter().take(2) {
+                let file = mem["file"].as_str().unwrap_or("");
+                let heading = mem["heading"]
+                    .as_str()
+                    .or_else(|| mem["topic"].as_str())
+                    .unwrap_or("");
+                println!("  {file}  {heading}");
+            }
+            if mems.len() > 2 {
+                println!("  (+{} more: arc catchup --all)", mems.len() - 2);
+            }
+        }
+    }
+    let dir = journal_val["dir"].as_str().unwrap_or("");
+    let open = journal_val["open"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let later = journal_val["later"].as_array().map(Vec::len).unwrap_or(0);
+    let feature_requests = journal_val["feature_requests"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    let feedback = journal_val["feedback"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    let pending = journal_val["pending"].as_array().map(Vec::len).unwrap_or(0);
+    println!("journal: {dir}");
+    if open.is_empty() && later == 0 && feature_requests == 0 && feedback == 0 && pending == 0 {
+        println!("  (none)");
+        return;
+    }
+    let mut counts = format!(
+        "{} open, {later} later, {feature_requests} feature-request",
+        open.len()
+    );
+    if feedback > 0 {
+        counts.push_str(&format!(", {feedback} feedback"));
+    }
+    if pending > 0 {
+        counts.push_str(&format!(", {pending} pending transition"));
+    }
+    println!("  {counts}");
+    let mut ordered: Vec<&serde_json::Value> = open.iter().collect();
+    ordered.sort_by_key(|entry| {
+        let is_current = entry["file"]
+            .as_str()
+            .is_some_and(|file| matches.contains(file));
+        !is_current
+    });
+    let shown = ordered.len().min(cap);
+    for entry in ordered.iter().take(shown) {
+        let file = entry["file"].as_str().unwrap_or("");
+        let kind = entry["kind"].as_str().unwrap_or("");
+        let heading = entry["heading"]
+            .as_str()
+            .or_else(|| entry["topic"].as_str())
+            .unwrap_or("");
+        let mark = if matches.contains(file) {
+            " [this thread]"
+        } else {
+            ""
+        };
+        println!("  {file}  {kind}  {heading}{mark}");
+    }
+    let omitted = open.len().saturating_sub(shown);
+    if omitted > 0 {
+        println!("  (+{omitted} more open)");
+    }
+    println!("  full queue: arc journal open");
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct SiblingActivityRow {
@@ -2043,6 +2381,25 @@ pub fn catchup(
     } else {
         BTreeMap::new()
     };
+    // Pure env + exact recorded session_link comparison: zero sqlite3 reads.
+    let current_t3_link = crate::host::t3::current_t3_session_link(ctx.session_link.as_deref());
+    let current_thread_changes: BTreeSet<String> = match current_t3_link.as_deref() {
+        Some(link) => states
+            .values()
+            .filter(|state| state.closure.is_none() && change_matches_exact_link(state, link))
+            .map(|state| state.change_id.clone())
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    let current_thread_journal_files: BTreeSet<String> =
+        match (current_t3_link.as_deref(), &journal) {
+            (Some(link), Ok(_)) => journal_files_matching_exact_link(&ctx.cwd, link),
+            _ => BTreeSet::new(),
+        };
+    let t3_checkout_residue = store
+        .as_ref()
+        .map(|store| collect_t3_checkout_residue(store, &states))
+        .unwrap_or_default();
     let provisional_integrations: Vec<_> = states
         .values()
         .flat_map(|state| crate::provisional::unresolved_at(state, chrono::Utc::now()))
@@ -2081,11 +2438,23 @@ pub fn catchup(
                 session: row,
             })
             .collect();
+        let mut ledger_json = has_git.then(|| serde_json::to_value(&inbox)).transpose()?;
+        if let Some(ledger) = ledger_json.as_mut() {
+            mark_current_thread_in_ledger_json(ledger, &current_thread_changes);
+        }
+        let mut journal_json = journal
+            .as_ref()
+            .ok()
+            .map(serde_json::to_value)
+            .transpose()?;
+        if let Some(journal_val) = journal_json.as_mut() {
+            mark_current_thread_in_journal_json(journal_val, &current_thread_journal_files);
+        }
         let mut payload = serde_json::json!({
             "schema": "arc-catchup/12",
             "git_health": git_health,
-            "ledger": has_git.then_some(&inbox),
-            "journal": journal.as_ref().ok(),
+            "ledger": ledger_json,
+            "journal": journal_json,
             "replica": replica,
             "provisional_integrations": provisional_integrations,
             "budget_suspensions": budget_suspensions,
@@ -2113,6 +2482,9 @@ pub fn catchup(
         }
         if !disposition.is_empty() {
             payload["disposition"] = serde_json::to_value(&disposition)?;
+        }
+        if !t3_checkout_residue.is_empty() {
+            payload["t3_checkout_residue"] = serde_json::to_value(&t3_checkout_residue)?;
         }
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(0);
@@ -2266,7 +2638,30 @@ pub fn catchup(
     }
     render_session_discovery_errors(&session_discovery_errors, all);
     let render_journal = |preview| match &journal {
-        Ok(journal) => journal.render(preview),
+        Ok(journal) => {
+            if let Some(cap) = preview {
+                if !current_thread_journal_files.is_empty() {
+                    if let Ok(journal_val) = serde_json::to_value(journal) {
+                        let has_open_match = journal_val["open"].as_array().is_some_and(|arr| {
+                            arr.iter().any(|entry| {
+                                entry["file"]
+                                    .as_str()
+                                    .is_some_and(|f| current_thread_journal_files.contains(f))
+                            })
+                        });
+                        if has_open_match && journal_val["project_journal_error"].is_null() {
+                            render_journal_preview_current_thread(
+                                &journal_val,
+                                cap,
+                                &current_thread_journal_files,
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+            journal.render(preview);
+        }
         Err(error) => println!("journal: unavailable ({error:#})"),
     };
     if !all {
@@ -2327,14 +2722,23 @@ pub fn catchup(
             }
         }
         println!("{name} ({}):", rows.len());
-        for row in rows.iter().take(limit) {
+        let mut ordered_rows: Vec<&crate::inbox::InboxRow> = rows.iter().collect();
+        if !current_thread_changes.is_empty() {
+            ordered_rows.sort_by_key(|row| !current_thread_changes.contains(&row.change_id));
+        }
+        for row in ordered_rows.into_iter().take(limit) {
             let expanded = if row.scope_expanded {
                 " [scope-expanded]"
             } else {
                 ""
             };
+            let current_mark = if current_thread_changes.contains(&row.change_id) {
+                " [this thread]"
+            } else {
+                ""
+            };
             println!(
-                "  {}  {} → {}{expanded}",
+                "  {}  {} → {}{expanded}{current_mark}",
                 row.change_id, row.title, row.next_actor
             );
             if let Some(report) = reports.get(&row.change_id) {
@@ -2371,6 +2775,7 @@ pub fn catchup(
         println!("{}", count.line());
     }
     render_forks(&forks);
+    render_t3_checkout_residue(&t3_checkout_residue, all);
     render_waiting_spools(ctx, &states);
     if let Some(worktrees) = &worktrees {
         render_worktree_accounting(worktrees);
@@ -2394,4 +2799,550 @@ pub fn catchup(
     }
     render_catchup_unreadable_warnings(&local_warnings, &sibling_warnings, all);
     Ok(0)
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ThreadRefInfo {
+    input: String,
+    thread_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    environment_id: Option<String>,
+    env_matches_local: bool,
+    with_delegates: bool,
+    remote_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ThreadChangeMatch {
+    change_id: String,
+    title: String,
+    branch: String,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    matched_sessions: Vec<ThreadMatchedSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct ThreadMatchedSession {
+    harness: String,
+    session: String,
+    role: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ThreadJournalMatch {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    topic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_ts: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    matched_sessions: Vec<ThreadMatchedSession>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+struct ThreadDeclaredSection {
+    changes: Vec<ThreadChangeMatch>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+struct ThreadRecordedSection {
+    changes: Vec<ThreadChangeMatch>,
+    artifacts: Vec<ThreadJournalMatch>,
+    workbenches: Vec<ThreadJournalMatch>,
+    progress_series: Vec<ThreadJournalMatch>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ThreadInferredSection {
+    basis: &'static str,
+    authoritative: bool,
+    include_delegates: bool,
+    queried: bool,
+    matched_sessions: Vec<ThreadMatchedSession>,
+    changes: Vec<ThreadChangeMatch>,
+    artifacts: Vec<ThreadJournalMatch>,
+    workbenches: Vec<ThreadJournalMatch>,
+    progress_series: Vec<ThreadJournalMatch>,
+}
+
+#[derive(Debug, Serialize)]
+struct ThreadCatchupOutput {
+    schema: &'static str,
+    thread: ThreadRefInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    t3_context: Option<crate::host::t3::T3ThreadContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    declared: ThreadDeclaredSection,
+    recorded: ThreadRecordedSection,
+    inferred: ThreadInferredSection,
+}
+
+fn change_status_label(state: &ChangeState) -> &'static str {
+    match state.closure.as_ref().map(|c| c.outcome) {
+        None => "open",
+        Some(crate::model::Closure::Integrated) => "integrated",
+        Some(crate::model::Closure::Abandoned) => "abandoned",
+        Some(crate::model::Closure::Superseded) => "superseded",
+    }
+}
+
+fn insert_journal_match(
+    map: &mut BTreeMap<String, ThreadJournalMatch>,
+    id: String,
+    topic: Option<String>,
+    title: Option<String>,
+    ts: Option<String>,
+    session: Option<ThreadMatchedSession>,
+) {
+    let entry = map.entry(id.clone()).or_insert_with(|| ThreadJournalMatch {
+        id,
+        topic: topic.clone(),
+        title: title.clone(),
+        last_ts: ts.clone(),
+        matched_sessions: Vec::new(),
+    });
+    if entry.topic.is_none() {
+        entry.topic = topic;
+    }
+    if entry.title.is_none() {
+        entry.title = title;
+    }
+    if let Some(ts) = ts {
+        if entry
+            .last_ts
+            .as_deref()
+            .is_none_or(|prev| ts.as_str() > prev)
+        {
+            entry.last_ts = Some(ts);
+        }
+    }
+    if let Some(session) = session {
+        if !entry.matched_sessions.contains(&session) {
+            entry.matched_sessions.push(session);
+            entry.matched_sessions.sort();
+        }
+    }
+}
+
+/// Orient on a T3 thread across `declared`, `recorded`, and advisory `inferred`
+/// (`basis: "t3-projection"`, `authoritative: false`) membership sources.
+///
+/// Invalid or missing `--thread` arguments return exit code 2 with a teaching
+/// message naming the accepted forms without falling back to the project view.
+pub(crate) fn catchup_thread(
+    ctx: &Ctx,
+    raw_thread: &str,
+    with_delegates: bool,
+    json: bool,
+) -> Result<i32> {
+    let target = match crate::host::t3::parse_thread_arg(raw_thread, ctx.session_link.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return Ok(2);
+        }
+    };
+
+    let (projection, local_env, env_matches_local, remote_only, note) =
+        match crate::host::t3::resolve_store_for_thread(&target, with_delegates) {
+            crate::host::t3::ThreadStorePlan::Local { store, local_env } => {
+                let proj = crate::host::t3::query_thread_projection(
+                    &store,
+                    &target.thread_id,
+                    with_delegates,
+                )
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+                (Some(proj), local_env, true, false, None)
+            }
+            crate::host::t3::ThreadStorePlan::RemoteExactOnly { local_env } => (
+                None,
+                local_env,
+                false,
+                true,
+                Some(
+                    "remote environment link; local T3 store not queried (exact link equality only)"
+                        .to_string(),
+                ),
+            ),
+            crate::host::t3::ThreadStorePlan::NoLocalStoreExactOnly => (
+                None,
+                None,
+                true,
+                false,
+                Some("no local T3 store found; showing declared and recorded matches only".to_string()),
+            ),
+            crate::host::t3::ThreadStorePlan::Refuse(message) => bail!("{message}"),
+        };
+
+    let mut session_roles: BTreeMap<(String, String), &'static str> = BTreeMap::new();
+    if let Some(proj) = &projection {
+        for pair in &proj.native_sessions {
+            session_roles.insert(pair.clone(), "thread");
+        }
+        if with_delegates {
+            for pair in &proj.delegate_sessions {
+                session_roles.entry(pair.clone()).or_insert("delegate");
+            }
+        }
+    }
+
+    let has_git = super::workspace::has_git_repository(&ctx.cwd)?;
+    let store = if has_git {
+        crate::store::Store::discover_existing_for_reading(&ctx.cwd)?
+    } else {
+        None
+    };
+
+    let mut declared_changes = Vec::new();
+    let mut recorded_changes = Vec::new();
+    let mut inferred_changes = Vec::new();
+    let mut inferred_matched_sessions = BTreeSet::new();
+
+    if let Some(store) = &store {
+        let states = store.readable_states_shared()?;
+        for state in states.values() {
+            let events = match store.load_events(&state.change_id) {
+                Ok(events) => events,
+                Err(error) => {
+                    eprintln!(
+                        "warning: change {} events unreadable: {error:#}",
+                        state.change_id
+                    );
+                    Vec::new()
+                }
+            };
+
+            let mut is_declared = state.patchsets.iter().any(|patchset| {
+                patchset.thread.as_ref().is_some_and(|thread| {
+                    crate::host::t3::external_thread_matches(
+                        thread,
+                        &target,
+                        local_env.as_deref(),
+                        env_matches_local,
+                    )
+                })
+            });
+            let mut is_recorded = state.opened_session_link.as_deref().is_some_and(|raw| {
+                crate::host::t3::session_link_matches_thread(
+                    raw,
+                    &target,
+                    local_env.as_deref(),
+                    env_matches_local,
+                )
+            });
+            let mut change_sessions = BTreeSet::new();
+
+            for event in &events {
+                if !is_declared {
+                    if let Payload::PatchsetAdded {
+                        thread: Some(thread),
+                        ..
+                    } = &event.payload
+                    {
+                        if crate::host::t3::external_thread_matches(
+                            thread,
+                            &target,
+                            local_env.as_deref(),
+                            env_matches_local,
+                        ) {
+                            is_declared = true;
+                        }
+                    }
+                }
+                if !is_recorded {
+                    if let Some(raw) = event.session_link.as_deref() {
+                        if crate::host::t3::session_link_matches_thread(
+                            raw,
+                            &target,
+                            local_env.as_deref(),
+                            env_matches_local,
+                        ) {
+                            is_recorded = true;
+                        }
+                    }
+                }
+                if !session_roles.is_empty() {
+                    if let (Some(harness), Some(session)) =
+                        (event.harness.as_deref(), event.session.as_deref())
+                    {
+                        let key = (harness.to_owned(), session.to_owned());
+                        if let Some(&role) = session_roles.get(&key) {
+                            let matched = ThreadMatchedSession {
+                                harness: key.0,
+                                session: key.1,
+                                role,
+                            };
+                            inferred_matched_sessions.insert(matched.clone());
+                            change_sessions.insert(matched);
+                        }
+                    }
+                }
+            }
+
+            let status = change_status_label(state);
+            if is_declared {
+                declared_changes.push(ThreadChangeMatch {
+                    change_id: state.change_id.clone(),
+                    title: state.title.clone(),
+                    branch: state.branch.clone(),
+                    status,
+                    matched_sessions: Vec::new(),
+                });
+            }
+            if is_recorded {
+                recorded_changes.push(ThreadChangeMatch {
+                    change_id: state.change_id.clone(),
+                    title: state.title.clone(),
+                    branch: state.branch.clone(),
+                    status,
+                    matched_sessions: Vec::new(),
+                });
+            }
+            if !change_sessions.is_empty() {
+                inferred_changes.push(ThreadChangeMatch {
+                    change_id: state.change_id.clone(),
+                    title: state.title.clone(),
+                    branch: state.branch.clone(),
+                    status,
+                    matched_sessions: change_sessions.into_iter().collect(),
+                });
+            }
+        }
+    }
+
+    let mut recorded_artifacts = BTreeMap::new();
+    let mut recorded_workbenches = BTreeMap::new();
+    let mut recorded_series = BTreeMap::new();
+    let mut inferred_artifacts = BTreeMap::new();
+    let mut inferred_workbenches = BTreeMap::new();
+    let mut inferred_series = BTreeMap::new();
+
+    if let Ok(dir) = crate::journal::resolve_dir(&ctx.cwd) {
+        if let Ok(events) = crate::journal::read_events(&dir) {
+            for event in &events {
+                let Ok(value) = serde_json::to_value(event) else {
+                    continue;
+                };
+                let (kind, id) = if let Some(file) = event.file.as_deref() {
+                    if file.ends_with("-progress.md") {
+                        ("series", file.to_owned())
+                    } else {
+                        ("artifact", file.to_owned())
+                    }
+                } else if let Some(wb) = value["workbench"].as_str().filter(|s| !s.is_empty()) {
+                    ("workbench", wb.to_owned())
+                } else {
+                    continue;
+                };
+                let topic = value["topic"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                let title = value["title"]
+                    .as_str()
+                    .or_else(|| value["purpose"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                let ts = value["ts"].as_str().map(str::to_owned);
+
+                if value["session_link"].as_str().is_some_and(|raw| {
+                    crate::host::t3::session_link_matches_thread(
+                        raw,
+                        &target,
+                        local_env.as_deref(),
+                        env_matches_local,
+                    )
+                }) {
+                    let dest = match kind {
+                        "series" => &mut recorded_series,
+                        "workbench" => &mut recorded_workbenches,
+                        _ => &mut recorded_artifacts,
+                    };
+                    insert_journal_match(
+                        dest,
+                        id.clone(),
+                        topic.clone(),
+                        title.clone(),
+                        ts.clone(),
+                        None,
+                    );
+                }
+
+                if !session_roles.is_empty() {
+                    if let (Some(harness), Some(session)) = (event.harness(), event.session()) {
+                        let key = (harness.to_owned(), session.to_owned());
+                        if let Some(&role) = session_roles.get(&key) {
+                            let matched = ThreadMatchedSession {
+                                harness: key.0,
+                                session: key.1,
+                                role,
+                            };
+                            inferred_matched_sessions.insert(matched.clone());
+                            let dest = match kind {
+                                "series" => &mut inferred_series,
+                                "workbench" => &mut inferred_workbenches,
+                                _ => &mut inferred_artifacts,
+                            };
+                            insert_journal_match(dest, id, topic, title, ts, Some(matched));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let output = ThreadCatchupOutput {
+        schema: "arc-catchup-thread/1",
+        thread: ThreadRefInfo {
+            input: target.raw,
+            thread_id: target.thread_id,
+            environment_id: target.environment_id,
+            env_matches_local,
+            with_delegates,
+            remote_only,
+        },
+        t3_context: projection.as_ref().map(|proj| proj.context.clone()),
+        note,
+        declared: ThreadDeclaredSection {
+            changes: declared_changes,
+        },
+        recorded: ThreadRecordedSection {
+            changes: recorded_changes,
+            artifacts: recorded_artifacts.into_values().collect(),
+            workbenches: recorded_workbenches.into_values().collect(),
+            progress_series: recorded_series.into_values().collect(),
+        },
+        inferred: ThreadInferredSection {
+            basis: "t3-projection",
+            authoritative: false,
+            include_delegates: with_delegates,
+            queried: projection.is_some(),
+            matched_sessions: inferred_matched_sessions.into_iter().collect(),
+            changes: inferred_changes,
+            artifacts: inferred_artifacts.into_values().collect(),
+            workbenches: inferred_workbenches.into_values().collect(),
+            progress_series: inferred_series.into_values().collect(),
+        },
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        render_catchup_thread(&output);
+    }
+    Ok(0)
+}
+
+fn render_catchup_thread(output: &ThreadCatchupOutput) {
+    println!("thread: {}", output.thread.input);
+    if let Some(note) = &output.note {
+        println!("note: {note}");
+    }
+    if let Some(ctx) = &output.t3_context {
+        println!("t3 context (advisory, {}):", ctx.basis);
+        for line in ctx.render_lines() {
+            println!("  {line}");
+        }
+    }
+
+    println!("declared ({}):", output.declared.changes.len());
+    if output.declared.changes.is_empty() {
+        println!("  (none)");
+    } else {
+        for ch in &output.declared.changes {
+            println!(
+                "  change {} [{}] {} ({})",
+                ch.change_id, ch.status, ch.title, ch.branch
+            );
+        }
+    }
+
+    let recorded_total = output.recorded.changes.len()
+        + output.recorded.artifacts.len()
+        + output.recorded.workbenches.len()
+        + output.recorded.progress_series.len();
+    println!("recorded ({recorded_total}):");
+    if recorded_total == 0 {
+        println!("  (none)");
+    } else {
+        for ch in &output.recorded.changes {
+            println!(
+                "  change {} [{}] {} ({})",
+                ch.change_id, ch.status, ch.title, ch.branch
+            );
+        }
+        for item in &output.recorded.artifacts {
+            let title = item.title.as_deref().unwrap_or("");
+            println!("  artifact {}  {title}", item.id);
+        }
+        for item in &output.recorded.workbenches {
+            let title = item.title.as_deref().unwrap_or("");
+            println!("  workbench {}  {title}", item.id);
+        }
+        for item in &output.recorded.progress_series {
+            let title = item.title.as_deref().unwrap_or("");
+            println!("  series {}  {title}", item.id);
+        }
+    }
+
+    let inferred_total = output.inferred.changes.len()
+        + output.inferred.artifacts.len()
+        + output.inferred.workbenches.len()
+        + output.inferred.progress_series.len();
+    println!(
+        "inferred ({inferred_total}, advisory, {}, authoritative: false):",
+        output.inferred.basis
+    );
+    if !output.inferred.queried {
+        println!("  (not queried)");
+    } else if inferred_total == 0 {
+        println!("  (none)");
+    } else {
+        for ch in &output.inferred.changes {
+            let via = ch
+                .matched_sessions
+                .iter()
+                .map(|s| format!("{}/{} ({})", s.harness, s.session, s.role))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "  change {} [{}] {} ({}) via {via}",
+                ch.change_id, ch.status, ch.title, ch.branch
+            );
+        }
+        for item in &output.inferred.artifacts {
+            let title = item.title.as_deref().unwrap_or("");
+            let via = item
+                .matched_sessions
+                .iter()
+                .map(|s| format!("{}/{} ({})", s.harness, s.session, s.role))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  artifact {}  {title} via {via}", item.id);
+        }
+        for item in &output.inferred.workbenches {
+            let title = item.title.as_deref().unwrap_or("");
+            let via = item
+                .matched_sessions
+                .iter()
+                .map(|s| format!("{}/{} ({})", s.harness, s.session, s.role))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  workbench {}  {title} via {via}", item.id);
+        }
+        for item in &output.inferred.progress_series {
+            let title = item.title.as_deref().unwrap_or("");
+            let via = item
+                .matched_sessions
+                .iter()
+                .map(|s| format!("{}/{} ({})", s.harness, s.session, s.role))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  series {}  {title} via {via}", item.id);
+        }
+    }
 }

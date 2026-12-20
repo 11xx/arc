@@ -6446,10 +6446,128 @@ fn catchup_startup_preserves_privacy_wall_and_skips_t3_reads() {
         vec!["catchup", "--startup", "--workspace"],
         vec!["catchup", "--startup", "--here"],
         vec!["catchup", "--startup", "--session", "abc"],
+        vec!["catchup", "--startup", "--thread", "t3:abc"],
         vec!["catchup", "--startup", "--journal"],
         vec!["catchup", "--startup", "--get", "schema"],
         vec!["catchup", "--startup", "--fields", "schema"],
     ] {
         repo.arc(&wt).args(conflict).assert().failure();
     }
+}
+
+#[test]
+fn catchup_session_surfaces_non_authoritative_t3_thread_context() {
+    let repo = Repo::new();
+    let env_id = "55555555-2222-4333-8444-555555555555";
+    let sess = "sess-ctx-01";
+    let thread_id = "t3-session-ctx";
+    let link = format!("t3-thread://v2/{env_id}/{thread_id}");
+    let t3_home = repo.home.join(".t3");
+    let userdata = t3_home.join("userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::write(userdata.join("environment-id"), format!("{env_id}\n")).unwrap();
+    let db = userdata.join("statev2.sqlite");
+    let sql = format!(
+        "CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            default_provider TEXT,
+            active_provider_thread_id TEXT,
+            deleted_at TEXT,
+            updated_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_provider_threads (
+            provider_thread_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            last_run_ordinal INTEGER,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_messages (
+            message_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            run_id TEXT,
+            provider_thread_id TEXT,
+            child_thread_id TEXT,
+            origin TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL,
+            driver TEXT,
+            provider_instance_id TEXT,
+            completion_delivery_state TEXT
+         );
+         INSERT INTO orchestration_v2_projection_threads VALUES
+            ('{thread_id}', 'Session Ctx Thread', 'codex', 'pt-1', NULL, '2026-12-20T12:00:00Z', '{{\"branch\":\"feat/ctx\",\"worktreePath\":\"/work/wt-ctx\"}}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('pt-1', '{thread_id}', 1, '{{\"nativeThreadRef\":{{\"driver\":\"codex\",\"nativeId\":\"{sess}\"}}}}');
+         INSERT INTO orchestration_v2_projection_subagents VALUES
+            ('sub-1', '{thread_id}', 'r1', 'pt-1', NULL, 'app_owned', 'running', '2026-12-20T12:00:00Z', NULL, '2026-12-20T12:00:00Z', 'codex', 'inst-1', 'pending'),
+            ('sub-2', '{thread_id}', 'r1', 'pt-1', NULL, 'app_owned', 'failed', '2026-12-20T12:00:00Z', '2026-12-20T12:01:00Z', '2026-12-20T12:01:00Z', 'codex', 'inst-1', 'delivered'),
+            ('sub-3', '{thread_id}', 'r1', 'pt-1', NULL, 'app_owned', 'completed', '2026-12-20T12:00:00Z', '2026-12-20T12:02:00Z', '2026-12-20T12:02:00Z', 'codex', 'inst-1', 'delivered');"
+    );
+    let status = std::process::Command::new("sqlite3")
+        .arg(&db)
+        .arg(&sql)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", sess)
+        .env("ARC_SESSION_LINK", &link)
+        .args(["journal", "note", "ctx-note", "--title", "Ctx Note"])
+        .assert()
+        .success();
+
+    let json = json_stdout(repo.arc(&repo.root).env("T3CODE_HOME", &t3_home).args([
+        "catchup",
+        "--session",
+        sess,
+        "--json",
+    ]));
+    let t3_ctx = &json["t3_context"];
+    assert_eq!(t3_ctx["basis"], "t3-projection", "{json}");
+    assert_eq!(t3_ctx["authoritative"], false, "{json}");
+    assert_eq!(t3_ctx["title"], "Session Ctx Thread", "{json}");
+    assert_eq!(t3_ctx["branch"], "feat/ctx", "{json}");
+    assert_eq!(t3_ctx["worktree_path"], "/work/wt-ctx", "{json}");
+    assert_eq!(t3_ctx["delegate_counts"]["total"], 3, "{json}");
+    assert_eq!(t3_ctx["delegate_counts"]["active"], 1, "{json}");
+    assert_eq!(t3_ctx["delegate_counts"]["failed"], 1, "{json}");
+    assert_eq!(
+        t3_ctx["drill_down_command"],
+        format!("tapes exchange --delegates {link}"),
+        "{json}"
+    );
+
+    let text = stdout(repo.arc(&repo.root).env("T3CODE_HOME", &t3_home).args([
+        "catchup",
+        "--session",
+        sess,
+    ]));
+    assert!(
+        text.contains("## T3 Thread Context (advisory, t3-projection)"),
+        "{text}"
+    );
+    assert!(text.contains("Title: Session Ctx Thread"), "{text}");
+    assert!(text.contains("Branch: feat/ctx"), "{text}");
+    assert!(text.contains("Worktree: /work/wt-ctx"), "{text}");
+    assert!(
+        text.contains("Delegates: 3 total (1 active, 1 failed)"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("tapes exchange --delegates {link}")),
+        "{text}"
+    );
 }

@@ -4379,9 +4379,21 @@ enum Cmd {
             value_name = "ID",
             num_args = 0..=1,
             default_missing_value = "",
-            conflicts_with_all = ["change", "journal", "startup", "workspace", "here"]
+            conflicts_with_all = ["change", "journal", "startup", "workspace", "here", "thread"]
         )]
         session: Option<String>,
+        /// Orient on a T3 thread (t3-thread://v2/<env>/<thread>, t3-thread://v1/<thread>, or t3:<id>)
+        #[arg(
+            long,
+            value_name = "THREAD",
+            num_args = 0..=1,
+            default_missing_value = "",
+            conflicts_with_all = ["change", "startup", "journal", "workspace", "here", "session"]
+        )]
+        thread: Option<String>,
+        /// With --thread, also match native sessions from T3 child delegate threads
+        #[arg(long, requires = "thread")]
+        with_delegates: bool,
         /// Render the project journal orientation view (same read-only view as `arc journal catchup`)
         #[arg(long, conflicts_with_all = ["change", "session", "startup", "workspace", "here", "transcript"])]
         journal: bool,
@@ -7434,11 +7446,15 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
     }
     if let Some(Cmd::Catchup {
         session,
+        thread,
         target_harness,
         ..
     }) = cli.cmd.as_mut()
     {
         let catchup = matches.subcommand_matches("catchup");
+        if !typed_on_command_line(catchup, "thread") {
+            *thread = None;
+        }
         if !typed_on_command_line(catchup, "session") {
             *session = None;
         } else {
@@ -11098,6 +11114,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         Cmd::Catchup {
             change,
             session,
+            thread,
+            with_delegates,
             journal,
             startup,
             workspace,
@@ -11110,8 +11128,10 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             json,
             target_harness,
         } => {
-            if flag_change.is_some() && (journal || session.is_some() || workspace || here) {
-                bail!("--change conflicts with --journal, --session, --workspace, and --here");
+            if flag_change.is_some()
+                && (journal || session.is_some() || thread.is_some() || workspace || here)
+            {
+                bail!("--change conflicts with --journal, --session, --thread, --workspace, and --here");
             }
             if startup {
                 use clap::{Args as _, FromArgMatches as _};
@@ -11146,6 +11166,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     },
                     false,
                 )
+            } else if let Some(target_thread) = thread {
+                commands::messaging::catchup_thread(&ctx, &target_thread, with_delegates, json)
             } else if let Some(target) = session {
                 let target_session = (!target.is_empty()).then_some(target.as_str());
                 commands::rescue(

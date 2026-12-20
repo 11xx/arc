@@ -579,33 +579,32 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     can stand independently of delivery, acknowledgement and result evidence.
 
   arc catchup [CHANGE] [--json]
-    Single read-only orientation entry point (never mutates state or creates
-    `.git/arc`). Bare `arc catchup` always renders the project view; inside an
-    open change's worktree it adds a one-line `arc catchup <change>` hint
-    without switching scope. Positional CHANGE renders a 4-part summary (What,
-    Where, Blockers, Next step), plus kept context and journal handoff; `--json`
-    emits `arc-resume/8`. Modes: `--session [ID] [--transcript]` (read-only
-    session view, opt-in transcript), `--journal [--all] [--json]` (journal
-    orientation), `--startup [--json]` (`arc-startup/1`, zero T3 reads), and
-    `--workspace|--here [--all] [--json]` (cross-project view).
+    Single read-only orientation entry point (never creates `.git/arc`). Bare
+    `arc catchup` renders the project view (adding a one-line `arc catchup
+    <change>` hint inside an open change's worktree). Positional CHANGE gives a
+    4-part summary plus kept context and journal handoff (`arc-resume/8` with
+    `--json`). Modes: `--session [ID] [--transcript]` (session view, opt-in
+    transcript), `--thread [LINK|t3:ID] [--with-delegates]` (`declared`,
+    `recorded`, and advisory `inferred` `t3-projection` sources; refuses bare
+    IDs, missing current thread, and env mismatches), `--journal [--all]
+    [--json]`, `--startup [--json]` (`arc-startup/1`, zero T3 reads), and
+    `--workspace|--here [--all] [--json]`.
     `arc catchup --sessions 5` ranks sessions across harnesses by recorded
-    activity; writers remain visible without recordings. Each backend runs once;
+    activity; writers stay visible without recordings. Each backend runs once;
     warnings name failures and scan bounds. Seven-day activity without filings
     or endings reads unfiled; pending transitions count toward neither. T3
     counts are advisory (`tapes exchange --delegates`; `--sessions 0` skips T3).
-    Text warns when an arc-ledger build differs from HEAD (older, differs, or
-    dirty). Live state covers queue, open deferrals, journal backlog, forks,
-    unowned refs/worktrees, and worktree usage at the configured root (or cwd
-    with a stderr warning if config fails).
-    Write-side takeover lives on `arc claim <change> --take`; release lives on
-    `arc claim --release [--outcome paused|abandoned|expired]` and `arc hold
-    <change> --release`. Single-line statusline: `arc status --line` (text, not
-    JSON). Duplicate folds: `arc is-blocked --json` (`arc-blocker-status/1`
-    with exit codes), `arc list --debt` (plus `--kind`, `--importance`,
-    `--min-importance`, `--production-session`, `--author`, `--since`,
-    `--packet`, `--status`, `--tag`, `--target`, `--verdict`, `--commit`,
-    `--forge`, `--provisional`), and `arc message <change> --list [--json]`
-    (read-only).
+    Inside T3, bare `catchup` marks exact recorded links `[this thread]` and
+    lists them first (zero SQLite reads); closed host-owned worktrees still on
+    disk appear in `t3 checkout residue`. `--thread` and `--session` include
+    compact non-authoritative T3 thread context (never `--startup`).
+    Text warns when an arc-ledger build differs from HEAD. Live state covers
+    queue, deferrals, journal backlog, forks, unowned refs/worktrees, and
+    worktree usage.
+    Takeover: `arc claim <change> --take`; release: `arc claim --release
+    [--outcome paused|abandoned|expired]` and `arc hold <change> --release`.
+    Statusline: `arc status --line` (text). Folds: `arc is-blocked --json`,
+    `arc list --debt` (plus filters), and `arc message <change> --list`.
   arc journal reconcile --help   Local filing cohorts, overlap and gaps. Pickup and landing leave acceptance open.
   arc journal reconcile FILE --history   Prior reasoning, typed evidence and withdrawals.
   arc journal filed [--session ID] [--stale 14] [--json]

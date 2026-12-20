@@ -2111,3 +2111,912 @@ fn catchup_reports_non_authoritative_disposition_evidence_for_changes_and_artifa
     assert_eq!(dup_after["closure"], dup_before["closure"]);
     assert_eq!(dup_after["claim"], dup_before["claim"]);
 }
+
+fn find_real_sqlite3() -> PathBuf {
+    for dir in std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+    {
+        let candidate = dir.join("sqlite3");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("sqlite3 must be installed on PATH for T3 thread tests");
+}
+
+fn create_sqlite3_trap(dir: &Path) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let trap_bin = dir.join("sqlite3-trap-bin");
+    fs::create_dir_all(&trap_bin).unwrap();
+    let marker = dir.join("sqlite3-invoked");
+    let script = trap_bin.join("sqlite3");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho called >> \"{}\"\nexit 99\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        trap_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    (path, marker)
+}
+
+fn create_sqlite3_counter(dir: &Path) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let real = find_real_sqlite3();
+    let wrap_bin = dir.join("sqlite3-wrap-bin");
+    fs::create_dir_all(&wrap_bin).unwrap();
+    let count_file = dir.join("sqlite3-count");
+    let script = wrap_bin.join("sqlite3");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf 'x' >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            count_file.display(),
+            real.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        wrap_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    (path, count_file)
+}
+
+fn write_t3_thread_db(t3_home: &Path, env_id: &str, inserts: &str) -> PathBuf {
+    let userdata = t3_home.join("userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::write(userdata.join("environment-id"), format!("{env_id}\n")).unwrap();
+    let db = userdata.join("statev2.sqlite");
+    let _ = fs::remove_file(&db);
+    let schema = "CREATE TABLE orchestration_v2_projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        default_provider TEXT,
+        active_provider_thread_id TEXT,
+        deleted_at TEXT,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+    );
+    CREATE TABLE orchestration_v2_projection_provider_threads (
+        provider_thread_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        last_run_ordinal INTEGER,
+        payload_json TEXT NOT NULL
+    );
+    CREATE TABLE orchestration_v2_projection_messages (
+        message_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+    );
+    CREATE TABLE orchestration_v2_projection_subagents (
+        subagent_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        run_id TEXT,
+        provider_thread_id TEXT,
+        child_thread_id TEXT,
+        origin TEXT NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT,
+        completed_at TEXT,
+        updated_at TEXT NOT NULL,
+        driver TEXT,
+        provider_instance_id TEXT,
+        completion_delivery_state TEXT
+    );\n";
+    let sql = format!("{schema}{inserts}");
+    let status = std::process::Command::new(find_real_sqlite3())
+        .arg(&db)
+        .arg(&sql)
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to seed T3 fixture db");
+    db
+}
+
+#[test]
+fn catchup_thread_refuses_bare_ids_and_missing_current_thread() {
+    let repo = Repo::new();
+
+    // Missing current thread: exit 2 and never falls back to project view.
+    let missing = repo
+        .arc(&repo.root)
+        .env_remove("ARC_SESSION_LINK")
+        .env_remove("T3CODE_THREAD_ID")
+        .args(["catchup", "--thread"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let missing_out = String::from_utf8_lossy(&missing.stdout);
+    let missing_err = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        !missing_out.contains("recent sessions") && !missing_out.contains("ledger:"),
+        "must not fall back to project view:\n{missing_out}"
+    );
+    assert!(
+        missing_err.contains("t3-thread://v2/<env>/<thread>") && missing_err.contains("t3:<id>"),
+        "{missing_err}"
+    );
+
+    // Bare IDs, web URLs, empty shorthand, and invalid scheme versions refuse with exit 2.
+    for bad in [
+        "bare-thread-id",
+        "https://claude.ai/code/session_01abc",
+        "t3:",
+        "t3-thread://v3/env/t1",
+        "t3-thread://v2/env-only",
+    ] {
+        let out = repo
+            .arc(&repo.root)
+            .args(["catchup", "--thread", bad])
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("t3-thread://v2/<env>/<thread>") && err.contains("t3:<id>"),
+            "bad={bad} err={err}"
+        );
+    }
+
+    // T3CODE_THREAD_ID set without userdata/environment-id refuses with exit 2.
+    let empty_t3 = repo.home.join("empty-t3");
+    fs::create_dir_all(&empty_t3).unwrap();
+    repo.arc(&repo.root)
+        .env("T3CODE_HOME", &empty_t3)
+        .env_remove("ARC_SESSION_LINK")
+        .env("T3CODE_THREAD_ID", "t3-no-env")
+        .args(["catchup", "--thread"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("t3-thread://v2/<env>/<thread>"));
+
+    // Flag conflicts and requires.
+    for bad_args in [
+        vec!["catchup", "--thread", "t3:abc", "--startup"],
+        vec!["catchup", "--thread", "t3:abc", "--session", "s1"],
+        vec!["catchup", "--thread", "t3:abc", "--journal"],
+        vec!["catchup", "--with-delegates"],
+    ] {
+        repo.arc(&repo.root).args(bad_args).assert().failure();
+    }
+}
+
+#[test]
+fn catchup_thread_matches_declared_recorded_and_inferred_single_query_with_delegates() {
+    let repo = Repo::new();
+    let env_id = "11111111-2222-4333-8444-555555555555";
+    // Verbatim delegated child thread id containing colons and literal `%3A`.
+    let thread_id = "thread:delegated-task:command%3Amcp%3A111%3Adelegate-task%3A222";
+    let link = format!("t3-thread://v2/{env_id}/{thread_id}");
+    let codex_lead = "sess-codex-lead";
+    let claude_lead = "sess-claude-lead";
+    let agy_child = "sess-agy-child";
+
+    let t3_home = repo.home.join(".t3");
+    let thread_payload = serde_json::json!({
+        "branch": "feat/thread-ctx",
+        "worktreePath": "/work/wt-thread-ctx"
+    })
+    .to_string()
+    .replace('\'', "''");
+    write_t3_thread_db(
+        &t3_home,
+        env_id,
+        &format!(
+            "INSERT INTO orchestration_v2_projection_threads VALUES
+               ('{thread_id}', 'Multi-Model Lead', 'codex', 'pt-codex', NULL, '2026-12-20T12:00:00Z', '{thread_payload}'),
+               ('child-t1', 'Delegate Antigravity', 'antigravity', 'pt-agy', NULL, '2026-12-20T12:01:00Z', '{{}}');
+             INSERT INTO orchestration_v2_projection_provider_threads VALUES
+               ('pt-codex', '{thread_id}', 1, '{{\"nativeThreadRef\":{{\"driver\":\"codex\",\"nativeId\":\"{codex_lead}\"}}}}'),
+               ('pt-claude', '{thread_id}', 2, '{{\"nativeThreadRef\":{{\"driver\":\"claudeAgent\",\"nativeId\":\"{claude_lead}\"}}}}'),
+               ('pt-agy', 'child-t1', 1, '{{\"nativeThreadRef\":{{\"driver\":\"antigravity\",\"nativeId\":\"{agy_child}\"}}}}');
+             INSERT INTO orchestration_v2_projection_subagents VALUES
+               ('sub-run', '{thread_id}', 'r1', 'pt-codex', 'child-t1', 'app_owned', 'running', '2026-12-20T12:01:00Z', NULL, '2026-12-20T12:01:00Z', 'antigravity', 'inst-1', 'pending'),
+               ('sub-fail', '{thread_id}', 'r1', 'pt-codex', NULL, 'app_owned', 'failed', '2026-12-20T12:00:30Z', '2026-12-20T12:00:45Z', '2026-12-20T12:00:45Z', 'codex', 'inst-1', 'delivered'),
+               ('sub-done', '{thread_id}', 'r1', 'pt-codex', NULL, 'app_owned', 'completed', '2026-12-20T12:00:10Z', '2026-12-20T12:00:20Z', '2026-12-20T12:00:20Z', 'claudeAgent', 'inst-1', 'delivered');"
+        ),
+    );
+
+    // Change A: declared via PatchsetAdded.thread (different harness/session, no session_link).
+    let out_a = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "opencode")
+            .env("ARC_SESSION", "sess-declared-only")
+            .env_remove("ARC_SESSION_LINK")
+            .args(["begin", "ch-declared", "--no-worktree"]),
+    );
+    let id_a = opened_change_id(&out_a);
+    fs::write(repo.root.join("a.txt"), "a\n").unwrap();
+    git(&repo.root, &["add", "a.txt"]);
+    git(&repo.root, &["commit", "-m", "feat: declared"]);
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "opencode")
+        .env("ARC_SESSION", "sess-declared-only")
+        .env_remove("ARC_SESSION_LINK")
+        .args(["snapshot", &id_a, "--thread", &format!("t3:{thread_id}")])
+        .assert()
+        .success();
+    git(&repo.root, &["checkout", "master"]);
+
+    // Change B: recorded via opened_session_link (different harness/session).
+    let out_b = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "opencode")
+            .env("ARC_SESSION", "sess-recorded-only")
+            .env("ARC_SESSION_LINK", &link)
+            .args(["begin", "ch-recorded", "--no-worktree"]),
+    );
+    let id_b = opened_change_id(&out_b);
+    git(&repo.root, &["checkout", "master"]);
+
+    // Change C: inferred via thread's Claude session (no session_link).
+    let out_c = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", claude_lead)
+            .env_remove("ARC_SESSION_LINK")
+            .args(["begin", "ch-inferred-thread", "--no-worktree"]),
+    );
+    let id_c = opened_change_id(&out_c);
+    git(&repo.root, &["checkout", "master"]);
+
+    // Change D: inferred via delegate child's Antigravity session (no session_link).
+    let out_d = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "antigravity")
+            .env("ARC_SESSION", agy_child)
+            .env_remove("ARC_SESSION_LINK")
+            .args(["begin", "ch-inferred-delegate", "--no-worktree"]),
+    );
+    let id_d = opened_change_id(&out_d);
+    git(&repo.root, &["checkout", "master"]);
+
+    // Change E: unrelated.
+    let _out_e = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "sess-unrelated")
+            .env_remove("ARC_SESSION_LINK")
+            .args(["begin", "ch-unrelated", "--no-worktree"]),
+    );
+    git(&repo.root, &["checkout", "master"]);
+
+    // Journal artifacts (recorded, inferred thread, inferred delegate), workbench, and progress series.
+    let art_rec = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "opencode")
+            .env("ARC_SESSION", "sess-recorded-only")
+            .env("ARC_SESSION_LINK", &link)
+            .args(["journal", "note", "art-rec", "--title", "Recorded Note"]),
+    );
+    let art_rec_file = Path::new(art_rec.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let art_inf = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", codex_lead)
+            .env_remove("ARC_SESSION_LINK")
+            .args([
+                "journal",
+                "note",
+                "art-inf",
+                "--title",
+                "Inferred Lead Note",
+            ]),
+    );
+    let art_inf_file = Path::new(art_inf.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let art_del = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "antigravity")
+            .env("ARC_SESSION", agy_child)
+            .env_remove("ARC_SESSION_LINK")
+            .args([
+                "journal",
+                "note",
+                "art-del",
+                "--title",
+                "Inferred Delegate Note",
+            ]),
+    );
+    let art_del_file = Path::new(art_del.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "opencode")
+        .env("ARC_SESSION", "sess-recorded-only")
+        .env("ARC_SESSION_LINK", &link)
+        .args([
+            "journal",
+            "workbench",
+            "wb-thread",
+            "--purpose",
+            "thread scratch",
+        ])
+        .assert()
+        .success();
+
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", claude_lead)
+        .env_remove("ARC_SESSION_LINK")
+        .args([
+            "progress",
+            "start",
+            "thread-series",
+            "--title",
+            "Thread Series",
+        ])
+        .assert()
+        .success();
+
+    let (wrap_path, count_file) = create_sqlite3_counter(&repo.home);
+    let shorthand = format!("t3:{thread_id}");
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("PATH", &wrap_path)
+            .args(["catchup", "--thread", &shorthand, "--json"]),
+    );
+    assert_eq!(
+        fs::read_to_string(&count_file).unwrap_or_default().len(),
+        1,
+        "catchup --thread must execute exactly ONE sqlite3 projection query"
+    );
+    assert_eq!(json["schema"], "arc-catchup-thread/1", "{json}");
+    assert_eq!(json["thread"]["thread_id"], thread_id, "{json}");
+
+    let ctx = &json["t3_context"];
+    assert_eq!(ctx["basis"], "t3-projection", "{json}");
+    assert_eq!(ctx["authoritative"], false, "{json}");
+    assert_eq!(ctx["title"], "Multi-Model Lead", "{json}");
+    assert_eq!(ctx["branch"], "feat/thread-ctx", "{json}");
+    assert_eq!(ctx["worktree_path"], "/work/wt-thread-ctx", "{json}");
+    assert_eq!(ctx["delegate_counts"]["total"], 3, "{json}");
+    assert_eq!(ctx["delegate_counts"]["active"], 1, "{json}");
+    assert_eq!(ctx["delegate_counts"]["failed"], 1, "{json}");
+    assert_eq!(
+        ctx["drill_down_command"],
+        format!("tapes exchange --delegates {link}"),
+        "{json}"
+    );
+
+    let declared_ids: Vec<&str> = json["declared"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["change_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(declared_ids, vec![id_a.as_str()], "{json}");
+
+    let recorded_ids: Vec<&str> = json["recorded"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["change_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(recorded_ids, vec![id_b.as_str()], "{json}");
+    assert!(json["recorded"]["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["id"] == art_rec_file));
+    assert!(
+        json["recorded"]["workbenches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("wb-thread-"))),
+        "{json}"
+    );
+
+    assert_eq!(json["inferred"]["basis"], "t3-projection");
+    assert_eq!(json["inferred"]["authoritative"], false);
+    assert_eq!(json["inferred"]["include_delegates"], false);
+    let inferred_ids: Vec<&str> = json["inferred"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["change_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        inferred_ids,
+        vec![id_c.as_str()],
+        "without --with-delegates, delegate change D must not match: {json}"
+    );
+    let inf_art_ids: Vec<&str> = json["inferred"]["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(inf_art_ids, vec![art_inf_file.as_str()], "{json}");
+    assert!(json["inferred"]["progress_series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"].as_str().unwrap().contains("thread-series")));
+
+    // Now with --with-delegates: still exactly ONE sqlite3 call, and delegate items join inferred.
+    let _ = fs::remove_file(&count_file);
+    let del_json = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("PATH", &wrap_path)
+            .args([
+                "catchup",
+                "--thread",
+                &shorthand,
+                "--with-delegates",
+                "--json",
+            ]),
+    );
+    assert_eq!(
+        fs::read_to_string(&count_file).unwrap_or_default().len(),
+        1,
+        "catchup --thread --with-delegates must still execute exactly ONE sqlite3 query"
+    );
+    assert_eq!(del_json["inferred"]["include_delegates"], true);
+    let del_change_ids: Vec<&str> = del_json["inferred"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["change_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        del_change_ids.contains(&id_c.as_str()) && del_change_ids.contains(&id_d.as_str()),
+        "{del_json}"
+    );
+    assert!(
+        del_json["inferred"]["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == art_del_file),
+        "{del_json}"
+    );
+
+    // Bare `--thread` resolves from ARC_SESSION_LINK, and text output carries all labels cleanly.
+    let text = stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("ARC_SESSION_LINK", &link)
+            .args(["catchup", "--thread"]),
+    );
+    assert!(text.contains(&format!("thread: {link}")), "{text}");
+    assert!(
+        text.contains("t3 context (advisory, t3-projection):"),
+        "{text}"
+    );
+    assert!(text.contains("declared (1):"), "{text}");
+    assert!(text.contains("recorded (3):"), "{text}");
+    assert!(text.contains("inferred ("), "{text}");
+    assert!(
+        !text.contains('\u{2014}') && !text.contains('\u{00b7}'),
+        "{text}"
+    );
+}
+
+#[test]
+fn catchup_thread_refuses_explicit_projection_failures() {
+    let repo = Repo::new();
+    let missing_home = repo.home.join("missing-t3-home");
+    fs::create_dir_all(&missing_home).unwrap();
+
+    // 1. Missing store for t3:<id>
+    repo.arc(&repo.root)
+        .env("T3CODE_HOME", &missing_home)
+        .args(["catchup", "--thread", "t3:any-thread"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no T3 store found"));
+
+    // Seed a real store with local env.
+    let t3_home = repo.home.join(".t3");
+    let local_env = "aaaaaaaa-1111-4111-8111-111111111111";
+    let remote_env = "bbbbbbbb-2222-4222-8222-222222222222";
+    write_t3_thread_db(
+        &t3_home,
+        local_env,
+        "INSERT INTO orchestration_v2_projection_threads VALUES
+           ('known-t', 'Known', 'codex', 'pt-1', NULL, '2026-12-20T12:00:00Z', '{}');",
+    );
+
+    // 2. sqlite3 missing from PATH
+    let empty_bin = repo.home.join("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    repo.arc(&repo.root)
+        .env("T3CODE_HOME", &t3_home)
+        .env("PATH", &empty_bin)
+        .args(["catchup", "--thread", "t3:known-t"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("sqlite3 not found on PATH"));
+
+    // 3. Thread not found
+    repo.arc(&repo.root)
+        .env("T3CODE_HOME", &t3_home)
+        .args(["catchup", "--thread", "t3:missing-t"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("T3 thread not found"));
+
+    // 4. Environment mismatch with --with-delegates (must never invoke sqlite3)
+    let (trap_path, marker) = create_sqlite3_trap(&repo.home);
+    repo.arc(&repo.root)
+        .env("T3CODE_HOME", &t3_home)
+        .env("PATH", &trap_path)
+        .args([
+            "catchup",
+            "--thread",
+            &format!("t3-thread://v2/{remote_env}/known-t"),
+            "--with-delegates",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("environment mismatch"));
+    assert!(
+        !marker.exists(),
+        "environment mismatch must never query sqlite3"
+    );
+}
+
+#[test]
+fn catchup_thread_matches_remote_v2_link_by_exact_equality_without_querying_local_store() {
+    let repo = Repo::new();
+    let local_env = "aaaaaaaa-1111-4111-8111-111111111111";
+    let remote_env = "bbbbbbbb-2222-4222-8222-222222222222";
+    let shared_tid = "shared-thread-id";
+    let remote_link = format!("t3-thread://v2/{remote_env}/{shared_tid}");
+    let local_link = format!("t3-thread://v2/{local_env}/{shared_tid}");
+
+    let t3_home = repo.home.join(".t3");
+    write_t3_thread_db(
+        &t3_home,
+        local_env,
+        &format!(
+            "INSERT INTO orchestration_v2_projection_threads VALUES
+               ('{shared_tid}', 'Local Thread', 'codex', 'pt-1', NULL, '2026-12-20T12:00:00Z', '{{}}');
+             INSERT INTO orchestration_v2_projection_provider_threads VALUES
+               ('pt-1', '{shared_tid}', 1, '{{\"nativeThreadRef\":{{\"driver\":\"codex\",\"nativeId\":\"local-sess\"}}}}');"
+        ),
+    );
+
+    let out_remote = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "remote-sess")
+            .env("ARC_SESSION_LINK", &remote_link)
+            .args(["begin", "ch-remote", "--no-worktree"]),
+    );
+    let id_remote = opened_change_id(&out_remote);
+    git(&repo.root, &["checkout", "master"]);
+
+    let _out_local = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "other-local-sess")
+            .env("ARC_SESSION_LINK", &local_link)
+            .args(["begin", "ch-local", "--no-worktree"]),
+    );
+    git(&repo.root, &["checkout", "master"]);
+
+    let _out_native = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "local-sess")
+            .env_remove("ARC_SESSION_LINK")
+            .args(["begin", "ch-local-native", "--no-worktree"]),
+    );
+    git(&repo.root, &["checkout", "master"]);
+
+    let art_remote = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "remote-sess")
+            .env("ARC_SESSION_LINK", &remote_link)
+            .args(["journal", "note", "remote-note", "--title", "Remote Note"]),
+    );
+    let art_remote_file = Path::new(art_remote.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let _art_local = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "other-local-sess")
+            .env("ARC_SESSION_LINK", &local_link)
+            .args(["journal", "note", "local-note", "--title", "Local Note"]),
+    );
+
+    let (trap_path, marker) = create_sqlite3_trap(&repo.home);
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("PATH", &trap_path)
+            .args(["catchup", "--thread", &remote_link, "--json"]),
+    );
+    assert!(
+        !marker.exists(),
+        "remote v2 link must never query local sqlite3"
+    );
+    assert_eq!(json["thread"]["remote_only"], true, "{json}");
+    assert_eq!(json["thread"]["env_matches_local"], false, "{json}");
+    assert_eq!(json["inferred"]["queried"], false, "{json}");
+    assert!(json["inferred"]["changes"].as_array().unwrap().is_empty());
+
+    let recorded_ids: Vec<&str> = json["recorded"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["change_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(recorded_ids, vec![id_remote.as_str()], "{json}");
+
+    let rec_art_ids: Vec<&str> = json["recorded"]["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(rec_art_ids, vec![art_remote_file.as_str()], "{json}");
+}
+
+#[test]
+fn catchup_marks_current_thread_first_without_sqlite_and_keeps_other_work() {
+    let repo = Repo::new();
+    let env_id = "cccccccc-3333-4333-8333-333333333333";
+    let thread_id = "t3-current-thread";
+    let link = format!("t3-thread://v2/{env_id}/{thread_id}");
+    let t3_home = repo.home.join(".t3");
+    write_t3_thread_db(
+        &t3_home,
+        env_id,
+        &format!(
+            "INSERT INTO orchestration_v2_projection_threads VALUES
+               ('{thread_id}', 'Current', 'codex', 'pt-1', NULL, '2026-12-20T12:00:00Z', '{{}}');"
+        ),
+    );
+
+    let out_other = stdout(repo.arc(&repo.root).env_remove("ARC_SESSION_LINK").args([
+        "begin",
+        "aaa-other",
+        "--no-worktree",
+    ]));
+    let id_other = opened_change_id(&out_other);
+    git(&repo.root, &["checkout", "master"]);
+
+    let out_mine = stdout(repo.arc(&repo.root).env("ARC_SESSION_LINK", &link).args([
+        "begin",
+        "zzz-mine",
+        "--no-worktree",
+    ]));
+    let id_mine = opened_change_id(&out_mine);
+    git(&repo.root, &["checkout", "master"]);
+
+    // File one matching plan first, then 3 newer unrelated plans so the matching
+    // item would fall past the 3-item preview without current-thread sorting.
+    let mine_plan = stdout(repo.arc(&repo.root).env("ARC_SESSION_LINK", &link).args([
+        "journal",
+        "plan",
+        "mine-plan",
+        "--title",
+        "My Thread Plan",
+    ]));
+    let mine_file = Path::new(mine_plan.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    for i in 1..=3 {
+        repo.arc(&repo.root)
+            .env_remove("ARC_SESSION_LINK")
+            .args([
+                "journal",
+                "plan",
+                &format!("other-plan-{i}"),
+                "--title",
+                &format!("Other Plan {i}"),
+            ])
+            .assert()
+            .success();
+    }
+
+    let (trap_path, marker) = create_sqlite3_trap(&repo.home);
+    let text = stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("ARC_SESSION_LINK", &link)
+            .env("PATH", &trap_path)
+            .args(["catchup", "--sessions", "0"]),
+    );
+    assert!(
+        !marker.exists(),
+        "bare catchup --sessions 0 must perform ZERO sqlite3 reads"
+    );
+    let opened_block = text.split("opened (2):").nth(1).expect(&text);
+    let mine_pos = opened_block.find(&id_mine).expect(opened_block);
+    let other_pos = opened_block.find(&id_other).expect(opened_block);
+    assert!(
+        mine_pos < other_pos,
+        "current-thread change must sort first:\n{opened_block}"
+    );
+    assert!(opened_block.contains("[this thread]"), "{opened_block}");
+
+    let journal_block = text.split("journal:").nth(1).expect(&text);
+    assert!(
+        journal_block.contains(&format!(
+            "{mine_file}  plan  # My Thread Plan [this thread]"
+        )),
+        "matching journal item must surface first in preview:\n{journal_block}"
+    );
+    assert!(
+        journal_block.contains("other-plan-"),
+        "other journal items stay visible:\n{journal_block}"
+    );
+
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("ARC_SESSION_LINK", &link)
+            .env("PATH", &trap_path)
+            .args(["catchup", "--sessions", "0", "--json"]),
+    );
+    assert!(
+        !marker.exists(),
+        "bare catchup --json must perform ZERO sqlite3 reads"
+    );
+    assert_eq!(json["schema"], "arc-catchup/12", "{json}");
+    let opened_json = json["ledger"]["opened"].as_array().unwrap();
+    assert_eq!(opened_json.len(), 2, "{json}");
+    assert_eq!(opened_json[0]["change_id"], id_mine, "{json}");
+    assert_eq!(opened_json[0]["current_thread"], true, "{json}");
+    assert_eq!(opened_json[1]["change_id"], id_other, "{json}");
+    assert!(opened_json[1].get("current_thread").is_none(), "{json}");
+
+    let journal_open = json["journal"]["open"].as_array().unwrap();
+    assert_eq!(journal_open.len(), 4, "{json}");
+    assert_eq!(journal_open[0]["file"], mine_file, "{json}");
+    assert_eq!(journal_open[0]["current_thread"], true, "{json}");
+}
+
+#[test]
+fn catchup_reports_and_clears_t3_checkout_residue() {
+    let repo = Repo::new();
+    let t3_home = repo.home.join(".t3");
+    let t3_wt = t3_home.join("worktrees/proj/wt-residue");
+    fs::create_dir_all(t3_wt.parent().unwrap()).unwrap();
+    git(
+        &repo.root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/t3-res",
+            t3_wt.to_str().unwrap(),
+            "master",
+        ],
+    );
+
+    let out = stdout(
+        repo.arc(&t3_wt)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["begin", "t3-residue-item"]),
+    );
+    let change_id = opened_change_id(&out);
+    fs::write(t3_wt.join("res.txt"), "residue\n").unwrap();
+    git(&t3_wt, &["add", "res.txt"]);
+    git(&t3_wt, &["commit", "-m", "feat: residue"]);
+    repo.arc(&t3_wt)
+        .env("T3CODE_HOME", &t3_home)
+        .args(["snapshot", &change_id])
+        .assert()
+        .success();
+    repo.arc(&t3_wt)
+        .env("T3CODE_HOME", &t3_home)
+        .args([
+            "debt",
+            &change_id,
+            "--reason",
+            "residue fixture",
+            "--kind",
+            "nothing-read",
+        ])
+        .assert()
+        .success();
+    repo.arc(&t3_wt)
+        .env("T3CODE_HOME", &t3_home)
+        .args(["integrate", &change_id])
+        .assert()
+        .success();
+    assert!(
+        t3_wt.is_dir(),
+        "host-owned T3 worktree remains after integrate"
+    );
+
+    let (trap_path, marker) = create_sqlite3_trap(&repo.home);
+    let text = stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("PATH", &trap_path)
+            .args(["catchup", "--sessions", "0"]),
+    );
+    assert!(
+        !marker.exists(),
+        "residue scan must perform ZERO sqlite3 reads"
+    );
+    assert!(text.contains("t3 checkout residue (1):"), "{text}");
+    assert!(
+        text.contains(&change_id)
+            && text.contains("feat/t3-res")
+            && text.contains("settle the T3 thread to release"),
+        "{text}"
+    );
+
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .env("PATH", &trap_path)
+            .args(["catchup", "--sessions", "0", "--json"]),
+    );
+    let residue = json["t3_checkout_residue"].as_array().unwrap();
+    assert_eq!(residue.len(), 1, "{json}");
+    assert_eq!(residue[0]["change_id"], change_id, "{json}");
+    assert_eq!(residue[0]["branch"], "feat/t3-res", "{json}");
+    assert_eq!(
+        residue[0]["hint"], "settle the T3 thread to release",
+        "{json}"
+    );
+
+    // Removing the worktree directory clears the residue entry.
+    git(
+        &repo.root,
+        &["worktree", "remove", "--force", t3_wt.to_str().unwrap()],
+    );
+    let clean_text = stdout(repo.arc(&repo.root).env("T3CODE_HOME", &t3_home).args([
+        "catchup",
+        "--sessions",
+        "0",
+    ]));
+    assert!(!clean_text.contains("t3 checkout residue"), "{clean_text}");
+    let clean_json = json_stdout(repo.arc(&repo.root).env("T3CODE_HOME", &t3_home).args([
+        "catchup",
+        "--sessions",
+        "0",
+        "--json",
+    ]));
+    assert!(
+        clean_json.get("t3_checkout_residue").is_none(),
+        "{clean_json}"
+    );
+}
