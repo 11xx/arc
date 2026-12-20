@@ -3505,3 +3505,70 @@ fn note_refresh_keeps_distinct_stores_and_rechecks_codex_lineage() {
     assert!(one > 1);
     assert_eq!(both, one + 1, "one additional Codex lineage pass");
 }
+
+#[test]
+fn run_cost_grouped_subcommands_match_top_level_cost() {
+    let repo = Repo::new();
+    let run_map = stdout(repo.arc(&repo.root).args(["run"]));
+    assert!(run_map.lines().count() <= 30, "{run_map}");
+    assert!(run_map.contains("cost"), "run map missing cost:\n{run_map}");
+
+    let cost_map = stdout(repo.arc(&repo.root).args(["run", "cost"]));
+    assert!(cost_map.lines().count() <= 30, "{cost_map}");
+    for name in ["show", "evidence", "note", "retain"] {
+        assert!(
+            cost_map.contains(name),
+            "run cost map missing {name}:\n{cost_map}"
+        );
+    }
+
+    let id = "019a0000-0000-7000-8000-0000000000f1";
+    pi_recording(&repo, id, &[0.5], false);
+    let (change, _, _) = change_with_patchset(&repo, "grouped-cost");
+    let run = dispatch(&repo, "--change", &change);
+    bind(&repo, &run, "pi", id);
+
+    let flat = json_stdout(
+        repo.arc(&repo.root)
+            .args(["cost", "show", &change, "--json"]),
+    );
+    let grouped = json_stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "show", &change, "--json"]),
+    );
+    assert_eq!(flat, grouped);
+
+    let selected = stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "show", &change, "--json", "--get", "schema"]),
+    );
+    assert_eq!(selected.trim(), "arc-cost/1");
+
+    repo.arc(&repo.root)
+        .args(["run", "cost", "evidence", &change])
+        .assert()
+        .success();
+    let flat_note = repo
+        .arc(&repo.root)
+        .args(["cost", "note", &change])
+        .output()
+        .unwrap();
+    let grouped_note = repo
+        .arc(&repo.root)
+        .args(["run", "cost", "note", &change])
+        .output()
+        .unwrap();
+    assert_eq!(
+        flat_note.status.code(),
+        grouped_note.status.code(),
+        "flat={:?}\ngrouped={:?}",
+        String::from_utf8_lossy(&flat_note.stderr),
+        String::from_utf8_lossy(&grouped_note.stderr)
+    );
+    assert_eq!(flat_note.stdout, grouped_note.stdout);
+    assert_eq!(flat_note.stderr, grouped_note.stderr);
+    repo.arc(&repo.root)
+        .args(["run", "cost", "retain", &change])
+        .assert()
+        .success();
+}

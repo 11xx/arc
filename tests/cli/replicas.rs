@@ -806,3 +806,149 @@ fn admitted_change_command(repo: &Repo, path: &Path) -> AssertCommand {
     ]);
     cmd
 }
+
+#[test]
+fn replica_grouped_bundle_and_accept_match_top_level_contracts() {
+    let source = Repo::new();
+    source.commit(
+        &source.root,
+        "source.txt",
+        "grouped bundle parity\n",
+        "test: grouped bundle parity",
+    );
+    let recipient = Repo::new();
+
+    let replica_map = stdout(source.arc(&source.root).args(["replica"]));
+    assert!(replica_map.lines().count() <= 30, "{replica_map}");
+    for name in ["export", "import", "bundle", "accept"] {
+        assert!(
+            replica_map.contains(name),
+            "replica map missing {name}:\n{replica_map}"
+        );
+    }
+
+    let bundle_map = stdout(source.arc(&source.root).args(["replica", "bundle"]));
+    assert!(bundle_map.lines().count() <= 30, "{bundle_map}");
+    for name in ["export", "import"] {
+        assert!(
+            bundle_map.contains(name),
+            "replica bundle map missing {name}:\n{bundle_map}"
+        );
+    }
+
+    let opened = stdout(source.arc(&source.root).args(["begin", "grouped-bundle"]));
+    let change_id = opened_change_id(&opened);
+    let flat_bundle = source.home.join("flat-export.json");
+    let grouped_bundle = source.home.join("grouped-export.json");
+    source
+        .arc(&source.root)
+        .args([
+            "export",
+            &change_id,
+            "--output",
+            flat_bundle.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    source
+        .arc(&source.root)
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change_id,
+            "--output",
+            grouped_bundle.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(&flat_bundle).unwrap(),
+        fs::read(&grouped_bundle).unwrap()
+    );
+
+    deliver_git_objects(&source, &recipient);
+    let flat_import = recipient
+        .arc(&recipient.root)
+        .args(["import", flat_bundle.to_str().unwrap(), "--dry-run"])
+        .output()
+        .unwrap();
+    let grouped_import = recipient
+        .arc(&recipient.root)
+        .args([
+            "replica",
+            "bundle",
+            "import",
+            grouped_bundle.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(flat_import.status.code(), grouped_import.status.code());
+    assert!(flat_import.status.success());
+
+    let digest = hex::encode(Sha256::digest(fs::read(&grouped_bundle).unwrap()));
+    for role in ["implementer", "reviewer"] {
+        let flat_refusal = recipient
+            .arc(&recipient.root)
+            .env("ARC_ROLE", role)
+            .args([
+                "accept",
+                grouped_bundle.to_str().unwrap(),
+                "--branch",
+                "arc/grouped-bundle",
+                "--publisher",
+                "pub",
+                "--received-sha256",
+                &digest,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let grouped_refusal = recipient
+            .arc(&recipient.root)
+            .env("ARC_ROLE", role)
+            .args([
+                "replica",
+                "accept",
+                grouped_bundle.to_str().unwrap(),
+                "--branch",
+                "arc/grouped-bundle",
+                "--publisher",
+                "pub",
+                "--received-sha256",
+                &digest,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(flat_refusal.status.code(), Some(9), "role={role}");
+        assert_eq!(
+            flat_refusal.status.code(),
+            grouped_refusal.status.code(),
+            "role={role}"
+        );
+        assert_eq!(
+            flat_refusal.stdout, grouped_refusal.stdout,
+            "role={role} stdout mismatch"
+        );
+    }
+
+    // `arc replica export` remains distinct and still writes a replica bundle.
+    source
+        .arc(&source.root)
+        .args(["replica", "init", "source"])
+        .assert()
+        .success();
+    let replica_bundle = source.home.join("replica-export.json");
+    export_replica(&source, &replica_bundle);
+    let replica_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&replica_bundle).unwrap()).unwrap();
+    assert!(
+        replica_json["schema"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("arc-replica-bundle/"),
+        "{replica_json}"
+    );
+}

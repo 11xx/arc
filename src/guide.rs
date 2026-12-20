@@ -1518,6 +1518,15 @@ RUN A CHANGE
   arc replica export --output <file>  Export known replica events.
   arc replica import <file> [--dry-run]
                                      Import pairing, offer, or authority events.
+  arc replica bundle export <change> --output <file>
+                                     Grouped form of `arc export` (change
+                                     closure bundle; distinct from replica
+                                     pairing export).
+  arc replica bundle import <file> [--dry-run]
+                                     Grouped form of `arc import` (change
+                                     closure bundle).
+  arc replica accept <input> --branch <branch> --publisher <p> --received-sha256 <s>
+                                     Grouped form of `arc accept` (lead only).
   arc replica authority offer --to <name>
                                      Relinquish authority to a paired recipient.
   arc replica authority reclaim --because <reason>
@@ -4925,7 +4934,9 @@ HISTORY REWRITES
                        mean above.
     arc history rewrite --map <file> --reason <why>
                        Record a rewrite performed elsewhere, from its commit
-                       map.
+                       map. `arc history rewrite sign` and `arc history rewrite
+                       trailers` are the grouped forms of `arc rewrite sign`
+                       and `arc rewrite trailers`.
     arc history resolve <rev>     Follow active admitted maps. See
                                   `arc guide rewrites-evidence`.
     arc history withdraw <event-id> --reason <why>
@@ -5851,7 +5862,9 @@ RULES THAT CHANGE WHAT YOU DO
     still attributes by the ledger alone, never by timestamp proximity.
   - `arc cost show <change|journal-file>... [--json]` reports what the executor
     sessions bound to the selected runs, and the participants that act on the
-    selected work, consumed, and records nothing. A
+    selected work, consumed, and records nothing. (`arc run cost` is the
+    grouped form of `arc cost`, exposing `show`, `evidence`, `note`, and
+    `retain` with the same contracts.) A
     change selects itself and the artifact it was begun from; an artifact
     selects its `supersedes` lineage and the changes begun from any name in
     it. Membership compares resolved journal and artifact identity, so bare,

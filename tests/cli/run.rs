@@ -1937,3 +1937,92 @@ fn startup_delta_tracks_ruling_delivery_and_completed_result_independently() {
         .to_string()
         .contains("correction"));
 }
+
+#[test]
+fn history_rewrite_grouped_subcommands_preserve_map_mode_and_dispatch() {
+    let repo = Repo::new();
+    let history_map = stdout(repo.arc(&repo.root).args(["history"]));
+    assert!(history_map.lines().count() <= 30, "{history_map}");
+    for name in ["rewrite", "resolve", "withdraw"] {
+        assert!(
+            history_map.contains(name),
+            "history map missing {name}:\n{history_map}"
+        );
+    }
+
+    // Bare `arc history rewrite` still requires either --map/--reason or a subcommand.
+    repo.arc(&repo.root)
+        .args(["history", "rewrite"])
+        .assert()
+        .code(2);
+
+    // Mixing map flags with a subcommand is rejected cleanly.
+    repo.arc(&repo.root)
+        .args([
+            "history", "rewrite", "--map", "m.txt", "--reason", "why", "sign",
+        ])
+        .assert()
+        .code(2);
+
+    let opened = stdout(repo.arc(&repo.root).args(["begin", "hist-rw"]));
+    let wt = PathBuf::from(
+        opened
+            .lines()
+            .find_map(|line| line.strip_prefix("worktree: "))
+            .expect("begin should print worktree path")
+            .trim(),
+    );
+    repo.commit(&wt, "a.txt", "one\n", "feat: one");
+    let old_head = repo.head(&wt);
+    let flat_sign = repo
+        .arc(&wt)
+        .args(["rewrite", "sign", "--dry-run", "--no-sign"])
+        .output()
+        .unwrap();
+    let grouped_sign = repo
+        .arc(&wt)
+        .args(["history", "rewrite", "sign", "--dry-run", "--no-sign"])
+        .output()
+        .unwrap();
+    assert_eq!(flat_sign.status.code(), grouped_sign.status.code());
+    assert_eq!(flat_sign.stdout, grouped_sign.stdout);
+
+    let flat_trailers = repo
+        .arc(&wt)
+        .args(["rewrite", "trailers", "--sync", "--dry-run", "--no-sign"])
+        .output()
+        .unwrap();
+    let grouped_trailers = repo
+        .arc(&wt)
+        .args([
+            "history",
+            "rewrite",
+            "trailers",
+            "--sync",
+            "--dry-run",
+            "--no-sign",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(flat_trailers.status.code(), grouped_trailers.status.code());
+    assert_eq!(flat_trailers.stdout, grouped_trailers.stdout);
+
+    // Existing map mode remains intact.
+    repo.commit(&wt, "a.txt", "two\n", "feat: two");
+    let new_head = repo.head(&wt);
+    let map_file = repo.home.join("map.txt");
+    fs::write(&map_file, format!("{old_head} {new_head}\n")).unwrap();
+    repo.arc(&repo.root)
+        .args([
+            "history",
+            "rewrite",
+            "--map",
+            map_file.to_str().unwrap(),
+            "--reason",
+            "preserve map mode",
+        ])
+        .assert()
+        .success();
+    let resolved = stdout(repo.arc(&repo.root).args(["history", "resolve", &old_head]));
+    assert_eq!(resolved.trim(), format!("{old_head} → {new_head}"));
+}

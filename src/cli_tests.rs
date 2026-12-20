@@ -53,6 +53,8 @@ fn every_leaf_command_has_an_io_classification() {
         "replica init",
         "replica pair",
         "replica import",
+        "replica bundle import",
+        "replica accept",
         "replica provisional resolve",
         "replica authority offer",
         "replica authority reclaim",
@@ -62,6 +64,8 @@ fn every_leaf_command_has_an_io_classification() {
         "fork retire",
         "history withdraw",
         "history rewrite",
+        "history rewrite sign",
+        "history rewrite trailers",
         "rewrite sign",
         "rewrite trailers",
         "candidate register",
@@ -81,6 +85,7 @@ fn every_leaf_command_has_an_io_classification() {
         "run bind",
         "run correction",
         "run end",
+        "run cost retain",
         "cost retain",
         "policy write",
         "review-ladder import",
@@ -522,6 +527,7 @@ fn usage_errors_strip_dash_tip_and_add_canonical_usage_and_suggestions() {
 fn bare_command_groups_are_read_only_and_fit_thirty_line_maps() {
     const GROUPS: &[&str] = &[
         "replica",
+        "replica bundle",
         "receipt",
         "external",
         "slots",
@@ -533,6 +539,7 @@ fn bare_command_groups_are_read_only_and_fit_thirty_line_maps() {
         "pass",
         "checkpoint",
         "run",
+        "run cost",
         "cost",
         "review-ladder",
         "policy",
@@ -554,9 +561,12 @@ fn bare_command_groups_are_read_only_and_fit_thirty_line_maps() {
                     commands::READ_ONLY_COMMANDS.contains(group),
                     "{group} must be classified read-only"
                 );
+                let argv: Vec<&str> = std::iter::once("arc")
+                    .chain(group.split_whitespace())
+                    .collect();
                 let matches = root
                     .clone()
-                    .try_get_matches_from(["arc", group])
+                    .try_get_matches_from(argv)
                     .unwrap_or_else(|err| panic!("bare `arc {group}` failed: {err}"));
                 let cli = Cli::from_arg_matches(&matches).unwrap();
                 assert_eq!(bare_group_name(&cli.cmd.unwrap()), Some(*group));
@@ -575,7 +585,10 @@ fn bare_command_groups_are_read_only_and_fit_thirty_line_maps() {
                     !map.contains('\u{2014}') && !map.contains('\u{00b7}'),
                     "{group} map contains forbidden punctuation:\n{map}"
                 );
-                let subcmd = root.find_subcommand(group).unwrap();
+                let mut subcmd = &root;
+                for segment in group.split_whitespace() {
+                    subcmd = subcmd.find_subcommand(segment).unwrap();
+                }
                 for child in subcmd
                     .get_subcommands()
                     .filter(|c| !c.is_hide_set() && c.get_name() != "help")

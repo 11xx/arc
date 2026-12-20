@@ -348,6 +348,111 @@ impl From<ExportScopeArg> for delivery_closure::DeliveryScope {
     }
 }
 
+#[derive(clap::Args)]
+struct ExportCliArgs {
+    /// Change to export as a versioned bundle
+    change: String,
+    /// Output file ('-' for stdout)
+    #[arg(long)]
+    output: String,
+    /// Export only the events after this history checksum, which the
+    /// receiving store must already hold. Repository events in the closure
+    /// travel in every bundle, even when the change suffix is empty. An
+    /// import that changes this exact prefix requires a full export.
+    /// Exports stop below the oldest unresolved provisional reservation
+    #[arg(long, value_name = "SHA256")]
+    since: Option<String>,
+    /// Delivery scope: `change-closure` (default verified dependency
+    /// closure) or `full-repository` (explicit full repository event
+    /// replication)
+    #[arg(long, value_enum, default_value_t = ExportScopeArg::ChangeClosure)]
+    scope: ExportScopeArg,
+    /// Write an `arc-bundle-objects/1` JSON envelope with `schema` and
+    /// `objects` fields for a transport
+    #[arg(long, value_name = "FILE")]
+    objects_json: Option<String>,
+    /// Write a self-contained standard Git bundle carrying the closure's
+    /// branch, `refs/arc/{tree,keep,retained,provisional}/<change>/*`, and
+    /// every remaining listed Git object without modifying refs or ledger
+    #[arg(long, value_name = "FILE")]
+    git_bundle: Option<String>,
+    /// Write the custody sidecar into this new or empty directory
+    #[arg(long, value_name = "DIR")]
+    custody_dir: Option<String>,
+    /// Print an arc-export/1 summary with scope, inventory, git-bundle
+    /// metadata, and structured custody counts. Requires --output <FILE>;
+    /// the summary goes to stdout
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct ImportCliArgs {
+    /// Input file ('-' for stdin)
+    input: String,
+    /// Publishing principal asserted by the authenticated receiving caller
+    #[arg(long, requires = "received_sha256")]
+    publisher: Option<String>,
+    /// SHA256 of the exact received bytes, supplied by the receiving caller
+    #[arg(long, requires = "publisher")]
+    received_sha256: Option<String>,
+    /// Validate and report without writing files, Git objects, events, or refs
+    #[arg(long)]
+    dry_run: bool,
+    /// Import events even when listed Git objects are missing, reporting
+    /// each missing OID and role. Evidence requires those objects to arrive
+    #[arg(long)]
+    provenance_only: bool,
+    /// Install this arc-custody-bundle/1 sidecar directory after judging it
+    #[arg(long, value_name = "DIR")]
+    custody_dir: Option<String>,
+    /// Print an arc-import/1 summary with diagnostics and custody counts.
+    /// Custody phase is planned, installed or not-supplied. Installed
+    /// counts in a planned summary describe the prospective effect
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct AcceptCliArgs {
+    /// Delivered arc-bundle/6 or /5 file ('-' for stdin)
+    input: String,
+    /// Existing local branch matching the delivered change branch and latest
+    /// patchset head, or its admitted signature-only successor. A rebased
+    /// head requires a snapshot on the publishing replica before export;
+    /// preserve the implementing actors with --contributors when the
+    /// publisher only rebased, export again, and accept the new bundle
+    #[arg(long)]
+    branch: String,
+    /// Authenticated receiving caller's enrolled publishing principal
+    #[arg(long)]
+    publisher: String,
+    /// SHA256 of the exact received bytes
+    #[arg(long)]
+    received_sha256: String,
+    /// Matching clean checkout, or absent path for an owned allocation
+    #[arg(long)]
+    worktree: Option<PathBuf>,
+    /// Signing key override; otherwise use Git's configured key
+    #[arg(long)]
+    key: Option<String>,
+    /// Explicit contributor actors; defaults to the delivered declaration
+    #[arg(long, value_delimiter = ',', conflicts_with = "solo")]
+    contributors: Option<Vec<String>>,
+    /// Declare the acting subject as the sole contributor
+    #[arg(long)]
+    solo: bool,
+    /// Validate and report conditional steps without effects
+    #[arg(long)]
+    dry_run: bool,
+    /// Emit one arc-accept/1 document, including retained effects and readiness
+    #[arg(long)]
+    json: bool,
+    /// Install the arc-custody-bundle/1 sidecar the delivery's bundle binds
+    #[arg(long, value_name = "DIR")]
+    custody_dir: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Read indexed workflow topics or search instruction text without project state
@@ -1818,42 +1923,49 @@ enum Cmd {
     /// Recorded events are preserved. Records no events, initializes no replica and writes
     /// nothing to the ledger or Git refs, so a read-only ledger exports; ledger reads do not
     /// require a parseable append policy.
-    Export {
-        /// Change to export as a versioned bundle
-        change: String,
-        /// Output file ('-' for stdout)
-        #[arg(long)]
-        output: String,
-        /// Export only the events after this history checksum, which the
-        /// receiving store must already hold. Repository events in the closure
-        /// travel in every bundle, even when the change suffix is empty. An
-        /// import that changes this exact prefix requires a full export.
-        /// Exports stop below the oldest unresolved provisional reservation
-        #[arg(long, value_name = "SHA256")]
-        since: Option<String>,
-        /// Delivery scope: `change-closure` (default verified dependency
-        /// closure) or `full-repository` (explicit full repository event
-        /// replication)
-        #[arg(long, value_enum, default_value_t = ExportScopeArg::ChangeClosure)]
-        scope: ExportScopeArg,
-        /// Write an `arc-bundle-objects/1` JSON envelope with `schema` and
-        /// `objects` fields for a transport
-        #[arg(long, value_name = "FILE")]
-        objects_json: Option<String>,
-        /// Write a self-contained standard Git bundle carrying the closure's
-        /// branch, `refs/arc/{tree,keep,retained,provisional}/<change>/*`, and
-        /// every remaining listed Git object without modifying refs or ledger
-        #[arg(long, value_name = "FILE")]
-        git_bundle: Option<String>,
-        /// Write the custody sidecar into this new or empty directory
-        #[arg(long, value_name = "DIR")]
-        custody_dir: Option<String>,
-        /// Print an arc-export/1 summary with scope, inventory, git-bundle
-        /// metadata, and structured custody counts. Requires --output <FILE>;
-        /// the summary goes to stdout
-        #[arg(long)]
-        json: bool,
-    },
+    /// Export one change as a deterministic, versioned JSON bundle.
+    ///
+    /// By default (`--scope change-closure`), exports the verified transitive
+    /// dependency closure of the selected change: its own events, required
+    /// related changes (supersession, forge sources and predecessors, candidate
+    /// briefs), and only repository events referenced by that closure
+    /// (transitive rewrites and withdrawals, candidate ancestry and reused
+    /// evaluations/reads, baselines, landings, dispatches, retained cost facts,
+    /// and disclosures). Unrelated repository events, unrelated rewrites, and
+    /// `blocked_by` scheduling prerequisites stay out of ordinary delivery;
+    /// cyclic, incomplete, or contradictory dependencies refuse before anything
+    /// is written. Pass `--scope full-repository` for explicit full-repository
+    /// event transport beside the change; `arc replica export` remains the
+    /// distinct command for replica pairing and authority exchange.
+    ///
+    /// History checksums hash compact JSON with recursively sorted object keys and a
+    /// newline after each event, independent of stored field order. Exporter/project
+    /// metadata is distinct from the preserved event origins. Includes a role-labelled Git
+    /// object list derived from the exported events, including a delta's suffix and
+    /// repository events. The summary counts objects by role; transports must deliver them
+    /// before import. The commits a recorded rewrite replaced and retained for this change
+    /// or in repository scope are listed with the role `retention-commit`. A commit a forge fact records as the
+    /// provider's own is listed with the role `observed-commit` only where this repository
+    /// holds it; an exporter that never fetched it does not oblige the receiver to. The
+    /// commits and trees the repository events' received candidate evidence names are
+    /// listed as `received-commit` and `received-tree` on the same terms. --custody-dir
+    /// writes an optional arc-custody-bundle/1 sidecar: the retained content the exported
+    /// forge observations and the repository events' received candidate evidence reference,
+    /// which ledger custody holds, copied once per digest beside a manifest.json. Content
+    /// absent or damaged here gets an explicit unavailable entry and the manifest and
+    /// summary say incomplete; no archive claims complete custody it does not hold. The
+    /// bundle binds the manifest's digest. The sidecar is finished beside its directory.
+    /// --output, --objects-json, --git-bundle and --custody-dir must name separate locations,
+    /// none inside another, and file destinations must not be directories; an overlap is
+    /// refused before anything is written. The sidecar is published first, then the object
+    /// list, Git bundle and event bundle; a failure removes what was published and restores
+    /// what it replaced, so a previous file keeps its bytes, an empty directory stays empty
+    /// and no bundle names a missing sidecar. Nonportable cost facts or bindings refuse
+    /// transport; recording locators and unclassified cost reasons are never emitted.
+    /// Recorded events are preserved. Records no events, initializes no replica and writes
+    /// nothing to the ledger or Git refs, so a read-only ledger exports; ledger reads do not
+    /// require a parseable append policy.
+    Export(ExportCliArgs),
     /// Import arc-bundle/6 or /5 into this repository's local store.
     ///
     /// Imported events retain their origin IDs, including IDs below a previously observed
@@ -1923,31 +2035,7 @@ enum Cmd {
     /// evidence attachment requires its registration's original requested-evidence digest
     /// and matching declarant. Already-held attachments without an intent stay readable as
     /// unbound claims; their presence never implies producer consent
-    Import {
-        /// Input file ('-' for stdin)
-        input: String,
-        /// Publishing principal asserted by the authenticated receiving caller
-        #[arg(long, requires = "received_sha256")]
-        publisher: Option<String>,
-        /// SHA256 of the exact received bytes, supplied by the receiving caller
-        #[arg(long, requires = "publisher")]
-        received_sha256: Option<String>,
-        /// Validate and report without writing files, Git objects, events, or refs
-        #[arg(long)]
-        dry_run: bool,
-        /// Import events even when listed Git objects are missing, reporting
-        /// each missing OID and role. Evidence requires those objects to arrive
-        #[arg(long)]
-        provenance_only: bool,
-        /// Install this arc-custody-bundle/1 sidecar directory after judging it
-        #[arg(long, value_name = "DIR")]
-        custody_dir: Option<String>,
-        /// Print an arc-import/1 summary with diagnostics and custody counts.
-        /// Custody phase is planned, installed or not-supplied. Installed
-        /// counts in a planned summary describe the prospective effect
-        #[arg(long)]
-        json: bool,
-    },
+    Import(ImportCliArgs),
     /// Prepare a delivered change on the paired integration authority (lead only).
     ///
     /// Admission precedes local checkout binding, exclusive scoped signing, snapshotting at
@@ -1973,44 +2061,7 @@ enum Cmd {
     /// flag the transcript says custody is unavailable, names the bound manifest digest and
     /// the flag. Populated checkouts use .arc/worktrees.toml preparation. Path-stable build
     /// storage remains outside checkout cleanup and is leased while used.
-    Accept {
-        /// Delivered arc-bundle/6 or /5 file ('-' for stdin)
-        input: String,
-        /// Existing local branch matching the delivered change branch and latest
-        /// patchset head, or its admitted signature-only successor. A rebased
-        /// head requires a snapshot on the publishing replica before export;
-        /// preserve the implementing actors with --contributors when the
-        /// publisher only rebased, export again, and accept the new bundle
-        #[arg(long)]
-        branch: String,
-        /// Authenticated receiving caller's enrolled publishing principal
-        #[arg(long)]
-        publisher: String,
-        /// SHA256 of the exact received bytes
-        #[arg(long)]
-        received_sha256: String,
-        /// Matching clean checkout, or absent path for an owned allocation
-        #[arg(long)]
-        worktree: Option<PathBuf>,
-        /// Signing key override; otherwise use Git's configured key
-        #[arg(long)]
-        key: Option<String>,
-        /// Explicit contributor actors; defaults to the delivered declaration
-        #[arg(long, value_delimiter = ',', conflicts_with = "solo")]
-        contributors: Option<Vec<String>>,
-        /// Declare the acting subject as the sole contributor
-        #[arg(long)]
-        solo: bool,
-        /// Validate and report conditional steps without effects
-        #[arg(long)]
-        dry_run: bool,
-        /// Emit one arc-accept/1 document, including retained effects and readiness
-        #[arg(long)]
-        json: bool,
-        /// Install the arc-custody-bundle/1 sidecar the delivery's bundle binds
-        #[arg(long, value_name = "DIR")]
-        custody_dir: Option<String>,
-    },
+    Accept(AcceptCliArgs),
     /// Pair independent stores and move integration authority with files.
     ///
     /// Checkout paths and ownership belong to the recording replica. Local checkout
@@ -4523,6 +4574,16 @@ enum ReplicaCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Export or import change closure bundles (distinct from replica pairing export/import).
+    Bundle {
+        #[command(subcommand)]
+        cmd: Option<ReplicaBundleCmd>,
+    },
+    /// Prepare a delivered change on the paired integration authority (lead only).
+    ///
+    /// Canonical grouped form of `arc accept`; same admission, signing, gating,
+    /// custody, dry-run, and JSON contract. See `arc accept --help` for full details.
+    Accept(AcceptCliArgs),
     /// Show this store's replica, peers, and current authority
     ///
     /// Records no events; ledger reads do not require a parseable append policy.
@@ -4536,6 +4597,20 @@ enum ReplicaCmd {
         #[command(subcommand)]
         cmd: ReplicaAuthorityCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum ReplicaBundleCmd {
+    /// Export one change as a deterministic, versioned JSON bundle.
+    ///
+    /// Canonical grouped form of `arc export`; same closure, Git bundle, custody
+    /// sidecar, dry-run, and JSON contract. See `arc export --help` for full details.
+    Export(ExportCliArgs),
+    /// Import arc-bundle/6 or /5 into this repository's local store.
+    ///
+    /// Canonical grouped form of `arc import`; same admission, provenance, custody,
+    /// dry-run, and JSON contract. See `arc import --help` for full details.
+    Import(ImportCliArgs),
 }
 
 #[derive(Subcommand)]
@@ -5484,33 +5559,28 @@ enum HistoryCmd {
         #[arg(long)]
         reason: String,
     },
-    /// Record a rewrite performed elsewhere, with its commit map.
+    /// Record a rewrite performed elsewhere, or run `sign`/`trailers` rewrites.
     ///
-    /// Active maps must agree; a withdrawn map does not constrain its replacement.
-    /// Re-recording the actual map restores what a withdrawal set aside: falsification
-    /// references that store a rewritten failure revision, and receipts after integration
-    /// naming the integrated commit's successor, without editing ledger events. Moves no
-    /// refs, but holds each commit the ledger cites as a patchset head, a verdict's
-    /// revision, or a checkpoint's revision or recorded change head that the map replaces
-    /// and this repository still has under
-    /// `refs/arc/retained/<change>/<subject>/<commit>`, named by the event's `retained`
-    /// map; a cited commit already gone is named and cannot be held. An append error
-    /// withdraws retention refs created by that attempt only when publication is confirmed
-    /// absent; a published or uncertain event keeps them, and the error reports that state
+    /// Pass `--map` and `--reason` to record an external rewrite map (moves no
+    /// refs; holds cited commits under `refs/arc/retained/`). Run `sign` or
+    /// `trailers` to recreate commits using the same contract as `arc rewrite`.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Rewrite {
         /// Commit map (`<old> <new>` per line, as git filter-repo writes), or
         /// '-' for stdin. An old revision may abbreviate a cited SHA-1 or
         /// SHA-256 commit from seven characters up to its full width, in
         /// either letter case; the map is recorded in lowercase and retention
         /// holds the full cited commit
-        #[arg(long)]
-        map: String,
+        #[arg(long, required = true)]
+        map: Option<String>,
         /// Why the history was rewritten
-        #[arg(long)]
-        reason: String,
+        #[arg(long, required = true)]
+        reason: Option<String>,
         /// What performed the rewrite
         #[arg(long)]
         tool: Option<String>,
+        #[command(subcommand)]
+        cmd: Option<RewriteCmd>,
     },
     /// Follow a revision through active admitted rewrites.
     ///
@@ -6428,6 +6498,13 @@ enum RunCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Report what the executor sessions bound to a change's or a journal
+    /// artifact's runs consumed, retain the facts the report rests on, and
+    /// export the evidence its sessions are divided by
+    Cost {
+        #[command(subcommand)]
+        cmd: Option<CostCmd>,
+    },
 }
 
 // Parsed once per process, so the size of its largest variant costs nothing.
@@ -7045,7 +7122,10 @@ fn role_refusal(
             {
                 Some(("resolve --status deferred", "lead"))
             }
-            Cmd::Accept { .. } => Some(("accept", "lead")),
+            Cmd::Accept(_)
+            | Cmd::Replica {
+                cmd: Some(ReplicaCmd::Accept(_)),
+            } => Some(("accept", "lead")),
             Cmd::Integrate { .. } => Some(("integrate", "lead")),
             Cmd::Land { .. } => Some(("land", "lead")),
             Cmd::Replica {
@@ -7075,7 +7155,10 @@ fn role_refusal(
             Cmd::Audit { .. } => Some(("audit", "reviewer or lead")),
             Cmd::Debt { .. } => Some(("debt", "lead")),
             Cmd::Close { .. } => Some(("close", "lead")),
-            Cmd::Accept { .. } => Some(("accept", "lead")),
+            Cmd::Accept(_)
+            | Cmd::Replica {
+                cmd: Some(ReplicaCmd::Accept(_)),
+            } => Some(("accept", "lead")),
             Cmd::Integrate { .. } => Some(("integrate", "lead")),
             Cmd::Land { .. } => Some(("land", "lead")),
             Cmd::Replica {
@@ -7790,6 +7873,9 @@ fn format_usage_error(
 fn bare_group_name(cmd: &Cmd) -> Option<&'static str> {
     match cmd {
         Cmd::Replica { cmd: None } => Some("replica"),
+        Cmd::Replica {
+            cmd: Some(ReplicaCmd::Bundle { cmd: None }),
+        } => Some("replica bundle"),
         Cmd::Receipt { cmd: None } => Some("receipt"),
         Cmd::External { cmd: None } => Some("external"),
         Cmd::Slots { command: None } => Some("slots"),
@@ -7801,6 +7887,9 @@ fn bare_group_name(cmd: &Cmd) -> Option<&'static str> {
         Cmd::Pass { cmd: None } => Some("pass"),
         Cmd::Checkpoint { cmd: None } => Some("checkpoint"),
         Cmd::Run { cmd: None } => Some("run"),
+        Cmd::Run {
+            cmd: Some(RunCmd::Cost { cmd: None }),
+        } => Some("run cost"),
         Cmd::Cost { cmd: None } => Some("cost"),
         Cmd::ReviewLadder { cmd: None } => Some("review-ladder"),
         Cmd::Policy { cmd: None } => Some("policy"),
@@ -7839,9 +7928,13 @@ fn render_group_map(group: &str) -> String {
     }
     let mut root = cli_command();
     root.build();
-    let Some(subcmd) = root.find_subcommand(group) else {
-        return format!("Run `arc {group} -h` for usage.");
-    };
+    let mut subcmd = &root;
+    for segment in group.split_whitespace() {
+        let Some(next) = subcmd.find_subcommand(segment) else {
+            return format!("Run `arc {group} -h` for usage.");
+        };
+        subcmd = next;
+    }
     let heading = subcmd
         .get_about()
         .map(|about| format!("arc {group}: {about}"))
@@ -8250,14 +8343,17 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         _ => Vec::new(),
     };
     if let Some((command, required)) = role_refusal(role, &cmd, &batch) {
-        if let Cmd::Accept {
-            publisher,
-            received_sha256,
-            json,
-            ..
+        if let Cmd::Accept(args)
+        | Cmd::Replica {
+            cmd: Some(ReplicaCmd::Accept(args)),
         } = &cmd
         {
-            return commands::accept_role_refusal(publisher, received_sha256, *json, role.as_str());
+            return commands::accept_role_refusal(
+                &args.publisher,
+                &args.received_sha256,
+                args.json,
+                role.as_str(),
+            );
         }
         eprintln!(
             "role refusal: {} may not {command} (requires {required})",
@@ -9236,76 +9332,9 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 },
             )
         }
-        Cmd::Export {
-            change,
-            output,
-            since,
-            scope,
-            objects_json,
-            git_bundle,
-            custody_dir,
-            json,
-        } => {
-            commands::export_bundle(
-                &ctx,
-                &change,
-                &output,
-                since.as_deref(),
-                objects_json.as_deref(),
-                git_bundle.as_deref(),
-                custody_dir.as_deref(),
-                scope.into(),
-                json,
-            )?;
-            Ok(0)
-        }
-        Cmd::Accept {
-            input,
-            branch,
-            publisher,
-            received_sha256,
-            worktree,
-            key,
-            contributors,
-            solo,
-            dry_run,
-            json,
-            custody_dir,
-        } => commands::accept(
-            &ctx,
-            commands::AcceptArgs {
-                input,
-                branch,
-                publisher,
-                received_sha256,
-                worktree,
-                key,
-                contributors,
-                solo,
-                dry_run,
-                json,
-                custody_dir,
-            },
-        ),
-        Cmd::Import {
-            input,
-            dry_run,
-            provenance_only,
-            publisher,
-            received_sha256,
-            custody_dir,
-            json,
-        } => commands::import_bundle(
-            &ctx,
-            &input,
-            dry_run,
-            provenance_only,
-            publisher.as_deref(),
-            received_sha256.as_deref(),
-            custody_dir.as_deref(),
-            json,
-        )
-        .map(|result| result.exit_code),
+        Cmd::Export(args) => dispatch_export(&ctx, args),
+        Cmd::Accept(args) => dispatch_accept(&ctx, args),
+        Cmd::Import(args) => dispatch_import(&ctx, args),
         Cmd::Replica { cmd } => match cmd.expect("bare group returned earlier") {
             ReplicaCmd::Provisional {
                 cmd:
@@ -9348,6 +9377,11 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 received_sha256.as_deref(),
             )
             .map(|result| result.exit_code),
+            ReplicaCmd::Bundle { cmd } => match cmd.expect("bare group returned earlier") {
+                ReplicaBundleCmd::Export(args) => dispatch_export(&ctx, args),
+                ReplicaBundleCmd::Import(args) => dispatch_import(&ctx, args),
+            },
+            ReplicaCmd::Accept(args) => dispatch_accept(&ctx, args),
             ReplicaCmd::Status { json } => {
                 commands::replica_status(&ctx, json)?;
                 Ok(0)
@@ -10496,58 +10530,24 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 commands::withdraw_rewrite(&ctx, &event_id, reason)?;
                 Ok(0)
             }
-            HistoryCmd::Rewrite { map, reason, tool } => {
-                commands::record_rewrite(&ctx, &map, reason, tool)?;
-                Ok(0)
-            }
+            HistoryCmd::Rewrite {
+                map,
+                reason,
+                tool,
+                cmd,
+            } => match cmd {
+                Some(rewrite) => dispatch_rewrite(&ctx, rewrite),
+                None => {
+                    let map = map.ok_or_else(|| anyhow::anyhow!("missing required --map"))?;
+                    let reason =
+                        reason.ok_or_else(|| anyhow::anyhow!("missing required --reason"))?;
+                    commands::record_rewrite(&ctx, &map, reason, tool)?;
+                    Ok(0)
+                }
+            },
             HistoryCmd::Resolve { revision } => commands::resolve_rewritten(&ctx, &revision),
         },
-        Cmd::Rewrite { cmd } => match cmd.expect("bare group returned earlier") {
-            RewriteCmd::Sign {
-                key,
-                from,
-                include_shared,
-                dry_run,
-                no_sign,
-                retag,
-            } => commands::rewrite_sign(
-                &ctx,
-                commands::SignArgs {
-                    key,
-                    from,
-                    include_shared,
-                    dry_run,
-                    no_sign,
-                    retag,
-                },
-            ),
-            RewriteCmd::Trailers {
-                edits,
-                drop,
-                append,
-                sync,
-                from,
-                include_shared,
-                key,
-                dry_run,
-                no_sign,
-                retag,
-            } => commands::rewrite_trailers(
-                &ctx,
-                commands::TrailerArgs {
-                    key,
-                    from,
-                    include_shared,
-                    edits,
-                    drop,
-                    append,
-                    sync,
-                    dry_run,
-                    no_sign,
-                    retag,
-                },
-            ),
-        },
+        Cmd::Rewrite { cmd } => dispatch_rewrite(&ctx, cmd.expect("bare group returned earlier")),
         Cmd::Candidate { cmd } => match cmd.expect("bare group returned earlier") {
             CandidateCmd::Register {
                 tree,
@@ -10809,75 +10809,9 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 commands::list_runs(&ctx, json)?;
                 Ok(0)
             }
+            RunCmd::Cost { cmd } => dispatch_cost(&ctx, cmd.expect("bare group returned earlier")),
         },
-        Cmd::Cost { cmd } => match cmd.expect("bare group returned earlier") {
-            CostCmd::Show {
-                targets,
-                tag,
-                footprint,
-                since,
-                until,
-                all,
-                by,
-                allocate,
-                idle,
-                prices,
-                detail,
-                commit,
-                json,
-            } => match commit {
-                Some(commit) => {
-                    commands::show_commit_cost(&ctx, &commit, prices.as_deref(), json).map(|_| 0)
-                }
-                None => {
-                    let instant = |raw: Option<String>| {
-                        raw.map(|raw| crate::journal::parse_since(&raw)).transpose()
-                    };
-                    let query = commands::CostQuery {
-                        targets,
-                        tags: tag,
-                        footprint,
-                        since: instant(since)?,
-                        until: instant(until)?,
-                        all,
-                        by,
-                        allocation: allocate
-                            .as_deref()
-                            .and_then(commands::CostAllocation::parse),
-                        idle,
-                        prices,
-                    };
-                    commands::show_cost(&ctx, &query, json, detail).map(|_| 0)
-                }
-            },
-            CostCmd::Evidence {
-                targets,
-                tag,
-                footprint,
-                since,
-                until,
-                all,
-                output_dir,
-            } => {
-                let instant = |raw: Option<String>| {
-                    raw.map(|raw| crate::journal::parse_since(&raw)).transpose()
-                };
-                let query = commands::CostQuery {
-                    targets,
-                    tags: tag,
-                    footprint,
-                    since: instant(since)?,
-                    until: instant(until)?,
-                    all,
-                    ..commands::CostQuery::default()
-                };
-                commands::export_cost_evidence(&ctx, &query, output_dir.as_deref()).map(|_| 0)
-            }
-            CostCmd::Note { target, all } => {
-                commands::note_cost(&ctx, target.as_deref(), all).map(|_| 0)
-            }
-            CostCmd::Retain { target } => commands::retain_cost(&ctx, &target).map(|_| 0),
-        },
+        Cmd::Cost { cmd } => dispatch_cost(&ctx, cmd.expect("bare group returned earlier")),
         Cmd::ReviewLadder { cmd } => match cmd.expect("bare group returned earlier") {
             ReviewLadderCmd::Import { file } => {
                 commands::review_ladder_import(&ctx, &infer(None)?, &file)
@@ -11251,6 +11185,173 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         Cmd::Journal { cmd, global } => {
             journal::run(&ctx, cmd.expect("bare group returned earlier"), global)
         }
+    }
+}
+
+fn dispatch_export(ctx: &commands::Ctx, args: ExportCliArgs) -> Result<i32> {
+    commands::export_bundle(
+        ctx,
+        &args.change,
+        &args.output,
+        args.since.as_deref(),
+        args.objects_json.as_deref(),
+        args.git_bundle.as_deref(),
+        args.custody_dir.as_deref(),
+        args.scope.into(),
+        args.json,
+    )?;
+    Ok(0)
+}
+
+fn dispatch_import(ctx: &commands::Ctx, args: ImportCliArgs) -> Result<i32> {
+    commands::import_bundle(
+        ctx,
+        &args.input,
+        args.dry_run,
+        args.provenance_only,
+        args.publisher.as_deref(),
+        args.received_sha256.as_deref(),
+        args.custody_dir.as_deref(),
+        args.json,
+    )
+    .map(|result| result.exit_code)
+}
+
+fn dispatch_accept(ctx: &commands::Ctx, args: AcceptCliArgs) -> Result<i32> {
+    commands::accept(
+        ctx,
+        commands::AcceptArgs {
+            input: args.input,
+            branch: args.branch,
+            publisher: args.publisher,
+            received_sha256: args.received_sha256,
+            worktree: args.worktree,
+            key: args.key,
+            contributors: args.contributors,
+            solo: args.solo,
+            dry_run: args.dry_run,
+            json: args.json,
+            custody_dir: args.custody_dir,
+        },
+    )
+}
+
+fn dispatch_rewrite(ctx: &commands::Ctx, cmd: RewriteCmd) -> Result<i32> {
+    match cmd {
+        RewriteCmd::Sign {
+            key,
+            from,
+            include_shared,
+            dry_run,
+            no_sign,
+            retag,
+        } => commands::rewrite_sign(
+            ctx,
+            commands::SignArgs {
+                key,
+                from,
+                include_shared,
+                dry_run,
+                no_sign,
+                retag,
+            },
+        ),
+        RewriteCmd::Trailers {
+            edits,
+            drop,
+            append,
+            sync,
+            from,
+            include_shared,
+            key,
+            dry_run,
+            no_sign,
+            retag,
+        } => commands::rewrite_trailers(
+            ctx,
+            commands::TrailerArgs {
+                key,
+                from,
+                include_shared,
+                edits,
+                drop,
+                append,
+                sync,
+                dry_run,
+                no_sign,
+                retag,
+            },
+        ),
+    }
+}
+
+fn dispatch_cost(ctx: &commands::Ctx, cmd: CostCmd) -> Result<i32> {
+    match cmd {
+        CostCmd::Show {
+            targets,
+            tag,
+            footprint,
+            since,
+            until,
+            all,
+            by,
+            allocate,
+            idle,
+            prices,
+            detail,
+            commit,
+            json,
+        } => match commit {
+            Some(commit) => {
+                commands::show_commit_cost(ctx, &commit, prices.as_deref(), json).map(|_| 0)
+            }
+            None => {
+                let instant = |raw: Option<String>| {
+                    raw.map(|raw| crate::journal::parse_since(&raw)).transpose()
+                };
+                let query = commands::CostQuery {
+                    targets,
+                    tags: tag,
+                    footprint,
+                    since: instant(since)?,
+                    until: instant(until)?,
+                    all,
+                    by,
+                    allocation: allocate
+                        .as_deref()
+                        .and_then(commands::CostAllocation::parse),
+                    idle,
+                    prices,
+                };
+                commands::show_cost(ctx, &query, json, detail).map(|_| 0)
+            }
+        },
+        CostCmd::Evidence {
+            targets,
+            tag,
+            footprint,
+            since,
+            until,
+            all,
+            output_dir,
+        } => {
+            let instant =
+                |raw: Option<String>| raw.map(|raw| crate::journal::parse_since(&raw)).transpose();
+            let query = commands::CostQuery {
+                targets,
+                tags: tag,
+                footprint,
+                since: instant(since)?,
+                until: instant(until)?,
+                all,
+                ..commands::CostQuery::default()
+            };
+            commands::export_cost_evidence(ctx, &query, output_dir.as_deref()).map(|_| 0)
+        }
+        CostCmd::Note { target, all } => {
+            commands::note_cost(ctx, target.as_deref(), all).map(|_| 0)
+        }
+        CostCmd::Retain { target } => commands::retain_cost(ctx, &target).map(|_| 0),
     }
 }
 
