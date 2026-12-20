@@ -4889,17 +4889,6 @@ pub struct CostNativeChild {
     pub resolved: bool,
 }
 
-/// The agent type the delegated-agents plugin records for a native subagent
-/// row that mirrors an agent-delegate run: it carries no consumption of its
-/// own, and the run's consumption is the delegated session's.
-pub const MIRROR_AGENT_TYPE: &str = "delegated-agents:run";
-
-impl CostNativeChild {
-    pub fn mirror(&self) -> bool {
-        self.role.as_deref() == Some(MIRROR_AGENT_TYPE)
-    }
-}
-
 /// A session key a cost read measures: a plain native id, or a native child
 /// held under its parent's recording as `<parent>::<agent>`.
 pub(crate) fn native_session_key(key: &str) -> bool {

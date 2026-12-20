@@ -2964,8 +2964,7 @@ enum Cmd {
     /// stands in for it; the reason names each blocking child by the agent id
     /// and role its store records (three at most and then a count), names which
     /// stop evidence is missing (no completion timestamp, truncated parent
-    /// notification history, legacy `delegated-agents:run` mirror without
-    /// completion metadata/timestamp, or unreadable child metadata), and gives
+    /// notification history, or unreadable child metadata), and gives
     /// the explicit declaration route (`--model` or `ARC_MODEL` and `--actor`,
     /// recorded strictly as declared rather than observed). Claude Code exposes
     /// no evidence that distinguishes a subagent's tool shell from its parent's.
@@ -6221,7 +6220,6 @@ enum RunCmd {
     /// preserved. With --parent-session the executor is a native child of that session, a
     /// Claude subagent or a Codex `thread_spawn` thread, and the pinned tapes reader must
     /// find exactly one recording naming both, or the binding refuses with a fixed reason.
-    /// A delegated-agents mirror row refuses and names the agent-delegate run it mirrors
     Bind {
         /// RunDispatched event ID being bound
         dispatch_event_id: String,
@@ -6401,8 +6399,7 @@ enum CostCmd {
     /// `reconciliation`: whether its own requests and each child's add up to
     /// the family's identified union (`conserved`, `not-conserved` with
     /// `differs`, `unestablished`), with the residual, the recorded total
-    /// less that union, the parent's and in no total. A delegated-agents
-    /// mirror row is never listed.
+    /// less that union, the parent's and in no total.
     /// A recording that starts before its session's first dispatch has
     /// pre-dispatch consumption: assignment is incomplete and work totals
     /// are withheld. An unknown opening boundary likewise withholds them;

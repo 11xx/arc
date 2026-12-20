@@ -213,7 +213,6 @@ SAY WHO YOU ARE (before the first write)
   for it; the reason names each blocking child by the agent id and role its
   store records (three at most and then a count), names which stop evidence is
   missing (no completion timestamp, truncated parent notification history,
-  legacy `delegated-agents:run` mirror without completion metadata/timestamp,
   or unreadable child metadata), and gives the explicit declaration route
   (`--model` or `ARC_MODEL` and `--actor`, recorded strictly as declared rather
   than observed). Claude Code exposes no evidence that distinguishes a
@@ -5818,10 +5817,7 @@ RULES THAT CHANGE WHAT YOU DO
     must find exactly one recording naming both, or the binding refuses with
     a fixed reason that echoes neither: the parent does not resolve, the
     parent records no such child, the child's recording is not in the store,
-    or it names another parent or none. A delegated-agents mirror row
-    (`agentType` `delegated-agents:run`) carries no consumption of its own:
-    binding one refuses and names the agent-delegate run it mirrors, with
-    the dispatch that binds that run's handle when one does. A child is
+    or it names another parent or none. A child is
     never named `<parent>::<agent>` in `--executor-session`.
     `--executor-role` is `implementer`, the default, or `reviewer`, on any
     binding. `run list` shows `parent=` and `role=`, and JSON rows carry
@@ -6139,7 +6135,7 @@ RULES THAT CHANGE WHAT YOU DO
     tapes' family reconciliation for a Claude subagent and a fresh read for
     a child with its own session; and `unassigned`, those children's figure,
     listed and never in a total. An unassigned child without a figure
-    leaves that figure absent beside its known subtotal, naming the child. A mirror row is never listed. A Claude
+    leaves that figure absent beside its known subtotal, naming the child. A Claude
     parent's `family.reconciliation` says whether its own requests and each
     child's add up to the family's identified union per counter
     (`conserved`, `not-conserved` naming each counter under `differs`, as a

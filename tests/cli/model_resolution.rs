@@ -1341,7 +1341,7 @@ fn stopped_children_matrix_quiet_completed_killed_and_newer_parent() {
 }
 
 #[test]
-fn stopped_children_matrix_truncated_legacy_mirror_unreadable_and_explicit_declaration() {
+fn stopped_children_matrix_truncated_unreadable_and_explicit_declaration() {
     // D. Truncated / out-of-tail notification history (> 4 MiB parent recording) stays ambiguous.
     {
         let repo = Repo::new();
@@ -1394,10 +1394,8 @@ fn stopped_children_matrix_truncated_legacy_mirror_unreadable_and_explicit_decla
         );
     }
 
-    // E. Legacy delegated-agents:run mirror (B105):
-    //    - Attachment-ending WITH finished:true + usable timestamp permits parent attribution.
-    //    - Attachment-ending WITH finished:true WITHOUT timestamp stays ambiguous.
-    //    - Expired attachment-ending WITHOUT finished metadata stays ambiguous (even with ARC_ROLE=lead).
+    // E. Explicit declaration route under an ambiguous unfinished child:
+    //    Preserved strictly as declared (flag / env), NEVER as observed (no model_observation)!
     {
         let repo = Repo::new();
         recording(
@@ -1408,90 +1406,30 @@ fn stopped_children_matrix_truncated_legacy_mirror_unreadable_and_explicit_decla
                 assistant("a2", "2026-10-14T06:30:00Z", "high"),
             ],
         );
-        let brief = json!({
-            "type": "user",
-            "sessionId": SESSION,
-            "agentId": "amirror1",
-            "uuid": "mirror-brief",
-            "timestamp": "2026-10-14T01:00:05Z",
-            "isSidechain": true,
-            "message": {"role": "user", "content": "Mirror delegated run"}
-        });
-        let att_with_ts = json!({
-            "type": "attachment",
-            "sessionId": SESSION,
-            "agentId": "amirror1",
-            "uuid": "mirror-att",
-            "timestamp": "2026-10-14T01:05:00Z",
-            "isSidechain": true,
-            "attachment": {"type": "delegated_run_status", "status": "completed"}
-        });
-        let att_no_ts = json!({
-            "type": "attachment",
-            "sessionId": SESSION,
-            "agentId": "amirror1",
-            "uuid": "mirror-att-nots",
-            "isSidechain": true,
-            "attachment": {"type": "delegated_run_status", "status": "completed"}
-        });
-
-        // E1: finished:true + usable timestamp -> permitted.
-        write_subagent_files(
-            &repo,
-            "amirror1",
-            &[brief.clone(), att_with_ts.clone()],
-            Some(&json!({
-                "agentType": "delegated-agents:run",
-                "pluginSteered": true,
-                "requestNonInteractive": true,
-                "finished": true
-            })),
-        );
-        assert_matrix_permitted(&repo, "mirror-finished-ts");
-
-        // E2: finished:true WITHOUT timestamp -> ambiguous.
-        write_subagent_files(
-            &repo,
-            "amirror1",
-            &[brief.clone(), att_no_ts],
-            Some(&json!({
-                "agentType": "delegated-agents:run",
-                "pluginSteered": true,
-                "requestNonInteractive": true,
-                "finished": true
-            })),
-        );
-        assert_matrix_ambiguous(
-            &repo,
-            "mirror-finished-no-ts",
-            "agent amirror1, role delegated-agents:run",
-            "legacy delegated-agents:run mirror has no recorded completion metadata or timestamped ending",
-            &[],
-        );
-
-        // E3: expired stale attachment-ending WITHOUT finished metadata (even with ARC_ROLE=lead) -> ambiguous.
         let (child_path, meta_path) = write_subagent_files(
             &repo,
-            "amirror1",
-            &[brief, att_with_ts],
-            Some(&json!({
-                "agentType": "delegated-agents:run",
-                "pluginSteered": true,
-                "requestNonInteractive": true
-            })),
+            "aambig1",
+            &[json!({
+                "type": "assistant",
+                "sessionId": SESSION,
+                "agentId": "aambig1",
+                "uuid": "ambig-a1",
+                "timestamp": "2026-10-14T01:00:05Z",
+                "isSidechain": true,
+                "message": {"role": "assistant", "model": "child-model", "stop_reason": "tool_use", "content": "working"}
+            })],
+            Some(&json!({"agentType": "Explore"})),
         );
         let child_before = fs::read(&child_path).unwrap();
         let meta_before = fs::read(&meta_path).unwrap();
         assert_matrix_ambiguous(
             &repo,
-            "mirror-expired-stale",
-            "agent amirror1, role delegated-agents:run",
-            "legacy delegated-agents:run mirror has no recorded completion metadata or timestamped ending",
+            "ambiguous-unfinished-child",
+            "agent aambig1, role Explore",
+            "no completion timestamp",
             &[("ARC_ROLE", "lead")],
         );
 
-        // F. Explicit declaration route under ambiguous legacy mirror:
-        //    Preserved strictly as declared (flag / env), NEVER as observed (no model_observation)!
         let body = repo.home.join("explicit-route.md");
         fs::write(&body, "explicit declaration note").unwrap();
 
@@ -1566,7 +1504,7 @@ fn stopped_children_matrix_truncated_legacy_mirror_unreadable_and_explicit_decla
         let actor_only_stderr = String::from_utf8_lossy(&actor_only.stderr);
         assert!(
             actor_only_stderr.contains("warning: model attribution withheld:")
-                && actor_only_stderr.contains("agent amirror1, role delegated-agents:run"),
+                && actor_only_stderr.contains("agent aambig1, role Explore"),
             "{actor_only_stderr}"
         );
         let comment_event = latest_change_event(&repo, &declared_change, "comment-added");

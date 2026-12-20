@@ -1155,13 +1155,7 @@ fn family_json(row: &SessionRow, sessions: &[SessionRow], view: &View<'_>) -> Op
             .contains(&(harness.to_string(), session.to_string()))
     };
     let natives: Vec<&CostNativeChild> = lineage
-        .map(|lineage| {
-            lineage
-                .native_children
-                .iter()
-                .filter(|child| !child.mirror())
-                .collect()
-        })
+        .map(|lineage| lineage.native_children.iter().collect())
         .unwrap_or_default();
     let spawned: Vec<&CostRelative> = lineage
         .map(|lineage| lineage.children.iter().collect())
@@ -1358,7 +1352,7 @@ fn separate_family_parents(
         let spawned = facts
             .lineage
             .as_ref()
-            .is_some_and(|lineage| lineage.native_children.iter().any(|child| !child.mirror()));
+            .is_some_and(|lineage| !lineage.native_children.is_empty());
         let bound = parents.contains(&(row.harness.clone(), row.session.clone()));
         if (spawned || bound) && facts.basis.as_deref() == Some("recorded-total") {
             row.measured.facts = None;
@@ -2518,7 +2512,7 @@ fn read_fresh(
         .stream_session(&resolved.session, &read)
         .map_err(|error| read_failed(agent_tapes_core::transient::is_transient(&error)))?;
     let lineage = read_lineage(backends, harness, session);
-    let family = harness == "claude" && lineage.native_children.iter().any(|child| !child.mirror());
+    let family = harness == "claude" && !lineage.native_children.is_empty();
     let view = agent_tapes_core::usage::streamed(&whole, tally.clone(), &read);
     let mut facts = if family {
         let spans = read_spans(

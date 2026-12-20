@@ -1896,9 +1896,6 @@ const CHILD_FIELD_LIMIT: usize = 64;
 /// Why a resolved subagent recording lacks authoritative stop evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MissingStopEvidence {
-    /// A legacy `delegated-agents:run` mirror with no recorded finished
-    /// metadata or timestamped completion.
-    LegacyMirror,
     /// The child's metadata file was unreadable, so finished metadata or call
     /// binding could not be established.
     UnreadableMetadata,
@@ -1913,9 +1910,6 @@ pub enum MissingStopEvidence {
 impl MissingStopEvidence {
     fn description(self) -> &'static str {
         match self {
-            MissingStopEvidence::LegacyMirror => {
-                "legacy delegated-agents:run mirror has no recorded completion metadata or timestamped ending"
-            }
             MissingStopEvidence::UnreadableMetadata => {
                 "child metadata unreadable (cannot read finished metadata or call binding)"
             }
@@ -2452,8 +2446,6 @@ fn missing_stop_evidence(
 ) -> MissingStopEvidence {
     if has_unreadable_metadata_note(&child.reference, notes) {
         MissingStopEvidence::UnreadableMetadata
-    } else if child.role.as_deref() == Some(crate::model::MIRROR_AGENT_TYPE) {
-        MissingStopEvidence::LegacyMirror
     } else if parent_truncated {
         MissingStopEvidence::TruncatedHistory
     } else {
@@ -3910,7 +3902,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_stop_evidence_boundary_covers_killed_truncated_mirror_and_metadata_cases() {
+    fn subagent_stop_evidence_boundary_covers_killed_truncated_and_metadata_cases() {
         use agent_tapes_core::backend::MIN_READ_BYTES;
 
         // 1. Matching killed notification permits parent attribution; mismatched call or parent stays ambiguous.
@@ -4118,119 +4110,6 @@ mod tests {
                 line.contains("recorded as declared, not observed"),
                 "{line}"
             );
-        }
-
-        // 3. Legacy delegated-agents:run mirror (B105):
-        //    - Attachment-ending with finished:true + usable timestamp permits parent attribution.
-        //    - Attachment-ending with finished:true but NO timestamp stays ambiguous.
-        //    - Expired attachment-ending without finished metadata stays ambiguous and names legacy mirror.
-        {
-            let root = tempfile::tempdir().unwrap();
-            let project = root.path().join("projects/fixture");
-            let parent_path = project.join(format!("{SESSION}.jsonl"));
-            let child_dir = project.join(SESSION).join("subagents");
-            write_claude_lines(&parent_path, &claude_parent_base(SESSION));
-
-            let brief = json!({
-                "type": "user",
-                "sessionId": SESSION,
-                "agentId": "amirror1",
-                "uuid": "m-brief",
-                "timestamp": "2026-10-14T01:00:05Z",
-                "isSidechain": true,
-                "message": {"role": "user", "content": "Mirror delegated run"}
-            });
-            let attachment_with_ts = json!({
-                "type": "attachment",
-                "sessionId": SESSION,
-                "agentId": "amirror1",
-                "uuid": "m-att-1",
-                "timestamp": "2026-10-14T01:05:00Z",
-                "isSidechain": true,
-                "attachment": {"type": "delegated_run_status", "status": "completed"}
-            });
-            let attachment_no_ts = json!({
-                "type": "attachment",
-                "sessionId": SESSION,
-                "agentId": "amirror1",
-                "uuid": "m-att-2",
-                "isSidechain": true,
-                "attachment": {"type": "delegated_run_status", "status": "completed"}
-            });
-            let backends: Vec<Box<dyn Backend>> =
-                vec![Box::new(ClaudeBackend::new(root.path().join("projects")))];
-
-            // 3a. Attachment-ending with finished:true + usable timestamp -> permits parent attribution.
-            write_claude_lines(
-                &child_dir.join("agent-amirror1.jsonl"),
-                &[brief.clone(), attachment_with_ts.clone()],
-            );
-            fs::write(
-                child_dir.join("agent-amirror1.meta.json"),
-                json!({
-                    "agentType": crate::model::MIRROR_AGENT_TYPE,
-                    "pluginSteered": true,
-                    "requestNonInteractive": true,
-                    "finished": true
-                })
-                .to_string(),
-            )
-            .unwrap();
-            assert!(matches!(
-                session_identity_with_backends("claude", SESSION, &backends),
-                SessionIdentity::Named { ref model, .. } if model == "claude-parent#high"
-            ));
-
-            // 3b. Attachment-ending with finished:true but missing timestamp -> stays ambiguous.
-            write_claude_lines(
-                &child_dir.join("agent-amirror1.jsonl"),
-                &[brief.clone(), attachment_no_ts],
-            );
-            let SessionIdentity::Unnamed(reason @ ModelUnavailable::SubagentActivity(_)) =
-                session_identity_with_backends("claude", SESSION, &backends)
-            else {
-                panic!("finished mirror without timestamp must stay ambiguous");
-            };
-            let line = reason.line();
-            assert!(
-                line.contains("agent amirror1, role delegated-agents:run"),
-                "{line}"
-            );
-            assert!(
-                line.contains("legacy delegated-agents:run mirror has no recorded completion metadata or timestamped ending"),
-                "{line}"
-            );
-
-            // 3c. Expired attachment-ending without finished metadata -> stays ambiguous.
-            write_claude_lines(
-                &child_dir.join("agent-amirror1.jsonl"),
-                &[brief, attachment_with_ts],
-            );
-            fs::write(
-                child_dir.join("agent-amirror1.meta.json"),
-                json!({
-                    "agentType": crate::model::MIRROR_AGENT_TYPE,
-                    "pluginSteered": true,
-                    "requestNonInteractive": true
-                })
-                .to_string(),
-            )
-            .unwrap();
-            let SessionIdentity::Unnamed(reason @ ModelUnavailable::SubagentActivity(_)) =
-                session_identity_with_backends("claude", SESSION, &backends)
-            else {
-                panic!("legacy mirror without finished metadata must stay ambiguous");
-            };
-            let line = reason.line();
-            assert!(
-                line.contains("agent amirror1, role delegated-agents:run"),
-                "{line}"
-            );
-            assert!(
-                line.contains("legacy delegated-agents:run mirror has no recorded completion metadata or timestamped ending"),
-                "{line}"
-            );
-            assert!(line.contains("--model <model[#effort]>"), "{line}");
         }
 
         // 4. Unreadable child metadata file names UnreadableMetadata without leaking local paths.

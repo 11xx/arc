@@ -12,9 +12,7 @@ const PARENT: &str = "019a0000-0000-7000-8000-0000000000a1";
 const SCOUT: &str = "a1000000000000001";
 const REVIEWER: &str = "a1000000000000002";
 const IDLE: &str = "a1000000000000003";
-const MIRROR: &str = "a1000000000000004";
 const GONE: &str = "a1000000000000005";
-const HANDLE: &str = "lane-20260101T000000Z-ab12";
 
 fn event_id(output: &str) -> String {
     output
@@ -79,8 +77,7 @@ fn parent_recording(repo: &Repo) {
 }
 
 /// A subagent's transcript and meta record under the parent's directory.
-/// `requests` are `(timestamp, request id, usage)`; a mirror row's records
-/// carry zero usage and no request id.
+/// `requests` are `(timestamp, request id, usage)`.
 fn subagent(
     repo: &Repo,
     agent: &str,
@@ -139,7 +136,7 @@ fn child(
 }
 
 /// The lead with three native children with consumption, one of them never
-/// bound, and a delegated-agents mirror row.
+/// bound.
 fn family(repo: &Repo) {
     parent_recording(repo);
     child(
@@ -159,13 +156,6 @@ fn family(repo: &Repo) {
         IDLE,
         "Explore",
         one(IDLE, "2026-01-01T10:00:07Z", IDLED),
-    );
-    subagent(
-        repo,
-        MIRROR,
-        "delegated-agents:run",
-        &format!("Mirror delegated run lane · fixture#low · lane\n\n{{\"handle\":\"{HANDLE}\",\"title\":\"lane\"}}"),
-        &[("2026-01-01T10:00:08Z", None, usage(0, 0, 0, 0))],
     );
 }
 
@@ -402,16 +392,6 @@ fn two_bound_native_children_have_separate_figures_and_conserve_the_family() {
         family["bound"],
         json!([child_key(SCOUT), child_key(REVIEWER)])
     );
-    let listed: Vec<&str> = family["children"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|child| child["agent"].as_str())
-        .collect();
-    assert!(
-        !listed.contains(&MIRROR),
-        "a mirror row is never child consumption: {family:#}"
-    );
     assert_eq!(family["unassigned"]["children"], 2, "{family:#}");
     assert_eq!(tokens(&family["unassigned"]["totals"]), Some(of(IDLED)));
     let reconciliation = &family["reconciliation"];
@@ -449,40 +429,6 @@ fn two_bound_native_children_have_separate_figures_and_conserve_the_family() {
     assert!(
         text.contains(&format!("family {short}: requests conserved;")),
         "{text}"
-    );
-}
-
-/// Claim: a delegated-agents mirror row refuses binding and names the
-/// agent-delegate run it mirrors, by the dispatch that binds that run's
-/// handle. Rejects measuring the mirror's zero usage as a child's figure.
-#[test]
-fn a_mirror_row_refuses_binding_and_names_the_delegated_run() {
-    let repo = Repo::new();
-    family(&repo);
-    let change = begin(&repo, "mirrored");
-    let delegated = dispatch(&repo, &change, "2026-01-01T09:59:00Z");
-    stdout(lead(&repo).args([
-        "run",
-        "bind",
-        &delegated,
-        "--executor-harness",
-        "pi",
-        "--executor-session",
-        "019a0000-0000-7000-8000-0000000000d1",
-        "--handle",
-        HANDLE,
-    ]));
-    let native = dispatch(&repo, &change, "2026-01-01T09:59:10Z");
-    let refused = bind(&repo, &native, "claude", MIRROR, PARENT, &[])
-        .assert()
-        .failure();
-    let stderr = String::from_utf8_lossy(&refused.get_output().stderr).to_string();
-    assert!(stderr.contains("delegated-agents mirror row"), "{stderr}");
-    assert!(
-        stderr.contains(&format!(
-            "agent-delegate run {HANDLE}, which dispatch {delegated} binds"
-        )),
-        "{stderr}"
     );
 }
 

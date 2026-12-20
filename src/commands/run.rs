@@ -568,25 +568,19 @@ pub fn bind_run(ctx: &Ctx, dispatch_event_id: &str, binding: BindingInput) -> Re
     }
     // The reader identifies a native child before the ledger lock is taken:
     // a recording can be large, and other writers wait on the lock.
-    let mirror = match parent_session.as_deref() {
-        Some(parent) => {
-            match super::native_child::identify(&executor_harness, parent, &executor_session) {
-                Ok(super::native_child::NativeChild::Measured) => None,
-                Ok(super::native_child::NativeChild::Mirror(handle)) => Some(handle),
-                Err(reason) => bail!("run bind refused: --parent-session: {reason}"),
-            }
+    if let Some(parent) = parent_session.as_deref() {
+        if let Err(reason) =
+            super::native_child::identify(&executor_harness, parent, &executor_session)
+        {
+            bail!("run bind refused: --parent-session: {reason}");
         }
-        None => None,
-    };
+    }
 
     let store = ctx.store()?;
     let _repository_events = store.lock_repository_events()?;
     let events = store.load_repository_events()?;
     ensure_portable_bindings(&events)?;
     find_dispatch(&store, &events, dispatch_event_id, "run bind")?;
-    if let Some(handle) = mirror {
-        bail!("{}", mirror_refusal(&events, handle.as_deref()));
-    }
     if let Some(existing) = binding_for(&events, dispatch_event_id) {
         if !existing.conflicts.is_empty() {
             bail!("run bind refused: dispatch {dispatch_event_id} has a binding conflict");
@@ -634,32 +628,6 @@ pub fn bind_run(ctx: &Ctx, dispatch_event_id: &str, binding: BindingInput) -> Re
     }
     println!("event: {}", event.event_id);
     Ok(())
-}
-
-/// The refusal for binding a mirror row: the consumption is the delegated
-/// session's, so the run to bind is the agent-delegate run the row mirrors,
-/// named by the dispatch whose binding carries its handle when one does.
-fn mirror_refusal(events: &[Event], handle: Option<&str>) -> String {
-    let dispatch = handle.and_then(|handle| {
-        events.iter().rev().find_map(|event| match &event.payload {
-            Payload::RunBound {
-                dispatch_event_id,
-                handle: Some(bound),
-                ..
-            } if bound == handle => Some(dispatch_event_id.clone()),
-            _ => None,
-        })
-    });
-    let run = match (handle, dispatch) {
-        (Some(handle), Some(dispatch)) => {
-            format!("agent-delegate run {handle}, which dispatch {dispatch} binds to its delegated session")
-        }
-        (Some(handle), None) => format!(
-            "agent-delegate run {handle}: bind its dispatch to the delegated session it ran in"
-        ),
-        (None, _) => "agent-delegate run it mirrors: bind that run's dispatch to the delegated session it ran in".to_string(),
-    };
-    format!("run bind refused: the child is a delegated-agents mirror row with no consumption of its own; its consumption is the {run}")
 }
 
 /// Why a binding value cannot be recorded, or nothing when it can. A harness
