@@ -784,12 +784,33 @@ pub fn print_env() -> i32 {
             crate::render::one_line(&line)
         );
     }
-    match identity.harness.as_str() {
-        "claude" => match claude_session_link() {
+    let claude_link = (identity.harness == "claude")
+        .then(claude_session_link)
+        .flatten();
+    match crate::host::t3::t3_env_session_link() {
+        crate::host::t3::T3EnvSessionLink::Resolved { link } => {
+            println!("export ARC_SESSION_LINK={}", shell_quote(&link));
+            if let Some(claude_link) = claude_link {
+                println!(
+                    "# claude remote control link: {}",
+                    crate::render::one_line(&claude_link)
+                );
+            }
+        }
+        crate::host::t3::T3EnvSessionLink::UnknownEnvironment { thread_id } => {
+            println!(
+                "# t3 thread {} seen; environment unknown, link not recorded",
+                crate::render::one_line(&thread_id)
+            );
+            match claude_link {
+                Some(link) => println!("export ARC_SESSION_LINK={}", shell_quote(&link)),
+                None => println!("unset ARC_SESSION_LINK"),
+            }
+        }
+        crate::host::t3::T3EnvSessionLink::Absent => match claude_link {
             Some(link) => println!("export ARC_SESSION_LINK={}", shell_quote(&link)),
             None => println!("unset ARC_SESSION_LINK"),
         },
-        _ => println!("unset ARC_SESSION_LINK"),
     }
     println!(
         "# {}",

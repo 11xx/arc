@@ -503,21 +503,27 @@ fn matching_provider_threads<'a>(
         .collect()
 }
 
-/// Discover the local T3 store without spawning any subprocess when absent.
+/// Resolve the local T3 store path without checking for `statev2.sqlite` or
+/// spawning any subprocess.
 ///
 /// Honors `T3CODE_HOME` when set; otherwise respects an active `ARC_SANDBOX`
 /// prefix (`<sandbox>/.t3`) before falling back to `$HOME/.t3`.
-fn discover_store() -> Option<T3Store> {
+fn store_candidate() -> Option<T3Store> {
     let explicit_t3_home = std::env::var("T3CODE_HOME")
         .ok()
         .is_some_and(|value| !value.trim().is_empty());
-    let store = if explicit_t3_home {
-        T3Store::from_env()?
+    if explicit_t3_home {
+        T3Store::from_env()
     } else if let Ok(Some(prefix)) = crate::config::sandbox() {
-        T3Store::at(prefix.join(".t3"))
+        Some(T3Store::at(prefix.join(".t3")))
     } else {
-        T3Store::from_env()?
-    };
+        T3Store::from_env()
+    }
+}
+
+/// Discover the local T3 store without spawning any subprocess when absent.
+fn discover_store() -> Option<T3Store> {
+    let store = store_candidate()?;
     store.exists().then_some(store)
 }
 
@@ -1301,6 +1307,54 @@ pub(crate) fn catchup_delegates(
     by_session
 }
 
+/// Outcome of resolving `T3CODE_THREAD_ID` against `<t3_home>/userdata/environment-id`
+/// for `arc env` using environment variables and plain file I/O only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum T3EnvSessionLink {
+    /// `T3CODE_THREAD_ID` is unset, empty, or fails verbatim safety validation.
+    Absent,
+    /// Both `T3CODE_THREAD_ID` and `userdata/environment-id` are valid.
+    Resolved { link: String },
+    /// `T3CODE_THREAD_ID` is valid, but `userdata/environment-id` is missing,
+    /// unreadable, empty, or fails safety validation. Never emits `t3-thread://v1/...`.
+    UnknownEnvironment { thread_id: String },
+}
+
+fn is_safe_t3_link_segment(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.chars().any(|c| {
+            c == '/' || c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '\'' | '"')
+        })
+}
+
+/// Resolve `T3CODE_THREAD_ID` to a `t3-thread://v2/<env>/<thread>` link without
+/// querying `statev2.sqlite` or spawning any subprocess.
+pub(crate) fn t3_env_session_link() -> T3EnvSessionLink {
+    let Ok(thread_id) = std::env::var("T3CODE_THREAD_ID") else {
+        return T3EnvSessionLink::Absent;
+    };
+    t3_env_session_link_with(&thread_id, || {
+        store_candidate().and_then(|store| store.environment_id())
+    })
+}
+
+fn t3_env_session_link_with(
+    thread_id: &str,
+    read_environment_id: impl FnOnce() -> Option<String>,
+) -> T3EnvSessionLink {
+    if !is_safe_t3_link_segment(thread_id) {
+        return T3EnvSessionLink::Absent;
+    }
+    match read_environment_id().filter(|env_id| is_safe_t3_link_segment(env_id)) {
+        Some(env_id) => T3EnvSessionLink::Resolved {
+            link: format!("t3-thread://v2/{env_id}/{thread_id}"),
+        },
+        None => T3EnvSessionLink::UnknownEnvironment {
+            thread_id: thread_id.to_owned(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1633,5 +1687,58 @@ mod tests {
             old_entry.rescue_label(Some(reference)),
             "failed antigravity \"Old fail\" (t3-thread://v2/env-1/child-fail-old) [at 2026-12-13T09:00:00Z, 3h ago]"
         );
+    }
+
+    #[test]
+    fn t3_env_session_link_preserves_verbatim_thread_id_and_rejects_unsafe_segments() {
+        let child_id = "thread:delegated-task:command%3Amcp%3A1111%3Adelegate-task%3A2222";
+        assert_eq!(
+            t3_env_session_link_with(child_id, || Some("env-123".to_string())),
+            T3EnvSessionLink::Resolved {
+                link: format!("t3-thread://v2/env-123/{child_id}"),
+            }
+        );
+
+        for invalid in [
+            "",
+            "has/slash",
+            "has space",
+            "has\ttab",
+            "has\nnewline",
+            "has\u{0007}ctrl",
+            "has<lt",
+            "has>gt",
+            "has'quote",
+            "has\"dquote",
+        ] {
+            assert_eq!(
+                t3_env_session_link_with(invalid, || Some("env-123".to_string())),
+                T3EnvSessionLink::Absent,
+                "expected Absent for {invalid:?}"
+            );
+        }
+
+        assert_eq!(
+            t3_env_session_link_with(child_id, || None),
+            T3EnvSessionLink::UnknownEnvironment {
+                thread_id: child_id.to_string(),
+            }
+        );
+        for bad_env in [
+            "",
+            "env/slash",
+            "env space",
+            "env<bad",
+            "env'bad",
+            "env\"bad",
+        ] {
+            assert_eq!(
+                t3_env_session_link_with(child_id, || Some(bad_env.to_string())),
+                T3EnvSessionLink::UnknownEnvironment {
+                    thread_id: child_id.to_string(),
+                },
+                "expected UnknownEnvironment for env {bad_env:?}"
+            );
+        }
     }
 }

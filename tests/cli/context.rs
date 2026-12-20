@@ -208,6 +208,148 @@ fn env_exports_only_a_well_formed_link_for_the_acting_claude_harness() {
 }
 
 #[test]
+fn env_exports_t3_v2_link_without_sqlite_and_enforces_precedence() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let env_id = "11111111-2222-4333-8444-555555555555";
+    let child_thread_id = "thread:delegated-task:command%3Amcp%3A1111%3Adelegate-task%3A2222";
+    let expected_link = format!("t3-thread://v2/{env_id}/{child_thread_id}");
+    let t3_home = repo.home.join("custom-t3");
+
+    write_t3_delegate_fixture(
+        &t3_home,
+        Some(env_id),
+        &[(
+            child_thread_id,
+            "Delegated child",
+            "codex",
+            "codex-session-t3",
+        )],
+        &[],
+    );
+
+    // Place a sentinel `sqlite3` earlier on PATH so any unexpected DB call fails visibly.
+    let trap_bin = repo.home.join("trap-bin");
+    fs::create_dir_all(&trap_bin).unwrap();
+    let marker = repo.home.join("sqlite3-invoked");
+    let trap_script = trap_bin.join("sqlite3");
+    fs::write(
+        &trap_script,
+        format!(
+            "#!/bin/sh\necho called > \"{}\"\nexit 99\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&trap_script, fs::Permissions::from_mode(0o755)).unwrap();
+    let trap_path = format!(
+        "{}:{}",
+        trap_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. Verbatim child thread ID + populated store + sqlite3 trap: v2 link, zero sqlite3 calls.
+    let output = stdout(
+        repo.arc(&repo.root)
+            .arg("env")
+            .env("CODEX_THREAD_ID", "codex-session-t3")
+            .env("T3CODE_HOME", &t3_home)
+            .env("T3CODE_THREAD_ID", child_thread_id)
+            .env("PATH", &trap_path),
+    );
+    assert!(
+        output.contains(&format!("export ARC_SESSION_LINK='{expected_link}'\n")),
+        "{output}"
+    );
+    assert!(
+        !marker.exists(),
+        "arc env must not invoke sqlite3 to resolve T3CODE_THREAD_ID"
+    );
+
+    // 2. Both T3CODE_THREAD_ID and CLAUDE_CODE_BRIDGE_SESSION_ID on claude: T3 wins, Claude commented.
+    let output = stdout(
+        repo.arc(&repo.root)
+            .arg("env")
+            .env("CLAUDE_CODE_SESSION_ID", "claude-session")
+            .env("CLAUDE_CODE_BRIDGE_SESSION_ID", "session_01abc")
+            .env("T3CODE_HOME", &t3_home)
+            .env("T3CODE_THREAD_ID", child_thread_id)
+            .env("PATH", &trap_path),
+    );
+    assert!(
+        output.contains(&format!("export ARC_SESSION_LINK='{expected_link}'\n")),
+        "{output}"
+    );
+    assert!(
+        output.contains("# claude remote control link: https://claude.ai/code/session_01abc\n"),
+        "{output}"
+    );
+    assert!(
+        !marker.exists(),
+        "arc env must not invoke sqlite3 on claude"
+    );
+
+    // 3. Valid T3CODE_THREAD_ID with missing userdata/environment-id: never emit v1 link.
+    let missing_env_home = repo.home.join("t3-no-env-id");
+    fs::create_dir_all(missing_env_home.join("userdata")).unwrap();
+    let output = stdout(
+        repo.arc(&repo.root)
+            .arg("env")
+            .env("CODEX_THREAD_ID", "codex-session-t3")
+            .env("T3CODE_HOME", &missing_env_home)
+            .env("T3CODE_THREAD_ID", child_thread_id),
+    );
+    assert!(output.contains("unset ARC_SESSION_LINK\n"), "{output}");
+    assert!(!output.contains("t3-thread://v1/"), "{output}");
+    assert!(
+        output.contains(&format!(
+            "# t3 thread {child_thread_id} seen; environment unknown, link not recorded\n"
+        )),
+        "{output}"
+    );
+
+    // On claude with unknown T3 env and valid Claude bridge ID: comment + fall back to Claude link.
+    let output = stdout(
+        repo.arc(&repo.root)
+            .arg("env")
+            .env("CLAUDE_CODE_SESSION_ID", "claude-session")
+            .env("CLAUDE_CODE_BRIDGE_SESSION_ID", "session_01abc")
+            .env("T3CODE_HOME", &missing_env_home)
+            .env("T3CODE_THREAD_ID", child_thread_id),
+    );
+    assert!(
+        output.contains(&format!(
+            "# t3 thread {child_thread_id} seen; environment unknown, link not recorded\n"
+        )),
+        "{output}"
+    );
+    assert!(
+        output.contains("export ARC_SESSION_LINK='https://claude.ai/code/session_01abc'\n"),
+        "{output}"
+    );
+
+    // 4. Invalid T3CODE_THREAD_ID values are ignored cleanly as Absent.
+    for invalid in ["bad/thread", "bad thread", "bad<thread", "bad'thread", ""] {
+        let output = stdout(
+            repo.arc(&repo.root)
+                .arg("env")
+                .env("CODEX_THREAD_ID", "codex-session-t3")
+                .env("T3CODE_HOME", &t3_home)
+                .env("T3CODE_THREAD_ID", invalid),
+        );
+        assert!(
+            output.contains("unset ARC_SESSION_LINK\n"),
+            "invalid {invalid:?}: {output}"
+        );
+        assert!(
+            !output.contains("# t3 thread "),
+            "invalid {invalid:?}: {output}"
+        );
+    }
+}
+
+#[test]
 fn session_link_round_trips_in_ledger_and_journal_events_only_when_supplied() {
     let repo = Repo::new();
     let link = "https://claude.ai/code/session_fixture123";
@@ -258,80 +400,91 @@ fn session_link_round_trips_in_ledger_and_journal_events_only_when_supplied() {
 #[test]
 fn session_link_stays_out_of_git_messages_trailers_and_changelog() {
     let repo = Repo::new();
-    let link = "https://claude.ai/code/session_privatefixture";
-    let slug = "private-provenance";
-    stdout(repo.arc(&repo.root).args(["begin", slug]));
-    let worktree = repo.home.join(".worktrees/repo-private-provenance");
-    repo.commit(&worktree, "private.txt", "content\n", "feat: content");
-
-    let rewrite = repo
-        .arc(&worktree)
-        .args([
-            "rewrite",
-            "trailers",
-            "--from",
-            "HEAD",
-            "--append",
-            "Implemented-by: test:fixture-model#high",
-            "--no-sign",
-            "--dry-run",
-        ])
-        .env("ARC_SESSION_LINK", link)
-        .output()
-        .unwrap();
-    assert!(rewrite.status.success(), "{rewrite:?}");
-    assert!(!String::from_utf8_lossy(&rewrite.stdout).contains(link));
-    assert!(!String::from_utf8_lossy(&rewrite.stderr).contains(link));
-
-    repo.arc(&worktree)
-        .args(["changelog", slug, "--category", "added", "--body-file", "-"])
-        .write_stdin("- Added content\n")
-        .env("ARC_SESSION_LINK", link)
-        .assert()
-        .success();
-    repo.arc(&worktree)
-        .args(["snapshot", slug])
-        .env("ARC_SESSION_LINK", link)
-        .assert()
-        .success();
-    repo.arc(&worktree)
-        .args(["review", slug, "--verdict", "approved"])
-        .env("ARC_SESSION_LINK", link)
-        .assert()
-        .success();
-    let dry_run = stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", "--shape", "no-ff", slug, "--dry-run"])
-            .env("ARC_SESSION_LINK", link),
-    );
-    assert!(dry_run.contains("merge message:"), "{dry_run}");
-    assert!(!dry_run.contains(link), "{dry_run}");
-    repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", slug])
-        .env("ARC_SESSION_LINK", link)
-        .assert()
-        .success();
-    assert!(!git_out(&repo.root, &["log", "-1", "--format=%B"]).contains(link));
-
-    let projection = stdout(
-        repo.arc(&repo.root)
-            .args(["changelog", "--json"])
-            .env("ARC_SESSION_LINK", link),
-    );
-    assert!(!projection.contains(link), "{projection}");
     fs::write(
         repo.root.join("CHANGELOG.md"),
         "# Changelog\n\n## [Unreleased]\n",
     )
     .unwrap();
-    repo.arc(&repo.root)
-        .args(["changelog", "--write"])
-        .env("ARC_SESSION_LINK", link)
-        .assert()
-        .success();
-    assert!(!fs::read_to_string(repo.root.join("CHANGELOG.md"))
-        .unwrap()
-        .contains(link));
+    for (slug, file, link) in [
+        (
+            "private-provenance",
+            "private.txt",
+            "https://claude.ai/code/session_privatefixture",
+        ),
+        (
+            "private-provenance-t3",
+            "private-t3.txt",
+            "t3-thread://v2/11111111-2222-4333-8444-555555555555/thread:delegated-task:command%3Amcp%3A1111%3Adelegate-task%3A2222",
+        ),
+    ] {
+        stdout(repo.arc(&repo.root).args(["begin", slug]));
+        let worktree = repo.home.join(format!(".worktrees/repo-{slug}"));
+        repo.commit(&worktree, file, "content\n", "feat: content");
+
+        let rewrite = repo
+            .arc(&worktree)
+            .args([
+                "rewrite",
+                "trailers",
+                "--from",
+                "HEAD",
+                "--append",
+                "Implemented-by: test:fixture-model#high",
+                "--no-sign",
+                "--dry-run",
+            ])
+            .env("ARC_SESSION_LINK", link)
+            .output()
+            .unwrap();
+        assert!(rewrite.status.success(), "{rewrite:?}");
+        assert!(!String::from_utf8_lossy(&rewrite.stdout).contains(link));
+        assert!(!String::from_utf8_lossy(&rewrite.stderr).contains(link));
+
+        repo.arc(&worktree)
+            .args(["changelog", slug, "--category", "added", "--body-file", "-"])
+            .write_stdin("- Added content\n")
+            .env("ARC_SESSION_LINK", link)
+            .assert()
+            .success();
+        repo.arc(&worktree)
+            .args(["snapshot", slug])
+            .env("ARC_SESSION_LINK", link)
+            .assert()
+            .success();
+        repo.arc(&worktree)
+            .args(["review", slug, "--verdict", "approved"])
+            .env("ARC_SESSION_LINK", link)
+            .assert()
+            .success();
+        let dry_run = stdout(
+            repo.arc(&repo.root)
+                .args(["integrate", "--shape", "no-ff", slug, "--dry-run"])
+                .env("ARC_SESSION_LINK", link),
+        );
+        assert!(dry_run.contains("merge message:"), "{dry_run}");
+        assert!(!dry_run.contains(link), "{dry_run}");
+        repo.arc(&repo.root)
+            .args(["integrate", "--shape", "no-ff", slug])
+            .env("ARC_SESSION_LINK", link)
+            .assert()
+            .success();
+        assert!(!git_out(&repo.root, &["log", "-1", "--format=%B"]).contains(link));
+
+        let projection = stdout(
+            repo.arc(&repo.root)
+                .args(["changelog", "--json"])
+                .env("ARC_SESSION_LINK", link),
+        );
+        assert!(!projection.contains(link), "{projection}");
+        repo.arc(&repo.root)
+            .args(["changelog", "--write"])
+            .env("ARC_SESSION_LINK", link)
+            .assert()
+            .success();
+        assert!(!fs::read_to_string(repo.root.join("CHANGELOG.md"))
+            .unwrap()
+            .contains(link));
+    }
 }
 
 #[test]
@@ -1148,6 +1301,7 @@ fn fixture_arc(repo: &Repo, program: &Path) -> Command {
         .env_remove("ARC_WORKTREES_DIR")
         .env_remove("AI_HOME")
         .env_remove("T3CODE_HOME")
+        .env_remove("T3CODE_THREAD_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .env_remove("CLAUDE_SESSION_ID")
         .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -1710,6 +1864,7 @@ fn env_unsets_the_identity_fields_it_cannot_establish() {
             .env_remove("ARC_WORKTREES_DIR")
             .env_remove("AI_HOME")
             .env_remove("T3CODE_HOME")
+            .env_remove("T3CODE_THREAD_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .env_remove("CLAUDE_SESSION_ID")
             .env_remove("CLAUDE_CODE_SESSION_ID")

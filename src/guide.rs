@@ -161,12 +161,26 @@ SAY WHO YOU ARE (before the first write)
   policy before merging.
 
   Claude Code's Remote Control supplies `CLAUDE_CODE_BRIDGE_SESSION_ID` to
-  connected tool shells. For a resolved Claude harness, `arc env` derives
-  `ARC_SESSION_LINK` from that id; otherwise it unsets the link. The link is
-  private event provenance in the ledger and journal. Arc never projects it
-  into Git commits, trailers, changelogs, or forge text. Journal export
-  bundles between the operator's replicas carry event provenance, including
-  a recorded link.
+  connected tool shells. For a resolved session, `arc env` also reads
+  `T3CODE_THREAD_ID` verbatim (never percent-decoded) together with
+  `<t3_home>/userdata/environment-id` (`T3CODE_HOME`, active `ARC_SANDBOX`
+  `/.t3`, or `$HOME/.t3`) using plain file I/O with zero database queries to
+  derive `ARC_SESSION_LINK=t3-thread://v2/<env>/<thread>`. Thread and
+  environment identifiers must be non-empty and free of `/`, whitespace,
+  control characters, `<`, `>`, `'`, and `"`. When `T3CODE_THREAD_ID` is
+  valid but `userdata/environment-id` is missing, unreadable, or invalid,
+  `arc env` reports that the environment is unknown and never emits an
+  env-less `t3-thread://v1/...` link, because env-less links resolve against
+  the wrong machine's store after replica sync. A resolved T3 link takes
+  precedence over Claude's Remote Control link; when both exist on `claude`,
+  `arc env` exports the T3 link and prints the Claude Remote Control URL as
+  a comment. When no T3 link resolves (either absent or unknown environment),
+  a resolved Claude harness exports its Remote Control link when present, and
+  otherwise `arc env` unsets `ARC_SESSION_LINK`. A derived `session_link`
+  stays in ledger and journal custody (including signed operator replicas);
+  Arc never projects it into Git commits, contribution trailers, changelogs,
+  or forge text. `PatchsetAdded.thread` remains declared-only and is never
+  populated from `T3CODE_THREAD_ID` or `ARC_SESSION_LINK`.
 
   `arc env` detects a harness by the session variable it exports; not every
   harness exports one. Antigravity tool shells export the native conversation
