@@ -1148,3 +1148,453 @@ fn catchup_prefers_newer_open_plan_over_older_handoff_and_collapses_scan_bounds(
         "{row}"
     );
 }
+
+#[test]
+fn catchup_folds_unreadable_change_warnings_with_sibling_prefix_and_deduplicates_stderr() {
+    let fixture = Repo::new();
+    let workspace = fixture.home.join("work");
+    let current_root = workspace.join("repo-main");
+    let sibling_root = workspace.join("sibling-broken");
+    for root in [&current_root, &sibling_root] {
+        fs::create_dir_all(root).unwrap();
+        git(root, &["init", "-b", "master"]);
+        git(root, &["config", "user.name", "Tester"]);
+        git(root, &["config", "user.email", "tester@example.test"]);
+        fs::write(root.join("README.md"), "init\n").unwrap();
+        git(root, &["add", "README.md"]);
+        git(root, &["commit", "-m", "init"]);
+    }
+
+    let local_bad =
+        stdout(
+            fixture
+                .arc(&current_root)
+                .args(["begin", "local-bad", "--no-worktree"]),
+        );
+    let local_bad_id = local_bad
+        .lines()
+        .find_map(|line| line.strip_prefix("change: "))
+        .unwrap_or_else(|| panic!("missing change id in begin output:\n{local_bad}"))
+        .to_string();
+    git(&current_root, &["checkout", "master"]);
+    let local_events = current_root
+        .join(".git/arc/changes")
+        .join(&local_bad_id)
+        .join("events");
+    let first_local = fs::read_dir(&local_events)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(first_local, b"corrupt json\n").unwrap();
+
+    let sib_bad = stdout(
+        fixture
+            .arc(&sibling_root)
+            .args(["begin", "sib-bad", "--no-worktree"]),
+    );
+    let sib_bad_id = sib_bad
+        .lines()
+        .find_map(|line| line.strip_prefix("change: "))
+        .unwrap_or_else(|| panic!("missing change id in begin output:\n{sib_bad}"))
+        .to_string();
+    git(&sibling_root, &["checkout", "master"]);
+    let sib_events = sibling_root
+        .join(".git/arc/changes")
+        .join(&sib_bad_id)
+        .join("events");
+    let first_sib = fs::read_dir(&sib_events)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(first_sib, b"corrupt json\n").unwrap();
+
+    // Default text output emits no raw stderr warnings and folds both repos
+    // into one summary line at the end.
+    let default_out = fixture
+        .arc(&current_root)
+        .args(["catchup", "--sessions", "0"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let default_stdout = String::from_utf8_lossy(&default_out.stdout);
+    let default_stderr = String::from_utf8_lossy(&default_out.stderr);
+    assert!(
+        !default_stderr.contains("unreadable change"),
+        "default catchup text must not dump raw warnings to stderr:\n{default_stderr}"
+    );
+    let last_line = default_stdout.lines().last().unwrap_or("");
+    assert_eq!(
+        last_line,
+        "warnings: 2 unreadable change(s) (this repo: 1; sibling sibling-broken: 1); pass --all or run arc doctor",
+        "unexpected folded warning summary:\n{default_stdout}"
+    );
+
+    // `--all` prints every full warning at the end with the sibling slug prefix.
+    let all_out = fixture
+        .arc(&current_root)
+        .args(["catchup", "--sessions", "0", "--all"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let all_stdout = String::from_utf8_lossy(&all_out.stdout);
+    let all_stderr = String::from_utf8_lossy(&all_out.stderr);
+    assert!(
+        !all_stderr.contains("unreadable change"),
+        "catchup --all text must not dump raw warnings to stderr:\n{all_stderr}"
+    );
+    assert!(
+        all_stdout.contains("warnings (2 unreadable change(s)):"),
+        "{all_stdout}"
+    );
+    assert!(
+        all_stdout.contains(&format!("  unreadable change {local_bad_id}:")),
+        "{all_stdout}"
+    );
+    assert!(
+        all_stdout.contains(&format!(
+            "  sibling-broken: unreadable change {sib_bad_id}:"
+        )),
+        "{all_stdout}"
+    );
+
+    // `--json` keeps stdout valid JSON and deduplicates stderr warnings to
+    // once per unreadable change.
+    let json_out = fixture
+        .arc(&current_root)
+        .args(["catchup", "--sessions", "0", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let _: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let json_stderr = String::from_utf8_lossy(&json_out.stderr);
+    assert_eq!(
+        json_stderr
+            .matches(&format!("unreadable change {local_bad_id}:"))
+            .count(),
+        1,
+        "expected local unreadable warning once on stderr:\n{json_stderr}"
+    );
+    assert_eq!(
+        json_stderr
+            .matches(&format!("sibling-broken: unreadable change {sib_bad_id}:"))
+            .count(),
+        1,
+        "expected sibling unreadable warning once on stderr:\n{json_stderr}"
+    );
+}
+
+#[test]
+fn catchup_omits_brand_new_recording_only_invoking_session_in_default_text() {
+    let repo = Repo::new();
+    let claude = repo.home.join(".claude/projects/-fixture");
+    fs::create_dir_all(&claude).unwrap();
+    let pred = "aaaaaaaa-1111-2222-3333-444444444444";
+    let cur = "bbbbbbbb-1111-2222-3333-444444444444";
+    let older_ts = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+    let newer_ts = chrono::Utc::now().to_rfc3339();
+    for (id, ts, model) in [
+        (pred, &older_ts, "claude-opus-5-5#high"),
+        (cur, &newer_ts, "gemini-4-neon#high"),
+    ] {
+        let row = serde_json::json!({
+            "type": "assistant",
+            "sessionId": id,
+            "cwd": repo.root,
+            "timestamp": ts,
+            "message": {"role": "assistant", "model": model, "content": "hi"}
+        });
+        fs::write(claude.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
+    }
+
+    // Default text omits the brand-new recording-only invoking session so the
+    // predecessor takes slot #1.
+    let text = stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", cur)
+            .args(["catchup", "--sessions", "5"]),
+    );
+    assert!(text.contains("recent sessions (1):"), "{text}");
+    assert!(text.contains(pred), "{text}");
+    assert!(!text.contains(cur), "{text}");
+
+    // `--all` shows it marked `[current]`.
+    let all_text = stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", cur)
+            .args(["catchup", "--sessions", "5", "--all"]),
+    );
+    assert!(all_text.contains("recent sessions (2):"), "{all_text}");
+    let cur_line = all_text
+        .lines()
+        .find(|line| line.contains(&cur[..8]))
+        .unwrap_or_else(|| panic!("missing current session under --all:\n{all_text}"));
+    assert!(cur_line.contains("[current]"), "{cur_line}");
+
+    // JSON tags `current: true` on the invoking session and omits it on others.
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", cur)
+            .args(["catchup", "--sessions", "5", "--json"]),
+    );
+    let rows = json["recent_sessions"].as_array().unwrap();
+    let cur_json = rows.iter().find(|r| r["session"] == cur).unwrap();
+    let pred_json = rows.iter().find(|r| r["session"] == pred).unwrap();
+    assert_eq!(cur_json["current"], true, "{cur_json}");
+    assert!(pred_json.get("current").is_none(), "{pred_json}");
+
+    // Once the invoking session performs actual journal activity, default text
+    // includes it.
+    repo.arc(&repo.root)
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", cur)
+        .env("ARC_MODEL", "gemini-4-neon#high")
+        .args(["journal", "todo", "started-work", "--title", "Started work"])
+        .assert()
+        .success();
+    let after_write = stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", cur)
+            .args(["catchup", "--sessions", "5"]),
+    );
+    assert!(
+        after_write.contains("recent sessions (2):"),
+        "{after_write}"
+    );
+    assert!(after_write.contains(cur), "{after_write}");
+}
+
+#[test]
+fn catchup_flags_tail_unfiled_when_activity_postdates_last_journal_write() {
+    let repo = Repo::new();
+    let claude = repo.home.join(".claude/projects/-fixture");
+    fs::create_dir_all(&claude).unwrap();
+    let tail_sess = "cccccccc-1111-2222-3333-444444444444";
+    let clean_sess = "dddddddd-1111-2222-3333-444444444444";
+
+    for (sess, topic) in [(tail_sess, "tail-work"), (clean_sess, "clean-work")] {
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", sess)
+            .env("ARC_MODEL", "claude-opus-5-5#high")
+            .args(["journal", "plan", topic, "--title", "Session work"])
+            .assert()
+            .success();
+    }
+
+    let now = chrono::Utc::now();
+    let tail_ts = (now + chrono::Duration::seconds(180)).to_rfc3339();
+    let clean_ts = (now + chrono::Duration::seconds(10)).to_rfc3339();
+    for (id, ts) in [(tail_sess, &tail_ts), (clean_sess, &clean_ts)] {
+        let row = serde_json::json!({
+            "type": "assistant",
+            "sessionId": id,
+            "cwd": repo.root,
+            "timestamp": ts,
+            "message": {"role": "assistant", "model": "claude-opus-5-5#high", "content": "later"}
+        });
+        fs::write(claude.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
+    }
+
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .args(["catchup", "--sessions", "10", "--json"]),
+    );
+    let rows = json["recent_sessions"].as_array().unwrap();
+    let tail_json = rows.iter().find(|r| r["session"] == tail_sess).unwrap();
+    let clean_json = rows.iter().find(|r| r["session"] == clean_sess).unwrap();
+    assert_eq!(tail_json["unfiled"], false, "{tail_json}");
+    assert!(
+        tail_json["tail_unfiled_since"].as_str().is_some(),
+        "expected tail_unfiled_since on tail_sess: {tail_json}"
+    );
+    assert_eq!(clean_json["unfiled"], false, "{clean_json}");
+    assert!(
+        clean_json.get("tail_unfiled_since").is_none(),
+        "jitter within 60s must not trigger tail_unfiled_since: {clean_json}"
+    );
+
+    let text = stdout(
+        repo.arc(&repo.root)
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .args(["catchup", "--sessions", "10"]),
+    );
+    let tail_line = text
+        .lines()
+        .find(|line| line.contains(&tail_sess[..8]))
+        .unwrap_or_else(|| panic!("missing tail_sess:\n{text}"));
+    let clean_line = text
+        .lines()
+        .find(|line| line.contains(&clean_sess[..8]))
+        .unwrap_or_else(|| panic!("missing clean_sess:\n{text}"));
+    assert!(
+        tail_line.contains("[tail unfiled since "),
+        "expected tail unfiled tag: {tail_line}"
+    );
+    assert!(
+        !clean_line.contains("[tail unfiled since "),
+        "clean session must not show tail unfiled tag: {clean_line}"
+    );
+}
+
+#[test]
+fn catchup_tracks_mixed_model_session_history_and_annotates_artifacts() {
+    let repo = Repo::new();
+    let mix_sess = "eeeeeeee-1111-2222-3333-444444444444";
+    let single_sess = "ffffffff-1111-2222-3333-444444444444";
+
+    let plan_path = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "antigravity")
+            .env("ARC_SESSION", mix_sess)
+            .env("ARC_MODEL", "gemini-4-neon#high")
+            .args(["journal", "plan", "mixed-plan", "--title", "Mixed plan"]),
+    );
+    let plan_file = Path::new(plan_path.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let handoff_path = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "antigravity")
+            .env("ARC_SESSION", mix_sess)
+            .env("ARC_MODEL", "claude-opus-5-5#high")
+            .args([
+                "journal",
+                "handoff",
+                "mixed-handoff",
+                "--title",
+                "Mixed handoff",
+            ]),
+    );
+    let handoff_file = Path::new(handoff_path.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let single_path = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "antigravity")
+            .env("ARC_SESSION", single_sess)
+            .env("ARC_MODEL", "gemini-4-neon#high")
+            .args(["journal", "plan", "single-plan", "--title", "Single plan"]),
+    );
+    let single_file = Path::new(single_path.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "10", "--json"]),
+    );
+    let rows = json["recent_sessions"].as_array().unwrap();
+    let mix_json = rows.iter().find(|r| r["session"] == mix_sess).unwrap();
+    let single_json = rows.iter().find(|r| r["session"] == single_sess).unwrap();
+    assert_eq!(mix_json["model"], "claude-opus-5-5#high", "{mix_json}");
+    assert_eq!(
+        mix_json["models"],
+        serde_json::json!(["gemini-4-neon#high", "claude-opus-5-5#high"]),
+        "{mix_json}"
+    );
+    assert!(
+        single_json.get("models").is_none(),
+        "single-model session must omit models array: {single_json}"
+    );
+
+    let all_text = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "10", "--all"]),
+    );
+    assert!(
+        all_text.contains("antigravity:claude-opus-5-5#high (earlier: gemini-4-neon#high)"),
+        "expected earlier model on mixed session header:\n{all_text}"
+    );
+    assert!(
+        all_text.contains(&format!("    {plan_file} (gemini-4-neon#high)")),
+        "expected earlier-model annotation on plan line:\n{all_text}"
+    );
+    assert!(
+        all_text.contains(&format!("    {handoff_file}\n")),
+        "artifact written by latest model must not repeat model suffix:\n{all_text}"
+    );
+    assert!(
+        all_text.contains(&format!("    {single_file}\n")),
+        "single-model session artifact must remain unannotated:\n{all_text}"
+    );
+}
+
+#[test]
+fn catchup_marks_debt_surfaces_missing_at_head() {
+    let repo = Repo::new();
+    let slug = "surface-gone";
+    let wt = repo.home.join(".worktrees").join(format!("repo-{slug}"));
+    repo.arc(&repo.root)
+        .args(["begin", slug])
+        .assert()
+        .success();
+    repo.commit(&wt, "removed.txt", "temporary\n", "feat: add removed");
+    repo.commit(&wt, "kept.txt", "permanent\n", "feat: add kept");
+    repo.arc(&wt).args(["snapshot"]).assert().success();
+    repo.arc(&repo.root)
+        .args([
+            "debt",
+            slug,
+            "--reason",
+            "deferred review",
+            "--kind",
+            "nothing-read",
+        ])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", slug])
+        .assert()
+        .success();
+
+    // Remove `removed.txt` at HEAD while keeping `kept.txt`.
+    fs::remove_file(repo.root.join("removed.txt")).unwrap();
+    git(&repo.root, &["add", "-A"]);
+    git(&repo.root, &["commit", "-m", "chore: remove obsolete file"]);
+
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    assert!(
+        text.contains("removed.txt (missing at HEAD)"),
+        "expected missing-at-HEAD annotation:\n{text}"
+    );
+    assert!(
+        text.contains("kept.txt") && !text.contains("kept.txt (missing at HEAD)"),
+        "existing surface must not be marked missing:\n{text}"
+    );
+
+    let json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--sessions", "0", "--json"]),
+    );
+    let surfaces = json["debt_summary"]["surfaces"].as_array().unwrap();
+    assert!(surfaces.iter().any(|s| s == "removed.txt"), "{json}");
+    assert!(surfaces.iter().any(|s| s == "kept.txt"), "{json}");
+    assert_eq!(
+        json["debt_summary"]["missing_surfaces"],
+        serde_json::json!(["removed.txt"]),
+        "{json}"
+    );
+}

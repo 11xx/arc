@@ -2033,7 +2033,8 @@ pub enum JournalCmd {
     /// each open question with the positions argued under every option, so a
     /// branch nobody explored is visible before the question is answered.
     /// Resolve a discussion with `journal consume --outcome done --decision
-    /// <file>`
+    /// <file>`.
+    /// To open a new discussion, use `arc journal note <topic> --kind discussion`.
     /// Records no events; ledger reads do not require a parseable append policy.
     /// Recorded models that are missing, placeholders or session ids print as
     /// model not recorded, qualified by the harness when it is established.
@@ -5319,7 +5320,10 @@ fn rebind(ctx: &Ctx, from: &str) -> Result<i32> {
     }
     let recorded = recorded_anchor(&source)?;
     if let Some(recorded) = recorded.as_deref() {
-        if Path::new(recorded).is_dir() && Path::new(recorded) != Path::new(&anchor) {
+        if Path::new(recorded).is_dir()
+            && Path::new(recorded) != Path::new(&anchor)
+            && !same_canonical_dir(Path::new(recorded), Path::new(&anchor))
+        {
             bail!(
                 "{} belongs to {recorded}, which still exists. Adopting it would take a live \
                  project's history",
@@ -5439,6 +5443,16 @@ fn rebind(ctx: &Ctx, from: &str) -> Result<i32> {
     Ok(0)
 }
 
+/// Whether two paths resolve to the same canonical directory, such as a
+/// compatibility symlink left at a repository's old location pointing at its
+/// new canonical path.
+fn same_canonical_dir(a: &Path, b: &Path) -> bool {
+    std::fs::canonicalize(a)
+        .ok()
+        .zip(std::fs::canonicalize(b).ok())
+        .is_some_and(|(ca, cb)| ca == cb)
+}
+
 /// Journals beside this one that were written for a project of this name,
 /// when this one is empty.
 ///
@@ -5479,13 +5493,15 @@ fn split_journal_candidates(dir: &Path, anchor: Option<&Path>) -> Result<Vec<Pat
         let Some(recorded) = recorded_anchor(&candidate)? else {
             continue;
         };
-        // A journal whose project still exists belongs to that project,
-        // however its name reads. Only an orphan can be one this project left
-        // behind.
-        if Path::new(&recorded).is_dir() {
+        // A journal whose project still exists at a different canonical
+        // directory belongs to that project, however its name reads. Only an
+        // orphan or a compatibility symlink pointing at this project's anchor
+        // can be one this project left behind.
+        let points_here = anchor.is_some_and(|a| same_canonical_dir(Path::new(&recorded), a));
+        if Path::new(&recorded).is_dir() && !points_here {
             continue;
         }
-        if Path::new(&recorded).file_name() == Some(basename)
+        if (points_here || Path::new(&recorded).file_name() == Some(basename))
             && std::fs::read_dir(&candidate)?.next().is_some()
         {
             found.push(candidate);
@@ -8147,14 +8163,35 @@ pub(crate) fn feedback_file(ctx: &Ctx, write: &FeedbackWrite<'_>) -> Result<Feed
     })
 }
 
-/// Whether an authored body opens on a Markdown heading.
+/// Whether a line is a leading supersession header (`> supersedes <file>: ...`).
+fn is_supersedes_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed
+        .get(.."> supersedes ".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("> supersedes "))
+}
+
+/// The first non-blank line of `body`, skipping any leading `> supersedes `
+/// lines so an authored heading immediately after a supersession header is
+/// recognized as the artifact's title.
+fn first_non_blank_after_supersedes(body: &str) -> Option<&str> {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_supersedes_line(trimmed) {
+            continue;
+        }
+        return Some(trimmed);
+    }
+    None
+}
+
+/// Whether an authored body opens on a Markdown heading (optionally preceded
+/// by `> supersedes ` lines).
 ///
 /// Queue rows read an artifact's description from its first heading, so a body
 /// that opens on prose is what leaves a row naming nothing.
 fn opens_with_heading(body: &str) -> bool {
-    body.lines()
-        .find(|line| !line.trim().is_empty())
-        .is_some_and(|line| line.trim_start().starts_with('#'))
+    first_non_blank_after_supersedes(body).is_some_and(|line| line.starts_with('#'))
 }
 
 /// Parse only the metadata immediately following the first Markdown title.
@@ -8491,10 +8528,9 @@ fn heading_from_topic(topic: &str) -> String {
 }
 
 /// The opening H1 heading line (`# ...`) if the first non-blank line of `body`
-/// starts with `# `.
+/// (after any leading `> supersedes ` lines) starts with `# `.
 fn opening_h1(body: &str) -> Option<&str> {
-    let line = body.lines().find(|line| !line.trim().is_empty())?;
-    let trimmed = line.trim();
+    let trimmed = first_non_blank_after_supersedes(body)?;
     trimmed.starts_with("# ").then_some(trimmed)
 }
 
@@ -8537,32 +8573,51 @@ fn headed(topic: &str, title: Option<&str>, prelude: Option<&str>, body: &str) -
     })
 }
 
-/// A body filled into its scaffold template. The heading the author's body
-/// opens with stays the artifact's first line, above the template, so a
-/// template that opens on prose never hides it from [`headed`].
+/// A body filled into its scaffold template. Any leading heading and any
+/// leading `> supersedes <file>: ...` lines stay above the template so a
+/// template that opens on prose never buries them under `## The question` or
+/// hides an authored heading from [`headed`].
 fn scaffolded(template: &str, content: &str) -> String {
-    let mut opening = content;
-    while let Some((line, rest)) = opening.split_once('\n') {
-        if !line.trim().is_empty() {
+    if template.is_empty() {
+        return crate::commands::scaffold::filled(template, content);
+    }
+    let mut rest = content;
+    let mut hoisted: Vec<&str> = Vec::new();
+    let mut saw_heading = false;
+    loop {
+        let trimmed_start = rest.trim_start_matches(['\n', '\r']);
+        let (line, after) = match trimmed_start.split_once('\n') {
+            Some((line, after)) => (line.trim_end_matches('\r'), after),
+            None => (trimmed_start.trim_end_matches('\r'), ""),
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if after.is_empty() {
+                break;
+            }
+            rest = after;
+            continue;
+        }
+        if !saw_heading && trimmed.starts_with('#') {
+            saw_heading = true;
+            hoisted.push(trimmed);
+            rest = after;
+        } else if is_supersedes_line(trimmed) {
+            hoisted.push(trimmed);
+            rest = after;
+        } else {
             break;
         }
-        opening = rest;
     }
-    let heading_line = opening
-        .lines()
-        .next()
-        .filter(|_| opens_with_heading(opening));
-    match heading_line {
-        Some(line) if !template.is_empty() => {
-            let rest = opening[line.len()..].trim_start_matches(['\n', '\r']);
-            format!(
-                "{}\n\n{}",
-                line.trim(),
-                crate::commands::scaffold::filled(template, rest)
-            )
-        }
-        _ => crate::commands::scaffold::filled(template, content),
+    if hoisted.is_empty() {
+        return crate::commands::scaffold::filled(template, content);
     }
+    let body_rest = rest.trim_start_matches(['\n', '\r']);
+    format!(
+        "{}\n\n{}",
+        hoisted.join("\n\n"),
+        crate::commands::scaffold::filled(template, body_rest)
+    )
 }
 
 fn privacy_scanner_for_journal(ctx: &Ctx, hot: &Path) -> private_text::Scanner {
@@ -8764,6 +8819,24 @@ fn note(
         Err(error) => return Err(error),
     }
     append_event(ctx, &dir, &event)?;
+    if kind == JournalKind::Conclusion {
+        if let (Ok(events), Ok(names)) = (read_events(&dir), sorted_artifact_names(&dir)) {
+            let consumed = consumed_files(&events);
+            for plan_file in names {
+                let Some((_, plan_topic, plan_kind)) = parse_artifact_name(&plan_file) else {
+                    continue;
+                };
+                if plan_kind == JournalKind::Plan.as_str()
+                    && plan_topic == topic
+                    && !consumed.contains(plan_file.as_str())
+                {
+                    eprintln!(
+                        "advice: open plan {plan_file} shares topic {topic}; close it with `arc journal consume {plan_file} --outcome done --decision {filename}`"
+                    );
+                }
+            }
+        }
+    }
     for att in &loaded_attachments {
         eprintln!(
             "attached: {} ({}, {} bytes)",
@@ -9594,6 +9667,7 @@ pub(crate) fn recent_sessions_from(
         let target = rows
             .entry((row.harness.clone(), row.session.clone()))
             .or_insert_with(|| RecentSession::new(&row.harness, &row.session));
+        target.merge_models_from(&row);
         target.observe(row.last_activity, row.model.as_deref());
     }
     let store = ctx.store()?;
@@ -9619,6 +9693,7 @@ pub(crate) fn recent_sessions_from(
         let row = rows
             .entry((harness.to_string(), session.to_string()))
             .or_insert_with(|| RecentSession::new(harness, session));
+        row.has_recorded_activity = true;
         row.observe(Some(writer.created_at), writer.model.as_deref());
     }
     let (dir, events) =
@@ -9673,6 +9748,7 @@ pub(crate) fn recent_sessions_from(
         !consumed.contains(file) && dir.as_deref().is_some_and(|d| d.join(file).is_file())
     };
     let mut filed = HashSet::new();
+    let mut file_creation_model: HashMap<&str, &str> = HashMap::new();
     for (event_index, (event, created)) in events.iter().zip(&creations).enumerate() {
         let (Some(harness), Some(session)) = (event.harness(), event.session()) else {
             continue;
@@ -9680,15 +9756,26 @@ pub(crate) fn recent_sessions_from(
         let row = rows
             .entry((harness.to_string(), session.to_string()))
             .or_insert_with(|| RecentSession::new(harness, session));
+        row.has_recorded_activity = true;
         let event_ts = event.timestamp();
         let event_pos = Some((event_ts, event_index));
         row.observe(event_ts, event.model.as_deref());
         if *created {
+            row.observe_journal_write(event_ts);
             if let Some((file, (_, _, kind))) = event
                 .file
                 .as_deref()
                 .and_then(|file| parse_artifact_name(file).map(|parsed| (file, parsed)))
             {
+                if let Some(model) = event
+                    .model
+                    .as_deref()
+                    .filter(|model| crate::coordinate::model_recorded(Some(model), Some(session)))
+                {
+                    file_creation_model.insert(file, model);
+                    row.artifact_models
+                        .insert(file.to_string(), model.to_string());
+                }
                 if filed.insert(file.to_string()) {
                     row.journal_items += 1;
                 }
@@ -9714,6 +9801,7 @@ pub(crate) fn recent_sessions_from(
                 | "workbench-unarchived"
         ) && workbench::well_formed(event)
         {
+            row.observe_journal_write(event_ts);
             row.workbench_acts += 1;
             if let Some(wb) = event.workbench.as_deref() {
                 if !row.workbenches.iter().any(|name| name == wb) {
@@ -9737,7 +9825,8 @@ pub(crate) fn recent_sessions_from(
         {
             continue;
         }
-        let event_pos = Some((event.timestamp(), event_index));
+        let event_ts = event.timestamp();
+        let event_pos = Some((event_ts, event_index));
         let mut named = Vec::new();
         if let (true, Some(harness), Some(session)) = (*created, event.harness(), event.session()) {
             named.push((harness, session));
@@ -9752,6 +9841,18 @@ pub(crate) fn recent_sessions_from(
             let row = rows
                 .entry((harness.to_string(), session.to_string()))
                 .or_insert_with(|| RecentSession::new(harness, session));
+            row.has_recorded_activity = true;
+            row.observe_journal_write(event_ts);
+            if let Some(model) = file_creation_model.get(file).copied().or_else(|| {
+                (*created)
+                    .then_some(event.model.as_deref())
+                    .flatten()
+                    .filter(|model| crate::coordinate::model_recorded(Some(model), Some(session)))
+            }) {
+                row.artifact_models
+                    .entry(file.to_string())
+                    .or_insert_with(|| model.to_string());
+            }
             let names = if kind == "handoff" {
                 &mut row.handoffs
             } else {
@@ -9765,9 +9866,12 @@ pub(crate) fn recent_sessions_from(
             }
         }
     }
+    let (invoking_harness, invoking_session) = identity(ctx);
     let mut rows: Vec<_> = rows.into_values().collect();
     let now = Utc::now();
     for row in &mut rows {
+        row.current = invoking_harness.as_deref() == Some(row.harness.as_str())
+            && invoking_session.as_deref() == Some(row.session.as_str());
         row.latest_handoff_is_open = row.handoffs.last().is_some_and(|file| is_hot_open(file));
         row.unfiled = row
             .last_activity
@@ -9776,6 +9880,20 @@ pub(crate) fn recent_sessions_from(
             && row.workbench_acts == 0
             && row.handoffs.is_empty()
             && row.conclusions.is_empty();
+        row.tail_unfiled_since = if !row.unfiled {
+            match (row.last_activity, row.last_journal_write) {
+                (Some(activity), Some(last_write))
+                    if activity >= now - chrono::Duration::days(7)
+                        && activity.signed_duration_since(last_write)
+                            >= chrono::Duration::seconds(60) =>
+                {
+                    Some(last_write)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
     }
     rows.sort_by(|left, right| {
         right
@@ -18263,6 +18381,10 @@ pub(crate) struct ArtifactEntry {
     /// promoted and on one with work still open, which stay ordinary rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) promotion_state: Option<PromotionState>,
+    /// Newest same-topic `conclusion` artifact written at or after this open
+    /// `plan`, when one exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) concluded_by: Option<String>,
     /// Cross-session dedup key recorded on a feedback artifact, when declared.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) feedback_key: Option<String>,
@@ -18796,6 +18918,7 @@ fn live_memories_from(dir: &Path, journal: &[JournalEvent]) -> Result<Vec<Artifa
                 questions: Vec::new(),
                 promotions: None,
                 promotion_state: None,
+                concluded_by: None,
                 feedback_key: None,
                 route: None,
                 parked: None,
@@ -20077,9 +20200,9 @@ fn promotion_state_of(
     .then_some(PromotionState::Closed)
 }
 
-/// Whether `filename` names a plan that at least one change promoted and
-/// every one of them has closed. The closure advice reads this; it consumes
-/// nothing and writes nothing.
+/// Whether `filename` names a still-open plan that at least one change
+/// promoted and every one of them has closed. The closure advice reads this;
+/// it consumes nothing and writes nothing.
 pub(crate) fn last_promotion_closed(store: &Store, filename: &str) -> Result<bool> {
     // Another project's journal counts promotions this ledger cannot see, and
     // only that project may consume the plan.
@@ -20091,6 +20214,31 @@ pub(crate) fn last_promotion_closed(store: &Store, filename: &str) -> Result<boo
     }
     if store.rewrites().is_err() {
         return Ok(false);
+    }
+    let journal_dir = store
+        .review_context_git_dir()
+        .and_then(|git_dir| {
+            let candidate = git_dir
+                .file_name()
+                .filter(|name| *name == ".git")
+                .and_then(|_| git_dir.parent())
+                .unwrap_or(git_dir);
+            resolve_dir(candidate).ok()
+        })
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|cwd| resolve_dir(&cwd).ok())
+        });
+    if let Some(dir) = journal_dir.filter(|dir| dir.is_dir()) {
+        if !dir.join(filename).is_file() {
+            return Ok(false);
+        }
+        if let Ok(events) = read_events(&dir) {
+            if is_consumed(&events, filename) {
+                return Ok(false);
+            }
+        }
     }
     let changes = all_changes_in(store)?;
     let promotions = inventory_promotions(&changes, filename);
@@ -20317,6 +20465,31 @@ struct InventoryProjectionEnv<'a> {
     ledger_summary: Option<&'a projection_cache::CachedLedgerSummary>,
     questions_by_file: &'a HashMap<&'a str, Vec<WorkspaceQuestion>>,
     all_questions_by_file: &'a HashMap<&'a str, Vec<&'a OpenQuestion>>,
+    conclusions_by_topic: &'a HashMap<String, Vec<(String, String)>>,
+}
+
+fn concluded_by_for_plan(
+    file_kind: &str,
+    topic: &str,
+    plan_ts: &str,
+    archived: bool,
+    consumed: bool,
+    conclusions_by_topic: &HashMap<String, Vec<(String, String)>>,
+) -> Option<String> {
+    if file_kind != JournalKind::Plan.as_str() || archived || consumed {
+        return None;
+    }
+    let candidates = conclusions_by_topic.get(topic)?;
+    let plan_parsed = parse_artifact_timestamp(plan_ts);
+    candidates
+        .iter()
+        .find(
+            |(c_ts, _)| match (parse_artifact_timestamp(c_ts), plan_parsed) {
+                (Some(c), Some(p)) => c >= p,
+                _ => c_ts.as_str() >= plan_ts,
+            },
+        )
+        .map(|(_, file)| file.clone())
 }
 
 fn project_one_inventory_item(
@@ -20385,6 +20558,14 @@ fn project_one_inventory_item(
         .map(|summary| summary.citations_for(name))
         .unwrap_or_default();
     let promotion_state = promotion_state_of(&file_kind, promotions.as_deref());
+    let concluded_by = concluded_by_for_plan(
+        &file_kind,
+        &topic,
+        &ts,
+        env.archived,
+        consumed,
+        env.conclusions_by_topic,
+    );
     let question_history = env
         .all_questions_by_file
         .get(name)
@@ -20464,6 +20645,7 @@ fn project_one_inventory_item(
         questions,
         promotions,
         promotion_state,
+        concluded_by,
         feedback_key: artifact_feedback_key(related, name),
         route: artifact_feedback_route(related, name),
         parked,
@@ -20736,6 +20918,47 @@ fn project_inventory_bounded_with_states(
         None
     };
 
+    let mut conclusions_by_topic: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut seen_conclusions: HashSet<String> = HashSet::new();
+    let cold_dir = archive_dir(&hot);
+    let conclusion_candidates: Vec<String> = match &all_hot_sorted {
+        Some(hot_names) => hot_names.clone(),
+        None => sorted_artifact_names(&hot).unwrap_or_default(),
+    };
+    for cand in conclusion_candidates {
+        if let Some((c_ts, c_topic, c_kind)) = parse_artifact_name(&cand) {
+            if c_kind == JournalKind::Conclusion.as_str() && seen_conclusions.insert(cand.clone()) {
+                conclusions_by_topic
+                    .entry(c_topic)
+                    .or_default()
+                    .push((c_ts, cand));
+            }
+        }
+    }
+    for event in &events {
+        let Some(f) = event.file.as_deref() else {
+            continue;
+        };
+        if seen_conclusions.contains(f) {
+            continue;
+        }
+        let Some((c_ts, c_topic, c_kind)) = parse_artifact_name(f) else {
+            continue;
+        };
+        if c_kind == JournalKind::Conclusion.as_str()
+            && (hot.join(f).is_file() || cold_dir.join(f).is_file())
+            && seen_conclusions.insert(f.to_string())
+        {
+            conclusions_by_topic
+                .entry(c_topic)
+                .or_default()
+                .push((c_ts, f.to_string()));
+        }
+    }
+    for list in conclusions_by_topic.values_mut() {
+        list.sort_by(|a, b| b.1.cmp(&a.1));
+    }
+
     let names = if let Some(file) = file {
         if !selected_dir.join(file).is_file() {
             bail!("no such artifact {file} in {}", selected_dir.display());
@@ -20779,6 +21002,7 @@ fn project_inventory_bounded_with_states(
         ledger_summary: ledger_summary.as_ref(),
         questions_by_file: &questions_by_file,
         all_questions_by_file: &all_questions_by_file,
+        conclusions_by_topic: &conclusions_by_topic,
     };
 
     let mut items = Vec::with_capacity(names.len());
@@ -21241,6 +21465,25 @@ pub(crate) fn render_open_entry(f: &ArtifactEntry) {
     render_open_entry_at(f, "");
 }
 
+fn render_plan_closure_hint(f: &ArtifactEntry) -> String {
+    if f.kind.as_deref() != Some(JournalKind::Plan.as_str()) {
+        return String::new();
+    }
+    if let Some(conclusion) = f.concluded_by.as_deref() {
+        format!(
+            " [concluded: {conclusion}; arc journal consume {} --outcome done --decision {conclusion}]",
+            f.file
+        )
+    } else if f.promotion_state == Some(PromotionState::Closed) {
+        format!(
+            " [all linked changes closed; arc journal conclusion {} / consume]",
+            f.topic
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// A `journal open` line whose artifact `prefix` addresses: empty in the
 /// project's own journal, `<project>::` or `<journal-dir>::` in a view across
 /// projects, so a queue reads the same whichever command printed it.
@@ -21249,7 +21492,7 @@ pub(crate) fn render_open_entry_at(f: &ArtifactEntry, prefix: &str) {
         format!(" ({} old)", format_age(seconds))
     });
     println!(
-        "  {prefix}{}{}  {}{}{}{}{}{}{}",
+        "  {prefix}{}{}  {}{}{}{}{}{}{}{}",
         f.file,
         age,
         f.heading.as_deref().unwrap_or(""),
@@ -21258,7 +21501,8 @@ pub(crate) fn render_open_entry_at(f: &ArtifactEntry, prefix: &str) {
         render_artifact_lane(f.lane.as_ref()),
         render_artifact_claims(&f.claims, f.facts.observed_at.unwrap_or_else(Utc::now)),
         render_verification(f.verification.as_ref()),
-        render_amendments(f.amendments)
+        render_amendments(f.amendments),
+        render_plan_closure_hint(f)
     );
     if let Some(tier) = f.facts.tier {
         println!(
@@ -29123,11 +29367,14 @@ impl Orientation {
             counts.push_str(&format!(", {pending} pending transition"));
         }
         println!("  {counts}");
-        let preview = self.queue.primary_preview(cap);
-        for (file, kind, heading) in &preview {
-            println!("  {file}  {kind}  {heading}");
+        let shown = self.queue.open.len().min(cap);
+        for entry in self.queue.open.iter().take(shown) {
+            let kind = entry.kind.as_deref().unwrap_or("");
+            let heading = entry.heading.as_deref().unwrap_or(entry.topic.as_str());
+            let hint = render_plan_closure_hint(entry);
+            println!("  {}  {kind}  {heading}{hint}", entry.file);
         }
-        let omitted = open.saturating_sub(preview.len());
+        let omitted = open.saturating_sub(shown);
         if omitted > 0 {
             println!("  (+{omitted} more open)");
         }

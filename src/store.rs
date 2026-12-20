@@ -892,6 +892,10 @@ mod shared {
         /// Changes forgotten since `states` was read: the next read of the
         /// readable states reduces these again and keeps the rest.
         pub stale: std::collections::BTreeSet<String>,
+        /// Whether per-change unreadable warnings for the currently held
+        /// states have already been emitted or claimed by a caller in this
+        /// process. Reset on invalidation so fresh failures report once.
+        pub warnings_reported: bool,
     }
 
     static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -949,6 +953,7 @@ mod shared {
                 memo.change_states.remove(change_id);
                 memo.change_writers.remove(change_id);
                 memo.orientation_states = None;
+                memo.warnings_reported = false;
                 if memo.states.is_some() {
                     memo.stale.insert(change_id.to_string());
                 }
@@ -3647,6 +3652,31 @@ impl Store {
         Ok(self.readable_states_shared()?.as_ref().clone())
     }
 
+    /// Print per-change unreadable warnings at most once per store until
+    /// invalidated when read sharing is active.
+    fn report_warnings_once(&self, warnings: &[String]) {
+        if warnings.is_empty() {
+            return;
+        }
+        let should_print = if self.shares_reads() {
+            shared::with(&self.root, |memo| {
+                if memo.warnings_reported {
+                    false
+                } else {
+                    memo.warnings_reported = true;
+                    true
+                }
+            })
+        } else {
+            true
+        };
+        if should_print {
+            for warning in warnings {
+                eprintln!("{warning}");
+            }
+        }
+    }
+
     /// `readable_states`, shared with every other reader in the process
     /// rather than copied.
     pub fn readable_states_shared(
@@ -3663,9 +3693,7 @@ impl Store {
                 Ok((Arc::new(states), Arc::new(warnings)))
             },
         )?;
-        for warning in warnings.iter() {
-            eprintln!("{warning}");
-        }
+        self.report_warnings_once(&warnings);
         Ok(states)
     }
 
@@ -3677,6 +3705,7 @@ impl Store {
                 return None;
             }
             let stale = std::mem::take(&mut memo.stale);
+            memo.warnings_reported = false;
             Some((memo.states.take()?, stale))
         });
         let Some(((mut states, mut warnings), stale)) = taken else {
@@ -3705,33 +3734,34 @@ impl Store {
         Ok(())
     }
 
-    /// Orientation-ready change states: full `ChangeState` for every open or
-    /// uncacheable change, and compact validated summaries from
-    /// `.git/arc/cache/closed-summary-v1.json` for closed changes. Kept
-    /// separate from full `states` in the process memo so full-history readers
-    /// never observe summary-trimmed closed states.
-    pub(crate) fn readable_orientation_states_shared(
-        &self,
-    ) -> Result<Arc<BTreeMap<String, crate::state::ChangeState>>> {
+    /// Load orientation-ready change states along with any per-change
+    /// unreadable warnings. When `claim_warnings` is true, marks the store's
+    /// warnings as reported in the shared memo so later callers in the same
+    /// process do not print them to stderr before the caller renders them.
+    fn load_orientation_states_shared(&self, claim_warnings: bool) -> Result<ReadableStates> {
         if self.shares_reads() {
-            if let Some((states, warnings)) =
-                shared::with(&self.root, |memo| memo.orientation_states.clone())
-            {
-                crate::perf::cache("states", true);
-                for warning in warnings.iter() {
-                    eprintln!("{warning}");
+            if let Some((states, warnings)) = shared::with(&self.root, |memo| {
+                let hit = memo.orientation_states.clone();
+                if hit.is_some() && claim_warnings {
+                    memo.warnings_reported = true;
                 }
-                return Ok(states);
+                hit
+            }) {
+                crate::perf::cache("states", true);
+                return Ok((states, warnings));
             }
             // If full states are already loaded cleanly in this process, reuse
             // them directly without reading the summary index.
             self.refresh_stale_states()?;
-            if let Some((states, warnings)) = shared::with(&self.root, |memo| memo.states.clone()) {
-                crate::perf::cache("states", true);
-                for warning in warnings.iter() {
-                    eprintln!("{warning}");
+            if let Some((states, warnings)) = shared::with(&self.root, |memo| {
+                let hit = memo.states.clone();
+                if hit.is_some() && claim_warnings {
+                    memo.warnings_reported = true;
                 }
-                return Ok(states);
+                hit
+            }) {
+                crate::perf::cache("states", true);
+                return Ok((states, warnings));
             }
         }
         let (states, warnings) = self.read_orientation_states()?;
@@ -3742,12 +3772,34 @@ impl Store {
             shared::with(&self.root, |memo| {
                 memo.orientation_states =
                     Some((Arc::clone(&shared_states), Arc::clone(&shared_warnings)));
+                if claim_warnings {
+                    memo.warnings_reported = true;
+                }
             });
         }
-        for warning in shared_warnings.iter() {
-            eprintln!("{warning}");
-        }
-        Ok(shared_states)
+        Ok((shared_states, shared_warnings))
+    }
+
+    /// Orientation-ready change states along with per-change unreadable
+    /// warnings, suppressing direct stderr emission so aggregate views can
+    /// fold or prefix warnings themselves.
+    pub(crate) fn readable_orientation_states_with_warnings_shared(
+        &self,
+    ) -> Result<ReadableStates> {
+        self.load_orientation_states_shared(true)
+    }
+
+    /// Orientation-ready change states: full `ChangeState` for every open or
+    /// uncacheable change, and compact validated summaries from
+    /// `.git/arc/cache/closed-summary-v1.json` for closed changes. Kept
+    /// separate from full `states` in the process memo so full-history readers
+    /// never observe summary-trimmed closed states.
+    pub(crate) fn readable_orientation_states_shared(
+        &self,
+    ) -> Result<Arc<BTreeMap<String, crate::state::ChangeState>>> {
+        let (states, warnings) = self.load_orientation_states_shared(false)?;
+        self.report_warnings_once(&warnings);
+        Ok(states)
     }
 
     /// Whether the process holds clean shared orientation or full states.
@@ -6372,12 +6424,14 @@ mod closed_cache {
         Some(hex::encode(hasher.finalize()))
     }
 
-    /// Collapse one change's event writers to at most 2 records per unique
-    /// `(harness, session)` while preserving exact `RecentSession::observe`
-    /// semantics across arbitrary replay orders.
+    /// Collapse one change's event writers per unique `(harness, session)`
+    /// while preserving exact `RecentSession::observe` semantics (newest
+    /// timestamp, latest known model, and every distinct recorded model)
+    /// across arbitrary replay orders.
     pub(super) fn compact_writers(writers: &[SessionWriter]) -> Vec<CachedSessionWriter> {
         struct SessionTrack {
             last_model: Option<(chrono::DateTime<chrono::Utc>, String)>,
+            distinct_models: BTreeMap<String, chrono::DateTime<chrono::Utc>>,
             max_ts: chrono::DateTime<chrono::Utc>,
             model_at_max: Option<String>,
         }
@@ -6387,9 +6441,23 @@ mod closed_cache {
                 .entry((w.harness.as_str(), w.session.as_str()))
                 .or_insert_with(|| SessionTrack {
                     last_model: None,
+                    distinct_models: BTreeMap::new(),
                     max_ts: w.created_at,
                     model_at_max: None,
                 });
+            if let Some(model) = &w.model {
+                if crate::coordinate::model_recorded(Some(model.as_str()), Some(&w.session)) {
+                    entry
+                        .distinct_models
+                        .entry(model.clone())
+                        .and_modify(|ts| {
+                            if w.created_at < *ts {
+                                *ts = w.created_at;
+                            }
+                        })
+                        .or_insert(w.created_at);
+                }
+            }
             if w.created_at >= entry.max_ts {
                 entry.max_ts = w.created_at;
                 if let Some(model) = &w.model {
@@ -6404,10 +6472,33 @@ mod closed_cache {
                 } else {
                     entry.model_at_max = None;
                 }
+            } else if let Some(model) = &w.model {
+                if entry
+                    .last_model
+                    .as_ref()
+                    .is_none_or(|(ts, _)| w.created_at >= *ts)
+                {
+                    entry.last_model = Some((w.created_at, model.clone()));
+                }
             }
         }
         let mut out = Vec::with_capacity(per_session.len());
         for ((harness, session), track) in per_session {
+            let latest_emitted_model = track
+                .model_at_max
+                .as_deref()
+                .or_else(|| track.last_model.as_ref().map(|(_, m)| m.as_str()));
+            for (model, first_ts) in &track.distinct_models {
+                if Some(model.as_str()) == latest_emitted_model {
+                    continue;
+                }
+                out.push(CachedSessionWriter {
+                    harness: harness.to_string(),
+                    session: session.to_string(),
+                    created_at: *first_ts,
+                    model: Some(model.clone()),
+                });
+            }
             if let Some(model) = track.model_at_max {
                 out.push(CachedSessionWriter {
                     harness: harness.to_string(),
@@ -8573,7 +8664,8 @@ mod tests {
         assert!(skipped.is_empty());
         assert_eq!(ro[change_id].holds.len(), 1);
 
-        // compact_writers preserves newest timestamp and latest known model.
+        // compact_writers preserves newest timestamp, latest known model, and
+        // distinct earlier recorded models.
         let t1 = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:01Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
@@ -8604,7 +8696,10 @@ mod tests {
             },
         ];
         let compacted = closed_cache::compact_writers(&writers);
-        assert_eq!(compacted.len(), 2);
+        assert_eq!(compacted.len(), 3);
+        assert!(compacted
+            .iter()
+            .any(|w| w.created_at == t1 && w.model.as_deref() == Some("claude-opus-4-6#high")));
         assert!(compacted
             .iter()
             .any(|w| w.created_at == t2 && w.model.as_deref() == Some("claude-sonnet-4-6#medium")));

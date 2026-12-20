@@ -38,7 +38,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 const CACHE_FILENAME: &str = "journal-projection-v1.json";
 const MAX_ENTRIES: usize = 4;
 const RACY_WRITE_WINDOW_SECS: i64 = 2;
@@ -628,6 +628,8 @@ pub(super) struct CachedInventoryItem {
     pub(super) route: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) parked: Option<CachedParkInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) concluded_by: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) checkpoint_tips: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -671,6 +673,7 @@ impl CachedInventoryItem {
             feedback_key: entry.feedback_key.clone(),
             route: entry.route.clone(),
             parked: entry.parked.as_ref().map(CachedParkInfo::from_info),
+            concluded_by: entry.concluded_by.clone(),
             checkpoint_tips: entry.facts.checkpoint_tips.clone(),
             blockers: entry.facts.blockers.clone(),
             question_history: entry.facts.question_history.clone(),
@@ -764,6 +767,7 @@ impl CachedInventoryItem {
             questions: self.questions.clone(),
             promotions,
             promotion_state,
+            concluded_by: self.concluded_by.clone(),
             feedback_key: self.feedback_key.clone(),
             route: self.route.clone(),
             parked: self.parked.clone().map(CachedParkInfo::into_info),
@@ -837,6 +841,7 @@ impl CachedMemoryEntry {
             questions: Vec::new(),
             promotions: None,
             promotion_state: None,
+            concluded_by: None,
             feedback_key: None,
             route: None,
             parked: None,

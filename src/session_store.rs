@@ -533,7 +533,23 @@ pub(crate) struct RecentSession {
     pub(crate) session: String,
     pub(crate) harness: String,
     pub(crate) model: Option<String>,
+    /// All distinct valid recorded models observed for this session in
+    /// chronological order; omitted in JSON unless more than one model was
+    /// observed.
+    pub(crate) models: Vec<String>,
+    /// Earliest observed timestamp and insertion sequence per distinct model,
+    /// used to keep `models` chronologically ordered regardless of replay order.
+    model_first_seen: BTreeMap<String, (Option<chrono::DateTime<chrono::Utc>>, usize)>,
+    /// Recorded authoring model per displayed artifact filename.
+    pub(crate) artifact_models: BTreeMap<String, String>,
     pub(crate) last_activity: Option<chrono::DateTime<chrono::Utc>>,
+    /// Newest timestamp of a journal artifact creation, workbench act, or
+    /// handoff/conclusion creation or attachment by this session.
+    pub(crate) last_journal_write: Option<chrono::DateTime<chrono::Utc>>,
+    /// Set when the session has prior journal writes (`!unfiled`), recent
+    /// activity within 7 days, and activity at least 60 seconds after
+    /// `last_journal_write`.
+    pub(crate) tail_unfiled_since: Option<chrono::DateTime<chrono::Utc>>,
     pub(crate) journal_items: usize,
     pub(crate) handoffs: Vec<String>,
     pub(crate) conclusions: Vec<String>,
@@ -557,6 +573,11 @@ pub(crate) struct RecentSession {
     /// Whether the session's newest handoff is still hot and unconsumed.
     pub(crate) latest_handoff_is_open: bool,
     pub(crate) unfiled: bool,
+    /// Whether this row matches the invoking `(harness, session)`.
+    pub(crate) current: bool,
+    /// Whether this session appeared in any ledger writer or journal event
+    /// (as opposed to recording discovery alone).
+    pub(crate) has_recorded_activity: bool,
 }
 
 impl Serialize for RecentSession {
@@ -566,6 +587,9 @@ impl Serialize for RecentSession {
         map.serialize_entry("session", &self.session)?;
         map.serialize_entry("harness", &self.harness)?;
         map.serialize_entry("model", &self.model)?;
+        if self.models.len() > 1 {
+            map.serialize_entry("models", &self.models)?;
+        }
         map.serialize_entry("last_activity", &self.last_activity)?;
         map.serialize_entry("journal_items", &self.journal_items)?;
         map.serialize_entry("handoffs", &self.handoffs)?;
@@ -580,6 +604,12 @@ impl Serialize for RecentSession {
             map.serialize_entry("workbench_acts", &self.workbench_acts)?;
         }
         map.serialize_entry("unfiled", &self.unfiled)?;
+        if let Some(since) = &self.tail_unfiled_since {
+            map.serialize_entry("tail_unfiled_since", since)?;
+        }
+        if self.current {
+            map.serialize_entry("current", &true)?;
+        }
         if !crate::coordinate::model_recorded(self.model.as_deref(), Some(&self.session)) {
             map.serialize_entry("model_recorded", &false)?;
         }
@@ -593,7 +623,12 @@ impl RecentSession {
             session: session.to_string(),
             harness: harness.to_string(),
             model: None,
+            models: Vec::new(),
+            model_first_seen: BTreeMap::new(),
+            artifact_models: BTreeMap::new(),
             last_activity: None,
+            last_journal_write: None,
+            tail_unfiled_since: None,
             journal_items: 0,
             handoffs: Vec::new(),
             conclusions: Vec::new(),
@@ -604,7 +639,31 @@ impl RecentSession {
             latest_handoff_or_conclusion_at: None,
             latest_handoff_is_open: false,
             unfiled: false,
+            current: false,
+            has_recorded_activity: false,
         }
+    }
+
+    fn record_model(&mut self, model: &str, at: Option<chrono::DateTime<chrono::Utc>>) {
+        let next_seq = self.model_first_seen.len();
+        let entry = self
+            .model_first_seen
+            .entry(model.to_string())
+            .or_insert((at, next_seq));
+        if let Some(ts) = at {
+            match entry.0 {
+                None => entry.0 = Some(ts),
+                Some(prev) if ts < prev => entry.0 = Some(ts),
+                _ => {}
+            }
+        }
+        let mut ordered: Vec<_> = self.model_first_seen.iter().collect();
+        ordered.sort_by(|(name_a, (ts_a, seq_a)), (name_b, (ts_b, seq_b))| {
+            ts_a.cmp(ts_b)
+                .then_with(|| seq_a.cmp(seq_b))
+                .then_with(|| name_a.cmp(name_b))
+        });
+        self.models = ordered.into_iter().map(|(name, _)| name.clone()).collect();
     }
 
     pub(crate) fn observe(
@@ -619,13 +678,51 @@ impl RecentSession {
         if activity > self.last_activity {
             self.last_activity = activity;
         }
-        if incoming_recorded && (!current_recorded || is_newer_or_equal) {
-            self.model = model.map(str::to_string);
+        if incoming_recorded {
+            if let Some(m) = model {
+                self.record_model(m, activity);
+            }
+            if !current_recorded || is_newer_or_equal {
+                self.model = model.map(str::to_string);
+            }
         } else if !current_recorded && is_newer_or_equal {
             if let Some(raw) = model {
                 self.model = Some(raw.to_string());
             }
         }
+    }
+
+    pub(crate) fn observe_earlier_models(&mut self, models: &[String]) {
+        for model in models {
+            if crate::coordinate::model_recorded(Some(model.as_str()), Some(&self.session)) {
+                self.record_model(model, None);
+            }
+        }
+    }
+
+    pub(crate) fn merge_models_from(&mut self, other: &RecentSession) {
+        for (model, (at, _)) in &other.model_first_seen {
+            if crate::coordinate::model_recorded(Some(model.as_str()), Some(&self.session)) {
+                self.record_model(model, *at);
+            }
+        }
+    }
+
+    pub(crate) fn observe_journal_write(&mut self, at: Option<chrono::DateTime<chrono::Utc>>) {
+        if at > self.last_journal_write {
+            self.last_journal_write = at;
+        }
+    }
+
+    /// Whether this row is the invoking session discovered only from a
+    /// recording with zero ledger or journal activity yet.
+    pub(crate) fn is_brand_new_invoking(&self) -> bool {
+        self.current
+            && !self.has_recorded_activity
+            && self.journal_items == 0
+            && self.workbench_acts == 0
+            && self.handoffs.is_empty()
+            && self.conclusions.is_empty()
     }
 }
 
@@ -699,6 +796,8 @@ const SESSION_DISCOVERY_CACHE_FILE: &str = "session-discovery-v1.json";
 struct CachedSession {
     id: String,
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    models: Vec<String>,
     last_activity: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -718,6 +817,8 @@ struct CachedAntigravityCandidate {
     directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_activity: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -1380,10 +1481,23 @@ fn try_incremental_antigravity(
                 .model
                 .as_ref()
                 .map(|model| model_name("antigravity", model));
+            let mut probe = RecentSession::new("antigravity", &cand.id);
+            for span in &session.model_selections {
+                let selected = model_name("antigravity", &span.model);
+                probe.observe(
+                    span.last
+                        .timestamp
+                        .or(span.first.timestamp)
+                        .or(session.last_activity_at),
+                    Some(&selected),
+                );
+            }
+            probe.observe(session.last_activity_at, normalized_model.as_deref());
             let fresh = CachedAntigravityCandidate {
                 stamp: cand.stamp.clone(),
                 directory: session.directory,
                 model: normalized_model,
+                models: probe.models,
                 last_activity: session.last_activity_at,
             };
             updated.push((cand.id.clone(), fresh.clone()));
@@ -1397,6 +1511,7 @@ fn try_incremental_antigravity(
             matched.push(CachedSession {
                 id: cand.id.clone(),
                 model: entry.model,
+                models: entry.models,
                 last_activity: entry.last_activity,
             });
         }
@@ -1580,6 +1695,7 @@ pub(crate) fn project_sessions(
                 );
                 for session in cached.sessions {
                     let mut row = RecentSession::new(harness, &session.id);
+                    row.observe_earlier_models(&session.models);
                     row.observe(session.last_activity, session.model.as_deref());
                     sessions.push(row);
                 }
@@ -1605,6 +1721,7 @@ pub(crate) fn project_sessions(
                 );
                 for session in &cached.sessions {
                     let mut row = RecentSession::new(harness, &session.id);
+                    row.observe_earlier_models(&session.models);
                     row.observe(session.last_activity, session.model.as_deref());
                     sessions.push(row);
                 }
@@ -1657,11 +1774,23 @@ pub(crate) fn project_sessions(
                             .as_ref()
                             .map(|model| model_name(harness, model));
                         let mut row = RecentSession::new(harness, &session.id);
+                        for span in &session.model_selections {
+                            let selected = model_name(harness, &span.model);
+                            row.observe(
+                                span.last
+                                    .timestamp
+                                    .or(span.first.timestamp)
+                                    .or(session.last_activity_at),
+                                Some(&selected),
+                            );
+                        }
                         row.observe(session.last_activity_at, normalized_model.as_deref());
+                        let cached_models = row.models.clone();
                         sessions.push(row);
                         cached_sessions.push(CachedSession {
                             id: session.id,
                             model: normalized_model,
+                            models: cached_models,
                             last_activity: session.last_activity_at,
                         });
                     }
@@ -3559,6 +3688,7 @@ mod tests {
                 sessions: vec![CachedSession {
                     id: SESSION.to_string(),
                     model: Some("claude-opus-5-5#high".to_string()),
+                    models: Vec::new(),
                     last_activity: Some(chrono::Utc::now()),
                 }],
             },

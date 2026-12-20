@@ -119,6 +119,8 @@ struct DebtSummaryJson<'a> {
     age_buckets: &'a DebtAgeBuckets,
     oldest_age_seconds: u64,
     surfaces: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    missing_surfaces: &'a [String],
     unknown_surface_entries: usize,
     priority_advisory: bool,
 }
@@ -131,6 +133,8 @@ pub(crate) struct DebtSummary {
     age_buckets: DebtAgeBuckets,
     oldest_age_seconds: u64,
     surfaces: Vec<String>,
+    missing_surfaces: Vec<String>,
+    missing_surface_set: BTreeSet<String>,
     unknown_surface_entries: usize,
     priority_advisory: bool,
 }
@@ -151,6 +155,7 @@ impl DebtSummary {
             age_buckets: &self.age_buckets,
             oldest_age_seconds: self.oldest_age_seconds,
             surfaces: &self.surfaces,
+            missing_surfaces: &self.missing_surfaces,
             unknown_surface_entries: self.unknown_surface_entries,
             priority_advisory: self.priority_advisory,
         })
@@ -161,11 +166,16 @@ impl DebtSummary {
         let mut remaining = self.surfaces.len();
         for path in self.surfaces.iter().take(DEBT_SURFACES_TEXT_LIMIT) {
             let separator = if listed.is_empty() { "" } else { ", " };
-            if listed.len() + separator.len() + path.len() > byte_limit {
+            let display = if self.missing_surface_set.contains(path.as_str()) {
+                format!("{path} (missing at HEAD)")
+            } else {
+                path.clone()
+            };
+            if listed.len() + separator.len() + display.len() > byte_limit {
                 break;
             }
             listed.push_str(separator);
-            listed.push_str(path);
+            listed.push_str(&display);
             remaining -= 1;
         }
         if remaining > 0 {
@@ -394,6 +404,8 @@ pub(crate) fn collect_debts(
             age_buckets: DebtAgeBuckets::default(),
             oldest_age_seconds: 0,
             surfaces: Vec::new(),
+            missing_surfaces: Vec::new(),
+            missing_surface_set: BTreeSet::new(),
             unknown_surface_entries: 0,
             priority_advisory: false,
         });
@@ -456,6 +468,17 @@ pub(crate) fn collect_debts(
     let mut ranked_surfaces: Vec<(String, usize)> = surface_counts.into_iter().collect();
     ranked_surfaces.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let surfaces: Vec<String> = ranked_surfaces.into_iter().map(|(path, _)| path).collect();
+    let repo_root = project_root_no_spawn(&ctx.cwd);
+    let missing_surfaces: Vec<String> = if repo_root.join(".git").exists() {
+        surfaces
+            .iter()
+            .filter(|path| !repo_root.join(path).exists())
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let missing_surface_set: BTreeSet<String> = missing_surfaces.iter().cloned().collect();
     let unknown_surface_entries = entries
         .iter()
         .filter(|entry| entry.surfaces.is_none())
@@ -490,6 +513,8 @@ pub(crate) fn collect_debts(
         entries,
         oldest_age_seconds,
         surfaces,
+        missing_surfaces,
+        missing_surface_set,
         unknown_surface_entries,
         priority_advisory,
     })
@@ -938,7 +963,7 @@ pub(crate) fn collect_inbox(
     store: &crate::store::Store,
     assigned_to: Option<&str>,
 ) -> Result<crate::inbox::Inbox> {
-    Ok(collect_inbox_with_reports(ctx, store, assigned_to)?.0)
+    Ok(collect_inbox_with_reports(ctx, store, None, assigned_to)?.0)
 }
 
 /// The inbox, with the status report each open change was classified by,
@@ -946,12 +971,20 @@ pub(crate) fn collect_inbox(
 fn collect_inbox_with_reports(
     ctx: &Ctx,
     store: &crate::store::Store,
+    provided_states: Option<&BTreeMap<String, ChangeState>>,
     assigned_to: Option<&str>,
 ) -> Result<(
     crate::inbox::Inbox,
     BTreeMap<String, crate::status::StatusReport>,
 )> {
-    let states = store.readable_orientation_states_shared()?;
+    let loaded_states;
+    let states = match provided_states {
+        Some(states) => states,
+        None => {
+            loaded_states = store.readable_orientation_states_shared()?;
+            loaded_states.as_ref()
+        }
+    };
     let mut reports = BTreeMap::new();
     let filter = assigned_to.map(str::trim).filter(|f| !f.is_empty());
     let mut inbox = crate::inbox::Inbox::new(filter.map(str::to_string));
@@ -983,7 +1016,7 @@ fn collect_inbox_with_reports(
         if state.is_closed() {
             continue;
         }
-        let report = ctx.report_with_states_for_listing(state, &states)?;
+        let report = ctx.report_with_states_for_listing(state, states)?;
         inbox.absorb(state, &report);
         reports.insert(state.change_id.clone(), report);
     }
@@ -1541,26 +1574,29 @@ fn sibling_ledger_root_no_spawn(cfg: &crate::config::Config, anchor: &Path) -> O
 /// Best-effort scan for open changes in sibling registered projects sharing the
 /// same parent directory. Runs only when the current project has zero open
 /// changes, spawns zero `git` subprocesses, and respects sandbox confinement.
+/// Also collects any per-change unreadable warnings from scanned siblings so
+/// `catchup` can fold or prefix them instead of emitting raw stderr lines.
 fn collect_sibling_activity(
     ctx: &Ctx,
     states: &BTreeMap<String, ChangeState>,
-) -> Vec<SiblingActivityRow> {
+) -> (Vec<SiblingActivityRow>, Vec<(String, Vec<String>)>) {
     if states.values().any(|state| state.closure.is_none()) {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let current_root = crate::config::resolved(&project_root_no_spawn(&ctx.cwd));
     let Some(parent) = current_root.parent() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let Ok(cfg) = crate::config::load() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut gaps = Vec::new();
     let Ok(discovery) = crate::registry::scoped_journal_projects(&cfg, Some(parent), &mut gaps)
     else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut rows = Vec::new();
+    let mut sibling_warnings = Vec::new();
     let mut scanned = 0usize;
     for project in discovery.projects {
         if scanned >= CATCHUP_SIBLING_SCAN_LIMIT {
@@ -1589,9 +1625,14 @@ fn collect_sibling_activity(
         let Ok(Some(sibling_store)) = crate::store::Store::open_at_for(&ledger_root, anchor) else {
             continue;
         };
-        let Ok(sibling_states) = sibling_store.readable_orientation_states_shared() else {
+        let Ok((sibling_states, warnings)) =
+            sibling_store.readable_orientation_states_with_warnings_shared()
+        else {
             continue;
         };
+        if !warnings.is_empty() {
+            sibling_warnings.push((project.label(), (*warnings).clone()));
+        }
         let open_changes = sibling_states
             .values()
             .filter(|state| state.closure.is_none())
@@ -1609,7 +1650,7 @@ fn collect_sibling_activity(
             .cmp(&a.open_changes)
             .then_with(|| a.project.cmp(&b.project))
     });
-    rows
+    (rows, sibling_warnings)
 }
 
 fn render_active_series(series: &[crate::journal::ActiveSeriesSummary], limit: usize, all: bool) {
@@ -1725,6 +1766,51 @@ struct CatchupSession<'a> {
     t3_delegates: Option<&'a crate::t3_advisory::T3DelegateAdvisory>,
 }
 
+fn render_catchup_unreadable_warnings(
+    local_warnings: &[String],
+    sibling_warnings: &[(String, Vec<String>)],
+    all: bool,
+) {
+    let mut breakdown: Vec<String> = Vec::new();
+    let mut formatted: Vec<String> = Vec::new();
+    if !local_warnings.is_empty() {
+        breakdown.push(format!("this repo: {}", local_warnings.len()));
+        for warning in local_warnings {
+            let detail = warning.strip_prefix("warning: ").unwrap_or(warning);
+            formatted.push(detail.to_string());
+        }
+    }
+    let mut sibling_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (slug, warnings) in sibling_warnings {
+        if warnings.is_empty() {
+            continue;
+        }
+        *sibling_counts.entry(slug.as_str()).or_default() += warnings.len();
+        for warning in warnings {
+            let detail = warning.strip_prefix("warning: ").unwrap_or(warning);
+            formatted.push(format!("{slug}: {detail}"));
+        }
+    }
+    for (slug, count) in sibling_counts {
+        breakdown.push(format!("sibling {slug}: {count}"));
+    }
+    if formatted.is_empty() {
+        return;
+    }
+    if all {
+        println!("warnings ({} unreadable change(s)):", formatted.len());
+        for line in &formatted {
+            println!("  {line}");
+        }
+    } else {
+        println!(
+            "warnings: {} unreadable change(s) ({}); pass --all or run arc doctor",
+            formatted.len(),
+            breakdown.join("; ")
+        );
+    }
+}
+
 /// Orient a session in one call: the ledger's actionable buckets, then the
 /// journal's lanes, memories, and backlog. `inbox` answers what is already
 /// open; this answers what is waiting, which is the larger question and the
@@ -1738,13 +1824,22 @@ pub fn catchup(
 ) -> Result<i32> {
     let unowned_limit = limit.unwrap_or(if all { 10 } else { 1 });
     let limit = limit.unwrap_or(10);
+    // In default text output, a brand-new recording-only invoking session is
+    // omitted so the predecessor session takes slot #1; fetch one extra slot so
+    // the requested number of predecessor sessions remains available.
+    let fetch_sessions = if !json && !all && sessions > 0 {
+        sessions.saturating_add(1)
+    } else {
+        sessions
+    };
     // Recordings are discovered while the ledger and journal are read: the
     // scan needs only the checkout. A sandbox points discovery's environment
     // at its own roots, which is process-wide, so there it runs in turn.
-    let discovery = (sessions > 0 && matches!(crate::config::sandbox(), Ok(None))).then(|| {
-        let cwd = ctx.cwd.clone();
-        std::thread::spawn(move || crate::session_store::project_sessions(&cwd, sessions))
-    });
+    let discovery =
+        (fetch_sessions > 0 && matches!(crate::config::sandbox(), Ok(None))).then(|| {
+            let cwd = ctx.cwd.clone();
+            std::thread::spawn(move || crate::session_store::project_sessions(&cwd, fetch_sessions))
+        });
     let intake = crate::intake::start(&ctx.cwd);
     let store = if super::workspace::has_git_repository(&ctx.cwd)? {
         Some(ctx.store()?)
@@ -1757,9 +1852,12 @@ pub fn catchup(
         .map(|_| crate::git_health::problems(&ctx.cwd))
         .unwrap_or_default();
     let replica = store.as_ref().map(crate::replica::status).transpose()?;
-    let states = match &store {
-        Some(store) => store.readable_orientation_states_shared()?,
-        None => std::sync::Arc::new(BTreeMap::new()),
+    let (states, local_warnings) = match &store {
+        Some(store) => store.readable_orientation_states_with_warnings_shared()?,
+        None => (
+            std::sync::Arc::new(BTreeMap::new()),
+            std::sync::Arc::new(Vec::new()),
+        ),
     };
     let shared_hint = store
         .as_ref()
@@ -1776,6 +1874,7 @@ pub fn catchup(
         filed,
         active_series,
         sibling_activity,
+        sibling_warnings,
         debts,
     ) = std::thread::scope(|scope| {
         let debts_handle = scope.spawn(|| collect_debts(ctx, &states));
@@ -1803,16 +1902,22 @@ pub fn catchup(
                     &crate::commands::fork::checkouts(&forks),
                 )
             });
-            let sibling_activity = collect_sibling_activity(ctx, &states);
-            (forks, unowned, worktrees, sibling_activity)
+            let (sibling_activity, sibling_warnings) = collect_sibling_activity(ctx, &states);
+            (
+                forks,
+                unowned,
+                worktrees,
+                sibling_activity,
+                sibling_warnings,
+            )
         });
         let inbox_and_reports = match &store {
-            Some(store) => collect_inbox_with_reports(ctx, store, None),
+            Some(store) => collect_inbox_with_reports(ctx, store, Some(&states), None),
             None => Ok((crate::inbox::Inbox::new(None), BTreeMap::new())),
         };
-        let (forks, unowned, worktrees, sibling_activity) = surface_handle
+        let (forks, unowned, worktrees, sibling_activity, sibling_warnings) = surface_handle
             .join()
-            .unwrap_or_else(|_| (Vec::new(), None, None, Vec::new()));
+            .unwrap_or_else(|_| (Vec::new(), None, None, Vec::new(), Vec::new()));
         let inbox_and_reports = inbox_and_reports.map(|(mut inbox, reports)| {
             if let Some(unowned) = unowned {
                 inbox.absorb_unowned(unowned);
@@ -1837,18 +1942,19 @@ pub fn catchup(
             filed,
             active_series,
             sibling_activity,
+            sibling_warnings,
             debts,
         )
     });
     let (inbox, reports) = inbox_and_reports?;
     let debts = debts?;
     let (recent_sessions, session_discovery_errors) = match discovery {
-        Some(discovery) => crate::journal::recent_sessions_from(ctx, sessions, || {
+        Some(discovery) => crate::journal::recent_sessions_from(ctx, fetch_sessions, || {
             discovery
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("recording discovery panicked")))
         })?,
-        None => crate::journal::recent_sessions(ctx, sessions)?,
+        None => crate::journal::recent_sessions(ctx, fetch_sessions)?,
     };
     let t3_delegates = if sessions > 0 && !recent_sessions.is_empty() {
         crate::t3_advisory::catchup_delegates(&recent_sessions, &states)
@@ -1867,6 +1973,15 @@ pub fn catchup(
     let intake = intake.finish();
 
     if json {
+        for warning in local_warnings.iter() {
+            eprintln!("{warning}");
+        }
+        for (slug, warnings) in &sibling_warnings {
+            for warning in warnings {
+                let detail = warning.strip_prefix("warning: ").unwrap_or(warning);
+                eprintln!("warning: {slug}: {detail}");
+            }
+        }
         let json_sessions: Vec<CatchupSession<'_>> = recent_sessions
             .iter()
             .map(|row| CatchupSession {
@@ -1925,14 +2040,27 @@ pub fn catchup(
         .transpose()?;
     // Keep the bounded handoff and journal previews ahead of the ledger:
     // even concise overlap summaries accumulate across many open changes.
-    println!("recent sessions ({}):", recent_sessions.len());
-    for row in &recent_sessions {
+    let displayed_sessions: Vec<&crate::session_store::RecentSession> = recent_sessions
+        .iter()
+        .filter(|row| all || !row.is_brand_new_invoking())
+        .take(sessions)
+        .collect();
+    println!("recent sessions ({}):", displayed_sessions.len());
+    for row in &displayed_sessions {
         let id: String = row.session.chars().take(8).collect();
         let activity = row
             .last_activity
             .map(|activity| activity.to_rfc3339())
             .unwrap_or_else(|| "unknown".to_string());
-        let mark = if row.unfiled { " [unfiled]" } else { "" };
+        let mark = if row.is_brand_new_invoking() {
+            " [current]".to_string()
+        } else if row.unfiled {
+            " [unfiled]".to_string()
+        } else if let Some(since) = row.tail_unfiled_since {
+            format!(" [tail unfiled since {}]", since.to_rfc3339())
+        } else {
+            String::new()
+        };
         let wb_summary = if row.workbenches.is_empty() {
             String::new()
         } else {
@@ -1954,14 +2082,39 @@ pub fn catchup(
             };
             format!("; {label} {names}{more}")
         };
+        let base_model_display = crate::coordinate::display_model(
+            Some(&row.harness),
+            row.model.as_deref(),
+            Some(&row.session),
+            crate::coordinate::ModelStyle::Coordinate,
+        );
+        let model_display = if row.models.len() > 1 {
+            let earlier: Vec<&str> = row
+                .models
+                .iter()
+                .map(String::as_str)
+                .filter(|m| Some(*m) != row.model.as_deref())
+                .collect();
+            if earlier.is_empty() {
+                base_model_display
+            } else {
+                format!("{base_model_display} (earlier: {})", earlier.join(", "))
+            }
+        } else {
+            base_model_display
+        };
+        let format_artifact = |file: &str| -> String {
+            if row.models.len() > 1 {
+                if let Some(model) = row.artifact_models.get(file) {
+                    if Some(model.as_str()) != row.model.as_deref() {
+                        return format!("{file} ({model})");
+                    }
+                }
+            }
+            file.to_string()
+        };
         println!(
-            "  {id} {} {activity} — {} journal items; {} handoffs, {} conclusions{wb_summary}{mark}",
-            crate::coordinate::display_model(
-                Some(&row.harness),
-                row.model.as_deref(),
-                Some(&row.session),
-                crate::coordinate::ModelStyle::Coordinate
-            ),
+            "  {id} {model_display} {activity} — {} journal items; {} handoffs, {} conclusions{wb_summary}{mark}",
             row.journal_items,
             row.handoffs.len(),
             row.conclusions.len()
@@ -1983,7 +2136,7 @@ pub fn catchup(
                 row.recent_artifacts.len().min(2)
             };
             for file in row.recent_artifacts.iter().rev().take(shown) {
-                println!("    {file}");
+                println!("    {}", format_artifact(file));
             }
             if row.recent_artifacts.len() > shown {
                 println!(
@@ -1996,7 +2149,7 @@ pub fn catchup(
             for files in [&row.handoffs, &row.conclusions] {
                 let shown = if all { files.len() } else { files.len().min(1) };
                 for file in files.iter().rev().take(shown) {
-                    println!("    {file}");
+                    println!("    {}", format_artifact(file));
                 }
                 if files.len() > shown {
                     println!("    (+{} more — arc catchup --all)", files.len() - shown);
@@ -2004,7 +2157,7 @@ pub fn catchup(
             }
             if all && !open_supersedes && !row.recent_artifacts.is_empty() {
                 for file in row.recent_artifacts.iter().rev() {
-                    println!("    {file}");
+                    println!("    {}", format_artifact(file));
                 }
             }
         }
@@ -2135,5 +2288,6 @@ pub fn catchup(
     if all {
         render_journal(None);
     }
+    render_catchup_unreadable_warnings(&local_warnings, &sibling_warnings, all);
     Ok(0)
 }

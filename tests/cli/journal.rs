@@ -25480,3 +25480,306 @@ fn on_behalf_of_headings_match_subject_and_filer_across_position_and_evidence() 
         );
     }
 }
+
+#[test]
+fn rebind_and_doctor_allow_compatibility_symlink_to_relocated_repo() {
+    let repo = Repo::new();
+    let old_root = repo.home.join("old-place/demo");
+    let new_root = repo.home.join("new-place/demo");
+    fs::create_dir_all(&old_root).unwrap();
+    git(&old_root, &["init", "-b", "master"]);
+    git(&old_root, &["config", "user.name", "Tester"]);
+    git(&old_root, &["config", "user.email", "tester@example.test"]);
+    fs::write(old_root.join("README.md"), "init\n").unwrap();
+    git(&old_root, &["add", "README.md"]);
+    git(&old_root, &["commit", "-m", "init"]);
+
+    let old_note = stdout(repo.arc(&old_root).args([
+        "journal",
+        "todo",
+        "keep-history",
+        "--title",
+        "Keep history",
+    ]));
+    let old_journal = Path::new(old_note.trim()).parent().unwrap().to_path_buf();
+
+    // Relocate repository and leave a compatibility symlink `old_root -> new_root`.
+    fs::create_dir_all(new_root.parent().unwrap()).unwrap();
+    fs::rename(&old_root, &new_root).unwrap();
+    std::os::unix::fs::symlink(&new_root, &old_root).unwrap();
+
+    // `journal doctor` from `new_root` detects the split journal across the
+    // compatibility symlink.
+    let doctor_json = json_stdout(repo.arc(&new_root).args(["journal", "doctor", "--json"]));
+    assert!(
+        doctor_json
+            .to_string()
+            .contains(&old_journal.display().to_string()),
+        "expected split journal candidate in doctor output:\n{doctor_json}"
+    );
+
+    // `journal rebind` adopts the old journal cleanly across the compatibility
+    // symlink.
+    let rebind_out =
+        stdout(
+            repo.arc(&new_root)
+                .args(["journal", "rebind", old_journal.to_str().unwrap()]),
+        );
+    assert!(rebind_out.contains("rebound:"), "{rebind_out}");
+    let open_after = stdout(repo.arc(&new_root).args(["journal", "open"]));
+    assert!(open_after.contains("keep-history"), "{open_after}");
+
+    // Negative control: a genuinely separate live repository's journal is still
+    // refused by `rebind`.
+    let other_root = repo.home.join("other-place/other");
+    fs::create_dir_all(&other_root).unwrap();
+    git(&other_root, &["init", "-b", "master"]);
+    git(&other_root, &["config", "user.name", "Tester"]);
+    git(
+        &other_root,
+        &["config", "user.email", "tester@example.test"],
+    );
+    fs::write(other_root.join("README.md"), "other\n").unwrap();
+    git(&other_root, &["add", "README.md"]);
+    git(&other_root, &["commit", "-m", "init"]);
+    let other_note = stdout(repo.arc(&other_root).args([
+        "journal",
+        "todo",
+        "other-work",
+        "--title",
+        "Other work",
+    ]));
+    let other_journal = Path::new(other_note.trim()).parent().unwrap().to_path_buf();
+
+    let empty_root = repo.home.join("empty-place/empty");
+    fs::create_dir_all(&empty_root).unwrap();
+    git(&empty_root, &["init", "-b", "master"]);
+    git(&empty_root, &["config", "user.name", "Tester"]);
+    git(
+        &empty_root,
+        &["config", "user.email", "tester@example.test"],
+    );
+    fs::write(empty_root.join("README.md"), "empty\n").unwrap();
+    git(&empty_root, &["add", "README.md"]);
+    git(&empty_root, &["commit", "-m", "init"]);
+
+    repo.arc(&empty_root)
+        .args(["journal", "rebind", other_journal.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("which still exists"));
+}
+
+#[test]
+fn scaffolded_discussion_hoists_leading_supersedes_line_above_template() {
+    let repo = Repo::new();
+
+    // Case 1: leading `> supersedes` without an authored H1 stays above the
+    // scaffold (never buried under `## The question`).
+    let no_h1 = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "note",
+                "revisit-cache",
+                "--kind",
+                "discussion",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(
+                "> supersedes 20260101T000000Z-old-discussion.md: new latency data\n\nBody question.\n",
+            ),
+    );
+    let no_h1_text = fs::read_to_string(no_h1.trim()).unwrap();
+    let sup_pos = no_h1_text
+        .find("> supersedes 20260101T000000Z-old-discussion.md: new latency data")
+        .expect("supersedes line missing");
+    let question_pos = no_h1_text
+        .find("## The question")
+        .expect("scaffold heading missing");
+    let body_pos = no_h1_text.find("Body question.").expect("body missing");
+    assert!(
+        sup_pos < question_pos && question_pos < body_pos,
+        "supersedes must sit above scaffold while body sits under ## The question:\n{no_h1_text}"
+    );
+
+    // Case 2: `# H1` followed by `> supersedes` keeps `# H1` on line 1 and
+    // hoists `> supersedes` directly beneath it, above the template.
+    let h1_then_sup = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "note",
+                "revisit-order",
+                "--kind",
+                "discussion",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin(
+                "# Revisit order\n\n> supersedes 20260101T000000Z-old-discussion.md: updated facts\n\nQuestion text.\n",
+            ),
+    );
+    let h1_then_sup_text = fs::read_to_string(h1_then_sup.trim()).unwrap();
+    assert!(
+        h1_then_sup_text.starts_with(
+            "# Revisit order\n\n> supersedes 20260101T000000Z-old-discussion.md: updated facts\n\n> "
+        ),
+        "{h1_then_sup_text}"
+    );
+    assert_eq!(
+        h1_then_sup_text
+            .lines()
+            .filter(|line| line.starts_with("# "))
+            .count(),
+        1,
+        "{h1_then_sup_text}"
+    );
+
+    // Case 3: `> supersedes` on line 1 followed by `# H1` keeps `> supersedes`
+    // on line 1 and does not derive a duplicate H1.
+    let sup_then_h1 = repo
+        .arc(&repo.root)
+        .args([
+            "journal",
+            "note",
+            "revisit-first",
+            "--kind",
+            "discussion",
+            "--body-file",
+            "-",
+        ])
+        .write_stdin(
+            "> supersedes 20260101T000000Z-old-discussion.md: fresh measurements\n\n# Fresh take\n\nBody details.\n",
+        )
+        .assert()
+        .success();
+    let sup_then_h1_stderr = String::from_utf8_lossy(&sup_then_h1.get_output().stderr);
+    assert!(
+        !sup_then_h1_stderr.contains("heading derived"),
+        "{sup_then_h1_stderr}"
+    );
+    let sup_then_h1_path = String::from_utf8_lossy(&sup_then_h1.get_output().stdout);
+    let sup_then_h1_text = fs::read_to_string(sup_then_h1_path.trim()).unwrap();
+    assert!(
+        sup_then_h1_text.starts_with(
+            "> supersedes 20260101T000000Z-old-discussion.md: fresh measurements\n\n# Fresh take\n\n> "
+        ),
+        "{sup_then_h1_text}"
+    );
+    assert_eq!(
+        sup_then_h1_text
+            .lines()
+            .filter(|line| line.starts_with("# "))
+            .count(),
+        1,
+        "{sup_then_h1_text}"
+    );
+
+    // `arc journal discussion --help` points authors to `journal note --kind discussion`.
+    let help = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "discussion", "--help"]),
+    );
+    assert!(
+        help.contains("arc journal note <topic> --kind discussion"),
+        "{help}"
+    );
+}
+
+#[test]
+fn conclusion_advises_open_same_topic_plan_and_surfaces_closure_hints() {
+    let repo = Repo::new();
+    let plan = plan_named(&repo, "migration");
+    promoted_change(&repo, "mig-one", &plan);
+    repo.arc(&repo.root)
+        .args(["integrate", "mig-one"])
+        .assert()
+        .success();
+
+    // Open plan with all linked changes closed surfaces the closure hint in
+    // both `journal open` and `catchup` preview.
+    let open_before_conc = stdout(repo.arc(&repo.root).args(["journal", "open"]));
+    assert!(
+        open_before_conc
+            .contains("[all linked changes closed; arc journal conclusion migration / consume]"),
+        "{open_before_conc}"
+    );
+    let catchup_before_conc = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+    assert!(
+        catchup_before_conc
+            .contains("[all linked changes closed; arc journal conclusion migration / consume]"),
+        "{catchup_before_conc}"
+    );
+
+    // Filing a same-topic conclusion prints an advisory naming the open plan
+    // and exact consume command.
+    let conc_out = repo
+        .arc(&repo.root)
+        .args([
+            "journal",
+            "conclusion",
+            "migration",
+            "--title",
+            "Migration done",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let conc_path = String::from_utf8_lossy(&conc_out.stdout);
+    let conc_file = Path::new(conc_path.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let conc_stderr = String::from_utf8_lossy(&conc_out.stderr);
+    assert!(
+        conc_stderr.contains(&format!(
+            "advice: open plan {plan} shares topic migration; close it with `arc journal consume {plan} --outcome done --decision {conc_file}`"
+        )),
+        "expected same-topic plan advisory on stderr:\n{conc_stderr}"
+    );
+
+    // Both cold and warm projection reads expose `concluded_by` in JSON and
+    // annotate the open plan in `journal open` and `catchup`.
+    for pass in ["cold", "warm"] {
+        let row = open_row(&repo, &plan);
+        assert_eq!(row["concluded_by"], conc_file, "{pass}: {row}");
+        let open_text = stdout(repo.arc(&repo.root).args(["journal", "open"]));
+        assert!(
+            open_text.contains(&format!(
+                "[concluded: {conc_file}; arc journal consume {plan} --outcome done --decision {conc_file}]"
+            )),
+            "{pass}: {open_text}"
+        );
+        let catchup_text = stdout(repo.arc(&repo.root).args(["catchup", "--sessions", "0"]));
+        assert!(
+            catchup_text.contains(&format!(
+                "[concluded: {conc_file}; arc journal consume {plan} --outcome done --decision {conc_file}]"
+            )),
+            "{pass}: {catchup_text}"
+        );
+    }
+
+    // Closing the last promoted change of an already-consumed plan does NOT
+    // emit the stale consume advisory.
+    let late_plan = plan_named(&repo, "late-wave");
+    promoted_change(&repo, "late-one", &late_plan);
+    promoted_change(&repo, "late-two", &late_plan);
+    repo.arc(&repo.root)
+        .args(["integrate", "late-one"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &late_plan, "--outcome", "done"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["integrate", "--shape", "no-ff", "late-two"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("every promotion").not())
+        .stderr(predicates::str::contains("arc journal consume").not());
+}
