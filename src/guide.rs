@@ -2142,8 +2142,9 @@ RUN A CHANGE
   settled", and writes nothing.
 
   When no checkout holds the target, `integrate` takes over the change's own
-  checkout only if it still holds the change branch and is either a
-  non-symlink worktree arc created whose owner marker matches, or the primary
+  checkout only if it still holds the change branch and is a non-symlink
+  worktree arc created whose owner marker matches, a non-symlink slot checkout
+  leased by this change from a pool owned by this repository, or the primary
   checkout moved in place by `begin --no-worktree` (in a bare repository, an
   explicit bare checkout). It checks the target out there, merges, and leaves
   the checkout on the target. The dry run says it would. Any other shape,
