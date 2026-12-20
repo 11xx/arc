@@ -609,6 +609,7 @@ pub fn show_cost(ctx: &Ctx, query: &CostQuery, json: bool, detail: bool) -> Resu
         render.write_detail(&mut out, &frame)?;
     } else {
         out.write_all(super::cost_table::table_text(&frame).as_bytes())?;
+        write_unmeasured_host_delegates(&mut out, &assembled.unmeasured_host_delegates)?;
     }
     out.flush()?;
     Ok(())
@@ -722,6 +723,7 @@ struct Assembled {
     allocation: Option<Allocation>,
     idle_ms: u64,
     footprint: Option<String>,
+    unmeasured_host_delegates: Vec<crate::host::t3::UnmeasuredT3Delegate>,
 }
 
 /// Read the ledger and measure every session a query selects.
@@ -908,6 +910,8 @@ fn assemble(ctx: &Ctx, query: &CostQuery, backends: &Backends) -> Result<Assembl
     for facts in children.values_mut().flatten() {
         price(facts, prices.table());
     }
+    let unmeasured_host_delegates =
+        collect_unmeasured_t3_delegates(&store, &selection, &events, &bound, &ledger, &sessions);
     Ok(Assembled {
         selection,
         runs,
@@ -923,7 +927,119 @@ fn assemble(ctx: &Ctx, query: &CostQuery, backends: &Backends) -> Result<Assembl
         allocation: query.allocation,
         idle_ms: query.idle_ms(),
         footprint: query.footprint.clone(),
+        unmeasured_host_delegates,
     })
+}
+
+fn collect_unmeasured_t3_delegates(
+    store: &Store,
+    selection: &Selection,
+    events: &[Event],
+    bound: &BTreeSet<(String, String)>,
+    ledger: &Ledger,
+    sessions: &[SessionRow],
+) -> Vec<crate::host::t3::UnmeasuredT3Delegate> {
+    if !crate::host::t3::has_store() {
+        return Vec::new();
+    }
+    let mut states = Vec::new();
+    for item in &selection.items {
+        if let WorkKey::Change(id) = &item.key {
+            if let Ok(state) = store.state(id) {
+                states.push(state);
+            }
+        }
+    }
+    let mut extra_sessions: Vec<(String, String, Option<String>)> = Vec::new();
+    for row in sessions {
+        let mut saw_change = false;
+        for member in &row.membership {
+            if let WorkKey::Change(id) = member {
+                extra_sessions.push((row.harness.clone(), row.session.clone(), Some(id.clone())));
+                saw_change = true;
+            }
+        }
+        if !saw_change {
+            extra_sessions.push((row.harness.clone(), row.session.clone(), None));
+        }
+    }
+    let mut bound_handles = BTreeSet::new();
+    for event in events {
+        if let Payload::RunBound {
+            handle: Some(handle),
+            ..
+        } = &event.payload
+        {
+            bound_handles.insert(handle.clone());
+        }
+    }
+    let participant_sessions: BTreeSet<(String, String)> =
+        ledger.participants().map(|(key, _)| key.clone()).collect();
+    let mut unbound_dispatch_by_change: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for round in rounds(events) {
+        if round.binding.is_none() {
+            if let Some(RunSubject::Change { id }) = &round.subject {
+                unbound_dispatch_by_change
+                    .entry(id.clone())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert_with(|| Some(round.dispatch.event_id.clone()));
+            }
+        }
+    }
+    let state_refs: Vec<_> = states.iter().collect();
+    crate::host::t3::unmeasured_cost_delegates(
+        &state_refs,
+        &extra_sessions,
+        bound,
+        &bound_handles,
+        &participant_sessions,
+        &unbound_dispatch_by_change,
+    )
+}
+
+fn unmeasured_host_delegate_lines(
+    delegates: &[crate::host::t3::UnmeasuredT3Delegate],
+) -> Vec<String> {
+    let mut by_thread: BTreeMap<&str, Vec<&crate::host::t3::UnmeasuredT3Delegate>> =
+        BTreeMap::new();
+    for delegate in delegates {
+        by_thread
+            .entry(delegate.thread_id.as_str())
+            .or_default()
+            .push(delegate);
+    }
+    let mut lines = Vec::new();
+    for (_, group) in by_thread {
+        let count = group.len();
+        let noun = if count == 1 { "delegate" } else { "delegates" };
+        lines.push(format!(
+            "{count} T3 {noun} on this thread unmeasured; bind with `{}`",
+            group[0].bind_hint
+        ));
+    }
+    lines
+}
+
+fn write_unmeasured_host_delegates(
+    out: &mut impl std::io::Write,
+    delegates: &[crate::host::t3::UnmeasuredT3Delegate],
+) -> std::io::Result<()> {
+    if delegates.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "unmeasured host delegates (advisory, t3-projection, authoritative: false):"
+    )?;
+    for line in unmeasured_host_delegate_lines(delegates) {
+        writeln!(out, "  {line}")?;
+    }
+    if delegates.len() > 1 {
+        for delegate in delegates {
+            writeln!(out, "  - {}", delegate.text_line())?;
+        }
+    }
+    Ok(())
 }
 
 impl Assembled {
@@ -5830,6 +5946,7 @@ struct Render<'a> {
     /// Each session's family, in session order: its entry and the table's
     /// family lines both show it.
     families: Vec<Option<Value>>,
+    unmeasured_host_delegates: &'a [crate::host::t3::UnmeasuredT3Delegate],
 }
 
 impl<'a> Render<'a> {
@@ -5848,6 +5965,7 @@ impl<'a> Render<'a> {
                 .iter()
                 .map(|row| family_json(row, sessions, view))
                 .collect(),
+            unmeasured_host_delegates: assembled.unmeasured_host_delegates.as_slice(),
         }
     }
 
@@ -6209,6 +6327,9 @@ impl<'a> Render<'a> {
                 gap["reason"].as_str().unwrap_or("membership unavailable")
             )
         }));
+        assignment_gaps.extend(unmeasured_host_delegate_lines(
+            self.unmeasured_host_delegates,
+        ));
         let unavailable_sources: BTreeMap<String, &str> = sessions
             .iter()
             .filter_map(|row| match &row.measured.source {
@@ -6283,6 +6404,9 @@ impl<'a> Render<'a> {
         );
         if let Some(footprint) = self.footprint {
             report["footprint"] = footprint_figure(&report, footprint);
+        }
+        if !self.unmeasured_host_delegates.is_empty() {
+            report["unmeasured_host_delegates"] = json!(self.unmeasured_host_delegates);
         }
         report
     }
@@ -7102,7 +7226,8 @@ impl Render<'_> {
             flush(&mut text)?;
         }
         write_coverage(&mut text, &frame["coverage"]);
-        flush(&mut text)
+        flush(&mut text)?;
+        write_unmeasured_host_delegates(out, self.unmeasured_host_delegates)
     }
 }
 

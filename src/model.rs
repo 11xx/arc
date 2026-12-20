@@ -5127,6 +5127,29 @@ pub(crate) fn portable_cost_metadata(value: &str) -> bool {
     !value.contains(['/', '\\', '~']) && !value.chars().any(char::is_control)
 }
 
+/// Return true when `value` is a canonical `t3-thread://v2/<env>/<thread>` link
+/// carrying safe non-empty environment and thread segments with no path
+/// separators, traversal segments, quotes, angle brackets, whitespace,
+/// backslashes, tildes, or control characters.
+pub(crate) fn is_canonical_t3_thread_handle(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("t3-thread://v2/") else {
+        return false;
+    };
+    let Some((env, thread)) = rest.split_once('/') else {
+        return false;
+    };
+    let safe_segment = |seg: &str| {
+        !seg.is_empty()
+            && !matches!(seg, "." | "..")
+            && !seg.chars().any(|c| {
+                matches!(c, '/' | '\\' | '~' | '<' | '>' | '\'' | '"')
+                    || c.is_whitespace()
+                    || c.is_control()
+            })
+    };
+    safe_segment(env) && safe_segment(thread)
+}
+
 pub(crate) fn portable_binding(
     harness: &str,
     session: &str,
@@ -5137,13 +5160,15 @@ pub(crate) fn portable_binding(
     [
         Some(harness),
         Some(session),
-        handle.as_deref(),
         origin.as_deref(),
         parent.as_deref(),
     ]
     .into_iter()
     .flatten()
     .all(portable_cost_metadata)
+        && handle
+            .as_deref()
+            .is_none_or(|h| portable_cost_metadata(h) || is_canonical_t3_thread_handle(h))
 }
 
 impl CostFacts {

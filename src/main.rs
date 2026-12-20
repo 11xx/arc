@@ -6436,20 +6436,41 @@ enum RunCmd {
     /// none, n/a, ...), whitespace, a harness carrying ':' and a session id given as the
     /// harness refuse. Imported distinct tuples remain a binding conflict; rebinding a
     /// conflicted dispatch refuses even when the supplied tuple matches one observation.
-    /// Binding values carry no '/', '\\' or '~'; refusals never echo values A held binding
-    /// with a locator refuses reads and retries with a fixed diagnostic; the ledger fact is
-    /// preserved. With --parent-session the executor is a native child of that session, a
-    /// Claude subagent or a Codex `thread_spawn` thread, and the pinned tapes reader must
-    /// find exactly one recording naming both, or the binding refuses with a fixed reason.
+    /// Binding values carry no '/', '\\' or '~' (except canonical
+    /// `t3-thread://v2/<env>/<child>` links held in `handle`); refusals never
+    /// echo values. A held binding with a locator refuses reads and retries
+    /// with a fixed diagnostic; the ledger fact is preserved. With --t3 the
+    /// executor harness, native session, and canonical child link handle are
+    /// resolved read-only from the local T3 projection (`T3CODE_HOME` or
+    /// `~/.t3`), writing an ordinary `RunBound` event without creating a
+    /// dispatch or auto-binding. With --parent-session the executor is a
+    /// native child of that session, a Claude subagent or a Codex
+    /// `thread_spawn` thread, and the pinned tapes reader must find exactly
+    /// one recording naming both, or the binding refuses with a fixed reason.
     Bind {
         /// RunDispatched event ID being bound
         dispatch_event_id: String,
         /// Harness that ran the executor session, e.g. claude, codex, pi
-        #[arg(long = "executor-harness", value_name = "H")]
-        executor_harness: String,
+        #[arg(
+            long = "executor-harness",
+            value_name = "H",
+            required_unless_present = "t3",
+            conflicts_with = "t3"
+        )]
+        executor_harness: Option<String>,
         /// The executor's native session id in that harness
-        #[arg(long = "executor-session", value_name = "ID")]
-        executor_session: String,
+        #[arg(
+            long = "executor-session",
+            value_name = "ID",
+            required_unless_present = "t3",
+            conflicts_with = "t3"
+        )]
+        executor_session: Option<String>,
+        /// Resolve executor harness, native session, and canonical handle from
+        /// a local T3 child thread link (`t3-thread://v2/<env>/<child>` or
+        /// `t3:<child>`)
+        #[arg(long = "t3", value_name = "LINK", conflicts_with = "handle")]
+        t3: Option<String>,
         /// The delegate's handle for the run
         #[arg(long)]
         handle: Option<String>,
@@ -10785,6 +10806,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 dispatch_event_id,
                 executor_harness,
                 executor_session,
+                t3,
                 handle,
                 forked_from,
                 parent_session,
@@ -10796,6 +10818,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     commands::BindingInput {
                         executor_harness,
                         executor_session,
+                        t3,
                         handle,
                         forked_from,
                         parent_session,

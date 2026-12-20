@@ -2189,6 +2189,876 @@ pub(crate) fn rescue_thread_context(
         .map(|proj| proj.context)
 }
 
+// ---------------------------------------------------------------------------
+// Explicit T3 delegate bind resolver and unbound-delegate advisories (W3.2)
+// ---------------------------------------------------------------------------
+
+const MAX_BIND_QUERY_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_BIND_PROVIDER_THREADS: usize = 64;
+
+/// Return whether a local T3 SQLite projection exists without spawning any
+/// subprocess. Used by advisory readers to skip extra ledger reads outside T3.
+pub(crate) fn has_store() -> bool {
+    discover_store().is_some()
+}
+
+/// Native identity and canonical handle resolved from a local T3 child thread
+/// link for `arc run bind <dispatch> --t3 <link>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedT3Bind {
+    pub(crate) harness: String,
+    pub(crate) session: String,
+    pub(crate) handle: Option<String>,
+    pub(crate) parent_session: Option<String>,
+    pub(crate) forked_from: Option<String>,
+}
+
+/// Non-authoritative advisory view of one unbound T3 host delegate for cost
+/// and `arc run list` surfaces (`basis: "t3-projection"`, `authoritative: false`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct UnmeasuredT3Delegate {
+    pub(crate) basis: &'static str,
+    pub(crate) authoritative: bool,
+    pub(crate) thread_id: String,
+    pub(crate) subagent_id: String,
+    pub(crate) status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) driver: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) child_thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) child_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) child_link: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) child_native_sessions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) change_id: Option<String>,
+    pub(crate) bind_hint: String,
+}
+
+impl UnmeasuredT3Delegate {
+    /// Concise single-line label with bind command for text surfaces.
+    pub(crate) fn text_line(&self) -> String {
+        let driver = self.driver.as_deref().unwrap_or("unknown");
+        let title = self
+            .child_title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| format!(" \"{t}\""))
+            .unwrap_or_default();
+        let locator = self
+            .child_link
+            .as_deref()
+            .or(self.child_thread_id.as_deref())
+            .unwrap_or(self.subagent_id.as_str());
+        format!(
+            "{} {driver}{title} ({locator}): bind with `{}`",
+            self.status, self.bind_hint
+        )
+    }
+}
+
+/// Compact non-authoritative summary of unbound T3 host delegates for an
+/// in-flight `arc progress` item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ProgressT3Delegates {
+    pub(crate) basis: &'static str,
+    pub(crate) authoritative: bool,
+    pub(crate) thread_id: String,
+    pub(crate) unbound_count: usize,
+    pub(crate) active_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bind_hint: Option<String>,
+}
+
+struct ParsedT3BindLink {
+    env: Option<String>,
+    child_thread_id: String,
+}
+
+fn is_canonical_t3_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !matches!(seg, "." | "..")
+        && !seg.chars().any(|c| {
+            matches!(c, '/' | '\\' | '~' | '<' | '>' | '\'' | '"')
+                || c.is_whitespace()
+                || c.is_control()
+        })
+}
+
+fn t3_harness_of(driver: &str) -> Option<&'static str> {
+    match driver {
+        "antigravity" => Some("antigravity"),
+        "codex" => Some("codex"),
+        "claudeAgent" => Some("claude"),
+        "pi" => Some("pi"),
+        "opencode" => Some("opencode"),
+        _ => None,
+    }
+}
+
+fn normalize_t3_native_id(harness: &str, raw: &str) -> String {
+    if harness == "pi" {
+        let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+        if let Some(stem) = base.strip_suffix(".jsonl") {
+            if let Some((_, id)) = stem.rsplit_once('_') {
+                if !id.is_empty() {
+                    return id.to_owned();
+                }
+            }
+        }
+    }
+    raw.to_owned()
+}
+
+fn parse_t3_bind_link(raw: &str) -> anyhow::Result<ParsedT3BindLink> {
+    let inner = strip_angle_brackets(raw);
+    if let Some(rest) = inner
+        .get(.."t3-thread://".len())
+        .filter(|head| head.eq_ignore_ascii_case("t3-thread://"))
+        .map(|_| &inner["t3-thread://".len()..])
+    {
+        if rest.starts_with("v1/") {
+            anyhow::bail!(
+                "invalid --t3 link: expected t3-thread://v2/<env>/<child> or t3:<child>; env-less v1 links are not accepted"
+            );
+        }
+        let Some(after_v2) = rest.strip_prefix("v2/") else {
+            anyhow::bail!("invalid --t3 link: expected t3-thread://v2/<env>/<child> or t3:<child>");
+        };
+        let Some((env, child)) = after_v2.split_once('/') else {
+            anyhow::bail!("invalid --t3 link: expected t3-thread://v2/<env>/<child> or t3:<child>");
+        };
+        if !is_canonical_t3_segment(env) || !is_canonical_t3_segment(child) {
+            anyhow::bail!(
+                "invalid --t3 link: environment and child thread segments must be non-empty safe identifiers"
+            );
+        }
+        return Ok(ParsedT3BindLink {
+            env: Some(env.to_owned()),
+            child_thread_id: child.to_owned(),
+        });
+    }
+    if let Some(child) = inner
+        .get(.."t3:".len())
+        .filter(|head| head.eq_ignore_ascii_case("t3:"))
+        .map(|_| &inner["t3:".len()..])
+    {
+        if !is_canonical_t3_segment(child) {
+            anyhow::bail!("invalid --t3 link: child thread id must be a non-empty safe identifier");
+        }
+        return Ok(ParsedT3BindLink {
+            env: None,
+            child_thread_id: child.to_owned(),
+        });
+    }
+    anyhow::bail!(
+        "invalid --t3 link: expected t3-thread://v2/<env>/<child> or t3:<child>; bare thread ids are not accepted"
+    )
+}
+
+fn portable_optional_session(value: Option<&str>, harness: &str) -> Option<String> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let normalized = normalize_t3_native_id(harness, raw);
+    (crate::model::portable_cost_metadata(&normalized)
+        && !normalized.chars().any(char::is_whitespace)
+        && !crate::coordinate::is_placeholder(&normalized))
+    .then_some(normalized)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Reads the local T3 SQLite projection read-only with the fixed sqlite3 utility and fixed read-only flags, never project code."
+)]
+fn query_t3_sqlite_readonly(
+    database: &std::path::Path,
+    sql: &str,
+    bound: u64,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = match crate::child_command::command("sqlite3")
+        .args(["-readonly", "-batch", "-init", "/dev/null", "-json"])
+        .arg(database)
+        .arg(sql)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("sqlite3 is missing from PATH; cannot read T3 store");
+        }
+        Err(error) => {
+            anyhow::bail!("cannot run sqlite3 to read T3 store: {error}");
+        }
+    };
+    let mut stderr_handle = child.stderr.take();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(stderr) = stderr_handle.as_mut() {
+            let _ = stderr.take(4096).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut bytes = Vec::new();
+    let read_result = child
+        .stdout
+        .take()
+        .expect("piped stdout is present")
+        .take(bound + 1)
+        .read_to_end(&mut bytes);
+    if let Err(error) = read_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_thread.join();
+        anyhow::bail!("failed reading sqlite3 output from T3 store: {error}");
+    }
+    if bytes.len() as u64 > bound {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_thread.join();
+        anyhow::bail!("T3 store response exceeded {bound} bytes");
+    }
+    let status = child
+        .wait()
+        .map_err(|error| anyhow::anyhow!("failed waiting for sqlite3: {error}"))?;
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    if !status.success() {
+        let msg = String::from_utf8_lossy(&stderr_bytes);
+        let first = msg.lines().next().unwrap_or_default().trim();
+        anyhow::bail!("cannot read T3 store: sqlite3 exited with {status}: {first}");
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Vec::new());
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|error| anyhow::anyhow!("T3 store returned invalid JSON: {error}"))
+}
+
+fn embedded_json(
+    row: &serde_json::Value,
+    column: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    row[column]
+        .as_str()
+        .map(|cell| {
+            serde_json::from_str(cell)
+                .map_err(|_| anyhow::anyhow!("T3 store returned invalid JSON in {column} column"))
+        })
+        .transpose()
+}
+
+/// Resolve a T3 child thread link (`t3-thread://v2/<env>/<child>` or
+/// `t3:<child>`) to its native `(harness, session)` identity and canonical
+/// `t3-thread://v2/...` handle via a single read-only query against `T3Store`.
+///
+/// Refuses explicitly when no T3 store exists, `sqlite3` is missing, the
+/// environment ID mismatches, the child thread is absent, the native session
+/// is unprojected or unsupported, or multiple distinct native sessions match.
+pub(crate) fn resolve_t3_child_for_bind(raw_link: &str) -> anyhow::Result<ResolvedT3Bind> {
+    let parsed = parse_t3_bind_link(raw_link)?;
+    let store = store_candidate().ok_or_else(|| {
+        anyhow::anyhow!(
+            "no T3 store exists (missing home directory); set T3CODE_HOME to locate userdata/statev2.sqlite"
+        )
+    })?;
+    if !store.exists() {
+        anyhow::bail!(
+            "no T3 store exists (missing userdata/statev2.sqlite); T3CODE_HOME names its base directory"
+        );
+    }
+    let store_env = store.environment_id();
+    let canonical_handle = match parsed.env.as_deref() {
+        Some(link_env) => match store_env.as_deref() {
+            Some(env) if env == link_env => {
+                Some(format!("t3-thread://v2/{env}/{}", parsed.child_thread_id))
+            }
+            Some(env) => {
+                anyhow::bail!(
+                    "T3 environment mismatch: link names {link_env}, local T3 store serves {env}"
+                );
+            }
+            None => {
+                anyhow::bail!(
+                    "T3 environment mismatch: link names {link_env}, but local T3 store has no userdata/environment-id"
+                );
+            }
+        },
+        None => store_env
+            .as_deref()
+            .filter(|env| is_canonical_t3_segment(env))
+            .map(|env| format!("t3-thread://v2/{env}/{}", parsed.child_thread_id)),
+    };
+
+    let id_sql = t3::sql_literal(&parsed.child_thread_id)?;
+    let sql = format!(
+        "SELECT \
+         (SELECT json_object(\
+           'title', title, \
+           'active', active_provider_thread_id, \
+           'deleted', deleted_at IS NOT NULL, \
+           'forked_from', CASE WHEN json_valid(payload_json) THEN coalesce(\
+             json_extract(payload_json, '$.forkedFrom.nativeId'), \
+             json_extract(payload_json, '$.forkedFromSessionId'), \
+             json_extract(payload_json, '$.forked_from')\
+           ) END, \
+           'forked_from_driver', CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.forkedFrom.driver') END\
+         ) FROM orchestration_v2_projection_threads WHERE thread_id = {id_sql}) AS thread, \
+         (SELECT json_group_array(json_object(\
+           'provider_thread_id', provider_thread_id, \
+           'last_run_ordinal', last_run_ordinal, \
+           'driver', CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.driver') END, \
+           'native_id', CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END\
+         )) FROM (\
+           SELECT provider_thread_id, last_run_ordinal, payload_json \
+           FROM orchestration_v2_projection_provider_threads \
+           WHERE thread_id = {id_sql} \
+           ORDER BY last_run_ordinal DESC, provider_thread_id \
+           LIMIT {MAX_BIND_PROVIDER_THREADS}\
+         )) AS providers, \
+         (SELECT json_object(\
+           'parent_thread_id', s.thread_id, \
+           'origin', s.origin, \
+           'driver', s.driver, \
+           'parent_driver', CASE WHEN json_valid(ppt.payload_json) THEN json_extract(ppt.payload_json, '$.nativeThreadRef.driver') END, \
+           'parent_native_id', CASE WHEN json_valid(ppt.payload_json) THEN json_extract(ppt.payload_json, '$.nativeThreadRef.nativeId') END\
+         ) FROM orchestration_v2_projection_subagents AS s \
+         LEFT JOIN orchestration_v2_projection_threads AS pt ON pt.thread_id = s.thread_id \
+         LEFT JOIN orchestration_v2_projection_provider_threads AS ppt \
+           ON ppt.thread_id = s.thread_id \
+           AND ppt.provider_thread_id = coalesce(s.provider_thread_id, pt.active_provider_thread_id) \
+         WHERE s.child_thread_id = {id_sql} \
+         ORDER BY s.updated_at DESC \
+         LIMIT 1) AS subagent"
+    );
+
+    crate::perf::count("t3_advisory_reads", 1);
+    let rows = query_t3_sqlite_readonly(&store.database(), &sql, MAX_BIND_QUERY_BYTES)?;
+    let row = rows.first().ok_or_else(|| {
+        anyhow::anyhow!(
+            "T3 store returned no row for child thread {}",
+            parsed.child_thread_id
+        )
+    })?;
+
+    let thread = embedded_json(row, "thread")?;
+    let subagent = embedded_json(row, "subagent")?;
+    if thread.is_none() && subagent.is_none() {
+        anyhow::bail!(
+            "T3 child thread {} not found in local T3 store",
+            parsed.child_thread_id
+        );
+    }
+
+    let providers = embedded_json(row, "providers")?
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default();
+    let mut distinct_sessions = BTreeSet::<(String, String)>::new();
+    let mut unsupported_drivers = BTreeSet::<String>::new();
+    for entry in &providers {
+        let Some(driver) = entry["driver"].as_str().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let Some(raw_native) = entry["native_id"].as_str().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        match t3_harness_of(driver) {
+            Some(harness) => {
+                let normalized = normalize_t3_native_id(harness, raw_native.trim());
+                if !normalized.is_empty() {
+                    distinct_sessions.insert((harness.to_owned(), normalized));
+                }
+            }
+            None => {
+                unsupported_drivers.insert(driver.to_owned());
+            }
+        }
+    }
+
+    if distinct_sessions.is_empty() {
+        if !unsupported_drivers.is_empty() {
+            let list = unsupported_drivers
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "T3 child thread {} has no supported native session projected (unsupported driver: {list})",
+                parsed.child_thread_id
+            );
+        }
+        anyhow::bail!(
+            "T3 child thread {} has no native session projected yet",
+            parsed.child_thread_id
+        );
+    }
+    if distinct_sessions.len() > 1 {
+        let list = distinct_sessions
+            .iter()
+            .map(|(h, s)| format!("{h}:{s}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow::bail!(
+            "T3 child thread {} is ambiguous: {} distinct native sessions projected ({list})",
+            parsed.child_thread_id,
+            distinct_sessions.len()
+        );
+    }
+
+    let (harness, session) = distinct_sessions.into_iter().next().unwrap();
+    if !crate::model::portable_cost_metadata(&session) || session.chars().any(char::is_whitespace) {
+        anyhow::bail!(
+            "T3 child thread {} resolved to a nonportable native session id",
+            parsed.child_thread_id
+        );
+    }
+
+    let parent_session = subagent.as_ref().and_then(|sub| {
+        if sub["origin"].as_str() != Some("provider_native") {
+            return None;
+        }
+        let parent_driver = sub["parent_driver"].as_str()?;
+        if t3_harness_of(parent_driver) != Some(harness.as_str()) {
+            return None;
+        }
+        portable_optional_session(sub["parent_native_id"].as_str(), &harness)
+            .filter(|parent| parent != &session)
+    });
+
+    let forked_from = thread.as_ref().and_then(|t| {
+        if let Some(driver) = t["forked_from_driver"].as_str() {
+            if t3_harness_of(driver) != Some(harness.as_str()) {
+                return None;
+            }
+        }
+        portable_optional_session(t["forked_from"].as_str(), &harness)
+            .filter(|origin| origin != &session)
+    });
+
+    Ok(ResolvedT3Bind {
+        harness,
+        session,
+        handle: canonical_handle,
+        parent_session,
+        forked_from,
+    })
+}
+
+fn delegate_child_native_pairs(delegate: &ExchangeDelegate) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for ns in &delegate.child_native_sessions {
+        let Some(raw_id) = ns.native_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let harness = ns
+            .harness
+            .as_deref()
+            .or_else(|| ns.driver.as_deref().and_then(t3_harness_of));
+        let Some(harness) = harness else {
+            continue;
+        };
+        let normalized = normalize_t3_native_id(harness, raw_id.trim());
+        if !normalized.is_empty() {
+            let pair = (harness.to_owned(), normalized);
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+    }
+    pairs
+}
+
+fn delegate_is_covered(
+    delegate: &ExchangeDelegate,
+    store_env: Option<&str>,
+    child_pairs: &[(String, String)],
+    bound_sessions: &BTreeSet<(String, String)>,
+    bound_handles: &BTreeSet<String>,
+    participant_sessions: &BTreeSet<(String, String)>,
+) -> bool {
+    if let Some(link) = delegate.child_link.as_deref() {
+        if bound_handles.contains(link) {
+            return true;
+        }
+    }
+    if let (Some(cid), Some(env)) = (delegate.child_thread_id.as_deref(), store_env) {
+        if bound_handles.contains(&format!("t3-thread://v2/{env}/{cid}")) {
+            return true;
+        }
+    }
+    child_pairs
+        .iter()
+        .any(|pair| bound_sessions.contains(pair) || participant_sessions.contains(pair))
+}
+
+fn delegate_bind_hint(
+    delegate: &ExchangeDelegate,
+    store_env: Option<&str>,
+    unbound_dispatch_id: Option<&str>,
+) -> String {
+    let dispatch = unbound_dispatch_id.unwrap_or("<dispatch>");
+    let link = delegate
+        .child_link
+        .as_deref()
+        .map(str::to_owned)
+        .or_else(|| {
+            delegate
+                .child_thread_id
+                .as_deref()
+                .map(|cid| match store_env {
+                    Some(env) if is_canonical_t3_segment(env) && is_canonical_t3_segment(cid) => {
+                        format!("t3-thread://v2/{env}/{cid}")
+                    }
+                    _ => format!("t3:{cid}"),
+                })
+        })
+        .unwrap_or_else(|| "<child-link>".to_string());
+    format!("arc run bind {dispatch} --t3 {link}")
+}
+
+fn matching_provider_threads_for_set<'a>(
+    native_sessions: &'a [ExchangeNativeSession],
+    sessions: &BTreeSet<(String, String)>,
+) -> BTreeSet<&'a str> {
+    if sessions.is_empty() {
+        return BTreeSet::new();
+    }
+    native_sessions
+        .iter()
+        .filter(|ns| {
+            let (Some(h), Some(s)) = (ns.harness.as_deref(), ns.native_id.as_deref()) else {
+                return false;
+            };
+            let normalized = normalize_t3_native_id(h, s.trim());
+            sessions.contains(&(h.to_owned(), normalized))
+        })
+        .map(|ns| ns.provider_thread_id.as_str())
+        .collect()
+}
+
+fn collect_unbound_t3_delegates(
+    states: &[&ChangeState],
+    extra_sessions: &[(String, String, Option<String>)],
+    bound_sessions: &BTreeSet<(String, String)>,
+    bound_handles: &BTreeSet<String>,
+    participant_sessions: &BTreeSet<(String, String)>,
+    unbound_dispatch_by_change: &BTreeMap<String, Option<String>>,
+) -> Vec<UnmeasuredT3Delegate> {
+    let Some(store) = discover_store() else {
+        return Vec::new();
+    };
+    let store_env = store.environment_id();
+
+    let mut thread_ids = BTreeSet::<String>::new();
+    let mut thread_changes = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut thread_sessions = BTreeMap::<String, BTreeSet<(String, String)>>::new();
+    let mut native_pairs = BTreeSet::<(String, String)>::new();
+    let mut native_changes = BTreeMap::<(String, String), BTreeSet<String>>::new();
+
+    for state in states {
+        let (tids, pairs) = collect_change_thread_hints(state, store_env.as_deref());
+        for tid in tids {
+            thread_changes
+                .entry(tid.clone())
+                .or_default()
+                .insert(state.change_id.clone());
+            thread_ids.insert(tid);
+        }
+        for pair in pairs {
+            native_changes
+                .entry(pair.clone())
+                .or_default()
+                .insert(state.change_id.clone());
+            native_pairs.insert(pair);
+        }
+    }
+    for (h, s, change_id) in extra_sessions {
+        if has_t3_driver(h) && !s.trim().is_empty() {
+            let pair = (h.clone(), normalize_t3_native_id(h, s.trim()));
+            if let Some(cid) = change_id {
+                native_changes
+                    .entry(pair.clone())
+                    .or_default()
+                    .insert(cid.clone());
+            }
+            native_pairs.insert(pair);
+        }
+    }
+
+    if !native_pairs.is_empty() {
+        let resolved: Vec<((String, String), Option<String>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = native_pairs
+                .into_iter()
+                .map(|pair| {
+                    let store = &store;
+                    scope.spawn(move || {
+                        let tid = lookup_thread_for_native(store, &pair.0, &pair.1);
+                        (pair, tid)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        });
+        for (pair, tid) in resolved {
+            let Some(tid) = tid else {
+                continue;
+            };
+            thread_sessions
+                .entry(tid.clone())
+                .or_default()
+                .insert(pair.clone());
+            if let Some(changes) = native_changes.get(&pair) {
+                thread_changes
+                    .entry(tid.clone())
+                    .or_default()
+                    .extend(changes.iter().cloned());
+            }
+            thread_ids.insert(tid);
+        }
+    }
+
+    if thread_ids.is_empty() {
+        return Vec::new();
+    }
+
+    let thread_data: BTreeMap<String, ThreadDelegateData> = std::thread::scope(|scope| {
+        let handles: Vec<_> = thread_ids
+            .into_iter()
+            .map(|tid| {
+                let store = &store;
+                scope.spawn(move || {
+                    let data = read_thread_data(store, &tid);
+                    (tid, data)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .filter_map(|(tid, data)| Some((tid, data?)))
+            .collect()
+    });
+
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::<(String, String)>::new();
+    for (thread_id, data) in thread_data {
+        let matching_pts = match &data {
+            ThreadDelegateData::Full {
+                native_sessions, ..
+            } => thread_sessions
+                .get(&thread_id)
+                .map(|sessions| matching_provider_threads_for_set(native_sessions, sessions))
+                .unwrap_or_default(),
+            _ => BTreeSet::new(),
+        };
+        let single_change = thread_changes.get(&thread_id).and_then(|changes| {
+            (changes.len() == 1)
+                .then(|| changes.iter().next().cloned())
+                .flatten()
+        });
+        let single_unbound_dispatch = single_change
+            .as_deref()
+            .and_then(|cid| unbound_dispatch_by_change.get(cid))
+            .and_then(|opt| opt.as_deref());
+
+        for delegate in data.delegates() {
+            if !matching_pts.is_empty() {
+                if let Some(parent_pt) = delegate.parent_provider_thread_id.as_deref() {
+                    if !matching_pts.contains(parent_pt) {
+                        continue;
+                    }
+                }
+            }
+            let child_pairs = delegate_child_native_pairs(delegate);
+            if delegate_is_covered(
+                delegate,
+                store_env.as_deref(),
+                &child_pairs,
+                bound_sessions,
+                bound_handles,
+                participant_sessions,
+            ) {
+                continue;
+            }
+            if !seen.insert((thread_id.clone(), delegate.subagent_id.clone())) {
+                continue;
+            }
+            let bind_hint =
+                delegate_bind_hint(delegate, store_env.as_deref(), single_unbound_dispatch);
+            let child_link = delegate.child_link.clone().or_else(|| {
+                delegate.child_thread_id.as_deref().and_then(|cid| {
+                    store_env
+                        .as_deref()
+                        .filter(|env| is_canonical_t3_segment(env) && is_canonical_t3_segment(cid))
+                        .map(|env| format!("t3-thread://v2/{env}/{cid}"))
+                })
+            });
+            out.push(UnmeasuredT3Delegate {
+                basis: EXCHANGE_BASIS,
+                authoritative: false,
+                thread_id: thread_id.clone(),
+                subagent_id: delegate.subagent_id.clone(),
+                status: delegate.status.clone(),
+                driver: delegate.driver.clone(),
+                child_thread_id: delegate.child_thread_id.clone(),
+                child_title: delegate.child_title.clone(),
+                child_link,
+                child_native_sessions: child_pairs
+                    .into_iter()
+                    .map(|(h, s)| format!("{h}:{s}"))
+                    .collect(),
+                change_id: single_change.clone(),
+                bind_hint,
+            });
+        }
+    }
+    out
+}
+
+/// Read unbound, non-participant T3 host delegates for `arc run cost` /
+/// `arc cost`. Returns empty silently when no T3 store exists.
+pub(crate) fn unmeasured_cost_delegates(
+    states: &[&ChangeState],
+    extra_sessions: &[(String, String, Option<String>)],
+    bound_sessions: &BTreeSet<(String, String)>,
+    bound_handles: &BTreeSet<String>,
+    participant_sessions: &BTreeSet<(String, String)>,
+    unbound_dispatch_by_change: &BTreeMap<String, Option<String>>,
+) -> Vec<UnmeasuredT3Delegate> {
+    collect_unbound_t3_delegates(
+        states,
+        extra_sessions,
+        bound_sessions,
+        bound_handles,
+        participant_sessions,
+        unbound_dispatch_by_change,
+    )
+}
+
+/// Read advisory unbound T3 host delegates for `arc run list`.
+/// Returns empty silently when no T3 store exists.
+pub(crate) fn unbound_delegates_for_run_list(
+    states: &[&ChangeState],
+    extra_sessions: &[(String, String, Option<String>)],
+    bound_sessions: &BTreeSet<(String, String)>,
+    bound_handles: &BTreeSet<String>,
+    unbound_dispatch_by_change: &BTreeMap<String, Option<String>>,
+) -> Vec<UnmeasuredT3Delegate> {
+    let empty_participants = BTreeSet::new();
+    collect_unbound_t3_delegates(
+        states,
+        extra_sessions,
+        bound_sessions,
+        bound_handles,
+        &empty_participants,
+        unbound_dispatch_by_change,
+    )
+}
+
+fn is_active_delegate_status(status: &str) -> bool {
+    status.eq_ignore_ascii_case("running")
+        || status.eq_ignore_ascii_case("queued")
+        || status.eq_ignore_ascii_case("pending")
+        || status.eq_ignore_ascii_case("waiting")
+}
+
+/// Read compact advisory unbound T3 delegate counts and bind hint for one
+/// in-flight `arc progress` item. Returns `None` silently outside T3.
+pub(crate) fn progress_change_delegates(
+    state: &ChangeState,
+    bound_sessions: &BTreeSet<(String, String)>,
+    bound_handles: &BTreeSet<String>,
+    unbound_dispatch_id: Option<&str>,
+) -> Option<ProgressT3Delegates> {
+    let store = discover_store()?;
+    let store_env = store.environment_id();
+    let owner = state.claim.as_ref().map(|c| &c.owner);
+    let thread_id = resolve_rescue_thread(&store, state, owner, store_env.as_deref())?;
+    let data = read_thread_data(&store, &thread_id)?;
+
+    let mut sessions = BTreeSet::<(String, String)>::new();
+    if let (Some(h), Some(s)) = (
+        state.opened_harness.as_deref(),
+        state.opened_session.as_deref(),
+    ) {
+        if has_t3_driver(h) && !s.trim().is_empty() {
+            sessions.insert((h.to_owned(), normalize_t3_native_id(h, s.trim())));
+        }
+    }
+    if let Some(owner) = owner {
+        if has_t3_driver(&owner.harness) && !owner.session.trim().is_empty() {
+            sessions.insert((
+                owner.harness.clone(),
+                normalize_t3_native_id(&owner.harness, owner.session.trim()),
+            ));
+        }
+    }
+    let matching_pts = match &data {
+        ThreadDelegateData::Full {
+            native_sessions, ..
+        } => matching_provider_threads_for_set(native_sessions, &sessions),
+        _ => BTreeSet::new(),
+    };
+    let empty_participants = BTreeSet::new();
+
+    let mut unbound = Vec::new();
+    for delegate in data.delegates() {
+        if !matching_pts.is_empty() {
+            if let Some(parent_pt) = delegate.parent_provider_thread_id.as_deref() {
+                if !matching_pts.contains(parent_pt) {
+                    continue;
+                }
+            }
+        }
+        let child_pairs = delegate_child_native_pairs(delegate);
+        if delegate_is_covered(
+            delegate,
+            store_env.as_deref(),
+            &child_pairs,
+            bound_sessions,
+            bound_handles,
+            &empty_participants,
+        ) {
+            continue;
+        }
+        unbound.push(delegate);
+    }
+    if unbound.is_empty() {
+        return None;
+    }
+    let active_count = unbound
+        .iter()
+        .filter(|d| is_active_delegate_status(&d.status))
+        .count();
+    let sample = unbound
+        .iter()
+        .find(|d| is_active_delegate_status(&d.status))
+        .copied()
+        .unwrap_or(unbound[0]);
+    let bind_hint = Some(delegate_bind_hint(
+        sample,
+        store_env.as_deref(),
+        unbound_dispatch_id,
+    ));
+    Some(ProgressT3Delegates {
+        basis: EXCHANGE_BASIS,
+        authoritative: false,
+        thread_id,
+        unbound_count: unbound.len(),
+        active_count,
+        bind_hint,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2629,5 +3499,48 @@ mod tests {
         std::fs::create_dir_all(&home_with_sym_wt_root).unwrap();
         symlink(&worktrees, home_with_sym_wt_root.join("worktrees")).unwrap();
         assert!(worktree_root_from_home(&home_with_sym_wt_root).is_none());
+    }
+
+    #[test]
+    fn parse_t3_bind_link_accepts_v2_and_t3_scheme_and_rejects_bare_or_v1() {
+        let v2 = parse_t3_bind_link("t3-thread://v2/env-1/child:delegated%3A1").unwrap();
+        assert_eq!(v2.env.as_deref(), Some("env-1"));
+        assert_eq!(v2.child_thread_id, "child:delegated%3A1");
+
+        let short = parse_t3_bind_link("t3:child-42").unwrap();
+        assert_eq!(short.env, None);
+        assert_eq!(short.child_thread_id, "child-42");
+
+        for bad in [
+            "",
+            "bare-child-id",
+            "t3-thread://v1/child-42",
+            "http://localhost:3773/env-1/child-42",
+            "t3-thread://v2/env-1/a/b",
+            "t3-thread://v2/env-1/../child",
+            "t3-thread://v2//child",
+            "t3-thread://v2/env-1/",
+            "t3:",
+            "t3:~/bad",
+            "t3:bad\\path",
+        ] {
+            assert!(
+                parse_t3_bind_link(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_pi_native_id_extracts_session_id_from_recording_path() {
+        assert_eq!(
+            normalize_t3_native_id(
+                "pi",
+                "/home/u/.pi/agent/sessions/proj/2026-12-20T00-00-00-000Z_pi-sess-1.jsonl"
+            ),
+            "pi-sess-1"
+        );
+        assert_eq!(normalize_t3_native_id("pi", "pi-sess-1"), "pi-sess-1");
+        assert_eq!(normalize_t3_native_id("codex", "codex-123"), "codex-123");
     }
 }

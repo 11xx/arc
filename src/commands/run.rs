@@ -179,6 +179,8 @@ pub fn open_deferrals(events: &[Event]) -> Vec<OpenDeferral> {
 struct RunListDocument {
     schema: &'static str,
     runs: Vec<RunRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    t3_delegates: Vec<crate::host::t3::UnmeasuredT3Delegate>,
 }
 
 #[derive(Debug, Serialize)]
@@ -527,8 +529,11 @@ pub fn end_run(ctx: &Ctx, dispatch_event_id: &str, ending: EndingInput) -> Resul
 
 /// Who executed a dispatched run, as the caller learned it.
 pub struct BindingInput {
-    pub executor_harness: String,
-    pub executor_session: String,
+    pub executor_harness: Option<String>,
+    pub executor_session: Option<String>,
+    /// Optional local T3 child thread link (`t3-thread://v2/<env>/<child>` or
+    /// `t3:<child>`) resolved to harness, session, and canonical handle.
+    pub t3: Option<String>,
     pub handle: Option<String>,
     pub forked_from: Option<String>,
     /// The session that spawned the executor as its native child.
@@ -547,19 +552,60 @@ pub fn bind_run(ctx: &Ctx, dispatch_event_id: &str, binding: BindingInput) -> Re
     let BindingInput {
         executor_harness,
         executor_session,
+        t3,
         handle,
         forked_from,
         parent_session,
         role,
     } = binding;
-    for (flag, value, harness) in [
-        ("--executor-harness", Some(&executor_harness), true),
-        ("--executor-session", Some(&executor_session), false),
-        ("--handle", handle.as_ref(), false),
-        ("--forked-from", forked_from.as_ref(), false),
-        ("--parent-session", parent_session.as_ref(), false),
+    let resolved_t3 = if let Some(link) = t3.as_deref() {
+        if executor_harness.is_some() || executor_session.is_some() {
+            bail!("run bind refused: --t3 cannot be combined with --executor-harness or --executor-session");
+        }
+        if handle.is_some() {
+            bail!("run bind refused: --t3 cannot be combined with --handle");
+        }
+        Some(
+            crate::host::t3::resolve_t3_child_for_bind(link)
+                .map_err(|error| anyhow::anyhow!("run bind refused: --t3: {error:#}"))?,
+        )
+    } else {
+        None
+    };
+    let (executor_harness, executor_session, handle, forked_from, parent_session) =
+        match resolved_t3 {
+            Some(resolved) => (
+                resolved.harness,
+                resolved.session,
+                resolved.handle,
+                forked_from.or(resolved.forked_from),
+                parent_session.or(resolved.parent_session),
+            ),
+            None => (
+                executor_harness
+                    .context("run bind refused: pass --executor-harness and --executor-session, or --t3 <link>")?,
+                executor_session
+                    .context("run bind refused: pass --executor-harness and --executor-session, or --t3 <link>")?,
+                handle,
+                forked_from,
+                parent_session,
+            ),
+        };
+    let from_t3 = t3.is_some();
+    for (flag, value, harness, allow_t3_handle) in [
+        ("--executor-harness", Some(&executor_harness), true, false),
+        ("--executor-session", Some(&executor_session), false, false),
+        ("--handle", handle.as_ref(), false, true),
+        ("--forked-from", forked_from.as_ref(), false, false),
+        ("--parent-session", parent_session.as_ref(), false, false),
     ] {
-        if let Some(defect) = value.and_then(|value| binding_defect(value, harness)) {
+        if let Some(defect) = value.and_then(|value| {
+            if allow_t3_handle && crate::model::is_canonical_t3_thread_handle(value) {
+                None
+            } else {
+                binding_defect(value, harness)
+            }
+        }) {
             bail!("run bind refused: {flag}: {defect}; omit a value nobody established");
         }
     }
@@ -613,7 +659,7 @@ pub fn bind_run(ctx: &Ctx, dispatch_event_id: &str, binding: BindingInput) -> Re
             dispatch_event_id: dispatch_event_id.to_string(),
             executor_harness: executor_harness.clone(),
             executor_session: executor_session.clone(),
-            handle,
+            handle: handle.clone(),
             forked_from,
             parent_session: parent_session.clone(),
             role,
@@ -625,6 +671,11 @@ pub fn bind_run(ctx: &Ctx, dispatch_event_id: &str, binding: BindingInput) -> Re
             println!("run bound: {executor_harness} child {executor_session} of session {parent}")
         }
         None => println!("run bound: {executor_harness} session {executor_session}"),
+    }
+    if from_t3 {
+        if let Some(handle) = &handle {
+            println!("handle: {handle}");
+        }
     }
     println!("event: {}", event.event_id);
     Ok(())
@@ -774,6 +825,8 @@ pub fn list_runs(ctx: &Ctx, json: bool) -> Result<()> {
     let local = std::cell::OnceCell::new();
     let mut gaps = HashMap::new();
     let read = std::cell::OnceCell::new();
+    let want_t3 = crate::host::t3::has_store();
+    let mut t3_states = Vec::new();
     for id in changes {
         match store.holds_change(id) {
             Ok(true) => {}
@@ -794,19 +847,80 @@ pub fn list_runs(ctx: &Ctx, json: bool) -> Result<()> {
             gaps.insert(id, "change-unavailable");
             continue;
         };
-        if !crate::operator_corrections::applies(&state) {
-            continue;
+        if crate::operator_corrections::applies(&state) {
+            let journal =
+                local.get_or_init(|| crate::operator_corrections::local_journal(ctx).ok());
+            corrections.extend(by_dispatch(crate::operator_corrections::derive(
+                &state,
+                &rounds,
+                journal
+                    .as_ref()
+                    .map(|(dir, events)| (dir.as_path(), events.as_slice())),
+                false,
+            )));
         }
-        let journal = local.get_or_init(|| crate::operator_corrections::local_journal(ctx).ok());
-        corrections.extend(by_dispatch(crate::operator_corrections::derive(
-            &state,
-            &rounds,
-            journal
-                .as_ref()
-                .map(|(dir, events)| (dir.as_path(), events.as_slice())),
-            false,
-        )));
+        if want_t3 {
+            t3_states.push(state);
+        }
     }
+    let t3_delegates = if want_t3 && !rounds.is_empty() {
+        let mut bound_sessions = std::collections::BTreeSet::new();
+        let mut bound_handles = std::collections::BTreeSet::new();
+        let mut extra_sessions = Vec::new();
+        let mut unbound_dispatches: std::collections::BTreeMap<String, Option<String>> =
+            std::collections::BTreeMap::new();
+        for event in &events {
+            if let Payload::RunBound {
+                executor_harness,
+                executor_session,
+                handle,
+                ..
+            } = &event.payload
+            {
+                bound_sessions.insert((executor_harness.clone(), executor_session.clone()));
+                if let Some(h) = handle {
+                    bound_handles.insert(h.clone());
+                }
+            }
+        }
+        for round in &rounds {
+            let change_id = match &round.subject {
+                Some(RunSubject::Change { id }) => Some(id.clone()),
+                _ => None,
+            };
+            if let (Some(h), Some(s)) = (
+                round.dispatch.harness.as_deref(),
+                round.dispatch.session.as_deref(),
+            ) {
+                extra_sessions.push((h.to_owned(), s.to_owned(), change_id.clone()));
+            }
+            if let Some(binding) = &round.binding {
+                extra_sessions.push((
+                    binding.executor_harness.clone(),
+                    binding.executor_session.clone(),
+                    change_id.clone(),
+                ));
+            }
+            if round.binding.is_none() {
+                if let Some(id) = change_id {
+                    unbound_dispatches
+                        .entry(id)
+                        .and_modify(|slot| *slot = None)
+                        .or_insert_with(|| Some(round.dispatch.event_id.clone()));
+                }
+            }
+        }
+        let state_refs: Vec<_> = t3_states.iter().collect();
+        crate::host::t3::unbound_delegates_for_run_list(
+            &state_refs,
+            &extra_sessions,
+            &bound_sessions,
+            &bound_handles,
+            &unbound_dispatches,
+        )
+    } else {
+        Vec::new()
+    };
     let rows = rounds
         .iter()
         .rev()
@@ -831,6 +945,7 @@ pub fn list_runs(ctx: &Ctx, json: bool) -> Result<()> {
         let document = RunListDocument {
             schema: RUN_LIST_SCHEMA,
             runs: rows,
+            t3_delegates,
         };
         println!("{}", serde_json::to_string_pretty(&document)?);
         return Ok(());
@@ -871,6 +986,12 @@ pub fn list_runs(ctx: &Ctx, json: bool) -> Result<()> {
         println!("{heading}  {} round(s)", group.len());
         for row in group {
             print_round(row);
+        }
+    }
+    if !t3_delegates.is_empty() {
+        println!("t3 delegates (advisory, t3-projection, authoritative: false):");
+        for delegate in &t3_delegates {
+            println!("  {}", delegate.text_line());
         }
     }
     Ok(())

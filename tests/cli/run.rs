@@ -2026,3 +2026,330 @@ fn history_rewrite_grouped_subcommands_preserve_map_mode_and_dispatch() {
     let resolved = stdout(repo.arc(&repo.root).args(["history", "resolve", &old_head]));
     assert_eq!(resolved.trim(), format!("{old_head} → {new_head}"));
 }
+
+fn write_t3_bind_fixture(t3_home: &Path, env_id: &str) {
+    let userdata = t3_home.join("userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::write(userdata.join("environment-id"), format!("{env_id}\n")).unwrap();
+    let db = userdata.join("statev2.sqlite");
+    let _ = fs::remove_file(&db);
+    let sql = "
+        CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            default_provider TEXT,
+            active_provider_thread_id TEXT,
+            deleted_at TEXT,
+            updated_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_provider_threads (
+            provider_thread_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            last_run_ordinal INTEGER,
+            payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_messages (
+            message_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            run_id TEXT,
+            provider_thread_id TEXT,
+            child_thread_id TEXT,
+            origin TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL,
+            driver TEXT,
+            provider_instance_id TEXT,
+            completion_delivery_state TEXT
+        );
+
+        INSERT INTO orchestration_v2_projection_threads VALUES
+            ('lead-1', 'Lead thread', 'codex', 'pt-lead', NULL, '2026-12-20T00:00:00Z', '{}'),
+            ('child:delegated%3A1', 'Child task', 'codex', 'pt-child', NULL, '2026-12-20T00:01:00Z', '{}'),
+            ('child-fork', 'Forked child', 'codex', 'pt-fork', NULL, '2026-12-20T00:02:00Z', '{\"forkedFrom\":{\"driver\":\"codex\",\"nativeId\":\"lead-sess\"}}'),
+            ('child-unproj', 'Unprojected child', 'codex', NULL, NULL, '2026-12-20T00:03:00Z', '{}'),
+            ('child-ambig', 'Ambiguous child', 'codex', 'pt-ambig-1', NULL, '2026-12-20T00:04:00Z', '{}');
+
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('pt-lead', 'lead-1', 1, '{\"nativeThreadRef\":{\"driver\":\"codex\",\"nativeId\":\"lead-sess\"}}'),
+            ('pt-child', 'child:delegated%3A1', 1, '{\"nativeThreadRef\":{\"driver\":\"codex\",\"nativeId\":\"child-sess\"}}'),
+            ('pt-fork', 'child-fork', 1, '{\"nativeThreadRef\":{\"driver\":\"codex\",\"nativeId\":\"fork-sess\"}}'),
+            ('pt-ambig-1', 'child-ambig', 1, '{\"nativeThreadRef\":{\"driver\":\"codex\",\"nativeId\":\"ambig-a\"}}'),
+            ('pt-ambig-2', 'child-ambig', 2, '{\"nativeThreadRef\":{\"driver\":\"claudeAgent\",\"nativeId\":\"ambig-b\"}}');
+
+        INSERT INTO orchestration_v2_projection_subagents VALUES
+            ('sub-child', 'lead-1', 'run-1', 'pt-lead', 'child:delegated%3A1', 'app_owned', 'running', '2026-12-20T00:01:00Z', NULL, '2026-12-20T00:01:00Z', 'codex', 'inst-1', 'pending'),
+            ('sub-fork', 'lead-1', 'run-2', 'pt-lead', 'child-fork', 'app_owned', 'completed', '2026-12-20T00:02:00Z', '2026-12-20T00:02:30Z', '2026-12-20T00:02:30Z', 'codex', 'inst-1', 'delivered');
+    ";
+    let status = Command::new("sqlite3")
+        .arg(&db)
+        .arg(sql)
+        .status()
+        .expect("sqlite3 must be installed for T3 bind tests");
+    assert!(status.success(), "failed to seed T3 bind fixture");
+}
+
+#[test]
+fn t3_run_bind_resolves_child_writes_ordinary_run_bound_and_lists_advisory_hints() {
+    let repo = Repo::new();
+    let t3_home = repo.home.join("t3-store");
+    let env_id = "11111111-2222-4333-8444-555555555555";
+    write_t3_bind_fixture(&t3_home, env_id);
+
+    let (change, wt, _) = change_with_patchset(&repo, "t3-bind-change");
+    let d1 = dispatch_against(&repo, "--change", &change);
+    let child_link = format!("t3-thread://v2/{env_id}/child:delegated%3A1");
+
+    // Associate the change with lead-1 by dispatching from lead-sess.
+    let d_lead = event_id(&stdout(
+        repo.arc(&wt)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "lead-sess")
+            .args([
+                "run",
+                "dispatch",
+                "--route",
+                "codex:gpt-5.6-luna#high",
+                "--worktree",
+                wt.to_str().unwrap(),
+                "--change",
+                &change,
+            ]),
+    ));
+    let _ = stdout(repo.arc(&repo.root).env("T3CODE_HOME", &t3_home).args([
+        "run",
+        "bind",
+        &d_lead,
+        "--t3",
+        &format!("t3-thread://v2/{env_id}/lead-1"),
+    ]));
+
+    // Outside T3, run list emits no advisory delegate noise.
+    let no_t3_json = json_stdout(repo.arc(&repo.root).args(["run", "list", "--json"]));
+    assert!(no_t3_json.get("t3_delegates").is_none(), "{no_t3_json}");
+    let no_t3_text = stdout(repo.arc(&repo.root).args(["run", "list"]));
+    assert!(!no_t3_text.contains("t3 delegates"), "{no_t3_text}");
+
+    // With T3 store present, run list surfaces advisory unbound delegates and exact bind hint.
+    let expected_hint = format!("arc run bind {d1} --t3 {child_link}");
+    let with_t3_json = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["run", "list", "--json"]),
+    );
+    let delegates = with_t3_json["t3_delegates"].as_array().unwrap();
+    assert_eq!(delegates.len(), 2, "{with_t3_json}");
+    let child_adv = delegates
+        .iter()
+        .find(|d| d["subagent_id"] == "sub-child")
+        .expect("sub-child advisory present");
+    assert_eq!(child_adv["authoritative"], false);
+    assert_eq!(child_adv["basis"], "t3-projection");
+    assert_eq!(child_adv["bind_hint"], expected_hint);
+
+    let with_t3_text = stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["run", "list"]),
+    );
+    assert!(
+        with_t3_text.contains("t3 delegates (advisory, t3-projection, authoritative: false):"),
+        "{with_t3_text}"
+    );
+    assert!(with_t3_text.contains(&expected_hint), "{with_t3_text}");
+
+    // Flag conflicts are rejected before any ledger read/write.
+    for bad_args in [
+        vec![
+            "run",
+            "bind",
+            &d1,
+            "--t3",
+            &child_link,
+            "--executor-harness",
+            "codex",
+        ],
+        vec![
+            "run",
+            "bind",
+            &d1,
+            "--t3",
+            &child_link,
+            "--executor-session",
+            "x",
+        ],
+        vec!["run", "bind", &d1, "--t3", &child_link, "--handle", "h"],
+    ] {
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(&bad_args)
+            .assert()
+            .failure();
+    }
+
+    // Explicit refusals for invalid/missing/mismatched/unprojected/ambiguous inputs.
+    let empty_home = repo.home.join("empty-t3");
+    let empty_bin = repo.home.join("empty-bin");
+    fs::create_dir_all(&empty_home).unwrap();
+    fs::create_dir_all(&empty_bin).unwrap();
+    let cases = [
+        (
+            "child:delegated%3A1",
+            t3_home.as_path(),
+            None,
+            "bare thread ids",
+        ),
+        (
+            "t3-thread://v1/child:delegated%3A1",
+            t3_home.as_path(),
+            None,
+            "v1 links",
+        ),
+        (
+            &child_link,
+            empty_home.as_path(),
+            None,
+            "no T3 store exists",
+        ),
+        (&child_link, t3_home.as_path(), Some(&empty_bin), "sqlite3"),
+        (
+            "t3-thread://v2/wrong-env/child:delegated%3A1",
+            t3_home.as_path(),
+            None,
+            "environment mismatch",
+        ),
+        (
+            &format!("t3-thread://v2/{env_id}/missing-child"),
+            t3_home.as_path(),
+            None,
+            "not found",
+        ),
+        (
+            &format!("t3-thread://v2/{env_id}/child-unproj"),
+            t3_home.as_path(),
+            None,
+            "no native session projected",
+        ),
+        (
+            &format!("t3-thread://v2/{env_id}/child-ambig"),
+            t3_home.as_path(),
+            None,
+            "ambiguous",
+        ),
+    ];
+    for (link, home, path_override, expected) in cases {
+        let mut cmd = repo.arc(&repo.root);
+        cmd.env("T3CODE_HOME", home);
+        if let Some(bin) = path_override {
+            cmd.env("PATH", bin);
+        }
+        let out = cmd
+            .args(["run", "bind", &d1, "--t3", link])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected refusal for {link} ({expected})"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected),
+            "expected {expected:?} in stderr for {link}, got: {stderr}"
+        );
+    }
+
+    // Bind the child via --t3: writes an ordinary RunBound event, no extra RunDispatched.
+    let bound_out = stdout(repo.arc(&repo.root).env("T3CODE_HOME", &t3_home).args([
+        "run",
+        "bind",
+        &d1,
+        "--t3",
+        &child_link,
+    ]));
+    assert!(
+        bound_out.contains("run bound: codex session child-sess"),
+        "{bound_out}"
+    );
+    assert!(
+        bound_out.contains(&format!("handle: {child_link}")),
+        "{bound_out}"
+    );
+    let bound_id = event_id(&bound_out);
+
+    // Repeating the same --t3 bind converges idempotently.
+    let retry_out = stdout(repo.arc(&repo.root).env("T3CODE_HOME", &t3_home).args([
+        "run",
+        "bind",
+        &d1,
+        "--t3",
+        &child_link,
+    ]));
+    assert!(
+        retry_out.contains("run already bound: codex session child-sess"),
+        "{retry_out}"
+    );
+    assert_eq!(event_id(&retry_out), bound_id);
+
+    // Verify stored event payload is an ordinary run-bound event with no new fields.
+    let raw_path = repo
+        .root
+        .join(format!(".git/arc/repository/events/{bound_id}.json"));
+    let raw_event: serde_json::Value =
+        serde_json::from_slice(&fs::read(raw_path).unwrap()).unwrap();
+    assert_eq!(raw_event["event_type"], "run-bound");
+    assert_eq!(raw_event["executor_harness"], "codex");
+    assert_eq!(raw_event["executor_session"], "child-sess");
+    assert_eq!(raw_event["handle"], child_link);
+    assert!(raw_event.get("parent_session").is_none() || raw_event["parent_session"].is_null());
+
+    // Binding the forked child via short t3:<child> populates forked_from and canonical handle.
+    let d_fork = dispatch_against(&repo, "--change", &change);
+    let fork_out = stdout(repo.arc(&repo.root).env("T3CODE_HOME", &t3_home).args([
+        "run",
+        "bind",
+        &d_fork,
+        "--t3",
+        "t3:child-fork",
+    ]));
+    assert!(
+        fork_out.contains("run bound: codex session fork-sess"),
+        "{fork_out}"
+    );
+    let fork_event_id = event_id(&fork_out);
+    let fork_event: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            repo.root
+                .join(format!(".git/arc/repository/events/{fork_event_id}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fork_event["event_type"], "run-bound");
+    assert_eq!(
+        fork_event["handle"],
+        format!("t3-thread://v2/{env_id}/child-fork")
+    );
+    assert_eq!(fork_event["forked_from"], "lead-sess");
+
+    // Once both delegates are bound, run list carries zero extra dispatches and omits t3_delegates.
+    let after_json = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["run", "list", "--json"]),
+    );
+    assert_eq!(
+        after_json["runs"].as_array().unwrap().len(),
+        3,
+        "{after_json}"
+    );
+    assert!(after_json.get("t3_delegates").is_none(), "{after_json}");
+}

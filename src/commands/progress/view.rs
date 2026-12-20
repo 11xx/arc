@@ -567,6 +567,27 @@ impl View {
                     if dispatch.bound { "" } else { ", unbound" }
                 )));
             }
+            if let Some(t3) = &row.t3_delegates {
+                let noun = if t3.unbound_count == 1 {
+                    "delegate"
+                } else {
+                    "delegates"
+                };
+                let active = if t3.active_count > 0 {
+                    format!(" ({} active)", t3.active_count)
+                } else {
+                    String::new()
+                };
+                let hint = t3
+                    .bind_hint
+                    .as_deref()
+                    .map(|h| format!("; {h}"))
+                    .unwrap_or_default();
+                parts.push(self.dim(&format!(
+                    "{} t3 {noun} unbound{active}{hint}",
+                    t3.unbound_count
+                )));
+            }
             if let Some(by) = &row.resolved_by {
                 parts.push(self.dim(&format!("by {}", by.target)));
             }
@@ -801,6 +822,7 @@ mod tests {
             proof_required: false,
             proved: false,
             proved_by: Vec::new(),
+            t3_delegates: None,
             last_activity_at: None,
         }
     }

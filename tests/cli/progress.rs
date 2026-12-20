@@ -6513,3 +6513,114 @@ fn progress_orders_newest_activity_first_separates_retire_candidates_and_folds_s
         3
     );
 }
+
+#[test]
+fn t3_advisory_delegates_surface_for_in_flight_items_and_stay_silent_outside_t3() {
+    let repo = Repo::new();
+    let t3_home = repo.home.join("t3-store");
+    let env_id = "33333333-4444-4555-8666-777777777777";
+    let file = start(&repo, &repo.root, "t3-prog", &["Ship T3 bridge"]);
+
+    write_t3_delegate_fixture(
+        &t3_home,
+        Some(env_id),
+        &[
+            ("lead-prog", "Lead progress", "codex", "lead-prog-sess"),
+            ("child-prog", "Child progress", "codex", "child-prog-sess"),
+        ],
+        &[T3FixtureDelegate {
+            subagent_id: "sub-prog-1",
+            thread_id: "lead-prog",
+            child_thread_id: Some("child-prog"),
+            origin: "app_owned",
+            status: "running",
+            driver: "codex",
+        }],
+    );
+
+    let begin_out = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "lead-prog-sess")
+            .args(["begin", "prog-t3-change"]),
+    );
+    let change = begin_out
+        .lines()
+        .find_map(|line| line.strip_prefix("change: "))
+        .unwrap()
+        .to_string();
+    let wt = repo.home.join(".worktrees").join("repo-prog-t3-change");
+    repo.commit(&wt, "prog-t3.txt", "prog\n", "test: seed prog-t3");
+    let _ = stdout(
+        repo.arc(&wt)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "lead-prog-sess")
+            .args(["snapshot", &change]),
+    );
+    progress(&repo, &repo.root, &["link", &file, "i1", &change]);
+
+    let dispatched = stdout(repo.arc(&repo.root).args([
+        "run",
+        "dispatch",
+        "--route",
+        "codex:gpt-5.6-luna#high",
+        "--worktree",
+        wt.to_str().unwrap(),
+        "--change",
+        &change,
+    ]));
+    let dispatch_id = dispatched
+        .lines()
+        .find_map(|line| line.strip_prefix("event: "))
+        .unwrap()
+        .to_string();
+
+    // Outside T3, arc progress stays silent with no t3_delegates field.
+    let no_t3_json = report(&repo, &repo.root, &[&file]);
+    let no_t3_item = &series(&no_t3_json, &file)["items"][0];
+    assert!(no_t3_item.get("t3_delegates").is_none(), "{no_t3_item}");
+    let no_t3_text = progress(&repo, &repo.root, &[&file]);
+    assert!(!no_t3_text.contains("t3 delegate"), "{no_t3_text}");
+
+    // With T3 store present, in-flight item surfaces non-authoritative count and bind hint.
+    let child_link = format!("t3-thread://v2/{env_id}/child-prog");
+    let expected_hint = format!("arc run bind {dispatch_id} --t3 {child_link}");
+    let with_t3_json = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["progress", &file, "--json"]),
+    );
+    assert_eq!(with_t3_json["schema"], "arc-progress/1");
+    let with_t3_item = &series(&with_t3_json, &file)["items"][0];
+    let adv = &with_t3_item["t3_delegates"];
+    assert_eq!(adv["authoritative"], false, "{with_t3_item}");
+    assert_eq!(adv["basis"], "t3-projection", "{with_t3_item}");
+    assert_eq!(adv["unbound_count"], 1, "{with_t3_item}");
+    assert_eq!(adv["active_count"], 1, "{with_t3_item}");
+    assert_eq!(adv["bind_hint"], expected_hint, "{with_t3_item}");
+
+    let with_t3_text = stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["progress", &file]),
+    );
+    assert!(
+        with_t3_text.contains("1 t3 delegate unbound (1 active)"),
+        "{with_t3_text}"
+    );
+    assert!(with_t3_text.contains(&expected_hint), "{with_t3_text}");
+
+    // Once bound via --t3, t3_delegates disappears.
+    repo.arc(&repo.root)
+        .env("T3CODE_HOME", &t3_home)
+        .args(["run", "bind", &dispatch_id, "--t3", &child_link])
+        .assert()
+        .success();
+    let after_json = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["progress", &file, "--json"]),
+    );
+    let after_item = &series(&after_json, &file)["items"][0];
+    assert!(after_item.get("t3_delegates").is_none(), "{after_item}");
+}

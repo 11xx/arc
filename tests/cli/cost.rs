@@ -3572,3 +3572,216 @@ fn run_cost_grouped_subcommands_match_top_level_cost() {
         .assert()
         .success();
 }
+
+#[test]
+fn t3_unmeasured_host_delegates_qualify_cost_until_explicitly_bound() {
+    let repo = Repo::new();
+    let t3_home = repo.home.join("t3-store");
+    let env_id = "22222222-3333-4444-8555-666666666666";
+    let userdata = t3_home.join("userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::write(userdata.join("environment-id"), format!("{env_id}\n")).unwrap();
+    let db = userdata.join("statev2.sqlite");
+
+    let lead_id = "019a0000-0000-7000-8000-000000000101";
+    let child_id = "019a0000-0000-7000-8000-000000000102";
+    let part_id = "019a0000-0000-7000-8000-000000000103";
+    pi_recording(&repo, lead_id, &[0.25], false);
+    pi_recording(&repo, child_id, &[0.50], false);
+    pi_recording(&repo, part_id, &[0.10], false);
+
+    let sql = format!(
+        "CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            default_provider TEXT,
+            active_provider_thread_id TEXT,
+            deleted_at TEXT,
+            updated_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_provider_threads (
+            provider_thread_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            last_run_ordinal INTEGER,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_messages (
+            message_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            run_id TEXT,
+            provider_thread_id TEXT,
+            child_thread_id TEXT,
+            origin TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL,
+            driver TEXT,
+            provider_instance_id TEXT,
+            completion_delivery_state TEXT
+         );
+         INSERT INTO orchestration_v2_projection_threads VALUES
+            ('lead-th', 'Lead', 'pi', 'pt-lead', NULL, '2026-12-20T00:00:00Z', '{{}}'),
+            ('child-th', 'Child delegate', 'pi', 'pt-child', NULL, '2026-12-20T00:01:00Z', '{{}}'),
+            ('part-th', 'Participant delegate', 'pi', 'pt-part', NULL, '2026-12-20T00:02:00Z', '{{}}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('pt-lead', 'lead-th', 1, '{{\"nativeThreadRef\":{{\"driver\":\"pi\",\"nativeId\":\"{lead_id}\"}}}}'),
+            ('pt-child', 'child-th', 1, '{{\"nativeThreadRef\":{{\"driver\":\"pi\",\"nativeId\":\"{child_id}\"}}}}'),
+            ('pt-part', 'part-th', 1, '{{\"nativeThreadRef\":{{\"driver\":\"pi\",\"nativeId\":\"{part_id}\"}}}}');
+         INSERT INTO orchestration_v2_projection_subagents VALUES
+            ('sub-unbound', 'lead-th', 'run-1', 'pt-lead', 'child-th', 'app_owned', 'completed', '2026-12-20T00:01:00Z', '2026-12-20T00:01:30Z', '2026-12-20T00:01:30Z', 'pi', 'inst-1', 'delivered'),
+            ('sub-part', 'lead-th', 'run-2', 'pt-lead', 'part-th', 'app_owned', 'completed', '2026-12-20T00:02:00Z', '2026-12-20T00:02:30Z', '2026-12-20T00:02:30Z', 'pi', 'inst-1', 'delivered');"
+    );
+    let status = Command::new("sqlite3")
+        .arg(&db)
+        .arg(&sql)
+        .status()
+        .expect("sqlite3 must be installed for T3 cost tests");
+    assert!(status.success(), "failed to seed T3 cost fixture");
+
+    let change = opened_change_id(&stdout(
+        acting(&repo, &repo.root, lead_id).args(["begin", "t3-cost-change"]),
+    ));
+    let wt = repo.home.join(".worktrees/repo-t3-cost-change");
+    repo.commit(&wt, "t3-cost.txt", "t3\n", "feat: t3 cost fixture");
+    stdout(acting(&repo, &wt, lead_id).args(["snapshot", &change]));
+    let lead_dispatch = dispatch(&repo, "--change", &change);
+    bind(&repo, &lead_dispatch, "pi", lead_id);
+    // Record part_id as a ledger participant (reviewer verdict with no RunBound).
+    acting(&repo, &wt, part_id)
+        .args([
+            "review",
+            &change,
+            "--verdict",
+            "comment-only",
+            "--body",
+            "participant check",
+        ])
+        .assert()
+        .success();
+
+    let usd_of = |doc: &Value| -> f64 {
+        usd(&doc["union"]).unwrap_or_else(|| panic!("no USD figure in {doc}"))
+    };
+
+    // Outside T3, zero unmeasured_host_delegates and baseline totals.
+    let without_t3 = json_stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "show", &change, "--json"]),
+    );
+    assert!(
+        without_t3.get("unmeasured_host_delegates").is_none(),
+        "{without_t3}"
+    );
+    let baseline_usd = usd_of(&without_t3);
+    assert!((baseline_usd - 0.35).abs() < 1e-6, "{without_t3}");
+
+    // With T3 store present and NO second dispatch yet:
+    // - only child-th (not participant part-th) is flagged unmeasured,
+    // - measured token and USD totals are unchanged (zero added for child-th),
+    // - coverage.assignment is incomplete and qualifications incremented.
+    let child_link = format!("t3-thread://v2/{env_id}/child-th");
+    let placeholder_hint = format!("arc run bind <dispatch> --t3 {child_link}");
+
+    let with_t3 = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["run", "cost", "show", &change, "--json"]),
+    );
+    let unmeasured = with_t3["unmeasured_host_delegates"]
+        .as_array()
+        .expect("unmeasured_host_delegates present");
+    assert_eq!(unmeasured.len(), 1, "{with_t3}");
+    assert_eq!(unmeasured[0]["authoritative"], false);
+    assert_eq!(unmeasured[0]["basis"], "t3-projection");
+    assert_eq!(unmeasured[0]["child_thread_id"], "child-th");
+    assert_eq!(unmeasured[0]["bind_hint"], placeholder_hint);
+    assert!((usd_of(&with_t3) - baseline_usd).abs() < 1e-6, "{with_t3}");
+    let baseline_tokens = disjoint(&without_t3["union"], "total")["known_subtotal"]
+        .as_u64()
+        .or_else(|| disjoint(&without_t3["union"], "total")["amount"].as_u64());
+    let with_t3_tokens = disjoint(&with_t3["union"], "total")["known_subtotal"]
+        .as_u64()
+        .or_else(|| disjoint(&with_t3["union"], "total")["amount"].as_u64());
+    assert_eq!(with_t3_tokens, baseline_tokens, "{with_t3}");
+    assert_eq!(with_t3["coverage"]["assignment"]["status"], "incomplete");
+    assert!(
+        with_t3["table"]["coverage"]["qualifications"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "{with_t3}"
+    );
+    let expected_qualifier =
+        format!("1 T3 delegate on this thread unmeasured; bind with `{placeholder_hint}`");
+    assert!(
+        with_t3["coverage"]["assignment"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str() == Some(expected_qualifier.as_str())),
+        "{with_t3}"
+    );
+
+    let table_text = stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["run", "cost", "show", &change]),
+    );
+    assert!(table_text.contains(&expected_qualifier), "{table_text}");
+
+    let detail_text = stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["run", "cost", "show", &change, "--detail"]),
+    );
+    assert!(detail_text.contains(&expected_qualifier), "{detail_text}");
+
+    // Adding an unbound dispatch updates the bind hint to name that exact dispatch id.
+    let child_dispatch = dispatch(&repo, "--change", &change);
+    let expected_hint = format!("arc run bind {child_dispatch} --t3 {child_link}");
+    let with_dispatch = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["run", "cost", "show", &change, "--json"]),
+    );
+    assert_eq!(
+        with_dispatch["unmeasured_host_delegates"][0]["bind_hint"],
+        expected_hint
+    );
+
+    // Explicitly bind the child delegate via --t3; it leaves unmeasured_host_delegates
+    // and is measured exactly once as an executor.
+    repo.arc(&repo.root)
+        .env("T3CODE_HOME", &t3_home)
+        .args(["run", "bind", &child_dispatch, "--t3", &child_link])
+        .assert()
+        .success();
+    end_run(&repo, &child_dispatch);
+
+    let after_bind = json_stdout(
+        repo.arc(&repo.root)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["run", "cost", "show", &change, "--json"]),
+    );
+    assert!(
+        after_bind.get("unmeasured_host_delegates").is_none(),
+        "{after_bind}"
+    );
+    let child_rows: Vec<&Value> = after_bind["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["key"] == format!("pi:{child_id}"))
+        .collect();
+    assert_eq!(child_rows.len(), 1, "{after_bind}");
+    assert!((usd_of(&after_bind) - 0.85).abs() < 1e-6, "{after_bind}");
+}

@@ -5845,15 +5845,31 @@ RULES THAT CHANGE WHAT YOU DO
     tuple visible in text and in `binding.conflicts` in JSON. Equal imported
     tuples are harmless duplicate observations. Rebinding a conflicted
     dispatch refuses; no tuple establishes an exclusive assignment.
-    Binding identities carry no `/`, `\` or `~`; a refusal names the field
-    and a fixed reason without echoing a private locator. A held locator
-    refuses binding retries and run listings with a fixed diagnostic.
+    Binding identities carry no `/`, `\` or `~` (except canonical
+    `t3-thread://v2/<env>/<child>` links held in `handle`); a refusal names
+    the field and a fixed reason without echoing a private locator. A held
+    locator refuses binding retries and run listings with a fixed diagnostic.
     Cost reads qualify the affected assignment and preserve readable session
     figures. Imports and exports refuse nonportable bindings while
     preserving ledger events.
     `--forked-from` names the session in the executor's harness whose
     history it began as a copy of, and follows the validation and retry
     rules of `--executor-session`. Fork origins participate in binding tuples.
+  - `arc run bind <dispatch> --t3 <link>` resolves `executor_harness`,
+    `executor_session`, and canonical `t3-thread://v2/<env>/<child>` `handle`
+    from the local T3 projection (`T3CODE_HOME` or `~/.t3`) using a single
+    read-only SQLite query and writes an ordinary `RunBound` event without
+    writing `RunDispatched` or auto-binding. `<link>` accepts
+    `t3-thread://v2/<env>/<child>` or `t3:<child>` and conflicts with
+    `--executor-harness`, `--executor-session`, and `--handle`. It populates
+    `parent_session` only for same-harness `provider_native` children and
+    `forked_from` when recorded in the projection, and refuses cleanly when
+    no T3 store exists, `sqlite3` is missing, the environment ID mismatches,
+    the child thread is absent, the native session is unprojected or
+    unsupported, or multiple distinct native sessions match. When a local T3
+    store exists, `arc run list` and `arc progress` surface non-authoritative
+    (`authoritative: false`, `basis: "t3-projection"`) advisory delegate
+    entries with exact `arc run bind` hints; outside T3 they stay silent.
   - A lead that spawns a native child, a Claude Agent-tool subagent or a
     Codex `thread_spawn` thread, records it by hand as a run: `arc run
     dispatch --change <id> --route <route> --worktree <path>` before it
@@ -5941,6 +5957,15 @@ RULES THAT CHANGE WHAT YOU DO
     reason `no price table is loaded`; an invalid default table is reported
     and leaves it absent, and a named or environment table that cannot be read
     refuses.
+    When a local T3 store exists, `arc run cost` (and `arc cost`) checks
+    host-projected delegates on the change or thread read-only
+    (`authoritative: false`, `basis: "t3-projection"`). Any delegate whose
+    child native session is neither bound by `RunBound` nor counted as a
+    ledger participant adds zero to token or USD totals, appears in
+    `unmeasured_host_delegates` (omitted when empty) and text output with its
+    exact `arc run bind <dispatch> --t3 <link>` hint, and qualifies
+    `coverage.assignment` as incomplete (incrementing
+    `table.coverage.qualifications`). Outside T3 it emits nothing.
 
     A harness's native counters add only within that harness: a raw input sum across
     harnesses is refused and other native sums across harnesses are

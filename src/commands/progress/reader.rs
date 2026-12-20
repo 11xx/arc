@@ -132,6 +132,10 @@ pub(crate) struct ItemRow {
     /// Names of covering probes on the shipped brief that proved this item.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) proved_by: Vec<String>,
+    /// Non-authoritative advisory summary of unbound T3 host delegates on an
+    /// in-flight linked change (`basis: "t3-projection"`, `authoritative: false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) t3_delegates: Option<crate::host::t3::ProgressT3Delegates>,
     /// Latest recorded activity timestamp from the linked change (when linked).
     #[serde(skip)]
     pub(crate) last_activity_at: Option<DateTime<Utc>>,
@@ -291,6 +295,7 @@ impl ItemRow {
             proof_required: false,
             proved: false,
             proved_by: Vec::new(),
+            t3_delegates: None,
             last_activity_at: None,
         }
     }
@@ -462,6 +467,15 @@ pub(crate) struct Ledger {
     /// Each change's newest dispatch with no recorded end, gathered once
     /// from the repository events the change's reduction already read.
     dispatches: OnceLock<BTreeMap<String, Dispatch>>,
+    /// Bound sessions, bound handles, and single unbound dispatch per change
+    /// gathered from the same repository events read.
+    bindings: OnceLock<RepoBindings>,
+}
+
+struct RepoBindings {
+    sessions: BTreeSet<(String, String)>,
+    handles: BTreeSet<String>,
+    single_unbound_by_change: BTreeMap<String, Option<String>>,
 }
 
 impl Ledger {
@@ -509,6 +523,7 @@ impl Ledger {
             coordination: false,
             store: OnceLock::new(),
             dispatches: OnceLock::new(),
+            bindings: OnceLock::new(),
         }
     }
 
@@ -551,15 +566,37 @@ impl Ledger {
         let Some(store) = self.store()? else {
             return Ok(None);
         };
-        if self.dispatches.get().is_none() {
+        if self.dispatches.get().is_none() || self.bindings.get().is_none() {
             let events = store.repository_events()?;
             let _ = self.dispatches.set(open_dispatches(&events));
+            let _ = self.bindings.set(repo_bindings(&events));
         }
         Ok(self
             .dispatches
             .get()
             .and_then(|open| open.get(change))
             .cloned())
+    }
+
+    fn t3_delegates_for(
+        &self,
+        change: &str,
+        state: &ChangeState,
+    ) -> Option<crate::host::t3::ProgressT3Delegates> {
+        if !crate::host::t3::has_store() {
+            return None;
+        }
+        let bindings = self.bindings.get()?;
+        let unbound_dispatch_id = bindings
+            .single_unbound_by_change
+            .get(change)
+            .and_then(|opt| opt.as_deref());
+        crate::host::t3::progress_change_delegates(
+            state,
+            &bindings.sessions,
+            &bindings.handles,
+            unbound_dispatch_id,
+        )
     }
 
     /// The item as this ledger leaves it. An unlinked item's stage is what
@@ -609,6 +646,7 @@ impl Ledger {
         }
         if row.in_flight() {
             row.dispatch = self.open_dispatch(change)?;
+            row.t3_delegates = self.t3_delegates_for(change, &state);
             if let Some(dispatch_at) = row
                 .dispatch
                 .as_ref()
@@ -761,6 +799,41 @@ fn open_dispatches(events: &[crate::model::Event]) -> BTreeMap<String, Dispatch>
         );
     }
     open
+}
+
+fn repo_bindings(events: &[crate::model::Event]) -> RepoBindings {
+    let mut sessions = BTreeSet::new();
+    let mut handles = BTreeSet::new();
+    for event in events {
+        if let crate::model::Payload::RunBound {
+            executor_harness,
+            executor_session,
+            handle,
+            ..
+        } = &event.payload
+        {
+            sessions.insert((executor_harness.clone(), executor_session.clone()));
+            if let Some(h) = handle {
+                handles.insert(h.clone());
+            }
+        }
+    }
+    let mut single_unbound_by_change: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for round in crate::commands::run::rounds(events) {
+        if round.binding.is_none() {
+            if let Some(crate::commands::run::RunSubject::Change { id }) = &round.subject {
+                single_unbound_by_change
+                    .entry(id.clone())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert_with(|| Some(round.dispatch.event_id.clone()));
+            }
+        }
+    }
+    RepoBindings {
+        sessions,
+        handles,
+        single_unbound_by_change,
+    }
 }
 
 /// A registered project as a report reads it: both its journal events and its
