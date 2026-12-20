@@ -489,6 +489,11 @@ enum Cmd {
         /// given --journal-ref
         #[arg(long = "from-journal")]
         from_journal: Option<String>,
+        /// Open linked to a journal plan artifact (shorthand for
+        /// --from-journal restricted to plan artifacts; keeps the plan open
+        /// until its promoted changes close)
+        #[arg(long = "plan", value_name = "FILE", conflicts_with = "from_journal")]
+        plan: Option<String>,
         /// Link the opened change to one or more items of progress series,
         /// `<series>:<item>` (repeatable; see `arc progress link`). Checked
         /// from the journal before anything is written, the ledger included;
@@ -1151,6 +1156,10 @@ enum Cmd {
         /// reference that resolves it
         #[arg(long)]
         plan_ref: Option<String>,
+        /// Link this brief to a journal plan artifact without requiring
+        /// --plan-slice (accepts optional --plan-slice)
+        #[arg(long = "plan", value_name = "FILE", conflicts_with = "plan_ref")]
+        plan: Option<String>,
         /// Opaque plan slice slug implemented by this brief
         #[arg(long)]
         plan_slice: Option<String>,
@@ -3330,8 +3339,8 @@ enum Cmd {
         #[arg(long, requires = "provisional", conflicts_with = "for_replica")]
         for_forge: Option<String>,
         /// Changes to integrate. Several run as a queue, in dependency order,
-        /// stopping at the first that needs a person. Omit only when
-        /// selecting with --tag
+        /// stopping at the first that needs a person. Omit to infer the change
+        /// from the current worktree, or when selecting with --tag
         change: Vec<String>,
         /// Integrate every change carrying all supplied tags, in dependency order
         #[arg(long)]
@@ -7899,6 +7908,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             blocked_by,
             tag,
             from_journal,
+            plan,
             items,
             from_fork,
             dangerous,
@@ -7921,6 +7931,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 blocked_by,
                 tag,
                 from_journal,
+                plan,
                 items,
                 from_fork,
                 dangerous,
@@ -8267,6 +8278,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             version,
             scaffold,
             plan_ref,
+            plan,
             plan_slice,
             probes_json,
             probe,
@@ -8292,6 +8304,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 version,
                 scaffold,
                 plan_ref,
+                plan,
                 plan_slice,
                 probes_json,
                 probe,
@@ -9372,7 +9385,16 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             // the two spellings leaves no reading of what the run was asked
             // to land.
             let changes = match change.as_slice() {
-                [] => select(None)?.into_iter().collect::<Vec<_>>(),
+                [] => match select(None)? {
+                    Some(selected) => vec![selected],
+                    None if tag.is_empty() => {
+                        let store = ctx.store()?;
+                        context::infer_change(&store, &ctx.cwd)?
+                            .into_iter()
+                            .collect()
+                    }
+                    None => Vec::new(),
+                },
                 [one] => select(Some(one.clone()))?.into_iter().collect(),
                 many if flag_change.is_some() => {
                     bail!(

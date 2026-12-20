@@ -811,10 +811,15 @@ impl Ctx {
     }
 
     /// Say what identity is about to be recorded when nobody declared one.
-    /// The value is permanent once appended, so the moment to notice is now.
-    fn announce_assumed_identity(&self) {
+    /// A derived harness session corroborated by its session store is already
+    /// established by the recording, so only uncorroborated or Git-fallback
+    /// identities emit the warning. The value is permanent once appended, so
+    /// the moment to notice is now.
+    fn announce_assumed_identity(&self, session_verdict: Option<&SessionVerdict>) {
         if self.actor_source.declared()
             || self.on_behalf_of.is_some()
+            || (self.actor_source == ActorSource::Derived
+                && matches!(session_verdict, Some(SessionVerdict::Corroborated)))
             || self
                 .fallback_announced
                 .swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -1002,8 +1007,8 @@ impl Ctx {
         if crate::gate_budget::budgeted_payload(&payload) {
             store.adopt_budgets()?;
         }
-        self.announce_assumed_identity();
         let mut attribution = self.resolve_model();
+        self.announce_assumed_identity(attribution.session_verdict.as_ref());
         self.announce_model_unavailable(&attribution);
         if self
             .on_behalf_of

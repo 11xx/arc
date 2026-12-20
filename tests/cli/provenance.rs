@@ -2181,3 +2181,91 @@ fn snapshot_subject_history_survives_rewrite_and_exchange() {
     assert_eq!(status["review_subject"]["effective_author"], "Producer");
     assert_eq!(status["review_subject"]["invoker"], "tester");
 }
+
+#[test]
+fn corroborated_derived_session_suppresses_nobody_declared_one_warning() {
+    let repo = Repo::new();
+    let session = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+    let day = repo.home.join(".codex/sessions/2026/09/18");
+    fs::create_dir_all(&day).unwrap();
+    fs::write(
+        day.join(format!("rollout-2026-09-18T00-00-00-{session}.jsonl")),
+        "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.6-sol\"}}\n",
+    )
+    .unwrap();
+
+    // Matches `eval "$(arc env)"`: ARC_HARNESS + ARC_SESSION set, ARC_ACTOR unset.
+    let corroborated = repo
+        .arc(&repo.root)
+        .env_remove("ARC_ACTOR")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", session)
+        .args(["begin", "corroborated-derived"])
+        .output()
+        .unwrap();
+    assert!(
+        corroborated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&corroborated.stderr)
+    );
+    let corroborated_err = String::from_utf8_lossy(&corroborated.stderr);
+    assert!(
+        !corroborated_err.contains("nobody declared one"),
+        "corroborated derived session should not warn: {corroborated_err}"
+    );
+    let event: serde_json::Value = serde_json::from_str(
+        stdout(repo.arc(&repo.root).args([
+            "events",
+            "--change",
+            "corroborated-derived",
+            "--type",
+            "change-opened",
+        ]))
+        .trim(),
+    )
+    .unwrap();
+    assert_eq!(event["actor"], format!("codex:{session}"), "{event}");
+    assert_eq!(event["actor_source"], "derived", "{event}");
+    assert_eq!(event["session_resolution"], "corroborated", "{event}");
+    assert_eq!(event["model"], "gpt-5.6-sol", "{event}");
+
+    // Uncorroborated derived session (no store recording) still warns.
+    let uncorroborated = repo
+        .arc(&repo.root)
+        .env_remove("ARC_ACTOR")
+        .env("ARC_HARNESS", "test")
+        .env("ARC_SESSION", "session-a")
+        .args(["begin", "uncorroborated-derived"])
+        .output()
+        .unwrap();
+    assert!(
+        uncorroborated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&uncorroborated.stderr)
+    );
+    let uncorroborated_err = String::from_utf8_lossy(&uncorroborated.stderr);
+    assert!(
+        uncorroborated_err.contains("nobody declared one"),
+        "uncorroborated derived session must still warn: {uncorroborated_err}"
+    );
+
+    // GitFallback (no ARC_ACTOR, no harness session) still warns.
+    let git_fallback = repo
+        .arc(&repo.root)
+        .env_remove("ARC_ACTOR")
+        .env_remove("ARC_HARNESS")
+        .env_remove("ARC_SESSION")
+        .args(["begin", "git-fallback-warn"])
+        .output()
+        .unwrap();
+    assert!(
+        git_fallback.status.success(),
+        "{}",
+        String::from_utf8_lossy(&git_fallback.stderr)
+    );
+    let git_err = String::from_utf8_lossy(&git_fallback.stderr);
+    assert!(
+        git_err.contains("nobody declared one"),
+        "git-fallback must still warn: {git_err}"
+    );
+}

@@ -4688,6 +4688,7 @@ fn finish(ctx: &Ctx, store: &Store, intent: &landing::Intent) -> Result<()> {
         intent.members.len()
     );
     println!("event: {}", completion.event_id);
+    let mut landed_states = Vec::new();
     for member in &intent.members {
         if let Err(error) =
             super::gatekeeping::release_retention_refs(ctx, &member.change_id, Some(&member.head))
@@ -4697,7 +4698,11 @@ fn finish(ctx: &Ctx, store: &Store, intent: &landing::Intent) -> Result<()> {
                 member.change_id
             );
         }
+        if let Ok(state) = store.state(&member.change_id) {
+            landed_states.push(state);
+        }
     }
+    super::gatekeeping::advise_plan_promotions_for(store, &landed_states);
     let applied = landing::applied_ref(&intent.attempt);
     if gitio::fresh_read(|| gitio::ref_value(&ctx.cwd, &applied))?.is_some() {
         gitio::delete_ref(&ctx.cwd, &applied)?;

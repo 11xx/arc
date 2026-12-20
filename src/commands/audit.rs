@@ -1124,16 +1124,37 @@ pub(super) fn record_audit(
     );
     let named_auditor = named_auditor || named_model;
     // The auditor's own identity is the stronger fact and subsumes this one.
-    // An audit by a declared reviewer of work whose author arc invented is
-    // still worth saying: the pass was independent of a name nobody claimed.
-    if !named_auditor
-        && args.verdict == Verdict::Approved
-        && st.latest_patchset().is_some_and(|p| p.author_assumed())
-    {
-        eprintln!(
-            "warning: arc assumed the authoring identity of the audited work, so this audit \
-             shows that a review happened and not that it was independent of whoever wrote it."
-        );
+    // A derived authoring identity corroborated by its harness session store
+    // with a recorded model is established by that recording; only genuinely
+    // assumed authoring identities (Git fallback, or an uncorroborated or
+    // model-less derived session) warn here.
+    if !named_auditor && args.verdict == Verdict::Approved {
+        if let Some(patchset) = st
+            .debt_subject_patchset()
+            .or_else(|| st.latest_patchset())
+            .filter(|patchset| {
+                patchset.author_assumed()
+                    && !patchset_session_corroborated(&store, &change_id, patchset)
+            })
+        {
+            let source = patchset
+                .actor_source
+                .and_then(ActorSource::assumed_from)
+                .unwrap_or("an undeclared source");
+            let discharge_note = if st.debt.is_some() {
+                "; debt discharge still applies under policy for a declared auditor"
+            } else {
+                ""
+            };
+            eprintln!(
+                "warning: arc assumed the authoring identity {:?} on {} from {source} \
+                 (recorded without --actor, --contributors, or --on-behalf-of), so this audit \
+                 shows that a review happened and not that it was independent of whoever wrote \
+                 it{discharge_note}.",
+                patchset.effective_author(),
+                patchset.id,
+            );
+        }
     }
     // Recomputed from the ledger this audit just joined, rather than assumed
     // from the debt merely existing: an audit by somebody who wrote the work
@@ -1300,4 +1321,28 @@ fn integrated_revision(state: &ChangeState) -> Result<String> {
         .integrated_commit
         .clone()
         .context("change closed without an integration commit; nothing to audit")
+}
+
+/// Whether `patchset` came from a derived harness session corroborated by its
+/// session store with a recorded model.
+fn patchset_session_corroborated(
+    store: &Store,
+    change_id: &str,
+    patchset: &crate::state::Patchset,
+) -> bool {
+    if patchset.actor_source != Some(ActorSource::Derived) || patchset.model.is_none() {
+        return false;
+    }
+    let Ok(read) = store.read() else {
+        return false;
+    };
+    let Ok(events) = read.events(change_id) else {
+        return false;
+    };
+    events.iter().rev().any(|ev| {
+        matches!(
+            &ev.payload,
+            Payload::PatchsetAdded { patchset_id, .. } if patchset_id == &patchset.id
+        ) && ev.session_resolution == Some(SessionResolution::Corroborated)
+    })
 }

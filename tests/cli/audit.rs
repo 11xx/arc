@@ -5195,3 +5195,206 @@ fn resolve_batch_distinguishes_shipped_and_audit_dispositions_atomically() {
     );
     assert_eq!(after["findings"][&released], before["findings"][&released]);
 }
+
+#[test]
+fn audit_assumed_authoring_warning_skips_corroborated_derived_and_names_assumed_author() {
+    let repo = repo_forbidding_self_approval();
+
+    // Case (a): corroborated derived session with recorded model (from `eval "$(arc env)"`).
+    let session = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+    let day = repo.home.join(".codex/sessions/2026/09/18");
+    fs::create_dir_all(&day).unwrap();
+    fs::write(
+        day.join(format!("rollout-2026-09-18T00-00-00-{session}.jsonl")),
+        "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.6-sol\"}}\n",
+    )
+    .unwrap();
+    stdout(
+        repo.arc(&repo.root)
+            .env_remove("ARC_ACTOR")
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", session)
+            .args(["begin", "corroborated-author"]),
+    );
+    let wt_corr = repo.home.join(".worktrees/repo-corroborated-author");
+    repo.commit(&wt_corr, "corr.rs", "ok\n", "feat: corroborated work");
+    repo.arc(&wt_corr)
+        .env_remove("ARC_ACTOR")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", session)
+        .args(["snapshot", "corroborated-author"])
+        .assert()
+        .success();
+    repo.arc(&wt_corr)
+        .env_remove("ARC_ACTOR")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", session)
+        .args(["review", "corroborated-author", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "integrate",
+            "corroborated-author",
+            "--debt",
+            "no reviewer reachable",
+        ])
+        .assert()
+        .success();
+
+    let corr_audit = repo
+        .arc(&repo.root)
+        .args([
+            "--actor",
+            "claude:reviewer-1",
+            "--harness",
+            "claude",
+            "--model",
+            "claude-opus-4-7",
+            "audit",
+            "corroborated-author",
+            "--verdict",
+            "approved",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        corr_audit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&corr_audit.stderr)
+    );
+    let corr_out = String::from_utf8_lossy(&corr_audit.stdout);
+    let corr_err = String::from_utf8_lossy(&corr_audit.stderr);
+    assert!(corr_out.contains("debt discharged"), "{corr_out}");
+    assert!(
+        !corr_err.contains("assumed the authoring identity"),
+        "corroborated derived author should not emit assumed-authoring warning: {corr_err}"
+    );
+    assert!(
+        !corr_err.contains("shows that a review happened"),
+        "corroborated derived author should not emit non-independence warning: {corr_err}"
+    );
+
+    // Case (b): genuinely assumed GitFallback author names actor, patchset, source, and discharge.
+    stdout(repo.arc(&repo.root).args(["begin", "assumed-git-author"]));
+    let wt_git = repo.home.join(".worktrees/repo-assumed-git-author");
+    repo.commit(&wt_git, "git.rs", "ok\n", "feat: git-fallback work");
+    repo.arc(&wt_git)
+        .env_remove("ARC_ACTOR")
+        .env_remove("ARC_HARNESS")
+        .env_remove("ARC_SESSION")
+        .args(["snapshot", "assumed-git-author"])
+        .assert()
+        .success();
+    repo.arc(&wt_git)
+        .env_remove("ARC_ACTOR")
+        .env_remove("ARC_HARNESS")
+        .env_remove("ARC_SESSION")
+        .args(["review", "assumed-git-author", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "integrate",
+            "assumed-git-author",
+            "--debt",
+            "no reviewer reachable",
+        ])
+        .assert()
+        .success();
+
+    let git_audit = repo
+        .arc(&repo.root)
+        .args([
+            "--actor",
+            "auditor",
+            "audit",
+            "assumed-git-author",
+            "--verdict",
+            "approved",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        git_audit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&git_audit.stderr)
+    );
+    let git_out = String::from_utf8_lossy(&git_audit.stdout);
+    let git_err = String::from_utf8_lossy(&git_audit.stderr);
+    assert!(git_out.contains("debt discharged"), "{git_out}");
+    assert!(
+        git_err.contains(
+            "warning: arc assumed the authoring identity \"Tester\" on ps-01 from git config user.name"
+        ),
+        "{git_err}"
+    );
+    assert!(
+        git_err.contains("recorded without --actor, --contributors, or --on-behalf-of"),
+        "{git_err}"
+    );
+    assert!(
+        git_err.contains("shows that a review happened and not that it was independent"),
+        "{git_err}"
+    );
+    assert!(
+        git_err.contains("debt discharge still applies under policy for a declared auditor"),
+        "{git_err}"
+    );
+
+    // Case (c): uncorroborated derived session without model still warns with exact source.
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "assumed-derived-author"]),
+    );
+    let wt_uncorr = repo.home.join(".worktrees/repo-assumed-derived-author");
+    repo.commit(&wt_uncorr, "uncorr.rs", "ok\n", "feat: uncorroborated work");
+    repo.arc(&wt_uncorr)
+        .env_remove("ARC_ACTOR")
+        .env("ARC_HARNESS", "test")
+        .env("ARC_SESSION", "session-a")
+        .args(["snapshot", "assumed-derived-author"])
+        .assert()
+        .success();
+    repo.arc(&wt_uncorr)
+        .env_remove("ARC_ACTOR")
+        .env("ARC_HARNESS", "test")
+        .env("ARC_SESSION", "session-a")
+        .args(["review", "assumed-derived-author", "--verdict", "approved"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "integrate",
+            "assumed-derived-author",
+            "--debt",
+            "no reviewer reachable",
+        ])
+        .assert()
+        .success();
+
+    let uncorr_audit = repo
+        .arc(&repo.root)
+        .args([
+            "--actor",
+            "auditor",
+            "audit",
+            "assumed-derived-author",
+            "--verdict",
+            "approved",
+        ])
+        .output()
+        .unwrap();
+    assert!(uncorr_audit.status.success());
+    let uncorr_err = String::from_utf8_lossy(&uncorr_audit.stderr);
+    assert!(
+        uncorr_err.contains(
+            "warning: arc assumed the authoring identity \"test:session-a\" on ps-01 from the harness session"
+        ),
+        "{uncorr_err}"
+    );
+    assert!(
+        uncorr_err.contains("debt discharge still applies under policy for a declared auditor"),
+        "{uncorr_err}"
+    );
+}

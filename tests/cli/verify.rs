@@ -2664,6 +2664,8 @@ fn verify_all_rejects_missing_or_empty_gates_without_appending() {
             ),
             "{out}"
         );
+        assert!(out.contains(".arc/gates.toml"), "{out}");
+        assert!(out.contains("arc guide gates"), "{out}");
         assert_eq!(event_count(&repo, &change_id), before);
 
         let against_out =
@@ -2677,6 +2679,8 @@ fn verify_all_rejects_missing_or_empty_gates_without_appending() {
             ),
             "{against_out}"
         );
+        assert!(against_out.contains(".arc/gates.toml"), "{against_out}");
+        assert!(against_out.contains("arc guide gates"), "{against_out}");
         assert_eq!(event_count(&repo, &change_id), before);
 
         // Named --gate still refuses undeclared gates.

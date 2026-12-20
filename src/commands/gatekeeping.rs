@@ -858,7 +858,7 @@ fn verify_with_landing_and_role(
         let required = gates.required_for_event(&st.profile, event);
         if required.is_empty() {
             println!(
-                "no gates declared for profile {}; nothing was run (use `arc verify --command <cmd>` to record ad hoc verification)",
+                "no gates declared for profile {}; nothing was run (use `arc verify --command <cmd>` to record ad hoc verification); declare gates in .arc/gates.toml (see `arc guide gates`) so future runs verify automatically",
                 st.profile
             );
             return Ok(0);
@@ -2079,7 +2079,7 @@ fn verify_against(
     let required = declarations.required_for_event(&st.profile, event);
     if required.is_empty() {
         println!(
-            "no gates declared for profile {}; nothing was run (use `arc verify --command <cmd>` to record ad hoc verification)",
+            "no gates declared for profile {}; nothing was run (use `arc verify --command <cmd>` to record ad hoc verification); declare gates in .arc/gates.toml (see `arc guide gates`) so future runs verify automatically",
             st.profile
         );
         return Ok(0);
@@ -11857,21 +11857,46 @@ pub fn close(ctx: &Ctx, reference: &str, args: CloseArgs) -> Result<()> {
     Ok(())
 }
 
-/// Name the `journal consume` command when closing this change left its
-/// `journal_ref` plan with no open promotion. Best-effort: the closure it
-/// describes is already recorded, so a join that cannot be read is a warning
-/// rather than a failed close.
+/// Name the `journal conclusion` and `journal consume` commands when closing
+/// a change left any linked plan (`journal_ref` or latest brief `plan_ref`)
+/// with no open promotion. Best-effort: the closure it describes is already
+/// recorded, so a join that cannot be read is a warning rather than a failed
+/// close.
 pub(super) fn advise_plan_promotions(store: &Store, st: &crate::state::ChangeState) {
-    let Some(plan) = st.journal_ref.as_deref() else {
-        return;
-    };
-    match crate::journal::last_promotion_closed(store, plan) {
-        Ok(true) => eprintln!(
-            "advice: every promotion of {plan} has closed; consume it with \
-             `arc journal consume {plan}`"
-        ),
-        Ok(false) => {}
-        Err(error) => eprintln!("warning: could not check promotions of {plan}: {error:#}"),
+    advise_plan_promotions_for(store, std::slice::from_ref(st));
+}
+
+pub(super) fn advise_plan_promotions_for(store: &Store, states: &[crate::state::ChangeState]) {
+    let mut plans = Vec::new();
+    for st in states {
+        for plan in [
+            st.journal_ref.as_deref(),
+            st.latest_brief()
+                .and_then(|brief| brief.plan_ref.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !plans.contains(&plan) {
+                plans.push(plan);
+            }
+        }
+    }
+    for plan in plans {
+        match crate::journal::last_promotion_closed(store, plan) {
+            Ok(true) => {
+                let topic = crate::journal::parse_artifact_name(plan)
+                    .map(|(_, topic, _)| topic)
+                    .unwrap_or_else(|| "<topic>".to_string());
+                eprintln!(
+                    "advice: every promotion of {plan} has closed; record a conclusion with \
+                     `arc journal conclusion {topic}` and consume it with \
+                     `arc journal consume {plan} --outcome done`"
+                );
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("warning: could not check promotions of {plan}: {error:#}"),
+        }
     }
 }
 

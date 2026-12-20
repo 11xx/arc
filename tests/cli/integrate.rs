@@ -6111,3 +6111,222 @@ fn bare_dotfiles_guarded_integration_and_assert_integrated_route() {
         "{closed}"
     );
 }
+
+#[test]
+fn bare_integrate_infers_change_from_worktree_and_refuses_on_master() {
+    let repo = Repo::new();
+    let change_id = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "infer-me"])));
+    let wt = repo.home.join(".worktrees/repo-infer-me");
+    repo.commit(&wt, "infer.txt", "hello\n", "feat: inferred integrate");
+    stdout(repo.arc(&wt).args(["snapshot", &change_id]));
+    stdout(
+        repo.arc(&wt)
+            .args(["review", &change_id, "--verdict", "approved"]),
+    );
+
+    // On master, bare `arc integrate` still refuses with the selector error.
+    repo.arc(&repo.root)
+        .args(["integrate"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "provide a change or at least one --tag",
+        ));
+
+    // Inside the open change worktree, bare `arc integrate` infers and integrates it.
+    repo.arc(&wt).args(["integrate"]).assert().success();
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &change_id, "--json"]));
+    assert_eq!(status["closure"]["outcome"], "integrated", "{status}");
+    assert!(repo.root.join("infer.txt").exists());
+}
+
+#[test]
+fn plan_flag_links_changes_and_advises_on_integrate_and_land() {
+    let repo = Repo::new();
+    let write_journal = |topic: &str, kind: &str| -> String {
+        let path = stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "note", topic, "--kind", kind, "--body-file", "-"])
+                .write_stdin(format!("# {topic}\n")),
+        );
+        Path::new(path.trim())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let note_file = write_journal("not-a-plan", "note");
+    repo.arc(&repo.root)
+        .args(["begin", "reject-non-plan", "--plan", &note_file])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("not a plan"));
+
+    // 1. `arc begin --plan <plan>` links journal_ref and advises on `arc integrate`.
+    let begin_plan = write_journal("begin-plan-topic", "plan");
+    let c1 = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "from-plan-flag",
+        "--plan",
+        &begin_plan,
+    ])));
+    let wt1 = repo.home.join(".worktrees/repo-from-plan-flag");
+    repo.commit(&wt1, "p1.txt", "1\n", "feat: begin --plan");
+    stdout(repo.arc(&wt1).args(["snapshot", &c1]));
+    stdout(
+        repo.arc(&wt1)
+            .args(["review", &c1, "--verdict", "approved"]),
+    );
+    let int1 = repo
+        .arc(&repo.root)
+        .args(["integrate", &c1])
+        .output()
+        .unwrap();
+    assert!(
+        int1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&int1.stderr)
+    );
+    let int1_err = String::from_utf8_lossy(&int1.stderr);
+    assert!(
+        int1_err.contains(&format!("every promotion of {begin_plan} has closed")),
+        "{int1_err}"
+    );
+    assert!(
+        int1_err.contains("arc journal conclusion begin-plan-topic"),
+        "{int1_err}"
+    );
+    assert!(
+        int1_err.contains(&format!("arc journal consume {begin_plan} --outcome done")),
+        "{int1_err}"
+    );
+
+    // 2. `arc brief --plan <plan>` (without --plan-slice) links plan_ref and advises on `arc integrate`.
+    let brief_plan = write_journal("brief-plan-topic", "plan");
+    let c2 = opened_change_id(&stdout(
+        repo.arc(&repo.root).args(["begin", "brief-plan-flag"]),
+    ));
+    let wt2 = repo.home.join(".worktrees/repo-brief-plan-flag");
+    let brief_json = json_stdout(repo.arc(&wt2).args([
+        "brief",
+        &c2,
+        "--body",
+        "Whole-plan brief.",
+        "--plan",
+        &brief_plan,
+        "--json",
+    ]));
+    assert_eq!(brief_json["brief"]["plan_ref"], brief_plan, "{brief_json}");
+    assert!(brief_json["brief"]["plan_slice"].is_null(), "{brief_json}");
+    let brief_text = stdout(repo.arc(&wt2).args(["brief", &c2]));
+    assert!(
+        brief_text.contains(&format!("plan-ref: {brief_plan}")),
+        "{brief_text}"
+    );
+    repo.commit(&wt2, "p2.txt", "2\n", "feat: brief --plan");
+    stdout(repo.arc(&wt2).args(["snapshot", &c2]));
+    stdout(
+        repo.arc(&wt2)
+            .args(["review", &c2, "--verdict", "approved"]),
+    );
+    let int2 = repo
+        .arc(&repo.root)
+        .args(["integrate", &c2])
+        .output()
+        .unwrap();
+    assert!(
+        int2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&int2.stderr)
+    );
+    let int2_err = String::from_utf8_lossy(&int2.stderr);
+    assert!(
+        int2_err.contains(&format!("every promotion of {brief_plan} has closed")),
+        "{int2_err}"
+    );
+    assert!(
+        int2_err.contains("arc journal conclusion brief-plan-topic"),
+        "{int2_err}"
+    );
+    assert!(
+        int2_err.contains(&format!("arc journal consume {brief_plan} --outcome done")),
+        "{int2_err}"
+    );
+
+    // 3. `arc land` also advises when landing closes the last promotion of a brief-linked plan.
+    let land_repo = Repo::new();
+    fs::create_dir_all(land_repo.root.join(".arc")).unwrap();
+    land_repo.commit(
+        &land_repo.root,
+        ".arc/gates.toml",
+        "[gates.ok]\ncommand = \"true\"\n",
+        "test: declare landing gate",
+    );
+    let land_plan_path = stdout(
+        land_repo
+            .arc(&land_repo.root)
+            .args([
+                "journal",
+                "note",
+                "land-plan-topic",
+                "--kind",
+                "plan",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# land-plan-topic\n"),
+    );
+    let land_plan = Path::new(land_plan_path.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let c3 = opened_change_id(&stdout(
+        land_repo
+            .arc(&land_repo.root)
+            .args(["begin", "land-plan-flag"]),
+    ));
+    let wt3 = land_repo.home.join(".worktrees/repo-land-plan-flag");
+    stdout(land_repo.arc(&wt3).args([
+        "brief",
+        &c3,
+        "--body",
+        "Landed plan brief.",
+        "--plan-ref",
+        &land_plan,
+        "--plan-slice",
+        "slice-one",
+    ]));
+    land_repo.commit(&wt3, "p3.txt", "3\n", "feat: land brief --plan-ref");
+    stdout(land_repo.arc(&wt3).args(["snapshot", &c3]));
+    stdout(land_repo.arc(&wt3).args(["verify", &c3, "--all"]));
+    stdout(
+        land_repo
+            .arc(&wt3)
+            .args(["review", &c3, "--verdict", "approved"]),
+    );
+    let landed = land_repo
+        .arc(&land_repo.root)
+        .args(["land", &c3])
+        .output()
+        .unwrap();
+    assert!(
+        landed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&landed.stderr)
+    );
+    let land_err = String::from_utf8_lossy(&landed.stderr);
+    assert!(
+        land_err.contains(&format!("every promotion of {land_plan} has closed")),
+        "{land_err}"
+    );
+    assert!(
+        land_err.contains("arc journal conclusion land-plan-topic"),
+        "{land_err}"
+    );
+    assert!(
+        land_err.contains(&format!("arc journal consume {land_plan} --outcome done")),
+        "{land_err}"
+    );
+}

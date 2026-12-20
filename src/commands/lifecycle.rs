@@ -20,6 +20,7 @@ pub fn begin(
     blocked_by: Vec<String>,
     tags: Vec<String>,
     from_journal: Option<String>,
+    plan: Option<String>,
     items: Vec<String>,
     from_fork: Option<String>,
     dangerous: bool,
@@ -32,6 +33,13 @@ pub fn begin(
 ) -> Result<()> {
     let contribution_roles = super::roles::assertions(ctx, planned_by, orchestrated_by)?;
     ids::validate_slug(slug)?;
+    let from_journal = match plan {
+        Some(plan_file) => {
+            crate::journal::validate_plan_artifact(ctx, &plan_file)?;
+            Some(plan_file)
+        }
+        None => from_journal,
+    };
     if from_fork.is_some() && adopt.is_some() && base.is_none() {
         bail!(
             "--from-fork cannot be combined with --adopt without an explicit --base for recovery"
@@ -1267,6 +1275,7 @@ pub fn brief(
     version: Option<usize>,
     scaffold: Option<String>,
     plan_ref: Option<String>,
+    plan: Option<String>,
     plan_slice: Option<String>,
     probes_json: Option<String>,
     probes: Vec<String>,
@@ -1299,9 +1308,13 @@ pub fn brief(
     if !contribution_roles.is_empty() && !writing {
         bail!("--planned-by requires a brief write; use arc roles to assert roles directly");
     }
-    if plan_ref.is_some() != plan_slice.is_some() {
+    if (plan_ref.is_some() && plan_slice.is_none())
+        || (plan_ref.is_none() && plan.is_none() && plan_slice.is_some())
+    {
         bail!("--plan-ref and --plan-slice must be provided together");
     }
+    let has_plan_flag = plan.is_some();
+    let plan_ref = plan_ref.or(plan);
     if body_file.as_deref() == Some("-") && probes_json.as_deref() == Some("-") {
         bail!("--body-file - and --probes-json - cannot both read stdin");
     }
@@ -1319,13 +1332,14 @@ pub fn brief(
         let records_plan = plan_ref.is_some();
         let journal_lock =
             crate::journal::lock_begin_transitions(ctx, plan_ref.as_deref(), operator)?;
-        let plan_source = if let (Some(plan_ref), Some(plan_slice)) = (&plan_ref, &plan_slice) {
-            Some(crate::journal::plan_source(ctx, plan_ref, plan_slice)?)
+        let plan_source = if let Some(plan_ref) = &plan_ref {
+            let slice = plan_slice.as_deref().unwrap_or("whole");
+            Some(crate::journal::plan_source(ctx, plan_ref, slice)?)
         } else {
             None
         };
-        if plan_source.is_some() {
-            crate::ids::validate_slug(plan_slice.as_deref().unwrap_or_default())?;
+        if let Some(slice) = plan_slice.as_deref() {
+            crate::ids::validate_slug(slice)?;
         }
         // The body fills the scaffold template's slot, or follows a template
         // that has none; --scaffold with no --body or --body-file records the
@@ -1429,7 +1443,11 @@ pub fn brief(
                 previous.body.clone(),
                 title.or_else(|| previous.title.clone()),
                 plan_ref.or_else(|| previous.plan_ref.clone()),
-                plan_slice.or_else(|| previous.plan_slice.clone()),
+                if inherits_plan {
+                    previous.plan_slice.clone()
+                } else {
+                    plan_slice
+                },
                 if inherits_plan {
                     previous.plan_source.clone()
                 } else {
@@ -1612,6 +1630,9 @@ pub fn brief(
         bail!("--base requires --body-file, --body, or --scaffold");
     }
     if plan_ref.is_some() {
+        if has_plan_flag {
+            bail!("--plan requires --body-file, --body, or --scaffold");
+        }
         bail!("--plan-ref and --plan-slice require --body-file, --body, or --scaffold");
     }
     if !caused_by.is_empty() || cause_note.is_some() {
@@ -1665,9 +1686,11 @@ pub fn brief(
     if let Some(scaffold) = &selected.scaffold {
         println!("scaffold: {scaffold}");
     }
-    if let (Some(plan_ref), Some(plan_slice)) = (&selected.plan_ref, &selected.plan_slice) {
+    if let Some(plan_ref) = &selected.plan_ref {
         println!("plan-ref: {plan_ref}");
-        println!("plan-slice: {plan_slice}");
+        if let Some(plan_slice) = &selected.plan_slice {
+            println!("plan-slice: {plan_slice}");
+        }
         println!();
     }
     if let Some(source) = &selected.plan_source {
