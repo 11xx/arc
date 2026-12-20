@@ -1355,6 +1355,103 @@ fn t3_env_session_link_with(
     }
 }
 
+/// Strip trailing path separators (preserving a filesystem root such as `/`)
+/// so `fs::symlink_metadata` inspects a symlink itself rather than its target.
+fn strip_trailing_separators(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let mut end = bytes.len();
+        while end > 1 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
+    }
+    #[cfg(not(unix))]
+    {
+        path.components().collect()
+    }
+}
+
+fn is_real_dir(path: &std::path::Path) -> bool {
+    let trimmed = strip_trailing_separators(path);
+    std::fs::symlink_metadata(&trimmed)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+}
+
+/// Resolve the local T3 home directory without requiring the SQLite store to
+/// exist. Honors non-empty `T3CODE_HOME` first, then an active `ARC_SANDBOX`
+/// prefix (`<sandbox>/.t3`), and finally `$HOME/.t3`.
+fn resolve_t3_home() -> Option<std::path::PathBuf> {
+    if let Some(raw) = std::env::var_os("T3CODE_HOME") {
+        let path = std::path::PathBuf::from(raw);
+        if !path.to_string_lossy().trim().is_empty() {
+            return Some(path);
+        }
+    }
+    if let Ok(Some(prefix)) = crate::config::sandbox() {
+        return Some(prefix.join(".t3"));
+    }
+    Some(crate::config::real_home().ok()?.join(".t3"))
+}
+
+fn worktree_root_from_home(t3_home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let t3_home = strip_trailing_separators(t3_home);
+    if !is_real_dir(&t3_home) {
+        return None;
+    }
+    let worktrees = t3_home.join("worktrees");
+    if !is_real_dir(&worktrees) {
+        return None;
+    }
+    std::fs::canonicalize(&worktrees).ok()
+}
+
+/// Return the canonical T3 linked-worktree root (`<t3_home>/worktrees`) when
+/// both `<t3_home>` and `<t3_home>/worktrees` exist as real directories
+/// (neither is a symlink).
+pub(crate) fn worktree_root() -> Option<std::path::PathBuf> {
+    let home = resolve_t3_home()?;
+    worktree_root_from_home(&home)
+}
+
+fn is_linked_worktree_under(
+    canonical_root: &std::path::Path,
+    cwd: &std::path::Path,
+    toplevel: &std::path::Path,
+    primary: &std::path::Path,
+) -> bool {
+    let trimmed_top = strip_trailing_separators(toplevel);
+    let trimmed_cwd = strip_trailing_separators(cwd);
+    if !is_real_dir(&trimmed_top) || !is_real_dir(&trimmed_cwd) {
+        return false;
+    }
+    let Ok(canonical_top) = std::fs::canonicalize(&trimmed_top) else {
+        return false;
+    };
+    let Ok(canonical_primary) = std::fs::canonicalize(primary) else {
+        return false;
+    };
+    canonical_top != canonical_root
+        && canonical_top.starts_with(canonical_root)
+        && canonical_top != canonical_primary
+}
+
+/// Return true when `(cwd, toplevel)` sits inside a non-symlinked linked
+/// worktree strictly under the verified T3 worktree root and is not the
+/// repository's primary worktree. Path detection alone gates this check;
+/// `T3CODE_THREAD_ID` is not required.
+pub(crate) fn is_linked_worktree(cwd: &std::path::Path, toplevel: &std::path::Path) -> bool {
+    let Some(root) = worktree_root() else {
+        return false;
+    };
+    let Ok(primary) = crate::gitio::primary_worktree(toplevel) else {
+        return false;
+    };
+    is_linked_worktree_under(&root, cwd, toplevel, &primary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1740,5 +1837,51 @@ mod tests {
                 "expected UnknownEnvironment for env {bad_env:?}"
             );
         }
+    }
+
+    #[test]
+    fn worktree_root_and_linked_worktree_checks_reject_symlinks_and_primary() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let real_home = base.path().join("t3-home");
+        let worktrees = real_home.join("worktrees");
+        let wt = worktrees.join("proj/wt-1");
+        let sub = wt.join("src");
+        let primary = base.path().join("repo");
+        let outside = base.path().join("outside-wt");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let root = worktree_root_from_home(&real_home).expect("real t3 worktrees root");
+        assert_eq!(root, std::fs::canonicalize(&worktrees).unwrap());
+        assert!(is_linked_worktree_under(&root, &wt, &wt, &primary));
+        assert!(is_linked_worktree_under(&root, &sub, &wt, &primary));
+        assert!(!is_linked_worktree_under(
+            &root, &worktrees, &worktrees, &primary
+        ));
+        assert!(!is_linked_worktree_under(&root, &wt, &wt, &wt));
+        assert!(!is_linked_worktree_under(
+            &root, &outside, &outside, &primary
+        ));
+
+        // Symlinked candidate checkout itself is rejected.
+        let sym_wt = worktrees.join("proj/sym-wt");
+        symlink(&wt, &sym_wt).unwrap();
+        assert!(!is_linked_worktree_under(&root, &sym_wt, &sym_wt, &primary));
+
+        // Symlinked T3 home (with and without trailing slash) is rejected.
+        let sym_home = base.path().join("sym-home");
+        symlink(&real_home, &sym_home).unwrap();
+        assert!(worktree_root_from_home(&sym_home).is_none());
+        let sym_home_slash = std::path::PathBuf::from(format!("{}/", sym_home.display()));
+        assert!(worktree_root_from_home(&sym_home_slash).is_none());
+
+        // Symlinked worktrees directory is rejected.
+        let home_with_sym_wt_root = base.path().join("t3-sym-wt-root");
+        std::fs::create_dir_all(&home_with_sym_wt_root).unwrap();
+        symlink(&worktrees, home_with_sym_wt_root.join("worktrees")).unwrap();
+        assert!(worktree_root_from_home(&home_with_sym_wt_root).is_none());
     }
 }

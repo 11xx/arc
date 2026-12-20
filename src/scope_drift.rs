@@ -446,6 +446,8 @@ mod tests {
                 worktree: None,
                 worktree_created: false,
                 worktree_owner_token: None,
+                branch_created: None,
+                checkout_host: None,
                 journal_ref: None,
                 journal_ref_digest: None,
                 from_fork: None,

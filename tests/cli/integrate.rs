@@ -6448,3 +6448,143 @@ fn plan_flag_links_changes_and_advises_on_integrate_and_land() {
         "{land_err}"
     );
 }
+
+#[test]
+fn cleanup_keeps_t3_host_worktree_and_adopted_branch() {
+    let repo = repo_with_gates();
+    let t3_home = repo.home.join("cleanup-t3");
+    let wt = t3_home.join("worktrees/repo/t3-host-wt");
+    fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git(
+        &repo.root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "t3/host-feat",
+            wt.to_str().unwrap(),
+        ],
+    );
+    let begin_out = stdout(
+        repo.arc(&wt)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["begin", "host-feat"]),
+    );
+    let id = opened_change_id(&begin_out);
+    repo.commit(&wt, "host.txt", "host\n", "feat: host change");
+    stdout(repo.arc(&wt).args(["snapshot", &id]));
+    repo.arc(&wt)
+        .args(["verify", &id, "--gate", "smoke"])
+        .assert()
+        .success();
+    repo.arc(&wt)
+        .args(["review", &id, "--verdict", "approved"])
+        .assert()
+        .success();
+
+    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    assert!(
+        out.contains(&format!(
+            "kept worktree {}: host-owned (t3); settling the T3 thread releases it",
+            wt.display()
+        )),
+        "{out}"
+    );
+    assert!(wt.exists(), "host-owned T3 worktree must be kept");
+    assert!(!git_out(&repo.root, &["branch", "--list", "t3/host-feat"]).is_empty());
+
+    // Even when the host worktree is removed externally beforehand so the
+    // adopted branch is unattached, branch_created: false prevents deletion.
+    let wt_ext = t3_home.join("worktrees/repo/t3-ext-wt");
+    git(
+        &repo.root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "t3/ext-feat",
+            wt_ext.to_str().unwrap(),
+        ],
+    );
+    let ext_begin = stdout(
+        repo.arc(&wt_ext)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["begin", "ext-feat"]),
+    );
+    let ext_id = opened_change_id(&ext_begin);
+    repo.commit(&wt_ext, "ext.txt", "ext\n", "feat: ext host change");
+    stdout(repo.arc(&wt_ext).args(["snapshot", &ext_id]));
+    repo.arc(&wt_ext)
+        .args(["verify", &ext_id, "--gate", "smoke"])
+        .assert()
+        .success();
+    repo.arc(&wt_ext)
+        .args(["review", &ext_id, "--verdict", "approved"])
+        .assert()
+        .success();
+    git(
+        &repo.root,
+        &["worktree", "remove", wt_ext.to_str().unwrap()],
+    );
+    assert!(!wt_ext.exists());
+
+    let ext_out = stdout(
+        repo.arc(&repo.root)
+            .args(["integrate", &ext_id, "--cleanup"]),
+    );
+    assert!(
+        ext_out.contains("kept branch t3/ext-feat: not created by arc"),
+        "{ext_out}"
+    );
+    assert!(
+        !git_out(&repo.root, &["branch", "--list", "t3/ext-feat"]).is_empty(),
+        "adopted branch must survive cleanup even when unattached"
+    );
+
+    // Normal arc-created branch (branch_created: Some(true)) still deletes on cleanup.
+    let (arc_id, arc_wt) = approved_change(&repo, "arc-created", "arc.txt", "arc\n");
+    let arc_state = json_stdout(repo.arc(&repo.root).args(["show", &arc_id, "--json"]));
+    assert_eq!(arc_state["branch_created"], true);
+    let arc_out = stdout(
+        repo.arc(&repo.root)
+            .args(["integrate", &arc_id, "--cleanup"]),
+    );
+    assert!(
+        arc_out.contains("deleted branch arc/arc-created"),
+        "{arc_out}"
+    );
+    assert!(!arc_wt.exists());
+    assert!(git_out(&repo.root, &["branch", "--list", "arc/arc-created"]).is_empty());
+}
+
+#[test]
+fn cleanup_ignores_checkout_host_when_worktree_created_is_true() {
+    let repo = repo_with_gates();
+    let (id, wt) = approved_change(&repo, "host-provenance-only", "prov.txt", "prov\n");
+    let dir = repo.root.join(".git/arc/changes").join(&id).join("events");
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let mut event: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if event["event_type"] == "change-opened" {
+            event["checkout_host"] = "t3".into();
+            fs::write(path, serde_json::to_vec(&event).unwrap()).unwrap();
+        }
+    }
+    let state = json_stdout(repo.arc(&repo.root).args(["show", &id, "--json"]));
+    assert_eq!(state["worktree_created"], true);
+    assert_eq!(state["checkout_host"], "t3");
+
+    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    assert!(out.contains("removed worktree"), "{out}");
+    assert!(
+        out.contains("deleted branch arc/host-provenance-only"),
+        "{out}"
+    );
+    assert!(!wt.exists());
+    assert!(git_out(
+        &repo.root,
+        &["branch", "--list", "arc/host-provenance-only"]
+    )
+    .is_empty());
+}

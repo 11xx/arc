@@ -2041,6 +2041,14 @@ pub struct ChangeState {
     pub worktree_created: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_owner_token: Option<String>,
+    /// Whether `arc begin` created the branch (`Some(true)`), adopted an
+    /// existing branch (`Some(false)`), or predates this record (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_created: Option<bool>,
+    /// Host that owns the linked checkout (for example `"t3"`), strictly
+    /// provenance for messages and residue reporting, never cleanup authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_host: Option<String>,
     /// The slot lease the change's checkout holds or held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<SlotRecord>,
@@ -2890,6 +2898,8 @@ pub fn reduce_with_repository(
                 final_round_max_lines,
                 milestone_final_round_max_lines,
                 inherited_must_read,
+                branch_created,
+                checkout_host,
             } => (
                 ChangeState {
                     budget_raises: Vec::new(),
@@ -2920,6 +2930,8 @@ pub fn reduce_with_repository(
                     worktree: worktree.clone(),
                     worktree_created: *worktree_created,
                     worktree_owner_token: worktree_owner_token.clone(),
+                    branch_created: *branch_created,
+                    checkout_host: checkout_host.clone(),
                     slot: None,
                     opened_by: ev.actor.clone(),
                     opened_on_behalf_of: ev.on_behalf_of.clone(),
@@ -3071,6 +3083,7 @@ pub fn reduce_with_repository(
                 worktree,
                 worktree_created,
                 worktree_owner_token,
+                checkout_host,
             } => {
                 if branch != &state.branch {
                     bail!(
@@ -3081,6 +3094,7 @@ pub fn reduce_with_repository(
                 state.worktree = Some(worktree.clone());
                 state.worktree_created = *worktree_created;
                 state.worktree_owner_token = worktree_owner_token.clone();
+                state.checkout_host = checkout_host.clone();
             }
             Payload::SlotLeased {
                 root,
@@ -7823,6 +7837,10 @@ mod closed_cache_codec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_owner_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_created: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout_host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         slot: Option<SlotRecord>,
         opened_by: String,
         opened_on_behalf_of: Option<String>,
@@ -7947,6 +7965,8 @@ mod closed_cache_codec {
                 worktree,
                 worktree_created,
                 worktree_owner_token,
+                branch_created,
+                checkout_host,
                 slot,
                 opened_by,
                 opened_on_behalf_of,
@@ -8055,6 +8075,8 @@ mod closed_cache_codec {
                 worktree: worktree.clone(),
                 worktree_created: *worktree_created,
                 worktree_owner_token: worktree_owner_token.clone(),
+                branch_created: *branch_created,
+                checkout_host: checkout_host.clone(),
                 slot: slot.clone(),
                 opened_by: opened_by.clone(),
                 opened_on_behalf_of: opened_on_behalf_of.clone(),
@@ -8166,6 +8188,8 @@ mod closed_cache_codec {
                 worktree: self.worktree,
                 worktree_created: self.worktree_created,
                 worktree_owner_token: self.worktree_owner_token,
+                branch_created: self.branch_created,
+                checkout_host: self.checkout_host,
                 slot: self.slot,
                 opened_by: self.opened_by,
                 opened_on_behalf_of: self.opened_on_behalf_of,
@@ -8476,6 +8500,8 @@ mod closed_cache_codec {
                 worktree: self.worktree,
                 worktree_created: false,
                 worktree_owner_token: None,
+                branch_created: None,
+                checkout_host: None,
                 slot: None,
                 opened_by: self.opened_by,
                 opened_on_behalf_of: self.opened_on_behalf_of,
@@ -8872,6 +8898,8 @@ mod tests {
                 from_fork: None,
                 inherited_brief_scaffold: None,
                 inherited_must_read: Vec::new(),
+                branch_created: None,
+                checkout_host: None,
             },
         )
     }

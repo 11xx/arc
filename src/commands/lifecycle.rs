@@ -201,6 +201,7 @@ pub fn begin(
         None
     };
     let mut open_change_branches: Vec<String> = Vec::new();
+    let mut open_change_by_branch: BTreeMap<String, String> = BTreeMap::new();
     let mut open_change_worktrees: Vec<(PathBuf, String)> = Vec::new();
     let mut closed_in_place_target: Option<(String, String)> = None;
     let read = store.read()?;
@@ -228,6 +229,9 @@ pub fn begin(
                 "open change {existing} already uses slug {slug:?}; continue it or close it first"
             );
         }
+        open_change_by_branch
+            .entry(st.branch.clone())
+            .or_insert_with(|| existing.clone());
         if let Some(worktree) = &st.worktree {
             open_change_worktrees.push((crate::config::resolved(Path::new(worktree)), existing));
         }
@@ -259,6 +263,44 @@ pub fn begin(
             "default target {target_branch:?} is another open change's branch; \
              pass --target explicitly to stack changes deliberately"
         );
+    }
+    let mut adopt = adopt;
+    let mut auto_adopted_t3: Option<String> = None;
+    let mut t3_note: Option<String> = None;
+    let no_explicit_checkout_flag = worktree.is_none()
+        && !slot
+        && adopt.is_none()
+        && !no_worktree
+        && branch.is_none()
+        && from_fork.is_none();
+    if no_explicit_checkout_flag {
+        if let Ok(top) = gitio::toplevel(&ctx.cwd) {
+            if crate::host::t3::is_linked_worktree(&ctx.cwd, &top) {
+                match gitio::current_branch(&ctx.cwd)? {
+                    None => {
+                        t3_note = Some(
+                            "note: T3 worktree has a detached HEAD; pass --adopt <branch> or --no-worktree to track it in place"
+                                .to_string(),
+                        );
+                    }
+                    Some(current) if current == target_branch => {
+                        t3_note = Some(format!(
+                            "note: T3 worktree holds target branch {target_branch}; pass --no-worktree only if you intend to move this host checkout's branch"
+                        ));
+                    }
+                    Some(current) => {
+                        if let Some(owner_id) = open_change_by_branch.get(&current) {
+                            t3_note = Some(format!(
+                                "note: this checkout holds {owner_id}; run `arc catchup {owner_id}` to resume it"
+                            ));
+                        } else if super::fork::fork_slug_for_branch(&ctx.cwd, &current)?.is_none() {
+                            auto_adopted_t3 = Some(current.clone());
+                            adopt = Some(current);
+                        }
+                    }
+                }
+            }
+        }
     }
     let checkout = if no_worktree {
         Some(crate::style::Checkout::InPlace)
@@ -578,6 +620,17 @@ pub fn begin(
         }
     }
 
+    let checkout_host = if auto_adopted_t3.is_some() {
+        Some("t3".to_string())
+    } else if adopting {
+        worktree_path.as_deref().and_then(|wt| {
+            let path = Path::new(wt);
+            crate::host::t3::is_linked_worktree(path, path).then(|| "t3".to_string())
+        })
+    } else {
+        None
+    };
+
     let mut ev = ctx.event(
         &store,
         &change_id,
@@ -591,6 +644,8 @@ pub fn begin(
             worktree: worktree_path.clone(),
             worktree_created: worktree_owner_token.is_some(),
             worktree_owner_token,
+            branch_created: Some(!adopting),
+            checkout_host,
             blocked_by,
             tags,
             journal_ref: from_journal.clone(),
@@ -765,6 +820,14 @@ pub fn begin(
     println!("branch: {branch_name}");
     if let Some(wt) = worktree_path {
         println!("worktree: {wt}");
+    }
+    if let Some(adopted_branch) = &auto_adopted_t3 {
+        println!(
+            "adopted T3 worktree checkout on branch {adopted_branch} (pass --worktree for a separate arc checkout)"
+        );
+    }
+    if let Some(note) = &t3_note {
+        println!("{note}");
     }
     if gitio::is_bare_common_repo(&ctx.cwd) {
         let common = gitio::common_dir(&ctx.cwd)

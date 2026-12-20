@@ -1917,6 +1917,8 @@ mod tests {
             worktree: None,
             worktree_created: false,
             worktree_owner_token: None,
+            branch_created: None,
+            checkout_host: None,
             slot: None,
             opened_by: "tester".into(),
             opened_on_behalf_of: None,

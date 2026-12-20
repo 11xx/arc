@@ -3854,3 +3854,253 @@ fn begin_does_not_collide_non_utf8_branch_with_replacement_char_name() {
         ],
     );
 }
+
+fn add_t3_worktree(repo: &Repo, root: &Path, name: &str, branch: Option<&str>) -> PathBuf {
+    let wt = root.join("worktrees/repo").join(name);
+    fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    let wt_str = wt.to_str().unwrap();
+    match branch {
+        Some(branch) => git(&repo.root, &["worktree", "add", "-b", branch, wt_str]),
+        None => git(&repo.root, &["worktree", "add", "--detach", wt_str]),
+    }
+    wt
+}
+
+/// Claim: `arc begin` inside a real non-symlinked T3 linked worktree with no
+/// explicit checkout flag auto-adopts the checked-out branch in place (without
+/// requiring `T3CODE_THREAD_ID`), preserves a dirty tree, records
+/// `worktree_created: false`, `branch_created: false`, and `checkout_host: "t3"`
+/// (on `arc-state/3` and `arc-status/27`), and wins over `[slots] default = true`,
+/// while explicit `--slot` and `--worktree` still override it.
+#[test]
+fn t3_worktree_auto_adopts_preserves_dirty_tree_and_yields_to_explicit_flags() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/worktrees.toml"),
+        "[slots]\nsize = 1\ndefault = true\n",
+    )
+    .unwrap();
+    git(&repo.root, &["add", ".arc/worktrees.toml"]);
+    git(&repo.root, &["commit", "-m", "test: enable default slots"]);
+
+    let t3_home = repo.home.join("custom-t3");
+    let wt = add_t3_worktree(&repo, &t3_home, "feat-wt", Some("t3/feat-work"));
+    fs::write(wt.join("dirty.txt"), "keep me\n").unwrap();
+
+    let out = stdout(
+        repo.arc(&wt)
+            .env("T3CODE_HOME", &t3_home)
+            .env_remove("T3CODE_THREAD_ID")
+            .args(["begin", "auto-t3"]),
+    );
+    let change_id = opened_change_id(&out);
+    assert!(
+        out.contains(
+            "adopted T3 worktree checkout on branch t3/feat-work (pass --worktree for a separate arc checkout)"
+        ),
+        "{out}"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("dirty.txt")).unwrap(),
+        "keep me\n"
+    );
+
+    let state = json_stdout(repo.arc(&repo.root).args(["show", &change_id, "--json"]));
+    assert_eq!(state["branch"], "t3/feat-work");
+    assert_eq!(state["worktree_created"], false);
+    assert_eq!(state["branch_created"], false);
+    assert_eq!(state["checkout_host"], "t3");
+    assert!(state["worktree_owner_token"].is_null(), "{state}");
+    assert!(state["slot"].is_null(), "{state}");
+
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &change_id, "--json"]));
+    assert_eq!(status["checkout_host"], "t3");
+    assert!(status["slot"].is_null(), "{status}");
+
+    // Explicit --slot still leases a slot inside the T3 worktree.
+    let slot_out = stdout(repo.arc(&wt).env("T3CODE_HOME", &t3_home).args([
+        "begin",
+        "explicit-slot",
+        "--slot",
+    ]));
+    let slot_id = opened_change_id(&slot_out);
+    assert!(slot_out.contains("slot: slot-01"), "{slot_out}");
+    let slot_state = json_stdout(repo.arc(&repo.root).args(["show", &slot_id, "--json"]));
+    assert_eq!(slot_state["branch_created"], true);
+    assert!(slot_state["checkout_host"].is_null(), "{slot_state}");
+    assert!(slot_state["slot"].is_object(), "{slot_state}");
+
+    // Explicit --worktree creates a separate arc-owned checkout.
+    let wt_out = stdout(repo.arc(&wt).env("T3CODE_HOME", &t3_home).args([
+        "begin",
+        "explicit-wt",
+        "--worktree",
+    ]));
+    let wt_id = opened_change_id(&wt_out);
+    let wt_state = json_stdout(repo.arc(&repo.root).args(["show", &wt_id, "--json"]));
+    assert_eq!(wt_state["worktree_created"], true);
+    assert_eq!(wt_state["branch_created"], true);
+    assert!(wt_state["checkout_host"].is_null(), "{wt_state}");
+
+    // Default ARC_SANDBOX/.t3/worktrees root works when T3CODE_HOME is unset.
+    let sandbox_t3 = repo.home.join(".t3");
+    let sandbox_wt = add_t3_worktree(&repo, &sandbox_t3, "sandbox-wt", Some("t3/sandbox-work"));
+    let sb_out = stdout(
+        repo.arc(&sandbox_wt)
+            .env_remove("T3CODE_HOME")
+            .env_remove("T3CODE_THREAD_ID")
+            .args(["begin", "sandbox-t3"]),
+    );
+    let sb_id = opened_change_id(&sb_out);
+    let sb_state = json_stdout(repo.arc(&repo.root).args(["show", &sb_id, "--json"]));
+    assert_eq!(sb_state["branch_created"], false);
+    assert_eq!(sb_state["checkout_host"], "t3");
+    assert_eq!(sb_state["worktree_created"], false);
+
+    // Explicit --adopt of a T3 linked worktree also records checkout_host: "t3",
+    // whereas explicit --adopt of a non-T3 branch leaves checkout_host absent.
+    let exp_wt = add_t3_worktree(&repo, &t3_home, "explicit-t3", Some("t3/explicit-adopt"));
+    let exp_out = stdout(repo.arc(&exp_wt).env("T3CODE_HOME", &t3_home).args([
+        "begin",
+        "exp-t3",
+        "--adopt",
+        "t3/explicit-adopt",
+    ]));
+    let exp_id = opened_change_id(&exp_out);
+    let exp_state = json_stdout(repo.arc(&repo.root).args(["show", &exp_id, "--json"]));
+    assert_eq!(exp_state["branch_created"], false);
+    assert_eq!(exp_state["checkout_host"], "t3");
+    assert_eq!(exp_state["worktree_created"], false);
+
+    git(&repo.root, &["branch", "local-adopt-only"]);
+    let loc_out = stdout(repo.arc(&repo.root).env("T3CODE_HOME", &t3_home).args([
+        "begin",
+        "exp-local",
+        "--adopt",
+        "local-adopt-only",
+    ]));
+    let loc_id = opened_change_id(&loc_out);
+    let loc_state = json_stdout(repo.arc(&repo.root).args(["show", &loc_id, "--json"]));
+    assert_eq!(loc_state["branch_created"], false);
+    assert!(loc_state["checkout_host"].is_null(), "{loc_state}");
+}
+
+/// Claim: symlinked T3 home or symlinked `worktrees` roots never trigger
+/// auto-adoption.
+#[test]
+fn t3_worktree_symlinked_roots_do_not_auto_adopt() {
+    use std::os::unix::fs::symlink;
+
+    let repo = Repo::new();
+    let real_t3 = repo.home.join("real-t3");
+    let wt = add_t3_worktree(&repo, &real_t3, "sym-case", Some("t3/sym-branch"));
+
+    let sym_t3 = repo.home.join("sym-t3");
+    symlink(&real_t3, &sym_t3).unwrap();
+    let out1 = stdout(
+        repo.arc(&wt)
+            .env("T3CODE_HOME", &sym_t3)
+            .args(["begin", "sym-home-case"]),
+    );
+    let id1 = opened_change_id(&out1);
+    let st1 = json_stdout(repo.arc(&repo.root).args(["show", &id1, "--json"]));
+    assert_eq!(st1["worktree_created"], true);
+    assert_eq!(st1["branch_created"], true);
+    assert!(st1["checkout_host"].is_null(), "{st1}");
+    assert!(!out1.contains("adopted T3 worktree"), "{out1}");
+
+    let t3_sym_wt = repo.home.join("t3-sym-wt");
+    fs::create_dir_all(&t3_sym_wt).unwrap();
+    symlink(real_t3.join("worktrees"), t3_sym_wt.join("worktrees")).unwrap();
+    let out2 = stdout(
+        repo.arc(&wt)
+            .env("T3CODE_HOME", &t3_sym_wt)
+            .args(["begin", "sym-wt-root-case"]),
+    );
+    let id2 = opened_change_id(&out2);
+    let st2 = json_stdout(repo.arc(&repo.root).args(["show", &id2, "--json"]));
+    assert_eq!(st2["worktree_created"], true);
+    assert_eq!(st2["branch_created"], true);
+    assert!(st2["checkout_host"].is_null(), "{st2}");
+    assert!(!out2.contains("adopted T3 worktree"), "{out2}");
+}
+
+/// Claim: detached HEAD, target branch, and already-owned-branch inside a T3
+/// linked worktree do not refuse `arc begin` and emit the expected hints while
+/// opening a normal arc-owned checkout.
+#[test]
+fn t3_worktree_non_adopting_edge_cases_proceed_with_hints() {
+    let repo = Repo::new();
+    let t3_home = repo.home.join("edge-t3");
+
+    // 1. Detached HEAD
+    let detached_wt = add_t3_worktree(&repo, &t3_home, "detached-wt", None);
+    let det_out = stdout(
+        repo.arc(&detached_wt)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["begin", "detached-case"]),
+    );
+    let det_id = opened_change_id(&det_out);
+    assert!(
+        det_out.contains(
+            "note: T3 worktree has a detached HEAD; pass --adopt <branch> or --no-worktree to track it in place"
+        ),
+        "{det_out}"
+    );
+    let det_state = json_stdout(repo.arc(&repo.root).args(["show", &det_id, "--json"]));
+    assert_eq!(det_state["worktree_created"], true);
+    assert_eq!(det_state["branch_created"], true);
+    assert!(det_state["checkout_host"].is_null(), "{det_state}");
+
+    // 2. Already owned by an open change
+    let owned_wt = add_t3_worktree(&repo, &t3_home, "owned-wt", Some("t3/owned-branch"));
+    let first_out = stdout(
+        repo.arc(&owned_wt)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["begin", "first-owned"]),
+    );
+    let first_id = opened_change_id(&first_out);
+    let second_out = stdout(
+        repo.arc(&owned_wt)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["begin", "second-owned"]),
+    );
+    let second_id = opened_change_id(&second_out);
+    assert!(
+        second_out.contains(&format!(
+            "note: this checkout holds {first_id}; run `arc catchup {first_id}` to resume it"
+        )),
+        "{second_out}"
+    );
+    let second_state = json_stdout(repo.arc(&repo.root).args(["show", &second_id, "--json"]));
+    assert_eq!(second_state["branch"], "arc/second-owned");
+    assert_eq!(second_state["worktree_created"], true);
+    assert_eq!(second_state["branch_created"], true);
+    assert!(second_state["checkout_host"].is_null(), "{second_state}");
+
+    // 3. Holding the target branch (detach primary first so master can live in the T3 worktree)
+    git(&repo.root, &["checkout", "--detach"]);
+    let target_wt = t3_home.join("worktrees/repo/target-wt");
+    fs::create_dir_all(target_wt.parent().unwrap()).unwrap();
+    git(
+        &repo.root,
+        &["worktree", "add", target_wt.to_str().unwrap(), "master"],
+    );
+    let tgt_out = stdout(
+        repo.arc(&target_wt)
+            .env("T3CODE_HOME", &t3_home)
+            .args(["begin", "target-case"]),
+    );
+    let tgt_id = opened_change_id(&tgt_out);
+    assert!(
+        tgt_out.contains(
+            "note: T3 worktree holds target branch master; pass --no-worktree only if you intend to move this host checkout's branch"
+        ),
+        "{tgt_out}"
+    );
+    let tgt_state = json_stdout(repo.arc(&repo.root).args(["show", &tgt_id, "--json"]));
+    assert_eq!(tgt_state["worktree_created"], true);
+    assert_eq!(tgt_state["branch_created"], true);
+    assert!(tgt_state["checkout_host"].is_null(), "{tgt_state}");
+}

@@ -393,6 +393,7 @@ fn plan_acceptance(
                     worktree: state.worktree.clone().unwrap_or_default(),
                     worktree_created: false,
                     worktree_owner_token: None,
+                    checkout_host: None,
                 },
             )?;
             if args.branch != state.branch {
@@ -1215,6 +1216,7 @@ fn execute_acceptance(
                 worktree: plan.checkout.display().to_string(),
                 worktree_created: created,
                 worktree_owner_token: token,
+                checkout_host: None,
             },
         )?;
         ensure_append_allowed(&current, &event.payload)?;

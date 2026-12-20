@@ -2487,6 +2487,21 @@ RUN A CHANGE
   be switched to in place. `--adopt` records an existing worktree and creates
   none; only explicit `--no-worktree` switches to the adopted branch.
 
+  When `arc begin` runs with no explicit checkout flag (`--worktree`, `--slot`,
+  `--adopt`, `--no-worktree`, `--branch`, `--from-fork`) inside a real,
+  non-symlinked linked worktree strictly under `<t3_home>/worktrees` (honoring
+  `T3CODE_HOME`, `ARC_SANDBOX`, then `$HOME/.t3`; `T3CODE_THREAD_ID` is not
+  required), it auto-adopts `HEAD` in place when attached to a branch that is
+  not the target branch, not a fork branch, and not owned by an open change.
+  It records `branch_created: false` and `checkout_host: "t3"` (as does
+  explicit `--adopt` of a T3 linked worktree), preserves a dirty working tree,
+  and leaves worktree creation authority false. Detached HEAD, target branch,
+  and open-change-owned branches are not auto-adopted and print a hint while
+  normal `begin` proceeds. Cleanup never removes worktrees based on
+  `checkout_host`: it keeps unowned T3 checkouts with a host-owned note, and
+  keeps branches recorded with `branch_created: false` (`kept branch <branch>:
+  not created by arc`), while `true` or legacy absent values still delete.
+
   Release copy is recorded per change and rendered at release; arc imposes
   no file convention. While an open change has no changelog record, `arc
   status` and `arc check` advise one under the code `no-changelog-entry`,
@@ -7850,7 +7865,9 @@ SLOTS
 
   `arc begin <slug> --slot`, or any worktree checkout without --worktree,
   --no-worktree or --adopt when `default = true`, leases the best-ranked free
-  slot under the pool lock and releases the lock. Ranking uses the slot's
+  slot under the pool lock and releases the lock. Auto-adoption of a T3 linked
+  worktree takes precedence over `default = true`, while explicit `--slot`
+  still leases a slot. Ranking uses the slot's
   `built` record (revision and identity digest, set only by a successful
   preparation or warm in that slot, never by a gate) when its identity matches the
   identity command's digest in the checkout running begin: known distances
@@ -8859,6 +8876,10 @@ SCHEMAS
   post-integration events (`Facts`, no store format bump, no authority);
   `arc-state/3`, `arc-trailers/1`, and `arc-roles/1` project them alongside
   immutable `contribution_roles`.
+
+  `change-opened` carries opt. `branch_created` (`arc-state/3`);
+  `change-opened`/`change-checkout-bound` carry opt. `checkout_host`
+  (`arc-state/3`, `arc-status/27`; provenance only).
 
   Internal:
     store format 9                   .git/arc/config.json and change ledger

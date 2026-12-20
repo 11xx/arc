@@ -386,12 +386,14 @@ pub fn localize_change(
             worktree,
             worktree_created,
             worktree_owner_token,
+            checkout_host,
         } = &event.payload
         {
             if branch == &state.branch {
                 state.worktree = Some(worktree.clone());
                 state.worktree_created = *worktree_created;
                 state.worktree_owner_token = worktree_owner_token.clone();
+                state.checkout_host = checkout_host.clone();
                 return;
             }
         }
@@ -405,12 +407,14 @@ pub fn localize_change(
                 worktree,
                 worktree_created,
                 worktree_owner_token,
+                checkout_host,
                 ..
             } = &event.payload
             {
                 state.worktree = worktree.clone();
                 state.worktree_created = *worktree_created;
                 state.worktree_owner_token = worktree_owner_token.clone();
+                state.checkout_host = checkout_host.clone();
                 return;
             }
         }
@@ -418,6 +422,7 @@ pub fn localize_change(
     state.worktree = None;
     state.worktree_created = false;
     state.worktree_owner_token = None;
+    state.checkout_host = None;
 }
 
 pub fn init(ctx: &Ctx, store: &Store, name: &str) -> Result<()> {

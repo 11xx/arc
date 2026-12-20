@@ -21,7 +21,11 @@ pub(super) fn cleanup_integrated_change(
         if path.exists() {
             let canonical_path = path.canonicalize()?;
             let reason = if !st.worktree_created {
-                Some("not created by arc".to_string())
+                if st.checkout_host.as_deref() == Some("t3") {
+                    Some("host-owned (t3); settling the T3 thread releases it".to_string())
+                } else {
+                    Some("not created by arc".to_string())
+                }
             } else if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
                 Some(
                     "the recorded path is a symlink, so its contents are not inspected".to_string(),
@@ -74,6 +78,8 @@ pub(super) fn cleanup_integrated_change(
             st.branch,
             path.display()
         );
+    } else if st.branch_created == Some(false) {
+        println!("kept branch {}: not created by arc", st.branch);
     } else {
         match gitio::git(target, &["branch", "-d", &st.branch]) {
             Ok(_) => println!("deleted branch {}", st.branch),

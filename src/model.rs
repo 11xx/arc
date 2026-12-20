@@ -1784,6 +1784,14 @@ pub enum Payload {
         /// milestone(s) at `begin --item`. Additive: absent when none applied.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         inherited_must_read: Vec<String>,
+        /// Whether `arc begin` created the branch (`Some(true)`), adopted an
+        /// existing branch (`Some(false)`), or predates this field (`None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_created: Option<bool>,
+        /// Host that owns the linked checkout (for example `"t3"`), strictly
+        /// provenance for messages and residue reporting, never cleanup authority.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout_host: Option<String>,
     },
     ChangeCheckoutBound {
         branch: String,
@@ -1791,6 +1799,10 @@ pub enum Payload {
         worktree_created: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_owner_token: Option<String>,
+        /// Host that owns the linked checkout (for example `"t3"`), strictly
+        /// provenance for messages and residue reporting, never cleanup authority.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout_host: Option<String>,
     },
     /// The change's checkout is slot `slot` of the pool at `root`, leased
     /// under `token` until a `slot-released` names it.

@@ -3681,6 +3681,8 @@ mod tests {
                     from_fork: None,
                     inherited_brief_scaffold: None,
                     inherited_must_read: Vec::new(),
+                    branch_created: None,
+                    checkout_host: None,
                 },
             ),
             event(
@@ -4053,6 +4055,8 @@ mod tests {
                 from_fork: None,
                 inherited_brief_scaffold: None,
                 inherited_must_read: Vec::new(),
+                branch_created: None,
+                checkout_host: None,
             },
         );
         ev.change_id = change_id.into();

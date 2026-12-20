@@ -2365,6 +2365,11 @@ pub struct StatusReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fork: Option<String>,
     pub worktree: Option<String>,
+    /// Host that owns the linked checkout (for example `"t3"`), strictly
+    /// provenance for messages and residue reporting, never cleanup authority.
+    /// Additive in `arc-status/27`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_host: Option<String>,
     /// The pool slot whose checkout the change uses, and whether its lease
     /// has ended; absent for a change that never leased one. Additive in
     /// `arc-status/27`.
@@ -4964,6 +4969,7 @@ fn build_report(
         base: state.base.clone(),
         fork,
         worktree: state.worktree.clone(),
+        checkout_host: state.checkout_host.clone(),
         slot: state.slot.clone(),
         opened_by: state.opened_by.clone(),
         opened_harness: state.opened_harness.clone(),
