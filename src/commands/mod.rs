@@ -300,7 +300,6 @@ pub(crate) const READ_ONLY_COMMANDS: &[&str] = &[
     "journal inventory",
     "journal show",
     "journal latest",
-    "journal discussion",
     "journal stamp",
     "journal lane list",
     "journal workbench list",

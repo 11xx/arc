@@ -7161,13 +7161,19 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
     let roles_show = matches
         .subcommand_matches("roles")
         .is_some_and(|roles| roles.get_flag("show"));
+    let journal_discussion_read = matches
+        .subcommand_matches("journal")
+        .and_then(|journal| journal.subcommand_matches("discussion"))
+        .and_then(|discussion| discussion.get_one::<String>("topic"))
+        .is_some_and(|topic| topic.ends_with(".md"));
     let reads_only = (commands::READ_ONLY_COMMANDS.contains(&path.as_str())
         && !concurrent_measurement)
         || forge_observe_example
         || feedback_list
         || progress_add_dry_run
         || verify_dry_run
-        || roles_show;
+        || roles_show
+        || journal_discussion_read;
     if reads_only && commands::SHARED_READ_COMMANDS.contains(&path.as_str()) {
         store::share_reads();
     }
@@ -7234,6 +7240,18 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
             .subcommand_matches("journal")
             .and_then(|journal| journal.subcommand_matches("filed"));
         if !typed_on_command_line(filed, "session") {
+            *session = None;
+        }
+    }
+    if let Some(Cmd::Journal {
+        cmd: Some(journal::JournalCmd::List { session, .. }),
+        ..
+    }) = cli.cmd.as_mut()
+    {
+        let list = matches
+            .subcommand_matches("journal")
+            .and_then(|journal| journal.subcommand_matches("list"));
+        if !typed_on_command_line(list, "session") {
             *session = None;
         }
     }

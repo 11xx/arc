@@ -739,26 +739,22 @@ ORIENT INSIDE A PROJECT (start here, in this order)
   Find a journal artifact from the project checkout, never by searching the
   filesystem: a filename belongs to its owning project's journal, and
   `--global` is a separate operator scope.
-    known filename   `arc journal show <file.md>` reads the body, hot storage
-                     first and the cold archive after it;
-                     `arc journal discussion <file.md>` reads its stances and
-                     open questions. Discovery rows print the filename, so a
-                     row is copied, never rebuilt from its fields.
-    known entry      `arc journal show <entry-id>` prints that one entry, its
-                     artifact on stderr; the ID alone is its address.
-                     `<file.md>#<entry-id>` also reads it, checked against
-                     the artifact that records it.
+    known filename   `arc journal show <file.md>` reads hot then cold;
+                     `arc journal discussion <file.md>` reads its tally
+                     (`<topic>` creates one). Discovery rows print filenames.
+    known entry      `arc journal show <entry-id>` prints one entry, its
+                     artifact on stderr; `<file.md>#<entry-id>` checks it.
     another project  `<project>::<entry-id>` or `<project>::<file.md>` reads
-                     it by registered slug or label; `<journal-dir>::` names
-                     the journal directory and is the form a recorded
-                     reference keeps.
-    known topic      `arc journal latest <topic> [--kind <kind>]`, matched
-                     exactly; `arc journal show <topic>` shows the newest
-                     live one and names it on stderr.
-    no filename      `arc journal list [--kind <kind>]` browses live
-                     artifacts; `arc journal open` lists the actionable ones.
-    a path           `arc journal dir` (`--explain` names the source that
-                     resolved it) only when a filesystem path is required.
+                     by slug or label; `<journal-dir>::` names the directory.
+    known topic      `arc journal show --latest <topic> [--kind <k>]` (also
+                     `latest`); bare `show <topic>` reads newest live.
+    no filename      `arc journal list [--kind <k>] [--active] [--archived]
+                     [--filed [--session ID] [--stale N]]
+                     [--inventory [--file F]]` covers `memories` (`--kind
+                     memory --active`), `filed`, and `inventory`. `open` lists
+                     actionable items; `questions` lists open questions.
+    a path           `arc journal dir` (`--explain` names the source) only
+                     when a path is required.
   arc claim <file.md>    Claim a journal artifact, the way a change is
                          claimed: a lease with a TTL, renewed by working it,
                          released with `arc release-claim <file.md> --outcome
@@ -972,7 +968,7 @@ SANDBOX (rehearse something destructive)
   inside with `git worktree add`.
 
 SETTLE A QUESTION (before it is work)
-  arc journal note <topic> --kind discussion --body-file -
+  arc journal discussion <topic> --body-file -   (or `note <topic> --kind discussion`)
   arc journal position <file> --body-file - [--stance <for|against|amend>]
     [--accepts <id>]                   Exact revision acceptance; prose never amends it.
   arc journal question <file> --placement opening|closing --option <a> --option <b> --body-file -
@@ -985,13 +981,12 @@ SETTLE A QUESTION (before it is work)
   arc journal answer <file> --question <id> --option <choice> --body-file -
     --other "<answer>"                 Settle (reports cleared waits); --other is off-menu.
     --handle <h> --batch <file|->      Batch reply: validated as a whole, slot order, safe to re-run.
-  arc journal discussion <file>        Read stances, branches, questions, and convergence.
-                                       The file is read hot or cold from the project
-                                       journal; ORIENT shows how to find one.
+  arc journal discussion <file.md>     Read stances, branches, questions, and convergence.
+                                       Read hot or cold; `<topic>` creates one.
   arc journal suggest <file> --question <id> --option <opt> --body-file -
                          Suggest an option without settling the question;
                          every question view shows it beside the options.
-  arc journal latest <topic> [--kind <k>]
+  arc journal show --latest <topic> [--kind <k>]   (also `latest`)
                          One topic's newest artifact, hot before cold; inside
                          one second the successor relation and recording order
                          decide, never the filename suffix.
@@ -1079,10 +1074,9 @@ SETTLE A QUESTION (before it is work)
   request: `arc fr` files it, `arc journal open` lists it back, and `begin
   --from-journal` turns it into work when its turn comes.
 
-  Every kind is a verb under `arc journal` (`--help` lists the closed set),
-  with `note --kind <k>` underneath. `discussion` has no write verb because it
-  is argued and read via `position`, `question`, `answer` and `discussion` far
-  more often than created.
+  Distinct write verbs keep separate contracts; `later`, `incident`, and
+  `review` share `note --kind <k>` (`log` stays a log-only event without a
+  file). `discussion <topic>` creates one; `discussion <file.md>` reads it.
   Open a discussion with `arc journal note <topic> --kind discussion`.
 
   Below its heading, a discussion holds its conventions, then the opening

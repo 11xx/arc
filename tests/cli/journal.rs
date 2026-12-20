@@ -8799,17 +8799,22 @@ fn note_without_a_kind_still_writes_a_note() {
     assert!(listed.contains("-plain-note.md  "), "{listed}");
 }
 
-/// A discussion is argued and read far more often than created, so it keeps
-/// its verb family and takes no write subcommand. `--kind discussion` opens
-/// one and still brings the scaffold.
+/// Opening a discussion via `arc journal discussion <topic>` or
+/// `arc journal note <topic> --kind discussion` both carry the default
+/// `discussion` scaffold.
 #[test]
 fn discussion_has_no_write_subcommand_and_keeps_its_scaffold() {
     let repo = Repo::new();
-    repo.arc(&repo.root)
-        .args(["journal", "discussion", "some-topic", "--body-file", "-"])
-        .write_stdin("body\n")
-        .assert()
-        .failure();
+    let created = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "discussion", "some-topic", "--body-file", "-"])
+            .write_stdin("body\n"),
+    );
+    let created_body = fs::read_to_string(created.trim()).unwrap();
+    assert!(
+        created_body.contains("Position:"),
+        "scaffold missing: {created_body}"
+    );
 
     repo.arc(&repo.root)
         .args([
@@ -25782,4 +25787,705 @@ fn conclusion_advises_open_same_topic_plan_and_surfaces_closure_hints() {
         .success()
         .stderr(predicates::str::contains("every promotion").not())
         .stderr(predicates::str::contains("arc journal consume").not());
+}
+
+#[test]
+fn journal_discussion_dispatches_by_argument_shape_and_enforces_i12() {
+    let repo = Repo::new();
+    let dir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+
+    // Create mode: topic slug without `.md` opens a discussion with default scaffold.
+    let created = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "discussion", "shape-debate", "--body-file", "-"])
+            .write_stdin("# Shape debate\n\nShould we split it?\n"),
+    );
+    let created_path = PathBuf::from(created.trim());
+    let created_file = created_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        created_file.ends_with("-shape-debate-discussion.md"),
+        "{created_file}"
+    );
+    let body = fs::read_to_string(&created_path).unwrap();
+    assert!(body.contains("## The question"), "{body}");
+    assert!(body.contains("## Positions"), "{body}");
+    assert!(body.contains("Should we split it?"), "{body}");
+
+    // Create mode supports --no-scaffold, --title, --source, --item-key, --attach, and --spool.
+    let spec = "harness=test session=sess-disc ts=2026-12-20T12:00:00Z";
+    let png = repo.home.join("tiny.png");
+    fs::write(
+        &png,
+        [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ],
+    )
+    .unwrap();
+    let sourced = stdout(
+        repo.arc(&repo.root)
+            .args([
+                "journal",
+                "discussion",
+                "sourced-debate",
+                "--title",
+                "Sourced debate",
+                "--no-scaffold",
+                "--source",
+                spec,
+                "--item-key",
+                "disc-1",
+                "--attach",
+            ])
+            .arg(&png),
+    );
+    let sourced_file = Path::new(sourced.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let sourced_body = fs::read_to_string(sourced.trim()).unwrap();
+    assert!(
+        sourced_body.starts_with("# Sourced debate\n"),
+        "{sourced_body}"
+    );
+    assert!(!sourced_body.contains("## Positions"), "{sourced_body}");
+    assert!(sourced_body.contains("attachments/"), "{sourced_body}");
+
+    let repeat = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "discussion",
+        "sourced-debate",
+        "--title",
+        "Sourced debate",
+        "--source",
+        spec,
+        "--item-key",
+        "disc-1",
+    ]));
+    assert!(repeat.contains(&sourced_file), "{repeat}");
+    assert!(repeat.contains("existing:"), "{repeat}");
+
+    let spooled = repo
+        .arc(&repo.root)
+        .args([
+            "journal",
+            "discussion",
+            "spooled-debate",
+            "--title",
+            "Spooled debate",
+            "--spool",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let spooled_out = String::from_utf8_lossy(&spooled.stdout);
+    let spooled_err = String::from_utf8_lossy(&spooled.stderr);
+    assert!(
+        spooled_out.contains("spool") || spooled_err.contains("spool"),
+        "expected spool message:\nstdout={spooled_out}\nstderr={spooled_err}"
+    );
+    let spool_list = stdout(repo.arc(&repo.root).args(["journal", "spool"]));
+    assert!(spool_list.contains("spooled-debate"), "{spool_list}");
+
+    // Create mode refuses --json with exit 2.
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "discussion",
+            "json-debate",
+            "--title",
+            "No JSON",
+            "--json",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("does not accept --json"));
+
+    // Read mode works inside the journal directory; create mode refuses there.
+    let inside_summary = stdout(
+        repo.arc(&dir)
+            .args(["journal", "discussion", &created_file]),
+    );
+    assert!(inside_summary.contains(&created_file), "{inside_summary}");
+    repo.arc(&dir)
+        .args([
+            "journal",
+            "discussion",
+            "inside-debate",
+            "--title",
+            "Refuse",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("project checkout"));
+
+    // I12: without an actor, reading `.md` succeeds while creating `<topic>` refuses.
+    git(&repo.root, &["config", "--unset", "user.name"]);
+    let before_count = fs::read_dir(&dir).unwrap().count();
+    let refusal = super::absent_actor::without_actor(&repo, &repo.root)
+        .args([
+            "journal",
+            "discussion",
+            "no-actor-debate",
+            "--title",
+            "Blocked",
+        ])
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    let refusal = String::from_utf8_lossy(&refusal);
+    assert!(refusal.contains("ARC_ACTOR"), "{refusal}");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), before_count);
+
+    let summary_text = stdout(super::absent_actor::without_actor(&repo, &repo.root).args([
+        "journal",
+        "discussion",
+        &created_file,
+    ]));
+    assert!(summary_text.contains(&created_file), "{summary_text}");
+    let summary_json = json_stdout(super::absent_actor::without_actor(&repo, &repo.root).args([
+        "journal",
+        "discussion",
+        &created_file,
+        "--json",
+    ]));
+    assert_eq!(summary_json["file"], created_file);
+    assert_eq!(summary_json["topic"], "shape-debate");
+
+    // Summary mode refuses write-only flags with exit 2 (with or without actor).
+    let write_cases: Vec<(Vec<String>, &str)> = vec![
+        (vec!["--title".into(), "X".into()], "--title"),
+        (vec!["--body-file".into(), "-".into()], "--body-file"),
+        (vec!["--scaffold".into(), "bounded".into()], "--scaffold"),
+        (vec!["--no-scaffold".into()], "--no-scaffold"),
+        (vec!["--source".into(), spec.into()], "--source"),
+        (
+            vec![
+                "--source".into(),
+                spec.into(),
+                "--item-key".into(),
+                "k".into(),
+            ],
+            "--item-key",
+        ),
+        (vec!["--spool".into()], "--spool"),
+        (vec!["--no-planner".into()], "--no-planner"),
+        (
+            vec!["--planned-by".into(), r#"{"actor":"a"}"#.into()],
+            "--planned-by",
+        ),
+        (
+            vec!["--attach".into(), png.display().to_string()],
+            "--attach",
+        ),
+    ];
+    for (extra, expected_flag) in write_cases {
+        let mut args = vec![
+            "journal".to_string(),
+            "discussion".into(),
+            created_file.clone(),
+        ];
+        args.extend(extra);
+        super::absent_actor::without_actor(&repo, &repo.root)
+            .args(&args)
+            .assert()
+            .code(2)
+            .stderr(predicates::str::contains(expected_flag));
+        repo.arc(&repo.root)
+            .args(&args)
+            .assert()
+            .code(2)
+            .stderr(predicates::str::contains(expected_flag));
+    }
+}
+
+#[test]
+fn journal_note_kind_parity_for_later_incident_review_and_log_stays_separate() {
+    let repo = Repo::new();
+    let dir = PathBuf::from(stdout(repo.arc(&repo.root).args(["journal", "dir"])).trim());
+    let spec = "harness=test session=sess-kind ts=2026-12-20T12:00:00Z";
+    let png = repo.home.join("kind.png");
+    fs::write(
+        &png,
+        [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ],
+    )
+    .unwrap();
+
+    for kind in ["later", "incident", "review"] {
+        let note_topic = format!("via-note-{kind}");
+        let direct_topic = format!("via-verb-{kind}");
+        let via_note = stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    "note",
+                    &note_topic,
+                    "--kind",
+                    kind,
+                    "--title",
+                    "Shared title",
+                    "--body-file",
+                    "-",
+                    "--source",
+                    spec,
+                    "--item-key",
+                    &format!("note-{kind}"),
+                    "--attach",
+                ])
+                .arg(&png)
+                .write_stdin("Body content\n"),
+        );
+        let via_verb = stdout(
+            repo.arc(&repo.root)
+                .args([
+                    "journal",
+                    kind,
+                    &direct_topic,
+                    "--title",
+                    "Shared title",
+                    "--body-file",
+                    "-",
+                    "--source",
+                    spec,
+                    "--item-key",
+                    &format!("verb-{kind}"),
+                    "--attach",
+                ])
+                .arg(&png)
+                .write_stdin("Body content\n"),
+        );
+        let note_path = PathBuf::from(via_note.trim());
+        let verb_path = PathBuf::from(via_verb.trim());
+        assert!(note_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(&format!("-{note_topic}-{kind}.md")));
+        assert_eq!(
+            fs::read_to_string(&note_path).unwrap(),
+            fs::read_to_string(&verb_path).unwrap()
+        );
+
+        let spooled = stdout(repo.arc(&repo.root).args([
+            "journal",
+            "note",
+            &format!("spooled-{kind}"),
+            "--kind",
+            kind,
+            "--title",
+            "Spooled",
+            "--spool",
+        ]));
+        assert!(spooled.contains("spool") || !spooled.is_empty());
+        let spool_queue = stdout(repo.arc(&repo.root).args(["journal", "spool"]));
+        assert!(
+            spool_queue.contains(&format!("spooled-{kind}")),
+            "{spool_queue}"
+        );
+    }
+
+    // `log` is a distinct log-only event contract, not a file artifact kind in `JournalKind`.
+    let before_files = fs::read_dir(&dir).unwrap().count();
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "note",
+            "log-check",
+            "--kind",
+            "log",
+            "--title",
+            "Not a note kind",
+        ])
+        .assert()
+        .failure();
+    repo.arc(&repo.root)
+        .args([
+            "journal",
+            "log",
+            "log-check",
+            "no action needed",
+            "--source",
+            spec,
+            "--item-key",
+            "log-1",
+            "--outcome",
+            "no-action",
+        ])
+        .assert()
+        .success();
+    // Only events.jsonl may be created; no `log-check` artifact file is written.
+    let log_artifacts: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("log-check"))
+        .collect();
+    assert!(log_artifacts.is_empty(), "{log_artifacts:?}");
+    assert!(fs::read_dir(&dir).unwrap().count() >= before_files);
+}
+
+#[test]
+fn journal_show_latest_matches_latest_and_requires_latest_for_kind() {
+    let repo = Repo::new();
+    let (_dir, old_note) = journal_artifact(&repo, "tail-topic", "note", "# Old note\n\nfirst\n");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let (_dir, new_note) = journal_artifact(&repo, "tail-topic", "note", "# New note\n\nsecond\n");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let (_dir, new_plan) = journal_artifact(&repo, "tail-topic", "plan", "# New plan\n\nthird\n");
+
+    let (_dir, cold_only) =
+        journal_artifact(&repo, "cold-topic", "note", "# Cold note\n\narchived\n");
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &cold_only, "--outcome", "done"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["journal", "archive", &cold_only])
+        .assert()
+        .success();
+
+    // Hot beats cold, and `--kind` narrows resolution.
+    assert_eq!(
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "show", "--latest", "tail-topic"])
+        ),
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "latest", "tail-topic"])
+        )
+    );
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args([
+            "journal",
+            "show",
+            "--latest",
+            "tail-topic",
+            "--json"
+        ])),
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "latest", "tail-topic", "--json"])
+        )
+    );
+    let plan_json = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "show",
+        "--latest",
+        "tail-topic",
+        "--json",
+    ]));
+    assert_eq!(plan_json["schema"], "arc-journal-latest/1");
+    assert_eq!(plan_json["file"], new_plan);
+
+    let note_text = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "show",
+        "--latest",
+        "tail-topic",
+        "--kind",
+        "note",
+    ]));
+    assert_eq!(
+        note_text,
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "latest", "tail-topic", "--kind", "note",])
+        )
+    );
+    assert!(
+        note_text.contains("second") && !note_text.contains("first"),
+        "{note_text}"
+    );
+    assert_ne!(old_note, new_note);
+
+    let cold_json = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "show",
+        "--latest",
+        "cold-topic",
+        "--json",
+    ]));
+    assert_eq!(
+        cold_json,
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "latest", "cold-topic", "--json"])
+        )
+    );
+    assert_eq!(cold_json["storage"], "cold");
+    assert_eq!(cold_json["file"], cold_only);
+
+    // `--kind` without `--latest` refuses with exit 2.
+    repo.arc(&repo.root)
+        .args(["journal", "show", "tail-topic", "--kind", "note"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--latest"));
+}
+
+#[test]
+fn journal_list_filters_match_memories_filed_and_inventory() {
+    let repo = Repo::new();
+    let live_mem = Path::new(
+        stdout(repo.arc(&repo.root).args([
+            "journal",
+            "memory",
+            "keep-fact",
+            "--title",
+            "Keep fact",
+        ]))
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .into_owned();
+    let done_mem = Path::new(
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "memory", "old-fact", "--title", "Old fact"]),
+        )
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .into_owned();
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &done_mem, "--outcome", "done"])
+        .assert()
+        .success();
+
+    let (_dir, arch_note) = journal_artifact(&repo, "archived-item", "note", "# Archived note\n");
+    repo.arc(&repo.root)
+        .args(["journal", "consume", &arch_note, "--outcome", "done"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["journal", "archive", &arch_note])
+        .assert()
+        .success();
+
+    let todo_file = Path::new(
+        stdout(
+            repo.arc(&repo.root)
+                .env("ARC_SESSION", "sess-writer-a")
+                .args(["journal", "todo", "work-item", "--title", "Work item"]),
+        )
+        .trim(),
+    )
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .into_owned();
+
+    // `--kind memory --active` matches `memories`; plain `--kind memory` keeps consumed items.
+    let memories_json = json_stdout(repo.arc(&repo.root).args(["journal", "memories", "--json"]));
+    let mem_active_json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--kind", "memory", "--active", "--json"]),
+    );
+    let mem_active_files: Vec<_> = mem_active_json["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["file"].as_str().unwrap())
+        .collect();
+    let memories_files: Vec<_> = memories_json["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(mem_active_files, memories_files);
+    assert_eq!(mem_active_files, vec![live_mem.as_str()]);
+
+    let mem_all_json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--kind", "memory", "--json"]),
+    );
+    let mem_all_files: Vec<_> = mem_all_json["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["file"].as_str().unwrap())
+        .collect();
+    assert!(mem_all_files.contains(&live_mem.as_str()));
+    assert!(mem_all_files.contains(&done_mem.as_str()));
+
+    let mem_active_text = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--kind", "memory", "--active"]),
+    );
+    assert!(mem_active_text.contains(&live_mem));
+    assert!(!mem_active_text.contains(&done_mem));
+
+    // `--archived` lists cold archive artifacts only.
+    let arch_json =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "list", "--archived", "--json"]),
+        );
+    let arch_files: Vec<_> = arch_json["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(arch_files, vec![arch_note.as_str()]);
+    let arch_text = stdout(repo.arc(&repo.root).args(["journal", "list", "--archived"]));
+    assert!(
+        arch_text.contains("archived artifacts (newest first):"),
+        "{arch_text}"
+    );
+    assert!(arch_text.contains(&arch_note), "{arch_text}");
+
+    // Ambient ARC_SESSION does not restrict `list` or `list --filed`.
+    let filed_all_text = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_SESSION", "sess-unrelated")
+            .args(["journal", "list", "--filed", "--stale", "7"]),
+    );
+    assert_eq!(
+        filed_all_text,
+        stdout(
+            repo.arc(&repo.root)
+                .env("ARC_SESSION", "sess-unrelated")
+                .args(["journal", "filed", "--stale", "7"])
+        )
+    );
+    let filed_all_json = json_stdout(
+        repo.arc(&repo.root)
+            .env("ARC_SESSION", "sess-unrelated")
+            .args(["journal", "list", "--filed", "--stale", "7", "--json"]),
+    );
+    assert_eq!(
+        filed_all_json,
+        json_stdout(
+            repo.arc(&repo.root)
+                .env("ARC_SESSION", "sess-unrelated")
+                .args(["journal", "filed", "--stale", "7", "--json"])
+        )
+    );
+    let filed_sess_json = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--filed",
+        "--session",
+        "sess-writer-a",
+        "--json",
+    ]));
+    assert_eq!(
+        filed_sess_json,
+        json_stdout(repo.arc(&repo.root).args([
+            "journal",
+            "filed",
+            "--session",
+            "sess-writer-a",
+            "--json",
+        ]))
+    );
+    assert_eq!(filed_sess_json["sessions"].as_array().unwrap().len(), 1);
+
+    // `--inventory`, `--file`, `--archived`, and `--kind` match `journal inventory`.
+    let inv_list_json = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--kind",
+        "todo",
+        "--json",
+    ]));
+    let inv_direct_json = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "inventory",
+        "--kind",
+        "todo",
+        "--json",
+    ]));
+    assert_eq!(inv_list_json["schema"], "arc-journal-inventory/6");
+    assert_eq!(inv_list_json["schema"], inv_direct_json["schema"]);
+    assert_eq!(inv_list_json["ledger"], inv_direct_json["ledger"]);
+    assert_eq!(
+        inv_list_json["items"][0]["file"],
+        inv_direct_json["items"][0]["file"]
+    );
+    assert_eq!(inv_list_json["items"][0]["file"], todo_file);
+
+    let inv_file_json = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        &todo_file,
+        "--json",
+    ]));
+    let inv_file_direct =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "inventory", &todo_file, "--json"]),
+        );
+    assert_eq!(
+        inv_file_json["items"][0]["file"],
+        inv_file_direct["items"][0]["file"]
+    );
+    assert_eq!(
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "list", "--inventory", "--file", &todo_file])
+        ),
+        stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "inventory", &todo_file])
+        )
+    );
+
+    let inv_arch_json = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--archived",
+        "--json",
+    ]));
+    let inv_arch_direct =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "inventory", "--archived", "--json"]),
+        );
+    assert_eq!(
+        inv_arch_json["items"].as_array().unwrap().len(),
+        inv_arch_direct["items"].as_array().unwrap().len()
+    );
+
+    // Invalid flag combinations fail cleanly with exit 2.
+    repo.arc(&repo.root)
+        .args(["journal", "list", "--session", "sess-writer-a"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--session requires --filed"));
+    repo.arc(&repo.root)
+        .args(["journal", "list", "--file", &todo_file])
+        .assert()
+        .code(2);
+    repo.arc(&repo.root)
+        .args(["journal", "list", "--filed", "--inventory"])
+        .assert()
+        .code(2);
 }

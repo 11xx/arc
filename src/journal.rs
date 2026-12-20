@@ -992,15 +992,11 @@ pub enum JournalCmd {
     Note {
         #[command(flatten)]
         write: KindWrite,
-        /// Artifact kind (closed set). Defaults to `note`; every other kind
-        /// has its own subcommand above, which is the same write said
-        /// plainly. `discussion` is the exception and has none: a discussion
-        /// is argued and read far more often than created, so its verbs are
-        /// `position`, `question`, `answer` and the `discussion` summary, and
-        /// `--kind discussion` stays the way to open one. It also brings the
-        /// `discussion` scaffold unless told otherwise, which puts the body
-        /// under `## The question` and ends on `## Positions`, so every
-        /// position appended follows that heading
+        /// Artifact kind (closed set). Defaults to `note`. `later`, `incident`,
+        /// and `review` share this write path cleanly; distinct write verbs
+        /// keep separate contracts (`log` stays a log-only event without a file).
+        /// `arc journal discussion <topic>` opens a discussion with the same
+        /// options and default `discussion` scaffold as `--kind discussion`
         #[arg(long, value_enum, default_value = "note")]
         kind: JournalKind,
     },
@@ -1888,20 +1884,48 @@ pub enum JournalCmd {
         #[arg(long)]
         json: bool,
     },
-    /// List live artifacts (hot journal dir) newest first, optionally filtered by kind (read-only)
+    /// List artifacts newest first, optionally filtered by kind, consumption
+    /// state, storage tier, or view (read-only)
     ///
-    /// The way to find an artifact whose filename is unknown. With the
-    /// filename, `show` reads it; with an exact topic, `latest` resolves it;
-    /// `open` lists only the actionable ones.
+    /// Hot storage is the default; `--archived` selects the cold archive.
+    /// `--kind memory --active` lists live unconsumed memories (matching
+    /// `memories`), `--filed` groups filings by writing session (matching
+    /// `filed`), and `--inventory` projects lifecycle facts and ledger
+    /// coverage (matching `inventory`). `open` and `questions` remain separate
+    /// views. With a filename, `show` reads it; with an exact topic,
+    /// `show --latest` resolves it.
     /// Records no events; ledger reads do not require a parseable append policy.
     /// Recorded models that are missing, placeholders or session ids print as
     /// model not recorded, qualified by the harness when it is established.
     /// JSON production identities retain raw models with model_recorded: false
     /// when missing, placeholders or session ids; valid models omit the flag.
     List {
-        /// Restrict to one kind
+        /// Restrict to one kind (with `--inventory`, restricts to one actionable kind)
         #[arg(long, value_parser = parse_journal_kind_filter)]
         kind: Option<String>,
+        /// Exclude consumed artifacts (with `--kind memory`, matches `arc journal memories`)
+        #[arg(long, conflicts_with_all = ["filed", "inventory", "archived"])]
+        active: bool,
+        /// Group filed artifacts by writing session with sources, changes, and
+        /// consumption outcomes (`arc-journal-filed/1`, matching `arc journal filed`)
+        #[arg(long, conflicts_with_all = ["kind", "inventory", "archived", "file"])]
+        filed: bool,
+        /// Filter `--filed` by an exact writing or source session id, only when explicitly typed
+        #[arg(long)]
+        session: Option<String>,
+        /// Mark open actionable items stale beyond this many days under `--filed` (default 14)
+        #[arg(long, requires = "filed")]
+        stale: Option<u64>,
+        /// Project orthogonal lifecycle facts and ledger coverage
+        /// (`arc-journal-inventory/6`, matching `arc journal inventory`)
+        #[arg(long, conflicts_with = "filed")]
+        inventory: bool,
+        /// Inspect one exact artifact under `--inventory`
+        #[arg(long, requires = "inventory", value_name = "FILE")]
+        file: Option<String>,
+        /// List cold archived artifacts (with `--inventory`, includes terminal and unresolved rows)
+        #[arg(long, conflicts_with = "filed")]
+        archived: bool,
         /// Emit structured JSON instead of text
         #[arg(long)]
         json: bool,
@@ -1970,6 +1994,17 @@ pub enum JournalCmd {
     Show {
         /// An artifact or entry address, or a topic
         filename: String,
+        /// Resolve the newest artifact filed under this exact topic (hot before
+        /// cold archive), matching `arc journal latest <topic>`. Inside one
+        /// timestamp second a transition's terminal successor is preferred,
+        /// then recording order, never the filename suffix. JSON emits
+        /// `arc-journal-latest/1`
+        #[arg(long)]
+        latest: bool,
+        /// Restrict `--latest` resolution to one artifact kind, including kinds
+        /// no longer written. Refused unless `--latest` is set
+        #[arg(long, requires = "latest")]
+        kind: Option<String>,
         /// Emit the versioned artifact metadata projection: the body, the
         /// planners credited with `planner_status` and its sources, and
         /// `planner_correction_event`, the amendment ID of the planner
@@ -2015,9 +2050,13 @@ pub enum JournalCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Derived summary of a discussion: stance tally, participants, replies,
-    /// convergence state, age, and resolution with a resolver-participation
-    /// flag (read-only).
+    /// Open a new discussion from a topic slug, or read the derived summary of
+    /// an existing discussion artifact.
+    ///
+    /// When the positional argument ends with `.md`, reads the derived summary
+    /// (read-only): stance tally, participants, replies, convergence state,
+    /// age, and resolution with a resolver-participation flag. Write-only
+    /// flags are refused in summary mode.
     /// JSON lists typed evidence backlinks separately from the stance tally.
     /// Convergence derives `agreed` or `open` strictly from typed `--accepts`
     /// events matching the target position's exact current revision (never
@@ -2034,16 +2073,21 @@ pub enum JournalCmd {
     /// branch nobody explored is visible before the question is answered.
     /// Resolve a discussion with `journal consume --outcome done --decision
     /// <file>`.
-    /// To open a new discussion, use `arc journal note <topic> --kind discussion`.
-    /// Records no events; ledger reads do not require a parseable append policy.
+    ///
+    /// When the positional argument does not end with `.md`, creates a new
+    /// discussion under that kebab-case topic with the same options and
+    /// default `discussion` scaffold as `arc journal note <topic> --kind
+    /// discussion`. `--json` is refused in create mode.
+    /// Summary reads record no events; ledger reads do not require a parseable
+    /// append policy.
     /// Recorded models that are missing, placeholders or session ids print as
     /// model not recorded, qualified by the harness when it is established.
     /// JSON production identities retain raw models with model_recorded: false
     /// when missing, placeholders or session ids; valid models omit the flag.
     Discussion {
-        /// Discussion artifact filename inside the journal dir (a name, not a path)
-        filename: String,
-        /// Emit structured JSON instead of text
+        #[command(flatten)]
+        write: KindWrite,
+        /// Emit structured JSON instead of text (summary mode only, when the argument ends with `.md`)
         #[arg(long)]
         json: bool,
     },
@@ -2552,9 +2596,9 @@ impl JournalCmd {
             | JournalCmd::Inventory { .. }
             | JournalCmd::Show { .. }
             | JournalCmd::Latest { .. }
-            | JournalCmd::Discussion { .. }
             | JournalCmd::Export { .. }
             | JournalCmd::Stamp => false,
+            JournalCmd::Discussion { write, .. } => !write.topic.ends_with(".md"),
             JournalCmd::Spool { promote } => *promote,
             JournalCmd::Lane { command } => matches!(
                 command,
@@ -2984,16 +3028,71 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
         } => catchup(ctx, limit.unwrap_or(20), json, archived),
         JournalCmd::Memories { json } => memories(ctx, json),
         JournalCmd::Open { kind, json } => open(ctx, kind, json),
-        JournalCmd::List { kind, json } => list(ctx, kind, json),
+        JournalCmd::List {
+            kind,
+            active,
+            filed: show_filed,
+            session,
+            stale,
+            inventory: show_inventory,
+            file,
+            archived,
+            json,
+        } => {
+            if !show_filed && session.is_some() {
+                eprintln!("error: --session requires --filed");
+                return Ok(2);
+            }
+            if show_filed {
+                filed(ctx, session.as_deref(), stale.unwrap_or(14), json)
+            } else if show_inventory {
+                inventory(ctx, file.as_deref(), archived, kind.as_deref(), json)
+            } else {
+                list(ctx, kind, active, archived, json)
+            }
+        }
         JournalCmd::Inventory {
             file,
             archived,
             kind,
             json,
         } => inventory(ctx, file.as_deref(), archived, kind.as_deref(), json),
-        JournalCmd::Show { filename, json } => show(ctx, &filename, json),
+        JournalCmd::Show {
+            filename,
+            latest: is_latest,
+            kind,
+            json,
+        } => {
+            if is_latest {
+                latest(ctx, &filename, kind.as_deref(), json)
+            } else {
+                show(ctx, &filename, json)
+            }
+        }
         JournalCmd::Latest { topic, kind, json } => latest(ctx, &topic, kind.as_deref(), json),
-        JournalCmd::Discussion { filename, json } => discussion_summary(ctx, &filename, json),
+        JournalCmd::Discussion { write, json } => {
+            if write.topic.ends_with(".md") {
+                let flags = discussion_write_flags(&write);
+                if !flags.is_empty() {
+                    eprintln!(
+                        "error: journal discussion {} reads a summary and does not accept write flag(s): {}",
+                        write.topic,
+                        flags.join(", ")
+                    );
+                    return Ok(2);
+                }
+                discussion_summary(ctx, &write.topic, json)
+            } else {
+                if json {
+                    eprintln!(
+                        "error: journal discussion {} opens a new discussion and does not accept --json (pass a <file.md> artifact name for JSON output)",
+                        write.topic
+                    );
+                    return Ok(2);
+                }
+                write_kind(ctx, JournalKind::Discussion, write)
+            }
+        }
         JournalCmd::Rebind { from } => rebind(ctx, &from),
         JournalCmd::Stamp => stamp(),
         JournalCmd::Lane { command } => lane(ctx, command),
@@ -21691,13 +21790,55 @@ struct ListItems {
     artifacts: Vec<ListEntry>,
 }
 
-/// The general artifact listing the kind-specific views (`open`, `memories`)
-/// are special cases of: every artifact in the hot journal dir, newest first,
-/// with its consumption state. Read-only; derives everything from filenames
-/// and the event log.
-fn list(ctx: &Ctx, kind: Option<String>, json: bool) -> Result<i32> {
-    let dir = resolve_dir(&ctx.cwd)?;
-    let events = read_events(&dir)?;
+/// Return write-only `KindWrite` flags passed alongside a `.md` discussion summary read.
+fn discussion_write_flags(write: &KindWrite) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    if write.title.is_some() {
+        flags.push("--title");
+    }
+    if write.body_file.is_some() {
+        flags.push("--body-file");
+    }
+    if write.scaffold.is_some() {
+        flags.push("--scaffold");
+    }
+    if write.no_scaffold {
+        flags.push("--no-scaffold");
+    }
+    if write.source.source.is_some() {
+        flags.push("--source");
+    }
+    if write.source.item_key.is_some() {
+        flags.push("--item-key");
+    }
+    if write.spool {
+        flags.push("--spool");
+    }
+    if !write.planned_by.is_empty() {
+        flags.push("--planned-by");
+    }
+    if write.no_planner {
+        flags.push("--no-planner");
+    }
+    if !write.attach.is_empty() {
+        flags.push("--attach");
+    }
+    flags
+}
+
+/// The general artifact listing that `open` and `memories` are special cases
+/// of: artifacts in hot storage (or the cold archive with `--archived`), newest
+/// first, with consumption state. `--active` excludes consumed items so
+/// `--kind memory --active` matches `memories`. Read-only; derives everything
+/// from filenames and the event log.
+fn list(ctx: &Ctx, kind: Option<String>, active: bool, archived: bool, json: bool) -> Result<i32> {
+    let hot = resolve_dir(&ctx.cwd)?;
+    let dir = if archived {
+        archive_dir(&hot)
+    } else {
+        hot.clone()
+    };
+    let events = read_events(&hot)?;
     let mut artifacts: Vec<ListEntry> = Vec::new();
     for name in sorted_artifact_names(&dir)? {
         let Some((ts, topic, file_kind)) = parse_artifact_name(&name) else {
@@ -21708,8 +21849,11 @@ fn list(ctx: &Ctx, kind: Option<String>, json: bool) -> Result<i32> {
                 continue;
             }
         }
-        let heading = amended_heading(&events, &dir, &name);
         let consumed = consumption(&events, &name);
+        if active && consumed.is_some() {
+            continue;
+        }
+        let heading = amended_heading(&events, &dir, &name);
         let route = artifact_feedback_route(&events, &name);
         let parked = park_info(&events, &name, &file_kind);
         artifacts.push(ListEntry {
@@ -21732,7 +21876,14 @@ fn list(ctx: &Ctx, kind: Option<String>, json: bool) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         print_dir_header(&dir);
-        println!("artifacts (newest first):");
+        println!(
+            "{}",
+            if archived {
+                "archived artifacts (newest first):"
+            } else {
+                "artifacts (newest first):"
+            }
+        );
         if artifacts.is_empty() {
             println!("  (none)");
         }

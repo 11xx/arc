@@ -141,6 +141,7 @@ fn every_leaf_command_has_an_io_classification() {
         "journal bind",
         "journal spool",
         "journal note",
+        "journal discussion",
         "journal feature-request",
         "journal todo",
         "journal handoff",
