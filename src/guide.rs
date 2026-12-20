@@ -2128,10 +2128,14 @@ RUN A CHANGE
   settled", and writes nothing.
 
   When no checkout holds the target, `integrate` takes over the change's own
-  checkout if it still holds the change branch, checks the target out there,
-  merges, and leaves the checkout on the target. The dry run says it would.
-  Any other shape keeps the refusal naming the missing target checkout. Slot
-  use and release follow `arc guide slots`.
+  checkout only if it still holds the change branch and is either a
+  non-symlink worktree arc created whose owner marker matches, or the primary
+  checkout moved in place by `begin --no-worktree` (in a bare repository, an
+  explicit bare checkout). It checks the target out there, merges, and leaves
+  the checkout on the target. The dry run says it would. Any other shape,
+  including a linked worktree arc did not create or whose owner marker is
+  absent, keeps the refusal naming the missing target checkout. Slot use and
+  release follow `arc guide slots`.
 
   Some changes must reach their target together or not at all. `arc metadata
   <a> --lands-with <b>` records that two open changes with one target land

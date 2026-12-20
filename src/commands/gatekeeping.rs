@@ -9484,13 +9484,14 @@ enum ClosedBehavior {
 /// Resolve the checkout the merge into `target` runs in.
 ///
 /// A worktree holding the target is authoritative. When none does, arc still
-/// merges in place in a worktree it created or in the primary checkout that
-/// `begin --no-worktree` moved onto the change's branch (or, in a bare
-/// repository, an explicit bare checkout not created by arc): the change's
-/// recorded worktree is the worktree holding the change branch, so checking
-/// the target out there puts the checkout onto the target branch safely. A
-/// linked worktree arc did not create is never taken over and refuses, naming
-/// the missing target checkout.
+/// merges in place in a non-symlink worktree it created whose owner marker
+/// still matches, or in the primary checkout that `begin --no-worktree` moved
+/// onto the change's branch (or, in a bare repository, an explicit bare
+/// checkout not created by arc): the change's recorded worktree is the
+/// worktree holding the change branch, so checking the target out there puts
+/// the checkout onto the target branch safely. A linked worktree arc did not
+/// create, or one whose owner marker is absent or mismatched, is never taken
+/// over and refuses, naming the missing target checkout.
 pub(super) fn target_checkout(ctx: &Ctx, st: &ChangeState, target: &str) -> Result<TargetCheckout> {
     if let Some(path) = gitio::worktree_for_branch(&ctx.cwd, target)? {
         return Ok(TargetCheckout {
@@ -9505,10 +9506,17 @@ pub(super) fn target_checkout(ctx: &Ctx, st: &ChangeState, target: &str) -> Resu
                 .as_deref()
                 .is_some_and(|path| gitio::explicit_bare_checkout(path).is_some())
     } else {
-        st.worktree_created
-            || recorded.as_deref().is_some_and(|path| {
-                gitio::primary_worktree(&ctx.cwd).is_ok_and(|primary| same_path(&primary, path))
-            })
+        recorded.as_deref().is_some_and(|path| {
+            let owned_arc_worktree = st.worktree_created
+                && !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+                && gitio::worktree_owner_matches(
+                    path,
+                    &st.change_id,
+                    st.worktree_owner_token.as_deref(),
+                );
+            owned_arc_worktree
+                || gitio::primary_worktree(&ctx.cwd).is_ok_and(|primary| same_path(&primary, path))
+        })
     };
     let holds_change = match recorded.as_deref() {
         Some(path) if in_place_eligible => gitio::worktree_for_branch(&ctx.cwd, &st.branch)?

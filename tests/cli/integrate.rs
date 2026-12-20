@@ -601,11 +601,14 @@ fn a_change_with_no_checkout_keeps_the_missing_worktree_refusal() {
 }
 
 /// Invariant I10: integrating when no worktree holds the target branch must
-/// refuse rather than switching a linked worktree Arc did not create onto the
+/// refuse rather than switching a linked worktree Arc did not create, or a
+/// linked worktree at a recorded path whose owner marker is absent, onto the
 /// target branch.
-/// Bad state rejected: a change adopted on an externally created linked
-/// worktree while the primary checkout stands on a different non-target branch
-/// having that linked worktree taken over and switched onto the target branch.
+/// Bad state rejected: (1) a change adopted on an externally created linked
+/// worktree, or (2) an Arc-created worktree removed and recreated externally
+/// at the same path without Arc's owner marker, while the primary checkout
+/// stands on a different non-target branch, having that linked worktree taken
+/// over and switched onto the target branch.
 #[test]
 fn integrate_refuses_in_place_takeover_of_linked_worktree_not_created_by_arc() {
     let repo = Repo::new();
@@ -662,6 +665,56 @@ fn integrate_refuses_in_place_takeover_of_linked_worktree_not_created_by_arc() {
         git_out(&repo.root, &["rev-parse", "master"]),
         master_before,
         "target branch must stay unchanged"
+    );
+
+    // Case 2: an Arc-created worktree removed and recreated externally at the
+    // same path loses its owner marker and must also refuse takeover.
+    let recreated_repo = repo_with_gates();
+    let recreated_master_before = git_out(&recreated_repo.root, &["rev-parse", "master"]);
+    let (arc_change_id, arc_wt) = approved_change(
+        &recreated_repo,
+        "recreated-path",
+        "recreated.txt",
+        "recreated\n",
+    );
+    let arc_branch = git_out(&arc_wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let arc_head_before = recreated_repo.head(&arc_wt);
+    git(&recreated_repo.root, &["checkout", "-q", "-b", "parking"]);
+    git(
+        &recreated_repo.root,
+        &["worktree", "remove", "--force", arc_wt.to_str().unwrap()],
+    );
+    git(
+        &recreated_repo.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            arc_wt.to_str().unwrap(),
+            &arc_branch,
+        ],
+    );
+
+    recreated_repo
+        .arc(&recreated_repo.root)
+        .args(["integrate", &arc_change_id])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no worktree has"));
+    assert_eq!(
+        git_out(&arc_wt, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        arc_branch,
+        "externally recreated linked worktree must stay on its branch"
+    );
+    assert_eq!(
+        recreated_repo.head(&arc_wt),
+        arc_head_before,
+        "externally recreated linked worktree HEAD must stay unchanged"
+    );
+    assert_eq!(
+        git_out(&recreated_repo.root, &["rev-parse", "master"]),
+        recreated_master_before,
+        "target branch must stay unchanged when owner marker is missing"
     );
 }
 
