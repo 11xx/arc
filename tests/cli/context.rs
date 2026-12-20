@@ -2230,7 +2230,7 @@ fn topic_depth_carries_the_workflow_contracts() {
         "arc journal open",
         "arc journal verified <file> [--note <text>]",
         "SETTLE A QUESTION",
-        "arc journal note <topic> --kind discussion --body-file -",
+        "arc journal discussion <topic> --body-file -",
         "arc journal position <file> --body-file -",
         "--stance <for|against|amend>",
         "arc journal question <file> --placement opening|closing --option <a> --option <b> --body-file -",
