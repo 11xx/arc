@@ -3,6 +3,14 @@ use crate::journal;
 use crate::session_store::{self, RecentSession, Turn};
 use crate::state::{Brief, ClaimIdentity};
 use crate::status::{self, BriefBaseDrift, FindingSummary, GateStatus};
+use agent_tapes_core::backend::{self as tapes_backend, Backend as TapesBackend};
+use agent_tapes_core::endings::{self as tapes_endings, Fact as EndingFact};
+use agent_tapes_core::lineage::Lineage as TapesLineage;
+use agent_tapes_core::model::{
+    Role as TapesRole, SourceBound as TapesSourceBound, TerminalObservation,
+    Transcript as TapesTranscript, TurnKind as TapesTurnKind,
+};
+use agent_tapes_core::{LookupCoverage, ResolveError};
 use chrono::{DateTime, SecondsFormat, Utc};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -12,6 +20,10 @@ const RESCUE_SCHEMA: &str = "arc-rescue/5";
 const MAX_SESSION_ARTIFACTS: usize = 20;
 const MAX_WORKBENCH_RECENT_FILES: usize = 8;
 const MAX_WORKBENCH_WALK_ENTRIES: usize = 256;
+const SESSION_TAIL_READ_BYTES: u64 = 128 * 1024;
+const SESSION_TAIL_TURNS: usize = 16;
+const MAX_LAST_TURN_TEXT_CHARS: usize = 200;
+const MAX_OLDER_FAILED_DELEGATES_DISPLAY: usize = 5;
 
 #[derive(Serialize)]
 struct RescueOutput<'a> {
@@ -52,6 +64,8 @@ struct SessionRescueOutput {
     schema: &'static str,
     mode: &'static str,
     session: SessionRescueIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_turn: Option<SessionLastTurn>,
     artifacts: Vec<SessionArtifactEntry>,
     workbenches: Vec<SessionWorkbenchEntry>,
     artifact_claims: Vec<SessionArtifactClaim>,
@@ -60,6 +74,71 @@ struct SessionRescueOutput {
     t3_delegates: Option<crate::t3_advisory::SessionT3Delegates>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transcript: Option<RescueTranscript>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct SessionLastTurn {
+    status: &'static str,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    facts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal_outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trailing_record: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unanswered_request: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp: Option<String>,
+}
+
+impl SessionLastTurn {
+    fn is_notable(&self) -> bool {
+        matches!(
+            self.status,
+            "failed"
+                | "interrupted"
+                | "unanswered_operator_request"
+                | "call_without_result"
+                | "results_without_narration"
+        ) || self.unanswered_request.is_some()
+    }
+
+    fn render_line(&self) -> String {
+        let status_label = match self.status {
+            "unanswered_operator_request" => "unanswered operator request",
+            "call_without_result" => "tool call without result",
+            "results_without_narration" => "tool results without narration",
+            other => other,
+        };
+        let detail = match (
+            self.terminal_outcome.as_deref(),
+            self.terminal_message.as_deref(),
+        ) {
+            (Some(outcome), Some(msg))
+                if !msg.eq_ignore_ascii_case(outcome)
+                    && !outcome.eq_ignore_ascii_case(self.status) =>
+            {
+                format!(" ({outcome}: {msg})")
+            }
+            (_, Some(msg)) => format!(" ({msg})"),
+            (Some(outcome), None) if !outcome.eq_ignore_ascii_case(self.status) => {
+                format!(" ({outcome})")
+            }
+            _ => String::new(),
+        };
+        let request = match &self.unanswered_request {
+            Some(req) if self.status == "unanswered_operator_request" => format!(": \"{req}\""),
+            Some(req) => format!("; operator's latest request unanswered: \"{req}\""),
+            None => String::new(),
+        };
+        let ts = match &self.timestamp {
+            Some(ts) => format!(" ({ts})"),
+            None => String::new(),
+        };
+        format!("{status_label}{detail}{request}{ts}")
+    }
 }
 
 #[derive(Serialize)]
@@ -83,6 +162,7 @@ struct SessionArtifactEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
     open: bool,
+    actionable: bool,
 }
 
 #[derive(Serialize)]
@@ -566,6 +646,567 @@ fn scan_workbench_recent_files(root: &Path) -> Vec<String> {
         .collect()
 }
 
+fn is_actionable_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "todo"
+            | "handoff"
+            | "inbox"
+            | "plan"
+            | "discussion"
+            | "later"
+            | "feature-request"
+            | "feedback"
+    )
+}
+
+/// Sanitize untrusted recording text into a single bounded line with control
+/// characters, newlines, and Unicode line separators collapsed so recording
+/// text can never inject lines into terminal output.
+fn sanitize_single_line(text: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let collapsed = text
+        .split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut truncated: String = kept.chars().take(max_chars.saturating_sub(1)).collect();
+        truncated.push('…');
+        Some(truncated)
+    } else {
+        Some(kept)
+    }
+}
+
+/// Extract the first non-empty line of an operator prompt after stripping
+/// known harness envelopes, sanitized to one bounded line.
+fn first_sanitized_line(raw: &str, max_chars: usize) -> Option<String> {
+    let stripped = agent_tapes_core::model::without_known_envelopes(raw);
+    for line in stripped.lines() {
+        if let Some(clean) = sanitize_single_line(line, max_chars) {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalClass {
+    Interrupted,
+    Failed,
+    Ok,
+}
+
+fn classify_terminal(term: &TerminalObservation) -> TerminalClass {
+    let outcome_lower = term
+        .outcome
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let payload_lower = term
+        .payload_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let is_ok_outcome = matches!(
+        outcome_lower.as_deref(),
+        Some("ok" | "success" | "succeeded" | "completed" | "complete" | "done")
+    );
+    let is_interrupted = payload_lower
+        .as_deref()
+        .is_some_and(|p| p.contains("abort") || p.contains("interrupt") || p.contains("cancel"))
+        || outcome_lower.as_deref().is_some_and(|o| {
+            o.contains("abort") || o.contains("interrupt") || o.contains("cancel")
+        });
+    if is_interrupted {
+        return TerminalClass::Interrupted;
+    }
+    let is_failed = payload_lower
+        .as_deref()
+        .is_some_and(|p| p.contains("error") || p.contains("fail"))
+        || outcome_lower.is_some() && !is_ok_outcome
+        || (term.code.is_some() && !is_ok_outcome)
+        || (term
+            .message
+            .as_ref()
+            .is_some_and(|m| !m.text.trim().is_empty())
+            && !is_ok_outcome);
+    if is_failed {
+        TerminalClass::Failed
+    } else {
+        TerminalClass::Ok
+    }
+}
+
+/// Derive a compact `SessionLastTurn` summary from a native tapes `Transcript`
+/// without performing any lineage walk.
+fn derive_last_turn(transcript: TapesTranscript) -> Option<SessionLastTurn> {
+    let last_operator = transcript
+        .turns
+        .iter()
+        .rev()
+        .find(|t| t.kind == TapesTurnKind::Operator);
+    let last_assistant = transcript
+        .turns
+        .iter()
+        .rev()
+        .find(|t| t.kind == TapesTurnKind::Assistant);
+    let last_operator_text =
+        last_operator.and_then(|t| first_sanitized_line(&t.text, MAX_LAST_TURN_TEXT_CHARS));
+    let last_operator_ts = last_operator.and_then(|t| t.ts);
+    let last_assistant_ts = last_assistant.and_then(|t| t.ts);
+    let last_turn_ts = transcript.turns.last().and_then(|t| t.ts);
+
+    let ending = tapes_endings::ending(
+        transcript,
+        Ok(TapesLineage::default()),
+        SESSION_TAIL_TURNS,
+        false,
+    );
+
+    let current_terminal = ending.terminal.as_ref().filter(|term| {
+        let Some(term_ts) = term.timestamp else {
+            return true;
+        };
+        let superseded_by_assistant = last_assistant_ts.is_some_and(|asst_ts| asst_ts > term_ts);
+        let superseded_by_operator = last_operator_ts.is_some_and(|op_ts| op_ts > term_ts);
+        !superseded_by_assistant && !superseded_by_operator
+    });
+
+    if ending.last_turn.is_none() && current_terminal.is_none() && ending.trailing_record.is_none()
+    {
+        return None;
+    }
+
+    let terminal_state = current_terminal.map(classify_terminal);
+    let terminal_aborted_or_failed = matches!(
+        terminal_state,
+        Some(TerminalClass::Failed | TerminalClass::Interrupted)
+    );
+    let has_unanswered_op = ending
+        .facts
+        .contains(&EndingFact::OperatorTurnAfterAssistant);
+    let has_call_without_result = ending.facts.contains(&EndingFact::CallWithoutResult);
+    let has_results_without_narration = ending.facts.contains(&EndingFact::ResultsWithoutNarration);
+    let has_assistant_close = ending.facts.contains(&EndingFact::AssistantClose);
+
+    let status = match terminal_state {
+        Some(TerminalClass::Failed) => "failed",
+        Some(TerminalClass::Interrupted) => "interrupted",
+        _ if has_unanswered_op => "unanswered_operator_request",
+        _ if has_call_without_result => "call_without_result",
+        _ if has_results_without_narration => "results_without_narration",
+        _ if has_assistant_close => "assistant_close",
+        _ => "unknown",
+    };
+
+    let unanswered_request = if has_unanswered_op
+        || (terminal_aborted_or_failed
+            && last_operator_text.is_some()
+            && current_terminal.is_some_and(|term| match (term.timestamp, last_operator_ts) {
+                (Some(term_ts), Some(op_ts)) => term_ts >= op_ts,
+                _ => true,
+            })) {
+        last_operator_text
+    } else {
+        None
+    };
+
+    let terminal_outcome = current_terminal.and_then(|term| {
+        term.outcome
+            .as_deref()
+            .and_then(|o| sanitize_single_line(o, MAX_LAST_TURN_TEXT_CHARS))
+            .or_else(|| {
+                if !terminal_aborted_or_failed {
+                    return None;
+                }
+                term.code
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .and_then(|c| sanitize_single_line(c, MAX_LAST_TURN_TEXT_CHARS))
+                    .or_else(|| {
+                        term.payload_type
+                            .as_deref()
+                            .and_then(|p| sanitize_single_line(p, MAX_LAST_TURN_TEXT_CHARS))
+                    })
+            })
+    });
+    let terminal_message = current_terminal.and_then(|term| {
+        term.message
+            .as_ref()
+            .and_then(|m| sanitize_single_line(&m.text, MAX_LAST_TURN_TEXT_CHARS))
+    });
+    let trailing_record = ending
+        .trailing_record
+        .as_ref()
+        .and_then(|r| sanitize_single_line(&r.kind, MAX_LAST_TURN_TEXT_CHARS));
+    let timestamp = current_terminal
+        .and_then(|t| t.timestamp)
+        .or(last_turn_ts)
+        .or(last_operator_ts)
+        .or_else(|| ending.trailing_record.as_ref().and_then(|r| r.timestamp))
+        .or(ending.source.ts)
+        .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Secs, true));
+    let facts = ending
+        .facts
+        .iter()
+        .map(|fact| fact.label().to_owned())
+        .collect();
+
+    Some(SessionLastTurn {
+        status,
+        facts,
+        terminal_outcome,
+        terminal_message,
+        trailing_record,
+        unanswered_request,
+        timestamp,
+    })
+}
+
+struct SessionRecordingInspection {
+    last_turn: Option<SessionLastTurn>,
+    transcript: Option<RescueTranscript>,
+    resolved_harness: Option<String>,
+    resolved_last_activity: Option<DateTime<Utc>>,
+}
+
+fn unknown_identity_transcript() -> RescueTranscript {
+    RescueTranscript {
+        path: None,
+        count: 0,
+        turns: Vec::new(),
+        source: None,
+        bound: None,
+        cause: Some(TranscriptCause::UnknownIdentity),
+        reason: None,
+        lineage_diagnostic: None,
+        lines: vec![
+            "Source: none (the claim names no session a reader can read)".to_string(),
+            TranscriptCause::UnknownIdentity.line(),
+        ],
+    }
+}
+
+fn transcript_from_tapes(
+    session_id: &str,
+    transcript: &TapesTranscript,
+    tail: usize,
+) -> RescueTranscript {
+    let turns: Vec<Turn> = transcript
+        .turns
+        .iter()
+        .filter_map(|turn| {
+            let role = match turn.role {
+                TapesRole::User => "user",
+                TapesRole::Assistant => "assistant",
+                _ => return None,
+            };
+            (!turn.text.is_empty()).then(|| Turn {
+                role: role.to_string(),
+                text: turn.text.clone(),
+                ts: turn.ts.map(|ts| ts.to_rfc3339()),
+            })
+        })
+        .collect();
+    let source_length = transcript.read.as_ref().map(|read| read.source_length);
+    let read_bound = transcript
+        .truncation
+        .source
+        .first()
+        .map(|bound| match bound {
+            TapesSourceBound::FileTail { bytes } => session_store::ReadBound::FileTail {
+                bytes: *bytes,
+                skipped: source_length.unwrap_or(*bytes).saturating_sub(*bytes),
+            },
+            TapesSourceBound::RecordPage { records, of } => session_store::ReadBound::RecordPage {
+                records: *records,
+                of: of.clone(),
+            },
+            TapesSourceBound::TurnText { turns, chars } => session_store::ReadBound::TurnText {
+                turns: *turns,
+                chars: *chars,
+            },
+            _ => session_store::ReadBound::Other,
+        });
+    let path = transcript
+        .session
+        .source
+        .location
+        .as_ref()
+        .filter(|location| !location.locator.is_empty())
+        .map(|location| PathBuf::from(&location.locator))
+        .filter(|path| path.is_file());
+    let withheld = read_bound
+        .as_ref()
+        .is_some_and(session_store::ReadBound::withholds_turns);
+    let bound: Option<TranscriptBound> = read_bound.map(Into::into);
+    let source = (!turns.is_empty()).then_some("tapes");
+    let cause = (turns.is_empty() && withheld).then_some(TranscriptCause::OutsideReadBound);
+    let turns = session_store::operator_view(turns, tail);
+    let mut lines = vec![match source {
+        Some(source) => format!("Source: {source}"),
+        None => "Source: none".to_string(),
+    }];
+    if let Some(path) = &path {
+        lines.push(format!("Path: `{}`", path.display()));
+    }
+    if let Some(bound) = &bound {
+        lines.push(format!("Bound: {}", bound.line(session_id)));
+    }
+    match cause {
+        Some(cause) => lines.push(cause.line()),
+        None => lines.push(format!("Turns: {}", turns.len())),
+    }
+    RescueTranscript {
+        path,
+        count: turns.len(),
+        turns,
+        source,
+        bound,
+        cause,
+        reason: None,
+        lineage_diagnostic: None,
+        lines,
+    }
+}
+
+fn transcript_from_lookup_error(
+    cause: TranscriptCause,
+    reason: Option<String>,
+    coverage: &[LookupCoverage],
+) -> RescueTranscript {
+    let mut lines = vec![match &reason {
+        Some(reason) => format!("Source: none (tapes could not read it: {reason})"),
+        None => "Source: none".to_string(),
+    }];
+    if let Some(summary) = session_store::format_lookup_coverage(coverage) {
+        lines.push(format!("Coverage: {summary}"));
+    }
+    lines.push(cause.line());
+    RescueTranscript {
+        path: None,
+        count: 0,
+        turns: Vec::new(),
+        source: None,
+        bound: None,
+        cause: Some(cause),
+        reason,
+        lineage_diagnostic: None,
+        lines,
+    }
+}
+
+fn classify_session_resolve_error(
+    error: ResolveError,
+) -> (TranscriptCause, Option<String>, Vec<LookupCoverage>) {
+    match error {
+        ResolveError::NotFound {
+            truncated,
+            diagnostics,
+            coverage,
+            ..
+        } => {
+            let has_diag = diagnostics.iter().any(|d| !d.trim().is_empty());
+            let complete = !truncated && !has_diag && coverage.iter().all(|s| s.complete);
+            if complete {
+                (TranscriptCause::NoRecording, None, Vec::new())
+            } else {
+                let raw = diagnostics
+                    .iter()
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let reason = if raw.is_empty() {
+                    "candidate coverage is incomplete".to_string()
+                } else {
+                    session_store::bounded_reason(&raw)
+                };
+                (TranscriptCause::Unreadable, Some(reason), coverage)
+            }
+        }
+        error @ ResolveError::Ambiguous { .. } => (
+            TranscriptCause::Ambiguous,
+            Some(session_store::bounded_reason(&error.to_string())),
+            Vec::new(),
+        ),
+        ResolveError::Incomplete {
+            diagnostics,
+            coverage,
+            ..
+        }
+        | ResolveError::BackendFailed {
+            failures: diagnostics,
+            coverage,
+            ..
+        } => {
+            let raw = diagnostics
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ");
+            let reason = if raw.is_empty() {
+                "session lookup could not complete".to_string()
+            } else {
+                session_store::bounded_reason(&raw)
+            };
+            (TranscriptCause::Unreadable, Some(reason), coverage)
+        }
+        error => (
+            TranscriptCause::Unreadable,
+            Some(session_store::bounded_reason(&error.to_string())),
+            Vec::new(),
+        ),
+    }
+}
+
+/// Inspect a rescued session's native recording in a single pass.
+///
+/// Without `--transcript`, this performs a bounded 128 KiB tail read of up to
+/// 16 turns strictly to populate `last_turn`. With `--transcript`, it performs
+/// one normal transcript read and derives both `transcript` and `last_turn`
+/// from the same read so the recording is never read twice.
+fn read_session_recording(
+    harness: Option<&str>,
+    session: Option<&str>,
+    include_transcript: bool,
+    tail: usize,
+) -> SessionRecordingInspection {
+    let Some(sess) = session.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SessionRecordingInspection {
+            last_turn: None,
+            transcript: include_transcript.then(unknown_identity_transcript),
+            resolved_harness: None,
+            resolved_last_activity: None,
+        };
+    };
+    if let Some(h) = harness {
+        if !session_store::has_store(h) {
+            return SessionRecordingInspection {
+                last_turn: None,
+                transcript: include_transcript.then(unknown_identity_transcript),
+                resolved_harness: None,
+                resolved_last_activity: None,
+            };
+        }
+    }
+
+    let backends: Vec<Box<dyn TapesBackend>> = if include_transcript {
+        tapes_backend::backends()
+    } else {
+        match tapes_backend::backends_with_read_bytes(SESSION_TAIL_READ_BYTES) {
+            Ok(backends) => backends,
+            Err(_) => {
+                return SessionRecordingInspection {
+                    last_turn: None,
+                    transcript: None,
+                    resolved_harness: None,
+                    resolved_last_activity: None,
+                };
+            }
+        }
+    };
+    let backends: Vec<Box<dyn TapesBackend>> = match harness {
+        Some(h) => backends
+            .into_iter()
+            .filter(|backend| backend.harness() == h)
+            .collect(),
+        None => backends,
+    };
+    if backends.is_empty() {
+        return SessionRecordingInspection {
+            last_turn: None,
+            transcript: include_transcript.then(unknown_identity_transcript),
+            resolved_harness: None,
+            resolved_last_activity: None,
+        };
+    }
+
+    let resolved = match agent_tapes_core::resolve_session(&backends, sess) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let transcript = include_transcript.then(|| {
+                let (cause, reason, coverage) = classify_session_resolve_error(error);
+                transcript_from_lookup_error(cause, reason, &coverage)
+            });
+            return SessionRecordingInspection {
+                last_turn: None,
+                transcript,
+                resolved_harness: None,
+                resolved_last_activity: None,
+            };
+        }
+    };
+    if resolved.session.id != sess {
+        let transcript = include_transcript.then(|| {
+            let reason = session_store::bounded_reason(&format!(
+                "session {sess} resolves to the recording of a different id, {}",
+                resolved.session.id
+            ));
+            transcript_from_lookup_error(TranscriptCause::Unreadable, Some(reason), &[])
+        });
+        return SessionRecordingInspection {
+            last_turn: None,
+            transcript,
+            resolved_harness: None,
+            resolved_last_activity: None,
+        };
+    }
+
+    let turn_limit = if include_transcript {
+        usize::MAX
+    } else {
+        SESSION_TAIL_TURNS
+    };
+    let raw_transcript =
+        match backends[resolved.backend_index].transcript(&resolved.session, turn_limit) {
+            Ok(transcript) => transcript,
+            Err(error) => {
+                let transcript = include_transcript.then(|| {
+                    let reason = session_store::bounded_reason(&format!("{error:#}"));
+                    transcript_from_lookup_error(TranscriptCause::Unreadable, Some(reason), &[])
+                });
+                return SessionRecordingInspection {
+                    last_turn: None,
+                    transcript,
+                    resolved_harness: None,
+                    resolved_last_activity: None,
+                };
+            }
+        };
+
+    let resolved_harness = Some(resolved.session.harness().to_owned());
+    let resolved_last_activity = raw_transcript
+        .turns
+        .last()
+        .and_then(|t| t.ts)
+        .or_else(|| raw_transcript.terminal.as_ref().and_then(|t| t.timestamp))
+        .or(raw_transcript.session.last_activity_at);
+    let transcript = include_transcript.then(|| transcript_from_tapes(sess, &raw_transcript, tail));
+    let last_turn = derive_last_turn(raw_transcript);
+
+    SessionRecordingInspection {
+        last_turn,
+        transcript,
+        resolved_harness,
+        resolved_last_activity,
+    }
+}
+
 fn collect_recent_sessions_best_effort(
     ctx: &Ctx,
     events: &[journal::JournalEvent],
@@ -794,8 +1435,9 @@ fn rescue_session(
             continue;
         }
         let kind = journal::parse_artifact_name(file)
-            .map(|(_, kind, _)| kind)
+            .map(|(_, _, kind)| kind)
             .unwrap_or_else(|| event.event.clone());
+        let actionable = is_actionable_kind(&kind);
         let ts = ev_val
             .as_ref()
             .and_then(|v| v["ts"].as_str())
@@ -817,7 +1459,8 @@ fn rescue_session(
             event: event.event.clone(),
             ts,
             title,
-            open: !journal::is_consumed(&events, file),
+            open: actionable && !journal::is_consumed(&events, file),
+            actionable,
         });
         if artifacts.len() >= MAX_SESSION_ARTIFACTS {
             break;
@@ -925,44 +1568,57 @@ fn rescue_session(
             .then_with(|| a.topic.cmp(&b.topic))
     });
 
-    // Advisory T3 delegates for the rescued session/thread.
-    let t3_delegates = target_sess_id.and_then(|sess| {
-        crate::t3_advisory::session_delegates(target_harness_resolved, sess, &session_links)
-    });
-
-    // Optional transcript tail using fixed read_transcript (supporting antigravity, claude, codex, opencode, pi).
-    let transcript = if include_transcript {
-        let owner = match (target_harness_resolved, target_sess_id) {
-            (Some(harness), Some(session)) => Some(ClaimIdentity {
-                actor: String::new(),
-                harness: harness.to_owned(),
-                session: session.to_owned(),
-            }),
-            _ => None,
-        };
-        Some(read_transcript(owner.as_ref(), tail)?)
-    } else {
-        None
+    // Bounded native tail read (or full transcript read when `--transcript` is
+    // requested) in a single pass so the recording is never read twice.
+    let recording = read_session_recording(
+        target_harness_resolved,
+        target_sess_id,
+        include_transcript,
+        tail,
+    );
+    let effective_harness = resolved
+        .as_ref()
+        .and_then(|r| r.harness.clone())
+        .or(recording.resolved_harness);
+    let effective_last_activity = match (
+        resolved.as_ref().and_then(|r| r.last_activity),
+        recording.resolved_last_activity,
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     };
+    let delegate_reference_time = effective_last_activity.unwrap_or(now);
+
+    // Advisory T3 delegates for the rescued session/thread, partitioned
+    // relative to the session's last activity timestamp.
+    let t3_delegates = target_sess_id.and_then(|sess| {
+        crate::t3_advisory::session_delegates(
+            effective_harness.as_deref(),
+            sess,
+            &session_links,
+            delegate_reference_time,
+        )
+    });
 
     let output = SessionRescueOutput {
         schema: RESCUE_SCHEMA,
         mode: "session",
         session: SessionRescueIdentity {
-            harness: resolved.as_ref().and_then(|r| r.harness.clone()),
+            harness: effective_harness,
             session: resolved.as_ref().map(|r| r.session.clone()),
             model: resolved.as_ref().and_then(|r| r.model.clone()),
-            last_activity: resolved.as_ref().and_then(|r| {
-                r.last_activity
-                    .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Secs, true))
-            }),
+            last_activity: effective_last_activity
+                .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Secs, true)),
         },
+        last_turn: recording.last_turn,
         artifacts,
         workbenches,
         artifact_claims,
         lanes,
         t3_delegates,
-        transcript,
+        transcript: recording.transcript,
     };
 
     if json {
@@ -1004,16 +1660,38 @@ fn render_session(output: &SessionRescueOutput) {
     if let Some(last) = &output.session.last_activity {
         println!("- Last activity: {last}");
     }
+    if let Some(last_turn) = output.last_turn.as_ref().filter(|lt| lt.is_notable()) {
+        println!("- Last turn: {}", last_turn.render_line());
+    }
 
     if let Some(t3) = &output.t3_delegates {
         println!("\n## T3 Delegates (advisory, {})\n", t3.summary.basis);
         for line in t3.summary.rescue_lines() {
             println!("- {line}");
         }
-        if !t3.highlighted.is_empty() {
-            println!("- Active / failed delegates:");
-            for delegate in &t3.highlighted {
-                println!("  - {}", delegate.compact_label());
+        if !t3.active_or_recent.is_empty() {
+            println!("- Active / recent delegates:");
+            for delegate in &t3.active_or_recent {
+                println!("  - {}", delegate.rescue_label(t3.reference_time));
+            }
+        }
+        if !t3.older_failed.is_empty() {
+            println!(
+                "- Older failed / interrupted delegates (>1h earlier, {}):",
+                t3.older_failed.len()
+            );
+            for delegate in t3
+                .older_failed
+                .iter()
+                .take(MAX_OLDER_FAILED_DELEGATES_DISPLAY)
+            {
+                println!("  - {}", delegate.rescue_label(t3.reference_time));
+            }
+            if t3.older_failed.len() > MAX_OLDER_FAILED_DELEGATES_DISPLAY {
+                println!(
+                    "  - (... and {} more older failed / interrupted delegates)",
+                    t3.older_failed.len() - MAX_OLDER_FAILED_DELEGATES_DISPLAY
+                );
             }
         }
     }
@@ -1023,16 +1701,18 @@ fn render_session(output: &SessionRescueOutput) {
         println!("- (none)");
     } else {
         for entry in &output.artifacts {
-            let state = if entry.open { "open" } else { "closed" };
+            let tag = if entry.actionable {
+                let state = if entry.open { "open" } else { "closed" };
+                format!("[{} / {}]", entry.kind, state)
+            } else {
+                format!("[{}]", entry.kind)
+            };
             let title = entry
                 .title
                 .as_deref()
-                .map(|t| format!(" — {t}"))
+                .map(|t| format!(": {t}"))
                 .unwrap_or_default();
-            println!(
-                "- `{}` [{} / {}] ({}){title}",
-                entry.file, entry.kind, state, entry.ts
-            );
+            println!("- `{}` {tag} ({}){title}", entry.file, entry.ts);
         }
     }
 
@@ -1253,5 +1933,197 @@ mod tests {
         assert!(bounded.contains('…'), "{bounded}");
         assert!(!bounded.contains('\n'), "{bounded}");
         assert!(!bounded.contains("native session query"), "{bounded}");
+    }
+
+    #[test]
+    fn actionable_kind_classification_matches_contract() {
+        for kind in [
+            "todo",
+            "handoff",
+            "inbox",
+            "plan",
+            "discussion",
+            "later",
+            "feature-request",
+            "feedback",
+        ] {
+            assert!(is_actionable_kind(kind), "{kind} must be actionable");
+        }
+        for kind in [
+            "conclusion",
+            "decision",
+            "memory",
+            "note",
+            "review",
+            "incident",
+            "progress",
+        ] {
+            assert!(!is_actionable_kind(kind), "{kind} must not be actionable");
+        }
+    }
+
+    #[test]
+    fn first_sanitized_line_strips_envelopes_and_prevents_line_injection() {
+        let prompt = "<environment_context>\nsecret context\n</environment_context>\n\n\tFix \x1b[31mquota\r\x07 handling\u{2028}injected\nSecond line";
+        let sanitized = first_sanitized_line(prompt, MAX_LAST_TURN_TEXT_CHARS).unwrap();
+        assert_eq!(sanitized, "Fix [31mquota handling injected");
+        assert!(!sanitized.chars().any(char::is_control));
+
+        let long = "a".repeat(250);
+        let bounded = first_sanitized_line(&long, MAX_LAST_TURN_TEXT_CHARS).unwrap();
+        assert_eq!(bounded.chars().count(), MAX_LAST_TURN_TEXT_CHARS);
+        assert!(bounded.ends_with('…'));
+    }
+
+    #[test]
+    fn derive_last_turn_classifies_failed_unanswered_and_clean_endings() {
+        use agent_tapes_core::model::{
+            BoundedText, Session as TapesSession, SourceDescriptor, TranscriptEvidence, Truncation,
+            Turn as TapesTurn,
+        };
+        use chrono::TimeZone;
+
+        let make_turn = |ordinal: usize,
+                         role: TapesRole,
+                         kind: TapesTurnKind,
+                         text: &str,
+                         sec: u32|
+         -> TapesTurn {
+            TapesTurn {
+                origin: None,
+                text_truncated: None,
+                text_chars: None,
+                context_event: None,
+                model: None,
+                role,
+                kind,
+                text: text.to_owned(),
+                ts: Some(Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, sec).unwrap()),
+                ordinal,
+                native_id: None,
+                request_turn_id: None,
+                metadata: None,
+                record_ref: None,
+                channel: None,
+                recipient: None,
+                parts: Vec::new(),
+                coverage: None,
+                tool: None,
+            }
+        };
+
+        let make_session = || TapesSession {
+            id: "sess-1".to_owned(),
+            occurrence: None,
+            source: SourceDescriptor::installed("codex", "/tmp/sess-1.jsonl"),
+            metadata: None,
+            model: None,
+            model_observation: None,
+            model_selections: Vec::new(),
+            launch: None,
+            title: None,
+            derived_title: None,
+            derived_title_truncated: None,
+            directory: None,
+            started_at: None,
+            last_activity_at: Some(Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, 10).unwrap()),
+            live: None,
+            cost: None,
+            tokens: None,
+            accounting: None,
+            start_uncertain: false,
+            usage_detail: None,
+            list_price_estimate: None,
+            t3: None,
+        };
+
+        // 1. Quota failure with unanswered operator prompt.
+        let failed_transcript = TapesTranscript::with_evidence(
+            make_session(),
+            vec![make_turn(
+                0,
+                TapesRole::User,
+                TapesTurnKind::Operator,
+                "<environment_context>ctx</environment_context>\nShip slice 1\nwith details",
+                1,
+            )],
+            Truncation::default(),
+            TranscriptEvidence {
+                read: None,
+                terminal: Some(TerminalObservation {
+                    record_type: "event_msg".to_owned(),
+                    payload_type: Some("task_complete".to_owned()),
+                    timestamp: Some(Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, 5).unwrap()),
+                    native_id: None,
+                    turn_id: None,
+                    outcome: None,
+                    code: Some(serde_json::Value::String("usage_limit_exceeded".to_owned())),
+                    message: Some(BoundedText {
+                        text: "Provider quota\nreached".to_owned(),
+                        chars: 22,
+                        truncated: false,
+                    }),
+                    duration_ms: None,
+                }),
+                text_tail: None,
+            },
+            None,
+            Vec::new(),
+        );
+        let failed = derive_last_turn(failed_transcript).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.is_notable());
+        assert_eq!(
+            failed.terminal_outcome.as_deref(),
+            Some("usage_limit_exceeded")
+        );
+        assert_eq!(
+            failed.terminal_message.as_deref(),
+            Some("Provider quota reached")
+        );
+        assert_eq!(failed.unanswered_request.as_deref(), Some("Ship slice 1"));
+        assert!(!failed.render_line().contains('\n'));
+
+        // 2. Cleanly answered turn after an older historical error stays quiet.
+        let clean_transcript = TapesTranscript::with_evidence(
+            make_session(),
+            vec![
+                make_turn(0, TapesRole::User, TapesTurnKind::Operator, "First ask", 1),
+                make_turn(1, TapesRole::User, TapesTurnKind::Operator, "Second ask", 8),
+                make_turn(
+                    2,
+                    TapesRole::Assistant,
+                    TapesTurnKind::Assistant,
+                    "All done",
+                    10,
+                ),
+            ],
+            Truncation::default(),
+            TranscriptEvidence {
+                read: None,
+                terminal: Some(TerminalObservation {
+                    record_type: "event_msg".to_owned(),
+                    payload_type: Some("error".to_owned()),
+                    timestamp: Some(Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, 3).unwrap()),
+                    native_id: None,
+                    turn_id: None,
+                    outcome: Some("failed".to_owned()),
+                    code: None,
+                    message: Some(BoundedText {
+                        text: "transient error".to_owned(),
+                        chars: 15,
+                        truncated: false,
+                    }),
+                    duration_ms: None,
+                }),
+                text_tail: None,
+            },
+            None,
+            Vec::new(),
+        );
+        let clean = derive_last_turn(clean_transcript).unwrap();
+        assert_eq!(clean.status, "assistant_close");
+        assert!(!clean.is_notable());
+        assert_eq!(clean.unanswered_request, None);
     }
 }

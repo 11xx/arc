@@ -17,8 +17,13 @@ use agent_tapes_core::t3_exchange::{
     self, DelegateSummary, ExchangeDelegate, ExchangeNativeSession, ExchangeOptions,
     EXCHANGE_BASIS, MAX_MAX_BYTES,
 };
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Failed or interrupted delegates older than this window before the session's
+/// reference activity timestamp are separated as older failures in rescue output.
+pub(crate) const STALE_FAILURE_WINDOW_SECS: i64 = 3600;
 
 /// Upper bound on recent sessions inspected for advisory T3 delegate rollups
 /// during `arc catchup`, keeping projection reads O(1) even when a caller asks
@@ -219,6 +224,8 @@ pub struct ActiveT3Delegate {
     pub child_link: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
     pub updated_at: String,
     /// How this delegate was associated (`"child_session"`, `"title_match"`,
     /// `"thread_active"`, or `"session_delegate"`).
@@ -236,6 +243,7 @@ impl ActiveT3Delegate {
             child_title: delegate.child_title.clone(),
             child_link: delegate.child_link.clone(),
             started_at: delegate.started_at.clone(),
+            completed_at: delegate.completed_at.clone(),
             updated_at: delegate.updated_at.clone(),
             matched_by,
         }
@@ -256,6 +264,94 @@ impl ActiveT3Delegate {
             .or(self.child_thread_id.as_deref())
             .unwrap_or(self.subagent_id.as_str());
         format!("{} {driver}{title} ({locator})", self.status)
+    }
+
+    /// Most relevant raw timestamp recorded on this delegate
+    /// (`completed_at`, falling back to `updated_at`, then `started_at`).
+    pub fn relevant_timestamp_str(&self) -> Option<&str> {
+        self.completed_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!self.updated_at.trim().is_empty()).then_some(self.updated_at.as_str()))
+            .or_else(|| self.started_at.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+
+    /// Parsed UTC timestamp for `relevant_timestamp_str`, when valid RFC 3339.
+    pub fn relevant_timestamp(&self) -> Option<DateTime<Utc>> {
+        self.relevant_timestamp_str()
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+    }
+
+    /// Whether this delegate carries a failed or interrupted terminal status.
+    pub fn is_failed_or_interrupted(&self) -> bool {
+        self.status.eq_ignore_ascii_case("failed")
+            || self.status.eq_ignore_ascii_case("interrupted")
+            || self.status.eq_ignore_ascii_case("error")
+    }
+
+    /// Whether this delegate is a failed or interrupted delegate strictly older
+    /// than `STALE_FAILURE_WINDOW_SECS` (1 hour) before `reference_time`.
+    /// Unparseable timestamps return `false` so they remain visible in active/recent.
+    pub fn is_older_failure(&self, reference_time: DateTime<Utc>) -> bool {
+        if !self.is_failed_or_interrupted() {
+            return false;
+        }
+        let Some(ts) = self.relevant_timestamp() else {
+            return false;
+        };
+        reference_time.signed_duration_since(ts).num_seconds() > STALE_FAILURE_WINDOW_SECS
+    }
+
+    /// Timestamped single-line description for `arc rescue --session`.
+    pub fn rescue_label(&self, reference_time: Option<DateTime<Utc>>) -> String {
+        let base = self.compact_label();
+        let Some(raw_ts) = self.relevant_timestamp_str() else {
+            return base;
+        };
+        match (self.relevant_timestamp(), reference_time) {
+            (Some(ts), Some(reference)) => {
+                let ts_str = ts.to_rfc3339_opts(SecondsFormat::Secs, true);
+                let age = format_relative_age(ts, reference);
+                format!("{base} [at {ts_str}, {age}]")
+            }
+            (Some(ts), None) => {
+                let ts_str = ts.to_rfc3339_opts(SecondsFormat::Secs, true);
+                format!("{base} [at {ts_str}]")
+            }
+            (None, _) => format!("{base} [at {raw_ts}]"),
+        }
+    }
+}
+
+fn format_relative_age(ts: DateTime<Utc>, reference: DateTime<Utc>) -> String {
+    let delta = reference.signed_duration_since(ts).num_seconds();
+    if delta < 0 {
+        let ahead = delta.unsigned_abs();
+        return if ahead < 60 {
+            format!("+{ahead}s")
+        } else if ahead < 3600 {
+            format!("+{}m", ahead / 60)
+        } else if ahead < 86_400 {
+            format!("+{}h", ahead / 3600)
+        } else {
+            format!("+{}d", ahead / 86_400)
+        };
+    }
+    if delta < 60 {
+        format!("{delta}s ago")
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        let hours = delta / 3600;
+        let mins = (delta % 3600) / 60;
+        if mins == 0 || hours >= 10 {
+            format!("{hours}h ago")
+        } else {
+            format!("{hours}h {mins}m ago")
+        }
+    } else {
+        format!("{}d ago", delta / 86_400)
     }
 }
 
@@ -294,6 +390,12 @@ pub(crate) struct SessionT3Delegates {
     pub(crate) summary: T3DelegateAdvisory,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) highlighted: Vec<ActiveT3Delegate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) active_or_recent: Vec<ActiveT3Delegate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) older_failed: Vec<ActiveT3Delegate>,
+    #[serde(skip)]
+    pub(crate) reference_time: Option<DateTime<Utc>>,
 }
 
 /// One open change supplied to `coordinate_delegates`.
@@ -858,11 +960,13 @@ pub(crate) fn rescue_delegates(
 }
 
 /// Read an advisory T3 delegate summary and highlighted active/failed delegates
-/// for session-level `arc rescue`.
+/// for session-level `arc rescue`, partitioning recent/active delegates from
+/// older (>1h) failures relative to `reference_time`.
 pub(crate) fn session_delegates(
     harness: Option<&str>,
     session: &str,
     session_links: &[String],
+    reference_time: DateTime<Utc>,
 ) -> Option<SessionT3Delegates> {
     let store = discover_store()?;
     let store_env = store.environment_id();
@@ -879,25 +983,56 @@ pub(crate) fn session_delegates(
     let data = read_thread_data(&store, &thread_id)?;
     let (summary, delegates) = data.advisory_for_session(&thread_id, harness, session)?;
     let highlighted = select_highlighted_delegates(&delegates);
+    let (active_or_recent, older_failed) =
+        partition_session_delegates(&highlighted, reference_time);
     Some(SessionT3Delegates {
         summary,
         highlighted,
+        active_or_recent,
+        older_failed,
+        reference_time: Some(reference_time),
     })
+}
+
+pub(crate) fn partition_session_delegates(
+    highlighted: &[ActiveT3Delegate],
+    reference_time: DateTime<Utc>,
+) -> (Vec<ActiveT3Delegate>, Vec<ActiveT3Delegate>) {
+    let mut active_or_recent = Vec::new();
+    let mut older_failed = Vec::new();
+    for delegate in highlighted {
+        if delegate.is_older_failure(reference_time) {
+            older_failed.push(delegate.clone());
+        } else {
+            active_or_recent.push(delegate.clone());
+        }
+    }
+    (active_or_recent, older_failed)
 }
 
 fn delegate_highlight_rank(status: &str) -> Option<u8> {
     if status.eq_ignore_ascii_case("running") {
         Some(0)
+    } else if status.eq_ignore_ascii_case("queued") || status.eq_ignore_ascii_case("pending") {
+        Some(1)
     } else if status.eq_ignore_ascii_case("failed")
         || status.eq_ignore_ascii_case("interrupted")
         || status.eq_ignore_ascii_case("error")
     {
-        Some(1)
-    } else if status.eq_ignore_ascii_case("waiting") {
         Some(2)
+    } else if status.eq_ignore_ascii_case("waiting") {
+        Some(3)
     } else {
         None
     }
+}
+
+fn exchange_sort_timestamp(delegate: &ExchangeDelegate) -> &str {
+    delegate
+        .completed_at
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(delegate.updated_at.as_str())
 }
 
 fn select_highlighted_delegates(delegates: &[ExchangeDelegate]) -> Vec<ActiveT3Delegate> {
@@ -908,7 +1043,7 @@ fn select_highlighted_delegates(delegates: &[ExchangeDelegate]) -> Vec<ActiveT3D
     ranked.sort_by(|(rank_a, a), (rank_b, b)| {
         rank_a
             .cmp(rank_b)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| exchange_sort_timestamp(b).cmp(exchange_sort_timestamp(a)))
             .then_with(|| a.subagent_id.cmp(&b.subagent_id))
     });
     ranked
@@ -1418,5 +1553,85 @@ mod tests {
         assert_eq!(trailing_slice_token("ext-report-s1"), Some("s1"));
         assert_eq!(trailing_slice_token("ext-report-s12"), Some("s12"));
         assert_eq!(trailing_slice_token("plain-slug"), None);
+    }
+
+    #[test]
+    fn rescue_delegate_preserves_completed_at_formats_timestamps_and_partitions_stale_failures() {
+        use chrono::TimeZone;
+        let reference = Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, 0).unwrap();
+
+        let mut running = sample_delegate("run-1", "running", "app_owned", None, Some("Active"));
+        running.updated_at = "2026-12-13T08:00:00Z".to_string();
+
+        let mut queued = sample_delegate("q-1", "queued", "app_owned", None, Some("Queued"));
+        queued.updated_at = "2026-12-13T11:59:00Z".to_string();
+
+        let mut recent_fail = sample_delegate(
+            "fail-recent",
+            "failed",
+            "app_owned",
+            None,
+            Some("Recent fail"),
+        );
+        recent_fail.completed_at = Some("2026-12-13T11:58:00Z".to_string());
+        recent_fail.updated_at = "2026-12-13T11:58:05Z".to_string();
+
+        let mut old_fail =
+            sample_delegate("fail-old", "failed", "app_owned", None, Some("Old fail"));
+        old_fail.completed_at = Some("2026-12-13T09:00:00Z".to_string());
+        old_fail.updated_at = "2026-12-13T09:00:00Z".to_string();
+
+        let mut unparseable_fail = sample_delegate(
+            "fail-bad-ts",
+            "interrupted",
+            "app_owned",
+            None,
+            Some("Bad ts"),
+        );
+        unparseable_fail.completed_at = Some("not-a-timestamp".to_string());
+        unparseable_fail.updated_at = "not-a-timestamp".to_string();
+
+        let highlighted = select_highlighted_delegates(&[
+            old_fail,
+            recent_fail,
+            unparseable_fail,
+            queued,
+            running,
+        ]);
+        let (active_or_recent, older_failed) = partition_session_delegates(&highlighted, reference);
+
+        let active_ids: Vec<&str> = active_or_recent
+            .iter()
+            .map(|d| d.subagent_id.as_str())
+            .collect();
+        assert_eq!(
+            active_ids,
+            vec!["run-1", "q-1", "fail-bad-ts", "fail-recent"]
+        );
+
+        let older_ids: Vec<&str> = older_failed
+            .iter()
+            .map(|d| d.subagent_id.as_str())
+            .collect();
+        assert_eq!(older_ids, vec!["fail-old"]);
+
+        let recent_entry = active_or_recent
+            .iter()
+            .find(|d| d.subagent_id == "fail-recent")
+            .unwrap();
+        assert_eq!(
+            recent_entry.completed_at.as_deref(),
+            Some("2026-12-13T11:58:00Z")
+        );
+        assert_eq!(
+            recent_entry.rescue_label(Some(reference)),
+            "failed antigravity \"Recent fail\" (t3-thread://v2/env-1/child-fail-recent) [at 2026-12-13T11:58:00Z, 2m ago]"
+        );
+
+        let old_entry = &older_failed[0];
+        assert_eq!(
+            old_entry.rescue_label(Some(reference)),
+            "failed antigravity \"Old fail\" (t3-thread://v2/env-1/child-fail-old) [at 2026-12-13T09:00:00Z, 3h ago]"
+        );
     }
 }

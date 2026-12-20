@@ -1638,3 +1638,464 @@ fn rescue_transcript_recognizes_antigravity_harness() {
         "antigravity must resolve through session_store rather than failing as unknown-identity: {val}"
     );
 }
+
+/// Claim: `arc rescue --session` performs a bounded tail inspection even
+/// without `--transcript`, surfacing failed turns and unanswered operator
+/// requests sanitized to a single line (no newline or control injection),
+/// while staying quiet when the recording is absent or cleanly answered.
+#[test]
+fn session_rescue_surfaces_failed_and_unanswered_last_turn_without_transcript_flag() {
+    let repo = Repo::new();
+    let failed_session = "019f0000-0000-7000-8000-000000000101";
+    let clean_session = "019f0000-0000-7000-8000-000000000102";
+    let missing_session = "019f0000-0000-7000-8000-000000000103";
+
+    let codex_home = repo.home.join("codex-rescue-tail");
+    let day = codex_home.join("sessions/2026/12/13");
+    fs::create_dir_all(&day).unwrap();
+
+    // 1. Codex session that hit a provider quota error on a brand-new operator
+    //    request carrying an envelope, control characters, and a second line.
+    let failed_lines = [
+        serde_json::json!({
+            "timestamp": "2026-12-13T10:00:00Z",
+            "type": "session_meta",
+            "payload": { "id": failed_session, "cwd": repo.root }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-13T10:01:00Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "<environment_context>hidden</environment_context>\n\nShip \x1b[31mSlice 1\r\x07 now\nDo not inject this second line"
+                }]
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-13T10:01:02Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "error": {
+                    "codex_error_info": "usage_limit_exceeded",
+                    "message": "Provider quota exceeded\nRetry later"
+                }
+            }
+        }),
+    ];
+    fs::write(
+        day.join(format!(
+            "rollout-2026-12-13T10-00-00-{failed_session}.jsonl"
+        )),
+        failed_lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // 2. Cleanly answered Codex session.
+    let clean_lines = [
+        serde_json::json!({
+            "timestamp": "2026-12-13T10:00:00Z",
+            "type": "session_meta",
+            "payload": { "id": clean_session, "cwd": repo.root }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-13T10:02:00Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Check status" }]
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-13T10:02:05Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Status is green." }]
+            }
+        }),
+    ];
+    fs::write(
+        day.join(format!("rollout-2026-12-13T10-00-00-{clean_session}.jsonl")),
+        clean_lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // Without `--transcript`, failed session surfaces `last_turn` in JSON and text.
+    let failed_json: serde_json::Value = serde_json::from_str(&stdout(
+        repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
+            "rescue",
+            "--session",
+            failed_session,
+            "--harness",
+            "codex",
+            "--json",
+        ]),
+    ))
+    .unwrap();
+    assert_eq!(failed_json["schema"], "arc-rescue/5");
+    assert!(failed_json.get("transcript").is_none(), "{failed_json}");
+    let lt = &failed_json["last_turn"];
+    assert_eq!(lt["status"], "failed", "{failed_json}");
+    assert_eq!(lt["terminal_outcome"], "usage_limit_exceeded", "{lt}");
+    assert_eq!(
+        lt["terminal_message"], "Provider quota exceeded Retry later",
+        "{lt}"
+    );
+    assert_eq!(
+        lt["unanswered_request"], "Ship [31mSlice 1 now",
+        "must strip envelope, collapse controls, and keep only the first line: {lt}"
+    );
+    assert_eq!(lt["timestamp"], "2026-12-13T10:01:02Z", "{lt}");
+
+    let failed_text = stdout(repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
+        "rescue",
+        "--session",
+        failed_session,
+        "--harness",
+        "codex",
+    ]));
+    let last_turn_lines: Vec<&str> = failed_text
+        .lines()
+        .filter(|l| l.starts_with("- Last turn:"))
+        .collect();
+    assert_eq!(
+        last_turn_lines.len(),
+        1,
+        "expected exactly one sanitized Last turn line:\n{failed_text}"
+    );
+    assert!(
+        last_turn_lines[0].contains("failed")
+            && last_turn_lines[0].contains("Provider quota exceeded Retry later")
+            && last_turn_lines[0].contains("Ship [31mSlice 1 now"),
+        "{}",
+        last_turn_lines[0]
+    );
+    assert!(
+        !failed_text.contains("Do not inject this second line"),
+        "second line of operator prompt must not leak into Last turn:\n{failed_text}"
+    );
+    assert!(
+        !failed_text.contains('\x1b'),
+        "control characters must never reach terminal output:\n{failed_text}"
+    );
+
+    // With `--transcript`, both `last_turn` and `transcript` populate from one read.
+    let with_tx: serde_json::Value = serde_json::from_str(&stdout(
+        repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
+            "rescue",
+            "--session",
+            failed_session,
+            "--harness",
+            "codex",
+            "--transcript",
+            "--json",
+        ]),
+    ))
+    .unwrap();
+    assert_eq!(with_tx["last_turn"]["status"], "failed", "{with_tx}");
+    assert_eq!(with_tx["transcript"]["source"], "tapes", "{with_tx}");
+    assert_eq!(with_tx["transcript"]["count"], 1, "{with_tx}");
+
+    // Cleanly answered session stays quiet in Markdown while recording `assistant_close` in JSON.
+    let clean_json: serde_json::Value = serde_json::from_str(&stdout(
+        repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
+            "rescue",
+            "--session",
+            clean_session,
+            "--harness",
+            "codex",
+            "--json",
+        ]),
+    ))
+    .unwrap();
+    assert_eq!(clean_json["last_turn"]["status"], "assistant_close");
+    assert!(clean_json["last_turn"].get("unanswered_request").is_none());
+    let clean_text = stdout(repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
+        "rescue",
+        "--session",
+        clean_session,
+        "--harness",
+        "codex",
+    ]));
+    assert!(
+        !clean_text.contains("- Last turn:"),
+        "cleanly answered session must stay quiet:\n{clean_text}"
+    );
+
+    // Missing recording omits `last_turn` cleanly without failing.
+    let missing_json: serde_json::Value = serde_json::from_str(&stdout(
+        repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
+            "rescue",
+            "--session",
+            missing_session,
+            "--harness",
+            "codex",
+            "--json",
+        ]),
+    ))
+    .unwrap();
+    assert!(
+        missing_json.get("last_turn").is_none(),
+        "absent recording must omit last_turn cleanly: {missing_json}"
+    );
+}
+
+/// Claim: `arc rescue --session` unpacks the artifact kind (not the topic)
+/// from journal filenames and renders non-actionable kinds such as
+/// `[conclusion]` without a misleading `/ open` suffix, while actionable open
+/// plans render `[plan / open]`.
+#[test]
+fn session_rescue_unpacks_artifact_kind_and_omits_open_on_non_actionable_kinds() {
+    let repo = Repo::new();
+    let sess = "artifact-kind-session-1";
+
+    let plan_out = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", sess)
+            .args(["journal", "plan", "my-topic-plan", "--body-file", "-"])
+            .write_stdin("# Plan Heading\n\nBody.\n"),
+    );
+    let plan_file = Path::new(plan_out.lines().last().unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let concl_out = stdout(
+        repo.arc(&repo.root)
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", sess)
+            .args([
+                "journal",
+                "note",
+                "my-topic-done",
+                "--kind",
+                "conclusion",
+                "--body-file",
+                "-",
+            ])
+            .write_stdin("# Conclusion Heading\n\nDone.\n"),
+    );
+    let concl_file = Path::new(concl_out.lines().last().unwrap().trim())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let json_val: serde_json::Value = serde_json::from_str(&stdout(repo.arc(&repo.root).args([
+        "rescue",
+        "--session",
+        sess,
+        "--harness",
+        "claude",
+        "--json",
+    ])))
+    .unwrap();
+    let artifacts = json_val["artifacts"].as_array().unwrap();
+    let plan = artifacts
+        .iter()
+        .find(|a| a["file"] == plan_file)
+        .unwrap_or_else(|| panic!("missing plan artifact in {json_val}"));
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    assert_eq!(plan["actionable"], true, "{plan}");
+    assert_eq!(plan["open"], true, "{plan}");
+
+    let concl = artifacts
+        .iter()
+        .find(|a| a["file"] == concl_file)
+        .unwrap_or_else(|| panic!("missing conclusion artifact in {json_val}"));
+    assert_eq!(concl["kind"], "conclusion", "{concl}");
+    assert_eq!(concl["actionable"], false, "{concl}");
+    assert_eq!(concl["open"], false, "{concl}");
+
+    let text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["rescue", "--session", sess, "--harness", "claude"]),
+        );
+    assert!(
+        text.contains(&format!("`{plan_file}` [plan / open]")),
+        "open plan must render [plan / open]:\n{text}"
+    );
+    assert!(
+        text.contains(&format!("`{concl_file}` [conclusion] (")),
+        "conclusion must render [conclusion] without / open:\n{text}"
+    );
+    assert!(
+        !text.contains("[conclusion / open]") && !text.contains("[my-topic-done / open]"),
+        "must never print [conclusion / open] or topic as kind:\n{text}"
+    );
+}
+
+/// Claim: `arc rescue --session` timestamps delegate rows using `completed_at`
+/// / `updated_at` / `started_at` with relative ages and separates running or
+/// recent (<1h) failures from older (>1h) unrelated failures.
+#[test]
+fn session_rescue_timestamps_delegates_and_separates_recent_vs_older_failures() {
+    let repo = Repo::new();
+    let env_id = "88888888-2222-4333-8444-555555555555";
+    let thread_id = "t3-delegate-partition-lead";
+    let lead_session = "019f0000-0000-7000-8000-000000000201";
+
+    // Write a Codex recording at a fixed reference timestamp 2026-12-13T12:00:00Z
+    // so session `last_activity` is deterministic.
+    let codex_home = repo.home.join("codex-delegates");
+    let day = codex_home.join("sessions/2026/12/13");
+    fs::create_dir_all(&day).unwrap();
+    fs::write(
+        day.join(format!("rollout-2026-12-13T12-00-00-{lead_session}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "timestamp": "2026-12-13T12:00:00Z",
+                "type": "session_meta",
+                "payload": { "id": lead_session, "cwd": repo.root }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-13T12:00:00Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Coordinate delegates" }]
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let userdata = repo.home.join(".t3/userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    fs::write(userdata.join("environment-id"), format!("{env_id}\n")).unwrap();
+    let db = userdata.join("statev2.sqlite");
+    let sql = format!(
+        "CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            default_provider TEXT,
+            active_provider_thread_id TEXT,
+            deleted_at TEXT,
+            updated_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_provider_threads (
+            provider_thread_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            last_run_ordinal INTEGER,
+            payload_json TEXT NOT NULL
+         );
+         CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            run_id TEXT,
+            provider_thread_id TEXT,
+            child_thread_id TEXT,
+            origin TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL,
+            driver TEXT,
+            provider_instance_id TEXT,
+            completion_delivery_state TEXT
+         );
+         INSERT INTO orchestration_v2_projection_threads VALUES
+            ('{thread_id}', 'Partition Lead', 'codex', 'pt-lead', NULL, '2026-12-13T12:00:00Z', '{{}}'),
+            ('child-run', 'Active worker', 'antigravity', 'pt-r', NULL, '2026-12-13T11:59:00Z', '{{}}'),
+            ('child-recent-fail', 'Recent failure', 'codex', 'pt-rf', NULL, '2026-12-13T11:58:00Z', '{{}}'),
+            ('child-old-fail', 'Stale failure', 'codex', 'pt-of', NULL, '2026-12-13T09:00:00Z', '{{}}');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('pt-lead', '{thread_id}', 1, '{{\"nativeThreadRef\":{{\"driver\":\"codex\",\"nativeId\":\"{lead_session}\"}}}}');
+         INSERT INTO orchestration_v2_projection_subagents VALUES
+            ('sub-run', '{thread_id}', 'r1', 'pt-lead', 'child-run', 'app_owned', 'running', '2026-12-13T11:55:00Z', NULL, '2026-12-13T11:59:00Z', 'antigravity', 'inst-1', 'pending'),
+            ('sub-recent-fail', '{thread_id}', 'r1', 'pt-lead', 'child-recent-fail', 'app_owned', 'failed', '2026-12-13T11:50:00Z', '2026-12-13T11:58:00Z', '2026-12-13T11:58:10Z', 'codex', 'inst-1', 'pending'),
+            ('sub-old-fail', '{thread_id}', 'r1', 'pt-lead', 'child-old-fail', 'app_owned', 'failed', '2026-12-13T08:50:00Z', '2026-12-13T09:00:00Z', '2026-12-13T09:00:05Z', 'codex', 'inst-1', 'delivered');"
+    );
+    let status_cmd = Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap();
+    assert!(status_cmd.success());
+
+    let json_val: serde_json::Value = serde_json::from_str(&stdout(
+        repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
+            "rescue",
+            "--session",
+            lead_session,
+            "--harness",
+            "codex",
+            "--json",
+        ]),
+    ))
+    .unwrap();
+    let t3 = &json_val["t3_delegates"];
+    assert_eq!(t3["highlighted"].as_array().unwrap().len(), 3, "{t3}");
+    let active_recent = t3["active_or_recent"].as_array().unwrap();
+    let older_failed = t3["older_failed"].as_array().unwrap();
+    assert_eq!(active_recent.len(), 2, "{t3}");
+    assert_eq!(active_recent[0]["subagent_id"], "sub-run", "{t3}");
+    assert_eq!(active_recent[1]["subagent_id"], "sub-recent-fail", "{t3}");
+    assert_eq!(
+        active_recent[1]["completed_at"], "2026-12-13T11:58:00Z",
+        "{t3}"
+    );
+    assert_eq!(older_failed.len(), 1, "{t3}");
+    assert_eq!(older_failed[0]["subagent_id"], "sub-old-fail", "{t3}");
+    assert_eq!(
+        older_failed[0]["completed_at"], "2026-12-13T09:00:00Z",
+        "{t3}"
+    );
+
+    let text = stdout(repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
+        "rescue",
+        "--session",
+        lead_session,
+        "--harness",
+        "codex",
+    ]));
+    let active_idx = text
+        .find("- Active / recent delegates:")
+        .unwrap_or_else(|| panic!("missing active/recent header:\n{text}"));
+    let older_idx = text
+        .find("- Older failed / interrupted delegates (>1h earlier, 1):")
+        .unwrap_or_else(|| panic!("missing older failed header:\n{text}"));
+    let active_section = &text[active_idx..older_idx];
+    let older_section = &text[older_idx..];
+
+    assert!(
+        active_section.contains("Active worker") && active_section.contains("1m ago"),
+        "active worker must appear in active section with relative age:\n{active_section}"
+    );
+    assert!(
+        active_section.contains("Recent failure")
+            && active_section.contains("2026-12-13T11:58:00Z")
+            && active_section.contains("2m ago"),
+        "recent failure must appear in active section with completed_at and age:\n{active_section}"
+    );
+    assert!(
+        !active_section.contains("Stale failure"),
+        "older failure must not appear in active/recent section:\n{active_section}"
+    );
+    assert!(
+        older_section.contains("Stale failure")
+            && older_section.contains("2026-12-13T09:00:00Z")
+            && older_section.contains("3h ago"),
+        "older failure must appear in older section with completed_at and age:\n{older_section}"
+    );
+}
