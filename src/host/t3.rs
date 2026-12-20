@@ -1355,28 +1355,31 @@ fn t3_env_session_link_with(
     }
 }
 
-/// Strip trailing path separators (preserving a filesystem root such as `/`)
-/// so `fs::symlink_metadata` inspects a symlink itself rather than its target.
-fn strip_trailing_separators(path: &std::path::Path) -> std::path::PathBuf {
-    #[cfg(unix)]
+/// Normalize a directory path for `lstat` inspection by rejecting parent
+/// traversals (`..`) and stripping trailing separators and `.` segments so
+/// `fs::symlink_metadata` inspects a symlink itself rather than its target.
+fn normalize_dir_for_lstat(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
     {
-        use std::os::unix::ffi::OsStrExt;
-        let bytes = path.as_os_str().as_bytes();
-        let mut end = bytes.len();
-        while end > 1 && bytes[end - 1] == b'/' {
-            end -= 1;
-        }
-        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
+        return None;
     }
-    #[cfg(not(unix))]
-    {
-        path.components().collect()
+    let normalized: std::path::PathBuf = path.components().collect();
+    if !matches!(
+        normalized.components().next_back(),
+        Some(std::path::Component::Normal(_))
+    ) {
+        return None;
     }
+    Some(normalized)
 }
 
 fn is_real_dir(path: &std::path::Path) -> bool {
-    let trimmed = strip_trailing_separators(path);
-    std::fs::symlink_metadata(&trimmed)
+    let Some(normalized) = normalize_dir_for_lstat(path) else {
+        return false;
+    };
+    std::fs::symlink_metadata(&normalized)
         .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
 }
 
@@ -1397,7 +1400,7 @@ fn resolve_t3_home() -> Option<std::path::PathBuf> {
 }
 
 fn worktree_root_from_home(t3_home: &std::path::Path) -> Option<std::path::PathBuf> {
-    let t3_home = strip_trailing_separators(t3_home);
+    let t3_home = normalize_dir_for_lstat(t3_home)?;
     if !is_real_dir(&t3_home) {
         return None;
     }
@@ -1422,8 +1425,12 @@ fn is_linked_worktree_under(
     toplevel: &std::path::Path,
     primary: &std::path::Path,
 ) -> bool {
-    let trimmed_top = strip_trailing_separators(toplevel);
-    let trimmed_cwd = strip_trailing_separators(cwd);
+    let Some(trimmed_top) = normalize_dir_for_lstat(toplevel) else {
+        return false;
+    };
+    let Some(trimmed_cwd) = normalize_dir_for_lstat(cwd) else {
+        return false;
+    };
     if !is_real_dir(&trimmed_top) || !is_real_dir(&trimmed_cwd) {
         return false;
     }
@@ -1871,12 +1878,21 @@ mod tests {
         symlink(&wt, &sym_wt).unwrap();
         assert!(!is_linked_worktree_under(&root, &sym_wt, &sym_wt, &primary));
 
-        // Symlinked T3 home (with and without trailing slash) is rejected.
+        // Symlinked T3 home (plain, trailing slash, `/.`, `/./`, and `..`) is rejected.
         let sym_home = base.path().join("sym-home");
         symlink(&real_home, &sym_home).unwrap();
         assert!(worktree_root_from_home(&sym_home).is_none());
         let sym_home_slash = std::path::PathBuf::from(format!("{}/", sym_home.display()));
         assert!(worktree_root_from_home(&sym_home_slash).is_none());
+        let sym_home_dot = std::path::PathBuf::from(format!("{}/.", sym_home.display()));
+        assert!(worktree_root_from_home(&sym_home_dot).is_none());
+        let sym_home_dot_slash = std::path::PathBuf::from(format!("{}/./", sym_home.display()));
+        assert!(worktree_root_from_home(&sym_home_dot_slash).is_none());
+        let sym_home_parent =
+            std::path::PathBuf::from(format!("{}/worktrees/..", sym_home.display()));
+        assert!(worktree_root_from_home(&sym_home_parent).is_none());
+        let real_home_dot = std::path::PathBuf::from(format!("{}/.", real_home.display()));
+        assert_eq!(worktree_root_from_home(&real_home_dot), Some(root.clone()));
 
         // Symlinked worktrees directory is rejected.
         let home_with_sym_wt_root = base.path().join("t3-sym-wt-root");
