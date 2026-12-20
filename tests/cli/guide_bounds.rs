@@ -426,3 +426,41 @@ fn phase1_teaching_surface_works_end_to_end() {
         );
     }
 }
+
+/// Claim: Phase 5 guide updates for `integrate --together`, `snapshot --squash`,
+/// and `arc rounds` stay within the map, topic, and root-help ceilings.
+#[test]
+fn phase5_guide_and_rounds_surfaces_stay_within_ceilings() {
+    let repo = Repo::new();
+    let map = stdout(&mut repo.arc(&repo.home));
+    assert!(
+        map.lines().count() <= 80,
+        "MAP lines: {}",
+        map.lines().count()
+    );
+    assert!(map.len() <= 6_144, "MAP bytes: {}", map.len());
+    for needle in ["--together", "--squash", "arc rounds"] {
+        assert!(map.contains(needle), "MAP omits {needle}:\n{map}");
+    }
+    for (topic, needle) in [
+        ("change-commands", "--squash --message"),
+        ("change-integration", "--together"),
+        ("change-landing", "arc integrate --together"),
+        ("repair", "arc rounds"),
+    ] {
+        let body = stdout(repo.arc(&repo.home).args(["guide", topic]));
+        assert!(
+            body.len() <= 16_384,
+            "{topic} exceeds 16,384 bytes: {}",
+            body.len()
+        );
+        assert!(body.contains(needle), "{topic} omits {needle}");
+    }
+    let root_help = stdout(repo.arc(&repo.home).arg("--help"));
+    assert!(
+        root_help.len() <= 12_288,
+        "root --help exceeds 12,288 bytes: {}",
+        root_help.len()
+    );
+    assert!(root_help.contains("rounds"), "root --help omits rounds");
+}

@@ -1262,6 +1262,13 @@ RUN A CHANGE
                                      work; recorded with the digest read now.
     --thread <scheme:id>             Name the external thread it belongs to.
                                      Identifiers only, never transcript text.
+    --squash --message <msg>         Squash base..head into one commit before
+                                     snapshotting; refuses merge commits
+                                     (naming `arc rebase`), lists dropped
+                                     trailers on stderr, skips rewrite when
+                                     one commit already has that message, and
+                                     runs --verify/--gate/--rerun afterward.
+                                     Conflicts with --amend and --base.
   arc verify --gate <name>           Run a declared gate; record the evidence.
   arc verify --command <cmd>         Same, for an ad hoc probe.
   arc verify --against <branch>      Run every required gate on the merge with
@@ -1993,6 +2000,8 @@ RUN A CHANGE
   resolve through local branch refs; same-named tags do not select policy or
   history revisions.
   `--message` names that merge commit and requires a resolved no-ff shape.
+  `--together` lands atomically (flag-only, never by count): `--into`,
+  `--cleanup`, `--recover`/`--abandon`; exit 2 on bad flags or bare call.
   By default (`[trailers] auto = true`), fast-forward integration auto-stamps
   applicable missing projected role trailers (`Planned-by`, `Implemented-by`,
   `Reviewed-by`, `Orchestrated-by`) over `target..head` via a `role_additions`
@@ -2168,6 +2177,7 @@ RUN A CHANGE
   relation is withdrawn, and the remedy names that withdrawal.
 
   `arc land <change>... [--target T] [--debt <why>] [--no-trailers] [--dry-run [--json]]`
+  (or `arc integrate --together --into T --cleanup`)
   installs several changes in one guarded transition. Members land in
   dependency order: each after every member it is `blocked_by`, ties in the
   order given; a cycle refuses. An earlier member satisfies a prerequisite,
@@ -4490,6 +4500,7 @@ FINAL REVIEW ROUND
   triggers. Supply each pending guard’s full token and the event ID of
   an `arc keep` rationale. Decide `round-limit` and `scope-growth` separately.
     arc guard-decision CHANGE scope-growth narrow-repair --basis TOKEN --rationale-event ID
+  Also under `arc rounds`: limit, ladder, guard, external, finding, comment, reply, pass.
 
   Arc rechecks the token under lock. Changes to the opening, brief,
   reviewed or current snapshot, eligible refusals, verdict, findings,
@@ -9231,12 +9242,12 @@ FIND YOUR BEARINGS
 RUN A CHANGE
   arc begin <slug>               open it
   arc brief <change>             record what it must do, then edit and commit
-  arc snapshot                   record the patchset
+  arc snapshot                   record the patchset; --squash -m squashes first
   arc gates [measure|compare|pair]  costs, measurements, receipts and paired runs
   arc verify --all               run the gates and record the evidence
   arc check                      preflight integration
-  arc integrate                  land it once review is settled
-  arc land <change>...           land changes together or --preview their trees
+  arc integrate                  queue mode; --together lands atomically by flag
+  arc land <change>...           legacy atomic alias; see change-landing
   arc close <change> --abandoned   stop without landing
   Readiness is computed, not declared: nothing marks a change ready.
 
@@ -9251,7 +9262,7 @@ REVIEW
   Owed reviews: arc list --debt [--packet], arc status --line. Use arc audit --actor.
   Findings: arc findings <change> (--audit after integration); arc resolve disposes.
   A read-only reviewer's reading: arc receipt template, then --receipt.
-  arc review-ladder              import or inspect dated capability tables.
+  arc rounds                     limits, ladder, guard, external, notes, passes
 
 WORK BESIDE OTHERS
   arc claim takes work. Each writer uses its own branch or worktree.

@@ -2296,10 +2296,21 @@ enum Cmd {
                 "all",
                 "rerun",
                 "journal_ref",
-                "thread"
+                "thread",
+                "squash",
+                "message"
             ]
         )]
         amend: Option<String>,
+        /// Squash commits in base..head into one commit before snapshotting.
+        /// Requires --message; conflicts with --amend and --base. Refuses merge
+        /// commits (naming `arc rebase`) and lists trailer lines absent from
+        /// --message on stderr.
+        #[arg(long, requires = "message", conflicts_with_all = ["amend", "base"])]
+        squash: bool,
+        /// Commit message for the squashed commit (with --squash)
+        #[arg(long, short = 'm', requires = "squash")]
+        message: Option<String>,
         #[command(flatten)]
         links: LinkOpts,
     },
@@ -3420,10 +3431,38 @@ enum Cmd {
     /// without one, integration refuses and names that route alongside
     /// `arc close --assert-integrated`.
     #[command(
-        group(clap::ArgGroup::new("integration_json_mode").args(["dry_run", "provisional"]).multiple(true)),
-        after_help = "Arc exits 11 when --shape ff-only encounters a diverged target; run arc rebase <change> --verify and check any review still owed. When --into selects a different destination, arc rebase cannot select it: run git rebase <destination> in the change checkout, then arc snapshot <change> --verify and obtain fresh review or debt. Arc exits 17 when a paired replica does not hold integration authority; the refusal names the holder or an offer in flight."
+        group(clap::ArgGroup::new("integration_json_mode").args(["dry_run", "provisional", "preview"]).multiple(true)),
+        after_help = "Queue mode (default) and atomic landing (--together) are selected strictly by flag, never by change count. Arc exits 2 on flags belonging to the other mode or bare worktree inference with --together; 11 when --shape ff-only encounters divergence or a --together replay conflicts; 17 when a paired replica lacks integration authority; 3/5/19/20 for --together blockers (approval/debt, empty or failed gates, lands-with, pending landing). See `arc guide change-integration` and `arc guide change-landing`."
     )]
     Integrate {
+        /// Select atomic landing mode (even for a single change); never chosen by count.
+        /// Uses --into as the target branch and refuses queue-only flags with exit 2.
+        #[arg(long)]
+        together: bool,
+        /// Compute layer trees and replay obligations in disposable storage (with --together).
+        #[arg(long)]
+        preview: bool,
+        /// Compare one exact check with --together --preview (GATE:TARGET:NAME).
+        #[arg(long, value_name = "GATE:TARGET:NAME")]
+        diagnose: Option<String>,
+        /// Bound diagnosis sets (1 to 32) with --together --preview --diagnose.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=32))]
+        max_comparisons: Option<u8>,
+        /// Explicit local terminal per diagnosis set (with --together --preview --diagnose).
+        #[arg(long, value_name = "SET=CHANGE:STORE:RUN:EVENT:PATH")]
+        evidence: Vec<String>,
+        /// Finish an interrupted atomic landing attempt (no change arguments).
+        #[arg(long, value_name = "ATTEMPT")]
+        recover: Option<String>,
+        /// Abandon an atomic landing attempt whose target did not move (requires --reason).
+        #[arg(long, value_name = "ATTEMPT")]
+        abandon: Option<String>,
+        /// Why an atomic landing attempt is abandoned (with --abandon).
+        #[arg(long)]
+        reason: Option<String>,
+        /// Maximum atomic landing attempts including the first (with --together).
+        #[arg(long = "max-attempts", value_name = "N")]
+        max_attempts: Option<u32>,
         /// Prepare an unsigned merge in this replica's staging namespace; publication remains owed.
         #[arg(long)]
         provisional: bool,
@@ -4167,6 +4206,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<ReviewLadderCmd>,
     },
+    /// Cold review mechanics: limits, ladders, guards, external verdicts, notes and passes
+    Rounds {
+        #[command(subcommand)]
+        cmd: Option<RoundsCmd>,
+    },
     /// Read or write policy kept with this repository's local Arc ledger
     Policy {
         #[command(subcommand)]
@@ -4820,6 +4864,91 @@ enum InstructionsCmd {
         /// effort segments must be nonempty
         #[arg(long, value_name = "FILE")]
         check: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoundsCmd {
+    /// Override the review-round limit for one open change without editing config files
+    Limit {
+        /// Open change whose review-round limit is updated
+        change: String,
+        /// New round limit: a positive integer (`3`, `4`, ...) or `unlimited`
+        #[arg(value_name = "N|unlimited")]
+        rounds: crate::model::ReviewRoundsArg,
+        /// Optional reason recorded beside the override
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Import or inspect the repository's dated review capability registry
+    Ladder {
+        #[command(subcommand)]
+        cmd: Option<ReviewLadderCmd>,
+    },
+    /// Record a lead's intent for one active review guard
+    Guard(review_guards::Args),
+    /// Record a review decision made outside the local ledger
+    External {
+        #[command(subcommand)]
+        cmd: Option<ExternalCmd>,
+    },
+    /// Record a standalone review finding
+    Finding {
+        /// Change to act on. Omitted, it is inferred from the current branch,
+        /// then from the worktree the command runs in
+        change: Option<String>,
+        /// One-sentence statement of the defect
+        #[arg(long)]
+        summary: String,
+        #[command(flatten)]
+        body: BodyOpts,
+        /// Record it as blocking, so integration refuses until a disposition
+        /// releases it: resolved, accepted-risk, obsolete, or deferred
+        #[arg(long)]
+        blocking: bool,
+        /// Classify the finding (repeatable). Data-safety covers loss, leaks and actions under the wrong principal
+        #[arg(long = "tag", value_enum)]
+        tags: Vec<crate::model::FindingTag>,
+        /// Severity of the recorded finding
+        #[arg(long, value_enum, default_value = "major")]
+        severity: Severity,
+        /// Patchset the finding is against (defaults to the latest)
+        #[arg(long)]
+        patchset: Option<String>,
+        /// Exact observed content used by this finding (repeatable OBS:GENERATION)
+        #[arg(long)]
+        forge_source: Vec<String>,
+        #[command(flatten)]
+        anchor: AnchorOpts,
+    },
+    /// Add a discussion comment
+    Comment {
+        /// Change to act on. Omitted, it is inferred from the current branch,
+        /// then from the worktree the command runs in
+        change: Option<String>,
+        #[command(flatten)]
+        body: BodyOpts,
+        /// Patchset the comment is about (defaults to the latest)
+        #[arg(long)]
+        patchset: Option<String>,
+        #[command(flatten)]
+        anchor: AnchorOpts,
+    },
+    /// Reply to a comment or finding event
+    #[command(allow_missing_positional = true)]
+    Reply {
+        /// Change to act on. Omitted, it is inferred from the current branch,
+        /// then from the worktree the command runs in
+        change: Option<String>,
+        /// The comment or finding event being replied to
+        event_id: String,
+        #[command(flatten)]
+        body: BodyOpts,
+    },
+    /// Record and list caller-declared review passes
+    Pass {
+        #[command(subcommand)]
+        cmd: Option<PassCmd>,
     },
 }
 
@@ -7126,8 +7255,24 @@ fn role_refusal(
         if matches!(command, Cmd::GuardDecision(_)) {
             return Some(("guard-decision", "lead"));
         }
+        if matches!(
+            command,
+            Cmd::Rounds {
+                cmd: Some(RoundsCmd::Guard(_))
+            }
+        ) {
+            return Some(("rounds guard", "lead"));
+        }
         if matches!(command, Cmd::ReviewRounds { .. }) {
             return Some(("review-rounds", "lead"));
+        }
+        if matches!(
+            command,
+            Cmd::Rounds {
+                cmd: Some(RoundsCmd::Limit { .. })
+            }
+        ) {
+            return Some(("rounds limit", "lead"));
         }
         if matches!(
             command,
@@ -7185,6 +7330,12 @@ fn role_refusal(
                 receipt: Some(_), ..
             } => Some(("review --receipt", "reviewer or lead")),
             Cmd::External { .. } => Some(("external verdict", "reviewer or lead")),
+            Cmd::Rounds {
+                cmd:
+                    Some(RoundsCmd::External {
+                        cmd: Some(ExternalCmd::Verdict { .. }),
+                    }),
+            } => Some(("rounds external verdict", "reviewer or lead")),
             Cmd::Resolve { .. } => Some(("resolve", "reviewer or lead")),
             Cmd::Hold { release: false, .. } => Some(("hold", "reviewer or lead")),
             Cmd::Hold { release: true, .. } => Some(("hold --release", "reviewer or lead")),
@@ -7933,6 +8084,16 @@ fn bare_group_name(cmd: &Cmd) -> Option<&'static str> {
         } => Some("run cost"),
         Cmd::Cost { cmd: None } => Some("cost"),
         Cmd::ReviewLadder { cmd: None } => Some("review-ladder"),
+        Cmd::Rounds { cmd: None } => Some("rounds"),
+        Cmd::Rounds {
+            cmd: Some(RoundsCmd::Ladder { cmd: None }),
+        } => Some("rounds ladder"),
+        Cmd::Rounds {
+            cmd: Some(RoundsCmd::External { cmd: None }),
+        } => Some("rounds external"),
+        Cmd::Rounds {
+            cmd: Some(RoundsCmd::Pass { cmd: None }),
+        } => Some("rounds pass"),
         Cmd::Policy { cmd: None } => Some("policy"),
         Cmd::Forge { cmd: None } => Some("forge"),
         Cmd::Sandbox { cmd: None } => Some("sandbox"),
@@ -9609,6 +9770,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             rerun,
             attribution: AttributionOpts { contributors, solo },
             amend,
+            squash,
+            message,
             links,
         } => {
             let change = infer(change.as_deref())?;
@@ -9629,6 +9792,8 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     solo,
                     links.journal_ref,
                     links.thread,
+                    squash,
+                    message,
                 )
             }
         }
@@ -10174,9 +10339,20 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 reason,
                 max_attempts,
                 no_trailers,
+                cleanup: None,
+                discard: None,
             },
         ),
         Cmd::Integrate {
+            together,
+            preview,
+            diagnose,
+            max_comparisons,
+            evidence,
+            recover,
+            abandon,
+            reason,
+            max_attempts,
             provisional,
             for_replica,
             for_forge,
@@ -10198,6 +10374,264 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             qualifiers,
             no_trailers,
         } => {
+            let recovery_mode = recover.is_some() || abandon.is_some();
+            if recovery_mode {
+                if recover.is_some() && abandon.is_some() {
+                    eprintln!("error: --recover cannot be combined with --abandon");
+                    return Ok(2);
+                }
+                if abandon.is_some() && reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                    eprintln!("error: --abandon requires --reason");
+                    return Ok(2);
+                }
+                if recover.is_some() && reason.is_some() {
+                    eprintln!("error: --reason requires --abandon");
+                    return Ok(2);
+                }
+                if !change.is_empty() || flag_change.is_some() {
+                    eprintln!("error: --recover and --abandon take no change arguments");
+                    return Ok(2);
+                }
+                let mut incompatible = Vec::new();
+                if provisional {
+                    incompatible.push("--provisional");
+                }
+                if for_replica.is_some() {
+                    incompatible.push("--for-replica");
+                }
+                if for_forge.is_some() {
+                    incompatible.push("--for-forge");
+                }
+                if shape.is_some() {
+                    incompatible.push("--shape");
+                }
+                if message.is_some() {
+                    incompatible.push("--message");
+                }
+                if expect_basis.is_some() {
+                    incompatible.push("--expect-basis");
+                }
+                if !tag.is_empty() {
+                    incompatible.push("--tag");
+                }
+                if debt.is_some() {
+                    incompatible.push("--debt");
+                }
+                if debt_importance.is_some() {
+                    incompatible.push("--importance");
+                }
+                if debt_kind.is_some() {
+                    incompatible.push("--kind");
+                }
+                if read.is_some() {
+                    incompatible.push("--read");
+                }
+                if !qualifiers.is_empty() {
+                    incompatible.push("--qualifier");
+                }
+                if into.is_some() {
+                    incompatible.push("--into");
+                }
+                if dry_run {
+                    incompatible.push("--dry-run");
+                }
+                if preview {
+                    incompatible.push("--preview");
+                }
+                if diagnose.is_some() {
+                    incompatible.push("--diagnose");
+                }
+                if max_comparisons.is_some() {
+                    incompatible.push("--max-comparisons");
+                }
+                if !evidence.is_empty() {
+                    incompatible.push("--evidence");
+                }
+                if json {
+                    incompatible.push("--json");
+                }
+                if max_attempts.is_some() {
+                    incompatible.push("--max-attempts");
+                }
+                if cleanup {
+                    incompatible.push("--cleanup");
+                }
+                if discard.is_some() {
+                    incompatible.push("--discard");
+                }
+                if no_cleanup {
+                    incompatible.push("--no-cleanup");
+                }
+                if no_trailers {
+                    incompatible.push("--no-trailers");
+                }
+                if !incompatible.is_empty() {
+                    eprintln!(
+                        "error: {} cannot be used with --recover/--abandon",
+                        incompatible.join(", ")
+                    );
+                    return Ok(2);
+                }
+                return commands::land::land(
+                    &ctx,
+                    commands::land::LandArgs {
+                        changes: Vec::new(),
+                        target: None,
+                        debt: None,
+                        dry_run: false,
+                        preview: false,
+                        diagnose: None,
+                        max_comparisons: None,
+                        evidence: Vec::new(),
+                        json: false,
+                        recover,
+                        abandon,
+                        reason,
+                        max_attempts: 1,
+                        no_trailers: false,
+                        cleanup: None,
+                        discard: None,
+                    },
+                );
+            }
+            if reason.is_some() {
+                eprintln!("error: --reason requires --abandon");
+                return Ok(2);
+            }
+            if together {
+                let mut queue_only = Vec::new();
+                if provisional {
+                    queue_only.push("--provisional");
+                }
+                if for_replica.is_some() {
+                    queue_only.push("--for-replica");
+                }
+                if for_forge.is_some() {
+                    queue_only.push("--for-forge");
+                }
+                if shape.is_some() {
+                    queue_only.push("--shape");
+                }
+                if message.is_some() {
+                    queue_only.push("--message");
+                }
+                if expect_basis.is_some() {
+                    queue_only.push("--expect-basis");
+                }
+                if !tag.is_empty() {
+                    queue_only.push("--tag");
+                }
+                if debt_importance.is_some() {
+                    queue_only.push("--importance");
+                }
+                if debt_kind.is_some() {
+                    queue_only.push("--kind");
+                }
+                if read.is_some() {
+                    queue_only.push("--read");
+                }
+                if !qualifiers.is_empty() {
+                    queue_only.push("--qualifier");
+                }
+                if !queue_only.is_empty() {
+                    eprintln!(
+                        "error: {} cannot be used with --together",
+                        queue_only.join(", ")
+                    );
+                    return Ok(2);
+                }
+                if dry_run && preview {
+                    eprintln!("error: --dry-run cannot be combined with --preview");
+                    return Ok(2);
+                }
+                if preview && max_attempts.is_some() {
+                    eprintln!("error: --max-attempts cannot be used with --preview");
+                    return Ok(2);
+                }
+                if diagnose.is_some() && (!preview || max_comparisons.is_none()) {
+                    eprintln!("error: --diagnose requires --preview and --max-comparisons");
+                    return Ok(2);
+                }
+                if max_comparisons.is_some() && diagnose.is_none() {
+                    eprintln!("error: --max-comparisons requires --diagnose");
+                    return Ok(2);
+                }
+                if !evidence.is_empty() && diagnose.is_none() {
+                    eprintln!("error: --evidence requires --diagnose");
+                    return Ok(2);
+                }
+                if json && !dry_run && !preview {
+                    eprintln!("error: --json requires --dry-run or --preview with --together");
+                    return Ok(2);
+                }
+                let changes = match change.as_slice() {
+                    [] => match select(None)? {
+                        Some(selected) => vec![selected],
+                        None => {
+                            eprintln!(
+                                "error: --together requires named change arguments (bare worktree inference is only for queue mode)"
+                            );
+                            return Ok(2);
+                        }
+                    },
+                    [one] => select(Some(one.clone()))?.into_iter().collect(),
+                    many if flag_change.is_some() => {
+                        eprintln!(
+                            "error: {} changes were named as arguments and one more as --change; name them all the same way",
+                            many.len()
+                        );
+                        return Ok(2);
+                    }
+                    many => many.to_vec(),
+                };
+                return commands::land::land(
+                    &ctx,
+                    commands::land::LandArgs {
+                        changes,
+                        target: into,
+                        debt,
+                        dry_run,
+                        preview,
+                        diagnose,
+                        max_comparisons,
+                        evidence,
+                        json,
+                        recover: None,
+                        abandon: None,
+                        reason: None,
+                        max_attempts: max_attempts.unwrap_or(1),
+                        no_trailers,
+                        cleanup: if cleanup || discard.is_some() {
+                            Some(true)
+                        } else if no_cleanup {
+                            Some(false)
+                        } else {
+                            None
+                        },
+                        discard,
+                    },
+                );
+            }
+            let mut together_only = Vec::new();
+            if preview {
+                together_only.push("--preview");
+            }
+            if diagnose.is_some() {
+                together_only.push("--diagnose");
+            }
+            if max_comparisons.is_some() {
+                together_only.push("--max-comparisons");
+            }
+            if !evidence.is_empty() {
+                together_only.push("--evidence");
+            }
+            if max_attempts.is_some() {
+                together_only.push("--max-attempts");
+            }
+            if !together_only.is_empty() {
+                eprintln!("error: {} requires --together", together_only.join(", "));
+                return Ok(2);
+            }
             // A list names its own members; `--change` names one, and mixing
             // the two spellings leaves no reading of what the run was asked
             // to land.
@@ -10864,6 +11298,117 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             ReviewLadderCmd::Show { json } => {
                 commands::review_ladder_show(&ctx, flag_change.as_deref(), json)
             }
+        },
+        Cmd::Rounds { cmd } => match cmd.expect("bare group returned earlier") {
+            RoundsCmd::Limit {
+                change,
+                rounds,
+                reason,
+            } => {
+                commands::set_review_rounds(&ctx, &change, rounds, reason)?;
+                Ok(0)
+            }
+            RoundsCmd::Ladder { cmd } => match cmd.expect("bare group returned earlier") {
+                ReviewLadderCmd::Import { file } => {
+                    commands::review_ladder_import(&ctx, &infer(None)?, &file)
+                }
+                ReviewLadderCmd::Show { json } => {
+                    commands::review_ladder_show(&ctx, flag_change.as_deref(), json)
+                }
+            },
+            RoundsCmd::Guard(args) => {
+                commands::guard_decision(&ctx, args)?;
+                Ok(0)
+            }
+            RoundsCmd::External { cmd } => match cmd.expect("bare group returned earlier") {
+                ExternalCmd::Verdict {
+                    change,
+                    verdict,
+                    decided_by,
+                    reference,
+                    revision,
+                    findings_json,
+                } => {
+                    commands::record_external_verdict(
+                        &ctx,
+                        &change,
+                        commands::ExternalVerdictArgs {
+                            verdict,
+                            decided_by,
+                            reference,
+                            revision,
+                            findings_json,
+                        },
+                    )?;
+                    Ok(0)
+                }
+            },
+            RoundsCmd::Finding {
+                change,
+                summary,
+                body,
+                blocking,
+                tags,
+                severity,
+                patchset,
+                anchor,
+                forge_source,
+            } => {
+                let change = infer(change.as_deref())?;
+                let text = match (&body.body, &body.body_file) {
+                    (None, None) => None,
+                    _ => Some(commands::read_body(body.body, body.body_file)?),
+                };
+                commands::finding(
+                    &ctx,
+                    &change,
+                    summary,
+                    text,
+                    blocking,
+                    tags,
+                    severity,
+                    patchset,
+                    &anchor.to_args(),
+                    &forge_source,
+                )?;
+                Ok(0)
+            }
+            RoundsCmd::Comment {
+                change,
+                body,
+                patchset,
+                anchor,
+            } => {
+                let change = infer(change.as_deref())?;
+                let text = commands::read_body(body.body, body.body_file)?;
+                commands::comment(&ctx, &change, text, patchset, &anchor.to_args())?;
+                Ok(0)
+            }
+            RoundsCmd::Reply {
+                change,
+                event_id,
+                body,
+            } => {
+                let change = infer(change.as_deref())?;
+                let text = commands::read_body(body.body, body.body_file)?;
+                commands::reply(&ctx, &change, event_id, text)?;
+                Ok(0)
+            }
+            RoundsCmd::Pass { cmd } => match cmd.expect("bare group returned earlier") {
+                PassCmd::Open { member, note } => {
+                    commands::open_pass(&ctx, member, note)?;
+                    Ok(0)
+                }
+                PassCmd::Complete { pass_id, note } => {
+                    commands::complete_pass(&ctx, pass_id, note)?;
+                    Ok(0)
+                }
+                PassCmd::Abandon { pass_id, reason } => {
+                    commands::abandon_pass(&ctx, pass_id, reason)?;
+                    Ok(0)
+                }
+                PassCmd::List { json } => commands::list_passes(&ctx, json).map(|_| 0),
+            },
         },
         Cmd::Policy { cmd } => match cmd.expect("bare group returned earlier") {
             PolicyCmd::Show => commands::policy_show(&ctx),

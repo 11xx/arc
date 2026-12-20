@@ -6588,3 +6588,697 @@ fn cleanup_ignores_checkout_host_when_worktree_created_is_true() {
     )
     .is_empty());
 }
+
+fn events_of_repo(repo: &Repo) -> Vec<serde_json::Value> {
+    let dir = repo.root.join(".git/arc/repository/events");
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut events = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("json") {
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            events.push(value);
+        }
+    }
+    events
+}
+
+#[test]
+fn integrate_together_mode_is_strictly_by_flag_and_refuses_mismatched_flags() {
+    let repo = repo_with_gates();
+    let (id, wt) = approved_change(&repo, "solo-together", "solo.txt", "solo\n");
+
+    // Queue-only flags refused with exit 2 when --together is set.
+    let basis_file = repo.home.join("basis.json");
+    fs::write(&basis_file, "{}").unwrap();
+    let queue_only_cases: Vec<Vec<&str>> = vec![
+        vec!["integrate", "--together", &id, "--provisional"],
+        vec![
+            "integrate",
+            "--together",
+            &id,
+            "--provisional",
+            "--for-replica",
+            "rep-1",
+        ],
+        vec![
+            "integrate",
+            "--together",
+            &id,
+            "--provisional",
+            "--for-forge",
+            "pr:1",
+        ],
+        vec!["integrate", "--together", &id, "--shape", "ff-only"],
+        vec!["integrate", "--together", &id, "--message", "merge msg"],
+        vec![
+            "integrate",
+            "--together",
+            &id,
+            "--expect-basis",
+            basis_file.to_str().unwrap(),
+        ],
+        vec!["integrate", "--together", &id, "--tag", "series"],
+        vec![
+            "integrate",
+            "--together",
+            &id,
+            "--debt",
+            "reason",
+            "--importance",
+            "high",
+        ],
+        vec![
+            "integrate",
+            "--together",
+            &id,
+            "--debt",
+            "reason",
+            "--kind",
+            "nothing-read",
+        ],
+        vec![
+            "integrate",
+            "--together",
+            &id,
+            "--debt",
+            "reason",
+            "--read",
+            "ev-1",
+        ],
+        vec![
+            "integrate",
+            "--together",
+            &id,
+            "--debt",
+            "reason",
+            "--qualifier",
+            "same-model",
+        ],
+    ];
+    for args in queue_only_cases {
+        repo.arc(&repo.root)
+            .args(&args)
+            .assert()
+            .code(2)
+            .stderr(predicates::str::contains("--together"));
+    }
+
+    // Bare worktree inference is refused with exit 2 in --together mode.
+    repo.arc(&wt)
+        .args(["integrate", "--together"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("named change arguments"));
+
+    // Together-only flags refused with exit 2 when --together is absent.
+    let together_only_cases: Vec<Vec<&str>> = vec![
+        vec!["integrate", &id, "--preview"],
+        vec![
+            "integrate",
+            &id,
+            "--preview",
+            "--diagnose",
+            "smoke:cli:t",
+            "--max-comparisons",
+            "2",
+        ],
+        vec!["integrate", &id, "--diagnose", "smoke:cli:t"],
+        vec!["integrate", &id, "--evidence", "full=a:b:c:d:e"],
+        vec!["integrate", &id, "--max-comparisons", "2"],
+        vec!["integrate", &id, "--max-attempts", "2"],
+    ];
+    for args in together_only_cases {
+        repo.arc(&repo.root)
+            .args(&args)
+            .assert()
+            .code(2)
+            .stderr(predicates::str::contains("--together"));
+    }
+
+    // Recovery flag conflicts and requirements exit 2.
+    for args in [
+        vec![
+            "integrate",
+            "--recover",
+            "att-1",
+            "--abandon",
+            "att-2",
+            "--reason",
+            "x",
+        ],
+        vec!["integrate", "--abandon", "att-1"],
+        vec!["integrate", "--reason", "x"],
+        vec!["integrate", "--recover", "att-1", &id],
+        vec!["integrate", "--recover", "att-1", "--shape", "ff-only"],
+        vec!["integrate", "--recover", "att-1", "--provisional"],
+    ] {
+        repo.arc(&repo.root).args(&args).assert().code(2);
+    }
+
+    // --into maps to land's target branch in --together --dry-run --json.
+    git(&repo.root, &["branch", "release"]);
+    let plan = json_stdout(repo.arc(&repo.root).args([
+        "integrate",
+        "--together",
+        &id,
+        "--into",
+        "release",
+        "--dry-run",
+        "--json",
+    ]));
+    assert_eq!(plan["schema"], "arc-landing-plan/1", "{plan}");
+    assert_eq!(plan["target_branch"], "release", "{plan}");
+    assert_eq!(plan["members"].as_array().unwrap().len(), 1, "{plan}");
+
+    // Single-change --together still selects atomic landing (never by count).
+    repo.arc(&repo.root)
+        .args(["integrate", "--together", &id])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("landed:"));
+    let completions: Vec<_> = events_of_repo(&repo)
+        .into_iter()
+        .filter(|e| e["event_type"] == "landing-completed")
+        .collect();
+    assert_eq!(completions.len(), 1, "{completions:?}");
+    assert_eq!(
+        completions[0]["members"].as_array().unwrap().len(),
+        1,
+        "{completions:?}"
+    );
+}
+
+#[test]
+fn integrate_together_multi_member_cleanup_and_warning_on_unmerged_branch() {
+    // 1. Stacked landing with --cleanup removes clean owned worktrees and deletes merged branches.
+    let repo = repo_with_gates();
+    let (a_id, a_wt) = approved_change(&repo, "stack-a", "a.txt", "a\n");
+    let a_head = repo.head(&a_wt);
+    let (b_id, b_wt) =
+        approved_change_based_on(&repo, "stack-b", "b.txt", "b\n", &[&a_id], Some(&a_head));
+    let out =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["integrate", "--together", &a_id, &b_id, "--cleanup"]),
+        );
+    assert!(out.contains("landed:"), "{out}");
+    assert!(!a_wt.exists(), "a worktree should be removed:\n{out}");
+    assert!(!b_wt.exists(), "b worktree should be removed:\n{out}");
+    assert!(git_out(&repo.root, &["branch", "--list", "arc/stack-a"]).is_empty());
+    assert!(git_out(&repo.root, &["branch", "--list", "arc/stack-b"]).is_empty());
+    assert!(events_of_repo(&repo)
+        .iter()
+        .any(|e| e["event_type"] == "landing-completed"));
+
+    // 2. Composed (replayed) landing with --cleanup warns on stderr when a replayed branch
+    //    cannot be deleted with `git branch -d`, without failing or invalidating the landing.
+    let repo2 = repo_with_gates();
+    let (x_id, x_wt) = approved_change(&repo2, "comp-x", "x.txt", "x\n");
+    let (y_id, y_wt) = approved_change(&repo2, "comp-y", "y.txt", "y\n");
+    let output = repo2
+        .arc(&repo2.root)
+        .args(["integrate", "--together", &x_id, &y_id, "--cleanup"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warning: integration recorded; cleanup branch arc/comp-y failed"),
+        "expected cleanup warning for replayed branch, got:\n{stderr}"
+    );
+    assert!(!x_wt.exists());
+    assert!(!y_wt.exists());
+    assert!(events_of_repo(&repo2)
+        .iter()
+        .any(|e| e["event_type"] == "landing-completed"));
+    assert_eq!(
+        json_stdout(repo2.arc(&repo2.root).args(["show", &x_id, "--json"]))["closure"]["outcome"],
+        "integrated"
+    );
+    assert_eq!(
+        json_stdout(repo2.arc(&repo2.root).args(["show", &y_id, "--json"]))["closure"]["outcome"],
+        "integrated"
+    );
+}
+
+#[test]
+fn integrate_together_recover_and_abandon_on_integrate() {
+    // 1. Recover an interrupted attempt that moved the target.
+    let repo_rec = repo_with_gates();
+    let (c1, c1_wt) = approved_change(&repo_rec, "rec-a", "a.txt", "a\n");
+    let c1_head = repo_rec.head(&c1_wt);
+    let (c2, _) =
+        approved_change_based_on(&repo_rec, "rec-b", "b.txt", "b\n", &[&c1], Some(&c1_head));
+    let crashed = repo_rec
+        .arc(&repo_rec.root)
+        .env("ARC_TEST_LANDING_CRASH", "moved")
+        .args(["integrate", "--together", &c1, &c2])
+        .output()
+        .unwrap();
+    assert_eq!(crashed.status.code(), Some(86));
+    let attempt = String::from_utf8_lossy(&crashed.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("landing: "))
+        .unwrap()
+        .to_string();
+    repo_rec
+        .arc(&repo_rec.root)
+        .args(["integrate", "--recover", &attempt])
+        .assert()
+        .success();
+    assert!(events_of_repo(&repo_rec)
+        .iter()
+        .any(|e| e["event_type"] == "landing-completed"));
+
+    // 2. Abandon an interrupted attempt whose target did not move.
+    let repo_ab = repo_with_gates();
+    let (d1, d1_wt) = approved_change(&repo_ab, "ab-a", "a.txt", "a\n");
+    let d1_head = repo_ab.head(&d1_wt);
+    let (d2, _) =
+        approved_change_based_on(&repo_ab, "ab-b", "b.txt", "b\n", &[&d1], Some(&d1_head));
+    let crashed = repo_ab
+        .arc(&repo_ab.root)
+        .env("ARC_TEST_LANDING_CRASH", "prepared")
+        .args(["integrate", "--together", &d1, &d2])
+        .output()
+        .unwrap();
+    assert_eq!(crashed.status.code(), Some(86));
+    let attempt = String::from_utf8_lossy(&crashed.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("landing: "))
+        .unwrap()
+        .to_string();
+    repo_ab
+        .arc(&repo_ab.root)
+        .args([
+            "integrate",
+            "--abandon",
+            &attempt,
+            "--reason",
+            "cancelled during test",
+        ])
+        .assert()
+        .success();
+    assert!(events_of_repo(&repo_ab)
+        .iter()
+        .any(|e| e["event_type"] == "landing-abandoned"));
+    assert_eq!(
+        json_stdout(repo_ab.arc(&repo_ab.root).args(["status", &d1, "--json"]))["state"],
+        "open"
+    );
+    assert_eq!(
+        json_stdout(repo_ab.arc(&repo_ab.root).args(["status", &d2, "--json"]))["state"],
+        "open"
+    );
+}
+
+#[test]
+fn integrate_together_gate_failure_closes_nothing() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.root.join(".arc")).unwrap();
+    fs::write(
+        repo.root.join(".arc/gates.toml"),
+        "[gates.smoke]\ncommand = \"test ! -f fail-gate.txt\"\n",
+    )
+    .unwrap();
+    git(&repo.root, &["add", ".arc/gates.toml"]);
+    git(
+        &repo.root,
+        &["commit", "-m", "test: declare failing top gate"],
+    );
+    let master_before = repo.head(&repo.root);
+
+    let (a_id, a_wt) = approved_change(&repo, "gf-a", "ok.txt", "ok\n");
+    let a_head = repo.head(&a_wt);
+    let b_id = opened_change_id(&stdout(repo.arc(&repo.root).args([
+        "begin",
+        "gf-b",
+        "--blocked-by",
+        &a_id,
+        "--base",
+        &a_head,
+    ])));
+    let b_wt = repo.home.join(".worktrees").join("repo-gf-b");
+    repo.commit(&b_wt, "fail-gate.txt", "boom\n", "feat: fail gate");
+    stdout(repo.arc(&b_wt).args(["snapshot", &b_id]));
+    repo.arc(&b_wt)
+        .args(["review", &b_id, "--verdict", "approved"])
+        .assert()
+        .success();
+
+    repo.arc(&repo.root)
+        .args(["integrate", "--together", &a_id, &b_id])
+        .assert()
+        .code(5);
+    assert_eq!(repo.head(&repo.root), master_before);
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["status", &a_id, "--json"]))["state"],
+        "open"
+    );
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["status", &b_id, "--json"]))["state"],
+        "open"
+    );
+}
+
+#[test]
+fn snapshot_squash_contract_checks_and_verify() {
+    let repo = repo_with_gates();
+    let id = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "snap-sq"])));
+    let wt = repo.home.join(".worktrees").join("repo-snap-sq");
+
+    // 1. Flag validation: missing -m, conflicts with --amend and --base.
+    for args in [
+        vec!["snapshot", &id, "--squash"],
+        vec!["snapshot", &id, "--squash", "-m", "x", "--amend", "ps-01"],
+        vec!["snapshot", &id, "--squash", "-m", "x", "--base", "master"],
+    ] {
+        repo.arc(&wt).args(&args).assert().code(2);
+    }
+
+    // 2. Single-commit same-message is a no-op rewrite + plain snapshot.
+    fs::write(wt.join("one.txt"), "1\n").unwrap();
+    git(&wt, &["add", "one.txt"]);
+    git(&wt, &["commit", "-m", "feat: single"]);
+    let one_head = repo.head(&wt);
+    repo.arc(&wt)
+        .args(["snapshot", &id, "--squash", "-m", "feat: single"])
+        .assert()
+        .success();
+    assert_eq!(repo.head(&wt), one_head);
+
+    // 3. Single-commit different-message rewrites commit message.
+    repo.arc(&wt)
+        .args(["snapshot", &id, "--squash", "-m", "feat: renamed"])
+        .assert()
+        .success();
+    assert_ne!(repo.head(&wt), one_head);
+    assert_eq!(
+        git_out(&wt, &["log", "-1", "--format=%B"]).trim(),
+        "feat: renamed"
+    );
+
+    // 4. Multi-commit squash warns about dropped trailers only, omits kept ones,
+    //    carries no approvals, and runs --verify --gate smoke after rewrite.
+    repo.arc(&wt)
+        .args(["review", &id, "--verdict", "approved"])
+        .assert()
+        .success();
+    assert_eq!(
+        json_stdout(repo.arc(&repo.root).args(["status", &id, "--json"]))["has_valid_approval"],
+        true
+    );
+    fs::write(wt.join("two.txt"), "2\n").unwrap();
+    git(&wt, &["add", "two.txt"]);
+    git(
+        &wt,
+        &[
+            "commit",
+            "-m",
+            "feat: second\n\nFixes: #123\nKept-by: dev@example.test",
+        ],
+    );
+    let tree_before = git_out(&wt, &["rev-parse", "HEAD^{tree}"]);
+    let out = repo
+        .arc(&wt)
+        .args([
+            "snapshot",
+            &id,
+            "--squash",
+            "-m",
+            "feat: combined\n\nKept-by: dev@example.test",
+            "--verify",
+            "--gate",
+            "smoke",
+            "--rerun",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("note: squashed commits carried trailer lines absent from --message:"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Fixes: #123"), "{stderr}");
+    assert!(
+        !stderr.contains("Kept-by: dev@example.test"),
+        "kept trailer should not be listed as absent:\n{stderr}"
+    );
+    assert_eq!(git_out(&wt, &["rev-parse", "HEAD^{tree}"]), tree_before);
+    assert_eq!(
+        git_out(&wt, &["rev-list", "--count", "master..HEAD"]).trim(),
+        "1"
+    );
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &id, "--json"]));
+    assert_eq!(status["has_valid_approval"], false, "{status}");
+    assert_eq!(status["gates"][0]["result"], "pass", "{status}");
+
+    // 5. Merge commit in base..head is refused naming `arc rebase`.
+    let merge_id = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "snap-merge"])));
+    let m_wt = repo.home.join(".worktrees").join("repo-snap-merge");
+    repo.commit(&m_wt, "m1.txt", "1\n", "feat: m1");
+    git(&m_wt, &["checkout", "-q", "-b", "side-branch", "HEAD~1"]);
+    repo.commit(&m_wt, "m2.txt", "2\n", "feat: m2");
+    git(&m_wt, &["checkout", "-q", "arc/snap-merge"]);
+    git(
+        &m_wt,
+        &["merge", "--no-ff", "-q", "-m", "merge side", "side-branch"],
+    );
+    let merge_head = repo.head(&m_wt);
+    repo.arc(&m_wt)
+        .args(["snapshot", &merge_id, "--squash", "-m", "feat: bad"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("arc rebase"));
+    assert_eq!(repo.head(&m_wt), merge_head);
+}
+
+#[test]
+fn rounds_namespace_maps_parity_and_role_boundaries() {
+    let repo = repo_with_gates();
+
+    // Bare group maps work without actor and write no ledger state.
+    for group in [
+        vec!["rounds"],
+        vec!["rounds", "ladder"],
+        vec!["rounds", "external"],
+        vec!["rounds", "pass"],
+    ] {
+        let out = stdout(
+            repo.arc(&repo.root)
+                .env_remove("ARC_ACTOR")
+                .env_remove("ARC_HARNESS")
+                .env_remove("ARC_SESSION")
+                .args(&group),
+        );
+        assert!(out.lines().count() <= 30, "{group:?}:\n{out}");
+    }
+    assert!(!repo.root.join(".git/arc").exists());
+
+    let id = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "rounds-demo"])));
+    let wt = repo.home.join(".worktrees").join("repo-rounds-demo");
+    repo.commit(&wt, "r.txt", "r\n", "feat: r");
+    stdout(repo.arc(&wt).args(["snapshot", &id]));
+    let head = repo.head(&wt);
+
+    // Role boundaries match top-level commands identically.
+    for role in ["implementer", "reviewer"] {
+        repo.arc(&repo.root)
+            .args(["--role", role, "rounds", "limit", &id, "4"])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("lead"));
+        repo.arc(&repo.root)
+            .args([
+                "--role",
+                role,
+                "rounds",
+                "guard",
+                &id,
+                "round-limit",
+                "narrow-repair",
+                "--basis",
+                "tok",
+                "--rationale-event",
+                "ev",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("lead"));
+    }
+    repo.arc(&repo.root)
+        .args([
+            "--role",
+            "implementer",
+            "rounds",
+            "external",
+            "verdict",
+            &id,
+            "--verdict",
+            "approved",
+            "--decided-by",
+            "ext",
+            "--reference",
+            "https://example.invalid/pr/1",
+            "--revision",
+            &head,
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("reviewer or lead"));
+    // Bare `arc rounds external` map remains readable to implementer.
+    repo.arc(&repo.root)
+        .args(["--role", "implementer", "rounds", "external"])
+        .assert()
+        .success();
+
+    // Command parity under `arc rounds`.
+    repo.arc(&repo.root)
+        .args(["rounds", "limit", &id, "4", "--reason", "extra round"])
+        .assert()
+        .success();
+    let status = json_stdout(repo.arc(&repo.root).args(["status", &id, "--json"]));
+    assert_eq!(status["routing_review_rounds"], 4, "{status}");
+
+    let ladder_new = repo
+        .arc(&repo.root)
+        .args(["rounds", "ladder", "show", "--json"])
+        .output()
+        .unwrap();
+    let ladder_old = repo
+        .arc(&repo.root)
+        .args(["review-ladder", "show", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(ladder_new.status.code(), ladder_old.status.code());
+    assert_eq!(ladder_new.stderr, ladder_old.stderr);
+    assert_eq!(ladder_new.stdout, ladder_old.stdout);
+
+    // Guard reaches the same handler (rejects bogus token cleanly as lead).
+    repo.arc(&repo.root)
+        .args([
+            "rounds",
+            "guard",
+            &id,
+            "round-limit",
+            "narrow-repair",
+            "--basis",
+            "missing-token",
+            "--rationale-event",
+            "missing-ev",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("rationale").or(predicates::str::contains("guard")));
+
+    // Finding, comment, reply.
+    let finding_out = stdout(repo.arc(&repo.root).args([
+        "rounds",
+        "finding",
+        &id,
+        "--summary",
+        "Check empty case",
+        "--body",
+        "Needs guard",
+    ]));
+    let finding_ev = finding_out
+        .lines()
+        .find_map(|line| line.strip_prefix("event: "))
+        .unwrap_or_else(|| finding_out.split_whitespace().last().unwrap())
+        .to_string();
+    repo.arc(&repo.root)
+        .args(["rounds", "comment", &id, "--body", "Noted"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["rounds", "reply", &id, &finding_ev, "--body", "Will fix"])
+        .assert()
+        .success();
+
+    // External verdict allowed for reviewer.
+    repo.arc(&repo.root)
+        .args([
+            "--role",
+            "reviewer",
+            "rounds",
+            "external",
+            "verdict",
+            &id,
+            "--verdict",
+            "approved",
+            "--decided-by",
+            "ext",
+            "--reference",
+            "https://example.invalid/pr/1",
+            "--revision",
+            &head,
+        ])
+        .assert()
+        .success();
+
+    // Pass lifecycle under `arc rounds pass`.
+    let pass_open = stdout(repo.arc(&repo.root).args([
+        "rounds",
+        "pass",
+        "open",
+        "--member",
+        &format!("{id}:ps-01"),
+    ]));
+    let pass_id = pass_open
+        .lines()
+        .find_map(|line| line.strip_prefix("pass: "))
+        .unwrap_or_else(|| pass_open.split_whitespace().last().unwrap())
+        .to_string();
+    let passes = json_stdout(
+        repo.arc(&repo.root)
+            .args(["rounds", "pass", "list", "--json"]),
+    );
+    assert!(
+        passes
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["pass_id"] == pass_id),
+        "{passes}"
+    );
+    repo.arc(&repo.root)
+        .args(["rounds", "pass", "complete", &pass_id])
+        .assert()
+        .success();
+    let pass_open2 = stdout(repo.arc(&repo.root).args([
+        "rounds",
+        "pass",
+        "open",
+        "--member",
+        &format!("{id}:ps-01"),
+    ]));
+    let pass_id2 = pass_open2
+        .lines()
+        .find_map(|line| line.strip_prefix("pass: "))
+        .unwrap_or_else(|| pass_open2.split_whitespace().last().unwrap())
+        .to_string();
+    repo.arc(&repo.root)
+        .args([
+            "rounds",
+            "pass",
+            "abandon",
+            &pass_id2,
+            "--reason",
+            "superseded",
+        ])
+        .assert()
+        .success();
+}

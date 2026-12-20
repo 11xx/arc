@@ -965,6 +965,10 @@ pub struct LandArgs {
     pub max_attempts: u32,
     /// Skip automatic contribution trailer stamping for every landed member.
     pub no_trailers: bool,
+    /// Post-landing member cleanup override (`Some(true)` from `arc integrate --together --cleanup` or `--discard`).
+    pub cleanup: Option<bool>,
+    /// Discard scope override paired with `cleanup`.
+    pub discard: Option<crate::style::Discard>,
 }
 
 pub const PLAN_SCHEMA: &str = "arc-landing-plan/1";
@@ -3114,8 +3118,8 @@ fn land_multi_repo(
                     tags: Vec::new(),
                     into: args.target.clone(),
                     message: None,
-                    cleanup: None,
-                    discard: None,
+                    cleanup: args.cleanup,
+                    discard: args.discard,
                     dry_run: false,
                     json: false,
                     expect_basis: None,
@@ -4594,7 +4598,7 @@ fn commit(
     drop(_transitions);
     drop(_graph);
     drop(_target);
-    finish(ctx, store, &intent)?;
+    finish_with_cleanup(ctx, store, &intent, args.cleanup, args.discard)?;
     Ok(0)
 }
 
@@ -4677,6 +4681,16 @@ fn record_baseline(ctx: &Ctx, store: &Store, intent: &landing::Intent) -> Result
 /// Cleanup after publication: the applied ref, the intent, and each member's
 /// retention pins.
 fn finish(ctx: &Ctx, store: &Store, intent: &landing::Intent) -> Result<()> {
+    finish_with_cleanup(ctx, store, intent, None, None)
+}
+
+fn finish_with_cleanup(
+    ctx: &Ctx,
+    store: &Store,
+    intent: &landing::Intent,
+    cleanup: Option<bool>,
+    discard: Option<crate::style::Discard>,
+) -> Result<()> {
     let completion = intent
         .completion
         .as_ref()
@@ -4708,7 +4722,68 @@ fn finish(ctx: &Ctx, store: &Store, intent: &landing::Intent) -> Result<()> {
         gitio::delete_ref(&ctx.cwd, &applied)?;
     }
     release_pin(&ctx.cwd, &intent.attempt)?;
-    store.clear_landing_intent(&intent.attempt)
+    store.clear_landing_intent(&intent.attempt)?;
+    if cleanup == Some(true) {
+        cleanup_landed_members(ctx, store, intent, discard);
+    }
+    Ok(())
+}
+
+fn cleanup_landed_members(
+    ctx: &Ctx,
+    store: &Store,
+    intent: &landing::Intent,
+    discard: Option<crate::style::Discard>,
+) {
+    let flags = crate::style::StyleFlags {
+        cleanup: Some(true),
+        discard,
+        ..Default::default()
+    };
+    let style = match crate::policy::load_at(&ctx.cwd, &intent.target_before)
+        .and_then(|policy| crate::style::resolved_style_with_policy(&policy, flags))
+    {
+        Ok(resolved) => super::gatekeeping::CleanupStyle {
+            enabled: resolved.cleanup(),
+            discard: resolved.discard(),
+            disposable: resolved.disposable(),
+        },
+        Err(error) => {
+            eprintln!(
+                "warning: landing recorded; cleanup policy unavailable at {}: {error:#}",
+                crate::render::short_sha(&intent.target_before)
+            );
+            super::gatekeeping::CleanupStyle {
+                enabled: true,
+                discard: discard.unwrap_or(crate::style::Discard::Artifacts),
+                disposable: Vec::new(),
+            }
+        }
+    };
+    if !style.enabled {
+        return;
+    }
+    let target = gitio::primary_worktree(&ctx.cwd).unwrap_or_else(|_| ctx.cwd.clone());
+    for member in &intent.members {
+        let state = match store.state(&member.change_id) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!(
+                    "warning: landing recorded; cleanup could not load {}: {error:#}",
+                    member.change_id
+                );
+                continue;
+            }
+        };
+        super::slots::release_change_slot(
+            ctx,
+            store,
+            &state,
+            intent.target_after.as_deref(),
+            Some(&state.branch),
+        );
+        super::gatekeeping::cleanup_landed_member(ctx, &state, &target, &ctx.cwd, &style);
+    }
 }
 
 /// Drop the pin on a composed attempt's head: the target holds it once the

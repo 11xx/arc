@@ -3153,6 +3153,8 @@ pub fn snapshot_with_verify(
     solo: bool,
     journal_refs: Vec<String>,
     thread: Option<String>,
+    squash: bool,
+    message: Option<String>,
 ) -> Result<i32> {
     if !verify_requested && (!gates.is_empty() || all || rerun) {
         bail!("--gate, --all and --rerun require --verify");
@@ -3174,16 +3176,30 @@ pub fn snapshot_with_verify(
             }
         }
     }
-    super::review::snapshot(
-        ctx,
-        reference,
-        base,
-        brief_version,
-        contributors,
-        solo,
-        journal_refs,
-        thread,
-    )?;
+    if squash {
+        let message = message.as_deref().context("--squash requires --message")?;
+        super::squash::squash_for_snapshot(
+            ctx,
+            reference,
+            message,
+            brief_version,
+            contributors,
+            solo,
+            journal_refs,
+            thread,
+        )?;
+    } else {
+        super::review::snapshot(
+            ctx,
+            reference,
+            base,
+            brief_version,
+            contributors,
+            solo,
+            journal_refs,
+            thread,
+        )?;
+    }
     verify_recorded(ctx, reference, verify_requested, gates, all, rerun)
 }
 
@@ -9421,10 +9437,26 @@ struct SingleOptions {
 }
 
 /// Cleanup uses the style selected before the change is merged.
-struct CleanupStyle {
-    enabled: bool,
-    discard: crate::style::Discard,
-    disposable: Vec<crate::artifacts::Rule>,
+pub(super) struct CleanupStyle {
+    pub(super) enabled: bool,
+    pub(super) discard: crate::style::Discard,
+    pub(super) disposable: Vec<crate::artifacts::Rule>,
+}
+
+pub(super) fn cleanup_landed_member(
+    ctx: &Ctx,
+    st: &ChangeState,
+    target: &Path,
+    checkout: &Path,
+    style: &CleanupStyle,
+) {
+    if let Err(error) = cleanup::cleanup_integrated_change(ctx, st, target, checkout, style) {
+        eprintln!(
+            "warning: integration recorded; cleanup for branch {} failed: {error:#}",
+            st.branch
+        );
+        println!("kept branch {}: cleanup could not complete", st.branch);
+    }
 }
 
 impl From<&crate::style::Style> for CleanupStyle {
