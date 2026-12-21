@@ -17,11 +17,13 @@ fn disposition_change(repo: &Repo, slug: &str) -> String {
 }
 
 fn finding_target(repo: &Repo, slug: &str) -> (String, String) {
-    let output =
-        stdout(
-            repo.arc(&repo.root)
-                .args(["finding", slug, "--summary", "the recorded finding"]),
-        );
+    let output = stdout(repo.arc(&repo.root).args([
+        "rounds",
+        "finding",
+        slug,
+        "--summary",
+        "the recorded finding",
+    ]));
     let finding_id = output
         .lines()
         .find_map(|line| line.strip_prefix("finding: "))
@@ -1235,12 +1237,15 @@ fn assert_lead_handoff(repo: &Repo, cid: &str, finding: Option<&str>, action: &s
         .assert()
         .code(if finding.is_some() { 2 } else { 3 });
 
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
-    assert_eq!(inbox["changes-requested"][0]["next_actor"], "lead");
-    let resume = json_stdout(repo.arc(&repo.root).args(["resume", cid, "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    assert_eq!(
+        inbox["ledger"]["changes-requested"][0]["next_actor"],
+        "lead"
+    );
+    let resume = json_stdout(repo.arc(&repo.root).args(["catchup", cid, "--json"]));
     assert_eq!(resume["status"]["next_action"], action);
     assert_eq!(resume["status"]["blockers"], blockers);
-    for command in ["show", "resume"] {
+    for command in ["show", "catchup"] {
         let text = stdout(repo.arc(&repo.root).args([command, cid]));
         let step = text
             .lines()
@@ -1297,7 +1302,7 @@ fn round_limit_handoff_survives_disposition_and_respects_overrides() {
     assert_eq!(status()["next_action"], "resolve_findings");
 
     // The opening declared a cap even though the repository did not.
-    stdout(repo.arc(&repo.root).args(["review-rounds", &cid, "1"]));
+    stdout(repo.arc(&repo.root).args(["rounds", "limit", &cid, "1"]));
     assert_eq!(status()["review_rounds"], 1);
     assert_lead_handoff(&repo, &cid, Some(finding), "triage_round_limit");
     stdout(
@@ -1308,12 +1313,15 @@ fn round_limit_handoff_survives_disposition_and_respects_overrides() {
 
     stdout(
         repo.arc(&repo.root)
-            .args(["review-rounds", &cid, "unlimited"]),
+            .args(["rounds", "limit", &cid, "unlimited"]),
     );
     assert_eq!(status()["next_action"], "changes-requested");
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
-    assert_eq!(inbox["changes-requested"][0]["next_actor"], "implementer");
-    stdout(repo.arc(&repo.root).args(["review-rounds", &cid, "1"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    assert_eq!(
+        inbox["ledger"]["changes-requested"][0]["next_actor"],
+        "implementer"
+    );
+    stdout(repo.arc(&repo.root).args(["rounds", "limit", &cid, "1"]));
     stdout(
         repo.arc(&repo.root)
             .args(["hold", &cid, "--reason", "waiting on upstream"]),
@@ -1407,9 +1415,9 @@ fn scope_growth_advisory_routes_status_and_inbox_to_lead_and_resets_on_brief_upd
             .is_empty(),
         "{status_bloated}"
     );
-    let inbox_bloated = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox_bloated = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
     assert_eq!(
-        inbox_bloated["needs-review"][0]["next_actor"], "lead",
+        inbox_bloated["ledger"]["needs-review"][0]["next_actor"], "lead",
         "{inbox_bloated}"
     );
 
@@ -1436,19 +1444,19 @@ fn scope_growth_advisory_routes_status_and_inbox_to_lead_and_resets_on_brief_upd
         .unwrap();
     assert_lead_handoff(&repo, &cid, Some(f2), "triage_scope_growth");
     // Both guards apply at round two. Disposing the finding changes neither.
-    stdout(repo.arc(&repo.root).args(["review-rounds", &cid, "2"]));
+    stdout(repo.arc(&repo.root).args(["rounds", "limit", &cid, "2"]));
     assert_lead_handoff(&repo, &cid, Some(f2), "triage_round_limit");
     stdout(
         repo.arc(&repo.root)
             .args(["resolve", &cid, f2, "--status", "obsolete"]),
     );
     assert_lead_handoff(&repo, &cid, None, "triage_round_limit");
-    stdout(repo.arc(&repo.root).args(["review-rounds", &cid, "3"]));
+    stdout(repo.arc(&repo.root).args(["rounds", "limit", &cid, "3"]));
     assert_lead_handoff(&repo, &cid, None, "triage_scope_growth");
 
     stdout(
         repo.arc(&repo.root)
-            .args(["review-rounds", &cid, "unlimited"]),
+            .args(["rounds", "limit", &cid, "unlimited"]),
     );
     assert_eq!(
         json_stdout(repo.arc(&repo.root).args(["status", &cid]))["next_action"],
@@ -1485,9 +1493,9 @@ fn scope_growth_advisory_routes_status_and_inbox_to_lead_and_resets_on_brief_upd
             .is_none(),
         "{status_rebased}"
     );
-    let inbox_rebased = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox_rebased = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
     assert_eq!(
-        inbox_rebased["needs-review"][0]["next_actor"], "reviewer",
+        inbox_rebased["ledger"]["needs-review"][0]["next_actor"], "reviewer",
         "{inbox_rebased}"
     );
 
@@ -1614,6 +1622,7 @@ fn resolve_batch_checks_each_role_and_deferral_and_preserves_local_evidence() {
     let (first, _) = finding_target(&repo, slug);
     let verified = verification_event_id(&repo, slug);
     let safety = stdout(repo.arc(&repo.root).args([
+        "rounds",
         "finding",
         slug,
         "--summary",
@@ -1745,7 +1754,8 @@ fn guard_decisions_bind_independently_and_preserve_authority() {
     let decide = |basis: &str| {
         let mut cmd = repo.arc(&work);
         cmd.args([
-            "guard-decision",
+            "rounds",
+            "guard",
             &id,
             "scope-growth",
             "narrow-repair",
@@ -1817,17 +1827,17 @@ fn guard_decisions_bind_independently_and_preserve_authority() {
         assert_eq!(after[key], before[key], "{key}");
     }
     assert_eq!(
-        next(&["resume", &id, "--json"])["status"]["review_guards"],
+        next(&["catchup", &id, "--json"])["status"]["review_guards"],
         *choices
     );
     assert_eq!(next(&["show", &id, "--json"])["review_guards"], *choices);
     assert_eq!(
-        next(&["inbox", "--json"])["needs-review"][0]["review_guards"],
+        next(&["catchup", "--json"])["ledger"]["needs-review"][0]["review_guards"],
         *choices
     );
     for args in [
-        vec!["resume", "--startup", "--json"],
-        vec!["resume", "--startup", "--subject-only", &id, "--json"],
+        vec!["catchup", "--startup", "--json"],
+        vec!["catchup", "--startup", "--subject-only", &id, "--json"],
     ] {
         let view = next(&args);
         assert_eq!(view["guards"]["round_decision"]["state"], "pending");
@@ -1898,7 +1908,8 @@ fn guard_decisions_reject_replaced_scope_limit_snapshot_and_policy() {
         let decide = || {
             let mut cmd = repo.arc(&work);
             cmd.args([
-                "guard-decision",
+                "rounds",
+                "guard",
                 &id,
                 "scope-growth",
                 "revise-scope",
@@ -1912,7 +1923,7 @@ fn guard_decisions_reject_replaced_scope_limit_snapshot_and_policy() {
         decide().assert().success();
         match kind {
             "limit" => {
-                stdout(repo.arc(&work).args(["review-rounds", &id, "1"]));
+                stdout(repo.arc(&work).args(["rounds", "limit", &id, "1"]));
             }
             "policy" => repo.declare_gates_locally("[policy]\nscope_growth_advisory_lines=9\n"),
             "snapshot" => {
@@ -1975,7 +1986,8 @@ fn guard_decisions_track_only_exact_effects_and_leave_the_other_guard_pending() 
     let decide = |target: &str, reason: &str| {
         let mut cmd = repo.arc(&work);
         cmd.args([
-            "guard-decision",
+            "rounds",
+            "guard",
             &id,
             "scope-growth",
             "split-follow-up",
@@ -2030,7 +2042,8 @@ fn guard_decisions_leave_debt_and_review_equal_to_an_undecided_twin() {
             ] {
                 let basis = initial["review_guards"][key]["token"].as_str().unwrap();
                 stdout(repo.arc(&work).args([
-                    "guard-decision",
+                    "rounds",
+                    "guard",
                     &id,
                     guard,
                     "further-review",
@@ -2040,7 +2053,7 @@ fn guard_decisions_leave_debt_and_review_equal_to_an_undecided_twin() {
                     &rationale,
                 ]));
             }
-            let view = json_stdout(repo.arc(&work).args(["resume", "--startup", "--json"]));
+            let view = json_stdout(repo.arc(&work).args(["catchup", "--startup", "--json"]));
             assert_eq!(view["guards"]["decision"], "lead-decided");
         }
         let capture = || {
@@ -2116,7 +2129,8 @@ fn guard_decisions_recheck_the_threshold_after_waiting_for_the_transition_lock()
         &repo,
         &work,
         &[
-            "guard-decision",
+            "rounds",
+            "guard",
             &id,
             "scope-growth",
             "narrow-repair",
@@ -2151,10 +2165,14 @@ fn replica_id_of(repo: &Repo) -> String {
 
 fn export_change_bundle(repo: &Repo, out_dir: &Path, change: &str, name: &str) -> SiblingBundle {
     let path = out_dir.join(format!("{name}.json"));
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", change, "--output", path.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        change,
+        "--output",
+        path.to_str().unwrap(),
+    ]));
     SiblingBundle {
         name: name.to_string(),
         replica_id: replica_id_of(repo),
@@ -2212,6 +2230,8 @@ fn import_bundle_from(receiver: &Repo, bundle: &SiblingBundle) {
     receiver
         .arc(&receiver.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             bundle.path.to_str().unwrap(),
             "--publisher",
@@ -2551,6 +2571,7 @@ fn independent_first_verdicts_across_trusted_stores_require_explicit_resolution(
     //    whereas external approval beside roots-approved (non-dangerous) authorizes the head.
     let r_ext_req = prepare_receiver(&source, &head, &snap, &[&neg_req, &later_app], None, &[]);
     stdout(r_ext_req.arc(&r_ext_req.root).args([
+        "rounds",
         "external",
         "verdict",
         "subject",
@@ -3215,6 +3236,7 @@ fn contested_request_still_blocks_external_approval_after_reword() {
     // Record an external approval on the reworded head.
     r.arc(&r.root)
         .args([
+            "rounds",
             "external",
             "verdict",
             "subject",

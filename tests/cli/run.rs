@@ -882,10 +882,14 @@ fn imported_binding_tuples_expose_conflicts_and_equal_observations_are_harmless(
             ],
         ));
         let path = repo.home.join("bundle.json");
-        stdout(
-            repo.arc(&repo.root)
-                .args(["export", &change, "--output", path.to_str().unwrap()]),
-        );
+        stdout(repo.arc(&repo.root).args([
+            "replica",
+            "bundle",
+            "export",
+            &change,
+            "--output",
+            path.to_str().unwrap(),
+        ]));
         let mut bundle: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let events = bundle["repository_events"].as_array_mut().unwrap();
@@ -902,7 +906,7 @@ fn imported_binding_tuples_expose_conflicts_and_equal_observations_are_harmless(
         fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
         stdout(
             repo.arc(&repo.root)
-                .args(["import", path.to_str().unwrap()]),
+                .args(["replica", "bundle", "import", path.to_str().unwrap()]),
         );
         let rows = run_rows(&repo);
         let binding = &row_for(&rows, &dispatch)["binding"];
@@ -991,10 +995,14 @@ fn imported_binding_locators_refuse_transport_without_echoing_them() {
             ],
         ));
         let path = repo.home.join("bundle.json");
-        stdout(
-            repo.arc(&repo.root)
-                .args(["export", &change, "--output", path.to_str().unwrap()]),
-        );
+        stdout(repo.arc(&repo.root).args([
+            "replica",
+            "bundle",
+            "export",
+            &change,
+            "--output",
+            path.to_str().unwrap(),
+        ]));
         let mut bundle: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let event = bundle["repository_events"]
@@ -1013,7 +1021,7 @@ fn imported_binding_locators_refuse_transport_without_echoing_them() {
         fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
         let output = repo
             .arc(&repo.root)
-            .args(["import", path.to_str().unwrap()])
+            .args(["replica", "bundle", "import", path.to_str().unwrap()])
             .output()
             .unwrap();
         assert!(!output.status.success(), "{field} accepted a locator");
@@ -1052,7 +1060,7 @@ fn legacy_binding_locators_refuse_views_and_transport_without_echoing_them() {
     fs::write(path, serde_json::to_vec(&event).unwrap()).unwrap();
     for args in [
         vec!["run", "list", "--json"],
-        vec!["export", &change, "--output", "-"],
+        vec!["replica", "bundle", "export", &change, "--output", "-"],
     ] {
         let output = repo.arc(&repo.root).args(args).output().unwrap();
         assert!(!output.status.success());
@@ -1061,11 +1069,14 @@ fn legacy_binding_locators_refuse_views_and_transport_without_echoing_them() {
     }
     let view = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", &change, "--json"]),
+            .args(["run", "cost", "show", &change, "--json"]),
     );
     assert_eq!(view["coverage"]["selection"]["status"], "incomplete");
     assert!(!view.to_string().contains(&locator));
-    let retained = stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
+    let retained = stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", &change]),
+    );
     assert!(retained.contains("coverage incomplete"));
     assert!(!retained.contains(&locator));
 }
@@ -1205,7 +1216,8 @@ fn a_journal_subject_stays_resolvable_through_supersedes_after_transition() {
         .success();
     let successor = json_stdout(repo.arc(&repo.root).args([
         "journal",
-        "latest",
+        "show",
+        "--latest",
         "transitioning-subject",
         "--kind",
         "discussion",
@@ -1600,7 +1612,7 @@ fn operator_correction_distinguishes_suggestions_retractions_and_stale_evidence(
     assert_eq!(shown["operator_corrections"], status());
     assert_eq!(
         json_stdout(repo.arc(&repo.root).args([
-            "resume",
+            "catchup",
             &id,
             "--get",
             "status.operator_corrections"
@@ -1622,7 +1634,7 @@ fn operator_correction_distinguishes_suggestions_retractions_and_stale_evidence(
         let mut cmd = repo.arc(&repo.root);
         cmd.env("ARC_HARNESS", "other")
             .env("ARC_SESSION", "successor")
-            .args(["resume", "--startup", &id]);
+            .args(["catchup", "--startup", &id]);
         if json {
             cmd.arg("--json");
         }
@@ -1642,7 +1654,7 @@ fn operator_correction_distinguishes_suggestions_retractions_and_stale_evidence(
     assert_eq!(status()[0]["standing"], "unavailable");
     let startup = json_stdout(
         repo.arc(&repo.root)
-            .args(["resume", "--startup", &id, "--json"]),
+            .args(["catchup", "--startup", &id, "--json"]),
     );
     assert!(startup["gaps"]
         .as_array()
@@ -1683,7 +1695,7 @@ fn operator_correction_distinguishes_suggestions_retractions_and_stale_evidence(
     stdout(repo.arc(&repo.root).args(["journal", "archive", &file]));
     assert_eq!(status()[0]["standing"], "operative");
     let archived = json_stdout(repo.arc(&repo.root).args([
-        "resume",
+        "catchup",
         "--startup",
         "--journal",
         &file,
@@ -1746,7 +1758,10 @@ fn operator_correction_import_requires_exact_change_brief_dispatch_binding_and_a
     ]));
     let path = repo.home.join("bundle.json");
     let path = path.to_str().unwrap();
-    stdout(repo.arc(&repo.root).args(["export", &id, "--output", path]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["replica", "bundle", "export", &id, "--output", path]),
+    );
     let original: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert!(!original.to_string().contains("private-ruling-canary"));
     let receiver = Repo::new();
@@ -1771,7 +1786,7 @@ fn operator_correction_import_requires_exact_change_brief_dispatch_binding_and_a
         fs::write(path, json_file_bytes(&invalid)).unwrap();
         receiver
             .arc(&receiver.root)
-            .args(["import", path])
+            .args(["replica", "bundle", "import", path])
             .assert()
             .failure();
         assert!(!receiver.root.join(".git/arc/imports").exists());
@@ -1787,14 +1802,21 @@ fn operator_correction_import_requires_exact_change_brief_dispatch_binding_and_a
     other["executor_session"] = "second".into();
     events.push(other);
     fs::write(path, json_file_bytes(&conflict)).unwrap();
-    stdout(repo.arc(&repo.root).args(["import", path]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["replica", "bundle", "import", path]),
+    );
     let disputed = run_rows(&repo);
     assert_eq!(
         row_for(&disputed, &dispatch)["operator_corrections"][0]["delivery"],
         "conflict"
     );
     fs::write(path, json_file_bytes(&original)).unwrap();
-    stdout(receiver.arc(&receiver.root).args(["import", path]));
+    stdout(
+        receiver
+            .arc(&receiver.root)
+            .args(["replica", "bundle", "import", path]),
+    );
     let history = json_stdout(receiver.arc(&receiver.root).args(["show", &id, "--json"]));
     assert_eq!(
         history["operator_corrections"][0]["standing"], "imported",
@@ -1974,24 +1996,13 @@ fn history_rewrite_grouped_subcommands_preserve_map_mode_and_dispatch() {
     );
     repo.commit(&wt, "a.txt", "one\n", "feat: one");
     let old_head = repo.head(&wt);
-    let flat_sign = repo
-        .arc(&wt)
-        .args(["rewrite", "sign", "--dry-run", "--no-sign"])
-        .output()
-        .unwrap();
     let grouped_sign = repo
         .arc(&wt)
         .args(["history", "rewrite", "sign", "--dry-run", "--no-sign"])
         .output()
         .unwrap();
-    assert_eq!(flat_sign.status.code(), grouped_sign.status.code());
-    assert_eq!(flat_sign.stdout, grouped_sign.stdout);
+    assert!(grouped_sign.status.success(), "{grouped_sign:?}");
 
-    let flat_trailers = repo
-        .arc(&wt)
-        .args(["rewrite", "trailers", "--sync", "--dry-run", "--no-sign"])
-        .output()
-        .unwrap();
     let grouped_trailers = repo
         .arc(&wt)
         .args([
@@ -2004,8 +2015,7 @@ fn history_rewrite_grouped_subcommands_preserve_map_mode_and_dispatch() {
         ])
         .output()
         .unwrap();
-    assert_eq!(flat_trailers.status.code(), grouped_trailers.status.code());
-    assert_eq!(flat_trailers.stdout, grouped_trailers.stdout);
+    assert!(grouped_trailers.status.success(), "{grouped_trailers:?}");
 
     // Existing map mode remains intact.
     repo.commit(&wt, "a.txt", "two\n", "feat: two");

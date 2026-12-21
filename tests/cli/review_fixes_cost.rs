@@ -203,7 +203,7 @@ fn facts_retained_while_live_stay_a_subtotal_once_the_session_ends() {
     stdout(
         repo.arc(&repo.root)
             .env("ARC_AGENT_STATUS", &live)
-            .args(["cost", "retain", &change]),
+            .args(["run", "cost", "retain", &change]),
     );
     // The session goes on, then ends, and its recording rotates away.
     pi_session(
@@ -217,7 +217,7 @@ fn facts_retained_while_live_stay_a_subtotal_once_the_session_ends() {
     let view = json_stdout(
         repo.arc(&repo.root)
             .env("ARC_AGENT_STATUS", &ended)
-            .args(["cost", "show", "--json", &change]),
+            .args(["run", "cost", "show", "--json", &change]),
     );
     let row = view["sessions"]
         .as_array()
@@ -270,6 +270,7 @@ fn by_change_subtotals_each_selected_change() {
         })
         .collect();
     let view = json_stdout(repo.arc(&repo.root).args([
+        "run",
         "cost",
         "show",
         "--json",
@@ -321,7 +322,7 @@ fn a_namespaced_recorded_model_establishes_the_agent_and_its_group() {
     run_on(&repo, "the fixture route", &change, "08:59:00", "10:10:00");
     let view = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json", "--by", "model", &change]),
+            .args(["run", "cost", "show", "--json", "--by", "model", &change]),
     );
     let row = view["table"]["rows"]
         .as_array()
@@ -333,7 +334,7 @@ fn a_namespaced_recorded_model_establishes_the_agent_and_its_group() {
     let groups = view["table"]["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 1, "{view}");
     assert_eq!(groups[0]["by"]["model"], "z-ai/glm-5.3-flash", "{view}");
-    stdout(repo.arc(&repo.root).args(["cost", "note", &change]));
+    stdout(repo.arc(&repo.root).args(["run", "cost", "note", &change]));
 }
 
 /// Claim: `cost retain` reads each repository event file from disk once,
@@ -351,7 +352,7 @@ fn retain_reads_each_repository_record_once() {
     let output = stdout(
         repo.arc(&repo.root)
             .env("ARC_TEST_LEDGER_READS", &counts)
-            .args(["cost", "retain", "kept-a"]),
+            .args(["run", "cost", "retain", "kept-a"]),
     );
     assert!(
         output.contains(&format!("retained: pi:{EXECUTOR}")),
@@ -363,7 +364,10 @@ fn retain_reads_each_repository_record_once() {
         json!(1),
         "{counts}"
     );
-    let again = stdout(repo.arc(&repo.root).args(["cost", "retain", "kept-a"]));
+    let again = stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "kept-a"]),
+    );
     assert!(again.contains("already retained"), "{again}");
 }
 
@@ -392,7 +396,7 @@ fn query_commit_names_the_changes_it_could_not_read() {
 
     let matched = repo
         .arc(&repo.root)
-        .args(["query", "--commit", &visible_commit])
+        .args(["list", "--commit", &visible_commit])
         .assert()
         .success();
     let output = matched.get_output();
@@ -408,7 +412,7 @@ fn query_commit_names_the_changes_it_could_not_read() {
 
     let gap = stdout(
         repo.arc(&repo.root)
-            .args(["query", "--commit", &hidden_commit]),
+            .args(["list", "--commit", &hidden_commit]),
     );
     assert!(
         gap.contains("no readable change records this commit"),

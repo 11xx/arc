@@ -27,6 +27,7 @@ fn pass_lists_exact_members_and_updates_verdict_coverage() {
     let member_c = format!("{change_c}:ps-01");
 
     let opened = stdout(repo.arc(&repo.root).args([
+        "rounds",
         "pass",
         "open",
         "--member",
@@ -39,7 +40,7 @@ fn pass_lists_exact_members_and_updates_verdict_coverage() {
         "one combined pass",
     ]));
     let pass = pass_id(&opened);
-    let before = stdout(repo.arc(&repo.root).args(["pass", "list"]));
+    let before = stdout(repo.arc(&repo.root).args(["rounds", "pass", "list"]));
     assert!(before.contains(&member_a), "{before}");
     assert!(before.contains(&member_b), "{before}");
     assert!(before.contains(&member_c), "{before}");
@@ -50,7 +51,7 @@ fn pass_lists_exact_members_and_updates_verdict_coverage() {
         .assert()
         .success();
 
-    let after = stdout(repo.arc(&repo.root).args(["pass", "list"]));
+    let after = stdout(repo.arc(&repo.root).args(["rounds", "pass", "list"]));
     assert!(after.contains(&format!("{member_b} — covered")), "{after}");
     assert!(
         after.contains(&format!("{member_a} — not covered")),
@@ -70,14 +71,14 @@ fn pass_end_refusals_name_the_existing_or_missing_pass() {
     let member = format!("{change_id}:ps-01");
     let opened = stdout(
         repo.arc(&repo.root)
-            .args(["pass", "open", "--member", &member]),
+            .args(["rounds", "pass", "open", "--member", &member]),
     );
     let pass = pass_id(&opened);
     let opened_event = event_id(&opened);
 
     let not_a_pass = repo
         .arc(&repo.root)
-        .args(["pass", "complete", &opened_event])
+        .args(["rounds", "pass", "complete", &opened_event])
         .output()
         .unwrap();
     assert!(!not_a_pass.status.success());
@@ -87,12 +88,15 @@ fn pass_end_refusals_name_the_existing_or_missing_pass() {
         "{not_a_pass_error}"
     );
 
-    let completed = stdout(repo.arc(&repo.root).args(["pass", "complete", &pass]));
+    let completed = stdout(
+        repo.arc(&repo.root)
+            .args(["rounds", "pass", "complete", &pass]),
+    );
     let ending_event = event_id(&completed);
 
     let second = repo
         .arc(&repo.root)
-        .args(["pass", "complete", &pass])
+        .args(["rounds", "pass", "complete", &pass])
         .output()
         .unwrap();
     assert!(!second.status.success());
@@ -106,6 +110,7 @@ fn pass_end_refusals_name_the_existing_or_missing_pass() {
     let missing = repo
         .arc(&repo.root)
         .args([
+            "rounds",
             "pass",
             "abandon",
             "01J00000000000000000000000",
@@ -129,7 +134,7 @@ fn pass_open_rejects_a_phantom_patchset_by_member() {
     let (change_id, _worktree, _) = change_with_patchset(&repo, "pass-phantom");
     let member = format!("{change_id}:ps-does-not-exist");
     repo.arc(&repo.root)
-        .args(["pass", "open", "--member", &member])
+        .args(["rounds", "pass", "open", "--member", &member])
         .assert()
         .failure()
         .stderr(predicates::str::contains(&member))
@@ -142,6 +147,7 @@ fn abandoned_pass_json_keeps_reason_and_event_ids() {
     let (change_id, _worktree, _) = change_with_patchset(&repo, "pass-json");
     let member = format!("{change_id}:ps-01");
     let opened = stdout(repo.arc(&repo.root).args([
+        "rounds",
         "pass",
         "open",
         "--member",
@@ -152,6 +158,7 @@ fn abandoned_pass_json_keeps_reason_and_event_ids() {
     let pass = pass_id(&opened);
     let opened_event = event_id(&opened);
     let abandoned = stdout(repo.arc(&repo.root).args([
+        "rounds",
         "pass",
         "abandon",
         &pass,
@@ -160,7 +167,10 @@ fn abandoned_pass_json_keeps_reason_and_event_ids() {
     ]));
     let ending_event = event_id(&abandoned);
 
-    let rows = json_stdout(repo.arc(&repo.root).args(["pass", "list", "--json"]));
+    let rows = json_stdout(
+        repo.arc(&repo.root)
+            .args(["rounds", "pass", "list", "--json"]),
+    );
     let row = &rows[0];
     assert_eq!(row["pass_id"], pass);
     assert_eq!(row["opened_event_id"], opened_event);
@@ -204,7 +214,7 @@ fn open_pass_does_not_change_an_unrelated_check_decision() {
     let member = format!("{change_id}:ps-01");
     let opened = stdout(
         repo.arc(&repo.root)
-            .args(["pass", "open", "--member", &member]),
+            .args(["rounds", "pass", "open", "--member", &member]),
     );
     let pass = pass_id(&opened);
 

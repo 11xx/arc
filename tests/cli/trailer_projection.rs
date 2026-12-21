@@ -601,11 +601,14 @@ fn pre_integration_approvals_project_reviewed_by_and_sync_across_commits() {
 
     // Dry-run previews the sync without moving HEAD.
     let before = repo.head(&wt);
-    let dry =
-        stdout(
-            repo.arc(&wt)
-                .args(["rewrite", "trailers", "--sync", "--dry-run", "--no-sign"]),
-        );
+    let dry = stdout(repo.arc(&wt).args([
+        "history",
+        "rewrite",
+        "trailers",
+        "--sync",
+        "--dry-run",
+        "--no-sign",
+    ]));
     assert!(dry.contains("2 commits would be rewritten"), "{dry}");
     assert_eq!(repo.head(&wt), before);
 
@@ -613,7 +616,7 @@ fn pre_integration_approvals_project_reviewed_by_and_sync_across_commits() {
     // commits, preserves approval and commit-bound gate, and clears advisory.
     stdout(
         repo.arc(&wt)
-            .args(["rewrite", "trailers", "--sync", "--no-sign"]),
+            .args(["history", "rewrite", "trailers", "--sync", "--no-sign"]),
     );
     assert_ne!(repo.head(&wt), before);
     for rev in ["HEAD~1", "HEAD"] {
@@ -631,21 +634,29 @@ fn pre_integration_approvals_project_reviewed_by_and_sync_across_commits() {
     );
     // Syncing again is a no-op.
     let synced_head = repo.head(&wt);
-    let noop = stdout(
-        repo.arc(&wt)
-            .args(["rewrite", "trailers", "--sync", "--no-sign"]),
-    );
+    let noop =
+        stdout(
+            repo.arc(&wt)
+                .args(["history", "rewrite", "trailers", "--sync", "--no-sign"]),
+        );
     assert!(noop.contains("changed none of them"), "{noop}");
     assert_eq!(repo.head(&wt), synced_head);
 
     // `--sync` refuses combination with `--drop` or `--edits`, and refuses
     // branches with no open change.
     repo.arc(&wt)
-        .args(["rewrite", "trailers", "--sync", "--drop", "Planned-by"])
+        .args([
+            "history",
+            "rewrite",
+            "trailers",
+            "--sync",
+            "--drop",
+            "Planned-by",
+        ])
         .assert()
         .failure();
     repo.arc(&repo.root)
-        .args(["rewrite", "trailers", "--sync", "--no-sign"])
+        .args(["history", "rewrite", "trailers", "--sync", "--no-sign"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("no open change tracks"));
@@ -1015,7 +1026,7 @@ fn sync_and_missing_advisory_omit_single_participant_planning_and_orchestration(
 
     stdout(
         repo.arc(&solo_wt)
-            .args(["rewrite", "trailers", "--sync", "--no-sign"]),
+            .args(["history", "rewrite", "trailers", "--sync", "--no-sign"]),
     );
     let solo_msg = git_out(&solo_wt, &["show", "-s", "--format=%B", "HEAD"]);
     assert!(
@@ -1049,10 +1060,11 @@ fn sync_and_missing_advisory_omit_single_participant_planning_and_orchestration(
         "{after_report}"
     );
     let synced_head = repo.head(&solo_wt);
-    let noop = stdout(
-        repo.arc(&solo_wt)
-            .args(["rewrite", "trailers", "--sync", "--no-sign"]),
-    );
+    let noop =
+        stdout(
+            repo.arc(&solo_wt)
+                .args(["history", "rewrite", "trailers", "--sync", "--no-sign"]),
+        );
     assert!(noop.contains("changed none of them"), "{noop}");
     assert_eq!(repo.head(&solo_wt), synced_head);
 
@@ -1094,7 +1106,7 @@ fn sync_and_missing_advisory_omit_single_participant_planning_and_orchestration(
 
     stdout(
         repo.arc(&mixed_wt)
-            .args(["rewrite", "trailers", "--sync", "--no-sign"]),
+            .args(["history", "rewrite", "trailers", "--sync", "--no-sign"]),
     );
     let first_msg = git_out(&mixed_wt, &["show", "-s", "--format=%B", "HEAD~1"]);
     let second_msg = git_out(&mixed_wt, &["show", "-s", "--format=%B", "HEAD"]);
@@ -1177,7 +1189,7 @@ fn missing_advisory_omits_unsafe_bulk_append_on_mixed_range() {
 
     stdout(
         repo.arc(&wt)
-            .args(["rewrite", "trailers", "--sync", "--no-sign"]),
+            .args(["history", "rewrite", "trailers", "--sync", "--no-sign"]),
     );
     let first_msg = git_out(&wt, &["show", "-s", "--format=%B", "HEAD~1"]);
     let second_msg = git_out(&wt, &["show", "-s", "--format=%B", "HEAD"]);
@@ -1282,7 +1294,7 @@ fn missing_advisory_omits_unsafe_bulk_append_on_merged_solo_sibling() {
 
     stdout(
         repo.arc(&wt)
-            .args(["rewrite", "trailers", "--sync", "--no-sign"]),
+            .args(["history", "rewrite", "trailers", "--sync", "--no-sign"]),
     );
     let commits = git_out(
         &wt,
@@ -1373,10 +1385,11 @@ fn sync_and_advisory_never_introduce_single_participant_violation_on_existing_pl
         "must not recommend appending Implemented-by that invalidates existing Planned-by: {check}"
     );
 
-    let sync_out = stdout(
-        repo.arc(&solo_wt)
-            .args(["rewrite", "trailers", "--sync", "--no-sign"]),
-    );
+    let sync_out =
+        stdout(
+            repo.arc(&solo_wt)
+                .args(["history", "rewrite", "trailers", "--sync", "--no-sign"]),
+        );
     assert!(sync_out.contains("changed none of them"), "{sync_out}");
     assert_eq!(repo.head(&solo_wt), initial_head);
     let after_msg = git_out(&solo_wt, &["show", "-s", "--format=%B", "HEAD"]);
@@ -1420,7 +1433,7 @@ fn sync_and_advisory_never_introduce_single_participant_violation_on_existing_pl
     );
     stdout(
         repo.arc(&mixed_wt)
-            .args(["rewrite", "trailers", "--sync", "--no-sign"]),
+            .args(["history", "rewrite", "trailers", "--sync", "--no-sign"]),
     );
     let first_msg = git_out(&mixed_wt, &["show", "-s", "--format=%B", "HEAD~1"]);
     let second_msg = git_out(&mixed_wt, &["show", "-s", "--format=%B", "HEAD"]);
@@ -1473,7 +1486,7 @@ fn sync_and_advisory_never_introduce_single_participant_violation_on_existing_pl
     );
     stdout(
         repo.arc(&pair_wt)
-            .args(["rewrite", "trailers", "--sync", "--no-sign"]),
+            .args(["history", "rewrite", "trailers", "--sync", "--no-sign"]),
     );
     let pair_msg = git_out(&pair_wt, &["show", "-s", "--format=%B", "HEAD"]);
     assert!(
@@ -1659,7 +1672,7 @@ fn antigravity_sessions_record_project_and_account_normalized_effort_coordinates
 
     let mut cost_cmd = repo.arc(&repo.root);
     cost_cmd
-        .args(["cost", "show", &change, "--json"])
+        .args(["run", "cost", "show", &change, "--json"])
         .env("T3CODE_HOME", &t3_home)
         .env("PATH", &path);
     let cost = json_stdout(&mut cost_cmd);
@@ -1844,6 +1857,7 @@ fn antigravity_cost_show_prices_effort_specific_base_and_mixed_effort_recordings
         fs::write(&prices, table).unwrap();
         let mut cmd = repo.arc(&repo.root);
         cmd.args([
+            "run",
             "cost",
             "show",
             change,
@@ -2105,6 +2119,7 @@ fn cost_show_preserves_timed_requests_for_antigravity_and_pi_and_legacy_uppercas
         fs::write(&prices, table).unwrap();
         let mut cmd = repo.arc(&repo.root);
         cmd.args([
+            "run",
             "cost",
             "show",
             change,
@@ -2502,6 +2517,7 @@ per_million = { uncached_input = 4.0, cache_read = 0.4, cache_write_5m = 5.0, ou
     let whole_view = json_stdout(
         repo.arc(&repo.root)
             .args([
+                "run",
                 "cost",
                 "show",
                 &c_whole,
@@ -2529,6 +2545,7 @@ per_million = { uncached_input = 4.0, cache_read = 0.4, cache_write_5m = 5.0, ou
     let split_view = json_stdout(
         repo.arc(&repo.root)
             .args([
+                "run",
                 "cost",
                 "show",
                 &c_split_one,
@@ -3388,10 +3405,11 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
     let master_before = repo.head(&repo.root);
 
     // Dry-run (text + JSON) previews per-member trailers without mutating anything.
-    let dry_text = stdout(
-        repo.arc(&repo.root)
-            .args(["land", &lower, &upper, "--dry-run"]),
-    );
+    let dry_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["integrate", "--together", &lower, &upper, "--dry-run"]),
+        );
     assert!(
         dry_text.contains("auto-stamping contribution trailers"),
         "{dry_text}"
@@ -3401,11 +3419,14 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
             && dry_text.contains("Implemented-by: codex:worker-b#medium"),
         "{dry_text}"
     );
-    let plan =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["land", &lower, &upper, "--dry-run", "--json"]),
-        );
+    let plan = json_stdout(repo.arc(&repo.root).args([
+        "integrate",
+        "--together",
+        &lower,
+        &upper,
+        "--dry-run",
+        "--json",
+    ]));
     assert_eq!(plan["schema"], "arc-landing-plan/1", "{plan}");
     assert_eq!(plan["shape"], "stack", "{plan}");
     assert!(plan["target_after"].is_null(), "{plan}");
@@ -3430,7 +3451,7 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
 
     // Real `arc land` stamps each layer bottom-to-top with only its own trailers.
     repo.arc(&repo.root)
-        .args(["land", &lower, &upper])
+        .args(["integrate", "--together", &lower, &upper])
         .assert()
         .success();
     let landed_upper = repo.head(&repo.root);
@@ -3519,7 +3540,7 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
         .success();
 
     repo.arc(&repo.root)
-        .args(["land", &l2, &u2, "--no-trailers"])
+        .args(["integrate", "--together", &l2, &u2, "--no-trailers"])
         .assert()
         .success();
     assert_eq!(repo.head(&repo.root), u2_head);
@@ -3577,7 +3598,14 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
     git(&repo.root, &["config", "gpg.format", "openpgp"]);
     git(&repo.root, &["config", "gpg.program", "/bin/false"]);
     repo.arc(&repo.root)
-        .args(["land", &p1, &p2, "--debt", "composed replay"])
+        .args([
+            "integrate",
+            "--together",
+            &p1,
+            &p2,
+            "--debt",
+            "composed replay",
+        ])
         .assert()
         .failure();
     assert_eq!(repo.head(&repo.root), before_composed);
@@ -3589,7 +3617,14 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
     git(&repo.root, &["config", "commit.gpgsign", "false"]);
 
     repo.arc(&repo.root)
-        .args(["land", &p1, &p2, "--debt", "composed replay"])
+        .args([
+            "integrate",
+            "--together",
+            &p1,
+            &p2,
+            "--debt",
+            "composed replay",
+        ])
         .assert()
         .success();
     let landed_p1_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master~1"]);
@@ -3639,7 +3674,10 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
         .env("ARC_HARNESS", "claude")
         .assert()
         .success();
-    repo.arc(&repo.root).args(["land", &l3]).assert().success();
+    repo.arc(&repo.root)
+        .args(["integrate", "--together", &l3])
+        .assert()
+        .success();
     assert_eq!(repo.head(&repo.root), l3_head);
 }
 
@@ -5999,7 +6037,7 @@ fn post_integration_role_correction_preserves_owed_debt_and_model_independence()
     let refs_before = git_out(&repo.root, &["for-each-ref"]);
     let head_obj_before = git_out(&repo.root, &["cat-file", "-p", "master"]);
     let status_before = json_stdout(repo.arc(&repo.root).args(["status", &change, "--json"]));
-    let debt_before = json_stdout(repo.arc(&repo.root).args(["debt-list", "--json"]));
+    let debt_before = json_stdout(repo.arc(&repo.root).args(["list", "--debt", "--json"]));
     let show_before = json_stdout(repo.arc(&repo.root).args(["show", &change, "--json"]));
     assert_eq!(status_before["debt_outstanding"], true, "{status_before}");
     assert_eq!(
@@ -6028,7 +6066,7 @@ fn post_integration_role_correction_preserves_owed_debt_and_model_independence()
         head_obj_before
     );
     let status_after = json_stdout(repo.arc(&repo.root).args(["status", &change, "--json"]));
-    let debt_after = json_stdout(repo.arc(&repo.root).args(["debt-list", "--json"]));
+    let debt_after = json_stdout(repo.arc(&repo.root).args(["list", "--debt", "--json"]));
     let show_after = json_stdout(repo.arc(&repo.root).args(["show", &change, "--json"]));
     assert_eq!(status_after["debt_outstanding"], true, "{status_after}");
     assert_eq!(status_after["debt"], status_before["debt"]);
@@ -6140,6 +6178,8 @@ fn post_integration_role_correction_concurrent_replica_conflict_and_legacy_recor
     repo_a
         .arc(&repo_a.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             &change,
             "--output",
@@ -6150,6 +6190,8 @@ fn post_integration_role_correction_concurrent_replica_conflict_and_legacy_recor
     repo_b
         .arc(&repo_b.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             "--provenance-only",
             initial_bundle.to_str().unwrap(),
@@ -6180,12 +6222,19 @@ fn post_integration_role_correction_concurrent_replica_conflict_and_legacy_recor
     let b_bundle = repo_b.home.join("from-b.json");
     repo_b
         .arc(&repo_b.root)
-        .args(["export", &change, "--output", b_bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change,
+            "--output",
+            b_bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     repo_a
         .arc(&repo_a.root)
-        .args(["import", b_bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", b_bundle.to_str().unwrap()])
         .assert()
         .success();
 
@@ -6265,7 +6314,13 @@ fn post_integration_role_correction_concurrent_replica_conflict_and_legacy_recor
     let repo_c = Repo::new();
     repo_c
         .arc(&repo_c.root)
-        .args(["import", "--provenance-only", bad_path.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "import",
+            "--provenance-only",
+            bad_path.to_str().unwrap(),
+        ])
         .assert()
         .failure()
         .stderr(predicates::str::contains("comes before change"))

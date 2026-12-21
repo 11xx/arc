@@ -196,7 +196,7 @@ fn run(repo: &Repo, by: Option<&str>, change: &str, start: &str, end: &str) -> S
 fn report(repo: &Repo, args: &[&str]) -> Value {
     let report = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json"])
+            .args(["run", "cost", "show", "--json"])
             .args(args),
     );
     assert_eq!(report["schema"], "arc-cost/1", "{report}");
@@ -307,7 +307,7 @@ fn the_footer_holds_unselected_items_shares_beside_the_unattributed_part() {
             .contains(&json!("unselected item")),
         "{footer:#}"
     );
-    let text = stdout(repo.arc(&repo.root).args(["cost", "show", &first]));
+    let text = stdout(repo.arc(&repo.root).args(["run", "cost", "show", &first]));
     assert!(text.contains("unselected item"), "{text}");
 }
 
@@ -385,7 +385,10 @@ fn conservation_with_an_unknown_counter_is_unestablished() {
     );
     run(&repo, None, "held-one", "08:59:00", "10:10:00");
     run(&repo, None, "held-two", "10:20:00", "10:30:00");
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "held-one"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "held-one"]),
+    );
     let path = retained_event(&repo);
     let mut event: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let held = event["facts"]["spans"]["segments"]

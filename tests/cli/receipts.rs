@@ -775,7 +775,7 @@ fn import_with_custody(repo: &Repo, bundle: &Path, custody: &Path) -> std::proce
          roles=['facts','rewrite','review-input']\nactors=[]\n"
     ));
     repo.arc(&repo.root)
-        .arg("import")
+        .args(["replica", "bundle", "import"])
         .arg(bundle)
         .args(["--publisher", "fixture-change", "--received-sha256"])
         .arg(hex_digest(&bytes))
@@ -836,7 +836,7 @@ fn a_cited_receipt_travels_in_custody_and_doctor_names_it_missing() {
     let exported = stdout(
         source
             .arc(&source.root)
-            .args(["export", "carried", "--output"])
+            .args(["replica", "bundle", "export", "carried", "--output"])
             .arg(&bundle)
             .arg("--custody-dir")
             .arg(&sidecar),
@@ -940,7 +940,7 @@ fn a_receipt_reference_without_a_length_reads_and_is_named() {
     let sidecar = repo.home.join("lengthless.custody");
     let exported = stdout(
         repo.arc(&repo.root)
-            .args(["export", "lengthless", "--output"])
+            .args(["replica", "bundle", "export", "lengthless", "--output"])
             .arg(repo.home.join("lengthless.bundle.json"))
             .arg("--custody-dir")
             .arg(&sidecar),

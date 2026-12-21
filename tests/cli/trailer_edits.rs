@@ -118,6 +118,7 @@ impl History {
     fn rewrite(&self, file: &Path) -> AssertCommand {
         let mut command = self.repo.arc(&self.repo.root);
         command.args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -482,6 +483,7 @@ fn edits_files_repeat_and_combine_with_drop_and_append_in_a_stated_order() {
         .repo
         .arc(&history.repo.root)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -607,6 +609,7 @@ fn a_change_branch_keeps_its_pin_and_the_commit_the_review_read() {
 
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -672,6 +675,7 @@ fn a_signed_annotated_tag_in_range_is_recreated_signed() {
 
     arc_signing(&history.repo, &key, &history.repo.root)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -763,6 +767,7 @@ fn the_placeholder_advisory_names_the_edit_form() {
     .unwrap();
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -816,6 +821,7 @@ fn quoted_trailer_fields_drop_or_replace_tabs_without_losing_same_key_attributio
         let before = ref_snapshot(&repo.root);
         repo.arc(&repo.root)
             .args([
+                "history",
                 "rewrite",
                 "trailers",
                 "--from",
@@ -831,6 +837,7 @@ fn quoted_trailer_fields_drop_or_replace_tabs_without_losing_same_key_attributio
         assert_eq!(ref_snapshot(&repo.root), before);
         repo.arc(&repo.root)
             .args([
+                "history",
                 "rewrite",
                 "trailers",
                 "--from",

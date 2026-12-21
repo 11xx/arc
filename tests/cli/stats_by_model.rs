@@ -1186,6 +1186,7 @@ fn stats_reviews_reports_lexical_pairs_rounds_attribution_pushback_and_zero_git_
             "antigravity",
             "--model",
             "gemini-4-neon#xhigh",
+            "rounds",
             "finding",
             &c1,
             "--severity",

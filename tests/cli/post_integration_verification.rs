@@ -246,7 +246,7 @@ fn a_receipt_discharges_no_review_debt() {
     let after = status(repo);
     assert_eq!(after["debt_outstanding"], true);
     assert_eq!(after["debt_standing"], "owed");
-    let owed = stdout(repo.arc(&repo.root).args(["query", "--debt"]));
+    let owed = stdout(repo.arc(&repo.root).args(["list", "--debt"]));
     assert!(owed.contains(&fixture.change_id), "{owed}");
 }
 
@@ -645,11 +645,14 @@ fn tag_selection_reads_a_change_whose_receipt_names_a_rewritten_successor() {
     stdout(&mut receipt(repo, "unit", "pass", &successor));
     name_the_successor_as_older_receipts_do(&fixture, &successor);
 
-    let view =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["cost", "show", "--json", "--tag", "shipped-work"]),
-        );
+    let view = json_stdout(repo.arc(&repo.root).args([
+        "run",
+        "cost",
+        "show",
+        "--json",
+        "--tag",
+        "shipped-work",
+    ]));
     let selected = view["work"]
         .as_array()
         .unwrap()

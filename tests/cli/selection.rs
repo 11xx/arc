@@ -1151,14 +1151,21 @@ fn candidate_timing_and_absence_survive_export_import() {
         let bundle = source.home.join("candidate-timing.json");
         source
             .arc(&source.root)
-            .args(["export", &f.change, "--output", bundle.to_str().unwrap()])
+            .args([
+                "replica",
+                "bundle",
+                "export",
+                &f.change,
+                "--output",
+                bundle.to_str().unwrap(),
+            ])
             .assert()
             .success();
         let receiver = Repo::new();
         deliver_git_objects(source, &receiver);
         receiver
             .arc(&receiver.root)
-            .args(["import", bundle.to_str().unwrap()])
+            .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
             .assert()
             .success();
         let exported: serde_json::Value =

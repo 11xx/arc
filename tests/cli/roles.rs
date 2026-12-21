@@ -32,9 +32,9 @@ fn implementer_role_refuses_lead_owned_commands_without_appending_events() {
             vec!["hold", "role-guard", "--reason", "pause"],
         ),
         (
-            "release-hold",
+            "hold --release",
             "reviewer or lead",
-            vec!["release-hold", "role-guard", "01HOLD"],
+            vec!["hold", "role-guard", "--release", "01HOLD"],
         ),
         ("close", "lead", vec!["close", "role-guard", "--abandoned"]),
         ("integrate", "lead", vec!["integrate", "role-guard"]),
@@ -65,6 +65,7 @@ fn reviewer_role_can_review_and_resolve_but_cannot_close_or_integrate() {
     let repo = Repo::new();
     let (change_id, worktree, _) = change_with_patchset(&repo, "reviewer-role");
     let finding = stdout(repo.arc(&worktree).args([
+        "rounds",
         "finding",
         "reviewer-role",
         "--summary",

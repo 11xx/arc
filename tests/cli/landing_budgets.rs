@@ -60,7 +60,8 @@ fn assert_unmoved(repo: &Repo, before: &str, ids: &[&str]) {
 fn land(repo: &Repo, lower: &str, upper: &str) -> AssertCommand {
     let mut cmd = repo.arc(&repo.root);
     cmd.args([
-        "land",
+        "integrate",
+        "--together",
         lower,
         upper,
         "--debt",
@@ -618,7 +619,7 @@ fn advisory_overrun_landing_crash_recovery_produces_zero_duplicates() {
         .arc(&abandoned_repo.root)
         .env("ARC_TEST_COMMAND_RUN_MS", "12000")
         .env("ARC_TEST_LANDING_CRASH", "authorized")
-        .args(["land", &a_low, &a_up])
+        .args(["integrate", "--together", &a_low, &a_up])
         .output()
         .unwrap();
     assert_eq!(crashed.status.code(), Some(86));
@@ -634,7 +635,7 @@ fn advisory_overrun_landing_crash_recovery_produces_zero_duplicates() {
         .expect("saved landing intent");
     abandoned_repo
         .arc(&abandoned_repo.root)
-        .args(["land", "--recover", &attempt])
+        .args(["integrate", "--recover", &attempt])
         .assert()
         .success();
     assert_unmoved(&abandoned_repo, &before, &[&a_low, &a_up]);
@@ -661,7 +662,7 @@ fn advisory_overrun_landing_crash_recovery_produces_zero_duplicates() {
         .arc(&repo.root)
         .env("ARC_TEST_COMMAND_RUN_MS", "12000")
         .env("ARC_TEST_LANDING_CRASH", "applied")
-        .args(["land", &lower, &upper])
+        .args(["integrate", "--together", &lower, &upper])
         .output()
         .unwrap();
     assert_eq!(
@@ -685,11 +686,11 @@ fn advisory_overrun_landing_crash_recovery_produces_zero_duplicates() {
 
     // Recover twice: second invocation must be a clean no-op with zero duplicates.
     repo.arc(&repo.root)
-        .args(["land", "--recover", &attempt])
+        .args(["integrate", "--recover", &attempt])
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["land", "--recover", &attempt])
+        .args(["integrate", "--recover", &attempt])
         .assert()
         .success();
 

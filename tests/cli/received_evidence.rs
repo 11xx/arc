@@ -253,6 +253,8 @@ fn import_command(replica: &Repo, bundle: &Path) -> AssertCommand {
     replica.declare_gates_locally(&format!("[[replica.publishers]]\nprincipal='fixture-change'\nsource_replica_id='{source}'\n[[replica.publishers.origins]]\nreplica_id='{source}'\nroles=['facts']\nactors=[]\n"));
     let mut command = replica.arc(&replica.root);
     command.args([
+        "replica",
+        "bundle",
         "import",
         bundle.to_str().unwrap(),
         "--publisher",
@@ -646,6 +648,8 @@ fn received_evidence_travels_with_its_receipts_and_the_objects_the_exporter_hold
     let objects = f.repo.home.join("objects.json");
     let sidecar = f.repo.home.join("bundle.custody");
     let exported = stdout(f.repo.arc(&f.repo.root).args([
+        "replica",
+        "bundle",
         "export",
         &f.change,
         "--output",
@@ -810,6 +814,8 @@ fn second_evidence_is_refused(rollover: bool) {
     f.registered("once", &f.report.commit, &f.evidence());
     let bundle = f.repo.home.join("bundle.json");
     stdout(f.repo.arc(&f.repo.root).args([
+        "replica",
+        "bundle",
         "export",
         &f.change,
         "--output",
@@ -969,6 +975,8 @@ fn held_raw_heads_refuse_both_intake_paths_before_publication() {
         let bundle = f.repo.home.join("bundle.json");
         let sidecar = f.repo.home.join("sidecar");
         stdout(f.repo.arc(&f.repo.root).args([
+            "replica",
+            "bundle",
             "export",
             &f.change,
             "--output",
@@ -1045,6 +1053,8 @@ fn a_head_arriving_after_admission_is_a_diagnostic_and_blocks_no_import() {
     let bundle = f.repo.home.join("bundle.json");
     let sidecar = f.repo.home.join("sidecar");
     stdout(f.repo.arc(&f.repo.root).args([
+        "replica",
+        "bundle",
         "export",
         &f.change,
         "--output",
@@ -1055,6 +1065,8 @@ fn a_head_arriving_after_admission_is_a_diagnostic_and_blocks_no_import() {
     let other = begin_without_checkout(&f.repo, "other", &[]);
     let unrelated = f.repo.home.join("other.json");
     stdout(f.repo.arc(&f.repo.root).args([
+        "replica",
+        "bundle",
         "export",
         &other,
         "--output",
@@ -1148,6 +1160,8 @@ fn a_novel_contradicting_claim_is_refused_naming_its_event() {
     let bundle = f.repo.home.join("bundle.json");
     let sidecar = f.repo.home.join("sidecar");
     stdout(f.repo.arc(&f.repo.root).args([
+        "replica",
+        "bundle",
         "export",
         &f.change,
         "--output",
@@ -1195,6 +1209,8 @@ fn placeholder_coordinates_are_refused_at_registration_and_import() {
 
     let bundle = f.repo.home.join("bundle.json");
     stdout(f.repo.arc(&f.repo.root).args([
+        "replica",
+        "bundle",
         "export",
         &f.change,
         "--output",
@@ -1382,6 +1398,8 @@ fn received_originals_survive_rewrite_and_import_garbage_collection() {
     }
     let bundle = f.repo.home.join("retained.json");
     stdout(f.repo.arc(&f.repo.root).args([
+        "replica",
+        "bundle",
         "export",
         &f.change,
         "--output",
@@ -1438,6 +1456,8 @@ fn novel_attachments_require_matching_request_and_declarant() {
     );
     let bundle = f.repo.home.join("intent.json");
     stdout(f.repo.arc(&f.repo.root).args([
+        "replica",
+        "bundle",
         "export",
         &f.change,
         "--output",
@@ -1517,6 +1537,8 @@ fn held_unbound_attachments_remain_readable_and_do_not_block_imports() {
     assert!(shown.contains("request binding: unbound"), "{shown}");
     let bundle = f.repo.home.join("held.json");
     stdout(f.repo.arc(&f.repo.root).args([
+        "replica",
+        "bundle",
         "export",
         &f.change,
         "--output",

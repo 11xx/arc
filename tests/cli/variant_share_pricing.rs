@@ -207,7 +207,7 @@ fn session_row(repo: &Repo, changes: &[&str]) -> Value {
     let prices = prices(repo);
     let view = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json", "--prices", &prices])
+            .args(["run", "cost", "show", "--json", "--prices", &prices])
             .args(changes),
     );
     view["sessions"]

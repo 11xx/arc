@@ -152,7 +152,7 @@ fn view(repo: &Repo, change: &str, table: &str, harness: &str, session: &str) ->
     let prices = prices(repo, table);
     let view = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json", "--prices", &prices, change]),
+            .args(["run", "cost", "show", "--json", "--prices", &prices, change]),
     );
     let row = view["sessions"]
         .as_array()
@@ -296,7 +296,7 @@ fn segments_priced_whole_and_share_by_share_add_up() {
     let evening = run_change(&repo, "evening", "pi", PI, "16:00:00", "23:59:00");
     let prices = prices(&repo, TIME_OF_DAY);
     let view = json_stdout(repo.arc(&repo.root).args([
-        "cost", "show", "--json", "--prices", &prices, &morning, &evening,
+        "run", "cost", "show", "--json", "--prices", &prices, &morning, &evening,
     ]));
     let union = list_price(&view["union"]);
     assert_eq!(union["status"], "complete", "{union:#}");
@@ -326,7 +326,10 @@ fn retained_branch_consumption_without_shares_is_not_priced_by_the_active_model(
     let repo = Repo::new();
     pi_abandoned_on_another_model(&repo);
     let change = executed_change(&repo, "pi", PI);
-    stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", &change]),
+    );
     let events: Vec<PathBuf> = fs::read_dir(repo.root.join(".git/arc/repository/events"))
         .unwrap()
         .map(|entry| entry.unwrap().path())

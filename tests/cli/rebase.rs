@@ -378,6 +378,7 @@ fn a_fallback_rebase_retains_a_verdict_revision_above_the_recorded_head() {
     repo.commit(&wt, "above.txt", "above\n", "feat: above the recorded head");
     let read = repo.head(&wt);
     let event = recorded_event(&stdout(repo.arc(&wt).args([
+        "rounds",
         "external",
         "verdict",
         "held-fallback",
@@ -459,11 +460,14 @@ fn rebased_past_a_checkpoint(source: &Repo) -> (PathBuf, String, String) {
     ])));
     stdout(source.arc(&wt).args(["rebase", "carried"]));
     let bundle = source.home.join("bundle.json");
-    stdout(
-        source
-            .arc(&wt)
-            .args(["export", "carried", "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(source.arc(&wt).args([
+        "replica",
+        "bundle",
+        "export",
+        "carried",
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     (bundle, event, tested)
 }
 
@@ -493,18 +497,21 @@ fn an_import_holds_a_cited_commit_a_rebase_held_at_its_source() {
     let (bundle, event, tested) = rebased_past_a_checkpoint(&source);
     let receiver = Repo::new();
     deliver_without_refs(&source, &receiver);
-    stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["import", bundle.to_str().unwrap(), "--dry-run"]),
-    );
+    stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+        "--dry-run",
+    ]));
     assert!(retained(&receiver).is_empty(), "a dry run created a ref");
 
-    stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["import", bundle.to_str().unwrap()]),
-    );
+    stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+    ]));
     collect_garbage(&receiver.root);
 
     assert!(
@@ -544,11 +551,12 @@ fn an_import_holds_no_commit_its_bundle_did_not_deliver() {
 
     let receiver = Repo::new();
     deliver_without_refs(&source, &receiver);
-    stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["import", bundle.to_str().unwrap()]),
-    );
+    stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+    ]));
     assert!(has_object(&receiver.root, &tested));
     assert!(retained(&receiver).is_empty(), "{:?}", retained(&receiver));
 }
@@ -768,6 +776,7 @@ fn stacked_rebase_replays_multi_commit_child_onto_moved_unintegrated_parent() {
         "approved",
     ]));
     stdout(repo.arc(&child_wt).args([
+        "history",
         "rewrite",
         "trailers",
         "--no-sign",

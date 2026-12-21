@@ -455,8 +455,8 @@ fn catchup_caps_unowned_branches_merged_branches_and_worktrees_by_limit() {
         );
     }
 
-    // `arc inbox` has no `--limit` and continues to list all entries.
-    let inbox_text = stdout(repo.arc(&repo.root).arg("inbox"));
+    // `arc catchup --all` lists all unowned entries without `--limit` capping.
+    let inbox_text = stdout(repo.arc(&repo.root).args(["catchup", "--all"]));
     for header in [
         "unowned branches (4):",
         "merged branches with no owner (4 cleanup candidate(s)):",
@@ -800,7 +800,8 @@ fn unsnapshotted_changes_land_in_opened_not_needs_review() {
         .to_string();
     let worktree = repo.home.join(".worktrees/repo-fresh-open");
 
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    let inbox = &inbox["ledger"];
     assert!(
         inbox["needs-review"].as_array().unwrap().is_empty(),
         "unsnapshotted change must not enter needs-review: {inbox}"
@@ -823,7 +824,8 @@ fn unsnapshotted_changes_land_in_opened_not_needs_review() {
         .args(["claim", &change_id])
         .assert()
         .success();
-    let claimed_inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let claimed_inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    let claimed_inbox = &claimed_inbox["ledger"];
     assert_eq!(claimed_inbox["in-progress"].as_array().unwrap().len(), 1);
     assert!(claimed_inbox["opened"].as_array().unwrap().is_empty());
     assert!(claimed_inbox["needs-review"].as_array().unwrap().is_empty());
@@ -831,7 +833,8 @@ fn unsnapshotted_changes_land_in_opened_not_needs_review() {
     // Once snapshotted, the change leaves `opened` and enters `needs-review`.
     repo.commit(&worktree, "work.txt", "hello\n", "feat: work");
     stdout(repo.arc(&worktree).args(["snapshot", &change_id]));
-    let snap_inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let snap_inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    let snap_inbox = &snap_inbox["ledger"];
     assert!(snap_inbox["opened"].as_array().unwrap().is_empty());
     assert_eq!(snap_inbox["needs-review"].as_array().unwrap().len(), 1);
     assert_eq!(snap_inbox["needs-review"][0]["change_id"], change_id);
@@ -1759,10 +1762,9 @@ fn duplicate_folds_cover_status_line_is_blocked_list_and_message_list() {
     );
     let id_b = opened_change_id(&opened_b);
 
-    // status --line matches prompt and refuses --get
+    // status --line refuses --get
     let line = stdout(repo.arc(&wt_a).args(["status", "--line"]));
-    let prompt = stdout(repo.arc(&wt_a).args(["prompt"]));
-    assert_eq!(line, prompt);
+    assert!(!line.trim().is_empty(), "{line}");
     repo.arc(&wt_a)
         .args(["status", "--line", "--get", "slug"])
         .assert()
@@ -3053,23 +3055,20 @@ fn catchup_journal_archived_matches_journal_catchup_archived() {
             repo.arc(&repo.root)
                 .args(["catchup", "--journal", "--archived", "--json"]),
         );
-    let legacy_json =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "catchup", "--archived", "--json"]),
-        );
-    assert_eq!(canonical_json["schema"], legacy_json["schema"]);
-    assert_eq!(canonical_json["artifacts"], legacy_json["artifacts"]);
+    assert_eq!(canonical_json["schema"], "arc-journal-catchup/9");
+    assert!(
+        canonical_json["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["file"] == file),
+        "{canonical_json}"
+    );
     let canonical_text = stdout(
         repo.arc(&repo.root)
             .args(["catchup", "--journal", "--archived"]),
     );
     assert!(canonical_text.contains(&file), "{canonical_text}");
-    let legacy_text = stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "catchup", "--archived"]),
-    );
-    assert_eq!(canonical_text, legacy_text);
 }
 
 #[test]
@@ -3098,15 +3097,12 @@ fn catchup_assigned_to_filters_ledger_buckets_like_inbox() {
         "codex",
         "--json",
     ]));
-    let inbox_json =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["inbox", "--assigned-to", "codex", "--json"]),
-        );
     assert_eq!(catchup_json["ledger"]["assigned_to"], "codex");
-    assert_eq!(
-        catchup_json["ledger"]["in_progress"],
-        inbox_json["in_progress"]
+    assert!(
+        catchup_json["ledger"]["opened"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["change_id"] == id_codex)),
+        "{catchup_json}"
     );
     let rendered = catchup_json["ledger"].to_string();
     assert!(rendered.contains(&id_codex), "{rendered}");
@@ -3164,8 +3160,6 @@ fn message_list_global_and_filtered_matches_messages() {
             .env_remove("ARC_SESSION")
             .args(["message", "--list", "--json"]),
     );
-    let all_via_messages = json_stdout(repo.arc(&repo.root).args(["messages", "--json"]));
-    assert_eq!(all_via_message, all_via_messages);
     assert_eq!(all_via_message.as_array().unwrap().len(), 2);
 
     let filtered_global = json_stdout(

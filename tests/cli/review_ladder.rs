@@ -36,7 +36,7 @@ fn open(repo: &Repo, slug: &str) -> PathBuf {
 
 fn import(repo: &Repo, cwd: &Path, file: &Path) {
     repo.arc(cwd)
-        .args(["review-ladder", "import"])
+        .args(["rounds", "ladder", "import"])
         .arg(file)
         .assert()
         .success();
@@ -77,7 +77,7 @@ fn import_writes_only_the_current_change() {
     assert!(!repo.root.join(".arc/review-ladder.toml").exists());
     assert!(!nested.join(".arc").exists());
     repo.arc(&repo.root)
-        .args(["--change", "registry", "review-ladder", "import"])
+        .args(["--change", "registry", "rounds", "ladder", "import"])
         .arg(&file)
         .assert()
         .failure()
@@ -92,7 +92,7 @@ fn a_candidate_cannot_show_its_own_ladder_as_accepted() {
     let worktree = open(&repo, "candidate");
     import(&repo, &worktree, &input(&repo, "candidate"));
     repo.arc(&worktree)
-        .args(["review-ladder", "show", "--json"])
+        .args(["rounds", "ladder", "show", "--json"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("no accepted review ladder"));
@@ -111,7 +111,7 @@ fn show_reads_the_current_target_even_for_a_closed_change() {
         if selected {
             command.args(["--change", "candidate"]);
         }
-        json_stdout(command.args(["review-ladder", "show", "--json"]))
+        json_stdout(command.args(["rounds", "ladder", "show", "--json"]))
     };
     for cwd in [&worktree, &repo.root] {
         assert_eq!(read(cwd, true)["version"][0]["id"], "first");
@@ -153,7 +153,7 @@ fn import_refuses_a_linked_arc_directory() {
     fs::create_dir_all(&other).unwrap();
     symlink(&other, worktree.join(".arc")).unwrap();
     repo.arc(&worktree)
-        .args(["review-ladder", "import"])
+        .args(["rounds", "ladder", "import"])
         .arg(input(&repo, "linked"))
         .assert()
         .failure()
@@ -175,7 +175,7 @@ fn invalid_import_keeps_the_previous_file() {
     invalid["correction"] = json!([{"id": "correction-one"}]);
     fs::write(&file, invalid.to_string()).unwrap();
     repo.arc(&worktree)
-        .args(["review-ladder", "import"])
+        .args(["rounds", "ladder", "import"])
         .arg(&file)
         .assert()
         .failure()
@@ -224,13 +224,10 @@ fn show_uses_the_recorded_integration_destination() {
         ])
         .assert()
         .success();
-    let value = json_stdout(repo.arc(&worktree).args([
-        "--change",
-        "subject",
-        "review-ladder",
-        "show",
-        "--json",
-    ]));
+    let value = json_stdout(
+        repo.arc(&worktree)
+            .args(["--change", "subject", "rounds", "ladder", "show", "--json"]),
+    );
     assert_eq!(value["version"][0]["id"], "alternate");
 }
 
@@ -246,7 +243,7 @@ fn import_refuses_an_explicit_closed_change_even_on_its_branch() {
         .assert()
         .success();
     repo.arc(&worktree)
-        .args(["--change", "closed", "review-ladder", "import"])
+        .args(["--change", "closed", "rounds", "ladder", "import"])
         .arg(input(&repo, "closed"))
         .assert()
         .failure()
@@ -458,7 +455,14 @@ fn replayed_author_context_uses_only_the_members_landed_range() {
     reviewed_trailed_subject(&repo, "alpha", "alpha#high");
     let beta = reviewed_trailed_subject(&repo, "beta", "beta#high");
     repo.arc(&repo.root)
-        .args(["land", "alpha", "beta", "--debt", "fixture context unread"])
+        .args([
+            "integrate",
+            "--together",
+            "alpha",
+            "beta",
+            "--debt",
+            "fixture context unread",
+        ])
         .assert()
         .success();
     let value = json_stdout(repo.arc(&beta).args(["show", "beta", "--json"]));

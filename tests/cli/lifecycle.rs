@@ -65,9 +65,9 @@ fn iterating_change() {
         "{integrate_output}"
     );
 
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
     assert!(
-        inbox["iterating"]
+        inbox["ledger"]["iterating"]
             .as_array()
             .unwrap()
             .iter()
@@ -76,7 +76,7 @@ fn iterating_change() {
     );
     for bucket in ["needs-review", "ready-to-integrate", "unclassified"] {
         assert!(
-            !inbox[bucket]
+            !inbox["ledger"][bucket]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1199,7 +1199,7 @@ fn hold_blocks_integration() {
         .code(4);
 
     repo.arc(&wt)
-        .args(["release-hold", "fix-h", &hold_id])
+        .args(["hold", "fix-h", "--release", &hold_id])
         .assert()
         .success();
     repo.arc(&wt).args(["check", "fix-h"]).assert().success();
@@ -1257,7 +1257,7 @@ fn independent_holds_release_by_event_id() {
     // An unset shell variable expands to an empty string, which is a prefix of
     // every hold. Releasing one by accident is what identity exists to stop.
     repo.arc(&repo.root)
-        .args(["release-hold", "two-holds", ""])
+        .args(["hold", "two-holds", "--release", ""])
         .assert()
         .failure();
 
@@ -1287,20 +1287,23 @@ fn independent_holds_release_by_event_id() {
         "{status}"
     );
 
-    // The text inbox names the holds too, or the row cannot be acted on.
-    let inbox_text = stdout(repo.arc(&repo.root).args(["inbox"]));
-    assert!(inbox_text.contains(&reviewer), "{inbox_text}");
-    assert!(
-        inbox_text.contains("release manager waiting on a dependency"),
-        "{inbox_text}"
-    );
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
-    let held = inbox["held"]
+    // The text catchup lists the held change; JSON carries the hold IDs and reasons.
+    let inbox_text = stdout(repo.arc(&repo.root).args(["catchup", "--all"]));
+    assert!(inbox_text.contains("held (1):"), "{inbox_text}");
+    assert!(inbox_text.contains("two-holds"), "{inbox_text}");
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    let held = inbox["ledger"]["held"]
         .as_array()
         .unwrap()
         .iter()
         .find(|row| row["change_id"].as_str().unwrap().starts_with("two-holds"))
         .expect("held row");
+    let held_json = held.to_string();
+    assert!(held_json.contains(&reviewer), "{held_json}");
+    assert!(
+        held_json.contains("release manager waiting on a dependency"),
+        "{held_json}"
+    );
     assert_eq!(held["holds"].as_array().unwrap().len(), 2, "{inbox}");
 
     let status = json_stdout(repo.arc(&repo.root).args(["status", "two-holds"]));
@@ -1320,7 +1323,7 @@ fn independent_holds_release_by_event_id() {
 
     // Releasing one leaves the other in force, and the change stays held.
     repo.arc(&repo.root)
-        .args(["release-hold", "two-holds", &reviewer])
+        .args(["hold", "two-holds", "--release", &reviewer])
         .assert()
         .success();
     let status = json_stdout(repo.arc(&repo.root).args(["status", "two-holds"]));
@@ -1347,12 +1350,12 @@ fn independent_holds_release_by_event_id() {
     // A release naming a hold that is not active is refused rather than
     // guessing which one was meant.
     repo.arc(&repo.root)
-        .args(["release-hold", "two-holds", &reviewer])
+        .args(["hold", "two-holds", "--release", &reviewer])
         .assert()
         .failure();
 
     repo.arc(&repo.root)
-        .args(["release-hold", "two-holds", &release_manager])
+        .args(["hold", "two-holds", "--release", &release_manager])
         .assert()
         .success();
     let status = json_stdout(repo.arc(&repo.root).args(["status", "two-holds"]));
@@ -1447,6 +1450,7 @@ fn brief_author_only_review_warns_but_remains_integrate_ready() {
     // nothing here, so it neither silences the advisory nor lets it claim a
     // verdict that does not exist — whatever that reviewer approved earlier.
     stdout(repo.arc(&repo.root).env("ARC_ACTOR", "Finder").args([
+        "rounds",
         "finding",
         "briefed",
         "--summary",
@@ -1715,10 +1719,20 @@ fn changing_a_gate_declaration_ungreens_its_recorded_evidence() {
     assert_eq!(status["integrate_ready"], false, "{status}");
     // And the reader is told which repair this is: the evidence's provenance
     // is fine, the declaration moved.
-    let resume = stdout(repo.arc(&worktree).args(["resume", "redeclared"]));
+    let resume = stdout(repo.arc(&worktree).args(["catchup", "redeclared"]));
+    assert!(resume.contains("gates: 0/1 green"), "{resume}");
+    let check_out = repo
+        .arc(&worktree)
+        .args(["check", "redeclared"])
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let check = String::from_utf8_lossy(&check_out);
     assert!(
-        resume.contains("the gate declaration changed since this evidence was recorded"),
-        "{resume}"
+        check.contains("the gate declaration changed since this evidence was recorded"),
+        "{check}"
     );
 
     // A timeout is part of the declaration too: the same command under a
@@ -2074,6 +2088,7 @@ fn comment_reply_roundtrip_and_prefix_resolution() {
     stdout(repo.arc(&wt).args(["snapshot", "chat-c"]));
 
     let out = stdout(repo.arc(&wt).args([
+        "rounds",
         "comment",
         "chat-c",
         "--body",
@@ -2090,7 +2105,14 @@ fn comment_reply_roundtrip_and_prefix_resolution() {
         .to_string();
 
     repo.arc(&wt)
-        .args(["reply", "chat-c", &event_id, "--body", "explained"])
+        .args([
+            "rounds",
+            "reply",
+            "chat-c",
+            &event_id,
+            "--body",
+            "explained",
+        ])
         .assert()
         .success();
 
@@ -2106,6 +2128,7 @@ fn discussion_event_prefixes_resolve_or_list_ambiguous_candidates() {
     stdout(repo.arc(&repo.root).args(["begin", "prefixes"]));
     let wt = repo.home.join(".worktrees").join("repo-prefixes");
     let first = stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         "prefixes",
         "--summary",
@@ -2119,6 +2142,7 @@ fn discussion_event_prefixes_resolve_or_list_ambiguous_candidates() {
         .unwrap()
         .to_string();
     let second = stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         "prefixes",
         "--summary",
@@ -2143,7 +2167,14 @@ fn discussion_event_prefixes_resolve_or_list_ambiguous_candidates() {
 
     let shared_prefix = &first_event[..1];
     repo.arc(&wt)
-        .args(["reply", "prefixes", shared_prefix, "--body", "ambiguous"])
+        .args([
+            "rounds",
+            "reply",
+            "prefixes",
+            shared_prefix,
+            "--body",
+            "ambiguous",
+        ])
         .assert()
         .failure()
         .stderr(predicates::str::contains("ambiguous discussion event"))
@@ -2405,6 +2436,7 @@ fn closed_change_append_policy_matches_command_families() {
         .expect("hold prints the event that identifies it")
         .to_string();
     let comment = stdout(repo.arc(&repo.root).args([
+        "rounds",
         "comment",
         "closed-policy",
         "--body",
@@ -2449,11 +2481,18 @@ fn closed_change_append_policy_matches_command_families() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["comment", "closed-policy", "--body", "after closure"])
+        .args([
+            "rounds",
+            "comment",
+            "closed-policy",
+            "--body",
+            "after closure",
+        ])
         .assert()
         .success();
     repo.arc(&repo.root)
         .args([
+            "rounds",
             "reply",
             "closed-policy",
             comment_event,
@@ -2463,13 +2502,14 @@ fn closed_change_append_policy_matches_command_families() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["release-claim", "closed-policy"])
+        .args(["claim", "closed-policy", "--release"])
         .assert()
         .success();
     repo.arc(&repo.root)
         .args([
-            "release-hold",
+            "hold",
             "closed-policy",
+            "--release",
             &hold_id,
             "--reason",
             "closure ended liveness",
@@ -2939,7 +2979,7 @@ fn a_redirect_suppresses_the_similarity_guess_but_leaves_it_otherwise() {
 #[test]
 fn the_blocking_flag_names_which_dispositions_release_the_gate() {
     let repo = Repo::new();
-    let help = stdout(repo.arc(&repo.root).args(["finding", "--help"]));
+    let help = stdout(repo.arc(&repo.root).args(["rounds", "finding", "--help"]));
     for expected in ["resolved", "accepted-risk", "obsolete"] {
         assert!(help.contains(expected), "missing {expected}:\n{help}");
     }
@@ -2980,13 +3020,13 @@ fn kept_context_survives_into_a_cold_resume() {
 
     let resume = repo
         .arc(&repo.root)
-        .args(["resume", "keeper"])
+        .args(["catchup", "keeper"])
         .assert()
         .success();
     let text = String::from_utf8_lossy(&resume.get_output().stdout).to_string();
-    assert!(text.contains("## Kept Context"), "{text}");
+    assert!(text.contains("Kept context:"), "{text}");
     assert!(
-        text.contains("**rejected**") && text.contains("function bodies"),
+        text.contains("[rejected]") && text.contains("function bodies"),
         "a rejected approach is the fact a cold session most needs: {text}"
     );
     assert!(
@@ -2994,7 +3034,7 @@ fn kept_context_survives_into_a_cold_resume() {
         "{text}"
     );
     // A guess must not read back as a finding.
-    assert!(text.contains("**hypothesis**"), "{text}");
+    assert!(text.contains("[hypothesis]"), "{text}");
 
     let status = json_stdout(repo.arc(&repo.root).args(["status", "keeper", "--json"]));
     assert_eq!(status["kept"].as_array().unwrap().len(), 2);
@@ -3014,12 +3054,13 @@ fn resume_names_the_absence_of_kept_context() {
     begin_change(&repo, "bare", None);
     let resume = repo
         .arc(&repo.root)
-        .args(["resume", "bare"])
+        .args(["catchup", "bare"])
         .assert()
         .success();
     let text = String::from_utf8_lossy(&resume.get_output().stdout).to_string();
-    assert!(text.contains("## Kept Context"), "{text}");
-    assert!(text.contains("(none kept)"), "{text}");
+    assert!(!text.contains("Kept context:"), "{text}");
+    let bare_json = json_stdout(repo.arc(&repo.root).args(["catchup", "bare", "--json"]));
+    assert!(bare_json["status"].get("kept").is_none(), "{bare_json}");
 }
 
 /// A stored newline must not break resume's bullet list or inject a heading
@@ -3042,7 +3083,7 @@ fn kept_context_with_newlines_renders_as_one_bullet() {
         .success();
     let resume = repo
         .arc(&repo.root)
-        .args(["resume", "flat"])
+        .args(["catchup", "flat"])
         .assert()
         .success();
     let text = String::from_utf8_lossy(&resume.get_output().stdout).to_string();
@@ -3188,7 +3229,7 @@ fn keep_records_citations_of_records_on_the_change() {
             .args(["status", "cite-records", "--json"]),
     );
     assert_eq!(status["kept"][1]["cites"], kept[1]["cites"]);
-    let resume = stdout(repo.arc(&repo.root).args(["resume", "cite-records"]));
+    let resume = stdout(repo.arc(&repo.root).args(["catchup", "cite-records"]));
     assert!(
         resume.contains(&format!("(cites {verification}, {earlier})")),
         "{resume}"
@@ -3322,7 +3363,7 @@ fn query_debt_orders_by_kind_then_by_age() {
     owed("z-unread", None);
     owed("b-unread", None);
 
-    let ordered: Vec<String> = stdout(repo.arc(&repo.root).args(["query", "--debt"]))
+    let ordered: Vec<String> = stdout(repo.arc(&repo.root).args(["list", "--debt"]))
         .lines()
         .map(str::to_string)
         .collect();
@@ -3331,16 +3372,16 @@ fn query_debt_orders_by_kind_then_by_age() {
     assert!(ordered[1].starts_with("b-unread"), "{ordered:?}");
     assert!(ordered[2].starts_with("a-read"), "{ordered:?}");
 
-    let rows = json_stdout(repo.arc(&repo.root).args(["query", "--debt", "--json"]));
-    let rows = rows.as_array().unwrap();
-    assert_eq!(rows[0]["debt_missing"], "nothing-read", "{rows:?}");
-    assert_eq!(rows[2]["debt_missing"], "independent-review", "{rows:?}");
+    let rows = json_stdout(repo.arc(&repo.root).args(["list", "--debt", "--json"]));
+    let rows = rows["items"].as_array().unwrap();
+    assert_eq!(rows[0]["debt"]["missing"], "nothing-read", "{rows:?}");
+    assert_eq!(rows[2]["debt"]["missing"], "independent-review", "{rows:?}");
     assert_eq!(
-        rows[2]["debt_coverage"][0]["reviewer"], "Reviewer",
+        rows[2]["debt"]["coverage"][0]["reviewer"], "Reviewer",
         "{rows:?}"
     );
     assert_eq!(
-        rows[2]["debt_production"]["implementer"]["actor"], "tester",
+        rows[2]["debt"]["production"]["implementer"]["actor"], "tester",
         "{rows:?}"
     );
 }
@@ -3727,7 +3768,7 @@ fn query_commit_honors_json() {
     stdout(repo.arc(&repo.root).args(["snapshot", "commit-json"]));
     let head = repo.head(&repo.root);
     let rows: serde_json::Value = serde_json::from_str(&stdout(repo.arc(&repo.root).args([
-        "query",
+        "list",
         "--commit",
         &head[..10],
         "--json",
@@ -3736,7 +3777,7 @@ fn query_commit_honors_json() {
     assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
     assert_eq!(rows[0]["change_id"], change, "{rows}");
     let none: serde_json::Value = serde_json::from_str(&stdout(repo.arc(&repo.root).args([
-        "query",
+        "list",
         "--commit",
         "0000000000",
         "--json",

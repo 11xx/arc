@@ -145,6 +145,7 @@ fn appending_a_reviewer_keeps_the_approval_and_integration_authority() {
 
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--no-sign",
@@ -192,6 +193,7 @@ fn appending_assisted_by_leaves_the_approval_stale() {
     let (worktree, approved) = approved_change(&repo, "alpha");
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--no-sign",
@@ -438,6 +440,7 @@ fn role_entries_appended_across_a_range_keep_the_approval() {
         .success();
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--no-sign",
@@ -486,6 +489,7 @@ fn a_debt_waiver_follows_a_role_addition_and_keeps_its_record() {
     assert!(before.is_object(), "the debt is in force: {before}");
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -569,7 +573,14 @@ fn importing_role_addition_ancestry_together_matches_sequential_imports() {
     }
     let bundle_path = repo.home.join("alpha.json");
     repo.arc(&repo.root)
-        .args(["export", "alpha", "--output", bundle_path.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "alpha",
+            "--output",
+            bundle_path.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let bundle: serde_json::Value =
@@ -606,7 +617,7 @@ fn importing_role_addition_ancestry_together_matches_sequential_imports() {
     parent["repository_events"] = serde_json::json!([events.last().unwrap()]);
     fs::write(&bundle_path, serde_json::to_vec(&parent).unwrap()).unwrap();
     repo.arc(&repo.root)
-        .args(["import", bundle_path.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle_path.to_str().unwrap()])
         .assert()
         .success();
     enroll(&repo, &bundle, &["facts", "rewrite"], &[], false);

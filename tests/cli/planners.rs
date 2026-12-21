@@ -253,10 +253,9 @@ fn portable_planners_survive_transitions_and_text_suggests_credit() {
         .args(["journal", "transition", file, "--to", "later"])
         .assert()
         .success();
-    let later = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "latest", "portable", "--kind", "later", "--json"]),
-    );
+    let later = json_stdout(repo.arc(&repo.root).args([
+        "journal", "show", "--latest", "portable", "--kind", "later", "--json",
+    ]));
     repo.arc(&repo.root)
         .args([
             "journal",

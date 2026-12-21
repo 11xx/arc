@@ -172,13 +172,18 @@ fn relocation_moves_bodies_out_of_every_store_and_leaves_a_tombstone() {
         "{}",
         text(&shown)
     );
-    let archived =
-        stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "inventory", "--archived", "--json"]),
-        );
+    let archived = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--archived",
+        "--json",
+    ]));
     assert!(!archived.contains(&note), "{archived}");
-    let filed = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let filed = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     let fates: Vec<&str> = filed["sessions"][0]["items"]
         .as_array()
         .unwrap()
@@ -236,7 +241,7 @@ fn relocation_refuses_live_state_until_acknowledged() {
         ],
     );
     assert!(moved.status.success(), "{}", text(&moved));
-    let catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let catchup = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     assert!(catchup.contains("artifact claims:\n  (none)"), "{catchup}");
 
     let discussion = write_artifact(&repo, "undecided", "discussion", "# Undecided\n");
@@ -360,7 +365,7 @@ fn links_to_a_relocated_artifact_render_as_relocated() {
         &[&source, "--to", outside.to_str().unwrap(), "--reason", "r"],
     );
     assert!(moved.status.success(), "{}", text(&moved));
-    let filed = stdout(repo.arc(&repo.root).args(["journal", "filed"]));
+    let filed = stdout(repo.arc(&repo.root).args(["journal", "list", "--filed"]));
     assert!(
         filed.contains(&format!("supersedes: {source} (relocated)")),
         "{filed}"

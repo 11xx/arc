@@ -239,7 +239,10 @@ fn a_findings_only_approval_cannot_integrate_without_debt() {
 #[test]
 fn a_landing_keeps_the_same_ineligible_read_as_integrate_debt() {
     let mut debts = Vec::new();
-    for command in ["integrate", "land"] {
+    for (args, command) in [
+        (vec!["integrate"], "integrate"),
+        (vec!["integrate", "--together"], "integrate --together"),
+    ] {
         let repo = assessed_repo();
         repo.redeclare_gates("[gates.smoke]\ncommand = \"true\"\n");
         snapshotted(&repo, "findings");
@@ -249,12 +252,8 @@ fn a_landing_keeps_the_same_ineligible_read_as_integrate_debt() {
             .assert()
             .success();
         repo.arc(&repo.root)
-            .args([
-                command,
-                "findings",
-                "--debt",
-                "findings read needs clearance",
-            ])
+            .args(args)
+            .args(["findings", "--debt", "findings read needs clearance"])
             .assert()
             .success();
         let debt = debt_of(&repo, "findings");
@@ -280,6 +279,7 @@ fn an_external_approval_cannot_integrate_without_debt() {
     snapshotted(&repo, "external");
     let head = change_head(&repo, "external");
     let read = event_line(&stdout(repo.arc(&repo.root).args([
+        "rounds",
         "external",
         "verdict",
         "external",

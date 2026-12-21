@@ -275,6 +275,8 @@ fn events_cursor_waits_for_a_reservation_published_after_a_later_event() {
         ));
     let prefix = repo.home.join("reserved-prefix.json");
     stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
         "export",
         "reserved-cursor",
         "--output",
@@ -332,6 +334,8 @@ fn events_cursor_waits_for_a_reservation_published_after_a_later_event() {
     reader.join().unwrap();
     let delta = repo.home.join("reserved-delta.json");
     stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
         "export",
         "reserved-cursor",
         "--since",
@@ -374,7 +378,7 @@ fn events_cursor_includes_a_fresh_process_append_on_another_change() {
     let _ = fs::remove_file(ledger.join("event-id"));
     stdout(
         repo.arc(&repo.root)
-            .args(["comment", "cursor-b", "--body", "after cursor"]),
+            .args(["rounds", "comment", "cursor-b", "--body", "after cursor"]),
     );
     let suffix = stdout(repo.arc(&repo.root).args([
         "events",
@@ -403,7 +407,7 @@ fn events_replays_parseable_ndjson_and_filters_change_and_type() {
     stdout(repo.arc(&repo.root).args(["begin", "events-b"]));
     stdout(
         repo.arc(&repo.root)
-            .args(["comment", "events-a", "--body", "watch this"]),
+            .args(["rounds", "comment", "events-a", "--body", "watch this"]),
     );
 
     let output = stdout(repo.arc(&repo.root).args([
@@ -440,7 +444,7 @@ fn events_since_replays_only_the_suffix() {
     stdout(repo.arc(&repo.root).args(["begin", "events-since"]));
     stdout(
         repo.arc(&repo.root)
-            .args(["comment", "events-since", "--body", "first"]),
+            .args(["rounds", "comment", "events-since", "--body", "first"]),
     );
     let replay = stdout(
         repo.arc(&repo.root)
@@ -517,10 +521,13 @@ fn events_follow_discovers_an_import_below_its_initial_cursor() {
             }
         }
     });
-    stdout(
-        repo.arc(&repo.root)
-            .args(["comment", "import-cursor", "--body", "replay fence"]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "rounds",
+        "comment",
+        "import-cursor",
+        "--body",
+        "replay fence",
+    ]));
     let line = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&line).unwrap()["event_type"],
@@ -796,7 +803,7 @@ fn watch_normalises_tags_like_every_other_tag_reader() {
             .args(["begin", "padded", "--tag", "series"]),
     );
     repo.arc(&repo.root)
-        .args(["query", "--tag", " series"])
+        .args(["list", "--tag", " series"])
         .assert()
         .success()
         .stdout(predicates::str::contains("padded"));
@@ -1911,7 +1918,7 @@ fn query_filters_on_typed_flags_not_the_exported_identity() {
     let theirs = debt_opened_from(&repo, "opened-elsewhere", "codex");
 
     // The fixture exports ARC_HARNESS=test, matching exactly one of the two.
-    let listed = json_stdout(repo.arc(&repo.root).args(["query", "--json"]));
+    let listed = json_stdout(repo.arc(&repo.root).args(["list", "--json"]));
     let ids = |value: &serde_json::Value| {
         value
             .as_array()
@@ -1923,25 +1930,24 @@ fn query_filters_on_typed_flags_not_the_exported_identity() {
     assert_eq!(ids(&listed).len(), 2, "{listed}");
     assert!(ids(&listed).contains(&theirs), "{listed}");
 
-    let filtered =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["query", "--harness", "codex", "--json"]),
-        );
+    let filtered = json_stdout(
+        repo.arc(&repo.root)
+            .args(["list", "--harness", "codex", "--json"]),
+    );
     assert_eq!(ids(&filtered), vec![theirs.clone()], "{filtered}");
 
     // A typed flag outranks the exported identity in both directions.
     let filtered = json_stdout(repo.arc(&repo.root).env("ARC_HARNESS", "codex").args([
-        "query",
+        "list",
         "--harness",
         "test",
         "--json",
     ]));
     assert_eq!(ids(&filtered), vec![mine.clone()], "{filtered}");
 
-    let debts = json_stdout(repo.arc(&repo.root).args(["query", "--debt", "--json"]));
-    assert_eq!(ids(&debts).len(), 2, "{debts}");
-    assert!(ids(&debts).contains(&theirs), "{debts}");
+    let debts = json_stdout(repo.arc(&repo.root).args(["list", "--debt", "--json"]));
+    assert_eq!(ids(&debts["items"]).len(), 2, "{debts}");
+    assert!(ids(&debts["items"]).contains(&theirs), "{debts}");
 
     // The identity still reaches the ledger: it is recorded, not consulted.
     let opened_harnesses = json_stdout(repo.arc(&repo.root).args(["show", &theirs, "--json"]));
@@ -1978,8 +1984,7 @@ fn aggregate_views_keep_healthy_changes_when_one_reduction_fails() {
         event["evidence_event_id"] = "absent-evidence".into();
     });
     for args in [
-        vec!["query"],
-        vec!["query", "--json"],
+        vec!["list"],
         vec!["list", "--json"],
         vec!["stats", "--json"],
         vec!["catchup", "--json"],
@@ -2005,7 +2010,7 @@ fn aggregate_views_keep_healthy_changes_when_one_reduction_fails() {
                 "unknown or later evidence absent-evidence",
             ));
     }
-    let query = json_stdout(repo.arc(&repo.root).args(["query", "--json"]));
+    let query = json_stdout(repo.arc(&repo.root).args(["list", "--json"]));
     assert_eq!(query.as_array().unwrap().len(), 1);
     assert_eq!(query[0]["change_id"], good);
     let output = repo
@@ -2027,7 +2032,7 @@ fn aggregate_views_keep_healthy_changes_when_one_reduction_fails() {
         vec!["show", &bad, "--json"],
         vec!["status", &bad],
         vec!["check", &bad],
-        vec!["messages", "--change", &bad, "--json"],
+        vec!["message", &bad, "--list", "--json"],
         vec!["stats", "--change", &bad, "--by-model", "--json"],
     ] {
         repo.arc(&repo.root)
@@ -2093,7 +2098,7 @@ fn aggregate_views_report_a_malformed_event_and_keep_other_rows() {
         .path();
     fs::write(event, b"invalid json\n").unwrap();
     repo.arc(&repo.root)
-        .args(["query", "--json"])
+        .args(["list", "--json"])
         .assert()
         .success()
         .stdout(predicates::str::contains(&good))
@@ -2145,6 +2150,8 @@ fn assert_a_frozen_ledger_reads(keep_lock: bool) {
     let before = stdout(repo.arc(&repo.root).args(["events"]));
     let exported = repo.home.join("frozen-before.json");
     stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
         "export",
         "frozen-ledger",
         "--output",
@@ -2162,6 +2169,8 @@ fn assert_a_frozen_ledger_reads(keep_lock: bool) {
     let export = repo
         .arc(&repo.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "frozen-ledger",
             "--output",

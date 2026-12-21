@@ -252,7 +252,7 @@ fn bind(
 fn report(repo: &Repo, targets: &[&str]) -> Value {
     let report = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json"])
+            .args(["run", "cost", "show", "--json"])
             .args(targets),
     );
     assert_eq!(report["schema"], "arc-cost/1", "{report}");
@@ -354,7 +354,10 @@ fn two_bound_native_children_have_separate_figures_and_conserve_the_family() {
         alone["unassigned"]["children"], 2,
         "a child bound to unselected work is assigned, not unassigned: {alone:#}"
     );
-    let text = stdout(repo.arc(&repo.root).args(["cost", "show", &scouting]));
+    let text = stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "show", &scouting]),
+    );
     assert!(text.contains("1 bound to unselected work"), "{text}");
 
     let both = report(&repo, &[&scouting, &reviewing]);
@@ -417,7 +420,7 @@ fn two_bound_native_children_have_separate_figures_and_conserve_the_family() {
 
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", &scouting, &reviewing]),
+            .args(["run", "cost", "show", &scouting, &reviewing]),
     );
     let short = &PARENT[..8];
     assert!(
@@ -716,7 +719,7 @@ fn a_reviewer_binding_answers_reviewed_by_and_not_implemented_by() {
 
     let view = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json", "--commit", &sha]),
+            .args(["run", "cost", "show", "--json", "--commit", &sha]),
     );
     let role = |trailer: &str| {
         view["roles"]

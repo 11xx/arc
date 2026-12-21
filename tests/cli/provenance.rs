@@ -110,12 +110,24 @@ fn ledger_events_record_optional_model_identity_and_render_it_in_log() {
     let change_id = opened_change_id(&output);
 
     repo.arc(&repo.root)
-        .args(["comment", &change_id, "--body", "no model declared"])
+        .args([
+            "rounds",
+            "comment",
+            &change_id,
+            "--body",
+            "no model declared",
+        ])
         .assert()
         .success();
     repo.arc(&repo.root)
         .env("ARC_MODEL", "gpt-5.6-sol#medium")
-        .args(["comment", &change_id, "--body", "model from environment"])
+        .args([
+            "rounds",
+            "comment",
+            &change_id,
+            "--body",
+            "model from environment",
+        ])
         .assert()
         .success();
 
@@ -252,7 +264,7 @@ fn claims_match_ownership_by_invoker_not_subject() {
         .env("ARC_ACTOR", "Lead")
         .env("ARC_HARNESS", "claude")
         .env("ARC_SESSION", "lead-session")
-        .args(["release-claim", "feat-x"])
+        .args(["claim", "feat-x", "--release"])
         .assert()
         .success();
 }
@@ -1175,7 +1187,13 @@ fn squash_over_a_foreign_claim_refuses_before_the_branch_moves() {
 
     repo.arc(&worktree)
         .env("ARC_ACTOR", "claude-lead")
-        .args(["squash", "claimed-squash", "-m", "feat: claimed work"])
+        .args([
+            "snapshot",
+            "claimed-squash",
+            "--squash",
+            "-m",
+            "feat: claimed work",
+        ])
         .assert()
         .failure()
         .stderr(predicates::str::contains(&claim_id))
@@ -1186,8 +1204,9 @@ fn squash_over_a_foreign_claim_refuses_before_the_branch_moves() {
     repo.arc(&worktree)
         .env("ARC_ACTOR", "claude-lead")
         .args([
-            "squash",
+            "snapshot",
             "claimed-squash",
+            "--squash",
             "-m",
             "feat: claimed work",
             "--contributors",
@@ -1279,7 +1298,13 @@ fn a_claim_attempted_while_squash_commits_cannot_strand_the_rewritten_branch() {
 
     let out = repo
         .arc(&worktree)
-        .args(["squash", "raced-squash", "-m", "feat: one and two"])
+        .args([
+            "snapshot",
+            "raced-squash",
+            "--squash",
+            "-m",
+            "feat: one and two",
+        ])
         .output()
         .unwrap();
     assert_branch_recorded_or_untouched(&repo, &worktree, "raced-squash", &head, &out, &outcome);
@@ -1638,7 +1663,13 @@ fn a_findings_only_reviewer_with_an_assumed_identity_is_unplaceable() {
         .env_remove("ARC_ACTOR")
         .env_remove("ARC_HARNESS")
         .env_remove("ARC_SESSION")
-        .args(["finding", "assumed-finder", "--summary", "a defect"])
+        .args([
+            "rounds",
+            "finding",
+            "assumed-finder",
+            "--summary",
+            "a defect",
+        ])
         .assert()
         .success();
 
@@ -1670,7 +1701,13 @@ fn a_findings_only_reviewer_that_declared_itself_is_placeable() {
         .success();
     repo.arc(&wt)
         .env("ARC_ACTOR", "reviewer")
-        .args(["finding", "declared-finder", "--summary", "a defect"])
+        .args([
+            "rounds",
+            "finding",
+            "declared-finder",
+            "--summary",
+            "a defect",
+        ])
         .assert()
         .success();
 
@@ -2126,6 +2163,7 @@ fn snapshot_subject_history_survives_rewrite_and_exchange() {
         .success();
     repo.arc(&wt)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -2147,10 +2185,14 @@ fn snapshot_subject_history_survives_rewrite_and_exchange() {
         assert_eq!(patchset["head"], successor);
     }
     let bundle = repo.home.join("subjects.json");
-    stdout(
-        repo.arc(&wt)
-            .args(["export", &change, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&wt).args([
+        "replica",
+        "bundle",
+        "export",
+        &change,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let receiver = Repo::new();
     deliver_git_objects(&repo, &receiver);
     let bytes = fs::read(&bundle).unwrap();
@@ -2162,6 +2204,8 @@ fn snapshot_subject_history_survives_rewrite_and_exchange() {
     receiver
         .arc(&receiver.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             bundle.to_str().unwrap(),
             "--publisher",

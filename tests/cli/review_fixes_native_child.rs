@@ -197,7 +197,7 @@ fn report(repo: &Repo, change: &str) -> Value {
     json_stdout(
         repo.arc(&repo.root)
             .env("ARC_AGENT_STATUS", ended(repo))
-            .args(["cost", "show", "--json", change]),
+            .args(["run", "cost", "show", "--json", change]),
     )
 }
 

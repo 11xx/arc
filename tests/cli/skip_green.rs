@@ -406,7 +406,7 @@ fn reuse_at_target_tip_replays_at_the_synthesized_revision() {
     }
     for args in [
         vec!["check"],
-        vec!["query"],
+        vec!["list"],
         vec!["status"],
         vec!["catchup", "--json"],
     ] {

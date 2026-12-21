@@ -108,14 +108,21 @@ fn publication_budget_does_not_consume_the_integration_total() {
         let id = begin_without_checkout(&repo, "publication-total-transport", &[]);
         let file = repo.home.join("publication-total.json");
         repo.arc(&repo.root)
-            .args(["export", &id, "--output", file.to_str().unwrap()])
+            .args([
+                "replica",
+                "bundle",
+                "export",
+                &id,
+                "--output",
+                file.to_str().unwrap(),
+            ])
             .assert()
             .success();
         let receiver = Repo::new();
         deliver_git_objects(&repo, &receiver);
         receiver
             .arc(&receiver.root)
-            .args(["import", file.to_str().unwrap()])
+            .args(["replica", "bundle", "import", file.to_str().unwrap()])
             .assert()
             .success();
         let config: Value =
@@ -286,7 +293,14 @@ fn publication_budget_timing_and_absence_survive_export_import() {
         let file = source.home.join("publication-timing.json");
         source
             .arc(&source.root)
-            .args(["export", &id, "--output", file.to_str().unwrap()])
+            .args([
+                "replica",
+                "bundle",
+                "export",
+                &id,
+                "--output",
+                file.to_str().unwrap(),
+            ])
             .assert()
             .success();
         let bundle: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -304,7 +318,7 @@ fn publication_budget_timing_and_absence_survive_export_import() {
         deliver_git_objects(&source, &receiver);
         receiver
             .arc(&receiver.root)
-            .args(["import", file.to_str().unwrap()])
+            .args(["replica", "bundle", "import", file.to_str().unwrap()])
             .assert()
             .success();
         declare(&receiver, "10s", true);

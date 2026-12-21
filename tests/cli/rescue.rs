@@ -128,7 +128,7 @@ fn take_transfers_a_stale_claim_and_records_displaced_owner() {
     age_event(&repo, &change_id, "claim-set", 5);
 
     repo.arc(&worktree)
-        .args(["rescue", "--take"])
+        .args(["claim", "--take"])
         .assert()
         .success();
     let status: serde_json::Value =
@@ -160,7 +160,7 @@ fn take_claims_an_expired_foreign_claim_and_records_displacement() {
     age_event(&repo, &change_id, "claim-set", 5);
 
     repo.arc(&worktree)
-        .args(["rescue", "--take"])
+        .args(["claim", "--take"])
         .assert()
         .success();
     let status: serde_json::Value =
@@ -188,7 +188,7 @@ fn take_refuses_a_fresh_claim_without_changing_owner() {
     claim_from_dead_session(&repo, "refuse-rescue");
 
     repo.arc(&worktree)
-        .args(["rescue", "--take"])
+        .args(["claim", "--take"])
         .assert()
         .code(8)
         .stderr(predicate::str::contains("not yet stale"));
@@ -235,7 +235,8 @@ fn transcript_reads_a_recording_through_the_linked_library() {
         if let Some(path) = path {
             command.env("PATH", path);
         }
-        let output = stdout(command.args(["rescue", change_id.as_str(), "--transcript", "--json"]));
+        let output =
+            stdout(command.args(["catchup", change_id.as_str(), "--transcript", "--json"]));
         serde_json::from_str(&output).unwrap()
     };
 
@@ -249,7 +250,7 @@ fn transcript_reads_a_recording_through_the_linked_library() {
 
     repo.arc(&worktree)
         .env("PATH", &without_tapes)
-        .args(["rescue", change_id.as_str(), "--transcript"])
+        .args(["catchup", change_id.as_str(), "--transcript"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Source: tapes"))
@@ -279,7 +280,7 @@ fn claude_transcript_returns_newest_window_oldest_first() {
     let output =
         stdout(
             repo.arc(&worktree)
-                .args(["rescue", "--transcript", "--tail", "3", "--json"]),
+                .args(["catchup", "--transcript", "--tail", "3", "--json"]),
         );
     let value: serde_json::Value = serde_json::from_str(&output).unwrap();
     let turns = value["transcript"]["turns"].as_array().unwrap();
@@ -314,7 +315,7 @@ fn codex_rollout_yields_operator_turns() {
     .unwrap();
 
     let output = stdout(repo.arc(&worktree).env("CODEX_HOME", &codex_home).args([
-        "rescue",
+        "catchup",
         "--transcript",
         "--json",
     ]));
@@ -335,7 +336,7 @@ fn codex_rescue_requires_the_canonical_session_id() {
     let exact: serde_json::Value = serde_json::from_str(&stdout(
         repo.arc(&exact_worktree)
             .env("CODEX_HOME", &codex_home)
-            .args(["rescue", "--transcript", "--json"]),
+            .args(["catchup", "--transcript", "--json"]),
     ))
     .unwrap();
     assert_eq!(exact["transcript"]["count"], 2, "{exact}");
@@ -349,7 +350,7 @@ fn codex_rescue_requires_the_canonical_session_id() {
     let prefix: serde_json::Value = serde_json::from_str(&stdout(
         repo.arc(&prefix_worktree)
             .env("CODEX_HOME", &codex_home)
-            .args(["rescue", "--transcript", "--json"]),
+            .args(["catchup", "--transcript", "--json"]),
     ))
     .unwrap();
     assert_eq!(prefix["transcript"]["count"], 0, "{prefix}");
@@ -379,7 +380,7 @@ fn ambiguous_codex_rescue_names_the_ambiguous_lookup() {
     claim_from_session(&repo, "ambiguous-codex-read", "codex", "019f0000");
     let codex_home = repo.home.join("codex-state");
     let output = stdout(repo.arc(&worktree).env("CODEX_HOME", &codex_home).args([
-        "rescue",
+        "catchup",
         "--transcript",
         "--json",
     ]));
@@ -393,7 +394,7 @@ fn ambiguous_codex_rescue_names_the_ambiguous_lookup() {
     assert!(!output.contains("private full-id prompt"));
     repo.arc(&worktree)
         .env("CODEX_HOME", &codex_home)
-        .args(["rescue", "--transcript"])
+        .args(["catchup", "--transcript"])
         .assert()
         .success()
         .stdout(predicate::str::contains("ambiguous"));
@@ -410,7 +411,7 @@ fn unreadable_codex_rescue_has_a_cause_and_reason() {
     let codex_home = repo.home.join("codex-state");
 
     let output = stdout(repo.arc(&worktree).env("CODEX_HOME", &codex_home).args([
-        "rescue",
+        "catchup",
         "--transcript",
         "--json",
     ]));
@@ -425,7 +426,7 @@ fn unreadable_codex_rescue_has_a_cause_and_reason() {
     assert!(!output.contains("private full-id prompt"));
     repo.arc(&worktree)
         .env("CODEX_HOME", &codex_home)
-        .args(["rescue", "--transcript"])
+        .args(["catchup", "--transcript"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Unreadable"))
@@ -443,7 +444,7 @@ fn missing_transcript_is_reported_without_failure() {
 
     repo.arc(&worktree)
         .env("PATH", path_without_tapes(&repo))
-        .args(["rescue", "--transcript"])
+        .args(["catchup", "--transcript"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -453,7 +454,7 @@ fn missing_transcript_is_reported_without_failure() {
     let output = stdout(
         repo.arc(&worktree)
             .env("PATH", path_without_tapes(&repo))
-            .args(["rescue", "--transcript", "--json"]),
+            .args(["catchup", "--transcript", "--json"]),
     );
     let value: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert_eq!(value["transcript"]["count"], 0);
@@ -472,7 +473,7 @@ fn unknown_claim_identity_is_reported_without_failure() {
     );
 
     repo.arc(&worktree)
-        .args(["rescue", "--transcript"])
+        .args(["catchup", "--transcript"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -481,7 +482,7 @@ fn unknown_claim_identity_is_reported_without_failure() {
 
     let output = stdout(
         repo.arc(&worktree)
-            .args(["rescue", "--transcript", "--json"]),
+            .args(["catchup", "--transcript", "--json"]),
     );
     let value: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert_eq!(value["transcript"]["count"], 0);
@@ -508,7 +509,7 @@ fn malformed_transcript_lines_are_skipped() {
 
     let output = stdout(
         repo.arc(&worktree)
-            .args(["rescue", "--transcript", "--json"]),
+            .args(["catchup", "--transcript", "--json"]),
     );
     let value: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert_eq!(value["transcript"]["count"], 1);
@@ -540,7 +541,7 @@ fn transcript_projects_operator_turns_before_tail() {
     .unwrap();
     let without_tapes = path_without_tapes(&repo);
     let read = |path: Option<&Path>, tail: Option<&str>| -> serde_json::Value {
-        let mut args = vec!["rescue", change_id.as_str(), "--transcript", "--json"];
+        let mut args = vec!["catchup", change_id.as_str(), "--transcript", "--json"];
         if let Some(tail) = tail {
             args.extend(["--tail", tail]);
         }
@@ -608,7 +609,7 @@ fn transcript_reports_text_outside_the_read_window() {
 
     let without_tapes = path_without_tapes(&repo);
     let output = stdout(repo.arc(&worktree).env("PATH", &without_tapes).args([
-        "rescue",
+        "catchup",
         "--transcript",
         "--json",
     ]));
@@ -630,7 +631,7 @@ fn transcript_reports_text_outside_the_read_window() {
 
     repo.arc(&worktree)
         .env("PATH", &without_tapes)
-        .args(["rescue", "--transcript"])
+        .args(["catchup", "--transcript"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Bound:"))
@@ -655,7 +656,7 @@ fn short_recording_reports_no_bound() {
 
     repo.arc(&worktree)
         .env("PATH", path_without_tapes(&repo))
-        .args(["rescue", "--transcript"])
+        .args(["catchup", "--transcript"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Turns: 1"))
@@ -673,7 +674,7 @@ fn rescue_refuses_a_transcript_of_an_artifact_in_one_line() {
 
     let out = repo
         .arc(&repo.root)
-        .args(["rescue", &file, "--transcript"])
+        .args(["catchup", &file, "--transcript"])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -714,7 +715,7 @@ fn unreadable_rescue_with_long_non_ascii_path_bounds_reason_cleanly() {
     let output = stdout(
         repo.arc(&worktree)
             .env("CODEX_HOME", &non_ascii_home)
-            .args(["rescue", "--transcript", "--json"]),
+            .args(["catchup", "--transcript", "--json"]),
     );
     let value: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert_eq!(value["transcript"]["cause"], "unreadable", "{value}");
@@ -1359,7 +1360,7 @@ fn status_and_show_surface_advisory_running_t3_delegates_without_affecting_next_
     let startup_out = repo
         .arc(&wt)
         .env("ARC_TRACE", "1")
-        .args(["resume", "--startup", "--json"])
+        .args(["catchup", "--startup", "--json"])
         .output()
         .unwrap();
     assert!(startup_out.status.success(), "{startup_out:?}");
@@ -1516,7 +1517,7 @@ fn session_rescue_surfaces_planning_context_and_refuses_take() {
             .env("ARC_HARNESS", "antigravity")
             .env("ARC_SESSION", "agy-incoming-lead")
             .args([
-                "rescue",
+                "catchup",
                 "--session",
                 lead_session,
                 "--transcript",
@@ -1581,7 +1582,7 @@ fn session_rescue_surfaces_planning_context_and_refuses_take() {
         repo.arc(&repo.root)
             .env("ARC_HARNESS", "antigravity")
             .env("ARC_SESSION", "agy-incoming-lead")
-            .arg("rescue"),
+            .args(["catchup", "--session"]),
     );
     assert!(
         fallback_text.contains(&format!("# Session Rescue (`claude/{lead_session}`)")),
@@ -1614,7 +1615,7 @@ fn session_rescue_surfaces_planning_context_and_refuses_take() {
 
     // 4. Explicit missing change still fails cleanly.
     repo.arc(&repo.root)
-        .args(["rescue", "nonexistent-change-xyz"])
+        .args(["catchup", "nonexistent-change-xyz"])
         .assert()
         .failure();
 }
@@ -1630,7 +1631,7 @@ fn rescue_transcript_recognizes_antigravity_harness() {
 
     let out = stdout(
         repo.arc(&worktree)
-            .args(["rescue", "--transcript", "--json"]),
+            .args(["catchup", "--transcript", "--json"]),
     );
     let val: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(
@@ -1739,7 +1740,7 @@ fn session_rescue_surfaces_failed_and_unanswered_last_turn_without_transcript_fl
     // Without `--transcript`, failed session surfaces `last_turn` in JSON and text.
     let failed_json: serde_json::Value = serde_json::from_str(&stdout(
         repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
-            "rescue",
+            "catchup",
             "--session",
             failed_session,
             "--harness",
@@ -1764,7 +1765,7 @@ fn session_rescue_surfaces_failed_and_unanswered_last_turn_without_transcript_fl
     assert_eq!(lt["timestamp"], "2026-12-13T10:01:02Z", "{lt}");
 
     let failed_text = stdout(repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
-        "rescue",
+        "catchup",
         "--session",
         failed_session,
         "--harness",
@@ -1798,7 +1799,7 @@ fn session_rescue_surfaces_failed_and_unanswered_last_turn_without_transcript_fl
     // With `--transcript`, both `last_turn` and `transcript` populate from one read.
     let with_tx: serde_json::Value = serde_json::from_str(&stdout(
         repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
-            "rescue",
+            "catchup",
             "--session",
             failed_session,
             "--harness",
@@ -1815,7 +1816,7 @@ fn session_rescue_surfaces_failed_and_unanswered_last_turn_without_transcript_fl
     // Cleanly answered session stays quiet in Markdown while recording `assistant_close` in JSON.
     let clean_json: serde_json::Value = serde_json::from_str(&stdout(
         repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
-            "rescue",
+            "catchup",
             "--session",
             clean_session,
             "--harness",
@@ -1827,7 +1828,7 @@ fn session_rescue_surfaces_failed_and_unanswered_last_turn_without_transcript_fl
     assert_eq!(clean_json["last_turn"]["status"], "assistant_close");
     assert!(clean_json["last_turn"].get("unanswered_request").is_none());
     let clean_text = stdout(repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
-        "rescue",
+        "catchup",
         "--session",
         clean_session,
         "--harness",
@@ -1841,7 +1842,7 @@ fn session_rescue_surfaces_failed_and_unanswered_last_turn_without_transcript_fl
     // Missing recording omits `last_turn` cleanly without failing.
     let missing_json: serde_json::Value = serde_json::from_str(&stdout(
         repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
-            "rescue",
+            "catchup",
             "--session",
             missing_session,
             "--harness",
@@ -1902,7 +1903,7 @@ fn session_rescue_unpacks_artifact_kind_and_omits_open_on_non_actionable_kinds()
         .to_string();
 
     let json_val: serde_json::Value = serde_json::from_str(&stdout(repo.arc(&repo.root).args([
-        "rescue",
+        "catchup",
         "--session",
         sess,
         "--harness",
@@ -1930,7 +1931,7 @@ fn session_rescue_unpacks_artifact_kind_and_omits_open_on_non_actionable_kinds()
     let text =
         stdout(
             repo.arc(&repo.root)
-                .args(["rescue", "--session", sess, "--harness", "claude"]),
+                .args(["catchup", "--session", sess, "--harness", "claude"]),
         );
     assert!(
         text.contains(&format!("`{plan_file}` [plan / open]")),
@@ -2035,7 +2036,7 @@ fn session_rescue_timestamps_delegates_and_separates_recent_vs_older_failures() 
 
     let json_val: serde_json::Value = serde_json::from_str(&stdout(
         repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
-            "rescue",
+            "catchup",
             "--session",
             lead_session,
             "--harness",
@@ -2063,7 +2064,7 @@ fn session_rescue_timestamps_delegates_and_separates_recent_vs_older_failures() 
     );
 
     let text = stdout(repo.arc(&repo.root).env("CODEX_HOME", &codex_home).args([
-        "rescue",
+        "catchup",
         "--session",
         lead_session,
         "--harness",
@@ -2226,8 +2227,7 @@ fn catchup_reads_artifact_and_change_transcript_read_only() {
             .env("ARC_SESSION", "sess-reader")
             .args(["catchup", &file, "--json"]),
     );
-    let art_rescue = json_stdout(repo.arc(&repo.root).args(["rescue", &file, "--json"]));
-    assert_eq!(art_json["file"], art_rescue["file"], "{art_json}");
+    assert_eq!(art_json["file"], file, "{art_json}");
     assert_eq!(
         art_json["claims"][0]["owner"]["session"], "sess-artifact-owner",
         "catchup <ARTIFACT.md> must not mutate the claim: {art_json}"

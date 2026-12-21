@@ -10,11 +10,14 @@ fn authority_review_uses_the_shared_trust_policy(trust: bool) {
         "approved",
     ]));
     let input = source.home.join("delivery.json");
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", &change, "--output", input.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &change,
+        "--output",
+        input.to_str().unwrap(),
+    ]));
     let mut bundle: serde_json::Value = serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
     let origin = bundle["repository_id"].as_str().unwrap().to_string();
     let receiver = Repo::new();
@@ -63,6 +66,8 @@ fn authority_review_uses_the_shared_trust_policy(trust: bool) {
     fs::write(&input, serde_json::to_vec(&bundle).unwrap()).unwrap();
     let digest = hex::encode(Sha256::digest(fs::read(&input).unwrap()));
     stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
         "import",
         input.to_str().unwrap(),
         "--publisher",
@@ -326,11 +331,14 @@ fn provisional_obligations_have_separate_aggregate_sections() {
 
 fn deliver(source: &Repo, receiver: &Repo, change: &str, trust: bool) -> serde_json::Value {
     let input = source.home.join(format!("{change}.json"));
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", change, "--output", input.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        change,
+        "--output",
+        input.to_str().unwrap(),
+    ]));
     let bytes = fs::read(&input).unwrap();
     let bundle: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     deliver_git_objects(source, receiver);
@@ -371,6 +379,8 @@ fn deliver(source: &Repo, receiver: &Repo, change: &str, trust: bool) -> serde_j
     }
     receiver.declare_gates_locally(&policy);
     stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
         "import",
         input.to_str().unwrap(),
         "--publisher",
@@ -845,6 +855,7 @@ fn forge_settlement_uses_assertion_evidence_without_transport() {
         .unwrap()
         .to_string();
     stdout(authority.arc(&authority.root).args([
+        "rounds",
         "external",
         "verdict",
         &change,
@@ -957,6 +968,7 @@ fn provisional_guard_exit_vocabulary_is_preserved() {
         match guard {
             "finding" => {
                 stdout(worker.arc(&worker.root).args([
+                    "rounds",
                     "finding",
                     &change,
                     "--blocking",
@@ -1121,6 +1133,7 @@ fn signing_preserves_exact_head_review_and_same_head_acceptance() {
     );
     let worktree = worker.home.join(".worktrees/repo-prepared");
     stdout(worker.arc(&worktree).args([
+        "history",
         "rewrite",
         "sign",
         "--key",
@@ -1314,11 +1327,14 @@ fn provisional_import_requires_its_publishing_capability_and_pins_delivery_objec
     let change = prepared(&worker);
     prepare(&worker, &change);
     let input = worker.home.join("capability.json");
-    stdout(
-        worker
-            .arc(&worker.root)
-            .args(["export", &change, "--output", input.to_str().unwrap()]),
-    );
+    stdout(worker.arc(&worker.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &change,
+        "--output",
+        input.to_str().unwrap(),
+    ]));
     let bytes = fs::read(&input).unwrap();
     let bundle: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert!(bundle["objects"]
@@ -1332,6 +1348,8 @@ fn provisional_import_requires_its_publishing_capability_and_pins_delivery_objec
     authority
         .arc(&authority.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             input.to_str().unwrap(),
             "--publisher",
@@ -1954,6 +1972,7 @@ fn a_signature_only_staging_successor_retains_local_prerequisite_coverage() {
     git(&worker.root, &["config", "gpg.format", "ssh"]);
     git(&worker.root, &["switch", "arc/provisional/worker/master"]);
     stdout(worker.arc(&worker.root).args([
+        "history",
         "rewrite",
         "sign",
         "--key",
@@ -2362,11 +2381,14 @@ fn trusted_foreign_approval_cannot_overcome_an_authority_local_refusal() {
         "approved",
     ]));
     let path = worker.home.join("foreign-after-local-refusal.json");
-    stdout(
-        worker
-            .arc(&worker.root)
-            .args(["export", &change, "--output", path.to_str().unwrap()]),
-    );
+    stdout(worker.arc(&worker.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &change,
+        "--output",
+        path.to_str().unwrap(),
+    ]));
     let mut bundle: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let origin = bundle["source_replica_id"].as_str().unwrap().to_string();
     let approval = bundle["events"]
@@ -2381,6 +2403,8 @@ fn trusted_foreign_approval_cannot_overcome_an_authority_local_refusal() {
     let bytes = serde_json::to_vec(&bundle).unwrap();
     fs::write(&path, &bytes).unwrap();
     stdout(authority.arc(&authority.root).args([
+        "replica",
+        "bundle",
         "import",
         path.to_str().unwrap(),
         "--publisher",
@@ -2611,6 +2635,7 @@ fn current_guard_refuses_unapplied_retry(guard: &str, code: i32) {
     match guard {
         "finding" => {
             stdout(worker.arc(&worker.root).args([
+                "rounds",
                 "finding",
                 &change,
                 "--blocking",
@@ -3324,6 +3349,8 @@ fn provisional_retries_reuse_a_debt_held_in_an_import_batch() {
     let id = state["debt"]["event_id"].as_str().unwrap();
     let bundle_path = worker.home.join("debt-bundle.json");
     stdout(worker.arc(&worker.root).args([
+        "replica",
+        "bundle",
         "export",
         &change,
         "--output",
@@ -3344,6 +3371,8 @@ fn provisional_retries_reuse_a_debt_held_in_an_import_batch() {
         .join(format!("{id}.json"));
     fs::remove_file(&loose).unwrap();
     stdout(worker.arc(&worker.root).args([
+        "replica",
+        "bundle",
         "import",
         bundle_path.to_str().unwrap(),
         "--publisher",

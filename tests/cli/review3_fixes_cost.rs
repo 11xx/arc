@@ -58,7 +58,7 @@ fn anonymous(repo: &Repo, cwd: &Path) -> AssertCommand {
 fn report(repo: &Repo, args: &[&str]) -> Value {
     let report = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json"])
+            .args(["run", "cost", "show", "--json"])
             .args(args),
     );
     assert_eq!(report["schema"], "arc-cost/1", "{report}");
@@ -269,7 +269,10 @@ fn retained_facts_leave_a_term_priced_by_the_request_a_known_subtotal() {
     let path = one_request(&repo, "fixture", Value::Null);
     executed(&repo, "surcharged", "09:59:00", "10:31:00");
     let prices = surcharged_table(&repo);
-    let output = stdout(repo.arc(&repo.root).args(["cost", "retain", "surcharged"]));
+    let output = stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "surcharged"]),
+    );
     assert!(
         output.contains(&format!("retained: codex:{CODEX}")),
         "{output}"
@@ -525,7 +528,7 @@ fn a_retained_estimate_answers_only_its_own_idle_gap() {
     let view = report(&repo, &[&a, &b, "--idle", "15m"]);
     assert_eq!(estimated(&view, &a, &b), (Some(13), Some(20)), "{view:#}");
 
-    let output = stdout(repo.arc(&repo.root).args(["cost", "retain", &a]));
+    let output = stdout(repo.arc(&repo.root).args(["run", "cost", "retain", &a]));
     assert!(
         output.contains(&format!("retained: pi:{REVIEWER}")),
         "{output}"
@@ -545,7 +548,7 @@ fn a_retained_estimate_answers_only_its_own_idle_gap() {
     );
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", &a, &b, "--idle", "15m"]),
+            .args(["run", "cost", "show", &a, &b, "--idle", "15m"]),
     );
     assert!(!text.contains("total with estimates"), "{text}");
 
@@ -566,7 +569,7 @@ fn a_non_ascii_idle_gap_is_a_usage_error() {
     for value in ["é", "5é", "é5m", "", "0m", "5"] {
         let output = repo
             .arc(&repo.root)
-            .args(["cost", "show", "anything", "--idle", value])
+            .args(["run", "cost", "show", "anything", "--idle", value])
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);

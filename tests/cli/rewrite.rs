@@ -404,6 +404,7 @@ fn resigning_the_history_leaves_every_recorded_revision_resolvable() {
     );
 
     let rewritten = stdout(arc_signing(&repo, &key, &repo.root).args([
+        "history",
         "rewrite",
         "sign",
         "--include-shared",
@@ -491,12 +492,13 @@ fn a_history_already_signed_by_the_key_is_left_alone() {
     repo.commit(&repo.root, "one.txt", "one\n", "feat: one");
 
     arc_signing(&repo, &key, &repo.root)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .assert()
         .success();
     let head = repo.head(&repo.root);
 
     let second = stdout(arc_signing(&repo, &key, &repo.root).args([
+        "history",
         "rewrite",
         "sign",
         // A key id is a suffix of its fingerprint, and Git reports whichever
@@ -531,7 +533,10 @@ fn recreating_a_commit_unsigned_reproduces_it_exactly() {
     );
     let before = git_out(&repo.root, &["log", "--format=%H", "master"]);
 
-    let out = stdout(repo.arc(&repo.root).args(["rewrite", "sign", "--no-sign"]));
+    let out = stdout(
+        repo.arc(&repo.root)
+            .args(["history", "rewrite", "sign", "--no-sign"]),
+    );
     assert!(out.contains("changed none of them"), "{out}");
     assert_eq!(
         before,
@@ -556,6 +561,7 @@ fn a_dry_run_moves_and_records_nothing() {
     let head = repo.head(&repo.root);
 
     let out = stdout(arc_signing(&repo, &key, &repo.root).args([
+        "history",
         "rewrite",
         "sign",
         "--key",
@@ -606,7 +612,7 @@ fn a_dirty_worktree_and_a_detached_head_are_refused() {
     let repo = Repo::new();
     fs::write(repo.root.join("dirt.txt"), "dirt\n").unwrap();
     repo.arc(&repo.root)
-        .args(["rewrite", "sign", "--no-sign"])
+        .args(["history", "rewrite", "sign", "--no-sign"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("uncommitted changes"))
@@ -615,7 +621,7 @@ fn a_dirty_worktree_and_a_detached_head_are_refused() {
 
     git(&repo.root, &["checkout", "--detach", "HEAD"]);
     repo.arc(&repo.root)
-        .args(["rewrite", "sign", "--no-sign"])
+        .args(["history", "rewrite", "sign", "--no-sign"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("detached"));
@@ -723,6 +729,7 @@ fn a_commit_carrying_another_header_keeps_it() {
     let tree = git_out(&repo.root, &["rev-parse", &format!("{merge}^{{tree}}")]);
 
     let out = stdout(arc_signing(&repo, &key, &repo.root).args([
+        "history",
         "rewrite",
         "sign",
         "--include-shared",
@@ -786,7 +793,10 @@ fn recreating_a_header_ending_in_a_carriage_return_reproduces_it_exactly() {
     );
     git(&repo.root, &["reset", "-q", "--hard", &odd]);
 
-    stdout(repo.arc(&repo.root).args(["rewrite", "sign", "--no-sign"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["history", "rewrite", "sign", "--no-sign"]),
+    );
     assert_eq!(
         repo.head(&repo.root),
         odd,
@@ -845,6 +855,7 @@ fn an_annotated_tag_left_alone_is_reported_with_the_consequence() {
     let old_tag = repo_with_a_signed_tag(&repo, &key);
 
     let left = stdout(arc_signing(&repo, &key, &repo.root).args([
+        "history",
         "rewrite",
         "sign",
         "--key",
@@ -888,6 +899,7 @@ fn an_annotated_tag_is_re_pointed_on_request() {
     );
 
     let retagged = stdout(arc_signing(&repo, &key, &repo.root).args([
+        "history",
         "rewrite",
         "sign",
         "--key",
@@ -995,6 +1007,7 @@ fn a_recreated_tag_is_signed_even_when_the_original_was_not() {
     repo.commit(&repo.root, "two.txt", "two\n", "feat: two");
 
     let previewed = stdout(arc_signing(&repo, &key, &repo.root).args([
+        "history",
         "rewrite",
         "sign",
         "--key",
@@ -1013,6 +1026,7 @@ fn a_recreated_tag_is_signed_even_when_the_original_was_not() {
     );
 
     let retagged = stdout(arc_signing(&repo, &key, &repo.root).args([
+        "history",
         "rewrite",
         "sign",
         "--key",
@@ -1065,6 +1079,7 @@ fn no_sign_recreates_a_signed_tag_unsigned() {
     let tagged = git_out(&repo.root, &["rev-parse", "v0.1.0^{commit}"]);
 
     let retagged = stdout(repo.arc(&repo.root).args([
+        "history",
         "rewrite",
         "trailers",
         "--no-sign",
@@ -1295,7 +1310,7 @@ fn a_rewrite_interrupted_before_its_refs_move_is_finished_by_the_next_run() {
     let before = git_out(&repo.root, &["log", "--format=%H", "master"]);
 
     let interrupted = arc_signing(&repo, &key, &repo.root)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .env("ARC_REWRITE_INTERRUPT", "intent")
         .output()
         .unwrap();
@@ -1322,6 +1337,7 @@ fn a_rewrite_interrupted_before_its_refs_move_is_finished_by_the_next_run() {
         .code(2);
 
     let finished = stdout(arc_signing(&repo, &key, &repo.root).args([
+        "history",
         "rewrite",
         "sign",
         "--key",
@@ -1347,7 +1363,7 @@ fn a_rewrite_interrupted_before_its_map_is_recorded_records_it_once() {
     let before = git_out(&repo.root, &["log", "--format=%H", "master"]);
 
     let interrupted = arc_signing(&repo, &key, &repo.root)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .env("ARC_REWRITE_INTERRUPT", "refs")
         .output()
         .unwrap();
@@ -1372,6 +1388,7 @@ fn a_rewrite_interrupted_before_its_map_is_recorded_records_it_once() {
         .code(2);
 
     let finished = stdout(arc_signing(&repo, &key, &repo.root).args([
+        "history",
         "rewrite",
         "sign",
         "--key",
@@ -1453,7 +1470,7 @@ fn a_ref_moved_out_from_under_an_unfinished_rewrite_is_refused() {
     let before = git_out(&repo.root, &["log", "--format=%H", "master"]);
 
     arc_signing(&repo, &key, &repo.root)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .env("ARC_REWRITE_INTERRUPT", "intent")
         .output()
         .unwrap();
@@ -1464,7 +1481,7 @@ fn a_ref_moved_out_from_under_an_unfinished_rewrite_is_refused() {
     );
 
     let refused = arc_signing(&repo, &key, &repo.root)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .output()
         .unwrap();
     assert!(!refused.status.success());
@@ -1541,6 +1558,7 @@ fn editing_trailers_recreates_the_edited_commit_and_everything_on_it() {
     let before = dump(&repo, &changes);
 
     let out = stdout(repo.arc(&repo.root).args([
+        "history",
         "rewrite",
         "trailers",
         "--include-shared",
@@ -1634,6 +1652,7 @@ fn a_trailer_dry_run_previews_the_tags_and_writes_nothing() {
     };
 
     let previewed = stdout(repo.arc(&repo.root).args([
+        "history",
         "rewrite",
         "trailers",
         "--no-sign",
@@ -1666,6 +1685,7 @@ fn a_trailer_dry_run_previews_the_tags_and_writes_nothing() {
     // Without --retag the preview says what the real run would leave alone,
     // in the words the real run uses.
     let left = stdout(repo.arc(&repo.root).args([
+        "history",
         "rewrite",
         "trailers",
         "--no-sign",
@@ -1704,6 +1724,7 @@ fn appending_a_trailer_every_commit_carries_recreates_nothing() {
     let head = repo.head(&repo.root);
 
     let out = stdout(repo.arc(&repo.root).args([
+        "history",
         "rewrite",
         "trailers",
         "--no-sign",
@@ -1727,12 +1748,26 @@ fn a_trailer_rewrite_without_a_range_or_an_edit_is_refused() {
     let repo = Repo::new();
     repo.commit(&repo.root, "one.txt", "one\n", "feat: one");
     repo.arc(&repo.root)
-        .args(["rewrite", "trailers", "--no-sign", "--drop", "foo"])
+        .args([
+            "history",
+            "rewrite",
+            "trailers",
+            "--no-sign",
+            "--drop",
+            "foo",
+        ])
         .assert()
         .failure()
         .stderr(predicates::str::contains("--from"));
     repo.arc(&repo.root)
-        .args(["rewrite", "trailers", "--no-sign", "--from", "HEAD"])
+        .args([
+            "history",
+            "rewrite",
+            "trailers",
+            "--no-sign",
+            "--from",
+            "HEAD",
+        ])
         .assert()
         .failure()
         .stderr(predicates::str::contains("--append"));
@@ -1813,7 +1848,7 @@ fn re_signing_an_approved_change_keeps_the_approval() {
     let (worktree, approved) = approved_change(&repo, "alpha");
 
     arc_signing(&repo, &key, &worktree)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .assert()
         .success();
 
@@ -1842,6 +1877,7 @@ fn editing_a_trailer_of_an_approved_change_leaves_the_approval_stale() {
 
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--no-sign",
@@ -1884,6 +1920,7 @@ fn assert_trailer_reapproval(repo: &Repo, key: Option<&Key>, composed: bool) {
         .success();
     let mut rewrite = repo.arc(&worktree);
     rewrite.args([
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -2079,6 +2116,7 @@ fn trailer_rewrite_before_first_snapshot_can_be_approved() {
     repo.commit(&worktree, "alpha.txt", "alpha\n", "feat: alpha");
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -2140,6 +2178,7 @@ fn a_trailer_rewrite_does_not_inherit_a_debt_waiver() {
             .success();
         repo.arc(&worktree)
             .args([
+                "history",
                 "rewrite",
                 "trailers",
                 "--from",
@@ -2199,7 +2238,14 @@ fn an_imported_map_naming_a_different_tree_leaves_the_approval_stale() {
         .success();
     let bundle_path = repo.home.join("alpha.json");
     repo.arc(&repo.root)
-        .args(["export", "alpha", "--output", bundle_path.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "alpha",
+            "--output",
+            bundle_path.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -2217,7 +2263,7 @@ fn an_imported_map_naming_a_different_tree_leaves_the_approval_stale() {
     }
     assert!(!approval_valid(&repo, "alpha"));
     repo.arc(&repo.root)
-        .args(["import", bundle_path.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle_path.to_str().unwrap()])
         .assert()
         .success();
 
@@ -2241,7 +2287,7 @@ fn an_imported_map_naming_a_different_tree_leaves_the_approval_stale() {
 
     // Importing the same bundle again is the same fact, not a contradiction.
     repo.arc(&repo.root)
-        .args(["import", bundle_path.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle_path.to_str().unwrap()])
         .assert()
         .success();
 }
@@ -2256,7 +2302,7 @@ fn a_recorded_rewrite_without_a_judgement_does_not_carry_an_approval() {
     };
     let (worktree, _) = approved_change(&repo, "alpha");
     arc_signing(&repo, &key, &worktree)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .assert()
         .success();
     assert!(approval_valid(&repo, "alpha"));
@@ -2317,6 +2363,7 @@ fn signing_a_change_excludes_target_history_and_refuses_shared_ranges() {
     for dry in [false, true] {
         let mut command = arc_signing(&repo, &key, &worktree);
         command.args([
+            "history",
             "rewrite",
             "sign",
             "--from",
@@ -2336,7 +2383,14 @@ fn signing_a_change_excludes_target_history_and_refuses_shared_ranges() {
     }
     git(&worktree, &["branch", "shared-work", &own[1]]);
     arc_signing(&repo, &key, &worktree)
-        .args(["rewrite", "sign", "--key", &key.fingerprint, "--dry-run"])
+        .args([
+            "history",
+            "rewrite",
+            "sign",
+            "--key",
+            &key.fingerprint,
+            "--dry-run",
+        ])
         .assert()
         .failure()
         .stderr(
@@ -2345,7 +2399,7 @@ fn signing_a_change_excludes_target_history_and_refuses_shared_ranges() {
         );
     git(&worktree, &["branch", "-D", "shared-work"]);
     arc_signing(&repo, &key, &worktree)
-        .args(["rewrite", "sign"])
+        .args(["history", "rewrite", "sign"])
         .assert()
         .success()
         .stdout(predicates::str::contains("2 commits rewritten"));
@@ -2365,6 +2419,7 @@ fn including_shared_history_explicitly_rewrites_the_target_merge() {
     let (worktree, merge, _) = change_on_signed_merge(&repo, &key);
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "sign",
             "--from",
@@ -2440,7 +2495,7 @@ fn pushed_change_branches_can_rewrite_their_own_history() {
                 ],
             );
             let mut command = arc_signing(&repo, &key, &worktree);
-            command.args(["rewrite", mode, "--key", &key.fingerprint]);
+            command.args(["history", "rewrite", mode, "--key", &key.fingerprint]);
             if mode == "trailers" {
                 command.args([
                     "--from",
@@ -2475,6 +2530,7 @@ fn shared_permission_never_widens_the_default_signing_range() {
     let own = git_out(&worktree, &["rev-list", &format!("{target}..HEAD")]);
     arc_signing(&repo, &key, &worktree)
         .args([
+            "history",
             "rewrite",
             "sign",
             "--include-shared",
@@ -2493,6 +2549,7 @@ fn shared_permission_never_widens_the_default_signing_range() {
     let after = ref_snapshot(&worktree);
     arc_signing(&repo, &key, &worktree)
         .args([
+            "history",
             "rewrite",
             "sign",
             "--include-shared",
@@ -2520,7 +2577,7 @@ fn refusal_advice_preserves_a_range_after_the_change_merged_its_target() {
         );
         let before = ref_snapshot(&worktree);
         let mut command = arc_signing(&repo, &key, &worktree);
-        command.args(["rewrite", mode, "--key", &key.fingerprint]);
+        command.args(["history", "rewrite", mode, "--key", &key.fingerprint]);
         if explicit_from {
             command.args(["--from", &from]);
         }
@@ -2572,7 +2629,7 @@ fn refusal_advice_preserves_a_range_after_the_change_merged_its_target() {
             "{refusal}"
         );
         let mut permitted = arc_signing(&repo, &key, &worktree);
-        permitted.args(["rewrite", mode, "--key", &key.fingerprint]);
+        permitted.args(["history", "rewrite", mode, "--key", &key.fingerprint]);
         permitted.args(advice.split_whitespace());
         if mode == "trailers" {
             permitted.args(["--append", "Planned-by: Planner <planner@example.invalid>"]);
@@ -2636,7 +2693,7 @@ fn a_differently_named_upstream_remains_protected() {
             );
             let before = ref_snapshot(&worktree);
             let mut command = arc_signing(&repo, &key, &worktree);
-            command.args(["rewrite", mode, "--key", &key.fingerprint]);
+            command.args(["history", "rewrite", mode, "--key", &key.fingerprint]);
             if mode == "trailers" {
                 command.args([
                     "--from",
@@ -2681,6 +2738,7 @@ fn change_fetched_through(fetch: &[&str], tracking: &str) -> (Repo, PathBuf, Str
 fn rewrite_trailers_from(repo: &Repo, worktree: &Path, from: &str) -> AssertCommand {
     let mut command = repo.arc(worktree);
     command.args([
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -2835,7 +2893,7 @@ fn configured_upstream_overlapping_sources(mode: &str) {
                 let key = signing_key(&repo).expect("upstream acceptance requires a sandbox key");
                 let before = ref_snapshot(&worktree);
                 let mut command = arc_signing(&repo, &key, &worktree);
-                command.args(["rewrite", mode, "--key", &key.fingerprint]);
+                command.args(["history", "rewrite", mode, "--key", &key.fingerprint]);
                 if mode == "trailers" {
                     command.args([
                         "--from",
@@ -2877,7 +2935,7 @@ fn a_fetch_alias_onto_the_change_branch_name_refuses_a_signing_rewrite() {
         let key = signing_key(&repo).expect("fetch alias acceptance requires a sandbox key");
         let before = ref_snapshot(&worktree);
         let mut command = arc_signing(&repo, &key, &worktree);
-        command.args(["rewrite", "sign", "--key", &key.fingerprint]);
+        command.args(["history", "rewrite", "sign", "--key", &key.fingerprint]);
         if dry {
             command.arg("--dry-run");
         }
@@ -2930,7 +2988,7 @@ fn an_own_upstream_exemption_cannot_bypass_target_protection() {
         }
         let before = ref_snapshot(&worktree);
         let mut command = arc_signing(&repo, &key, &worktree);
-        command.args(["rewrite", mode, "--key", &key.fingerprint]);
+        command.args(["history", "rewrite", mode, "--key", &key.fingerprint]);
         if mode == "trailers" {
             command.args([
                 "--from",
@@ -2970,6 +3028,7 @@ fn shared_guard_uses_a_bounded_number_of_ancestry_probes() {
     repo.arc(&worktree)
         .env("GIT_TRACE2_EVENT", &trace)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -3026,6 +3085,7 @@ fn trailer_rewrites_refuse_target_and_other_branch_history() {
             let before = ref_snapshot(&worktree);
             let mut command = repo.arc(&worktree);
             command.args([
+                "history",
                 "rewrite",
                 "trailers",
                 "--from",
@@ -3065,6 +3125,7 @@ fn an_explicit_shared_trailer_rewrite_names_every_moved_ref() {
     let (_, worktree, _) = change_with_patchset(&repo, "alpha");
     let target = repo.head(&repo.root);
     let out = stdout(repo.arc(&worktree).args([
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -3102,6 +3163,7 @@ fn a_trailer_range_may_include_shared_commits_it_leaves_untouched() {
     let (_, worktree, own) = change_with_patchset(&repo, "alpha");
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -3130,6 +3192,7 @@ fn contradictory_rewrites_leave_every_ref_unchanged() {
         let before = ref_snapshot(&worktree);
         repo.arc(&worktree)
             .args([
+                "history",
                 "rewrite",
                 "trailers",
                 "--from",
@@ -3160,7 +3223,15 @@ fn contradictory_rewrites_leave_every_ref_unchanged() {
         }
         git(&worktree, &["reset", "--hard", &old]);
         let mut command = arc_signing(&repo, &key, &worktree);
-        command.args(["rewrite", mode, "--from", &old, "--key", &key.fingerprint]);
+        command.args([
+            "history",
+            "rewrite",
+            mode,
+            "--from",
+            &old,
+            "--key",
+            &key.fingerprint,
+        ]);
         if mode == "trailers" {
             command.args(["--append", "Planned-by: Second <second@example.invalid>"]);
         }
@@ -3206,6 +3277,7 @@ fn a_rewrite_publication_failure_restores_every_ref() {
         let out = repo
             .arc(&worktree)
             .args([
+                "history",
                 "rewrite",
                 "trailers",
                 "--from",
@@ -3231,6 +3303,7 @@ fn a_rewrite_publication_failure_restores_every_ref() {
     assert!(git_out(&worktree, &["status", "--porcelain"]).is_empty());
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -3255,6 +3328,7 @@ fn rewrite_actor_policy_refusals_leave_every_ref_unchanged() {
         for dry in [false, true] {
             let mut command = arc_signing(&repo, &key, &worktree);
             command.env_remove("ARC_ACTOR").args([
+                "history",
                 "rewrite",
                 mode,
                 "--from",
@@ -3285,6 +3359,7 @@ fn failed_publication_on_resume_reports_previously_applied_refs() {
     let repo = repo_with_gates();
     let (_, worktree, old) = change_with_patchset(&repo, "alpha");
     let args = [
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -3326,6 +3401,7 @@ fn a_published_rewrite_failure_retains_refs_and_resumes_without_duplicate_events
     let repo = repo_with_gates();
     let (_, worktree, old) = change_with_patchset(&repo, "alpha");
     let args = [
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -3374,7 +3450,7 @@ fn withdrawing_a_map_preserves_refs_and_removes_approval_translation() {
     let key = signing_key(&repo).expect("withdrawal acceptance requires a sandbox signing key");
     let (worktree, old) = approved_change(&repo, "withdrawn");
     arc_signing(&repo, &key, &worktree)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .assert()
         .success();
     let rewritten = repo.head(&worktree);
@@ -3467,14 +3543,21 @@ fn an_importing_replica_honours_withdrawals_and_pins_candidates() {
         .assert()
         .success();
     arc_signing(&sender, &key, &worktree)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .assert()
         .success();
     let event_id = rewrite_event_id(&sender);
     let bundle = sender.home.join("map.json");
     sender
         .arc(&worktree)
-        .args(["export", "portable", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "portable",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let initial: serde_json::Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
@@ -3516,6 +3599,8 @@ fn an_importing_replica_honours_withdrawals_and_pins_candidates() {
     sender
         .arc(&worktree)
         .args([
+            "replica",
+            "bundle",
             "export",
             "portable",
             "--since",
@@ -3615,6 +3700,8 @@ fn an_importing_replica_honours_withdrawals_and_pins_candidates() {
     sender
         .arc(&worktree)
         .args([
+            "replica",
+            "bundle",
             "export",
             "portable",
             "--since",
@@ -3633,7 +3720,14 @@ fn an_importing_replica_honours_withdrawals_and_pins_candidates() {
         .stdout(predicates::str::contains(&correct));
     sender
         .arc(&worktree)
-        .args(["export", "portable", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "portable",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let fresh = Repo::new();
@@ -3703,6 +3797,8 @@ fn contradictory_bundle_refusal_names_both_events_and_suggests_withdraw() {
     source
         .arc(&source_wt_a)
         .args([
+            "replica",
+            "bundle",
             "export",
             &change_a,
             "--output",
@@ -3722,7 +3818,12 @@ fn contradictory_bundle_refusal_names_both_events_and_suggests_withdraw() {
     );
     receiver
         .arc(&receiver.root)
-        .args(["import", initial_bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "import",
+            initial_bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -3740,6 +3841,7 @@ fn contradictory_bundle_refusal_names_both_events_and_suggests_withdraw() {
     receiver
         .arc(&receiver_wt_a)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -3756,6 +3858,7 @@ fn contradictory_bundle_refusal_names_both_events_and_suggests_withdraw() {
     source
         .arc(&source_wt_a)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -3772,6 +3875,8 @@ fn contradictory_bundle_refusal_names_both_events_and_suggests_withdraw() {
     source
         .arc(&source_wt_a)
         .args([
+            "replica",
+            "bundle",
             "export",
             &change_a,
             "--output",
@@ -3787,7 +3892,12 @@ fn contradictory_bundle_refusal_names_both_events_and_suggests_withdraw() {
     // Importing change A must refuse with full actionable diagnostics.
     let refusal = receiver
         .arc(&receiver.root)
-        .args(["import", updated_bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "import",
+            updated_bundle.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(
@@ -3824,7 +3934,12 @@ fn contradictory_bundle_refusal_names_both_events_and_suggests_withdraw() {
         .success();
     receiver
         .arc(&receiver.root)
-        .args(["import", updated_bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "import",
+            updated_bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 }
@@ -3838,7 +3953,14 @@ fn unlanded_rewrite_conflict_on_one_change_does_not_block_unrelated_bundle() {
     let initial_a = source.home.join("alpha-initial.json");
     source
         .arc(&source_wt_a)
-        .args(["export", &change_a, "--output", initial_a.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change_a,
+            "--output",
+            initial_a.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -3853,7 +3975,7 @@ fn unlanded_rewrite_conflict_on_one_change_does_not_block_unrelated_bundle() {
     );
     receiver
         .arc(&receiver.root)
-        .args(["import", initial_a.to_str().unwrap()])
+        .args(["replica", "bundle", "import", initial_a.to_str().unwrap()])
         .assert()
         .success();
 
@@ -3871,6 +3993,7 @@ fn unlanded_rewrite_conflict_on_one_change_does_not_block_unrelated_bundle() {
     receiver
         .arc(&receiver_wt_a)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -3887,6 +4010,7 @@ fn unlanded_rewrite_conflict_on_one_change_does_not_block_unrelated_bundle() {
     source
         .arc(&source_wt_a)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -3910,7 +4034,14 @@ fn unlanded_rewrite_conflict_on_one_change_does_not_block_unrelated_bundle() {
     let bundle_b = source.home.join("beta.json");
     source
         .arc(&source_wt_b)
-        .args(["export", &change_b, "--output", bundle_b.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change_b,
+            "--output",
+            bundle_b.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let parsed_b: serde_json::Value =
@@ -3940,6 +4071,8 @@ fn unlanded_rewrite_conflict_on_one_change_does_not_block_unrelated_bundle() {
     );
 
     let dry = stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
         "import",
         legacy_b_path.to_str().unwrap(),
         "--dry-run",
@@ -3950,11 +4083,12 @@ fn unlanded_rewrite_conflict_on_one_change_does_not_block_unrelated_bundle() {
             && dry.contains(&local_event_id),
         "dry-run should warn about skipped unrelated rewrite:\n{dry}"
     );
-    let imported = stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["import", legacy_b_path.to_str().unwrap()]),
-    );
+    let imported = stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
+        "import",
+        legacy_b_path.to_str().unwrap(),
+    ]));
     assert!(
         imported.contains("skipped unrelated conflicting rewrite"),
         "import should warn about skipped unrelated rewrite:\n{imported}"
@@ -3986,7 +4120,14 @@ fn import_refuses_conflict_connected_through_held_rewrite_chain() {
     let bundle_path = source.home.join("chained.json");
     source
         .arc(&source_wt)
-        .args(["export", &change, "--output", bundle_path.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change,
+            "--output",
+            bundle_path.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -4046,7 +4187,7 @@ fn import_refuses_conflict_connected_through_held_rewrite_chain() {
 
     for dry_run in [true, false] {
         let mut cmd = receiver.arc(&receiver.root);
-        cmd.args(["import", modified.to_str().unwrap()]);
+        cmd.args(["replica", "bundle", "import", modified.to_str().unwrap()]);
         if dry_run {
             cmd.arg("--dry-run");
         }
@@ -4076,6 +4217,7 @@ fn export_retains_rewrite_moving_target_branch_alongside_another_change() {
     // refs/heads/master, refs/heads/arc/target-mover, and B's keep ref.
     repo.arc(&wt_b)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -4092,7 +4234,14 @@ fn export_retains_rewrite_moving_target_branch_alongside_another_change() {
     // Export change A: the rewrite moving master MUST remain in A's bundle.
     let bundle_a = repo.home.join("observer.json");
     repo.arc(&wt_a)
-        .args(["export", &change_a, "--output", bundle_a.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change_a,
+            "--output",
+            bundle_a.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let parsed: serde_json::Value = serde_json::from_slice(&fs::read(&bundle_a).unwrap()).unwrap();
@@ -4116,7 +4265,14 @@ fn import_conflict_reports_unknown_landing_for_absent_incoming_successor() {
     let initial = source.home.join("absent-initial.json");
     source
         .arc(&source_wt)
-        .args(["export", &change, "--output", initial.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change,
+            "--output",
+            initial.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -4131,7 +4287,7 @@ fn import_conflict_reports_unknown_landing_for_absent_incoming_successor() {
     );
     receiver
         .arc(&receiver.root)
-        .args(["import", initial.to_str().unwrap()])
+        .args(["replica", "bundle", "import", initial.to_str().unwrap()])
         .assert()
         .success();
 
@@ -4150,6 +4306,7 @@ fn import_conflict_reports_unknown_landing_for_absent_incoming_successor() {
     receiver
         .arc(&receiver_wt)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -4188,7 +4345,13 @@ fn import_conflict_reports_unknown_landing_for_absent_incoming_successor() {
 
     let refusal = receiver
         .arc(&receiver.root)
-        .args(["import", conflict_bundle.to_str().unwrap(), "--dry-run"])
+        .args([
+            "replica",
+            "bundle",
+            "import",
+            conflict_bundle.to_str().unwrap(),
+            "--dry-run",
+        ])
         .output()
         .unwrap();
     assert!(!refusal.status.success());
@@ -4222,7 +4385,14 @@ fn import_refuses_conflicting_rewrite_on_delivery_target_branch() {
     let bundle_path = source.home.join("target-conflict.json");
     source
         .arc(&source_wt)
-        .args(["export", &change, "--output", bundle_path.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change,
+            "--output",
+            bundle_path.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -4286,7 +4456,7 @@ fn import_refuses_conflicting_rewrite_on_delivery_target_branch() {
 
     for dry_run in [true, false] {
         let mut cmd = receiver.arc(&receiver.root);
-        cmd.args(["import", modified.to_str().unwrap()]);
+        cmd.args(["replica", "bundle", "import", modified.to_str().unwrap()]);
         if dry_run {
             cmd.arg("--dry-run");
         }
@@ -4426,7 +4596,7 @@ fn proven_namespaced_fetch_alias_admits_rewrite_and_rejects_ambiguous_unrelated_
                 }
                 let mut command = if mode == "sign" {
                     let mut cmd = repo.arc(&worktree);
-                    cmd.args(["rewrite", "sign", "--no-sign"]);
+                    cmd.args(["history", "rewrite", "sign", "--no-sign"]);
                     cmd
                 } else {
                     rewrite_trailers_from(&repo, &worktree, &old)
@@ -4539,6 +4709,7 @@ fn proven_namespaced_fetch_alias_admits_rewrite_and_rejects_ambiguous_unrelated_
     let master_before = ref_snapshot(&repo.root);
     repo.arc(&repo.root)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",

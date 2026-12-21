@@ -57,14 +57,21 @@ fn imported_change_paths_remain_machine_local() {
     let bundle = source.home.join("change.json");
     source
         .arc(&source.root)
-        .args(["export", &change_id, "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change_id,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
     deliver_git_objects(&source, &recipient);
     recipient
         .arc(&recipient.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let events = stdout(
@@ -673,7 +680,14 @@ fn importing_a_contested_live_claim_writes_nothing() {
     let bundle = source.home.join("change.json");
     source
         .arc(&source.root)
-        .args(["export", &change_id, "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change_id,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     deliver_git_objects(&source, &recipient);
@@ -695,7 +709,14 @@ fn importing_a_contested_live_claim_writes_nothing() {
         .success();
     source
         .arc(&source.root)
-        .args(["export", &change_id, "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change_id,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -797,6 +818,8 @@ fn admitted_change_command(repo: &Repo, path: &Path) -> AssertCommand {
     repo.declare_gates_locally(&format!("[[replica.publishers]]\nprincipal='fixture-change'\nsource_replica_id='{source}'\n[[replica.publishers.origins]]\nreplica_id='{source}'\nroles=['facts']\nactors=[]\n"));
     let mut cmd = repo.arc(&repo.root);
     cmd.args([
+        "replica",
+        "bundle",
         "import",
         path.to_str().unwrap(),
         "--publisher",
@@ -838,18 +861,7 @@ fn replica_grouped_bundle_and_accept_match_top_level_contracts() {
 
     let opened = stdout(source.arc(&source.root).args(["begin", "grouped-bundle"]));
     let change_id = opened_change_id(&opened);
-    let flat_bundle = source.home.join("flat-export.json");
     let grouped_bundle = source.home.join("grouped-export.json");
-    source
-        .arc(&source.root)
-        .args([
-            "export",
-            &change_id,
-            "--output",
-            flat_bundle.to_str().unwrap(),
-        ])
-        .assert()
-        .success();
     source
         .arc(&source.root)
         .args([
@@ -862,17 +874,8 @@ fn replica_grouped_bundle_and_accept_match_top_level_contracts() {
         ])
         .assert()
         .success();
-    assert_eq!(
-        fs::read(&flat_bundle).unwrap(),
-        fs::read(&grouped_bundle).unwrap()
-    );
 
     deliver_git_objects(&source, &recipient);
-    let flat_import = recipient
-        .arc(&recipient.root)
-        .args(["import", flat_bundle.to_str().unwrap(), "--dry-run"])
-        .output()
-        .unwrap();
     let grouped_import = recipient
         .arc(&recipient.root)
         .args([
@@ -884,27 +887,10 @@ fn replica_grouped_bundle_and_accept_match_top_level_contracts() {
         ])
         .output()
         .unwrap();
-    assert_eq!(flat_import.status.code(), grouped_import.status.code());
-    assert!(flat_import.status.success());
+    assert!(grouped_import.status.success(), "{grouped_import:?}");
 
     let digest = hex::encode(Sha256::digest(fs::read(&grouped_bundle).unwrap()));
     for role in ["implementer", "reviewer"] {
-        let flat_refusal = recipient
-            .arc(&recipient.root)
-            .env("ARC_ROLE", role)
-            .args([
-                "accept",
-                grouped_bundle.to_str().unwrap(),
-                "--branch",
-                "arc/grouped-bundle",
-                "--publisher",
-                "pub",
-                "--received-sha256",
-                &digest,
-                "--json",
-            ])
-            .output()
-            .unwrap();
         let grouped_refusal = recipient
             .arc(&recipient.root)
             .env("ARC_ROLE", role)
@@ -922,16 +908,7 @@ fn replica_grouped_bundle_and_accept_match_top_level_contracts() {
             ])
             .output()
             .unwrap();
-        assert_eq!(flat_refusal.status.code(), Some(9), "role={role}");
-        assert_eq!(
-            flat_refusal.status.code(),
-            grouped_refusal.status.code(),
-            "role={role}"
-        );
-        assert_eq!(
-            flat_refusal.stdout, grouped_refusal.stdout,
-            "role={role} stdout mismatch"
-        );
+        assert_eq!(grouped_refusal.status.code(), Some(9), "role={role}");
     }
 
     // `arc replica export` remains distinct and still writes a replica bundle.

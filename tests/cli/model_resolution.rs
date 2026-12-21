@@ -56,7 +56,7 @@ fn writes_resolve_the_newest_selection_each_time_and_render_its_coordinate() {
     rows.push(assistant("a2", "2026-01-01T10:00:02Z", "high"));
     recording(&repo, &rows);
     acting(&repo)
-        .args(["comment", &change, "--body", "model switched"])
+        .args(["rounds", "comment", &change, "--body", "model switched"])
         .assert()
         .success();
     let events: Vec<Value> = stdout(acting(&repo).args(["events", "--change", &change]))
@@ -131,7 +131,7 @@ fn declarations_keep_both_values_in_ledger_journal_and_replica_events() {
     let change = begin(&repo);
     acting(&repo)
         .env("ARC_MODEL", "m#low")
-        .args(["comment", &change, "--body", "declared"])
+        .args(["rounds", "comment", &change, "--body", "declared"])
         .assert()
         .success();
     let events: Vec<Value> = stdout(acting(&repo).args(["events", "--change", &change]))
@@ -148,6 +148,7 @@ fn declarations_keep_both_values_in_ledger_journal_and_replica_events() {
     acting(&repo)
         .env("ARC_MODEL", "m#low")
         .args([
+            "rounds",
             "comment",
             &change,
             "--body",
@@ -537,7 +538,7 @@ fn snapshot_and_verification_share_one_invocations_model_observation() {
             );
         }
         acting(&repo)
-            .args(["comment", &change, "--body", "next invocation"])
+            .args(["rounds", "comment", &change, "--body", "next invocation"])
             .assert()
             .success();
         let events: Vec<Value> = stdout(acting(&repo).args(["events", "--change", &change]))
@@ -679,6 +680,7 @@ fn sessionless_subject_declares_only_the_workers_model() {
             cmd.args(["--model", model]);
         }
         stdout(cmd.args([
+            "rounds",
             "comment",
             &change,
             "--body",
@@ -1042,7 +1044,7 @@ fn assert_matrix_ambiguous(
     let rescue_text = stdout(
         repo.arc(&repo.root)
             .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
-            .args(["rescue", &change, "--transcript"]),
+            .args(["catchup", &change, "--transcript"]),
     );
     assert!(
         rescue_text.contains("Source: tapes"),
@@ -1058,7 +1060,7 @@ fn assert_matrix_ambiguous(
     let rescue_json: Value = serde_json::from_str(&stdout(
         repo.arc(&repo.root)
             .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
-            .args(["rescue", &change, "--transcript", "--json"]),
+            .args(["catchup", &change, "--transcript", "--json"]),
     ))
     .unwrap();
     let diag = rescue_json["transcript"]["lineage_diagnostic"]
@@ -1133,7 +1135,7 @@ fn assert_matrix_permitted(repo: &Repo, slug: &str) {
     let rescue_text = stdout(
         repo.arc(&repo.root)
             .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
-            .args(["rescue", &change, "--transcript"]),
+            .args(["catchup", &change, "--transcript"]),
     );
     assert!(
         !rescue_text.contains("- Subagents:"),
@@ -1142,7 +1144,7 @@ fn assert_matrix_permitted(repo: &Repo, slug: &str) {
     let rescue_json: Value = serde_json::from_str(&stdout(
         repo.arc(&repo.root)
             .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
-            .args(["rescue", &change, "--transcript", "--json"]),
+            .args(["catchup", &change, "--transcript", "--json"]),
     ))
     .unwrap();
     assert!(
@@ -1493,6 +1495,7 @@ fn stopped_children_matrix_truncated_unreadable_and_explicit_declaration() {
             .args([
                 "--actor",
                 "Lead Operator",
+                "rounds",
                 "comment",
                 &declared_change,
                 "--body",
@@ -1526,7 +1529,7 @@ fn stopped_children_matrix_truncated_unreadable_and_explicit_declaration() {
             .success();
         age_event(&repo, &declared_change, "claim-set", 5);
         let rescue_take = acting(&repo)
-            .args(["rescue", &declared_change, "--take"])
+            .args(["claim", &declared_change, "--take"])
             .output()
             .unwrap();
         assert!(rescue_take.status.success(), "{rescue_take:?}");
@@ -1603,13 +1606,13 @@ fn stopped_children_matrix_truncated_unreadable_and_explicit_declaration() {
             let rescue_json_out = repo
                 .arc(&repo.root)
                 .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
-                .args(["rescue", &change_for_rescue, "--transcript", "--json"])
+                .args(["catchup", &change_for_rescue, "--transcript", "--json"])
                 .output()
                 .unwrap();
             let rescue_text_out = repo
                 .arc(&repo.root)
                 .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
-                .args(["rescue", &change_for_rescue, "--transcript"])
+                .args(["catchup", &change_for_rescue, "--transcript"])
                 .output()
                 .unwrap();
             fs::set_permissions(&subagents_dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1775,7 +1778,7 @@ fn corroborated_missing_model_records_unavailable_cause_warns_once_and_recovers_
         ],
     );
     let next_ledger = acting(&repo)
-        .args(["comment", &change, "--body", "model now flushed"])
+        .args(["rounds", "comment", &change, "--body", "model now flushed"])
         .output()
         .unwrap();
     assert!(next_ledger.status.success(), "{next_ledger:?}");
@@ -2203,6 +2206,8 @@ fn model_unavailable_round_trips_and_historical_events_without_it_replay_cleanly
     // 1. Ledger export/import preserves `model_unavailable`.
     let ledger_bundle = alpha.home.join("change-bundle.json");
     stdout(acting(&alpha).args([
+        "replica",
+        "bundle",
         "export",
         &change,
         "--output",
@@ -2211,7 +2216,12 @@ fn model_unavailable_round_trips_and_historical_events_without_it_replay_cleanly
     let ledger_recipient = Repo::new();
     ledger_recipient
         .arc(&ledger_recipient.root)
-        .args(["import", ledger_bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "import",
+            ledger_bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let imported_events: Vec<Value> = stdout(
@@ -2253,13 +2263,13 @@ fn model_unavailable_round_trips_and_historical_events_without_it_replay_cleanly
     fs::write(&legacy_path, serde_json::to_vec(&legacy_bundle).unwrap()).unwrap();
     legacy_recipient
         .arc(&legacy_recipient.root)
-        .args(["import", legacy_path.to_str().unwrap()])
+        .args(["replica", "bundle", "import", legacy_path.to_str().unwrap()])
         .assert()
         .success();
     let reexported = json_stdout(
         legacy_recipient
             .arc(&legacy_recipient.root)
-            .args(["export", &change, "--output", "-"]),
+            .args(["replica", "bundle", "export", &change, "--output", "-"]),
     );
     assert!(reexported["events"][0].get("model_unavailable").is_none());
     let legacy_show = json_stdout(

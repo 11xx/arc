@@ -1278,6 +1278,7 @@ fn a_pass_recorded_before_a_rewrite_does_not_verify_the_rewritten_head() {
     assert_eq!(stage(&repo, &file, "i1")["stage"], "verified");
 
     stdout(repo.arc(&worktree).args([
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -2451,8 +2452,9 @@ fn pre_change_claims_surface_from_source_claim_and_live_lane() {
 
     // 4. Releasing the claim clears pre-change ownership.
     stdout(repo.arc(&repo.root).args([
-        "release-claim",
+        "claim",
         &todo,
+        "--release",
         "--session",
         "sess-claim",
         "--harness",
@@ -3924,7 +3926,7 @@ fn progress_proof_mode_and_proved_projection() {
     let events = stdout(repo.arc(&repo.root).args(["journal", "events"]));
     assert!(events.contains("\"event\":\"item-proof\""), "{events}");
     assert!(events.contains("\"event\":\"series-proof\""), "{events}");
-    let catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let catchup = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     assert!(catchup.contains("set proof mode of item i1"), "{catchup}");
     assert!(catchup.contains("set series proof mode"), "{catchup}");
     repo.arc(&repo.root)
@@ -5197,7 +5199,14 @@ fn settlement_separates_shipped_source_from_landing_and_later_receipts() {
     for _ in 0..2 {
         arc(&["verify", &id, "--all"]);
     }
-    arc(&["land", &first, &id, "--debt", "unreviewed members"]);
+    arc(&[
+        "integrate",
+        "--together",
+        &first,
+        &id,
+        "--debt",
+        "unreviewed members",
+    ]);
     let tip = git_out(root, &["rev-parse", "master"]);
     repo.arc(root)
         .args([
@@ -6057,10 +6066,13 @@ fn settlement_discharge_keeps_the_independent_deferred_finding() {
         progress(&repo, cwd, &["link", &file, item, &change]);
         declaration(&repo, cwd, &file, item, "not-applicable".into());
     }
-    stdout(
-        repo.arc(&wt)
-            .args(["finding", &change, "--summary", "Future investigation"]),
-    );
+    stdout(repo.arc(&wt).args([
+        "rounds",
+        "finding",
+        &change,
+        "--summary",
+        "Future investigation",
+    ]));
     let findings = json_stdout(
         repo.arc(&wt)
             .args(["findings", &change, "--format", "json"]),

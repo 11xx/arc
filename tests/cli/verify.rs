@@ -2766,14 +2766,21 @@ fn verify_attest_records_gate_evidence_without_running() {
 
     let bundle = repo.home.join("attested-bundle.json");
     repo.arc(&repo.root)
-        .args(["export", "feat-att", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "feat-att",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let destination = Repo::new();
     deliver_git_objects(&repo, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let imported_events = stdout(destination.arc(&destination.root).args([
@@ -3953,7 +3960,7 @@ fn change_flag_works_where_the_positional_does() {
         .assert()
         .failure()
         .stderr(predicates::str::contains("they disagree"));
-    let id = stdout(repo.arc(&worktree).args(["query", "--json"]));
+    let id = stdout(repo.arc(&worktree).args(["list", "--json"]));
     let id = serde_json::from_str::<serde_json::Value>(&id).unwrap();
     let full = id
         .as_array()
@@ -3970,7 +3977,7 @@ fn change_flag_works_where_the_positional_does() {
     // Commands that resolve the change themselves take the flag too, and
     // refuse a disagreeing pair on the same terms.
     repo.arc(&worktree)
-        .args(["--change", "flagged", "prompt"])
+        .args(["--change", "flagged", "status", "--line"])
         .assert()
         .success();
     repo.arc(&worktree)
@@ -4239,10 +4246,20 @@ fn parallel_refuses_dirty_worktree_and_waiver_cannot_green_unknown_cleanliness()
     let gate = &status["gates"][0];
     assert!(gate["worktree_dirty"].is_null(), "{status}");
     assert_eq!(gate["green_at_head"], false, "{status}");
-    let resume = stdout(repo.arc(&wt).args(["resume", "unknown-prov"]));
+    let resume = stdout(repo.arc(&wt).args(["catchup", "unknown-prov"]));
+    assert!(resume.contains("gates: 0/1 green"), "{resume}");
+    let check_out = repo
+        .arc(&wt)
+        .args(["check", "unknown-prov"])
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let check = String::from_utf8_lossy(&check_out);
     assert!(
-        resume.contains("not green at head: the worktree's cleanliness was not recorded"),
-        "{resume}"
+        check.contains("not green at head: the worktree's cleanliness was not recorded"),
+        "{check}"
     );
 }
 
@@ -4314,9 +4331,11 @@ fn dirty_gate_evidence_is_named_by_resume_check_and_the_next_action() {
         .assert()
         .success();
 
-    let resume = stdout(repo.arc(&wt).args(["resume", "named"]));
+    let resume = stdout(repo.arc(&wt).args(["catchup", "named"]));
     assert!(
-        resume.contains("unit: pass (not green at head: evidence recorded on a dirty worktree"),
+        resume.contains("(dirty)")
+            && resume.contains("gates: 0/1 green (failing: unit)")
+            && resume.contains("(clean_worktree:unit)"),
         "{resume}"
     );
 
@@ -4362,9 +4381,9 @@ fn dirty_gate_evidence_is_named_by_resume_check_and_the_next_action() {
         .args(["verify", "named", "--gate", "unit"])
         .assert()
         .success();
-    let resume = stdout(repo.arc(&wt).args(["resume", "named"]));
+    let resume = stdout(repo.arc(&wt).args(["catchup", "named"]));
     assert!(
-        resume.contains("unit: pass (undiscriminated) (declared by .arc/gates.toml)\n"),
+        resume.contains("(clean)") && !resume.contains("gates:"),
         "{resume}"
     );
 
@@ -8997,7 +9016,7 @@ Probe discriminates and sibling changes.
         .to_string();
     stdout(
         repo.arc(&repo.root)
-            .args(["release-hold", &change_id, &hold_id]),
+            .args(["hold", &change_id, "--release", &hold_id]),
     );
     let st_touch = json_stdout(repo.arc(&repo.root).args(["status", &change_id]));
     assert_eq!(st_touch["next_action"], "touch_sibling:missing.txt");

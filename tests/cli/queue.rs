@@ -661,6 +661,7 @@ fn queue_unresolved_projection_external_veto_requests_external_decision() {
     let (first, _) = approved(&repo, "external-first", "first.txt", "first\n");
     let (second, second_tree) = approved(&repo, "external-second", "second.txt", "second\n");
     stdout(repo.arc(&second_tree).args([
+        "rounds",
         "external",
         "verdict",
         &second,

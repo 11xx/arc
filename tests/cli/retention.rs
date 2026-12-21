@@ -68,6 +68,7 @@ pub(crate) fn collect_garbage(cwd: &Path) {
 
 fn trailer_args(from: &str) -> Vec<String> {
     [
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -150,7 +151,7 @@ fn a_signing_rewrite_keeps_the_reviewed_commit_reachable() {
     let change = only_change(&repo);
 
     arc_signing(&repo, &key, &worktree)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .assert()
         .success();
 
@@ -313,6 +314,7 @@ fn a_verdict_revision_no_pin_holds_is_retained_under_its_event() {
     let head = repo.head(&worktree);
     stdout(repo.arc(&worktree).args(["snapshot", "alpha"]));
     let recorded = stdout(repo.arc(&worktree).args([
+        "rounds",
         "external",
         "verdict",
         "alpha",
@@ -495,6 +497,7 @@ fn doctor_names_a_retained_commit_whose_object_is_gone() {
     // walk nonempty.
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -580,6 +583,8 @@ fn an_export_lists_the_retained_commit_and_an_import_retains_it() {
     source
         .arc(&worktree)
         .args([
+            "replica",
+            "bundle",
             "export",
             "alpha",
             "--output",
@@ -603,7 +608,7 @@ fn an_export_lists_the_retained_commit_and_an_import_retains_it() {
     deliver_git_objects(&source, &receiver);
     receiver
         .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
 
@@ -668,6 +673,8 @@ fn an_import_recreates_the_repository_scope_retention_its_rewrite_names() {
     source
         .arc(&worktree)
         .args([
+            "replica",
+            "bundle",
             "export",
             "alpha",
             "--output",
@@ -691,7 +698,7 @@ fn an_import_recreates_the_repository_scope_retention_its_rewrite_names() {
     deliver_git_objects(&source, &receiver);
     receiver
         .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     assert_eq!(retained(&receiver), vec![format!("{name} {tested}")]);
@@ -705,7 +712,14 @@ fn an_import_without_retention_still_works() {
     let bundle = source.home.join("bundle.json");
     source
         .arc(&worktree)
-        .args(["export", "alpha", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "alpha",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
@@ -722,7 +736,7 @@ fn an_import_without_retention_still_works() {
     deliver_git_objects(&source, &receiver);
     receiver
         .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
 
@@ -738,7 +752,14 @@ fn an_import_writes_no_ref_a_bundle_names_outside_retention() {
     let bundle = source.home.join("bundle.json");
     source
         .arc(&worktree)
-        .args(["export", "alpha", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "alpha",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let original: serde_json::Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
@@ -753,7 +774,7 @@ fn an_import_writes_no_ref_a_bundle_names_outside_retention() {
     let before = ref_snapshot(&receiver.root);
     receiver
         .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .failure()
         .stderr(predicates::str::contains("not a retention ref"));
@@ -768,7 +789,7 @@ fn an_import_writes_no_ref_a_bundle_names_outside_retention() {
     fs::write(&bundle, json_file_bytes(&mismatched)).unwrap();
     receiver
         .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     assert!(retained(&receiver).is_empty());
@@ -781,7 +802,7 @@ fn integration_releases_the_pin_and_keeps_the_retained_commit() {
     let (worktree, old) = approved_change(&repo, "alpha");
     let change = only_change(&repo);
     arc_signing(&repo, &key, &worktree)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .assert()
         .success();
 

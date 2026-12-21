@@ -55,10 +55,15 @@ fn blocker_chain_transitions_and_suggests_ready_alternatives() {
         1
     );
     assert_eq!(b_status["suggested_alternatives"][0]["slug"], "chain-a");
-    let blocker_status: serde_json::Value = serde_json::from_str(&stdout(
-        repo.arc(&repo.root).args(["blocker-status", "chain-b"]),
-    ))
-    .unwrap();
+    let blocker_status_out = repo
+        .arc(&repo.root)
+        .args(["is-blocked", "chain-b", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let blocker_status: serde_json::Value = serde_json::from_slice(&blocker_status_out).unwrap();
     assert_eq!(blocker_status["schema"], "arc-blocker-status/1");
     assert_eq!(blocker_status["blocked"], true);
     assert_eq!(blocker_status["blockers_ready"][0]["slug"], "chain-a");
@@ -117,10 +122,15 @@ fn superseded_prerequisites_resolve_after_successor_integration() {
         .args(["close", &prerequisite, "--superseded", &successor])
         .assert()
         .success();
-    let wedged: serde_json::Value = serde_json::from_str(&stdout(
-        repo.arc(&repo.root).args(["blocker-status", &dependent]),
-    ))
-    .unwrap();
+    let wedged_out = repo
+        .arc(&repo.root)
+        .args(["is-blocked", &dependent, "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let wedged: serde_json::Value = serde_json::from_slice(&wedged_out).unwrap();
     assert_eq!(wedged["blocked"], true);
     assert_eq!(wedged["blockers_ready"][0]["status"], "wedged");
 
@@ -162,11 +172,15 @@ fn superseded_prerequisites_resolve_after_successor_integration() {
         .args(["close", &third, "--assert-integrated", "HEAD"])
         .assert()
         .success();
-    let transitive: serde_json::Value = serde_json::from_str(&stdout(
-        repo.arc(&repo.root)
-            .args(["blocker-status", &transitive_dependent]),
-    ))
-    .unwrap();
+    let transitive_out = repo
+        .arc(&repo.root)
+        .args(["is-blocked", &transitive_dependent, "--json"])
+        .assert()
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    let transitive: serde_json::Value = serde_json::from_slice(&transitive_out).unwrap();
     assert_eq!(transitive["blocked"], false);
     assert_eq!(
         transitive["blockers_ready"][0]["status"],
@@ -218,11 +232,15 @@ fn wedged_prerequisites_report_recovery_and_stay_blocked() {
         .assert()
         .success();
     replace_closure_successor(&repo, &raw_missing, "missing-successor");
-    let missing: serde_json::Value = serde_json::from_str(&stdout(
-        repo.arc(&repo.root)
-            .args(["blocker-status", &raw_dependent]),
-    ))
-    .unwrap();
+    let missing_out = repo
+        .arc(&repo.root)
+        .args(["is-blocked", &raw_dependent, "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let missing: serde_json::Value = serde_json::from_slice(&missing_out).unwrap();
     assert_eq!(missing["blocked"], true);
     assert_eq!(missing["blockers_ready"][0]["status"], "wedged");
 
@@ -237,11 +255,15 @@ fn wedged_prerequisites_report_recovery_and_stay_blocked() {
         .args(["close", &second, "--superseded", &first])
         .assert()
         .success();
-    let cycle: serde_json::Value = serde_json::from_str(&stdout(
-        repo.arc(&repo.root)
-            .args(["blocker-status", &cycle_dependent]),
-    ))
-    .unwrap();
+    let cycle_out = repo
+        .arc(&repo.root)
+        .args(["is-blocked", &cycle_dependent, "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let cycle: serde_json::Value = serde_json::from_slice(&cycle_out).unwrap();
     assert_eq!(cycle["blocked"], true);
     assert_eq!(cycle["blockers_ready"][0]["status"], "wedged");
 }
@@ -271,6 +293,8 @@ fn imported_change_can_remove_missing_blocker() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "dependent-change",
             "--output",
@@ -284,7 +308,7 @@ fn imported_change_can_remove_missing_blocker() {
     destination
         .arc(&destination.root)
         .env("ARC_ROLE", "implementer")
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let blocked: serde_json::Value = serde_json::from_str(&stdout(
@@ -373,7 +397,7 @@ fn query_tags_batch_views_and_actionable_errors() {
     ]));
 
     let query = stdout(repo.arc(&repo.root).args([
-        "query",
+        "list",
         "--status",
         "open",
         "--target",
@@ -423,7 +447,7 @@ fn query_tags_batch_views_and_actionable_errors() {
         .success();
     let extra = stdout(
         repo.arc(&repo.root)
-            .args(["query", "--tag", "#extra", "--json"]),
+            .args(["list", "--tag", "#extra", "--json"]),
     );
     let rows: serde_json::Value = serde_json::from_str(&extra).unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 1);
@@ -432,21 +456,28 @@ fn query_tags_batch_views_and_actionable_errors() {
     // Metadata events remain first-class through deterministic transfer.
     let bundle = repo.home.join("tagged-a.json");
     repo.arc(&repo.root)
-        .args(["export", "tagged-a", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "tagged-a",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let destination = Repo::new();
     deliver_git_objects(&repo, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicates::str::contains("unknown event type").not());
     let transferred = stdout(
         destination
             .arc(&destination.root)
-            .args(["query", "--tag", "#extra", "--json"]),
+            .args(["list", "--tag", "#extra", "--json"]),
     );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&transferred)

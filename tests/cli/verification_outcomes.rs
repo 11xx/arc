@@ -307,7 +307,14 @@ fn retired_bypass_import_grants_nothing() {
     let input = source.home.join("bypass.json");
     source
         .arc(&wt)
-        .args(["export", &id, "--output", input.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &id,
+            "--output",
+            input.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let receiver = Repo::new();
@@ -317,7 +324,7 @@ fn retired_bypass_import_grants_nothing() {
     receiver.declare_gates_locally(BYPASSABLE);
     receiver
         .arc(&receiver.root)
-        .args(["import", input.to_str().unwrap()])
+        .args(["replica", "bundle", "import", input.to_str().unwrap()])
         .assert()
         .success();
     let s = json_stdout(receiver.arc(&receiver.root).args(["status", &id]));
@@ -348,7 +355,14 @@ fn bypass_history_landing(composed: bool) {
     historical_bypass(&repo, &wt, &upper, "docs");
     let before = repo.head(&repo.root);
     repo.arc(&repo.root)
-        .args(["land", &lower, &upper, "--debt", "review remains owed"])
+        .args([
+            "integrate",
+            "--together",
+            &lower,
+            &upper,
+            "--debt",
+            "review remains owed",
+        ])
         .assert()
         .code(5);
     assert_eq!(repo.head(&repo.root), before);

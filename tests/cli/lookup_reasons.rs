@@ -189,7 +189,13 @@ fn declared_identity_records_the_store_verdict_on_every_write() {
     let opened_claude = stdout(acting(&repo).args(["begin", "corroborated-claude"]));
     let change = opened_change_id(&opened_claude);
     acting(&repo)
-        .args(["comment", &change, "--body", "declared and corroborated"])
+        .args([
+            "rounds",
+            "comment",
+            &change,
+            "--body",
+            "declared and corroborated",
+        ])
         .assert()
         .success();
     let events: Vec<Value> = stdout(acting(&repo).args(["events", "--change", &change]))
@@ -256,6 +262,7 @@ fn a_broken_config_warns_once_and_continues_without_detection() {
         .env("CODEX_HOME", repo.home.join("codex-state"))
         .env("CODEX_THREAD_ID", CODEX_SESSION)
         .args([
+            "rounds",
             "comment",
             &change,
             "--body",

@@ -36,13 +36,20 @@ fn ledger_with_import() -> Repo {
     let bundle = source.home.join("received.json");
     source
         .arc(&source.root)
-        .args(["export", &imported, "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &imported,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let repo = Repo::new();
     deliver_git_objects(&source, &repo);
     repo.arc(&repo.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let (dispatched, _, _) = change_with_patchset(&repo, "dispatched");

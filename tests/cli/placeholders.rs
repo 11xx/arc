@@ -106,7 +106,7 @@ fn empty_session_actors_refuse_patchset_contributors_before_mutation() {
         &["done", &change],
         &["review", &change, "--snapshot", "--verdict", "comment-only"],
         &["rebase", &change],
-        &["squash", &change, "-m", "feat: one"],
+        &["snapshot", &change, "--squash", "-m", "feat: one"],
     ];
     for args in commands {
         for value in ["codex:", "claude:   "] {
@@ -332,6 +332,7 @@ fn placeholder_declared_identity_refuses_under_dry_run() {
     let before = event_count(&repo, &change);
 
     let stderr = refused(repo.arc(&worktree).env("ARC_MODEL", "unknown").args([
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -815,6 +816,7 @@ fn appended_role_trailers_refuse_placeholders_before_any_commit_moves() {
         for dry_run in [true, false] {
             let mut command = repo.arc(&worktree);
             command.args([
+                "history",
                 "rewrite",
                 "trailers",
                 "--from",
@@ -837,6 +839,7 @@ fn appended_role_trailers_refuse_placeholders_before_any_commit_moves() {
     // A key outside the roles travels as written.
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -854,6 +857,7 @@ fn appended_role_trailers_refuse_placeholders_before_any_commit_moves() {
         .success();
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -939,6 +943,7 @@ fn trailer_edits_refuse_the_acting_session_as_a_model() {
         for dry_run in [true, false] {
             let mut command = repo.arc(&worktree);
             command.args([
+                "history",
                 "rewrite",
                 "trailers",
                 "--from",
@@ -1357,6 +1362,7 @@ fn invalid_sessionless_subject_models_refuse_even_with_a_flag() {
         &format!("{UUID}#high"),
     ] {
         let stderr = refused(repo.arc(&repo.root).args([
+            "rounds",
             "comment",
             &change,
             "--body",
