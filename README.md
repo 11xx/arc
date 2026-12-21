@@ -68,10 +68,10 @@ arc diff radio-refill-fix --findings
 arc review radio-refill-fix --snapshot --verdict approved
 
 arc check radio-refill-fix             # show what blocks integration
-arc integrate radio-refill-fix --cleanup
+arc land radio-refill-fix --cleanup
 ```
 
-`arc integrate` merges only the patchset a verdict approved: a new commit
+`arc land` merges only the patchset a verdict approved: a new commit
 makes the approval stale, unless a recorded rewrite changed nothing but
 signatures. It also requires every gate the profile names to be green for the
 tree the merge would ship, no open blocking finding, no active hold, and every
