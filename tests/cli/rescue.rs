@@ -2195,3 +2195,136 @@ fn catchup_session_read_only_and_claim_take_release_and_hold_release() {
     ]));
     assert!(release_out.contains("released"), "{release_out}");
 }
+
+#[test]
+fn catchup_reads_artifact_and_change_transcript_read_only() {
+    let repo = Repo::new();
+    let note_out = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "note",
+        "rescue-parity-art",
+        "--title",
+        "Rescue Parity Artifact",
+    ]));
+    let file = Path::new(note_out.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    repo.arc(&repo.root)
+        .env("ARC_ACTOR", "alice")
+        .env("ARC_HARNESS", "codex")
+        .env("ARC_SESSION", "sess-artifact-owner")
+        .args(["claim", &file])
+        .assert()
+        .success();
+
+    let art_json = json_stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "bob")
+            .env("ARC_HARNESS", "claude")
+            .env("ARC_SESSION", "sess-reader")
+            .args(["catchup", &file, "--json"]),
+    );
+    let art_rescue = json_stdout(repo.arc(&repo.root).args(["rescue", &file, "--json"]));
+    assert_eq!(art_json["file"], art_rescue["file"], "{art_json}");
+    assert_eq!(
+        art_json["claims"][0]["owner"]["session"], "sess-artifact-owner",
+        "catchup <ARTIFACT.md> must not mutate the claim: {art_json}"
+    );
+
+    let art_transcript = repo
+        .arc(&repo.root)
+        .args(["catchup", &file, "--transcript"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&art_transcript.get_output().stderr);
+    assert!(stderr.contains("checkpoints"), "{stderr}");
+
+    let (change_id, wt) = begin(&repo, "catchup-transcript");
+    let session = "019f0000-0000-7000-8000-000000000077";
+    let claude_dir = repo.home.join(".claude/projects/-catchup-tx");
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::write(
+        claude_dir.join(format!("{session}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "sessionId": session,
+                "cwd": &wt,
+                "timestamp": "2026-12-13T00:00:00Z",
+                "message": { "role": "user", "content": "first prompt" }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "sessionId": session,
+                "cwd": &wt,
+                "timestamp": "2026-12-13T00:00:05Z",
+                "message": { "role": "user", "content": "second prompt" }
+            })
+        ),
+    )
+    .unwrap();
+    repo.arc(&wt)
+        .env("ARC_ACTOR", "alice")
+        .env("ARC_HARNESS", "claude")
+        .env("ARC_SESSION", session)
+        .args(["claim"])
+        .assert()
+        .success();
+
+    let change_tx = json_stdout(
+        repo.arc(&repo.root)
+            .env("ARC_ACTOR", "bob")
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "sess-reader")
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .args([
+                "catchup",
+                &change_id,
+                "--transcript",
+                "--tail",
+                "2",
+                "--json",
+            ]),
+    );
+    assert_eq!(change_tx["schema"], "arc-rescue/5", "{change_tx}");
+    assert_eq!(change_tx["change_id"], change_id, "{change_tx}");
+    assert_eq!(
+        change_tx["transcript"]["turns"].as_array().unwrap().len(),
+        2,
+        "{change_tx}"
+    );
+
+    // Read-only: claim owner did not change.
+    let owner =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["status", &change_id, "--get", "claim.owner.session"]),
+        );
+    assert_eq!(owner.trim(), session);
+
+    // Bare `arc catchup --transcript` inside a change worktree infers the change read-only.
+    let inferred_tx = json_stdout(
+        repo.arc(&wt)
+            .env("ARC_ACTOR", "bob")
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", "sess-reader")
+            .env("CLAUDE_CONFIG_DIR", repo.home.join(".claude"))
+            .args(["catchup", "--transcript", "--tail", "1", "--json"]),
+    );
+    assert_eq!(inferred_tx["schema"], "arc-rescue/5", "{inferred_tx}");
+    assert_eq!(inferred_tx["change_id"], change_id, "{inferred_tx}");
+    assert_eq!(
+        inferred_tx["transcript"]["turns"].as_array().unwrap().len(),
+        1,
+        "{inferred_tx}"
+    );
+    let owner_after =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["status", &change_id, "--get", "claim.owner.session"]),
+        );
+    assert_eq!(owner_after.trim(), session);
+}

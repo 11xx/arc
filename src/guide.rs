@@ -578,17 +578,20 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     typed evidence. They grant no permission, approval or lease. A correction
     can stand independently of delivery, acknowledgement and result evidence.
 
-  arc catchup [CHANGE] [--json]
+  arc catchup [CHANGE|ARTIFACT.md] [--json]
     Single read-only orientation entry point (never creates `.git/arc`). Bare
     `arc catchup` renders the project view (adding a one-line `arc catchup
     <change>` hint inside an open change's worktree). Positional CHANGE gives a
     4-part summary plus kept context and journal handoff (`arc-resume/8` with
-    `--json`). Modes: `--session [ID] [--transcript]` (session view, opt-in
-    transcript), `--thread [LINK|t3:ID] [--with-delegates]` (`declared`,
+    `--json`), or read-only rescue with `--transcript [--tail N]`. A bare `.md`
+    artifact renders read-only rescue. Modes: `--assigned-to <HARNESS>`
+    (filters ledger buckets), `--session [ID] [--transcript]` (session view,
+    opt-in transcript), `--thread [LINK|t3:ID] [--with-delegates]` (`declared`,
     `recorded`, and advisory `inferred` `t3-projection` sources; refuses bare
-    IDs, missing current thread, and env mismatches), `--journal [--all]
-    [--json]`, `--startup [--json]` (`arc-startup/1`, zero T3 reads), and
-    `--workspace|--here [--all] [--json]`.
+    IDs, missing current thread, and env mismatches), `--journal [--archived|
+    --all] [--json]`, `--startup [--subject-only|--item SERIES:ITEM|--journal
+    FILE] [--startup-context GEN [--since FILE --since-sha256 HEX]] [--json]`
+    (`arc-startup/1`, zero T3 reads), and `--workspace|--here [--all] [--json]`.
     `arc catchup --sessions 5` ranks sessions across harnesses by recorded
     activity; writers stay visible without recordings. Each backend runs once;
     warnings name failures and scan bounds. Seven-day activity without filings
@@ -604,7 +607,8 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     Takeover: `arc claim <change> --take`; release: `arc claim --release
     [--outcome paused|abandoned|expired]` and `arc hold <change> --release`.
     Statusline: `arc status --line` (text). Folds: `arc is-blocked --json`,
-    `arc list --debt` (plus filters), and `arc message <change> --list`.
+    `arc list --debt` (plus filters), and `arc message [change] --list [--type
+    T] [--severity S] [--since TS] [--json]`.
   arc journal reconcile --help   Local filing cohorts, overlap and gaps. Pickup and landing leave acceptance open.
   arc journal reconcile FILE --history   Prior reasoning, typed evidence and withdrawals.
   arc journal filed [--session ID] [--stale 14] [--json]

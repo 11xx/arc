@@ -1858,8 +1858,15 @@ fn duplicate_folds_cover_status_line_is_blocked_list_and_message_list() {
             .args(["message", &id_b, "--list"]),
     );
     assert!(msg_text.contains("ready to roll"), "{msg_text}");
+    let filtered_msg = json_stdout(
+        repo.arc(&repo.root)
+            .env_remove("ARC_ACTOR")
+            .env_remove("ARC_HARNESS")
+            .env_remove("ARC_SESSION")
+            .args(["message", &id_b, "--list", "--type", "note", "--json"]),
+    );
+    assert_eq!(filtered_msg.as_array().unwrap().len(), 1, "{filtered_msg}");
     for bad in [
-        vec!["message", id_b.as_str(), "--list", "--type", "note"],
         vec!["message", id_b.as_str(), "--list", "--summary", "nope"],
         vec!["message", id_b.as_str(), "--list", "--detail", "nope"],
     ] {
@@ -3019,4 +3026,195 @@ fn catchup_reports_and_clears_t3_checkout_residue() {
         clean_json.get("t3_checkout_residue").is_none(),
         "{clean_json}"
     );
+}
+
+#[test]
+fn catchup_journal_archived_matches_journal_catchup_archived() {
+    let repo = Repo::new();
+    let note_out = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "note",
+        "cold-entry",
+        "--title",
+        "Cold Entry",
+    ]));
+    let file = Path::new(note_out.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    repo.arc(&repo.root)
+        .args(["journal", "archive", &file])
+        .assert()
+        .success();
+
+    let canonical_json =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["catchup", "--journal", "--archived", "--json"]),
+        );
+    let legacy_json =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "catchup", "--archived", "--json"]),
+        );
+    assert_eq!(canonical_json["schema"], legacy_json["schema"]);
+    assert_eq!(canonical_json["artifacts"], legacy_json["artifacts"]);
+    let canonical_text = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--archived"]),
+    );
+    assert!(canonical_text.contains(&file), "{canonical_text}");
+    let legacy_text = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "catchup", "--archived"]),
+    );
+    assert_eq!(canonical_text, legacy_text);
+}
+
+#[test]
+fn catchup_assigned_to_filters_ledger_buckets_like_inbox() {
+    let repo = Repo::new();
+    let id_codex = opened_change_id(&stdout(
+        repo.arc(&repo.root).args(["begin", "assigned-codex"]),
+    ));
+    let id_claude = opened_change_id(&stdout(
+        repo.arc(&repo.root).args(["begin", "assigned-claude"]),
+    ));
+    repo.arc(&repo.root)
+        .args(["metadata", &id_codex, "--assign", "codex"])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args(["metadata", &id_claude, "--assign", "claude"])
+        .assert()
+        .success();
+
+    let catchup_json = json_stdout(repo.arc(&repo.root).args([
+        "catchup",
+        "--sessions",
+        "0",
+        "--assigned-to",
+        "codex",
+        "--json",
+    ]));
+    let inbox_json =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["inbox", "--assigned-to", "codex", "--json"]),
+        );
+    assert_eq!(catchup_json["ledger"]["assigned_to"], "codex");
+    assert_eq!(
+        catchup_json["ledger"]["in_progress"],
+        inbox_json["in_progress"]
+    );
+    let rendered = catchup_json["ledger"].to_string();
+    assert!(rendered.contains(&id_codex), "{rendered}");
+    assert!(!rendered.contains(&id_claude), "{rendered}");
+
+    let catchup_text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["catchup", "--sessions", "0", "--assigned-to", "codex"]),
+        );
+    let ledger_section = catchup_text
+        .split("worktrees:")
+        .next()
+        .unwrap_or(&catchup_text);
+    assert!(ledger_section.contains(&id_codex), "{catchup_text}");
+    assert!(!ledger_section.contains(&id_claude), "{catchup_text}");
+}
+
+#[test]
+fn message_list_global_and_filtered_matches_messages() {
+    let repo = Repo::new();
+    let id_a = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "msg-a"])));
+    let id_b = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "msg-b"])));
+    repo.arc(&repo.root)
+        .args([
+            "message",
+            &id_a,
+            "--type",
+            "note",
+            "--severity",
+            "info",
+            "--summary",
+            "alpha note",
+        ])
+        .assert()
+        .success();
+    repo.arc(&repo.root)
+        .args([
+            "message",
+            &id_b,
+            "--type",
+            "discovery",
+            "--severity",
+            "warning",
+            "--summary",
+            "beta warning",
+        ])
+        .assert()
+        .success();
+
+    let all_via_message = json_stdout(
+        repo.arc(&repo.root)
+            .env_remove("ARC_ACTOR")
+            .env_remove("ARC_HARNESS")
+            .env_remove("ARC_SESSION")
+            .args(["message", "--list", "--json"]),
+    );
+    let all_via_messages = json_stdout(repo.arc(&repo.root).args(["messages", "--json"]));
+    assert_eq!(all_via_message, all_via_messages);
+    assert_eq!(all_via_message.as_array().unwrap().len(), 2);
+
+    let filtered_global = json_stdout(
+        repo.arc(&repo.root)
+            .env_remove("ARC_ACTOR")
+            .env_remove("ARC_HARNESS")
+            .env_remove("ARC_SESSION")
+            .args([
+                "message",
+                "--list",
+                "--type",
+                "discovery",
+                "--severity",
+                "warning",
+                "--json",
+            ]),
+    );
+    assert_eq!(filtered_global.as_array().unwrap().len(), 1);
+    assert_eq!(filtered_global[0]["summary"], "beta warning");
+
+    let filtered_change = json_stdout(repo.arc(&repo.root).args([
+        "message",
+        &id_a,
+        "--list",
+        "--type",
+        "note",
+        "--severity",
+        "info",
+        "--json",
+    ]));
+    assert_eq!(filtered_change.as_array().unwrap().len(), 1);
+    assert_eq!(filtered_change[0]["summary"], "alpha note");
+
+    let since_future = json_stdout(repo.arc(&repo.root).args([
+        "message",
+        "--list",
+        "--since",
+        "2099-01-01T00:00:00Z",
+        "--json",
+    ]));
+    assert_eq!(since_future.as_array().unwrap().len(), 0);
+
+    let text = stdout(
+        repo.arc(&repo.root)
+            .env_remove("ARC_ACTOR")
+            .env_remove("ARC_HARNESS")
+            .env_remove("ARC_SESSION")
+            .args(["message", "--list", "--type", "discovery"]),
+    );
+    assert!(text.contains("beta warning"), "{text}");
+    assert!(!text.contains("alpha note"), "{text}");
 }

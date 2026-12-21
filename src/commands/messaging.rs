@@ -2231,6 +2231,7 @@ pub fn catchup(
     limit: Option<usize>,
     sessions: usize,
     all: bool,
+    assigned_to: Option<&str>,
     json: bool,
 ) -> Result<i32> {
     let unowned_limit = limit.unwrap_or(if all { 10 } else { 1 });
@@ -2332,8 +2333,16 @@ pub fn catchup(
             )
         });
         let inbox_and_reports = match &store {
-            Some(store) => collect_inbox_with_reports(ctx, store, Some(&states), None),
-            None => Ok((crate::inbox::Inbox::new(None), BTreeMap::new())),
+            Some(store) => collect_inbox_with_reports(ctx, store, Some(&states), assigned_to),
+            None => Ok((
+                crate::inbox::Inbox::new(
+                    assigned_to
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                ),
+                BTreeMap::new(),
+            )),
         };
         let (forks, unowned, worktrees, sibling_activity, sibling_warnings) = surface_handle
             .join()

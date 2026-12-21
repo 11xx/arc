@@ -6571,3 +6571,214 @@ fn catchup_session_surfaces_non_authoritative_t3_thread_context() {
         "{text}"
     );
 }
+
+#[test]
+fn catchup_startup_parity_flags_and_t3_privacy_wall() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    let (id, wt, _head) = change_with_patchset(&repo, "parity-startup");
+    let note_out = stdout(repo.arc(&repo.root).args([
+        "journal",
+        "note",
+        "startup-parity-note",
+        "--title",
+        "Startup Parity Note",
+    ]));
+    let note_file = Path::new(note_out.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    repo.arc(&repo.root)
+        .args([
+            "progress",
+            "start",
+            "parity-series",
+            "--title",
+            "Parity Series",
+            "--item",
+            "i1:first parity item",
+        ])
+        .assert()
+        .success();
+
+    // --subject-only parity
+    let catchup_so =
+        json_stdout(
+            repo.arc(&wt)
+                .args(["catchup", "--startup", "--subject-only", &id, "--json"]),
+        );
+    let resume_so =
+        json_stdout(
+            repo.arc(&wt)
+                .args(["resume", "--startup", "--subject-only", &id, "--json"]),
+        );
+    assert_eq!(catchup_so["schema"], "arc-startup/1");
+    assert_eq!(catchup_so["incomplete"], true);
+    assert_eq!(catchup_so["change"], resume_so["change"]);
+
+    // --item parity
+    let catchup_item = json_stdout(repo.arc(&repo.root).args([
+        "catchup",
+        "--startup",
+        "--item",
+        "parity-series:i1",
+        "--json",
+    ]));
+    let resume_item = json_stdout(repo.arc(&repo.root).args([
+        "resume",
+        "--startup",
+        "--item",
+        "parity-series:i1",
+        "--json",
+    ]));
+    assert_eq!(catchup_item["schema"], "arc-startup/1");
+    assert_eq!(catchup_item["items"], resume_item["items"]);
+
+    // --journal <FILE> parity
+    let catchup_journal = json_stdout(repo.arc(&repo.root).args([
+        "catchup",
+        "--startup",
+        "--journal",
+        &note_file,
+        "--json",
+    ]));
+    let resume_journal = json_stdout(repo.arc(&repo.root).args([
+        "resume",
+        "--startup",
+        "--journal",
+        &note_file,
+        "--json",
+    ]));
+    assert_eq!(catchup_journal["schema"], "arc-startup/1");
+    assert_eq!(catchup_journal["sources"], resume_journal["sources"]);
+
+    // --startup-context / --since / --since-sha256 parity
+    let identity = [
+        "--actor",
+        "tester",
+        "--harness",
+        "test",
+        "--session",
+        "session-catchup-delta",
+    ];
+    let prior_out = repo
+        .arc(&wt)
+        .args(identity)
+        .args([
+            "catchup",
+            "--startup",
+            "--startup-context",
+            "generation-one",
+            &id,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(prior_out.status.success(), "{prior_out:?}");
+    let (prior_path, prior_sha) = prior_file(&repo, &prior_out.stdout);
+    let delta = json_stdout(
+        repo.arc(&wt)
+            .args(identity)
+            .args([
+                "catchup",
+                "--startup",
+                "--startup-context",
+                "generation-one",
+                &id,
+                "--since",
+            ])
+            .arg(&prior_path)
+            .args(["--since-sha256", &prior_sha, "--json"]),
+    );
+    assert_eq!(delta["schema"], "arc-startup/1");
+    assert_eq!(delta["comparison"]["state"], "observed-only", "{delta}");
+    assert_eq!(delta["comparison"]["reader_changed"], false, "{delta}");
+
+    // Usage errors exit 2 when --startup is absent or --journal lacks <FILE> with --startup.
+    repo.arc(&repo.root)
+        .args(["catchup", "--journal", &note_file])
+        .assert()
+        .code(2);
+    repo.arc(&repo.root)
+        .args(["catchup", "--startup", "--journal"])
+        .assert()
+        .code(2);
+    repo.arc(&wt)
+        .args(["catchup", "--since"])
+        .arg(&prior_path)
+        .assert()
+        .code(2);
+
+    // I12: zero T3 projection reads on `catchup --startup`.
+    let env_id = "44444444-2222-4333-8444-555555555599";
+    let native_session = "019f0000-0000-7000-8000-000000000099";
+    let thread_id = "t3-catchup-startup-forbidden";
+    write_t3_delegate_fixture(
+        &repo.home.join(".t3"),
+        Some(env_id),
+        &[(
+            thread_id,
+            "Catchup Startup Forbidden",
+            "codex",
+            native_session,
+        )],
+        &[T3FixtureDelegate {
+            subagent_id: "sub-catchup-startup-1",
+            thread_id,
+            child_thread_id: Some("t3-child-catchup-startup-1"),
+            origin: "app_owned",
+            status: "running",
+            driver: "codex",
+        }],
+    );
+    let link = format!("t3-thread://v2/{env_id}/{thread_id}");
+    let trap_bin = repo.home.join("trap-bin-catchup");
+    fs::create_dir_all(&trap_bin).unwrap();
+    let marker = repo.home.join("sqlite3-catchup-invoked");
+    let trap_script = trap_bin.join("sqlite3");
+    fs::write(
+        &trap_script,
+        format!(
+            "#!/bin/sh\necho called > \"{}\"\nexit 99\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&trap_script, fs::Permissions::from_mode(0o755)).unwrap();
+    let trap_path = format!(
+        "{}:{}",
+        trap_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    for args in [
+        vec!["catchup", "--startup", "--json"],
+        vec!["catchup", "--startup", "--subject-only", &id, "--json"],
+        vec!["catchup", "--startup", "--journal", &note_file, "--json"],
+    ] {
+        let output = repo
+            .arc(&wt)
+            .env("ARC_HARNESS", "codex")
+            .env("ARC_SESSION", native_session)
+            .env("ARC_SESSION_LINK", &link)
+            .env("T3CODE_THREAD_ID", thread_id)
+            .env("ARC_TRACE", "1")
+            .env("PATH", &trap_path)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "arc {args:?}: {output:?}");
+        assert!(!marker.exists(), "arc {args:?} invoked sqlite3");
+        let err_text = String::from_utf8_lossy(&output.stderr);
+        let out_text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !err_text.contains("t3_advisory_reads"),
+            "arc {args:?}: {err_text}"
+        );
+        assert!(
+            !out_text.contains("t3_delegates") && !out_text.contains("t3-thread://"),
+            "arc {args:?}: {out_text}"
+        );
+    }
+}

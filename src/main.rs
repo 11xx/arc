@@ -1508,14 +1508,17 @@ enum Cmd {
     /// Append or list structured cross-change announcements (never policy input)
     Message {
         /// Change the announcement is recorded against or listed for
-        change: String,
-        /// List messages recorded against this change instead of appending one (read-only)
+        /// (omit with --list to scan across open and closed changes)
+        #[arg(required_unless_present = "list")]
+        change: Option<String>,
+        /// List recorded messages instead of appending one (read-only).
+        /// Omit CHANGE to scan across open and closed changes, newest first
         #[arg(
             long,
-            conflicts_with_all = ["message_type", "summary", "detail", "delivery_file"]
+            conflicts_with_all = ["summary", "detail", "delivery_file"]
         )]
         list: bool,
-        /// Announcement class (required when recording)
+        /// Announcement class (required when recording; filters when listing)
         #[arg(long = "type", value_enum, required_unless_present = "list")]
         message_type: Option<MessageType>,
         /// Required single-line summary when recording
@@ -1533,6 +1536,11 @@ enum Cmd {
         /// Advisory severity (defaults to info when recording; filters when listing)
         #[arg(long, value_enum)]
         severity: Option<MessageSeverity>,
+        /// With --list, only messages created at or after this ISO 8601 instant.
+        /// Imports preserve origin timestamps; replay without this filter to
+        /// recover older imported messages
+        #[arg(long, requires = "list")]
+        since: Option<String>,
     },
     /// Scan messages across open and closed changes (newest first)
     ///
@@ -4414,8 +4422,10 @@ enum Cmd {
     /// `intake: <name>: unavailable (<reason>)` and `{name, unavailable}`,
     /// and leaves the exit code alone. Nothing configured prints no intake line.
     Catchup {
-        /// Change to orient on (renders the 4-part summary, or arc-resume/8 JSON with --json)
-        #[arg(conflicts_with_all = ["session", "journal", "workspace", "here", "transcript"])]
+        /// Change or bare `.md` journal artifact to orient on. A change renders
+        /// the 4-part summary (arc-resume/8 JSON with --json), or read-only rescue
+        /// with --transcript; a `.md` artifact renders read-only rescue
+        #[arg(conflicts_with_all = ["session", "journal", "workspace", "here", "thread", "assigned_to", "archived", "item"])]
         change: Option<String>,
         /// Inspect an active or interrupted session read-only (defaults to the most recent session)
         #[arg(
@@ -4423,7 +4433,7 @@ enum Cmd {
             value_name = "ID",
             num_args = 0..=1,
             default_missing_value = "",
-            conflicts_with_all = ["change", "journal", "startup", "workspace", "here", "thread"]
+            conflicts_with_all = ["change", "journal", "startup", "workspace", "here", "thread", "assigned_to", "archived", "subject_only", "item"]
         )]
         session: Option<String>,
         /// Orient on a T3 thread (t3-thread://v2/<env>/<thread>, t3-thread://v1/<thread>, or t3:<id>)
@@ -4432,26 +4442,54 @@ enum Cmd {
             value_name = "THREAD",
             num_args = 0..=1,
             default_missing_value = "",
-            conflicts_with_all = ["change", "startup", "journal", "workspace", "here", "session"]
+            conflicts_with_all = ["change", "startup", "journal", "workspace", "here", "session", "assigned_to", "archived", "subject_only", "item", "transcript"]
         )]
         thread: Option<String>,
         /// With --thread, also match native sessions from T3 child delegate threads
         #[arg(long, requires = "thread")]
         with_delegates: bool,
-        /// Render the project journal orientation view (same read-only view as `arc journal catchup`)
-        #[arg(long, conflicts_with_all = ["change", "session", "startup", "workspace", "here", "transcript"])]
-        journal: bool,
+        /// Without --startup, render the project journal orientation view (same
+        /// read-only view as `arc journal catchup`). With --startup, inspect one
+        /// bare local journal filename including archived evidence
+        #[arg(
+            long,
+            value_name = "FILE",
+            num_args = 0..=1,
+            default_missing_value = "",
+            conflicts_with_all = ["change", "change_flag", "session", "thread", "workspace", "here", "transcript", "subject_only", "item", "assigned_to"]
+        )]
+        journal: Option<String>,
+        /// With --journal, list cold archived artifacts (the journal tail remains hot)
+        #[arg(
+            long,
+            requires = "journal",
+            conflicts_with_all = ["startup", "change", "session", "thread", "workspace", "here", "assigned_to"]
+        )]
+        archived: bool,
         /// Emit bounded arc-startup/1 context with zero T3 projection reads
-        #[arg(long, conflicts_with_all = ["transcript", "workspace", "here", "session", "journal", "get", "fields"])]
+        #[arg(long, conflicts_with_all = ["transcript", "workspace", "here", "session", "thread", "archived", "assigned_to", "get", "fields"])]
         startup: bool,
+        #[command(flatten)]
+        comparison: context::startup::Comparison,
+        /// Inspect an exact CHANGE or --change without checking peers. Always
+        /// incomplete. Supply fresh --actor, --harness and --session together
+        /// to compare the claim. See arc guide orient for routing limits
+        #[arg(long, requires = "startup", conflicts_with_all = ["journal", "item", "assigned_to"])]
+        subject_only: bool,
+        /// Inspect one local progress item by series name or filename and item ID
+        #[arg(long, value_name = "SERIES:ITEM", requires = "startup", conflicts_with_all = ["change", "change_flag", "subject_only", "session", "thread", "journal", "workspace", "here", "assigned_to"])]
+        item: Option<String>,
+        /// Restrict the ledger queue buckets to changes assigned to this harness
+        #[arg(long = "assigned-to", conflicts_with_all = ["change", "session", "thread", "journal", "archived", "startup", "workspace", "here", "transcript", "subject_only", "item"])]
+        assigned_to: Option<String>,
         /// Render the cross-project workspace orientation view
-        #[arg(long, conflicts_with_all = ["change", "session", "journal", "startup", "transcript"])]
+        #[arg(long, conflicts_with_all = ["change", "session", "journal", "archived", "startup", "transcript", "assigned_to", "subject_only", "item"])]
         workspace: bool,
         /// Scope the workspace orientation view to projects under the current directory
-        #[arg(long, conflicts_with_all = ["change", "session", "journal", "startup", "transcript"])]
+        #[arg(long, conflicts_with_all = ["change", "session", "journal", "archived", "startup", "transcript", "assigned_to", "subject_only", "item"])]
         here: bool,
-        /// With --session, include the session's sensitive transcript (opt-in only)
-        #[arg(long, requires = "session", conflicts_with_all = ["change", "journal", "startup", "workspace", "here"])]
+        /// Include a rescued change or session's sensitive transcript (read-only, opt-in only)
+        #[arg(long, conflicts_with_all = ["journal", "archived", "startup", "workspace", "here", "thread", "assigned_to", "subject_only", "item"])]
         transcript: bool,
         /// Maximum operator turns to include from the transcript
         #[arg(long, default_value_t = 5, requires = "transcript")]
@@ -7583,21 +7621,31 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
     // A host entering a new context can inherit all three declarations
     // from the previous caller. Only a complete set of flags is a fresh
     // comparison input for exact subject inspection or a prior view.
-    if matches!(
-        &cli.cmd,
-        Some(Cmd::Resume { subject_only, comparison, .. })
-            if *subject_only || comparison.requested()
-    ) {
-        let resume = matches.subcommand_matches("resume");
-        if !typed_on_command_line(resume, "harness")
-            || !typed_on_command_line(resume, "session")
-            || cli
-                .actor
-                .as_deref()
-                .is_none_or(|actor| actor.trim().is_empty())
-        {
-            cli.harness = None;
-            cli.session = None;
+    if let Some((subcommand, subject_only, comparison)) = match &cli.cmd {
+        Some(Cmd::Resume {
+            subject_only,
+            comparison,
+            ..
+        }) => Some(("resume", *subject_only, comparison)),
+        Some(Cmd::Catchup {
+            subject_only,
+            comparison,
+            ..
+        }) => Some(("catchup", *subject_only, comparison)),
+        _ => None,
+    } {
+        if subject_only || comparison.requested() {
+            let sub = matches.subcommand_matches(subcommand);
+            if !typed_on_command_line(sub, "harness")
+                || !typed_on_command_line(sub, "session")
+                || cli
+                    .actor
+                    .as_deref()
+                    .is_none_or(|actor| actor.trim().is_empty())
+            {
+                cli.harness = None;
+                cli.session = None;
+            }
         }
     }
     if let Some(Cmd::Query { actor, harness, .. }) = cli.cmd.as_mut() {
@@ -7617,12 +7665,26 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
         }
     }
     if let Some(Cmd::Catchup {
+        startup,
+        journal,
         session,
         thread,
         target_harness,
         ..
     }) = cli.cmd.as_mut()
     {
+        if !*startup && journal.as_deref().is_some_and(|file| !file.is_empty()) {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--journal <FILE> requires --startup",
+            ));
+        }
+        if *startup && journal.as_deref().is_some_and(str::is_empty) {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::ValueValidation,
+                "--journal requires a <FILE> value with --startup",
+            ));
+        }
         let catchup = matches.subcommand_matches("catchup");
         if !typed_on_command_line(catchup, "thread") {
             *thread = None;
@@ -9322,6 +9384,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             detail,
             json,
             severity,
+            since,
             delivery_file,
         } => {
             if list {
@@ -9332,14 +9395,15 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 };
                 commands::messages(
                     &ctx,
-                    Some(&change),
-                    None,
+                    change.as_deref(),
+                    message_type,
                     severity,
-                    None,
+                    since,
                     list_json || json_selected,
                 )?;
                 return Ok(0);
             }
+            let change = change.context("missing change")?;
             let metadata = match json {
                 None => None,
                 Some(raw) if raw.is_empty() => {
@@ -10187,62 +10251,9 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     tail,
                 )
             } else {
-                match artifact(&ctx, explicit.as_deref())? {
-                    Some(file) => {
-                        if transcript {
-                            bail!(
-                                "--transcript reads the session recorded against a change; \
-                                 an artifact's record of what happened is its checkpoints"
-                            );
-                        }
-                        journal::rescue_artifact(&ctx, &file, json, take)
-                    }
-                    None => match explicit {
-                        Some(reference) => {
-                            let change = infer(Some(&reference))?;
-                            commands::rescue(
-                                &ctx,
-                                Some(&change),
-                                None,
-                                None,
-                                None,
-                                json,
-                                take,
-                                transcript,
-                                tail,
-                            )
-                        }
-                        None => match infer(None) {
-                            Ok(change) => commands::rescue(
-                                &ctx,
-                                Some(&change),
-                                None,
-                                None,
-                                None,
-                                json,
-                                take,
-                                transcript,
-                                tail,
-                            ),
-                            Err(infer_err) => {
-                                if take {
-                                    return Err(infer_err);
-                                }
-                                commands::rescue(
-                                    &ctx,
-                                    None,
-                                    None,
-                                    None,
-                                    Some(infer_err),
-                                    json,
-                                    false,
-                                    transcript,
-                                    tail,
-                                )
-                            }
-                        },
-                    },
-                }
+                dispatch_rescue_subject(
+                    &ctx, explicit, take, transcript, tail, json, &artifact, &infer,
+                )
             }
         }
         Cmd::Prompt { change } => {
@@ -11685,7 +11696,12 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             thread,
             with_delegates,
             journal,
+            archived,
             startup,
+            comparison,
+            subject_only,
+            item,
+            assigned_to,
             workspace,
             here,
             transcript,
@@ -11697,40 +11713,40 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             target_harness,
         } => {
             if flag_change.is_some()
-                && (journal || session.is_some() || thread.is_some() || workspace || here)
+                && (journal.is_some()
+                    || item.is_some()
+                    || session.is_some()
+                    || thread.is_some()
+                    || workspace
+                    || here
+                    || assigned_to.is_some())
             {
-                bail!("--change conflicts with --journal, --session, --thread, --workspace, and --here");
+                bail!(
+                    "--change conflicts with --journal, --item, --session, --thread, \
+                     --workspace, --here, and --assigned-to"
+                );
             }
             if startup {
-                use clap::{Args as _, FromArgMatches as _};
-                let comparison = {
-                    let cmd = context::startup::Comparison::augment_args(
-                        clap::Command::new("startup").arg(
-                            clap::Arg::new("startup")
-                                .long("startup")
-                                .action(clap::ArgAction::SetTrue),
-                        ),
-                    );
-                    let matches = cmd.try_get_matches_from(["startup"])?;
-                    context::startup::Comparison::from_arg_matches(&matches)?
-                };
                 context::startup::print(
                     &ctx,
                     role,
                     (change.as_deref(), flag_change.as_deref()),
-                    None,
-                    false,
+                    journal
+                        .as_deref()
+                        .map(context::startup::Anchor::Artifact)
+                        .or_else(|| item.as_deref().map(context::startup::Anchor::Item)),
+                    subject_only,
                     json,
                     comparison,
                 );
                 Ok(0)
-            } else if journal {
+            } else if journal.is_some() {
                 journal::run(
                     &ctx,
                     journal::JournalCmd::Catchup {
                         limit,
                         json,
-                        archived: all,
+                        archived: archived || all,
                     },
                     false,
                 )
@@ -11766,11 +11782,27 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     commands::WorkspaceView::Inbox { scope }
                 };
                 commands::workspace(&ctx, view, json)
+            } else if transcript {
+                let explicit = select(change)?;
+                dispatch_rescue_subject(&ctx, explicit, false, true, tail, json, &artifact, &infer)
             } else if let Some(reference) = select(change)? {
-                context::catchup_change(&ctx, &reference, json || json_selected, None, None)?;
-                Ok(0)
+                if reference.ends_with(".md") {
+                    dispatch_rescue_subject(
+                        &ctx,
+                        Some(reference),
+                        false,
+                        false,
+                        tail,
+                        json,
+                        &artifact,
+                        &infer,
+                    )
+                } else {
+                    context::catchup_change(&ctx, &reference, json || json_selected, None, None)?;
+                    Ok(0)
+                }
             } else {
-                commands::catchup(&ctx, limit, sessions, all, json)
+                commands::catchup(&ctx, limit, sessions, all, assigned_to.as_deref(), json)
             }
         }
         Cmd::Fr { write } => journal::feature_request(&ctx, write),
@@ -11781,6 +11813,75 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         Cmd::Journal { cmd, global } => {
             journal::run(&ctx, cmd.expect("bare group returned earlier"), global)
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_rescue_subject(
+    ctx: &commands::Ctx,
+    explicit: Option<String>,
+    take: bool,
+    transcript: bool,
+    tail: usize,
+    json: bool,
+    artifact: &impl Fn(&commands::Ctx, Option<&str>) -> Result<Option<String>>,
+    infer: &impl Fn(Option<&str>) -> Result<String>,
+) -> Result<i32> {
+    match artifact(ctx, explicit.as_deref())? {
+        Some(file) => {
+            if transcript {
+                bail!(
+                    "--transcript reads the session recorded against a change; \
+                     an artifact's record of what happened is its checkpoints"
+                );
+            }
+            journal::rescue_artifact(ctx, &file, json, take)
+        }
+        None => match explicit {
+            Some(reference) => {
+                let change = infer(Some(&reference))?;
+                commands::rescue(
+                    ctx,
+                    Some(&change),
+                    None,
+                    None,
+                    None,
+                    json,
+                    take,
+                    transcript,
+                    tail,
+                )
+            }
+            None => match infer(None) {
+                Ok(change) => commands::rescue(
+                    ctx,
+                    Some(&change),
+                    None,
+                    None,
+                    None,
+                    json,
+                    take,
+                    transcript,
+                    tail,
+                ),
+                Err(infer_err) => {
+                    if take {
+                        return Err(infer_err);
+                    }
+                    commands::rescue(
+                        ctx,
+                        None,
+                        None,
+                        None,
+                        Some(infer_err),
+                        json,
+                        false,
+                        transcript,
+                        tail,
+                    )
+                }
+            },
+        },
     }
 }
 
