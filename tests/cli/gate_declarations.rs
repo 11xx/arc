@@ -70,7 +70,7 @@ fn a_deleted_gate_is_still_owed_from_the_change_worktree_and_the_target() {
 
     for cwd in [&worktree, &repo.root] {
         repo.arc(cwd)
-            .args(["integrate", "drops-guard"])
+            .args(["land", "drops-guard"])
             .assert()
             .failure()
             .stderr(predicates::str::contains("Gate `guard` is not green"));
@@ -201,7 +201,7 @@ fn a_gate_the_change_adds_is_owed_beside_the_targets() {
 
     for cwd in [&worktree, &repo.root] {
         repo.arc(cwd)
-            .args(["integrate", "adds-gate"])
+            .args(["land", "adds-gate"])
             .assert()
             .failure()
             .stderr(predicates::str::contains("Gate `extra` is not green"));
@@ -218,7 +218,7 @@ fn a_gate_the_change_adds_is_owed_beside_the_targets() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "adds-gate"])
+        .args(["land", "adds-gate"])
         .assert()
         .success();
 }
@@ -239,7 +239,7 @@ fn an_edited_gate_command_is_judged_by_the_targets_command() {
         .assert()
         .success();
     repo.arc(&worktree)
-        .args(["integrate", "edits-command"])
+        .args(["land", "edits-command"])
         .assert()
         .success();
 }
@@ -268,7 +268,7 @@ fn a_target_command_that_fails_refuses_and_names_the_declaration_evaluated() {
 
     for cwd in [&worktree, &repo.root] {
         repo.arc(cwd)
-            .args(["integrate", "weakens-command"])
+            .args(["land", "weakens-command"])
             .assert()
             .failure()
             .stderr(
@@ -302,7 +302,7 @@ fn a_change_cannot_loosen_the_targets_review_policy() {
 
     for cwd in [&worktree, &repo.root] {
         repo.arc(cwd)
-            .args(["integrate", "loosens-policy"])
+            .args(["land", "loosens-policy"])
             .assert()
             .failure();
         assert_eq!(
@@ -345,7 +345,7 @@ fn a_change_whose_target_branch_is_gone_is_blocked_and_refused() {
             .code(6)
             .stdout(predicates::str::contains("`staging` cannot be resolved"));
         repo.arc(cwd)
-            .args(["integrate", "orphaned"])
+            .args(["land", "orphaned"])
             .assert()
             .code(6)
             .stderr(
@@ -430,9 +430,6 @@ fn proposing_branch_cannot_weaken_destination_budget_mode_or_budget() {
         .assert()
         .success();
     let before = repo.head(&repo.root);
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .code(5);
+    repo.arc(&repo.root).args(["land", &id]).assert().code(5);
     assert_eq!(repo.head(&repo.root), before);
 }

@@ -807,7 +807,7 @@ fn integration_releases_the_pin_and_keeps_the_retained_commit() {
         .success();
 
     repo.arc(&repo.root)
-        .args(["integrate", "alpha"])
+        .args(["land", "alpha"])
         .assert()
         .success();
 

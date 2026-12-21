@@ -7,7 +7,7 @@ const AUDITOR_MODEL: &str = "fixture-other#high";
 fn integrated_owing(repo: &Repo, slug: &str, extra: &[&str]) {
     snapshotted(repo, slug);
     repo.arc(&repo.root)
-        .args(["integrate", slug, "--debt", "no reviewer reachable"])
+        .args(["land", slug, "--debt", "no reviewer reachable"])
         .args(extra)
         .assert()
         .success();
@@ -161,7 +161,7 @@ fn eligible_refusing_audit_discharges_ineligible_review() {
     super::ineligible_review::read_change(&repo, "ineligible");
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "ineligible",
             "--debt",
             "same-model read only",

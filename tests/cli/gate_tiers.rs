@@ -212,7 +212,7 @@ fn publication_guard_checks_the_target_and_reuses_only_its_own_full_pass() {
     let opened = json_stdout(arc(&repo, &wt).args(["show", "--json"]));
     let id = opened["change_id"].as_str().unwrap();
     arc(&repo, &repo.root)
-        .args(["integrate", id, "--debt", "Fixture retains missing review"])
+        .args(["land", id, "--debt", "Fixture retains missing review"])
         .assert()
         .success();
     arc(&repo, &repo.root)

@@ -348,12 +348,12 @@ impl GateStatus {
                 return Some(match &self.evaluated_tree {
                     Some(tree) => format!(
                         "no clean checkout holds the merged tree {tree}, so the declared \
-                         environment probe ran nowhere; arc integrate evaluates it in a \
+                         environment probe ran nowhere; arc land evaluates it in a \
                          checkout of its own"
                     ),
                     None => "no clean checkout holds the head's tree, so the declared \
                              environment probe ran nowhere; run this from the change's worktree \
-                             with its head checked out and clean, or arc integrate evaluates it \
+                             with its head checked out and clean, or arc land evaluates it \
                              in a checkout of its own"
                         .into(),
                 });
@@ -5997,7 +5997,7 @@ fn missing_role_trailers_advisory(
     };
     let detail = if policy.contribution.is_none() && policy.trailers.auto {
         format!(
-            "projected contribution trailers missing: {details}; `arc integrate` and `arc integrate --together` \
+            "projected contribution trailers missing: {details}; `arc land` and `arc land --together` \
              auto-stamp them by default (or run {remedy} before integration for PRs or with \
              `--no-trailers`); appending complete role trailers preserves approvals, debt waivers, \
              and gates"

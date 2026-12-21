@@ -332,7 +332,7 @@ fn resigning_the_history_leaves_every_recorded_revision_resolvable() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "alpha"])
+        .args(["land", "alpha"])
         .assert()
         .success();
 
@@ -363,7 +363,7 @@ fn resigning_the_history_leaves_every_recorded_revision_resolvable() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "beta"])
+        .args(["land", "beta"])
         .assert()
         .success();
 
@@ -1550,7 +1550,7 @@ fn editing_trailers_recreates_the_edited_commit_and_everything_on_it() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "alpha"])
+        .args(["land", "alpha"])
         .assert()
         .success();
 

@@ -649,7 +649,7 @@ impl LandsWithReport {
         let mut cross = self.open_cross_repo.clone();
         cross.sort();
         all.extend(cross);
-        format!("arc integrate --together {}", all.join(" "))
+        format!("arc land --together {}", all.join(" "))
     }
 }
 
@@ -892,7 +892,7 @@ pub fn lands_with_report_ignoring(
 pub fn refuse_pending(state: &ChangeState) -> Result<()> {
     if let Some(attempt) = &state.pending_landing {
         bail!(
-            "{} is a member of pending landing {attempt}; finish it with `arc integrate --recover \
+            "{} is a member of pending landing {attempt}; finish it with `arc land --recover \
              {attempt}` before any other terminal transition",
             state.change_id
         );
@@ -965,7 +965,7 @@ pub struct LandArgs {
     pub max_attempts: u32,
     /// Skip automatic contribution trailer stamping for every landed member.
     pub no_trailers: bool,
-    /// Post-landing member cleanup override (`Some(true)` from `arc integrate --together --cleanup` or `--discard`).
+    /// Post-landing member cleanup override (`Some(true)` from `arc land --together --cleanup` or `--discard`).
     pub cleanup: Option<bool>,
     /// Discard scope override paired with `cleanup`.
     pub discard: Option<crate::style::Discard>,
@@ -1258,7 +1258,7 @@ fn plan(
             return refuse(
                 Blocker::LandingPending.exit_code(),
                 format!(
-                    "{} is a member of pending landing {pending}; finish it with `arc integrate --recover \
+                    "{} is a member of pending landing {pending}; finish it with `arc land --recover \
                      --recover {pending}`",
                     member.change_id
                 ),
@@ -1376,7 +1376,7 @@ fn plan(
             return refuse(
                 Blocker::LandsWith.exit_code(),
                 format!(
-                    "{} must land with {}, which this landing leaves out: arc integrate --together {}",
+                    "{} must land with {}, which this landing leaves out: arc land --together {}",
                     member.change_id,
                     missing.join(", "),
                     all.join(" ")
@@ -2554,7 +2554,7 @@ fn format_cross_repo_command(groups: &[RepoGroup], extras: &[String]) -> String 
             parts.push(extra.clone());
         }
     }
-    format!("arc integrate --together {}", parts.join(" "))
+    format!("arc land --together {}", parts.join(" "))
 }
 
 /// Phase 1 read-only preflight for a repository contributing one change to a
@@ -2586,7 +2586,7 @@ fn preflight_single_member(
             Blocker::LandingPending.exit_code(),
             format!(
                 "{}::{change_id} is a member of pending landing {pending}; finish it with \
-                 `arc integrate --recover {pending}`",
+                 `arc land --recover {pending}`",
                 group.project
             ),
         );
@@ -2846,14 +2846,14 @@ fn print_partial_landing_recovery(
             let change_id = &failed.group.member_ids[0];
             eprintln!(
                 "  1. In {}: if {} moved, run `arc rebase {change_id}` (then re-verify/review as \
-                 needed), and finish with `arc integrate {change_id}`",
+                 needed), and finish with `arc land {change_id}`",
                 failed.group.anchor.display(),
                 failed.target_branch
             );
         } else {
             eprintln!(
                 "  1. In {}: resolve the failure (e.g. `arc rebase <change>` if {} moved), then \
-                 finish with `arc integrate --together {}`",
+                 finish with `arc land --together {}`",
                 failed.group.anchor.display(),
                 failed.target_branch,
                 failed.group.member_ids.join(" ")
@@ -2868,7 +2868,7 @@ fn print_partial_landing_recovery(
         }
         eprintln!(
             "  1. In {}: resolve the failure (e.g. `arc rebase {}` if {} moved, then re-verify/\
-             review as needed), and finish the remaining repositories with `arc integrate --together {}`",
+             review as needed), and finish the remaining repositories with `arc land --together {}`",
             failed.group.anchor.display(),
             failed.group.member_ids[0],
             failed.target_branch,
@@ -4578,7 +4578,7 @@ fn commit(
             }
             Err(rollback) => Err(error.context(format!(
                 "the target checkout could not be updated and restoring the target failed \
-                 ({rollback:#}); run `arc integrate --recover {attempt}`"
+                 ({rollback:#}); run `arc land --recover {attempt}`"
             ))),
         };
     }
@@ -4956,7 +4956,7 @@ fn finish_attempt(ctx: &Ctx, attempt: &str) -> Result<i32> {
             eprintln!(
                 "Cannot recover landing {attempt}: {target} is at {}, the attempt started at {} \
                  and {}; arc did not authorize that movement, so nothing closes. Inspect the \
-                 target, then `arc integrate --abandon {attempt} --reason <why>`",
+                 target, then `arc land --abandon {attempt} --reason <why>`",
                 target_now
                     .as_deref()
                     .map(crate::render::short_sha)
@@ -4985,7 +4985,7 @@ fn abandon_command(ctx: &Ctx, attempt: &str, reason: &str) -> Result<i32> {
         bail!("landing {attempt} completed; there is nothing to abandon");
     }
     if gitio::fresh_read(|| gitio::ref_value(&ctx.cwd, &landing::applied_ref(attempt)))?.is_some() {
-        bail!("landing {attempt} moved its target; finish it with `arc integrate --recover {attempt}`");
+        bail!("landing {attempt} moved its target; finish it with `arc land --recover {attempt}`");
     }
     abandon_locked(ctx, &store, attempt, reason)?;
     drop(locks);

@@ -1118,7 +1118,7 @@ fn doctor_counts_debt_as_the_ledger_reads_it_after_a_history_rewrite() {
     let base = repo.head(&repo.root);
     change_with_patchset(&repo, "rewritten");
     repo.arc(&repo.root)
-        .args(["integrate", "rewritten", "--debt", "no reviewer reachable"])
+        .args(["land", "rewritten", "--debt", "no reviewer reachable"])
         .assert()
         .success();
     let out = stdout(repo.arc(&repo.root).args([

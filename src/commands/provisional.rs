@@ -57,7 +57,7 @@ fn select(
         return refuse_selection(
             17,
             format!(
-                "replica {} holds authority; use ordinary integrate",
+                "replica {} holds authority; use ordinary `arc land`",
                 local.name
             ),
         );
@@ -184,7 +184,7 @@ fn select(
                 let routing = replica
                     .map(|name| format!("--for-replica {}", crate::context::shell_quote(name)))
                     .unwrap_or_else(|| "--for-forge REFERENCE".into());
-                return refuse_selection(17, format!("authority has no holder (offer {:?}); explicit --for-replica or --for-forge routing is required\nTry: arc integrate {} --provisional --dry-run --into {} {routing}", offer.map(|offer| &offer.offer_id), state.change_id, crate::context::shell_quote(&branch)));
+                return refuse_selection(17, format!("authority has no holder (offer {:?}); explicit --for-replica or --for-forge routing is required\nTry: arc land {} --provisional --dry-run --into {} {routing}", offer.map(|offer| &offer.offer_id), state.change_id, crate::context::shell_quote(&branch)));
             }
         },
         _ => bail!("conflicting --for-replica/--for-forge or blank forge recipient"),
@@ -638,7 +638,7 @@ impl PendingTransition {
             observation_errors,
             intent_retained: intent_path.exists(),
             intent_path: intent_path.display().to_string(),
-            recovery_command: format!("arc integrate {} --provisional", intent.event.change_id),
+            recovery_command: format!("arc land {} --provisional", intent.event.change_id),
         })
     }
 
@@ -820,7 +820,7 @@ fn retry_command(change: &str, branch: &str, replica: Option<&str>, forge: Optio
         _ => String::new(),
     };
     format!(
-        "arc integrate {change} --provisional --into {}{routing}",
+        "arc land {change} --provisional --into {}{routing}",
         crate::context::shell_quote(branch)
     )
 }

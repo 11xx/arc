@@ -102,7 +102,7 @@ pub struct PolicyFile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Trailers {
     /// Automatically stamp missing projected contribution trailers during
-    /// `arc integrate` and `arc land`. Defaults to `true`.
+    /// `arc land` and `arc land --together`. Defaults to `true`.
     pub auto: bool,
 }
 

@@ -1528,7 +1528,7 @@ fn watch_integrated_returns_after_real_integration() {
         "watch returned before the change was integrated"
     );
     repo.arc(&repo.root)
-        .args(["integrate", "watch-integrated"])
+        .args(["land", "watch-integrated"])
         .assert()
         .success();
     assert!(wait_for_exit(&mut child).success());
@@ -1901,7 +1901,7 @@ fn debt_opened_from(repo: &Repo, slug: &str, harness: &str) -> String {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", slug, "--debt", "no reviewer reachable"])
+        .args(["land", slug, "--debt", "no reviewer reachable"])
         .assert()
         .success();
     opened_change_id(&opened)

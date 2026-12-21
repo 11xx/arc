@@ -174,7 +174,7 @@ fn appending_a_reviewer_keeps_the_approval_and_integration_authority() {
         .success()
         .stdout(predicates::str::contains("patchset: ps-01 (unchanged)"));
     repo.arc(&repo.root)
-        .args(["integrate", "alpha"])
+        .args(["land", "alpha"])
         .assert()
         .success();
     let state = json_stdout(repo.arc(&repo.root).args(["show", "alpha", "--json"]));

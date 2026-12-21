@@ -43,7 +43,7 @@ fn integrated_debt(repo: &Repo, slug: &str, path: &str, content: &str, reason: &
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", slug, "--debt", reason])
+        .args(["land", slug, "--debt", reason])
         .assert()
         .success();
     change_id
@@ -187,7 +187,7 @@ fn audit_diff_integrated_uses_the_recorded_range() {
             .args(["review", "ranged", "--verdict", "approved"]),
     );
     repo.arc(&repo.root)
-        .args(["integrate", "ranged"])
+        .args(["land", "ranged"])
         .assert()
         .success();
 
@@ -297,7 +297,7 @@ fn declared_debt_lets_a_self_approved_change_integrate() {
         .success();
     repo.arc(&worktree).args(["check", "owed"]).assert().code(0);
     repo.arc(&repo.root)
-        .args(["integrate", "owed"])
+        .args(["land", "owed"])
         .assert()
         .success();
 
@@ -314,7 +314,7 @@ fn the_basis_records_a_waiver_only_when_it_authorized_the_merge() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "owed-basis");
     repo.arc(&repo.root)
-        .args(["integrate", "owed-basis", "--debt", "no reviewer reachable"])
+        .args(["land", "owed-basis", "--debt", "no reviewer reachable"])
         .assert()
         .success();
     let event: serde_json::Value = serde_json::from_str(
@@ -367,7 +367,7 @@ fn integrate_declares_the_debt_in_one_step() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "onestep");
     repo.arc(&repo.root)
-        .args(["integrate", "onestep", "--debt", "quota exhausted"])
+        .args(["land", "onestep", "--debt", "quota exhausted"])
         .assert()
         .success();
     let ids = stdout(repo.arc(&repo.root).args(["list", "--debt"]));
@@ -384,7 +384,7 @@ fn invalid_integrate_selection_does_not_declare_debt() {
 
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "bad-selection",
             "--tag",
             "#bad-selection",
@@ -423,7 +423,7 @@ fn execution_roles_protect_audit_waivers_and_verdicts() {
         .code(9);
 
     repo.arc(&repo.root)
-        .args(["integrate", "role-boundary", "--debt", "lead waiver"])
+        .args(["land", "role-boundary", "--debt", "lead waiver"])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -447,7 +447,7 @@ fn audit_discharges_the_debt_without_rewriting_the_shipped_verdict() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "audited");
     repo.arc(&repo.root)
-        .args(["integrate", "audited", "--debt", "quota exhausted"])
+        .args(["land", "audited", "--debt", "quota exhausted"])
         .assert()
         .success();
 
@@ -494,7 +494,7 @@ fn audit_findings_are_recorded_and_kept_out_of_the_shipped_findings() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "withfindings");
     repo.arc(&repo.root)
-        .args(["integrate", "withfindings", "--debt", "quota"])
+        .args(["land", "withfindings", "--debt", "quota"])
         .assert()
         .success();
 
@@ -706,7 +706,7 @@ fn dry_run_integrate_declares_no_debt() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "dry");
     repo.arc(&repo.root)
-        .args(["integrate", "dry", "--dry-run", "--debt", "quota"])
+        .args(["land", "dry", "--dry-run", "--debt", "quota"])
         .assert()
         .success()
         .stdout(predicates::str::contains("would declare debt"));
@@ -795,7 +795,7 @@ fn outstanding_debt_appears_in_the_inbox_and_catchup_after_closure() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "queued");
     repo.arc(&repo.root)
-        .args(["integrate", "queued", "--debt", "quota exhausted"])
+        .args(["land", "queued", "--debt", "quota exhausted"])
         .assert()
         .success();
 
@@ -866,7 +866,7 @@ fn doctor_reports_an_undischarged_obligation() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "unaudited");
     repo.arc(&repo.root)
-        .args(["integrate", "unaudited", "--debt", "no reviewer"])
+        .args(["land", "unaudited", "--debt", "no reviewer"])
         .assert()
         .success();
     let report = json_stdout(repo.arc(&repo.root).args(["doctor", "--json"]));
@@ -1079,7 +1079,7 @@ fn audit_findings_are_listed_separately_and_pointed_at() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "readable");
     repo.arc(&repo.root)
-        .args(["integrate", "readable", "--debt", "quota"])
+        .args(["land", "readable", "--debt", "quota"])
         .assert()
         .success();
     let path = repo.home.join("f.json");
@@ -1287,7 +1287,7 @@ fn sarif_keeps_a_finding_its_own_history_leaves_unresolved() {
     };
     assert_reported("on the open change");
     repo.arc(&repo.root)
-        .args(["integrate", "sarif-own", "--debt", "quota"])
+        .args(["land", "sarif-own", "--debt", "quota"])
         .assert()
         .success();
     assert_reported("after it shipped");
@@ -1298,7 +1298,7 @@ fn sarif_keeps_an_audit_finding_its_dispositions_leave_unresolved() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "sarif-audit");
     repo.arc(&repo.root)
-        .args(["integrate", "sarif-audit", "--debt", "quota"])
+        .args(["land", "sarif-audit", "--debt", "quota"])
         .assert()
         .success();
     let path = repo.home.join("audit-findings.json");
@@ -1380,7 +1380,7 @@ fn review_lists_every_finding_that_shipped_unresolved_with_its_later_history() {
             .success();
     }
     repo.arc(&repo.root)
-        .args(["integrate", change, "--debt", "quota"])
+        .args(["land", change, "--debt", "quota"])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -1495,7 +1495,7 @@ fn import_refuses_a_post_integration_disposition_its_change_could_not_take() {
         .success();
     source
         .arc(&source.root)
-        .args(["integrate", "crafted", "--debt", "quota"])
+        .args(["land", "crafted", "--debt", "quota"])
         .assert()
         .success();
     source
@@ -1675,7 +1675,7 @@ fn a_finding_released_at_ship_takes_no_disposition_after_integration() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "released", "--debt", "quota"])
+        .args(["land", "released", "--debt", "quota"])
         .assert()
         .success();
 
@@ -1763,7 +1763,7 @@ fn finding_left_open_at_ship(repo: &Repo, slug: &str) -> String {
         .unwrap()
         .to_string();
     repo.arc(&repo.root)
-        .args(["integrate", slug, "--debt", "quota"])
+        .args(["land", slug, "--debt", "quota"])
         .assert()
         .success();
     finding_id
@@ -1776,7 +1776,7 @@ fn an_author_cannot_discharge_its_own_debt_by_approving() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "selfaudit");
     repo.arc(&repo.root)
-        .args(["integrate", "selfaudit", "--debt", "quota"])
+        .args(["land", "selfaudit", "--debt", "quota"])
         .assert()
         .success();
 
@@ -1818,7 +1818,7 @@ fn audit_events_survive_a_bundle_round_trip() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "roundtrip");
     repo.arc(&repo.root)
-        .args(["integrate", "roundtrip", "--debt", "quota"])
+        .args(["land", "roundtrip", "--debt", "quota"])
         .assert()
         .success();
     let bundle = repo.home.join("bundle.json");
@@ -1899,7 +1899,7 @@ fn an_open_change_with_a_debt_is_not_yet_owed_work() {
 
     // Once it ships, the obligation becomes actionable.
     repo.arc(&repo.root)
-        .args(["integrate", "pending"])
+        .args(["land", "pending"])
         .assert()
         .success();
     let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
@@ -1937,7 +1937,7 @@ fn a_declared_debt_stands_in_for_a_verdict_nobody_recorded() {
 
     // One invocation: the merge happens and the obligation is recorded.
     repo.arc(&repo.root)
-        .args(["integrate", "unreviewed", "--debt", "no reviewer reachable"])
+        .args(["land", "unreviewed", "--debt", "no reviewer reachable"])
         .assert()
         .success();
 
@@ -1988,7 +1988,7 @@ fn a_declared_debt_does_not_overrule_a_reviewer_who_refused() {
         .assert()
         .code(3);
     repo.arc(&repo.root)
-        .args(["integrate", "refused"])
+        .args(["land", "refused"])
         .assert()
         .failure();
 
@@ -2031,7 +2031,7 @@ fn a_refused_integration_retried_with_the_same_debt_records_it_once() {
 
     for _ in 0..2 {
         repo.arc(&repo.root)
-            .args(["integrate", "retried", "--debt", "shipping anyway"])
+            .args(["land", "retried", "--debt", "shipping anyway"])
             .assert()
             .code(3);
     }
@@ -2044,7 +2044,7 @@ fn a_refused_integration_retried_with_the_same_debt_records_it_once() {
     assert_eq!(debts(), 1);
 
     repo.arc(&repo.root)
-        .args(["integrate", "retried", "--debt", "another reason"])
+        .args(["land", "retried", "--debt", "another reason"])
         .assert()
         .code(3);
     assert_eq!(debts(), 2);
@@ -2086,7 +2086,7 @@ fn a_declared_debt_does_not_overrule_a_stale_approval() {
         .assert()
         .code(3);
     repo.arc(&repo.root)
-        .args(["integrate", "stale-waiver"])
+        .args(["land", "stale-waiver"])
         .assert()
         .code(3);
 }
@@ -2128,7 +2128,7 @@ fn integration_records_and_preserves_its_danger_determination() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "dangerous-change"])
+        .args(["land", "dangerous-change"])
         .assert()
         .success();
 
@@ -2206,7 +2206,7 @@ fn a_change_touching_no_declared_surface_ships_on_a_self_verdict() {
         "a self-verdict satisfies the gate off the declared surfaces"
     );
     repo.arc(&repo.root)
-        .args(["integrate", "docs-only"])
+        .args(["land", "docs-only"])
         .assert()
         .success();
     let event: serde_json::Value = serde_json::from_str(
@@ -2720,7 +2720,7 @@ fn an_independent_verdict_on_the_shipped_patchset_discharges_the_debt() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "reviewed-early"])
+        .args(["land", "reviewed-early"])
         .assert()
         .success();
 
@@ -2751,7 +2751,7 @@ fn the_authors_own_verdict_does_not_discharge_the_debt() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "self-only");
     repo.arc(&repo.root)
-        .args(["integrate", "self-only", "--debt", "none reachable"])
+        .args(["land", "self-only", "--debt", "none reachable"])
         .assert()
         .success();
 
@@ -2842,7 +2842,7 @@ fn an_assumed_identity_does_not_discharge_the_debt() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "assumed-auditor");
     repo.arc(&repo.root)
-        .args(["integrate", "assumed-auditor", "--debt", "none reachable"])
+        .args(["land", "assumed-auditor", "--debt", "none reachable"])
         .assert()
         .success();
 
@@ -2925,7 +2925,7 @@ fn a_verdict_on_a_superseded_patchset_does_not_discharge_the_debt() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "moved-on", "--debt", "shipping now"])
+        .args(["land", "moved-on", "--debt", "shipping now"])
         .assert()
         .success();
 
@@ -3143,7 +3143,7 @@ fn the_authorization_basis_records_that_the_merge_rested_on_a_provisional_verdic
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "basis-provisional"])
+        .args(["land", "basis-provisional"])
         .assert()
         .success();
 
@@ -3198,7 +3198,7 @@ fn an_audit_discharges_a_provisional_approval() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "discharged"])
+        .args(["land", "discharged"])
         .assert()
         .success();
     assert!(stdout(repo.arc(&repo.root).args(["list", "--provisional"])).contains(&change_id));
@@ -3571,7 +3571,7 @@ fn an_audit_by_the_provisional_reviewer_does_not_discharge() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "self-audited"])
+        .args(["land", "self-audited"])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -3635,12 +3635,7 @@ fn integrate_debt_records_missing_review_and_model_coverage() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "typed-coverage",
-            "--debt",
-            "reviewer unavailable",
-        ])
+        .args(["land", "typed-coverage", "--debt", "reviewer unavailable"])
         .assert()
         .success();
 
@@ -3682,12 +3677,7 @@ fn debt_coverage_preserves_an_unrecorded_model() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "unrecorded-model",
-            "--debt",
-            "reviewer unavailable",
-        ])
+        .args(["land", "unrecorded-model", "--debt", "reviewer unavailable"])
         .assert()
         .success();
 
@@ -3721,12 +3711,7 @@ fn legacy_debt_coverage_without_a_session_does_not_present_a_recording_key_as_a_
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "legacy-coverage",
-            "--debt",
-            "reviewer unavailable",
-        ])
+        .args(["land", "legacy-coverage", "--debt", "reviewer unavailable"])
         .assert()
         .success();
     // The declaration predates the coverage session field, and the verdict
@@ -3760,7 +3745,7 @@ fn debt_without_verdicts_has_empty_coverage() {
     snapshotted_change(&repo, "empty-coverage");
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "empty-coverage",
             "--debt",
             "no reviewer reached the change",
@@ -3788,12 +3773,7 @@ fn a_later_audit_discharge_records_its_model_beside_the_debt() {
     let repo = repo_forbidding_self_approval();
     snapshotted_change(&repo, "model-discharge");
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "model-discharge",
-            "--debt",
-            "reviewer unavailable",
-        ])
+        .args(["land", "model-discharge", "--debt", "reviewer unavailable"])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -3838,7 +3818,7 @@ fn a_legacy_debt_event_still_discharge_and_render_without_typed_fields() {
     let repo = repo_forbidding_self_approval();
     let (change_id, _) = snapshotted_change_with_id(&repo, "legacy-debt");
     repo.arc(&repo.root)
-        .args(["integrate", "legacy-debt", "--debt", "reviewer unavailable"])
+        .args(["land", "legacy-debt", "--debt", "reviewer unavailable"])
         .assert()
         .success();
 
@@ -3958,7 +3938,7 @@ fn a_derived_debt_kind_follows_the_shape_of_the_ledger() {
 
     snapshotted_own_file(&repo, "unread");
     repo.arc(&repo.root)
-        .args(["integrate", "unread", "--debt", "nobody looked"])
+        .args(["land", "unread", "--debt", "nobody looked"])
         .assert()
         .success();
 
@@ -3971,12 +3951,7 @@ fn a_derived_debt_kind_follows_the_shape_of_the_ledger() {
     repo.commit(&repaired, "more.txt", "more\n", "fix: repair");
     stdout(repo.arc(&repaired).args(["snapshot", "repaired"]));
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "repaired",
-            "--debt",
-            "no reviewer for the repair",
-        ])
+        .args(["land", "repaired", "--debt", "no reviewer for the repair"])
         .assert()
         .success();
 
@@ -3986,7 +3961,7 @@ fn a_derived_debt_kind_follows_the_shape_of_the_ledger() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "own-read", "--debt", "only the author read it"])
+        .args(["land", "own-read", "--debt", "only the author read it"])
         .assert()
         .success();
 
@@ -3997,7 +3972,7 @@ fn a_derived_debt_kind_follows_the_shape_of_the_ledger() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "read-once", "--debt", "a second pass is owed"])
+        .args(["land", "read-once", "--debt", "a second pass is owed"])
         .assert()
         .success();
 
@@ -4021,7 +3996,7 @@ fn a_declared_debt_kind_beats_the_derived_one() {
     snapshotted_own_file(&repo, "resolved");
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "resolved",
             "--debt",
             "the resolution went unread",
@@ -4038,7 +4013,7 @@ fn a_declared_debt_kind_beats_the_derived_one() {
 
     snapshotted_own_file(&repo, "late");
     repo.arc(&repo.root)
-        .args(["integrate", "late"])
+        .args(["land", "late"])
         .assert()
         .failure();
     repo.arc(&repo.root)
@@ -4047,7 +4022,7 @@ fn a_declared_debt_kind_beats_the_derived_one() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "late"])
+        .args(["land", "late"])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -4088,7 +4063,7 @@ fn coverage_reads_the_effort_and_keeps_the_model_string_whole() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "effort", "--debt", "a second pass is owed"])
+        .args(["land", "effort", "--debt", "a second pass is owed"])
         .assert()
         .success();
 
@@ -4107,7 +4082,7 @@ fn production_names_the_planner_and_the_implementer() {
     let repo = repo_forbidding_self_approval();
     briefed_change(&repo, "briefed");
     repo.arc(&repo.root)
-        .args(["integrate", "briefed", "--debt", "nobody looked"])
+        .args(["land", "briefed", "--debt", "nobody looked"])
         .assert()
         .success();
 
@@ -4131,7 +4106,7 @@ fn production_names_the_planner_and_the_implementer() {
 
     snapshotted_own_file(&repo, "unbriefed");
     repo.arc(&repo.root)
-        .args(["integrate", "unbriefed", "--debt", "nobody looked"])
+        .args(["land", "unbriefed", "--debt", "nobody looked"])
         .assert()
         .success();
     let plain = json_stdout(repo.arc(&repo.root).args(["status", "unbriefed", "--json"]));
@@ -4169,7 +4144,7 @@ fn following_brief_is_false_when_the_brief_author_implemented() {
     repo.commit(&worktree, "work.txt", "work\n", "feat: work");
     stdout(repo.arc(&worktree).args(["snapshot", "solo-brief"]));
     repo.arc(&repo.root)
-        .args(["integrate", "solo-brief", "--debt", "nobody looked"])
+        .args(["land", "solo-brief", "--debt", "nobody looked"])
         .assert()
         .success();
 
@@ -4189,7 +4164,7 @@ fn a_debt_recorded_before_production_replays_without_inventing_one() {
     let repo = repo_forbidding_self_approval();
     let (change_id, _) = snapshotted_change_with_id(&repo, "pre-production");
     repo.arc(&repo.root)
-        .args(["integrate", "pre-production", "--debt", "nobody looked"])
+        .args(["land", "pre-production", "--debt", "nobody looked"])
         .assert()
         .success();
 
@@ -4216,7 +4191,7 @@ fn the_inbox_and_catchup_split_their_debt_count_by_kind() {
     let repo = repo_forbidding_self_approval();
     snapshotted_own_file(&repo, "none-read");
     repo.arc(&repo.root)
-        .args(["integrate", "none-read", "--debt", "nobody looked"])
+        .args(["land", "none-read", "--debt", "nobody looked"])
         .assert()
         .success();
     let own = snapshotted_own_file(&repo, "self-read");
@@ -4225,12 +4200,7 @@ fn the_inbox_and_catchup_split_their_debt_count_by_kind() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "self-read",
-            "--debt",
-            "only the author read it",
-        ])
+        .args(["land", "self-read", "--debt", "only the author read it"])
         .assert()
         .success();
 
@@ -4281,7 +4251,7 @@ fn assumed_identity_debt(repo: &Repo, slug: &str) -> String {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", slug, "--debt", "no reviewer reachable"])
+        .args(["land", slug, "--debt", "no reviewer reachable"])
         .assert()
         .success();
     change_id
@@ -4408,12 +4378,7 @@ fn waiver_never_overrides_a_refusing_verdict_or_a_stale_head() {
     // The refusal boundary holds: a debt cannot stand in for an approval a
     // refusing verdict blocks, so integration refuses.
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "comment-only",
-            "--debt",
-            "reviewer unavailable",
-        ])
+        .args(["land", "comment-only", "--debt", "reviewer unavailable"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("missing or stale approval"));
@@ -4528,7 +4493,7 @@ fn declared_debt_routes_ready_change_to_integration() {
 
     // Integration works and the debt survives into the audit queue.
     repo.arc(&repo.root)
-        .args(["integrate", "waived-ready"])
+        .args(["land", "waived-ready"])
         .assert()
         .success()
         .stdout(predicates::str::contains("integrated:"));
@@ -4775,7 +4740,7 @@ fn an_audit_refuses_a_finding_with_a_misspelled_blocking_field() {
     let repo = repo_forbidding_self_approval();
     self_approved_change(&repo, "misspelled");
     repo.arc(&repo.root)
-        .args(["integrate", "misspelled", "--debt", "quota"])
+        .args(["land", "misspelled", "--debt", "quota"])
         .assert()
         .success();
 
@@ -4955,7 +4920,7 @@ fn a_subject_declared_model_reaches_the_independence_check() {
             .success();
         if audit {
             repo.arc(&repo.root)
-                .args(["integrate", "subject-model", "--debt", "owed"])
+                .args(["land", "subject-model", "--debt", "owed"])
                 .assert()
                 .success();
         }
@@ -5006,7 +4971,7 @@ fn a_bare_subject_session_does_not_take_the_invoker_model() {
     let repo = Repo::new();
     let worktree = snapshotted_change(&repo, "bare-subject");
     repo.arc(&repo.root)
-        .args(["integrate", "bare-subject", "--debt", "owed"])
+        .args(["land", "bare-subject", "--debt", "owed"])
         .assert()
         .success();
     repo.arc(&worktree)
@@ -5127,10 +5092,7 @@ fn resolve_batch_distinguishes_shipped_and_audit_dispositions_atomically() {
         repo.arc(&wt)
             .args(["resolve", slug, &released, "--status", "resolved"]),
     );
-    stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", slug, "--debt", "quota"]),
-    );
+    stdout(repo.arc(&repo.root).args(["land", slug, "--debt", "quota"]));
     stdout(
         repo.arc(&repo.root)
             .env("ARC_ACTOR", "Reviewer")
@@ -5220,7 +5182,7 @@ fn audit_assumed_authoring_warning_skips_corroborated_derived_and_names_assumed_
         .success();
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "corroborated-author",
             "--debt",
             "no reviewer reachable",
@@ -5281,7 +5243,7 @@ fn audit_assumed_authoring_warning_skips_corroborated_derived_and_names_assumed_
         .success();
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "assumed-git-author",
             "--debt",
             "no reviewer reachable",
@@ -5351,7 +5313,7 @@ fn audit_assumed_authoring_warning_skips_corroborated_derived_and_names_assumed_
         .success();
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "assumed-derived-author",
             "--debt",
             "no reviewer reachable",

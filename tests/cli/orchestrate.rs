@@ -436,7 +436,7 @@ fn query_tags_batch_views_and_actionable_errors() {
             "reports them (wait_for:blockers)",
         ));
     repo.arc(&repo.root)
-        .args(["integrate", "tagged-b"])
+        .args(["land", "tagged-b"])
         .assert()
         .code(7)
         .stderr(predicates::str::contains("prerequisite changes unresolved"));
@@ -544,7 +544,7 @@ fn tagged_integration_unblocks_and_merges_a_chain_in_dependency_order() {
     let second = ready_tagged_change(&repo, "series-second", Some(&first));
 
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", "--tag", "#series"])
+        .args(["land", "--shape", "no-ff", "--tag", "#series"])
         .assert()
         .success();
 
@@ -572,14 +572,7 @@ fn tagged_integration_cleanup_from_first_selected_worktree_keeps_batch_context_v
     let second_worktree = repo.home.join(".worktrees/repo-series-cleanup-second");
 
     repo.arc(&first_worktree)
-        .args([
-            "integrate",
-            "--shape",
-            "no-ff",
-            "--tag",
-            "#series",
-            "--cleanup",
-        ])
+        .args(["land", "--shape", "no-ff", "--tag", "#series", "--cleanup"])
         .assert()
         .success();
 
@@ -607,12 +600,12 @@ fn tagged_integration_skips_closed_members_in_deterministic_order() {
     let repo = Repo::new();
     let closed = ready_tagged_change(&repo, "series-closed", None);
     repo.arc(&repo.root)
-        .args(["integrate", "series-closed"])
+        .args(["land", "series-closed"])
         .assert()
         .success();
     let live = ready_tagged_change(&repo, "series-live", None);
 
-    let output = stdout(repo.arc(&repo.root).args(["integrate", "--tag", "#series"]));
+    let output = stdout(repo.arc(&repo.root).args(["land", "--tag", "#series"]));
     assert!(output.contains(&format!("{closed}: integrated")));
     assert!(
         output.find(&format!("{closed}: integrated")).unwrap()
@@ -628,7 +621,7 @@ fn tagged_integration_skips_member_closed_while_waiting_for_target_lock() {
     let repo = Repo::new();
     let change = ready_tagged_change(&repo, "series-closed-under-lock", None);
     let target_lock = hold_target_lock(&repo, "master");
-    let mut integrate = spawn_arc(&repo, &repo.root, &["integrate", "--tag", "#series"]);
+    let mut integrate = spawn_arc(&repo, &repo.root, &["land", "--tag", "#series"]);
     assert_waiting_on_transition_lock(&mut [&mut integrate]);
 
     repo.arc(&repo.root)
@@ -657,7 +650,7 @@ fn tagged_integration_stops_at_first_nonready_member_after_prior_merge() {
     let second = opened_change_id(&stdout(&mut begin));
 
     repo.arc(&repo.root)
-        .args(["integrate", "--tag", "#series"])
+        .args(["land", "--tag", "#series"])
         .assert()
         .code(3);
 
@@ -676,31 +669,31 @@ fn tagged_integration_reports_selector_and_option_errors() {
     ready_tagged_change(&repo, "series-options", None);
 
     repo.arc(&repo.root)
-        .args(["integrate"])
+        .args(["land"])
         .assert()
         .failure()
         .stderr(predicates::str::contains(
             "provide a change or at least one --tag",
         ));
     repo.arc(&repo.root)
-        .args(["integrate", "series-options", "--tag", "#series"])
+        .args(["land", "series-options", "--tag", "#series"])
         .assert()
         .failure()
         .stderr(predicates::str::contains(
             "provide a change or --tag, not both",
         ));
     repo.arc(&repo.root)
-        .args(["integrate", "--tag", "#missing"])
+        .args(["land", "--tag", "#missing"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("no changes match tags #missing"));
     repo.arc(&repo.root)
-        .args(["integrate", "--tag", "#series", "--into", "master"])
+        .args(["land", "--tag", "#series", "--into", "master"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("--into is only valid"));
     repo.arc(&repo.root)
-        .args(["integrate", "--tag", "#series", "--message", "custom"])
+        .args(["land", "--tag", "#series", "--message", "custom"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("--message is only valid"));

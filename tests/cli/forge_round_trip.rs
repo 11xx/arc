@@ -1217,7 +1217,7 @@ fn shipped_origin_needing_the_map() -> (Repo, String, String) {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &origin])
+        .args(["land", &origin])
         .assert()
         .success();
     let integrated = git_out(&repo.root, &["rev-parse", "master"]);

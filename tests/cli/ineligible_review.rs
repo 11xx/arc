@@ -60,7 +60,7 @@ pub(super) fn read_change(repo: &Repo, slug: &str) -> String {
 fn integrate_ineligible(repo: &Repo, slug: &str, extra: &[&str]) -> assert_cmd::assert::Assert {
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             slug,
             "--debt",
             "same-family read only",
@@ -171,7 +171,7 @@ fn read_flags_are_refused_on_any_other_kind() {
     read_change(&repo, "other");
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "other",
             "--debt",
             "x",
@@ -206,7 +206,7 @@ fn other_kinds_discharge_exactly_as_before() {
     let repo = repo_forbidding_self_approval();
     read_change(&repo, "plain");
     repo.arc(&repo.root)
-        .args(["integrate", "plain", "--debt", "owed"])
+        .args(["land", "plain", "--debt", "owed"])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -313,7 +313,7 @@ fn a_kind_weaker_than_independent_review_and_stronger_than_contributor_only_sort
     read_change(&repo, "independent");
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "independent",
             "--debt",
             "x",
@@ -325,7 +325,7 @@ fn a_kind_weaker_than_independent_review_and_stronger_than_contributor_only_sort
     read_change(&repo, "contrib");
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "contrib",
             "--debt",
             "x",
@@ -358,7 +358,7 @@ fn arc_debt_after_integration_takes_the_same_inputs() {
     let repo = repo_forbidding_self_approval();
     read_change(&repo, "late");
     repo.arc(&repo.root)
-        .args(["integrate", "late", "--debt", "first"])
+        .args(["land", "late", "--debt", "first"])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -421,7 +421,7 @@ fn a_verdict_without_a_ladder_is_listed_only_under_assessed_clearance() {
             .success();
         let verdict = read_by(&repo, "listed", "Other", "fixture-other#high");
         repo.arc(&repo.root)
-            .args(["integrate", "listed"])
+            .args(["land", "listed"])
             .assert()
             .success();
         let status = json_stdout(repo.arc(&repo.root).args(["status", "listed", "--json"]));

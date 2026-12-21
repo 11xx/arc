@@ -305,7 +305,7 @@ fn announced_integration_wait(repo: &Repo, slug: &str, held: fs::File, lock_name
     let mut child = spawn_arc_keeping_stderr(
         repo,
         &repo.root,
-        &["integrate", "--shape", "no-ff", slug],
+        &["land", "--shape", "no-ff", slug],
         "integrator",
     );
     let notice = format!("waiting for {lock_name} lock");

@@ -301,7 +301,7 @@ pub fn describe_moved(moved: &[Moved]) -> Option<String> {
 }
 
 /// The basis an integration would record, and the target revision it was
-/// decided at, as `arc integrate --dry-run --json` prints it and
+/// decided at, as `arc land --dry-run --json` prints it and
 /// `--expect-basis` reads it back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntegrationPlan {

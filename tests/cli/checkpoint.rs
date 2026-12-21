@@ -85,7 +85,7 @@ fn show_sorts_what_was_open_at_the_checkpoint_from_what_happened_since() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "flight"])
+        .args(["land", "flight"])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -274,7 +274,7 @@ fn a_missing_checkpoint_revision_reports_the_gap_instead_of_landed_since() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "flight"])
+        .args(["land", "flight"])
         .assert()
         .success();
     let object = git_out(
@@ -540,7 +540,7 @@ fn checkpoint_binds_milestone_series_and_diffs_items_and_review_debt() {
     git(&wt, &["commit", "-q", "-m", "add debt file"]);
     stdout(repo.arc(&wt).args(["snapshot", &indebted]));
     stdout(repo.arc(&wt).args([
-        "integrate",
+        "land",
         &indebted,
         "--debt",
         "deferred review for checkpoint test",

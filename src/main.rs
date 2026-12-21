@@ -1355,7 +1355,7 @@ enum Cmd {
     ///
     /// While an open change has no changelog record, `arc status` and `arc
     /// check` advise one under the code `no-changelog-entry`, and `arc
-    /// integrate` prints that advice once it has merged such a change; the
+    /// land` prints that advice once it has merged such a change; the
     /// advice never blocks. Recording an entry, or recording with --none that
     /// the change needs none, answers it. The latest record wins, and a
     /// --none record projects nothing.
@@ -1769,7 +1769,7 @@ enum Cmd {
     /// Contribution-trailer advice never changes readiness or the exit code:
     /// a commit lacking an applicable projected role trailer (`Planned-by`,
     /// `Implemented-by`, `Reviewed-by`, `Orchestrated-by`) notes auto-stamping
-    /// by `arc integrate` and `arc integrate --together` when enabled and names `arc history rewrite
+    /// by `arc land` and `arc land --together` when enabled and names `arc history rewrite
     /// trailers --sync` (plus `--from <rev> --append <line>` when bulk-safe),
     /// and a role line carrying a placeholder or a session id names `arc history
     /// rewrite trailers --from <rev> --edits <file>`, to run before
@@ -1796,7 +1796,7 @@ enum Cmd {
     /// `review_context`; see `arc guide debt-clearance`.
     Check {
         /// Evaluate explicit unsigned staging preparation and local provisional prerequisites.
-        /// An authority offer in flight reports an integrate --provisional --dry-run
+        /// An authority offer in flight reports a `land --provisional --dry-run`
         /// command with an explicit recipient for the same readiness evaluation.
         /// The command retains the selected staging destination.
         #[arg(long, conflicts_with = "tag")]
@@ -2604,7 +2604,7 @@ enum Cmd {
     /// (`previous_base..head`) onto the named open parent change's exact head while keeping
     /// the child's final integration target unchanged: the prior patchset base (or opening
     /// base) bounds the range to replay, the checked parent head becomes the new patchset
-    /// `--base`, and final integration checks (`arc check`, `arc integrate`) continue to
+    /// `--base`, and final integration checks (`arc check`, `arc land`) continue to
     /// validate ancestry, approval, and gates against the child's integration target.
     ///
     /// Parent selection is explicit and never inferred from branch names. Before any branch
@@ -2798,7 +2798,7 @@ enum Cmd {
     /// Leased fixed-path checkouts kept across changes, declared by [slots]
     /// in .arc/worktrees.toml (see arc guide slots).
     ///
-    /// begin --slot leases a slot; integrate and close release it. These
+    /// begin --slot leases a slot; land and close release it. These
     /// commands show the pool, warm stale slots, and release or recover a
     /// lease whose holder is gone. Leases never expire: the operator decides.
     Slots {
@@ -2933,7 +2933,7 @@ enum Cmd {
         group(clap::ArgGroup::new("integration_json_mode").args(["dry_run", "provisional", "preview"]).multiple(true)),
         after_help = "Queue mode (default) and atomic landing (--together) are selected strictly by flag, never by change count. Arc exits 2 on flags belonging to the other mode or bare worktree inference with --together; 11 when --shape ff-only encounters divergence or a --together replay conflicts; 17 when a paired replica lacks integration authority; 3/5/19/20 for --together blockers (approval/debt, empty or failed gates, lands-with, pending landing). See `arc guide change-integration` and `arc guide change-landing`."
     )]
-    Integrate {
+    Land {
         /// Select atomic landing mode (even for a single change); never chosen by count.
         /// Uses --into as the target branch and refuses queue-only flags with exit 2.
         #[arg(long)]
@@ -3142,7 +3142,7 @@ enum Cmd {
         /// under `review_clearance = "assessed"`, for an approval that finds
         /// without clearing.
         /// `findings-deferred` and `replayed-unread` are derived only:
-        /// final-round integration and `arc integrate --together` record them respectively, and
+        /// final-round integration and `arc land --together` record them respectively, and
         /// declaring it is refused
         #[arg(long = "kind", value_enum, requires = "debt")]
         debt_kind: Option<DebtMissing>,
@@ -3234,7 +3234,7 @@ enum Cmd {
         /// under `review_clearance = "assessed"`, for an approval that finds
         /// without clearing.
         /// `findings-deferred` and `replayed-unread` are derived only:
-        /// final-round integration and `arc integrate --together` record them respectively, and
+        /// final-round integration and `arc land --together` record them respectively, and
         /// declaring it is refused
         #[arg(long, value_enum, requires = "reason")]
         kind: Option<DebtMissing>,
@@ -4088,7 +4088,7 @@ enum SlotsCmd {
     },
     /// Free a slot whose holder is gone. Refuses an obsolete token, a lease
     /// whose change is still open (integrate or close it instead), a lease
-    /// held by a pending landing attempt (`arc integrate --recover` frees it), a
+    /// held by a pending landing attempt (`arc land --recover` frees it), a
     /// slot in use and a checkout with uncommitted or untracked work; leaves
     /// the checkout detached and records slot-released on a closed change
     Release {
@@ -4127,7 +4127,7 @@ enum SlotsCmd {
     /// change requires an owned, clean checkout holding its branch at its
     /// recorded worktree path, even when its lease event already exists.
     /// Refuses a busy slot, dirty or unowned checkout, an obsolete token and
-    /// a lease held by a pending landing attempt, which `arc integrate --recover` ends
+    /// a lease held by a pending landing attempt, which `arc land --recover` ends
     Recover {
         /// The slot: slot-NN, or its number
         slot: String,
@@ -6663,7 +6663,7 @@ fn role_refusal(
             Cmd::Replica {
                 cmd: Some(ReplicaCmd::Accept(_)),
             } => Some(("accept", "lead")),
-            Cmd::Integrate { .. } => Some(("integrate", "lead")),
+            Cmd::Land { .. } => Some(("land", "lead")),
             Cmd::Replica {
                 cmd: Some(ReplicaCmd::Provisional { .. }),
             } => Some(("replica provisional resolve", "lead")),
@@ -6698,7 +6698,7 @@ fn role_refusal(
             Cmd::Replica {
                 cmd: Some(ReplicaCmd::Accept(_)),
             } => Some(("accept", "lead")),
-            Cmd::Integrate { .. } => Some(("integrate", "lead")),
+            Cmd::Land { .. } => Some(("land", "lead")),
             Cmd::Replica {
                 cmd: Some(ReplicaCmd::Provisional { .. }),
             } => Some(("replica provisional resolve", "lead")),
@@ -7335,6 +7335,27 @@ fn format_usage_error(
                     out.push_str(&format!("\n  tip: {tip}\n"));
                 } else if let Some(raw_long) = invalid.strip_prefix("--") {
                     let flag_name = raw_long.split('=').next().unwrap_or(raw_long);
+                    if path.as_slice() == ["arc", "land"] {
+                        let land_tip = match flag_name {
+                            "onto" => Some("'--onto' is not an arc flag; use '--into <BRANCH>'"),
+                            "keep-branch" => {
+                                Some("'--keep-branch' is not an arc flag; use '--no-cleanup'")
+                            }
+                            "squash" => Some(
+                                "'--squash' is not an arc flag; run 'arc snapshot <CHANGE> --squash -m <MSG>' first",
+                            ),
+                            _ => None,
+                        };
+                        if let Some(tip) = land_tip {
+                            out.push_str(&format!("\n  tip: {tip}\n"));
+                            out.push_str(&format!(
+                                "\n{}\n\n{}\n",
+                                canonical_usage_line(subcmd),
+                                help_hint_for_path(&path)
+                            ));
+                            return Some(out);
+                        }
+                    }
                     let candidates = subcmd
                         .get_arguments()
                         .filter(|arg| !arg.is_hide_set())
@@ -7836,8 +7857,8 @@ fn retired_verb_refusal(args: &[std::ffi::OsString]) -> Option<String> {
         ),
         ("cost", "use `arc run cost` (see `arc run cost -h`)"),
         (
-            "land",
-            "use `arc integrate --together` (use `arc integrate --recover <ATTEMPT>` or `--abandon <ATTEMPT> --reason <TEXT>` for recovery) (see `arc integrate -h`)",
+            "integrate",
+            "use `arc land` (or `arc land --together` for atomic multi-change landing) (see `arc land -h`)",
         ),
         (
             "squash",
@@ -9558,7 +9579,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Integrate {
+        Cmd::Land {
             together,
             preview,
             diagnose,

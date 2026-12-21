@@ -1358,7 +1358,7 @@ fn stacked_rebase_refuses_invalid_parents_worktree_and_claims_before_mutation() 
         repo.arc(&parent_wt)
             .args(["review", "parent-guard", "--verdict", "approved"]),
     );
-    stdout(repo.arc(&repo.root).args(["integrate", "parent-guard"]));
+    stdout(repo.arc(&repo.root).args(["land", "parent-guard"]));
     let int_err = repo
         .arc(&child_wt)
         .args(["rebase", "child-guard", "--parent", &parent_id])
@@ -1397,7 +1397,7 @@ fn stacked_rebase_preserves_final_integration_checks_against_master() {
         .assert()
         .failure();
     repo.arc(&repo.root)
-        .args(["integrate", "child-land"])
+        .args(["land", "child-land"])
         .assert()
         .failure();
 
@@ -1443,7 +1443,7 @@ fn stacked_rebase_preserves_final_integration_checks_against_master() {
         "parent-land",
         "--verify",
     ]));
-    stdout(repo.arc(&repo.root).args(["integrate", &parent_id]));
+    stdout(repo.arc(&repo.root).args(["land", &parent_id]));
 
     // 4. Child still requires approval on its rebased patchset (exit 3).
     repo.arc(&repo.root)
@@ -1465,7 +1465,7 @@ fn stacked_rebase_preserves_final_integration_checks_against_master() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &child_id])
+        .args(["land", &child_id])
         .assert()
         .success();
     assert!(repo.root.join("child.txt").exists());

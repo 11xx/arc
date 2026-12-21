@@ -111,7 +111,7 @@ fn integrated(repo: &Repo, slug: &str, message: &str) -> (String, PathBuf) {
         .assert()
         .success();
     lead(repo, &repo.root)
-        .args(["integrate", slug])
+        .args(["land", slug])
         .assert()
         .success();
     (change, worktree)

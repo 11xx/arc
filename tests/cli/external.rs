@@ -79,7 +79,7 @@ fn an_external_approval_at_the_head_gates_and_is_recorded_as_external() {
         .success();
 
     repo.arc(&repo.root)
-        .args(["integrate", "ext-ok"])
+        .args(["land", "ext-ok"])
         .assert()
         .success();
     let config: serde_json::Value =
@@ -116,7 +116,7 @@ fn audit_external_approval_preserves_a_local_refusal_until_local_approval() {
             assert_eq!(status["external_verdicts"][0]["gates_current_head"], false);
             repo.arc(&worktree).args(["check"]).assert().code(3);
             repo.arc(&repo.root)
-                .args(["integrate", "local-refusal"])
+                .args(["land", "local-refusal"])
                 .assert()
                 .code(3);
             repo.arc(&worktree)
@@ -223,17 +223,16 @@ fn a_debt_beside_an_external_approval_stays_out_of_the_basis() {
     let status = json_stdout(repo.arc(&worktree).args(["status", "ext-debt", "--json"]));
     assert_eq!(status["has_valid_approval"], true, "{status}");
     assert_ne!(status["approval_waived_by_debt"], true, "{status}");
-    let plan =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", "ext-debt", "--dry-run", "--json"]),
-        );
+    let plan = json_stdout(
+        repo.arc(&repo.root)
+            .args(["land", "ext-debt", "--dry-run", "--json"]),
+    );
     let basis = &plan["authorization"];
     assert!(basis["audit_debt_event_id"].is_null(), "{plan}");
     assert!(basis["external_verdict"].is_object(), "{plan}");
 
     repo.arc(&repo.root)
-        .args(["integrate", "ext-debt"])
+        .args(["land", "ext-debt"])
         .assert()
         .success();
     let status = json_stdout(repo.arc(&repo.root).args(["status", "ext-debt", "--json"]));

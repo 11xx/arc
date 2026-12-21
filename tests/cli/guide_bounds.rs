@@ -447,7 +447,7 @@ fn phase5_guide_and_rounds_surfaces_stay_within_ceilings() {
     for (topic, needle) in [
         ("change-commands", "--squash --message"),
         ("change-integration", "--together"),
-        ("change-landing", "arc integrate --together"),
+        ("change-landing", "arc land --together"),
         ("repair", "arc rounds"),
     ] {
         let body = stdout(repo.arc(&repo.home).args(["guide", topic]));

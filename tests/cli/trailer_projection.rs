@@ -402,7 +402,7 @@ fn placeholder_role_trailers_are_advised_and_never_block() {
     assert!(!detail.contains("Implemented-by"), "{detail}");
 
     repo.arc(&wt)
-        .args(["integrate", &change, "--dry-run"])
+        .args(["land", &change, "--dry-run"])
         .assert()
         .success()
         .stderr(predicates::str::contains(
@@ -762,7 +762,7 @@ fn non_qualifying_verdicts_waivers_and_audits_never_project_reviewed_by() {
     // Integrate under debt, then discharge with post-integration audit:
     // audit stays ledger-only and never projects Reviewed-by.
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -2626,7 +2626,7 @@ fn history_rewrite_count(repo: &Repo) -> usize {
     .count()
 }
 
-/// Default-on auto-stamping on `arc integrate` (fast-forward):
+/// Default-on auto-stamping on `arc land` (fast-forward):
 /// - `--dry-run` (text and JSON) previews trailers without mutating Git or ledger
 /// - execution stamps missing projected trailers via `role_additions`, carrying
 ///   approvals and commit-bound gates cleanly without re-verifying or re-reviewing
@@ -2697,7 +2697,7 @@ fn integrate_ff_auto_stamps_trailers_and_preserves_approvals_and_commit_gates() 
     // Text `--dry-run` previews auto-stamping and mutates nothing.
     let dry_text = repo
         .arc(&repo.root)
-        .args(["integrate", &change, "--dry-run"])
+        .args(["land", &change, "--dry-run"])
         .output()
         .unwrap();
     assert!(dry_text.status.success(), "{dry_text:?}");
@@ -2724,11 +2724,10 @@ fn integrate_ff_auto_stamps_trailers_and_preserves_approvals_and_commit_gates() 
     assert_eq!(history_rewrite_count(&repo), 0);
 
     // JSON `--dry-run --json` includes `auto_trailers` without mutating anything.
-    let plan =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", &change, "--dry-run", "--json"]),
-        );
+    let plan = json_stdout(
+        repo.arc(&repo.root)
+            .args(["land", &change, "--dry-run", "--json"]),
+    );
     assert_eq!(plan["schema"], "arc-integration-plan/1", "{plan}");
     assert_eq!(plan["auto_trailers"]["target"], "fast-forward", "{plan}");
     assert_eq!(
@@ -2750,10 +2749,7 @@ fn integrate_ff_auto_stamps_trailers_and_preserves_approvals_and_commit_gates() 
 
     // Real integration auto-stamps both commits, records one `role_additions`
     // rewrite, preserves approval + commit-bound gate, and fast-forwards master.
-    let integrated = stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &change, "--no-cleanup"]),
-    );
+    let integrated = stdout(repo.arc(&repo.root).args(["land", &change, "--no-cleanup"]));
     assert!(
         integrated.contains("auto-stamped trailers on arc/auto-ff"),
         "{integrated}"
@@ -2828,18 +2824,17 @@ fn integrate_ff_is_noop_when_nothing_is_missing_or_applicable() {
         .assert()
         .success();
 
-    let plan =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", &present, "--dry-run", "--json"]),
-        );
+    let plan = json_stdout(
+        repo.arc(&repo.root)
+            .args(["land", &present, "--dry-run", "--json"]),
+    );
     assert!(
         plan.get("auto_trailers").is_none(),
         "no-op dry-run must omit auto_trailers: {plan}"
     );
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &present, "--no-cleanup"]),
+            .args(["land", &present, "--no-cleanup"]),
     );
     assert_eq!(repo.head(&repo.root), original_head);
     assert_eq!(history_rewrite_count(&repo), 0);
@@ -2870,7 +2865,7 @@ fn integrate_ff_is_noop_when_nothing_is_missing_or_applicable() {
 
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &guarded, "--no-cleanup"]),
+            .args(["land", &guarded, "--no-cleanup"]),
     );
     assert_eq!(repo.head(&repo.root), guarded_head);
     assert_eq!(history_rewrite_count(&repo), 0);
@@ -2913,7 +2908,7 @@ fn integrate_respects_no_trailers_and_policy_trailers_auto_false() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &flag_skip, "--no-trailers", "--no-cleanup"])
+        .args(["land", &flag_skip, "--no-trailers", "--no-cleanup"])
         .assert()
         .success()
         .stderr(predicates::str::contains(
@@ -2988,7 +2983,7 @@ fn integrate_respects_no_trailers_and_policy_trailers_auto_false() {
     assert!(detail.contains("before integration run"), "{detail}");
 
     repo.arc(&repo.root)
-        .args(["integrate", &policy_skip, "--no-cleanup"])
+        .args(["land", &policy_skip, "--no-cleanup"])
         .assert()
         .success();
     assert_eq!(repo.head(&repo.root), policy_head);
@@ -3007,7 +3002,7 @@ fn integrate_respects_no_trailers_and_policy_trailers_auto_false() {
         .stdout(predicates::str::contains("policy-unreadable"));
 }
 
-/// Shared-commit safety: FF `arc integrate` refuses to rewrite commits shared
+/// Shared-commit safety: FF `arc land` refuses to rewrite commits shared
 /// by a stacked open change (both in `--dry-run` and real execution), naming
 /// the stacked branch/change and recommending `arc land` or `--no-trailers`.
 #[test]
@@ -3054,9 +3049,9 @@ fn integrate_ff_refuses_rewriting_commits_shared_with_stacked_change() {
 
     // Dry-run (text + JSON) and execution all refuse with actionable guidance.
     for args in [
-        vec!["integrate", &lower, "--dry-run"],
-        vec!["integrate", &lower, "--dry-run", "--json"],
-        vec!["integrate", &lower, "--no-cleanup"],
+        vec!["land", &lower, "--dry-run"],
+        vec!["land", &lower, "--dry-run", "--json"],
+        vec!["land", &lower, "--no-cleanup"],
     ] {
         repo.arc(&repo.root)
             .args(args)
@@ -3064,7 +3059,7 @@ fn integrate_ff_refuses_rewriting_commits_shared_with_stacked_change() {
             .failure()
             .stderr(predicates::str::contains("refs/heads/arc/stack-upper"))
             .stderr(predicates::str::contains(&upper))
-            .stderr(predicates::str::contains("arc integrate --together"))
+            .stderr(predicates::str::contains("arc land --together"))
             .stderr(predicates::str::contains("--no-trailers"));
     }
     assert_eq!(repo.head(&repo.root), master_before);
@@ -3073,7 +3068,7 @@ fn integrate_ff_refuses_rewriting_commits_shared_with_stacked_change() {
 
     // Bypassing with `--no-trailers` fast-forwards `lower` cleanly without orphaning `upper`.
     repo.arc(&repo.root)
-        .args(["integrate", &lower, "--no-trailers", "--no-cleanup"])
+        .args(["land", &lower, "--no-trailers", "--no-cleanup"])
         .assert()
         .success();
     assert_eq!(repo.head(&repo.root), lower_head);
@@ -3115,13 +3110,13 @@ fn integrate_ff_auto_stamping_respects_commit_gpgsign_and_is_atomic_on_failure()
 
     let master_before = repo.head(&repo.root);
 
-    // Broken signing setup: `arc integrate` fails cleanly with target and branch untouched.
+    // Broken signing setup: `arc land` fails cleanly with target and branch untouched.
     git(&repo.root, &["config", "commit.gpgsign", "true"]);
     git(&repo.root, &["config", "gpg.format", "openpgp"]);
     git(&repo.root, &["config", "gpg.program", "/bin/false"]);
 
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("git commit-tree failed"));
@@ -3129,7 +3124,7 @@ fn integrate_ff_auto_stamping_respects_commit_gpgsign_and_is_atomic_on_failure()
     assert_eq!(repo.head(&wt), orig_head);
     assert_eq!(history_rewrite_count(&repo), 0);
 
-    // Working SSH signing key: `arc integrate` stamps and signs the commit.
+    // Working SSH signing key: `arc land` stamps and signs the commit.
     let key = repo.home.join("auto-stamp-key");
     assert!(Command::new("ssh-keygen")
         .args(["-q", "-t", "ed25519", "-N", "", "-f"])
@@ -3144,7 +3139,7 @@ fn integrate_ff_auto_stamping_respects_commit_gpgsign_and_is_atomic_on_failure()
     );
 
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .assert()
         .success();
     let master_after = repo.head(&repo.root);
@@ -3205,7 +3200,7 @@ fn integrate_merge_commit_appends_trailers_without_rewriting_branch_commits() {
 
     // Dry-run previews merge-commit auto-stamping.
     let plan = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         &change,
         "--shape",
         "no-ff",
@@ -3227,7 +3222,7 @@ fn integrate_merge_commit_appends_trailers_without_rewriting_branch_commits() {
     let dry_text =
         stdout(
             repo.arc(&repo.root)
-                .args(["integrate", &change, "--shape", "no-ff", "--dry-run"]),
+                .args(["land", &change, "--shape", "no-ff", "--dry-run"]),
         );
     assert!(
         dry_text.contains("auto-trailers: would append to merge commit message:"),
@@ -3237,7 +3232,7 @@ fn integrate_merge_commit_appends_trailers_without_rewriting_branch_commits() {
     // Real merge-commit integration leaves branch commit untouched and appends
     // trailers onto the merge commit itself.
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--shape", "no-ff", "--no-cleanup"])
+        .args(["land", &change, "--shape", "no-ff", "--no-cleanup"])
         .assert()
         .success();
     assert_eq!(history_rewrite_count(&repo), 0);
@@ -3286,7 +3281,7 @@ fn integrate_merge_commit_appends_trailers_without_rewriting_branch_commits() {
         .success();
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             &guarded,
             "--shape",
             "no-ff",
@@ -3331,7 +3326,7 @@ fn integrate_merge_commit_appends_trailers_without_rewriting_branch_commits() {
         .success();
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             &plain,
             "--shape",
             "no-ff",
@@ -3425,7 +3420,7 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
     let dry_text =
         stdout(
             repo.arc(&repo.root)
-                .args(["integrate", "--together", &lower, &upper, "--dry-run"]),
+                .args(["land", "--together", &lower, &upper, "--dry-run"]),
         );
     assert!(
         dry_text.contains("auto-stamping contribution trailers"),
@@ -3437,7 +3432,7 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
         "{dry_text}"
     );
     let plan = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "--together",
         &lower,
         &upper,
@@ -3468,7 +3463,7 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
 
     // Real `arc land` stamps each layer bottom-to-top with only its own trailers.
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .assert()
         .success();
     let landed_upper = repo.head(&repo.root);
@@ -3557,7 +3552,7 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
         .success();
 
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &l2, &u2, "--no-trailers"])
+        .args(["land", "--together", &l2, &u2, "--no-trailers"])
         .assert()
         .success();
     assert_eq!(repo.head(&repo.root), u2_head);
@@ -3615,14 +3610,7 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
     git(&repo.root, &["config", "gpg.format", "openpgp"]);
     git(&repo.root, &["config", "gpg.program", "/bin/false"]);
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "--together",
-            &p1,
-            &p2,
-            "--debt",
-            "composed replay",
-        ])
+        .args(["land", "--together", &p1, &p2, "--debt", "composed replay"])
         .assert()
         .failure();
     assert_eq!(repo.head(&repo.root), before_composed);
@@ -3634,14 +3622,7 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
     git(&repo.root, &["config", "commit.gpgsign", "false"]);
 
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "--together",
-            &p1,
-            &p2,
-            "--debt",
-            "composed replay",
-        ])
+        .args(["land", "--together", &p1, &p2, "--debt", "composed replay"])
         .assert()
         .success();
     let landed_p1_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master~1"]);
@@ -3692,7 +3673,7 @@ fn land_stamps_stacked_layers_bottom_to_top_and_respects_no_trailers() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &l3])
+        .args(["land", "--together", &l3])
         .assert()
         .success();
     assert_eq!(repo.head(&repo.root), l3_head);
@@ -3740,7 +3721,7 @@ fn integrate_ff_locked_target_ref_leaves_source_branch_and_ledger_untouched() {
     fs::write(&lock_path, "").unwrap();
 
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .assert()
         .failure();
 
@@ -3754,7 +3735,7 @@ fn integrate_ff_locked_target_ref_leaves_source_branch_and_ledger_untouched() {
 
     // Once unlocked, integration succeeds cleanly and stamps trailers.
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .assert()
         .success();
     assert_ne!(repo.head(&repo.root), orig_head);
@@ -3807,9 +3788,9 @@ fn integrate_ff_refuses_rewriting_commits_tagged_by_lightweight_or_annotated_tag
     // Lightweight tag on the approved source commit.
     git(&wt, &["tag", "release", &orig_head]);
     for args in [
-        vec!["integrate", &change, "--dry-run"],
-        vec!["integrate", &change, "--dry-run", "--json"],
-        vec!["integrate", &change, "--no-cleanup"],
+        vec!["land", &change, "--dry-run"],
+        vec!["land", &change, "--dry-run", "--json"],
+        vec!["land", &change, "--no-cleanup"],
     ] {
         repo.arc(&repo.root)
             .args(args)
@@ -3831,8 +3812,8 @@ fn integrate_ff_refuses_rewriting_commits_tagged_by_lightweight_or_annotated_tag
     git(&wt, &["tag", "-a", "v1.0", "-m", "v1.0", &orig_head]);
     let tag_obj = git_out(&repo.root, &["rev-parse", "refs/tags/v1.0"]);
     for args in [
-        vec!["integrate", &change, "--dry-run"],
-        vec!["integrate", &change, "--no-cleanup"],
+        vec!["land", &change, "--dry-run"],
+        vec!["land", &change, "--no-cleanup"],
     ] {
         repo.arc(&repo.root)
             .args(args)
@@ -3850,7 +3831,7 @@ fn integrate_ff_refuses_rewriting_commits_tagged_by_lightweight_or_annotated_tag
 
     // `--no-trailers` integrates without moving or rewriting the tagged commit.
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-trailers", "--no-cleanup"])
+        .args(["land", &change, "--no-trailers", "--no-cleanup"])
         .assert()
         .success();
     assert_eq!(repo.head(&repo.root), orig_head);
@@ -3911,7 +3892,7 @@ fn integrate_merge_commit_withholds_reviewed_by_when_merge_tree_differs_from_app
 
     // Dry-run (JSON and text) withholds `Reviewed-by` while keeping other roles.
     let plan = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         &change,
         "--shape",
         "no-ff",
@@ -3931,7 +3912,7 @@ fn integrate_merge_commit_withholds_reviewed_by_when_merge_tree_differs_from_app
     let dry_text =
         stdout(
             repo.arc(&repo.root)
-                .args(["integrate", &change, "--shape", "no-ff", "--dry-run"]),
+                .args(["land", &change, "--shape", "no-ff", "--dry-run"]),
         );
     assert!(
         !dry_text.contains("Reviewed-by:"),
@@ -3940,7 +3921,7 @@ fn integrate_merge_commit_withholds_reviewed_by_when_merge_tree_differs_from_app
 
     // Real divergent `--shape no-ff` merge appends other roles and omits `Reviewed-by`.
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--shape", "no-ff", "--no-cleanup"])
+        .args(["land", &change, "--shape", "no-ff", "--no-cleanup"])
         .assert()
         .success();
     assert_eq!(git_out(&repo.root, &["rev-parse", "master^2"]), branch_head);
@@ -4031,8 +4012,8 @@ fn integrate_queue_dry_run_refuses_stacked_shared_commits_matching_live_queue() 
     // Queued `--dry-run` stops at `lower` with the shared-commit refusal,
     // matching live queued execution.
     for args in [
-        vec!["integrate", &lower, &upper, "--dry-run"],
-        vec!["integrate", &lower, &upper, "--no-cleanup"],
+        vec!["land", &lower, &upper, "--dry-run"],
+        vec!["land", &lower, &upper, "--no-cleanup"],
     ] {
         repo.arc(&repo.root)
             .args(args)
@@ -4040,7 +4021,7 @@ fn integrate_queue_dry_run_refuses_stacked_shared_commits_matching_live_queue() 
             .failure()
             .stdout(predicates::str::contains(format!("stopped: {lower}")))
             .stdout(predicates::str::contains("refs/heads/arc/q-upper"))
-            .stdout(predicates::str::contains("arc integrate --together"))
+            .stdout(predicates::str::contains("arc land --together"))
             .stdout(predicates::str::contains("--no-trailers"))
             .stdout(predicates::str::contains(format!("not attempted: {upper}")));
     }
@@ -4051,11 +4032,11 @@ fn integrate_queue_dry_run_refuses_stacked_shared_commits_matching_live_queue() 
 
     // With `--no-trailers`, both dry-run and live queue succeed at original SHAs.
     repo.arc(&repo.root)
-        .args(["integrate", &lower, &upper, "--no-trailers", "--dry-run"])
+        .args(["land", &lower, &upper, "--no-trailers", "--dry-run"])
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &lower, &upper, "--no-trailers", "--no-cleanup"])
+        .args(["land", &lower, &upper, "--no-trailers", "--no-cleanup"])
         .assert()
         .success();
     assert_eq!(repo.head(&repo.root), upper_head);
@@ -4173,7 +4154,7 @@ exec '{real_git}' "$@"
     .unwrap();
     fs::set_permissions(&direct_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .env("PATH", format!("{}:{base_path}", direct_bin.display()))
         .assert()
         .failure()
@@ -4224,7 +4205,7 @@ exec '{real_git}' "$@"
     .unwrap();
     fs::set_permissions(&edit_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .env("PATH", format!("{}:{base_path}", edit_bin.display()))
         .assert()
         .failure()
@@ -4291,7 +4272,7 @@ exec '{real_git}' "$@"
     .unwrap();
     fs::set_permissions(&conflict_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .env("PATH", format!("{}:{base_path}", conflict_bin.display()))
         .assert()
         .failure()
@@ -4328,7 +4309,7 @@ exec '{real_git}' "$@"
     git(&repo.root, &["read-tree", "--reset", "-u", &master_before]);
     assert!(!repo.root.join("work.txt").exists());
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .assert()
         .success();
     assert_ne!(repo.head(&repo.root), orig_head);
@@ -4418,7 +4399,7 @@ exec '{real_git}' "$@"
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
 
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .env("PATH", format!("{}:{base_path}", bin.display()))
         .assert()
         .failure()
@@ -4571,7 +4552,7 @@ exec '{real_git}' "$@"
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
 
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .env("PATH", format!("{}:{base_path}", bin.display()))
         .assert()
         .failure()
@@ -4671,7 +4652,7 @@ exec '{real_git}' "$@"
     fs::set_permissions(&busy_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
 
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .env("PATH", format!("{}:{base_path}", busy_bin.display()))
         .assert()
         .failure()
@@ -4700,7 +4681,7 @@ exec '{real_git}' "$@"
 /// Separate original and repair phases (separate implementers and separate
 /// leads) scope `Implemented-by` and `Orchestrated-by` strictly to their own
 /// commits:
-/// - `arc check` advice, `arc integrate --dry-run --json`, and `arc integrate`
+/// - `arc check` advice, `arc land --dry-run --json`, and `arc land`
 ///   agree line-for-line and commit-for-commit;
 /// - a repair contributor is never credited on earlier commits they did not
 ///   author, and an original contributor is never credited on repair commits;
@@ -4818,11 +4799,10 @@ fn multi_phase_credit_scopes_to_each_phase_and_advice_matches_stamping() {
 
     // Dry-run JSON agrees with check advice on the exact set of stamped lines
     // and commits.
-    let plan =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", &change, "--dry-run", "--json"]),
-        );
+    let plan = json_stdout(
+        repo.arc(&repo.root)
+            .args(["land", &change, "--dry-run", "--json"]),
+    );
     assert_eq!(plan["auto_trailers"]["target"], "fast-forward", "{plan}");
     assert_eq!(
         plan["auto_trailers"]["commits"],
@@ -4842,7 +4822,7 @@ fn multi_phase_credit_scopes_to_each_phase_and_advice_matches_stamping() {
 
     // Real integration stamps each commit with only its own phase's trailers.
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-cleanup"])
+        .args(["land", &change, "--no-cleanup"])
         .assert()
         .success();
     let orig1_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master~2"]);
@@ -4946,7 +4926,7 @@ fn multi_phase_credit_scopes_to_each_phase_and_advice_matches_stamping() {
         "pre-tagged commits must not be advised cross-phase Implemented-by or Orchestrated-by: {rebased_detail}"
     );
     repo.arc(&repo.root)
-        .args(["integrate", &rebased, "--no-cleanup"])
+        .args(["land", &rebased, "--no-cleanup"])
         .assert()
         .success();
     let rebased_orig = git_out(&repo.root, &["show", "-s", "--format=%B", "master~1"]);
@@ -5005,13 +4985,7 @@ fn later_lead_never_acquires_credit_on_earlier_commits() {
         .success();
 
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            &plain,
-            "--no-cleanup",
-            "--model",
-            "later-lead#high",
-        ])
+        .args(["land", &plain, "--no-cleanup", "--model", "later-lead#high"])
         .env("ARC_ACTOR", "later-lead")
         .env("ARC_HARNESS", "codex")
         .assert()
@@ -5069,7 +5043,7 @@ fn later_lead_never_acquires_credit_on_earlier_commits() {
         );
     }
     repo.arc(&repo.root)
-        .args(["integrate", &ff_late, "--no-cleanup"])
+        .args(["land", &ff_late, "--no-cleanup"])
         .assert()
         .success();
     let ff_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master"]);
@@ -5115,7 +5089,7 @@ fn later_lead_never_acquires_credit_on_earlier_commits() {
         .success();
 
     let merge_plan = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         &merge_late,
         "--shape",
         "no-ff",
@@ -5130,7 +5104,7 @@ fn later_lead_never_acquires_credit_on_earlier_commits() {
         "no-ff dry-run must omit unsupported post-patchset orchestrator: {merge_plan}"
     );
     repo.arc(&repo.root)
-        .args(["integrate", &merge_late, "--shape", "no-ff", "--no-cleanup"])
+        .args(["land", &merge_late, "--shape", "no-ff", "--no-cleanup"])
         .assert()
         .success();
     let merge_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master"]);
@@ -5146,7 +5120,7 @@ fn later_lead_never_acquires_credit_on_earlier_commits() {
 /// `begin`/`roles` advise when `--orchestrated-by` has no dispatch or other
 /// participant's patchset (and go quiet once one exists), and existing commits
 /// carrying single-participant misuse surface `single-participant-contribution-trailers`
-/// in `arc check` and `arc integrate --dry-run` without blocking integration.
+/// in `arc check` and `arc land --dry-run` without blocking integration.
 #[test]
 fn role_assertion_advice_solo_guard_and_single_participant_advisory() {
     let repo = Repo::new();
@@ -5197,7 +5171,7 @@ fn role_assertion_advice_solo_guard_and_single_participant_advisory() {
     assert!(!solo_detail.contains("Planned-by:") && !solo_detail.contains("Orchestrated-by:"));
 
     repo.arc(&repo.root)
-        .args(["integrate", &solo_id, "--no-cleanup"])
+        .args(["land", &solo_id, "--no-cleanup"])
         .assert()
         .success();
     let solo_msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master"]);
@@ -5324,7 +5298,7 @@ fn role_assertion_advice_solo_guard_and_single_participant_advisory() {
     );
     let sp_dry = repo
         .arc(&repo.root)
-        .args(["integrate", &sp, "--dry-run"])
+        .args(["land", &sp, "--dry-run"])
         .output()
         .unwrap();
     assert!(sp_dry.status.success(), "{sp_dry:?}");
@@ -5440,7 +5414,7 @@ fn post_integration_mixed_effort_range_correction_and_immutability() {
         .trim()
         .to_string();
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-trailers", "--no-cleanup"])
+        .args(["land", &change, "--no-trailers", "--no-cleanup"])
         .assert()
         .success();
 
@@ -5739,7 +5713,7 @@ fn post_integration_role_corrections_duplicates_conflicts_withdrawal_and_narrowi
         .trim()
         .to_string();
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-trailers", "--no-cleanup"])
+        .args(["land", &change, "--no-trailers", "--no-cleanup"])
         .assert()
         .success();
     let shipped: Vec<String> = git_out(
@@ -6050,7 +6024,7 @@ fn post_integration_role_correction_preserves_owed_debt_and_model_independence()
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &change, "--no-trailers", "--no-cleanup"])
+        .args(["land", &change, "--no-trailers", "--no-cleanup"])
         .assert()
         .success();
 
@@ -6165,7 +6139,7 @@ fn post_integration_role_correction_concurrent_replica_conflict_and_legacy_recor
         .success();
     repo_a
         .arc(&repo_a.root)
-        .args(["integrate", &change, "--no-trailers", "--no-cleanup"])
+        .args(["land", &change, "--no-trailers", "--no-cleanup"])
         .assert()
         .success();
 

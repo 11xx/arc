@@ -60,7 +60,7 @@ fn reader(repo: &Repo, cwd: &Path, verb: &str, model: &str) -> AssertCommand {
 
 fn ship(repo: &Repo, worktree: &Path) {
     repo.arc(worktree)
-        .args(["integrate", "mixed", "--debt", "fixture unread"])
+        .args(["land", "mixed", "--debt", "fixture unread"])
         .assert()
         .success();
 }
@@ -191,7 +191,7 @@ fn tiebreak_approval_gates_open_mixed_work() {
     assert!(stdout(repo.arc(&worktree).args(["show", "mixed"]))
         .contains("tie-break reviewer gpt-6.1-sol#xhigh (policy since 2026-11-04"));
     repo.arc(&worktree)
-        .args(["integrate", "mixed"])
+        .args(["land", "mixed"])
         .assert()
         .success();
 }
@@ -633,7 +633,7 @@ fn tiebreak_elections_cannot_transfer_to_another_destination() {
     // history intact in both calls so the refusal tests review authority.
     repo.arc(&worktree)
         .args([
-            "integrate",
+            "land",
             "mixed",
             "--into",
             "master",
@@ -644,7 +644,7 @@ fn tiebreak_elections_cannot_transfer_to_another_destination() {
         .code(3);
     repo.arc(&worktree)
         .args([
-            "integrate",
+            "land",
             "mixed",
             "--into",
             "master",

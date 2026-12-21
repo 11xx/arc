@@ -82,10 +82,7 @@ fn declared_ineligible(repo: &Repo, slug: &str) -> String {
 }
 
 fn integrate(repo: &Repo, slug: &str) {
-    repo.arc(&repo.root)
-        .args(["integrate", slug])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", slug]).assert().success();
 }
 
 fn audit_independently(repo: &Repo, slug: &str) {
@@ -219,10 +216,7 @@ fn a_new_patchset_requires_its_own_waiver_without_independent_approval() {
     let target = repo.head(&repo.root);
     repo.commit(&worktree, "new.txt", "second edit\n", "extend change");
     stdout(repo.arc(&worktree).args(["snapshot", slug]));
-    repo.arc(&repo.root)
-        .args(["integrate", slug])
-        .assert()
-        .code(3);
+    repo.arc(&repo.root).args(["land", slug]).assert().code(3);
     assert_eq!(repo.head(&repo.root), target);
     let unread = json_stdout(repo.arc(&repo.root).args(["status", slug, "--json"]));
     assert_eq!(unread["ready_reason"], "no-valid-approval", "{unread}");
@@ -231,10 +225,7 @@ fn a_new_patchset_requires_its_own_waiver_without_independent_approval() {
         repo.arc(&worktree)
             .args(["review", slug, "--verdict", "approved"]),
     );
-    repo.arc(&repo.root)
-        .args(["integrate", slug])
-        .assert()
-        .code(3);
+    repo.arc(&repo.root).args(["land", slug]).assert().code(3);
     assert_eq!(repo.head(&repo.root), target);
     let self_reviewed = json_stdout(repo.arc(&repo.root).args(["status", slug, "--json"]));
     assert_eq!(

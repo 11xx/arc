@@ -62,10 +62,7 @@ fn ordinary_budget_refusal_preserves_the_pass_and_requires_explicit_rerun() {
     assert!(stdout(repo.arc(&wt).args(["explain", &id])).contains("current budget applicability"));
     repo.arc(&wt).args(["check", &id]).assert().code(5);
     let before = repo.head(&repo.root);
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .code(5);
+    repo.arc(&repo.root).args(["land", &id]).assert().code(5);
     assert_eq!(repo.head(&repo.root), before);
     for args in [vec!["verify", "--all"], vec!["verify", "--gate", "unit"]] {
         repo.arc(&wt)
@@ -81,7 +78,7 @@ fn ordinary_budget_refusal_preserves_the_pass_and_requires_explicit_rerun() {
         .failure();
     let (other, _, _) = change_with_patchset(&repo, "queued-after-budget");
     repo.arc(&repo.root)
-        .args(["integrate", &id, &other])
+        .args(["land", &id, &other])
         .assert()
         .failure();
     assert_eq!(evidence(&repo, &wt, &id)["event_id"], raw["event_id"]);
@@ -244,10 +241,7 @@ fn invalid_effective_totals_block_with_green_or_absent_gate_rows() {
             .all(|g| g["green_at_head"] == true));
         repo.arc(&wt).args(["check", &id]).assert().code(5);
         let before = repo.head(&repo.root);
-        repo.arc(&repo.root)
-            .args(["integrate", &id])
-            .assert()
-            .code(5);
+        repo.arc(&repo.root).args(["land", &id]).assert().code(5);
         assert_eq!(repo.head(&repo.root), before);
         let doctor = stdout_any_status(repo.arc(&wt).args(["doctor", "--json"]));
         assert!(doctor.contains("gate-budget-invalid"));
@@ -303,10 +297,7 @@ fn closed_history_and_current_applicability_are_labelled_separately() {
     let (id, wt, _) = change_with_patchset(&repo, "closed-budget");
     approve(&repo, &wt);
     verify(&repo, &wt, 11000, 0);
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     declare(&repo, "10s");
     let s = json_stdout(repo.arc(&repo.root).args(["show", &id, "--json"]));
     assert_eq!(
@@ -571,7 +562,7 @@ fn budget_changes_between_authorization_reads_refuse_the_effect() {
         let template = repo.arc(&repo.root);
         let mut command = Command::new(template.get_program());
         command
-            .args(["integrate", &id])
+            .args(["land", &id])
             .current_dir(&repo.root)
             .env(
                 "ARC_TEST_IMPORT_RENDEZVOUS",
@@ -632,7 +623,7 @@ fn budget_queue_projection_stops_before_scheduling_recorded_refusal() {
         let (other, _, _) = change_with_patchset(&repo, "queue-after-budget");
         let output = repo
             .arc(&repo.root)
-            .args(["integrate", &id, &other, "--dry-run"])
+            .args(["land", &id, &other, "--dry-run"])
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
@@ -853,10 +844,7 @@ fn typed_budget_mode_parses_cleanly_and_governs_live_eligibility() {
     assert_eq!(hard_status["gates"][0]["green_at_head"], false);
     repo.arc(&wt).args(["check", &id]).assert().code(5);
     let before = repo.head(&repo.root);
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .code(5);
+    repo.arc(&repo.root).args(["land", &id]).assert().code(5);
     assert_eq!(repo.head(&repo.root), before);
 
     // Invalid `budget_mode` value is refused loudly.

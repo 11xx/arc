@@ -152,7 +152,7 @@ fn publication_budget_reduction_preserves_integrated_history() {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&wt).args(["integrate", &id]).assert().success();
+    repo.arc(&wt).args(["land", &id]).assert().success();
     let before = json_stdout(repo.arc(&repo.root).args(["show", &id, "--json"]))["closure"].clone();
     assert_eq!(before["authorization"]["gates"]["unit"]["budget_ms"], 20000);
     run(&repo, 11300, false, 0);
@@ -367,7 +367,7 @@ fn publication_budget_baseline_uses_the_recorded_integration_destination() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &id, "--into", "release"])
+        .args(["land", &id, "--into", "release"])
         .assert()
         .success();
     git(
@@ -411,10 +411,7 @@ fn publication_strictly_refuses_advisory_budget_overrun_and_keeps_destination_un
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
 
     let head_before = repo.head(&repo.root);
     let out = repo

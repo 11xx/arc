@@ -302,7 +302,7 @@ fn danger_requires_an_independent_verdict_only_under_forbid_self_approval() {
         assert_eq!(status["has_valid_approval"], !forbid, "{status}");
         let integrated = repo
             .arc(&repo.root)
-            .args(["integrate", "risky"])
+            .args(["land", "risky"])
             .output()
             .unwrap();
         assert_eq!(
@@ -435,7 +435,7 @@ fn policy_scope_growth_advisory_thresholds_emit_advisory_and_never_block_integra
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "advisory-growth"])
+        .args(["land", "advisory-growth"])
         .assert()
         .success();
 }

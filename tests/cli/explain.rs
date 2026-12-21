@@ -162,7 +162,7 @@ fn integrated_under_waiver() -> Fixture {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", WORK, "--debt", "no second reviewer reachable"])
+        .args(["land", WORK, "--debt", "no second reviewer reachable"])
         .assert()
         .success();
 
@@ -611,10 +611,7 @@ fn a_discharge_in_force_at_integration_is_inferred() {
         .success();
     let independent = event_ids(&repo, "verdict-recorded").pop().unwrap();
     let debt = event_ids(&repo, "debt-declared").pop().unwrap();
-    repo.arc(&repo.root)
-        .args(["integrate", WORK])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", WORK]).assert().success();
 
     let explanation = explain_json(&repo, &[]);
     let coverage = &explanation["coverage_at_acceptance"];

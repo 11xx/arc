@@ -458,13 +458,13 @@ fn session_link_stays_out_of_git_messages_trailers_and_changelog() {
             .success();
         let dry_run = stdout(
             repo.arc(&repo.root)
-                .args(["integrate", "--shape", "no-ff", slug, "--dry-run"])
+                .args(["land", "--shape", "no-ff", slug, "--dry-run"])
                 .env("ARC_SESSION_LINK", link),
         );
         assert!(dry_run.contains("merge message:"), "{dry_run}");
         assert!(!dry_run.contains(link), "{dry_run}");
         repo.arc(&repo.root)
-            .args(["integrate", "--shape", "no-ff", slug])
+            .args(["land", "--shape", "no-ff", slug])
             .env("ARC_SESSION_LINK", link)
             .assert()
             .success();
@@ -4371,7 +4371,7 @@ fn startup_root_cold_start_surfaces_active_series_workbenches_and_exits_without_
             .args(["progress", "link", "active-track", "i1", &id]),
     );
     stdout(repo.arc(&work).args(["review", "--verdict", "approved"]));
-    stdout(repo.arc(&repo.root).args(["integrate", &id]));
+    stdout(repo.arc(&repo.root).args(["land", &id]));
     let nm = startup(&repo, &repo.root, &[]);
     assert_eq!(nm["selection"], "no-match", "{nm}");
     assert!(nm["change_id"].is_null());
@@ -4545,7 +4545,7 @@ fn startup_activity_orders_open_items_and_open_linked_changes_first_with_coheren
         let slug = format!("a-done-{idx:02}");
         let (id, work, _) = change_with_patchset(&repo, &slug);
         stdout(repo.arc(&work).args(["review", "--verdict", "approved"]));
-        stdout(repo.arc(&repo.root).args(["integrate", "--cleanup", &id]));
+        stdout(repo.arc(&repo.root).args(["land", "--cleanup", &id]));
         closed_ids.push(id);
     }
     // Name the single open change lexicographically last and age its opening
@@ -5038,10 +5038,7 @@ fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolat
         repo.arc(&done_work)
             .args(["review", "--verdict", "approved"]),
     );
-    stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", "--cleanup", &done_id]),
-    );
+    stdout(repo.arc(&repo.root).args(["land", "--cleanup", &done_id]));
     let open_id = begin_change(&repo, "open-linked", None);
 
     let series_file = stdout(repo.arc(&repo.root).args([
@@ -5645,7 +5642,7 @@ fn derived_handoff_links_survive_no_brief_and_report_head_drift_in_both_directio
         if args.len() <= 2 {
             if is_summary {
                 assert!(
-                    text.contains("arc integrate ")
+                    text.contains("arc land ")
                         && text
                             .contains("Read the advisory handoff before acting on the next step."),
                     "{text}"

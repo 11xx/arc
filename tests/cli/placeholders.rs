@@ -343,11 +343,11 @@ fn placeholder_declared_identity_refuses_under_dry_run() {
         "--dry-run",
     ]));
     assert!(stderr.contains("unset ARC_MODEL"), "{stderr}");
-    refused(repo.arc(&worktree).env("ARC_SESSION", "unknown").args([
-        "integrate",
-        "dry",
-        "--dry-run",
-    ]));
+    refused(
+        repo.arc(&worktree)
+            .env("ARC_SESSION", "unknown")
+            .args(["land", "dry", "--dry-run"]),
+    );
     assert_eq!(repo.head(&worktree), head);
     assert_eq!(event_count(&repo, &change), before);
 }

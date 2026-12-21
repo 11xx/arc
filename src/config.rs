@@ -63,7 +63,7 @@ pub struct IntakeCommand {
 /// The `[journal]` table: opt-in behavior for the advisory journal.
 #[derive(Debug, Default, Deserialize)]
 pub struct JournalBehavior {
-    /// When true, `begin`/`integrate`/`close` append a journal `log` event
+    /// When true, `begin`/`land`/`close` append a journal `log` event
     /// narrating the lifecycle transition. Advisory: a write failure is a
     /// warning, never a command failure.
     #[serde(default)]

@@ -61,7 +61,7 @@ fn reviewed_change(repo: &Repo) -> String {
         .assert()
         .success();
     lead(repo, &repo.root)
-        .args(["integrate", "reviewed"])
+        .args(["land", "reviewed"])
         .assert()
         .success();
     lead(repo, &repo.root)

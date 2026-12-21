@@ -1,6 +1,6 @@
 //! Debt importance ranks orthogonal to deficit kind: declared ranks,
 //! ledger-derived danger minimum, unified queue ordering & filtering,
-//! transport/import validation, and `arc integrate --debt --importance`.
+//! transport/import validation, and `arc land --debt --importance`.
 
 use super::common::*;
 use serde_json::Value;
@@ -39,7 +39,7 @@ fn begin_and_snapshot(
 
 fn integrate_with_debt(repo: &Repo, slug: &str, extra: &[&str]) {
     repo.arc(&repo.root)
-        .args(["integrate", slug, "--debt", "deferred batch review"])
+        .args(["land", slug, "--debt", "deferred batch review"])
         .args(extra)
         .assert()
         .success();
@@ -251,11 +251,10 @@ fn changing_rank_never_alters_debt_event_id_or_expect_basis() {
 
     // Capture an integration dry-run plan before changing importance.
     let plan_path = repo.home.join("plan.json");
-    let plan =
-        stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", "stable-debt", "--dry-run", "--json"]),
-        );
+    let plan = stdout(
+        repo.arc(&repo.root)
+            .args(["land", "stable-debt", "--dry-run", "--json"]),
+    );
     fs::write(&plan_path, &plan).unwrap();
 
     // Re-declare the same debt with a different rank; debt event stays reused!
@@ -286,7 +285,7 @@ fn changing_rank_never_alters_debt_event_id_or_expect_basis() {
     // never changes integration authorization.
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "stable-debt",
             "--expect-basis",
             plan_path.to_str().unwrap(),
@@ -536,7 +535,7 @@ fn refusals_leave_ledger_unchanged_and_redeclaration_carries_rank() {
 
     // Integrate and discharge -> ranking a discharged debt refuses without writing.
     repo.arc(&repo.root)
-        .args(["integrate", "no-debt"])
+        .args(["land", "no-debt"])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -568,7 +567,7 @@ fn refusals_leave_ledger_unchanged_and_redeclaration_carries_rank() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "retired-waiver"])
+        .args(["land", "retired-waiver"])
         .assert()
         .success();
     let ret_events = event_dir(&repo, &ret_id);
@@ -682,7 +681,7 @@ fn integrate_dry_run_and_final_round_support_importance() {
     let dry_events = event_dir(&repo, &dry_id);
     let before = fs::read_dir(&dry_events).unwrap().count();
     let dry_text = stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "dry-rank",
         "--debt",
         "batch",
@@ -692,7 +691,7 @@ fn integrate_dry_run_and_final_round_support_importance() {
     ]));
     assert!(dry_text.contains("would rank high"), "{dry_text}");
     let dry_json = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "dry-rank",
         "--debt",
         "batch",
@@ -765,7 +764,7 @@ fn integrate_dry_run_and_final_round_support_importance() {
         .success();
 
     let fr_dry = json_stdout(fr.arc(&fr.root).args([
-        "integrate",
+        "land",
         "final-round",
         "--debt",
         "final-round triage",
@@ -779,7 +778,7 @@ fn integrate_dry_run_and_final_round_support_importance() {
 
     fr.arc(&fr.root)
         .args([
-            "integrate",
+            "land",
             "final-round",
             "--debt",
             "final-round triage",
@@ -1158,7 +1157,7 @@ fn explain_partitions_rank_history_at_integration_and_respects_at() {
             .args(["debt", &id, "--importance", "high"]),
     );
     let open = json_stdout(repo.arc(&repo.root).args(["explain", &id, "--json"]));
-    stdout(repo.arc(&repo.root).args(["integrate", &id]));
+    stdout(repo.arc(&repo.root).args(["land", &id]));
     for rank in ["normal", "critical"] {
         stdout(
             repo.arc(&repo.root)
@@ -1229,7 +1228,7 @@ fn check_debt_predecessor(land: bool) {
         let head = source.head(&tree);
         let (other, _) = begin_and_snapshot(&source, "other", "other.txt", &["--base", &head]);
         stdout(source.arc(&source.root).args([
-            "integrate",
+            "land",
             "--together",
             &id,
             &other,

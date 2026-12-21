@@ -60,7 +60,7 @@ fn assert_unmoved(repo: &Repo, before: &str, ids: &[&str]) {
 fn land(repo: &Repo, lower: &str, upper: &str) -> AssertCommand {
     let mut cmd = repo.arc(&repo.root);
     cmd.args([
-        "integrate",
+        "land",
         "--together",
         lower,
         upper,
@@ -86,7 +86,7 @@ fn landing_budgets_refuse_integrates_over_budget_receipt_in_both_forms(composed:
         .code(1);
     let before = repo.head(&repo.root);
     repo.arc(&repo.root)
-        .args(["integrate", &upper])
+        .args(["land", &upper])
         .assert()
         .code(5)
         .stderr(predicates::str::contains("over budget"));
@@ -619,7 +619,7 @@ fn advisory_overrun_landing_crash_recovery_produces_zero_duplicates() {
         .arc(&abandoned_repo.root)
         .env("ARC_TEST_COMMAND_RUN_MS", "12000")
         .env("ARC_TEST_LANDING_CRASH", "authorized")
-        .args(["integrate", "--together", &a_low, &a_up])
+        .args(["land", "--together", &a_low, &a_up])
         .output()
         .unwrap();
     assert_eq!(crashed.status.code(), Some(86));
@@ -635,7 +635,7 @@ fn advisory_overrun_landing_crash_recovery_produces_zero_duplicates() {
         .expect("saved landing intent");
     abandoned_repo
         .arc(&abandoned_repo.root)
-        .args(["integrate", "--recover", &attempt])
+        .args(["land", "--recover", &attempt])
         .assert()
         .success();
     assert_unmoved(&abandoned_repo, &before, &[&a_low, &a_up]);
@@ -662,7 +662,7 @@ fn advisory_overrun_landing_crash_recovery_produces_zero_duplicates() {
         .arc(&repo.root)
         .env("ARC_TEST_COMMAND_RUN_MS", "12000")
         .env("ARC_TEST_LANDING_CRASH", "applied")
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .output()
         .unwrap();
     assert_eq!(
@@ -686,11 +686,11 @@ fn advisory_overrun_landing_crash_recovery_produces_zero_duplicates() {
 
     // Recover twice: second invocation must be a clean no-op with zero duplicates.
     repo.arc(&repo.root)
-        .args(["integrate", "--recover", &attempt])
+        .args(["land", "--recover", &attempt])
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "--recover", &attempt])
+        .args(["land", "--recover", &attempt])
         .assert()
         .success();
 

@@ -160,7 +160,7 @@ pub(crate) fn self_approval_rejection(
 
 /// Why an approval that only finds does not gate under the clearance policy.
 pub(crate) fn findings_rejection(why: &crate::state::FindingsReason) -> String {
-    format!("approval is a findings read: it {}; obtain {} or record the review owed with `arc integrate --debt`", why.reason(), why.remedy())
+    format!("approval is a findings read: it {}; obtain {} or record the review owed with `arc land --debt`", why.reason(), why.remedy())
 }
 
 fn short_revision(revision: &str) -> &str {
@@ -397,7 +397,7 @@ pub fn decide(facts: &ApprovalFacts) -> ApprovalOutcome {
                 Some(format!(
                     "external approval by {} at {} (reference {}) is a findings read: it carries \
                      no local clearance judgment. Record a clearing approval with `arc review`, or record \
-                     the review owed with `arc integrate --debt`",
+                     the review owed with `arc land --debt`",
                     external.decided_by,
                     short_revision(&external.revision),
                     external.reference

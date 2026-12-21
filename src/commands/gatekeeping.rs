@@ -9487,7 +9487,7 @@ impl IntegrationStyle {
     }
 }
 
-/// Read a plan `arc integrate --dry-run --json` printed.
+/// Read a plan `arc land --dry-run --json` printed.
 fn read_expected_basis(path: &Path) -> Result<IntegrationPlan> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read expected basis {}", path.display()))?;
@@ -9497,7 +9497,7 @@ fn read_expected_basis(path: &Path) -> Result<IntegrationPlan> {
     if schema != Some(integration::PLAN_SCHEMA) {
         bail!(
             "expected basis {} has schema {}, not {}; produce it with \
-             `arc integrate <change> --dry-run --json`",
+             `arc land <change> --dry-run --json`",
             path.display(),
             schema.unwrap_or("(none)"),
             integration::PLAN_SCHEMA
@@ -9577,7 +9577,7 @@ pub(super) fn target_checkout(ctx: &Ctx, st: &ChangeState, target: &str) -> Resu
             bail!(
                 "no worktree has {target:?} checked out in bare repository {common}; \
                  either supply its explicit bare checkout with \
-                 `GIT_DIR={common} GIT_WORK_TREE=<work-tree> arc integrate {}` (when {target:?} is HEAD with no tracked modifications), \
+                 `GIT_DIR={common} GIT_WORK_TREE=<work-tree> arc land {}` (when {target:?} is HEAD with no tracked modifications), \
                  check {target:?} out in a worktree first, \
                  or integrate manually and record closure with \
                  `arc close {} --assert-integrated <commit> --target-before {target_before}`",
@@ -10173,7 +10173,7 @@ fn integrate_one(
             old_target.clone()
         } else if actual_shape == crate::model::IntegrationShape::FastForward {
             let target_ref = format!("refs/heads/{target}");
-            let reflog = format!("arc integrate {}: fast-forward", st.slug);
+            let reflog = format!("arc land {}: fast-forward", st.slug);
             let ref_start = crate::verification_timing::monotonic_ns();
             gitio::git(
                 &wt,
@@ -10966,7 +10966,7 @@ fn transition_failure(
     integration_recovery(
         checkout,
         target,
-        anyhow::anyhow!("{cause}; no integration event was recorded. Preserve local and competing work, inspect git diff and git reflog. If refs/heads/{target} is the intended destination and this checkout still holds {target}, reconcile it with git restore --source=refs/heads/{target} --staged --worktree --recurse-submodules -- ., resolve any unfinished merge deliberately, then retry arc integrate for approved head {approved}; arc performs no reset"),
+        anyhow::anyhow!("{cause}; no integration event was recorded. Preserve local and competing work, inspect git diff and git reflog. If refs/heads/{target} is the intended destination and this checkout still holds {target}, reconcile it with git restore --source=refs/heads/{target} --staged --worktree --recurse-submodules -- ., resolve any unfinished merge deliberately, then retry arc land for approved head {approved}; arc performs no reset"),
     )
 }
 

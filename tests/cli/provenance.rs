@@ -559,7 +559,7 @@ fn require_declared_actor_refuses_before_git_work_happens() {
     let before = repo.head(&repo.root);
     repo.arc(&wt)
         .env_remove("ARC_ACTOR")
-        .args(["integrate", "named"])
+        .args(["land", "named"])
         .assert()
         .failure()
         .stderr(predicates::str::contains(
@@ -607,7 +607,7 @@ fn an_audit_refuses_an_assumed_auditor() {
         .assert()
         .success();
     repo.arc(&wt)
-        .args(["integrate", "owed", "--debt", "no reviewer reachable"])
+        .args(["land", "owed", "--debt", "no reviewer reachable"])
         .assert()
         .success();
 
@@ -750,7 +750,7 @@ fn a_declared_reviewer_is_independent_of_an_assumed_author() {
     assert_eq!(row["attribution_unknown"], false, "{status}");
 
     repo.arc(&repo.root)
-        .args(["integrate", "assumed-author"])
+        .args(["land", "assumed-author"])
         .assert()
         .success();
     repo.arc(&repo.root)

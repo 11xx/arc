@@ -295,7 +295,7 @@ fn closed_change_cache_accelerates_warm_reads_invalidates_and_falls_back_cleanly
         let slug = format!("closed-{index}");
         let (id, _, _) = change_with_patchset(&repo, &slug);
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--debt", "defer audit"])
+            .args(["land", &id, "--debt", "defer audit"])
             .assert()
             .success();
         closed_ids.push(id);
@@ -428,7 +428,7 @@ fn journal_projection_cache_and_catchup_avoid_duplicate_closed_change_reads() {
         let slug = format!("closed-j-{index}");
         let (id, _, _) = change_with_patchset(&repo, &slug);
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--debt", "defer audit"])
+            .args(["land", &id, "--debt", "defer audit"])
             .assert()
             .success();
     }
@@ -527,7 +527,7 @@ fn orientation_caches_keep_read_outputs_identical_invalidate_and_bound_git_floor
         let slug = format!("orient-closed-{index}");
         let (id, _, _) = change_with_patchset(&repo, &slug);
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--debt", "defer audit"])
+            .args(["land", &id, "--debt", "defer audit"])
             .assert()
             .success();
         closed_ids.push(id);
@@ -735,7 +735,7 @@ fn hot_path_regression_ceilings_hold_on_multi_change_multi_artifact_repo() {
         let slug = format!("ceiling-closed-{index:02}");
         let (id, _, _) = change_with_patchset(&repo, &slug);
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--debt", "defer audit", "--cleanup"])
+            .args(["land", &id, "--debt", "defer audit", "--cleanup"])
             .assert()
             .success();
         closed_ids.push(id);

@@ -38,7 +38,7 @@ fn importing_an_integration_stamps_the_destination_store_format() {
             .args(["review", "shipped", "--verdict", "approved"]),
     );
     repo.arc(&repo.root)
-        .args(["integrate", "shipped"])
+        .args(["land", "shipped"])
         .assert()
         .success();
     let bundle = repo.home.join("shipped.json");
@@ -135,7 +135,7 @@ fn importing_a_waiver_only_integration_stamps_store_format_three() {
     stdout(source.arc(&worktree).args(["snapshot", "waiver-only"]));
     source
         .arc(&source.root)
-        .args(["integrate", "waiver-only", "--debt", "review later"])
+        .args(["land", "waiver-only", "--debt", "review later"])
         .assert()
         .success();
     let event_dir = source.root.join(".git/arc/changes");

@@ -608,7 +608,7 @@ fn lead_flow_preserves_executor_through_replay_role_append_and_integration() {
         );
         assert_executor_patchsets(&f);
         assert_eq!(f.status()["has_valid_approval"], true);
-        stdout(f.lead().args(["integrate", &f.change]));
+        stdout(f.lead().args(["land", &f.change]));
         assert_executor_patchsets(&f);
         assert_eq!(f.status()["has_valid_approval"], true);
         let commits = git_out(&f.repo.root, &["rev-list", &format!("{target}..master")]);
@@ -1155,7 +1155,7 @@ fn debt_discovery_finds_each_completed_executor_by_session_and_model() {
     stdout(
         f.repo
             .arc(&f.repo.root)
-            .args(["integrate", &f.change, "--debt", "owed"]),
+            .args(["land", &f.change, "--debt", "owed"]),
     );
     for (session, model) in [
         ("executor-one", "writer-model"),

@@ -71,7 +71,7 @@ fn subject(repo: &Repo, slug: &str, author: Option<&str>, trailers: &str) -> Pat
 fn owed(repo: &Repo, slug: &str, author: Option<&str>, trailers: &str) -> PathBuf {
     let wt = subject(repo, slug, author, trailers);
     repo.arc(&wt)
-        .args(["integrate", slug, "--debt", "fixture unread"])
+        .args(["land", slug, "--debt", "fixture unread"])
         .assert()
         .success();
     wt
@@ -322,10 +322,7 @@ fn a_ladder_clearing_approval_authorizes_integration() {
         .success();
     let status = json_stdout(repo.arc(&wt).args(["status", "approved", "--json"]));
     assert_eq!(status["has_valid_approval"], true);
-    repo.arc(&wt)
-        .args(["integrate", "approved"])
-        .assert()
-        .success();
+    repo.arc(&wt).args(["land", "approved"]).assert().success();
 }
 /// The candidate's stronger table cannot supply its own approving judgment.
 #[test]
@@ -371,7 +368,7 @@ fn a_candidate_cannot_raise_its_approving_readers_rank() {
     let status = json_stdout(repo.arc(&wt).args(["status", "candidate-table", "--json"]));
     assert_eq!(status["has_valid_approval"], false);
     repo.arc(&wt)
-        .args(["integrate", "candidate-table"])
+        .args(["land", "candidate-table"])
         .assert()
         .failure();
 }
@@ -393,12 +390,7 @@ fn an_independent_person_clears_ineligible_review_debt() {
         .assert()
         .success();
     repo.arc(&wt)
-        .args([
-            "integrate",
-            "ineligible",
-            "--debt",
-            "fixture same-family read",
-        ])
+        .args(["land", "ineligible", "--debt", "fixture same-family read"])
         .assert()
         .success();
     assert_eq!(
@@ -558,7 +550,7 @@ fn a_foreign_preintegration_verdict_uses_the_receivers_registry() {
         .success();
     source
         .arc(&wt)
-        .args(["integrate", "received-verdict"])
+        .args(["land", "received-verdict"])
         .assert()
         .success();
     let bundle = source.home.join("verdict.json");
@@ -661,12 +653,7 @@ fn ladder_candidate_with_policy(assessed: bool) -> (Repo, PathBuf, String) {
 fn integrated_ladder_change() -> (Repo, PathBuf, String) {
     let (repo, wt, before) = ladder_candidate();
     repo.arc(&wt)
-        .args([
-            "integrate",
-            "ladder-debt",
-            "--debt",
-            "fixture ladder unread",
-        ])
+        .args(["land", "ladder-debt", "--debt", "fixture ladder unread"])
         .assert()
         .success();
     (repo, wt, before)
@@ -847,7 +834,7 @@ fn reviewed_replayed_ladder_change_keeps_verdict_and_audit_under_prior_authority
         .success();
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             "ladder-debt",
             "--debt",
@@ -879,12 +866,7 @@ fn reviewed_replayed_ladder_change_keeps_verdict_and_audit_under_prior_authority
 fn a_missing_basis_does_not_activate_clearance_for_legacy_policy() {
     let (repo, wt, _) = ladder_candidate_with_policy(false);
     repo.arc(&wt)
-        .args([
-            "integrate",
-            "ladder-debt",
-            "--debt",
-            "fixture ladder unread",
-        ])
+        .args(["land", "ladder-debt", "--debt", "fixture ladder unread"])
         .assert()
         .success();
     let id = show(&repo, "ladder-debt")["change_id"]
@@ -1170,7 +1152,7 @@ mod basis_time {
             if !audit {
                 source
                     .arc(&source.root)
-                    .args(["integrate", "transport-time", "--debt", "fixture unread"])
+                    .args(["land", "transport-time", "--debt", "fixture unread"])
                     .assert()
                     .success();
             }
@@ -1291,7 +1273,7 @@ fn declare_with(repo: &Repo, slug: &str, model: &str) -> assert_cmd::assert::Ass
         .success();
     repo.arc(&wt)
         .args([
-            "integrate",
+            "land",
             slug,
             "--debt",
             "ladder read",
@@ -1360,13 +1342,7 @@ fn integrating_into_a_branch_without_a_ladder_judges_by_its_context() {
     let status = json_stdout(repo.arc(&wt).args(["status", "declared", "--json"]));
     assert_eq!(status["has_valid_approval"], true);
     repo.arc(&wt)
-        .args([
-            "integrate",
-            "declared",
-            "--into",
-            "release",
-            "--no-trailers",
-        ])
+        .args(["land", "declared", "--into", "release", "--no-trailers"])
         .assert()
         .code(3)
         .stderr(predicates::str::contains("missing or stale approval"));
@@ -1375,7 +1351,7 @@ fn integrating_into_a_branch_without_a_ladder_judges_by_its_context() {
     // Exercise destination clearance without rewriting shared history.
     repo.arc(&wt)
         .args([
-            "integrate",
+            "land",
             "declared",
             "--into",
             "release",
@@ -1390,7 +1366,7 @@ fn integrating_into_a_branch_without_a_ladder_judges_by_its_context() {
         ));
     repo.arc(&wt)
         .args([
-            "integrate",
+            "land",
             "declared",
             "--into",
             "release",
@@ -1415,7 +1391,7 @@ fn integrating_into_a_branch_without_a_ladder_judges_by_its_context() {
     let wt = approved_by_sol(&repo, "derived");
     repo.arc(&wt)
         .args([
-            "integrate",
+            "land",
             "derived",
             "--into",
             "release",

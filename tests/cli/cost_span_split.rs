@@ -127,7 +127,7 @@ fn led_change(repo: &Repo, slug: &str, first: &str, last: &str) -> String {
         .assert()
         .success();
     acting(repo, &repo.root, LEAD)
-        .args(["integrate", slug])
+        .args(["land", slug])
         .assert()
         .success();
     retime_change(repo, &change, first, last);

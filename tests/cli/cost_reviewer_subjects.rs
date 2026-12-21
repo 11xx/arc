@@ -139,7 +139,7 @@ fn integrate(repo: &Repo, worktree: &Path, slug: &str) {
         .assert()
         .success();
     lead(repo, &repo.root)
-        .args(["integrate", slug])
+        .args(["land", slug])
         .assert()
         .success();
 }

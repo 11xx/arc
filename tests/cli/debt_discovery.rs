@@ -44,7 +44,7 @@ fn empty_discovery_creates_nothing_and_reads_do_not_grant_write_roles() {
             .args(["debt", "list", "--importance", "high"]),
     );
     assert_eq!(list(&repo, &[])["items"], json!([]));
-    stdout(repo.arc(&repo.root).args(["integrate", "list"]));
+    stdout(repo.arc(&repo.root).args(["land", "list"]));
     let before = ledger(&root);
     for role in ["implementer", "reviewer"] {
         let text = stdout(
@@ -81,7 +81,7 @@ fn production_filters_intersect_in_inbox_order_and_unknown_models_stay_unresolve
     let repo = Repo::new();
     let (plain, _, _) = change_with_patchset(&repo, "plain");
     stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "plain",
         "--debt",
         "later",
@@ -111,7 +111,7 @@ fn production_filters_intersect_in_inbox_order_and_unknown_models_stay_unresolve
             ]),
     );
     stdout(repo.arc(&repo.root).env("ARC_SESSION", "integrator").args([
-        "integrate",
+        "land",
         &id,
         "--debt",
         "owed",
@@ -207,10 +207,7 @@ fn packet_pins_what_landed_and_round_trips_through_the_receipt_guards() {
     repo.commit(&wt, "work", "line\n", "feat: work");
     git(&wt, &["merge", "--no-edit", "master"]);
     stdout(repo.arc(&wt).args(["snapshot", &id, "--base", &original]));
-    stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &id, "--debt", "owed"]),
-    );
+    stdout(repo.arc(&repo.root).args(["land", &id, "--debt", "owed"]));
     let head = repo.head(&repo.root);
     let before = ledger(&repo.root.join(".git/arc"));
     let export = || stdout(repo.arc(&repo.root).args(["list", "--debt", "--packet"]));
@@ -277,10 +274,7 @@ fn packet_pins_what_landed_and_round_trips_through_the_receipt_guards() {
 fn unreadable_changes_or_missing_range_objects_cannot_produce_a_partial_packet() {
     let repo = Repo::new();
     let (id, _, _) = change_with_patchset(&repo, "broken");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &id, "--debt", "owed"]),
-    );
+    stdout(repo.arc(&repo.root).args(["land", &id, "--debt", "owed"]));
     rewrite_event(&repo, &id, "change-integrated", |event| {
         event["target_before"] = json!("f".repeat(40))
     });

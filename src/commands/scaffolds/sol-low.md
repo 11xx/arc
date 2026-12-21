@@ -108,7 +108,7 @@ The absence of declared probes means "no probe contract was recorded", never
 
       out=$(cmd) || exit 1
       [ "$out" = x ] || exit 1
-- Never run `review`, `integrate`, or `close`; those are the lead's.
+- Never run `review`, `land`, or `close`; those are the lead's.
 
 ## Sandbox facts (arc-driving executors)
 

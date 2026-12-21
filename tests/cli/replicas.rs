@@ -202,13 +202,13 @@ fn authority_moves_only_through_an_imported_offer() {
 
     recipient
         .arc(&recipient.root)
-        .args(["integrate", "authority-work"])
+        .args(["land", "authority-work"])
         .assert()
         .code(17)
         .stderr(predicates::str::contains("origin"));
     offline_peer
         .arc(&offline_peer.root)
-        .args(["integrate", &offline_change])
+        .args(["land", &offline_change])
         .assert()
         .code(17)
         .stderr(predicates::str::contains("origin"));
@@ -273,13 +273,13 @@ fn authority_moves_only_through_an_imported_offer() {
     );
     source
         .arc(&source.root)
-        .args(["integrate", &source_change])
+        .args(["land", &source_change])
         .assert()
         .code(17)
         .stderr(predicates::str::contains("peer"));
     recipient
         .arc(&recipient.root)
-        .args(["integrate", "authority-work"])
+        .args(["land", "authority-work"])
         .assert()
         .code(17)
         .stderr(predicates::str::contains("origin"));
@@ -299,7 +299,7 @@ fn authority_moves_only_through_an_imported_offer() {
     );
     recipient
         .arc(&recipient.root)
-        .args(["integrate", "authority-work"])
+        .args(["land", "authority-work"])
         .assert()
         .success();
     admitted_replica_command(&recipient, &offer)
@@ -368,7 +368,7 @@ fn authority_moves_only_through_an_imported_offer() {
     );
     source
         .arc(&source.root)
-        .args(["integrate", &source_change])
+        .args(["land", &source_change])
         .assert()
         .code(17);
     assert_eq!(
@@ -383,7 +383,7 @@ fn authority_moves_only_through_an_imported_offer() {
         .success();
     recipient
         .arc(&recipient.root)
-        .args(["integrate", &peer_change])
+        .args(["land", &peer_change])
         .assert()
         .success();
     import_replica(&recipient, &requested);
@@ -404,7 +404,7 @@ fn authority_moves_only_through_an_imported_offer() {
     assert_eq!(relinquished["authority"]["holder"]["name"], "origin");
     recipient
         .arc(&recipient.root)
-        .args(["integrate", "authority-work"])
+        .args(["land", "authority-work"])
         .assert()
         .code(17);
     assert!(replica_status(&source)["authority"]["holder"].is_null());
@@ -415,7 +415,7 @@ fn authority_moves_only_through_an_imported_offer() {
     assert_eq!(returned["authority"]["holder"]["name"], "origin");
     source
         .arc(&source.root)
-        .args(["integrate", &source_change])
+        .args(["land", &source_change])
         .assert()
         .success();
     let receipts = replica_import_count(&source);
@@ -553,7 +553,7 @@ fn forwarded_recipient_cannot_confirm_a_stale_return_request() {
         "successor"
     );
     peer.arc(&peer.root)
-        .args(["integrate", "nonexistent"])
+        .args(["land", "nonexistent"])
         .assert()
         .code(17);
     assert!(replica_status(&successor)["authority"]["holder"].is_null());

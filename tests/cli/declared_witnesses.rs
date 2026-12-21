@@ -645,7 +645,7 @@ fn composed_landing_runs_distinct_member_witnesses() {
 
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &alpha_id,
             &beta_id,
@@ -658,7 +658,7 @@ fn composed_landing_runs_distinct_member_witnesses() {
 
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &alpha_id,
             &beta_id,
@@ -891,14 +891,7 @@ fn stacked_landing_executes_and_binds_each_members_witness_declaration() {
         .code(1);
     let master_before = repo.head(&repo.root);
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "--together",
-            &alpha_id,
-            &beta_id,
-            "--debt",
-            "stack",
-        ])
+        .args(["land", "--together", &alpha_id, &beta_id, "--debt", "stack"])
         .assert()
         .code(5);
     assert_eq!(repo.head(&repo.root), master_before);
@@ -913,14 +906,7 @@ fn stacked_landing_executes_and_binds_each_members_witness_declaration() {
     // beta's distinct combined obligation is already green/reusable; both bind distinct receipts.
     fs::write(&allow_alpha, "ok\n").unwrap();
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "--together",
-            &alpha_id,
-            &beta_id,
-            "--debt",
-            "stack",
-        ])
+        .args(["land", "--together", &alpha_id, &beta_id, "--debt", "stack"])
         .assert()
         .success();
 
@@ -984,7 +970,7 @@ fn composed_landing_total_budget_counts_distinct_witness_obligations() {
     let dry = repo
         .arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &alpha_id,
             &beta_id,
@@ -1004,7 +990,7 @@ fn composed_landing_total_budget_counts_distinct_witness_obligations() {
     repo.arc(&repo.root)
         .env("ARC_TEST_COMMAND_RUN_MS", "5500")
         .args([
-            "integrate",
+            "land",
             "--together",
             &alpha_id,
             &beta_id,
@@ -1039,7 +1025,7 @@ fn composed_landing_total_budget_counts_distinct_witness_obligations() {
     repo2
         .arc(&repo2.root)
         .env("ARC_TEST_COMMAND_RUN_MS", "5500")
-        .args(["integrate", "--together", &a2, &b2, "--debt", "composed"])
+        .args(["land", "--together", &a2, &b2, "--debt", "composed"])
         .assert()
         .success();
 }
@@ -1095,7 +1081,7 @@ fn publication_audit_reconstructs_retired_base_pass_invariants_and_fails_closed(
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &warm_id])
+        .args(["land", &warm_id])
         .assert()
         .success();
 
@@ -1123,7 +1109,7 @@ fn publication_audit_reconstructs_retired_base_pass_invariants_and_fails_closed(
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &inert_id])
+        .args(["land", &inert_id])
         .assert()
         .success();
 
@@ -1194,7 +1180,7 @@ fn publication_audit_reconstructs_retired_base_pass_invariants_and_fails_closed(
         .success();
     repo2
         .arc(&repo2.root)
-        .args(["integrate", &warm2_id])
+        .args(["land", &warm2_id])
         .assert()
         .success();
     let inert2_id = opened_change_id(&stdout(
@@ -1216,7 +1202,7 @@ fn publication_audit_reconstructs_retired_base_pass_invariants_and_fails_closed(
         .success();
     repo2
         .arc(&repo2.root)
-        .args(["integrate", &inert2_id])
+        .args(["land", &inert2_id])
         .assert()
         .success();
     fs::remove_file(repo2.root.join("scripts/check-invariants.json")).unwrap();

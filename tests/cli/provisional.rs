@@ -169,7 +169,7 @@ fn prepare(worker: &Repo, change: &str) {
     stdout(
         worker
             .arc(&worker.root)
-            .args(["integrate", change, "--provisional"]),
+            .args(["land", change, "--provisional"]),
     );
 }
 
@@ -187,7 +187,7 @@ fn explicit_provisional_integration_keeps_the_change_open() {
     let change = prepared(&worker);
     worker
         .arc(&worker.root)
-        .args(["integrate", &change])
+        .args(["land", &change])
         .assert()
         .code(17);
     prepare(&worker, &change);
@@ -241,7 +241,7 @@ fn provisional_destinations_are_protected() {
     for destination in ["master", "arc/prepared", "arc/provisional/foreign/master"] {
         worker
             .arc(&worker.root)
-            .args(["integrate", &change, "--provisional", "--into", destination])
+            .args(["land", &change, "--provisional", "--into", destination])
             .assert()
             .code(17);
     }
@@ -259,7 +259,7 @@ fn provisional_destinations_are_protected() {
     worker
         .arc(&worker.root)
         .args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--into",
@@ -281,7 +281,7 @@ fn provisional_flags_and_roles_refuse_conflicts() {
     ] {
         worker
             .arc(&worker.root)
-            .args(["integrate", &change, "--provisional"])
+            .args(["land", &change, "--provisional"])
             .args(flags)
             .assert()
             .code(2);
@@ -289,7 +289,7 @@ fn provisional_flags_and_roles_refuse_conflicts() {
     worker
         .arc(&worker.root)
         .env("ARC_ROLE", "implementer")
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(9);
 }
@@ -405,7 +405,7 @@ fn approve(repo: &Repo, change: &str) {
 
 fn integrate_authority(repo: &Repo, change: &str) -> String {
     stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         change,
         "--shape",
         "no-ff",
@@ -453,7 +453,7 @@ fn local_provisional_prerequisite_permits_stacking_without_a_closure() {
         .assert()
         .success();
     let plan = json_stdout(worker.arc(&worker.root).args([
-        "integrate",
+        "land",
         &change,
         "--provisional",
         "--dry-run",
@@ -552,13 +552,13 @@ fn authority_follows_canonical_order_and_requires_replay_of_provisional_ancestry
     deliver(&worker, &authority, &change, true);
     authority
         .arc(&authority.root)
-        .args(["integrate", &change, "--shape", "no-ff"])
+        .args(["land", &change, "--shape", "no-ff"])
         .assert()
         .code(7);
     integrate_authority(&authority, &prerequisite);
     authority
         .arc(&authority.root)
-        .args(["integrate", &change, "--shape", "no-ff"])
+        .args(["land", &change, "--shape", "no-ff"])
         .assert()
         .code(11)
         .stderr(predicates::str::contains("new patchset"));
@@ -604,7 +604,7 @@ fn canonical_acceptance_atomically_resolves_same_and_revised_heads_with_shared_r
         if !trust {
             authority
                 .arc(&authority.root)
-                .args(["integrate", &change, "--shape", "no-ff"])
+                .args(["land", &change, "--shape", "no-ff"])
                 .assert()
                 .code(3);
             approve(&authority, &change);
@@ -843,7 +843,7 @@ fn forge_settlement_uses_assertion_evidence_without_transport() {
     let (authority, worker) = worker();
     let change = prepared(&worker);
     stdout(worker.arc(&worker.root).args([
-        "integrate",
+        "land",
         &change,
         "--provisional",
         "--for-forge",
@@ -919,28 +919,28 @@ fn provisional_policy_modes_and_inflight_recipient_are_explicit() {
     let change = prepared(&unpaired);
     unpaired
         .arc(&unpaired.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(17);
     let (authority, worker) = worker();
     let change = prepared(&authority);
     authority
         .arc(&authority.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(17);
     let change = prepared(&worker);
     worker.declare_gates_locally("[replica]\nprovisional_enabled=false\n");
     worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(17);
     worker.declare_gates_locally("[replica]\nprovisional_enabled=true\nprotected_targets=['arc/provisional/worker/protected']\n");
     worker
         .arc(&worker.root)
         .args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--into",
@@ -998,7 +998,7 @@ fn provisional_guard_exit_vocabulary_is_preserved() {
             .code(code);
         worker
             .arc(&worker.root)
-            .args(["integrate", &change, "--provisional"])
+            .args(["land", &change, "--provisional"])
             .assert()
             .code(code);
     }
@@ -1024,7 +1024,7 @@ fn interruption_before_or_after_ref_publication_recovers_the_exact_intent() {
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         worker
             .arc(&worker.root)
-            .args(["integrate", &change, "--provisional"])
+            .args(["land", &change, "--provisional"])
             .assert()
             .code(1);
         let intent: serde_json::Value =
@@ -1179,7 +1179,7 @@ fn provisional_probe_and_fork_guards_retain_their_codes() {
         .code(12);
     worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(12);
     git(&worker.root, &["branch", "fork/prepared", "arc/prepared"]);
@@ -1193,7 +1193,7 @@ fn provisional_probe_and_fork_guards_retain_their_codes() {
         .code(15);
     worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(15);
 }
@@ -1289,13 +1289,13 @@ fn canonical_policy_cannot_be_weakened_by_staging_declarations() {
         .code(3);
     worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(3);
     worker
         .arc(&worker.root)
         .args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--debt",
@@ -1391,7 +1391,7 @@ fn replacing_provisional_ancestry_is_not_signature_only_and_forces_a_patchset() 
     let old = worker.head(&worktree);
     deliver(&worker, &authority, &prerequisite, true);
     stdout(authority.arc(&authority.root).args([
-        "integrate",
+        "land",
         &prerequisite,
         "--shape",
         "no-ff",
@@ -1449,7 +1449,7 @@ fn replacing_provisional_ancestry_is_not_signature_only_and_forces_a_patchset() 
     worker
         .arc(&worker.root)
         .args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--debt",
@@ -1612,7 +1612,7 @@ fn protected_primary_source_and_layered_policy_destinations_refuse() {
     worker
         .arc(&worker.root)
         .args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--into",
@@ -1637,7 +1637,7 @@ fn protected_primary_source_and_layered_policy_destinations_refuse() {
     worker
         .arc(&worker.root)
         .args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--into",
@@ -1651,7 +1651,7 @@ fn protected_primary_source_and_layered_policy_destinations_refuse() {
     worker.declare_gates_locally("[replica]\nprovisional_enabled=true\nprotected_targets=['arc/provisional/worker/operator']\n");
     worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(17)
         .stderr(predicates::str::contains("disabled"));
@@ -1662,7 +1662,7 @@ fn protected_primary_source_and_layered_policy_destinations_refuse() {
     ] {
         worker
             .arc(&worker.root)
-            .args(["integrate", &change, "--provisional", "--into", target])
+            .args(["land", &change, "--provisional", "--into", target])
             .assert()
             .code(17)
             .stderr(predicates::str::contains("protected_targets"));
@@ -1727,23 +1727,17 @@ fn an_inflight_offer_requires_an_explicit_routing_recipient() {
     assert_eq!(git_out(&worker.root, &["show-ref", "--heads"]), heads);
     worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(17)
         .stderr(predicates::str::contains("offer"));
     worker
         .arc(&worker.root)
-        .args([
-            "integrate",
-            &change,
-            "--provisional",
-            "--for-replica",
-            "missing",
-        ])
+        .args(["land", &change, "--provisional", "--for-replica", "missing"])
         .assert()
         .code(17);
     stdout(worker.arc(&worker.root).args([
-        "integrate",
+        "land",
         &change,
         "--provisional",
         "--for-forge",
@@ -1795,7 +1789,7 @@ fn staging_conflict_merged_tree_and_closed_guards_preserve_their_codes() {
             .code(code);
         worker
             .arc(&worker.root)
-            .args(["integrate", &change, "--provisional"])
+            .args(["land", &change, "--provisional"])
             .assert()
             .code(code);
     }
@@ -1855,7 +1849,7 @@ fn recipient_routing_does_not_grant_or_restrict_publication_authority() {
     let (authority, worker) = worker();
     let change = prepared(&worker);
     stdout(worker.arc(&worker.root).args([
-        "integrate",
+        "land",
         &change,
         "--provisional",
         "--for-replica",
@@ -1863,7 +1857,7 @@ fn recipient_routing_does_not_grant_or_restrict_publication_authority() {
     ]));
     worker
         .arc(&worker.root)
-        .args(["integrate", &change])
+        .args(["land", &change])
         .assert()
         .code(17);
     let recipient = obligation(&worker, &change)["recipient"].clone();
@@ -1880,7 +1874,7 @@ fn retry_plan_and_execution_agree_on_reusing_the_completed_preparation() {
     prepare(&worker, &change);
     let existing = obligation(&worker, &change);
     let plan = json_stdout(worker.arc(&worker.root).args([
-        "integrate",
+        "land",
         &change,
         "--provisional",
         "--dry-run",
@@ -1907,7 +1901,7 @@ fn provisional_expected_basis_names_moved_guards_beside_the_refusal() {
     fs::write(
         &expected,
         stdout(worker.arc(&worker.root).args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--dry-run",
@@ -1918,7 +1912,7 @@ fn provisional_expected_basis_names_moved_guards_beside_the_refusal() {
     worker.declare_gates_locally("[gates.required]\ncommand='false'\n");
     let refused = worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional", "--expect-basis"])
+        .args(["land", &change, "--provisional", "--expect-basis"])
         .arg(&expected)
         .assert()
         .code(5);
@@ -1942,7 +1936,7 @@ fn provisional_expected_basis_names_moved_guards_beside_the_refusal() {
     );
     let permitted = worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional", "--expect-basis"])
+        .args(["land", &change, "--provisional", "--expect-basis"])
         .arg(&expected)
         .assert()
         .success();
@@ -2106,7 +2100,7 @@ fn failed_publication_reports_effects_and_discoverable_intents() {
     let intent = block_provisional_publication(&worker, &change);
     let failed = worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(1);
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&intent).unwrap()).unwrap();
@@ -2125,7 +2119,7 @@ fn failed_publication_reports_effects_and_discoverable_intents() {
             event["event_id"].as_str().unwrap()
         ),
         intent.to_str().unwrap(),
-        &format!("arc integrate {change} --provisional"),
+        &format!("arc land {change} --provisional"),
     ] {
         assert!(
             diagnostic.contains(expected),
@@ -2175,7 +2169,7 @@ fn failed_publication_has_structured_effects_in_execution_json() {
     let intent = block_provisional_event_observation(&worker, &change);
     let failed = worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional", "--json"])
+        .args(["land", &change, "--provisional", "--json"])
         .assert()
         .code(1);
     let output: serde_json::Value = serde_json::from_slice(&failed.get_output().stdout).unwrap();
@@ -2198,12 +2192,12 @@ fn failed_publication_has_structured_effects_in_execution_json() {
         intent.to_str().unwrap()
     );
     repair_provisional_publication(&worker, &intent);
-    let recovered = json_stdout(worker.arc(&worker.root).args([
-        "integrate",
-        &change,
-        "--provisional",
-        "--json",
-    ]));
+    let recovered =
+        json_stdout(
+            worker
+                .arc(&worker.root)
+                .args(["land", &change, "--provisional", "--json"]),
+        );
     assert_eq!(recovered["exit_code"], 0);
     assert_eq!(recovered["transition"]["event_state"], "published");
     assert!(!intent.exists());
@@ -2217,7 +2211,7 @@ fn applied_intent_recovers_before_changed_authority_or_mode_eligibility() {
         let intent = block_provisional_publication(&worker, &change);
         worker
             .arc(&worker.root)
-            .args(["integrate", &change, "--provisional"])
+            .args(["land", &change, "--provisional"])
             .assert()
             .code(1);
         let saved = repair_provisional_publication(&worker, &intent);
@@ -2263,7 +2257,7 @@ fn applied_intent_recovers_without_resetting_a_later_preparation() {
     let intent = block_provisional_publication(&worker, &change);
     worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(1);
     let saved = repair_provisional_publication(&worker, &intent);
@@ -2346,7 +2340,7 @@ fn an_authority_refusal_survives_transfer_and_still_blocks_stacking() {
         .code(7);
     worker
         .arc(&worker.root)
-        .args(["integrate", &dependent, "--provisional"])
+        .args(["land", &dependent, "--provisional"])
         .assert()
         .code(7);
     assert!(stdout(worker.arc(&worker.root).args(["catchup"]))
@@ -2422,7 +2416,7 @@ fn trusted_foreign_approval_cannot_overcome_an_authority_local_refusal() {
         .code(3);
     authority
         .arc(&authority.root)
-        .args(["integrate", &change])
+        .args(["land", &change])
         .assert()
         .code(3);
 }
@@ -2538,7 +2532,7 @@ fn a_clock_ahead_previous_grant_approval_cannot_clear_an_unobserved_rejection() 
         .code(7);
     worker
         .arc(&worker.root)
-        .args(["integrate", &dependent, "--provisional"])
+        .args(["land", &dependent, "--provisional"])
         .assert()
         .code(7);
     approve(&successor, &prerequisite);
@@ -2561,7 +2555,7 @@ fn unapplied_provisional_intent(worker: &Repo, change: &str) -> (PathBuf, Vec<u8
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     worker
         .arc(&worker.root)
-        .args(["integrate", change, "--provisional"])
+        .args(["land", change, "--provisional"])
         .assert()
         .code(1);
     fs::remove_file(hook).unwrap();
@@ -2606,7 +2600,7 @@ fn event_cursor_resumes_after_recovery_abandons_an_unapplied_reservation() {
     .is_empty());
     worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(6);
     assert_eq!(fs::read(intent).unwrap(), bytes);
@@ -2718,7 +2712,7 @@ fn current_guard_refuses_unapplied_retry(guard: &str, code: i32) {
     let heads = git_out(&worker.root, &["show-ref", "--heads"]);
     worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(code);
     assert_eq!(fs::read(intent).unwrap(), bytes);
@@ -2797,7 +2791,7 @@ fn retained_retry_refuses_changed_destination_or_recipient_before_mutation() {
         let heads = git_out(&worker.root, &["show-ref", "--heads"]);
         let refused = worker
             .arc(&worker.root)
-            .args(["integrate", &change, "--provisional"])
+            .args(["land", &change, "--provisional"])
             .args(arguments)
             .assert()
             .code(1);
@@ -2837,7 +2831,7 @@ fn unapplied_retry_does_not_substitute_a_later_authorization_basis() {
     let heads = git_out(&worker.root, &["show-ref", "--heads"]);
     worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(1);
     assert_eq!(fs::read(intent).unwrap(), bytes);
@@ -2854,7 +2848,7 @@ fn execution_json_reports_written_and_reused_debt_before_a_refusal() {
         let refused = worker
             .arc(&worker.root)
             .args([
-                "integrate",
+                "land",
                 &change,
                 "--provisional",
                 "--json",
@@ -2902,7 +2896,7 @@ fn execution_text_names_the_debt_a_later_refusal_leaves_in_the_ledger() {
     let refused = worker
         .arc(&worker.root)
         .args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--debt",
@@ -2945,12 +2939,12 @@ fn a_provisional_dry_run_shows_the_debt_it_would_declare_and_writes_nothing() {
     let (change, _, _) = change_with_patchset(&worker, "unread");
     worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional", "--dry-run"])
+        .args(["land", &change, "--provisional", "--dry-run"])
         .assert()
         .failure();
     let before = event_files(&worker);
     let text = stdout(worker.arc(&worker.root).args([
-        "integrate",
+        "land",
         &change,
         "--provisional",
         "--dry-run",
@@ -2962,7 +2956,7 @@ fn a_provisional_dry_run_shows_the_debt_it_would_declare_and_writes_nothing() {
         "{text}"
     );
     let plan_text = stdout(worker.arc(&worker.root).args([
-        "integrate",
+        "land",
         &change,
         "--provisional",
         "--dry-run",
@@ -2985,7 +2979,7 @@ fn a_provisional_dry_run_shows_the_debt_it_would_declare_and_writes_nothing() {
     let executed = worker
         .arc(&worker.root)
         .args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--debt",
@@ -3005,7 +2999,7 @@ fn a_provisional_dry_run_meets_the_refusal_the_real_run_gives() {
     let (change, _, _) = change_with_patchset(&worker, "unread");
     let before = event_files(&worker);
     let args = [
-        "integrate",
+        "land",
         &change,
         "--provisional",
         "--debt",
@@ -3044,14 +3038,7 @@ fn execution_json_reports_a_debt_that_was_never_published() {
     let permissions = fs::metadata(&dir).unwrap().permissions();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
     let reason = "review obligation retained";
-    let args = [
-        "integrate",
-        &change,
-        "--provisional",
-        "--json",
-        "--debt",
-        reason,
-    ];
+    let args = ["land", &change, "--provisional", "--json", "--debt", reason];
     let failed = worker.arc(&worker.root).args(args).assert();
     fs::set_permissions(&dir, permissions).unwrap();
     let failed = failed.code(1);
@@ -3197,7 +3184,7 @@ fn execution_json_preserves_durable_debt_after_a_ledger_read_failure() {
         .env("LD_PRELOAD", &library)
         .env("ARC_TEST_DEBT_EVENTS", &directory)
         .args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--json",
@@ -3240,7 +3227,7 @@ fn execution_text_names_a_durable_debt_after_a_ledger_read_failure() {
         .env("LD_PRELOAD", &library)
         .env("ARC_TEST_DEBT_EVENTS", &directory)
         .args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--debt",
@@ -3275,7 +3262,7 @@ fn execution_json_reports_a_debt_visible_after_a_directory_sync_failure() {
         .env("ARC_TEST_DEBT_EVENTS", &directory)
         .env("ARC_TEST_FAIL_DEBT_DIRECTORY_SYNC", "1")
         .args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--json",
@@ -3312,7 +3299,7 @@ fn execution_text_names_a_debt_visible_after_a_directory_sync_failure() {
         .env("ARC_TEST_DEBT_EVENTS", &directory)
         .env("ARC_TEST_FAIL_DEBT_DIRECTORY_SYNC", "1")
         .args([
-            "integrate",
+            "land",
             &change,
             "--provisional",
             "--debt",
@@ -3388,7 +3375,7 @@ fn provisional_retries_reuse_a_debt_held_in_an_import_batch() {
         let refused = worker
             .arc(&worker.root)
             .args([
-                "integrate",
+                "land",
                 &change,
                 "--provisional",
                 "--json",
@@ -3507,7 +3494,7 @@ fn budget_refusal_and_staging_total_block_provisional_integration() {
         let before = worker.head(&worker.root);
         worker
             .arc(&worker.root)
-            .args(["integrate", &change, "--provisional"])
+            .args(["land", &change, "--provisional"])
             .assert()
             .code(5);
         assert_eq!(worker.head(&worker.root), before);
@@ -3579,7 +3566,7 @@ fn budget_staging_history_minima_bind_with_green_rows() {
     assert!(!check["budget_errors"].as_array().unwrap().is_empty());
     worker
         .arc(&worker.root)
-        .args(["integrate", &change, "--provisional"])
+        .args(["land", &change, "--provisional"])
         .assert()
         .code(5);
 }
@@ -3598,7 +3585,7 @@ fn retired_bypass_does_not_authorize_provisional() {
     worker
         .arc(&worker.root)
         .args([
-            "integrate",
+            "land",
             &id,
             "--provisional",
             "--debt",

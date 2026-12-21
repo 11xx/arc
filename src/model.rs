@@ -1294,7 +1294,7 @@ pub enum DebtMissing {
     MergeResolutionUnread,
     /// An approved patchset, then authored work nobody read.
     RepairUnread,
-    /// An approved patchset that `arc integrate --together` replayed without conflict onto a
+    /// An approved patchset that `arc land --together` replayed without conflict onto a
     /// base it was not reviewed on: the edit was read, the context it landed
     /// in was not. Derived, never declared.
     ReplayedUnread,
@@ -2604,7 +2604,7 @@ pub enum Payload {
         /// already-contained, false means merge.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shape: Option<IntegrationShape>,
-        /// When the `arc integrate` that recorded this event started on the
+        /// When the `arc land` that recorded this event started on the
         /// change. Absent on events written before arc recorded it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<DateTime<Utc>>,

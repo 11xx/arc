@@ -117,11 +117,10 @@ fn a_queue_closes_an_already_contained_slice_and_its_successor_proceeds() {
     let (tail_id, _) =
         approved_change_blocked_by(&repo, "contained-tail", "tail.txt", "tail\n", &[&verify_id]);
 
-    let out =
-        stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", "--shape", "no-ff", "--tag", "series"]),
-        );
+    let out = stdout(
+        repo.arc(&repo.root)
+            .args(["land", "--shape", "no-ff", "--tag", "series"]),
+    );
     assert!(
         out.contains("queue: 4 changes in dependency order"),
         "{out}"
@@ -169,7 +168,7 @@ fn a_head_equal_to_the_target_closes_at_that_revision() {
     let repo = repo_with_gates();
     let (first_id, _) = approved_change(&repo, "equal-first", "first.txt", "first\n");
     repo.arc(&repo.root)
-        .args(["integrate", "equal-first"])
+        .args(["land", "equal-first"])
         .assert()
         .success();
     let target = repo.head(&repo.root);
@@ -180,7 +179,7 @@ fn a_head_equal_to_the_target_closes_at_that_revision() {
 
     let plan = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", "equal-verify", "--dry-run"]),
+            .args(["land", "equal-verify", "--dry-run"]),
     );
     assert!(
         plan.contains("merge: none") && plan.contains("already contains"),
@@ -188,7 +187,7 @@ fn a_head_equal_to_the_target_closes_at_that_revision() {
     );
 
     repo.arc(&repo.root)
-        .args(["integrate", "--tag", "series"])
+        .args(["land", "--tag", "series"])
         .assert()
         .success();
 
@@ -224,11 +223,11 @@ fn an_already_contained_head_still_owes_merged_tree_evidence() {
     // A target that moved past the approved head needs evidence at the tree a
     // merge would ship; being already contained does not answer that.
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", &first_id, &mover_id])
+        .args(["land", "--shape", "no-ff", &first_id, &mover_id])
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", &verify_id])
+        .args(["land", "--shape", "no-ff", &verify_id])
         .assert()
         .code(14)
         .stderr(predicates::str::contains("merged tree"));
@@ -243,7 +242,7 @@ fn an_already_contained_head_still_owes_merged_tree_evidence() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", &verify_id])
+        .args(["land", "--shape", "no-ff", &verify_id])
         .assert()
         .success();
     let event = events(&repo, &verify_id)
@@ -266,7 +265,7 @@ fn an_already_contained_head_with_a_refusing_verdict_does_not_close() {
     let repo = repo_with_gates();
     let (first_id, _) = approved_change(&repo, "refused-first", "first.txt", "first\n");
     repo.arc(&repo.root)
-        .args(["integrate", "refused-first"])
+        .args(["land", "refused-first"])
         .assert()
         .success();
     let target = repo.head(&repo.root);
@@ -302,7 +301,7 @@ fn an_already_contained_head_with_a_refusing_verdict_does_not_close() {
     args.clear();
 
     repo.arc(&repo.root)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .code(3)
         .stderr(predicates::str::contains("approval"));
@@ -333,7 +332,7 @@ fn unrelated_untracked_and_ignored_files_survive_integration() {
     fs::write(&ignored, b"ignored build output\n").unwrap();
     let old_master = repo.head(&repo.root);
 
-    let out = stdout(repo.arc(&repo.root).args(["integrate", "archive-beside"]));
+    let out = stdout(repo.arc(&repo.root).args(["land", "archive-beside"]));
     assert!(
         out.contains("local-packages.zip") && out.contains("build/"),
         "the preflight names the untracked paths it leaves:\n{out}"
@@ -375,7 +374,7 @@ fn merge_writing_an_untracked_target_path_is_refused_by_name() {
     let old_master = repo.head(&repo.root);
 
     repo.arc(&repo.root)
-        .args(["integrate", "takes-name", "--dry-run"])
+        .args(["land", "takes-name", "--dry-run"])
         .assert()
         .failure()
         .stderr(predicates::str::contains(
@@ -383,7 +382,7 @@ fn merge_writing_an_untracked_target_path_is_refused_by_name() {
         ));
 
     repo.arc(&repo.root)
-        .args(["integrate", "takes-name"])
+        .args(["land", "takes-name"])
         .assert()
         .failure()
         .stderr(predicates::str::contains(
@@ -412,7 +411,7 @@ fn an_ignored_file_the_merge_writes_is_refused_by_name() {
     let old_master = repo.head(&repo.root);
 
     repo.arc(&repo.root)
-        .args(["integrate", "takes-ignored", "--dry-run"])
+        .args(["land", "takes-ignored", "--dry-run"])
         .assert()
         .failure()
         .stderr(predicates::str::contains(
@@ -431,7 +430,7 @@ fn merge_through_an_untracked_parent_is_refused_by_name() {
     fs::write(&blocker, b"a file where the merge needs a directory\n").unwrap();
 
     repo.arc(&repo.root)
-        .args(["integrate", "nested-write"])
+        .args(["land", "nested-write"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("untracked or ignored: a"));
@@ -452,7 +451,7 @@ fn tracked_modifications_refuse_by_their_own_reason() {
     // An unstaged edit to a tracked file.
     fs::write(repo.root.join("README.md"), "edited\n").unwrap();
     repo.arc(&repo.root)
-        .args(["integrate", "dirty-target"])
+        .args(["land", "dirty-target"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("tracked modifications"))
@@ -462,7 +461,7 @@ fn tracked_modifications_refuse_by_their_own_reason() {
     fs::write(repo.root.join("staged.txt"), "staged\n").unwrap();
     git(&repo.root, &["add", "staged.txt"]);
     repo.arc(&repo.root)
-        .args(["integrate", "dirty-target", "--dry-run"])
+        .args(["land", "dirty-target", "--dry-run"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("tracked modifications"));
@@ -509,7 +508,7 @@ fn a_no_worktree_change_merges_in_its_own_checkout() {
 
     let plan = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", "stranded-in-place", "--dry-run"]),
+            .args(["land", "stranded-in-place", "--dry-run"]),
     );
     assert!(
         plan.contains("would check out master in")
@@ -518,7 +517,7 @@ fn a_no_worktree_change_merges_in_its_own_checkout() {
     );
 
     repo.arc(&repo.root)
-        .args(["integrate", "stranded-in-place"])
+        .args(["land", "stranded-in-place"])
         .assert()
         .success();
     assert_eq!(
@@ -557,7 +556,7 @@ fn a_dirty_no_worktree_checkout_keeps_the_refusal() {
     fs::write(repo.root.join("README.md"), "edited in place\n").unwrap();
 
     repo.arc(&repo.root)
-        .args(["integrate", "stranded-dirty"])
+        .args(["land", "stranded-dirty"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("tracked modifications"));
@@ -594,7 +593,7 @@ fn a_change_with_no_checkout_keeps_the_missing_worktree_refusal() {
     git(&repo.root, &["checkout", "-q", "--detach", "master"]);
 
     repo.arc(&repo.root)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .failure()
         .stderr(predicates::str::contains("no worktree has"));
@@ -647,7 +646,7 @@ fn integrate_refuses_in_place_takeover_of_linked_worktree_not_created_by_arc() {
         .success();
 
     repo.arc(&repo.root)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .failure()
         .stderr(predicates::str::contains("no worktree has"));
@@ -697,7 +696,7 @@ fn integrate_refuses_in_place_takeover_of_linked_worktree_not_created_by_arc() {
 
     recreated_repo
         .arc(&recreated_repo.root)
-        .args(["integrate", &arc_change_id])
+        .args(["land", &arc_change_id])
         .assert()
         .failure()
         .stderr(predicates::str::contains("no worktree has"));
@@ -754,12 +753,12 @@ fn the_switch_onto_the_target_does_not_overwrite_an_ignored_file() {
     let before = git_out(&repo.root, &["rev-parse", "master"]);
 
     repo.arc(&repo.root)
-        .args(["integrate", "stranded-guard", "--dry-run"])
+        .args(["land", "stranded-guard", "--dry-run"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("kept.txt"));
     repo.arc(&repo.root)
-        .args(["integrate", "stranded-guard"])
+        .args(["land", "stranded-guard"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("kept.txt"));
@@ -899,7 +898,7 @@ fn verify_against_without_declared_gates_still_refuses_and_integrate_lands() {
     assert_eq!(events(&repo, &change_id).len(), before);
 
     repo.arc(&repo.root)
-        .args(["integrate", "ungated-keep"])
+        .args(["land", "ungated-keep"])
         .assert()
         .success();
     let merged = repo.head(&repo.root);
@@ -931,7 +930,7 @@ fn rebase_without_declared_gates_names_the_missing_gate() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &mover])
+        .args(["land", &mover])
         .assert()
         .success();
 
@@ -959,7 +958,7 @@ fn a_merged_file_over_an_ignored_directory_is_refused_by_name() {
     fs::write(repo.root.join("packed/local.bin"), b"local ignored bytes\n").unwrap();
 
     repo.arc(&repo.root)
-        .args(["integrate", "file-over-dir"])
+        .args(["land", "file-over-dir"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("untracked or ignored: packed"));
@@ -974,7 +973,7 @@ fn cleanup_after_an_already_contained_closure_removes_the_change_checkout() {
     let repo = repo_with_gates();
     let (first_id, _) = approved_change(&repo, "cleanup-first", "first.txt", "first\n");
     repo.arc(&repo.root)
-        .args(["integrate", "cleanup-first"])
+        .args(["land", "cleanup-first"])
         .assert()
         .success();
     let target = repo.head(&repo.root);
@@ -983,7 +982,7 @@ fn cleanup_after_an_already_contained_closure_removes_the_change_checkout() {
     let state = json_stdout(repo.arc(&repo.root).args(["show", &verify_id, "--json"]));
     assert_eq!(state["worktree_created"], true);
     repo.arc(&repo.root)
-        .args(["integrate", &verify_id, "--cleanup"])
+        .args(["land", &verify_id, "--cleanup"])
         .assert()
         .success();
     assert!(
@@ -1004,7 +1003,7 @@ fn cleanup_after_a_take_over_keeps_the_checkout_and_drops_the_branch() {
     assert_eq!(state["worktree_created"], false);
 
     repo.arc(&repo.root)
-        .args(["integrate", "stranded-cleanup", "--cleanup"])
+        .args(["land", "stranded-cleanup", "--cleanup"])
         .assert()
         .success();
     assert!(
@@ -1028,7 +1027,7 @@ fn a_closed_change_reports_the_head_it_shipped_after_its_branch_is_deleted() {
     let (change_id, worktree) = approved_change(&repo, "shipped-head", "shipped.txt", "shipped\n");
     let shipped = repo.head(&worktree);
     repo.arc(&repo.root)
-        .args(["integrate", "shipped-head", "--cleanup"])
+        .args(["land", "shipped-head", "--cleanup"])
         .assert()
         .success();
     assert!(git_out(&repo.root, &["branch", "--list", "arc/shipped-head"]).is_empty());
@@ -1070,7 +1069,7 @@ fn a_closed_change_reports_the_declarations_it_closed_under() {
     let repo = repo_with_gates();
     let (change_id, worktree) = approved_change(&repo, "shipped-gates", "gated.txt", "gated\n");
     repo.arc(&repo.root)
-        .args(["integrate", "shipped-gates"])
+        .args(["land", "shipped-gates"])
         .assert()
         .success();
     fs::write(
@@ -1135,7 +1134,7 @@ fn a_closed_change_reports_from_a_target_whose_policy_is_broken() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "shipped-policy"])
+        .args(["land", "shipped-policy"])
         .assert()
         .success();
     fs::write(repo.root.join(".arc/policy.toml"), "[policy\n").unwrap();
@@ -1181,7 +1180,7 @@ fn reports_over_many_changes_read_past_a_broken_policy() {
     let repo = repo_with_gates();
     let (change_id, _worktree) = approved_change(&repo, "tagged-shipped", "tagged.txt", "t\n");
     repo.arc(&repo.root)
-        .args(["integrate", "tagged-shipped"])
+        .args(["land", "tagged-shipped"])
         .assert()
         .success();
     fs::write(repo.root.join(".arc/policy.toml"), "[policy\n").unwrap();
@@ -1325,7 +1324,7 @@ fn dry_run_json_prints_the_integration_plan() {
 
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", "plan-json", "--dry-run", "--json"]),
+            .args(["land", "plan-json", "--dry-run", "--json"]),
     );
     let plan: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(plan["schema"], "arc-integration-plan/1", "{plan}");
@@ -1342,14 +1341,14 @@ fn dry_run_json_prints_the_integration_plan() {
 
     // A queue has no single plan to print.
     repo.arc(&repo.root)
-        .args(["integrate", "plan-json", "plan-json", "--dry-run", "--json"])
+        .args(["land", "plan-json", "plan-json", "--dry-run", "--json"])
         .assert()
         .failure()
         .stderr(predicates::str::contains(
             "only valid when integrating one change",
         ));
 
-    stdout(repo.arc(&repo.root).args(["integrate", "plan-json"]));
+    stdout(repo.arc(&repo.root).args(["land", "plan-json"]));
     let event = events(&repo, &change_id)
         .into_iter()
         .find(|event| event["event_type"] == "change-integrated")
@@ -1372,7 +1371,7 @@ fn expected_basis_names_what_moved() {
         fs::write(
             &path,
             stdout(repo.arc(&repo.root).args([
-                "integrate",
+                "land",
                 "--shape",
                 "no-ff",
                 slug,
@@ -1388,13 +1387,7 @@ fn expected_basis_names_what_moved() {
     let steady_plan = dry_run("moves-steady");
     let steady = repo
         .arc(&repo.root)
-        .args([
-            "integrate",
-            "--shape",
-            "no-ff",
-            "moves-steady",
-            "--expect-basis",
-        ])
+        .args(["land", "--shape", "no-ff", "moves-steady", "--expect-basis"])
         .arg(&steady_plan)
         .assert()
         .success();
@@ -1416,13 +1409,7 @@ fn expected_basis_names_what_moved() {
     let moved = repo.head(&repo.root);
     let landed = repo
         .arc(&repo.root)
-        .args([
-            "integrate",
-            "--shape",
-            "no-ff",
-            "moves-ready",
-            "--expect-basis",
-        ])
+        .args(["land", "--shape", "no-ff", "moves-ready", "--expect-basis"])
         .arg(&ready_plan)
         .assert()
         .success();
@@ -1442,7 +1429,7 @@ fn expected_basis_names_what_moved() {
     let refused = repo
         .arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--shape",
             "no-ff",
             "moves-unready",
@@ -1465,7 +1452,7 @@ fn expected_basis_names_what_moved() {
     // A plan for another change is refused rather than compared.
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--shape",
             "no-ff",
             "moves-unready",
@@ -1494,7 +1481,7 @@ fn expected_basis_names_a_changed_gate_binding() {
     approved_change(&repo, "rebinds", "rebinds.txt", "rebinds\n");
     let plan_path = repo.root.join("../rebinds-plan.json");
     let plan_text = stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "--shape",
         "no-ff",
         "rebinds",
@@ -1513,7 +1500,7 @@ fn expected_basis_names_a_changed_gate_binding() {
 
     operator("binds = \"commit\"\n");
     let rebound: serde_json::Value = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "--shape",
         "no-ff",
         "rebinds",
@@ -1522,7 +1509,7 @@ fn expected_basis_names_a_changed_gate_binding() {
     ]));
     let landed = repo
         .arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", "rebinds", "--expect-basis"])
+        .args(["land", "--shape", "no-ff", "rebinds", "--expect-basis"])
         .arg(&plan_path)
         .assert()
         .success();
@@ -1566,7 +1553,7 @@ fn a_refused_integration_leads_with_its_blocker() {
 
     let out = repo
         .arc(&repo.root)
-        .args(["integrate", "refused"])
+        .args(["land", "refused"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
@@ -1602,7 +1589,7 @@ fn check_prints_its_blockers_before_its_advisories() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "owed", "--debt", "nobody read it"])
+        .args(["land", "owed", "--debt", "nobody read it"])
         .assert()
         .success();
     let worktree = comment_only_change(&repo, "touching");
@@ -1642,7 +1629,7 @@ fn printed_next_step(repo: &Repo, change: &str, code: &str) -> (String, String) 
     assert!(!check.status.success());
     let integrate = repo
         .arc(&repo.root)
-        .args(["integrate", change])
+        .args(["land", change])
         .output()
         .unwrap();
     assert!(!integrate.status.success());
@@ -1764,7 +1751,7 @@ exec '{git}' "$@"
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let mut cmd = repo.arc(&repo.root);
-    cmd.args(["integrate", "retention-read"]);
+    cmd.args(["land", "retention-read"]);
     if queue {
         cmd.args(["--shape", "no-ff", "retention-next"]);
     }
@@ -1866,7 +1853,7 @@ done
         fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let mut cmd = repo.arc(&repo.root);
-    cmd.args(["integrate", "retention-delete"]);
+    cmd.args(["land", "retention-delete"]);
     if queue {
         cmd.args(["--shape", "no-ff", "retention-next"]);
     }
@@ -1923,7 +1910,7 @@ fn default_fast_forward_records_guarded_shape() {
     let before = repo.head(&repo.root);
     let (id, wt) = approved_change(&repo, "ff-shape", "ff.txt", "ff\n");
     let head = repo.head(&wt);
-    stdout(repo.arc(&repo.root).args(["integrate", &id]));
+    stdout(repo.arc(&repo.root).args(["land", &id]));
     assert_eq!(repo.head(&repo.root), head);
     let event = events(&repo, &id)
         .into_iter()
@@ -1946,7 +1933,7 @@ fn default_fast_forward_refuses_divergence_without_writes() {
     let before = repo.head(&repo.root);
     let recorded = events(&repo, &id);
     repo.arc(&repo.root)
-        .args(["integrate", &id])
+        .args(["land", &id])
         .assert()
         .failure()
         .stderr(predicates::str::contains(format!(
@@ -1963,7 +1950,7 @@ fn fast_forward_message_refuses_before_debt_write() {
     let (id, _) = approved_change(&repo, "ff-message", "ff.txt", "ff\n");
     let recorded = events(&repo, &id);
     repo.arc(&repo.root)
-        .args(["integrate", &id, "--message", "merge", "--debt", "owed"])
+        .args(["land", &id, "--message", "merge", "--debt", "owed"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("--shape no-ff"));
@@ -1977,7 +1964,7 @@ fn explicit_no_ff_records_merge_shape() {
     let (id, wt) = approved_change(&repo, "merge-shape", "merge.txt", "merge\n");
     let head = repo.head(&wt);
     let plan = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         &id,
         "--shape",
         "no-ff",
@@ -1986,10 +1973,7 @@ fn explicit_no_ff_records_merge_shape() {
     ]));
     assert_eq!(plan["shape"], "merge");
     assert_eq!(plan["merge_commit"], true);
-    stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &id, "--shape", "no-ff"]),
-    );
+    stdout(repo.arc(&repo.root).args(["land", &id, "--shape", "no-ff"]));
     let merged = repo.head(&repo.root);
     assert_ne!(merged, head);
     assert_eq!(
@@ -2013,10 +1997,7 @@ fn fast_forward_queue_stops_at_first_non_stacked_member() {
     let expected = repo.head(&first_wt);
     let second_events = events(&repo, &second);
     let tail_events = events(&repo, &tail);
-    let out = stdout_any_status(
-        repo.arc(&repo.root)
-            .args(["integrate", &first, &second, &tail]),
-    );
+    let out = stdout_any_status(repo.arc(&repo.root).args(["land", &first, &second, &tail]));
     assert!(out.contains(&format!("landed: {first}")), "{out}");
     assert!(out.contains(&format!("stopped: {second}")), "{out}");
     assert!(out.contains(&format!("not attempted: {tail}")), "{out}");
@@ -2057,7 +2038,7 @@ exec '{git}' "$@"
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     repo.arc(&repo.root)
-        .args(["integrate", &id])
+        .args(["land", &id])
         .env(
             "PATH",
             format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
@@ -2102,7 +2083,7 @@ done
     .unwrap();
     fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
     repo.arc(&repo.root)
-        .args(["integrate", &id])
+        .args(["land", &id])
         .assert()
         .failure()
         .stderr(predicates::str::contains("target moved during integration"))
@@ -2141,12 +2122,12 @@ fn fast_forward_queue_lands_stacked_prefix() {
     let (third, _) =
         approved_change_blocked_by(&repo, "stack-third", "third.txt", "third\n", &[&second]);
     repo.arc(&repo.root)
-        .args(["integrate", &first, &second, &third, "--dry-run"])
+        .args(["land", &first, &second, &third, "--dry-run"])
         .assert()
         .code(11)
         .stdout(predicates::str::contains(format!("stopped: {third}")));
     repo.arc(&repo.root)
-        .args(["integrate", &first, &second, &third])
+        .args(["land", &first, &second, &third])
         .assert()
         .code(11)
         .stderr(predicates::str::contains(format!(
@@ -2171,11 +2152,11 @@ fn already_contained_plan_and_state_report_shape() {
     let before = repo.head(&repo.root);
     let plan = json_stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--dry-run", "--json"]),
+            .args(["land", &id, "--dry-run", "--json"]),
     );
     assert_eq!(plan["shape"], "already-contained");
     assert_eq!(plan["merge_commit"], false);
-    stdout(repo.arc(&repo.root).args(["integrate", &id]));
+    stdout(repo.arc(&repo.root).args(["land", &id]));
     let state = json_stdout(repo.arc(&repo.root).args(["show", &id, "--json"]));
     assert_eq!(state["closure"]["shape"], "already-contained");
     assert_eq!(state["closure"]["target_before"], before);
@@ -2193,7 +2174,7 @@ fn fast_forward_unrelated_target_refuses_with_rebase_guidance() {
     let recorded = events(&repo, &id);
     for flags in [vec![], vec!["--dry-run"], vec!["--dry-run", "--json"]] {
         repo.arc(&repo.root)
-            .args(["integrate", &id])
+            .args(["land", &id])
             .args(flags)
             .assert()
             .code(11)
@@ -2229,11 +2210,11 @@ fn integration_style_uses_target_defaults_and_flag() {
     stdout(repo.arc(&wt).args(["review", &id, "--verdict", "approved"]));
     let plan = json_stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--dry-run", "--json"]),
+            .args(["land", &id, "--dry-run", "--json"]),
     );
     assert_eq!(plan["shape"], "merge");
     let flag = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         &id,
         "--shape",
         "ff-only",
@@ -2243,7 +2224,7 @@ fn integration_style_uses_target_defaults_and_flag() {
     assert_eq!(flag["shape"], "fast-forward");
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--message", "style merge"]),
+            .args(["land", &id, "--message", "style merge"]),
     );
     assert_ne!(repo.head(&repo.root), repo.head(&wt));
 }
@@ -2279,9 +2260,9 @@ fn integration_style_queue_resolves_each_target() {
     );
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &first, &second, "--dry-run"]),
+            .args(["land", &first, &second, "--dry-run"]),
     );
-    stdout(repo.arc(&repo.root).args(["integrate", &first, &second]));
+    stdout(repo.arc(&repo.root).args(["land", &first, &second]));
     for (id, shape) in [(&first, "fast-forward"), (&second, "merge")] {
         let integrated = events(&repo, id)
             .into_iter()
@@ -2302,7 +2283,7 @@ fn integration_style_flag_outside_constraints_refuses() {
     )
     .unwrap();
     repo.arc(&repo.root)
-        .args(["integrate", &id, "--shape", "no-ff", "--dry-run"])
+        .args(["land", &id, "--shape", "no-ff", "--dry-run"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("integration.shape"))
@@ -2323,7 +2304,7 @@ fn integration_history_squash_refuses_multiple_commits_locally() {
     stdout(repo.arc(&wt).args(["verify", &id, "--gate", "smoke"]));
     stdout(repo.arc(&wt).args(["review", &id, "--verdict", "approved"]));
     repo.arc(&repo.root)
-        .args(["integrate", &id, "--dry-run"])
+        .args(["land", &id, "--dry-run"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("integration history is squash"));
@@ -2335,7 +2316,7 @@ fn integration_history_one_commit_remains_local() {
     style_policy(&repo, "[integration]\nhistory='squash'\n");
     let (id, wt) = approved_change(&repo, "local-history", "local.txt", "local\n");
     let head = repo.head(&wt);
-    stdout(repo.arc(&repo.root).args(["integrate", &id]));
+    stdout(repo.arc(&repo.root).args(["land", &id]));
     assert_eq!(repo.head(&repo.root), head);
     assert!(events(&repo, &id)
         .iter()
@@ -2373,7 +2354,7 @@ fn integration_history_folds_operator_and_contribution_alias() {
         stdout(repo.arc(&wt).args(["verify", &id, "--gate", "smoke"]));
         stdout(repo.arc(&wt).args(["review", &id, "--verdict", "approved"]));
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--dry-run"])
+            .args(["land", &id, "--dry-run"])
             .assert()
             .failure()
             .stderr(predicates::str::contains(expected));
@@ -2391,7 +2372,7 @@ fn cleanup_safety_ignored_content_keeps_worktree() {
     );
     let (id, wt) = approved_change(&repo, "ignored-cleanup", "change.txt", "change\n");
     fs::write(wt.join(".env"), "local bytes\n").unwrap();
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
     assert!(wt.exists(), "{out}");
     assert_eq!(
         fs::read_to_string(wt.join(".env")).unwrap(),
@@ -2428,7 +2409,7 @@ fn cleanup_safety_replacement_worktree_is_kept() {
             "arc/replacement-cleanup",
         ],
     );
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
     assert!(wt.exists(), "{out}");
     assert!(out.contains("ownership cannot be established"), "{out}");
     assert!(moved.exists());
@@ -2449,7 +2430,7 @@ fn dirty_cleanup(file: &str, content: &str) {
     let repo = repo_with_gates();
     let (id, wt) = approved_change(&repo, "dirty-cleanup", "change.txt", "change\n");
     fs::write(wt.join(file), content).unwrap();
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
     assert!(
         out.contains("holds local content not in the branch"),
         "{out}"
@@ -2479,10 +2460,7 @@ fn cleanup_safety_adopted_worktree_is_kept() {
         repo.arc(&wt)
             .args(["review", "adopted", "--verdict", "approved"]),
     );
-    let out = stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", "adopted", "--cleanup"]),
-    );
+    let out = stdout(repo.arc(&repo.root).args(["land", "adopted", "--cleanup"]));
     assert!(out.contains("not created by arc"), "{out}");
     assert!(out.contains("kept branch"), "{out}");
     assert!(wt.exists());
@@ -2504,7 +2482,7 @@ fn cleanup_safety_branch_failure_warns_and_queue_continues() {
     fs::write(&lock, "").unwrap();
     let output = repo
         .arc(&repo.root)
-        .args(["integrate", "--tag", "series", "--cleanup"])
+        .args(["land", "--tag", "series", "--cleanup"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -2533,7 +2511,7 @@ fn cleanup_safety_legacy_worktree_is_kept() {
             fs::write(path, serde_json::to_vec(&event).unwrap()).unwrap();
         }
     }
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
     assert!(out.contains("not created by arc"), "{out}");
     assert!(wt.exists());
     let state = json_stdout(repo.arc(&repo.root).args(["show", &id, "--json"]));
@@ -2547,7 +2525,7 @@ fn cleanup_safety_single_branch_failure_warns_after_closure() {
     fs::write(repo.root.join(".git/refs/heads/arc/locked-single.lock"), "").unwrap();
     let output = repo
         .arc(&repo.root)
-        .args(["integrate", &id, "--cleanup"])
+        .args(["land", &id, "--cleanup"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -2566,7 +2544,7 @@ fn cleanup_safety_outside_sandbox_keeps_worktree_and_branch() {
     let repo = repo_with_gates();
     let (id, wt) = approved_change(&repo, "outside-cleanup", "outside.txt", "outside\n");
     let out = stdout(repo.arc(&repo.root).env("ARC_SANDBOX", &repo.root).args([
-        "integrate",
+        "land",
         &id,
         "--cleanup",
     ]));
@@ -2601,7 +2579,7 @@ fn assert_cleanup_default(source: &str, enabled: bool, flag: Option<&str>, remov
     cleanup_default(&repo, source, enabled);
     let (id, wt) = approved_change(&repo, "default-cleanup", "change.txt", "change\n");
     let mut command = repo.arc(&repo.root);
-    command.args(["integrate", &id]);
+    command.args(["land", &id]);
     if let Some(flag) = flag {
         command.arg(flag);
     }
@@ -2678,10 +2656,7 @@ fn cleanup_default_queue_resolves_each_target() {
         repo.arc(&clean)
             .args(["review", &clean_id, "--verdict", "approved"]),
     );
-    stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &keep_id, &clean_id]),
-    );
+    stdout(repo.arc(&repo.root).args(["land", &keep_id, &clean_id]));
     assert!(!clean.exists());
     assert!(keep.exists());
     assert!(git_out(&repo.root, &["branch", "--list", "arc/queue-clean"]).is_empty());
@@ -2692,7 +2667,7 @@ fn cleanup_default_queue_resolves_each_target() {
 fn cleanup_default_flags_conflict() {
     let repo = repo_with_gates();
     repo.arc(&repo.root)
-        .args(["integrate", "example", "--cleanup", "--no-cleanup"])
+        .args(["land", "example", "--cleanup", "--no-cleanup"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("cannot be used with"));
@@ -2706,10 +2681,7 @@ fn fast_forward_index_lock_preserves_target_and_checkout() {
     let index = fs::read(repo.root.join(".git/index")).unwrap();
     let recorded = events(&repo, &id);
     fs::write(repo.root.join(".git/index.lock"), "operator lock").unwrap();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .failure();
+    repo.arc(&repo.root).args(["land", &id]).assert().failure();
     assert_eq!(repo.head(&repo.root), before);
     assert_eq!(fs::read(repo.root.join(".git/index")).unwrap(), index);
     assert_eq!(events(&repo, &id), recorded);
@@ -2743,12 +2715,12 @@ fn fast_forward_preflights_agree_on_clean_divergence() {
     assert_eq!(status["next_action"], "rebase");
     for args in [
         vec!["check", &id],
-        vec!["integrate", &id, &second],
-        vec!["integrate", &id, &second, "--dry-run"],
-        vec!["integrate", &id],
-        vec!["integrate", &id, "--dry-run"],
-        vec!["integrate", &id, "--dry-run", "--json"],
-        vec!["integrate", &id, "--debt", "owed"],
+        vec!["land", &id, &second],
+        vec!["land", &id, &second, "--dry-run"],
+        vec!["land", &id],
+        vec!["land", &id, "--dry-run"],
+        vec!["land", &id, "--dry-run", "--json"],
+        vec!["land", &id, "--debt", "owed"],
     ] {
         let output = repo.arc(&repo.root).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(11));
@@ -2785,11 +2757,10 @@ fn fast_forward_queue_dry_run_stops_before_projecting_held_member() {
         repo.arc(&repo.root)
             .args(["hold", &first, "--reason", "wait"]),
     );
-    let out =
-        stdout_any_status(
-            repo.arc(&repo.root)
-                .args(["integrate", &first, &second, "--dry-run"]),
-        );
+    let out = stdout_any_status(
+        repo.arc(&repo.root)
+            .args(["land", &first, &second, "--dry-run"]),
+    );
     assert!(out.contains(&format!("stopped: {first}")), "{out}");
     assert!(!out.contains(&format!("would land: {first}")), "{out}");
     assert!(out.contains(&format!("not attempted: {second}")), "{out}");
@@ -2801,7 +2772,7 @@ fn fast_forward_debt_expected_basis_names_moved_target() {
     let (id, _) = approved_change(&repo, "ff-debt-basis", "ff.txt", "ff\n");
     let plan = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--dry-run", "--json"]),
+            .args(["land", &id, "--dry-run", "--json"]),
     );
     let path = repo.home.join("plan.json");
     fs::write(&path, plan).unwrap();
@@ -2811,7 +2782,7 @@ fn fast_forward_debt_expected_basis_names_moved_target() {
     let recorded = events(&repo, &id);
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             &id,
             "--debt",
             "owed",
@@ -2833,7 +2804,7 @@ fn fast_forward_into_divergence_names_selected_destination() {
     git(&repo.root, &["add", "sibling.txt"]);
     git(&repo.root, &["commit", "-m", "feat: sibling"]);
     repo.arc(&repo.root)
-        .args(["integrate", &id, "--into", "release"])
+        .args(["land", &id, "--into", "release"])
         .assert()
         .code(11)
         .stderr(predicates::str::contains("git rebase release"))
@@ -2851,7 +2822,7 @@ fn fast_forward_debt_checks_divergence_after_waiting_for_target_lock() {
     let (id, _) = approved_change(&repo, "ff-debt-lock", "ff.txt", "ff\n");
     let recorded = events(&repo, &id);
     let lock = hold_target_lock(&repo, "master");
-    let mut child = spawn_arc(&repo, &repo.root, &["integrate", &id, "--debt", "owed"]);
+    let mut child = spawn_arc(&repo, &repo.root, &["land", &id, "--debt", "owed"]);
     assert_waiting_on_transition_lock(&mut [&mut child]);
     repo.commit(&repo.root, "sibling.txt", "target\n", "feat: sibling");
     let target = repo.head(&repo.root);
@@ -2881,14 +2852,14 @@ fn audit_fix_stacked_squash_queue_dry_run() {
         );
         let out = stdout(
             repo.arc(&repo.root)
-                .args(["integrate", &first, &second, "--dry-run"]),
+                .args(["land", &first, &second, "--dry-run"]),
         );
         assert!(out.contains(&format!("would land: {second}")), "{out}");
         assert_eq!(
             repo.head(&repo.root),
             git_out(&wt, &["rev-parse", "master"])
         );
-        stdout(repo.arc(&repo.root).args(["integrate", &first, &second]));
+        stdout(repo.arc(&repo.root).args(["land", &first, &second]));
     }
 }
 
@@ -2918,7 +2889,7 @@ fn audit_fix_queue_shape_refusal_reports_prefix_and_tail() {
             &[&second],
         );
         let mut cmd = repo.arc(&repo.root);
-        cmd.args(["integrate", &first, &second, &third]);
+        cmd.args(["land", &first, &second, &third]);
         if dry {
             cmd.arg("--dry-run");
         }
@@ -2946,7 +2917,7 @@ fn audit_fix_malformed_constraint_tables_refuse_config_and_integration() {
         let repo = repo_with_gates();
         let (id, _) = approved_change(&repo, "malformed-style", "work.txt", "work\n");
         fs::write(repo.root.join(".git/arc/operator-policy.toml"), text).unwrap();
-        for args in [vec!["config"], vec!["integrate", &id, "--dry-run"]] {
+        for args in [vec!["config"], vec!["land", &id, "--dry-run"]] {
             repo.arc(&repo.root)
                 .args(args)
                 .assert()
@@ -2977,7 +2948,7 @@ fn audit_fix_guarded_shape_revalidates_operator_snapshot() {
     let before = repo.head(&repo.root);
     fs::write(arm, "armed").unwrap();
     repo.arc(&repo.root)
-        .args(["integrate", &id])
+        .args(["land", &id])
         .assert()
         .failure()
         .stderr(predicates::str::contains("configuration changed"));
@@ -3004,7 +2975,7 @@ fn audit_fix_shape_revalidates_after_waiting_for_target_lock() {
         let before = repo.head(&repo.root);
         let lock = hold_target_lock(&repo, "master");
         let mut child =
-            spawn_arc_paused_on_target_lock(&repo, &repo.root, &["integrate", &id], "master");
+            spawn_arc_paused_on_target_lock(&repo, &repo.root, &["land", &id], "master");
         fs::write(repo.root.join(".git/arc/operator-policy.toml"), policy).unwrap();
         lock.unlock().unwrap();
         release_lock_wait(&mut child);
@@ -3022,7 +2993,7 @@ fn audit_fix_original_shape_flag_overrides_changed_default_under_lock() {
     let (id, wt) = approved_change(&repo, "locked-flag", "work.txt", "work\n");
     let head = repo.head(&wt);
     let lock = hold_target_lock(&repo, "master");
-    let mut child = spawn_arc(&repo, &repo.root, &["integrate", &id, "--shape", "ff-only"]);
+    let mut child = spawn_arc(&repo, &repo.root, &["land", &id, "--shape", "ff-only"]);
     assert_waiting_on_transition_lock(&mut [&mut child]);
     fs::write(
         repo.root.join(".git/arc/operator-policy.toml"),
@@ -3059,7 +3030,7 @@ fn audit_fix_queue_history_refusal_reports_prefix_and_tail() {
         let (third, _) =
             approved_change_blocked_by(&repo, "history-third", "third.txt", "third\n", &[&second]);
         let mut cmd = repo.arc(&repo.root);
-        cmd.args(["integrate", &first, &second, &third]);
+        cmd.args(["land", &first, &second, &third]);
         if dry {
             cmd.arg("--dry-run");
         }
@@ -3095,7 +3066,7 @@ fn cleanup_default_keeps_operator_in_place_checkout() {
     stdout(repo.arc(&wt).args(["snapshot", &id]));
     stdout(repo.arc(&wt).args(["verify", &id, "--gate", "smoke"]));
     stdout(repo.arc(&wt).args(["review", &id, "--verdict", "approved"]));
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &id]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &id]));
     assert!(wt.exists(), "{out}");
     assert!(out.contains("not created by arc"), "{out}");
 }
@@ -3137,7 +3108,7 @@ fn cleanup_safety_unestablished_instance_ownership_is_kept() {
                 fs::write(path, serde_json::to_vec(&owner).unwrap()).unwrap();
             }
         }
-        let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+        let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
         assert!(wt.exists(), "{fault}: {out}");
         assert!(
             out.contains("ownership cannot be established"),
@@ -3159,7 +3130,7 @@ fn fast_forward_ignores_merge_shaping_configuration() {
         let (id, wt) = approved_change(&repo, "configured-ff", "ff.txt", "ff\n");
         let approved = repo.head(&wt);
         git(&repo.root, &["config", key, value]);
-        stdout(repo.arc(&repo.root).args(["integrate", &id]));
+        stdout(repo.arc(&repo.root).args(["land", &id]));
         assert_eq!(repo.head(&repo.root), approved, "{key}={value}");
         assert_eq!(
             fs::read_to_string(repo.root.join("ff.txt")).unwrap(),
@@ -3188,10 +3159,7 @@ fn no_ff_ignores_merge_shaping_configuration() {
         &["config", "branch.master.mergeOptions", "--squash -s ours"],
     );
     git(&repo.root, &["config", "merge.ff", "only"]);
-    stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &id, "--shape", "no-ff"]),
-    );
+    stdout(repo.arc(&repo.root).args(["land", &id, "--shape", "no-ff"]));
     assert_eq!(
         git_out(&repo.root, &["show", "-s", "--format=%P", "HEAD"]),
         format!("{before} {approved}")
@@ -3251,7 +3219,7 @@ exec '{git}' "$@"
 "#, git = real_git.trim())).unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     repo.arc(&repo.root)
-        .args(["integrate", &id])
+        .args(["land", &id])
         .env(
             "PATH",
             format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
@@ -3325,7 +3293,7 @@ exec '{git}' "$@"
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     repo.arc(&repo.root)
-        .args(["integrate", &id])
+        .args(["land", &id])
         .env(
             "PATH",
             format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
@@ -3377,7 +3345,7 @@ fn into_enforces_destination_declared_actor() {
     );
     let recorded = events(&repo, &id);
     repo.arc(&repo.root)
-        .args(["integrate", &id, "--into", "destination"])
+        .args(["land", &id, "--into", "destination"])
         .env_remove("ARC_ACTOR")
         .assert()
         .failure()
@@ -3406,7 +3374,7 @@ fn into_uses_destination_contribution_and_basis() {
         Some(&destination),
     );
     let plan = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         &id,
         "--into",
         "destination",
@@ -3419,7 +3387,7 @@ fn into_uses_destination_contribution_and_basis() {
     );
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--into", "destination"]),
+            .args(["land", &id, "--into", "destination"]),
     );
     assert_eq!(
         git_out(&repo.root, &["rev-parse", "destination"]),
@@ -3455,12 +3423,9 @@ fn queue_projects_supersession_successor_closure() {
     );
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &successor, &dependent, "--dry-run"]),
+            .args(["land", &successor, &dependent, "--dry-run"]),
     );
-    stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &successor, &dependent]),
-    );
+    stdout(repo.arc(&repo.root).args(["land", &successor, &dependent]));
 }
 
 #[test]
@@ -3485,7 +3450,7 @@ fn verify_against_uses_destination_gates_and_integration_basis() {
         Some(&destination),
     );
     repo.arc(&repo.root)
-        .args(["integrate", &id, "--into", "destination"])
+        .args(["land", &id, "--into", "destination"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("destination"));
@@ -3495,7 +3460,7 @@ fn verify_against_uses_destination_gates_and_integration_basis() {
     );
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--into", "destination"]),
+            .args(["land", &id, "--into", "destination"]),
     );
     let closure = events(&repo, &id)
         .into_iter()
@@ -3540,7 +3505,7 @@ exec '{git}' "$@"
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     repo.arc(&repo.root)
-        .args(["integrate", &id])
+        .args(["land", &id])
         .env(
             "PATH",
             format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
@@ -3580,10 +3545,10 @@ fn third_round_destination_tag_cannot_shadow_history() {
         stdout_any_status(repo.arc(&repo.root).args(["check", &id, "--json"]))
     );
     for args in [
-        vec!["integrate", &id],
-        vec!["integrate", &id, "--dry-run"],
-        vec!["integrate", "--tag", "series"],
-        vec!["integrate", "--tag", "series", "--dry-run"],
+        vec!["land", &id],
+        vec!["land", &id, "--dry-run"],
+        vec!["land", "--tag", "series"],
+        vec!["land", "--tag", "series", "--dry-run"],
     ] {
         let out = repo.arc(&repo.root).args(args).output().unwrap();
         assert!(
@@ -3616,7 +3581,7 @@ fn third_round_queue_history_preflight_preserves_conflicting_checkout() {
     let head = repo.head(&wt);
     let before = events(&repo, &id);
     let refs = git_out(&repo.root, &["show-ref"]);
-    let out = stdout_any_status(repo.arc(&repo.root).args(["integrate", "--tag", "series"]));
+    let out = stdout_any_status(repo.arc(&repo.root).args(["land", "--tag", "series"]));
     assert!(out.contains("integration history is squash"), "{out}");
     assert_eq!(repo.head(&wt), head);
     assert_eq!(events(&repo, &id), before);
@@ -3644,13 +3609,10 @@ fn third_round_divergent_queue_projection_is_conditional() {
         &[&b],
         Some(&repo.head(&wt)),
     );
-    let out = stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &a, &b, &c, "--dry-run"]),
-    );
+    let out = stdout(repo.arc(&repo.root).args(["land", &a, &b, &c, "--dry-run"]));
     assert!(out.contains(&format!("would land: {c}")), "{out}");
     assert!(out.contains("conditional"), "{out}");
-    stdout(repo.arc(&repo.root).args(["integrate", &a, &b, &c]));
+    stdout(repo.arc(&repo.root).args(["land", &a, &b, &c]));
 }
 
 #[test]
@@ -3666,7 +3628,7 @@ fn third_round_queue_history_preflight_prevents_gate_synthesis() {
     stdout(repo.arc(&wt).args(["review", &id, "--verdict", "approved"]));
     let before = events(&repo, &id);
     let refs = git_out(&repo.root, &["show-ref"]);
-    let out = stdout_any_status(repo.arc(&repo.root).args(["integrate", "--tag", "series"]));
+    let out = stdout_any_status(repo.arc(&repo.root).args(["land", "--tag", "series"]));
     assert!(out.contains("integration history is squash"), "{out}");
     assert_eq!(events(&repo, &id), before);
     assert_eq!(git_out(&repo.root, &["show-ref"]), refs);
@@ -3699,13 +3661,10 @@ fn third_round_queue_merged_policy_checks_are_conditional() {
     stdout(repo.arc(&wt).args(["snapshot", &c]));
     stdout(repo.arc(&wt).args(["verify", &c, "--gate", "smoke"]));
     stdout(repo.arc(&wt).args(["review", &c, "--verdict", "approved"]));
-    let out = stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &a, &b, &c, "--dry-run"]),
-    );
+    let out = stdout(repo.arc(&repo.root).args(["land", &a, &b, &c, "--dry-run"]));
     assert!(out.contains("merged policy"), "{out}");
     assert!(out.contains(&format!("would land: {c}")), "{out}");
-    stdout(repo.arc(&repo.root).args(["integrate", &a, &b, &c]));
+    stdout(repo.arc(&repo.root).args(["land", &a, &b, &c]));
 }
 
 #[test]
@@ -3720,7 +3679,7 @@ fn third_round_destination_tag_allows_valid_branch_integration() {
             git(&repo.root, &["tag", "master", &head]);
             stdout(repo.arc(&repo.root).args(["check", &id, "--shape", shape]));
             let plan = json_stdout(repo.arc(&repo.root).args([
-                "integrate",
+                "land",
                 &id,
                 "--shape",
                 shape,
@@ -3733,7 +3692,7 @@ fn third_round_destination_tag_allows_valid_branch_integration() {
             } else {
                 vec![id.as_str()]
             };
-            let mut args = vec!["integrate", "--shape", shape];
+            let mut args = vec!["land", "--shape", shape];
             args.extend(selected);
             let mut dry = args.clone();
             dry.push("--dry-run");
@@ -3768,7 +3727,7 @@ fn third_round_queue_known_lifecycle_blockers_precede_preparation() {
         let refs = git_out(&repo.root, &["show-ref"]);
         let out = repo
             .arc(&repo.root)
-            .args(["integrate", "--tag", "series", "--shape", "no-ff"])
+            .args(["land", "--tag", "series", "--shape", "no-ff"])
             .output()
             .unwrap();
         assert!(!out.status.success());
@@ -3806,7 +3765,7 @@ git worktree add "$original" arc/hook-replacement
     );
     let state = json_stdout(repo.arc(&repo.root).args(["show", &id, "--json"]));
     assert_eq!(state["worktree_created"], false);
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
     assert!(wt.exists(), "{out}");
     let moved = repo.home.join(".worktrees/repo-hook-replacement-moved");
     assert!(moved.exists());
@@ -3835,11 +3794,8 @@ fn destination_actor_policy_is_fresh_after_target_lock() {
     git(&repo.root, &["checkout", "master"]);
     let recorded = events(&repo, &id);
     let lock = hold_target_lock(&repo, "destination");
-    let mut child = spawn_arc_without_actor(
-        &repo,
-        &repo.root,
-        &["integrate", &id, "--into", "destination"],
-    );
+    let mut child =
+        spawn_arc_without_actor(&repo, &repo.root, &["land", &id, "--into", "destination"]);
     assert_waiting_on_transition_lock(&mut [&mut child]);
     git(
         &repo.root,
@@ -3873,10 +3829,7 @@ fn ready_to_send_reuse_requires_destination_and_authorization() {
         Some(&destination),
     );
     for target in ["destination", "receiver", "receiver"] {
-        stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", &id, "--into", target]),
-        );
+        stdout(repo.arc(&repo.root).args(["land", &id, "--into", target]));
     }
     let sends: Vec<_> = events(&repo, &id)
         .into_iter()
@@ -3895,7 +3848,7 @@ fn ready_to_send_reuse_requires_destination_and_authorization() {
     git(&repo.root, &["update-ref", "refs/heads/receiver", &earlier]);
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--into", "receiver"]),
+            .args(["land", &id, "--into", "receiver"]),
     );
     stdout(
         repo.arc(&wt)
@@ -3903,13 +3856,13 @@ fn ready_to_send_reuse_requires_destination_and_authorization() {
     );
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--into", "receiver"]),
+            .args(["land", &id, "--into", "receiver"]),
     );
     stdout(repo.arc(&wt).args(["snapshot", &id, "--verify"]));
     approve(&repo, &id);
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--into", "receiver"]),
+            .args(["land", &id, "--into", "receiver"]),
     );
     let sends: Vec<_> = events(&repo, &id)
         .into_iter()
@@ -3931,7 +3884,7 @@ fn ready_to_send_reuse_requires_destination_and_authorization() {
     fs::write(&event_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--into", "receiver"]),
+            .args(["land", &id, "--into", "receiver"]),
     );
     let sends: Vec<_> = events(&repo, &id)
         .into_iter()
@@ -3949,7 +3902,7 @@ fn ready_to_send_reuse_requires_destination_and_authorization() {
     fs::write(&event_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--into", "receiver"]),
+            .args(["land", &id, "--into", "receiver"]),
     );
     assert_eq!(
         events(&repo, &id)
@@ -4001,7 +3954,7 @@ printf 'stable environment\n'
     let recorded = events(&repo, &id);
     let before = repo.head(&repo.root);
     repo.arc(&repo.root)
-        .args(["integrate", &id])
+        .args(["land", &id])
         .env_remove("ARC_ACTOR")
         .assert()
         .failure()
@@ -4059,7 +4012,7 @@ printf 'stable environment\n'
         &[&prerequisite],
         Some("arc/prerequisite"),
     );
-    stdout(repo.arc(&repo.root).args(["integrate", &prerequisite]));
+    stdout(repo.arc(&repo.root).args(["land", &prerequisite]));
     let closure = fs::read_dir(event_dir(&repo, &prerequisite))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -4074,7 +4027,7 @@ printf 'stable environment\n'
     let recorded = events(&repo, &id);
     let before = repo.head(&repo.root);
     repo.arc(&repo.root)
-        .args(["integrate", &id])
+        .args(["land", &id])
         .assert()
         .failure()
         .stderr(predicates::str::contains("configuration changed"));
@@ -4096,7 +4049,7 @@ fn takeover_hook_failures_report_transition_state() {
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         let recorded = events(&repo, &id);
         repo.arc(&repo.root)
-            .args(["integrate", &id])
+            .args(["land", &id])
             .assert()
             .failure()
             .stderr(predicates::str::contains("refs/heads/master="))
@@ -4148,7 +4101,7 @@ fn initialized_gitlink_change_refuses_before_fast_forward() {
     git(&repo.root, &["config", "submodule.sub.ignore", "all"]);
     let recorded = events(&repo, &id);
     for flags in [vec!["--dry-run"], vec!["--dry-run", "--json"]] {
-        let mut args = vec!["integrate", &id];
+        let mut args = vec!["land", &id];
         args.extend(flags);
         repo.arc(&repo.root)
             .args(args)
@@ -4159,7 +4112,7 @@ fn initialized_gitlink_change_refuses_before_fast_forward() {
         assert_eq!(events(&repo, &id), recorded);
     }
     repo.arc(&repo.root)
-        .args(["integrate", &id])
+        .args(["land", &id])
         .assert()
         .failure()
         .stderr(predicates::str::contains("initialized submodules"))
@@ -4167,10 +4120,7 @@ fn initialized_gitlink_change_refuses_before_fast_forward() {
         .stderr(predicates::str::contains("--shape no-ff"));
     assert_eq!(repo.head(&repo.root), before);
     assert_eq!(events(&repo, &id), recorded);
-    stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &id, "--shape", "no-ff"]),
-    );
+    stdout(repo.arc(&repo.root).args(["land", &id, "--shape", "no-ff"]));
     assert!(events(&repo, &id)
         .iter()
         .any(|event| event["event_type"] == "change-integrated"));
@@ -4235,7 +4185,7 @@ done
         .unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         repo.arc(&repo.root)
-            .args(["integrate", &id])
+            .args(["land", &id])
             .assert()
             .failure()
             .stderr(predicates::str::contains("refs/heads/master="))
@@ -4278,7 +4228,7 @@ fn no_ff_hook_failures_preserve_work_and_report_recovery() {
         fs::write(&hook, format!("#!/bin/sh\n{action}\n")).unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--shape", "no-ff"])
+            .args(["land", &id, "--shape", "no-ff"])
             .assert()
             .failure()
             .stderr(predicates::str::contains("refs/heads/master="))
@@ -4376,7 +4326,7 @@ exec '{git}' "$@"
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     repo.arc(&repo.root)
-        .args(["integrate", &id])
+        .args(["land", &id])
         .env_remove("ARC_ACTOR")
         .env(
             "PATH",
@@ -4435,10 +4385,8 @@ fn cleanup_failed_removal_recovers_history_beside_unregistered_residue() {
     let head = repo.head(&wt);
     let root = fs::metadata(&wt).unwrap();
     let admin = git_out(&wt, &["rev-parse", "--absolute-git-dir"]);
-    let result = remove_with_sealed_cache(
-        &wt,
-        repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]),
-    );
+    let result =
+        remove_with_sealed_cache(&wt, repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
     let out = String::from_utf8_lossy(&result.stdout);
     let err = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{err}");
@@ -4544,7 +4492,7 @@ exec git "$@"
     let path = std::env::var("PATH").unwrap();
     let result = repo
         .arc(&repo.root)
-        .args(["integrate", &id, "--cleanup"])
+        .args(["land", &id, "--cleanup"])
         .env("SAVED_PATH", &path)
         .env("PATH", format!("{}:{path}", bin.display()))
         .output()
@@ -4573,7 +4521,7 @@ exec git "$@"
 fn disposable_cleanup_cache_tag_removes_worktree_and_branch() {
     let (repo, id, wt) = disposable_cleanup_fixture(false);
     fixture_cache_tag(&wt, FIXTURE_CACHE_SIGNATURE);
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
     assert!(!wt.exists(), "{out}");
     assert!(git_out(&repo.root, &["branch", "--list", "arc/artifact-cleanup"]).is_empty());
     assert!(out.contains("discarded target/ (CACHEDIR.TAG)"), "{out}");
@@ -4585,7 +4533,7 @@ fn disposable_cleanup_missing_tag_keeps_directory() {
     let (repo, id, wt) = disposable_cleanup_fixture(false);
     fs::create_dir_all(wt.join("target")).unwrap();
     fs::write(wt.join("target/output"), "artifact").unwrap();
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
     assert!(wt.exists(), "{out}");
     assert!(
         out.contains("holds local content not in the branch: target/"),
@@ -4604,7 +4552,7 @@ fn disposable_cleanup_wrong_or_symlink_tag_keeps_directory() {
         } else {
             fixture_cache_tag(&wt, "Signature: wrong");
         }
-        let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+        let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
         assert!(wt.exists(), "{out}");
         assert!(
             out.contains("holds local content not in the branch: target/"),
@@ -4622,7 +4570,7 @@ fn disposable_cleanup_configured_marker_controls_removal() {
         if marker {
             fs::write(wt.join("dist-newstyle/cache/plan.json"), "{}").unwrap();
         }
-        let out = stdout(repo.arc(&repo.root).args(["integrate", &id]));
+        let out = stdout(repo.arc(&repo.root).args(["land", &id]));
         assert_eq!(!wt.exists(), marker, "{out}");
         if marker {
             assert!(
@@ -4654,7 +4602,7 @@ fn disposable_cleanup_builtin_recognizer_requires_its_layout() {
         if !only_bytecode {
             fs::write(cache.join("notes.txt"), "kept").unwrap();
         }
-        let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+        let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
         assert_eq!(!wt.exists(), only_bytecode, "{out}");
         if only_bytecode {
             assert!(
@@ -4702,7 +4650,7 @@ fn disposable_cleanup_keeps_a_cmake_build_without_a_rule() {
     )
     .unwrap();
     fs::write(wt.join("build/_deps/dep-src/dep.c"), "int patched(void);").unwrap();
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
     assert!(wt.join("build/_deps/dep-src/dep.c").exists(), "{out}");
     assert!(
         out.contains("holds local content not in the branch: build/"),
@@ -4714,7 +4662,7 @@ fn assert_other_content_keeps_only_its_path(file: &str) {
     let (repo, id, wt) = disposable_cleanup_fixture(false);
     fixture_cache_tag(&wt, FIXTURE_CACHE_SIGNATURE);
     fs::write(wt.join(file), "local").unwrap();
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
     assert!(wt.exists(), "{out}");
     let reason = out
         .lines()
@@ -4794,7 +4742,7 @@ fn disposable_cleanup_collapsed_outbox_requires_only_owned_metadata() {
         }
         let out = stdout(
             repo.arc(&repo.root)
-                .args(["integrate", "outbox-cleanup", "--cleanup"]),
+                .args(["land", "outbox-cleanup", "--cleanup"]),
         );
         assert_eq!(wt.exists(), extra, "{out}");
         if extra {
@@ -4833,11 +4781,10 @@ fn assert_ignored_discard_removed(repo: &Repo, wt: &Path, out: &str) {
 fn discard_ignored_explicit_cleanup_removes_ignored_content() {
     let (repo, id, wt) = disposable_cleanup_fixture(false);
     ignored_discard_content(&wt);
-    let out =
-        stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", &id, "--cleanup", "--discard", "ignored"]),
-        );
+    let out = stdout(
+        repo.arc(&repo.root)
+            .args(["land", &id, "--cleanup", "--discard", "ignored"]),
+    );
     assert_ignored_discard_removed(&repo, &wt, &out);
 }
 
@@ -4847,7 +4794,7 @@ fn discard_ignored_implies_cleanup() {
     ignored_discard_content(&wt);
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert_ignored_discard_removed(&repo, &wt, &out);
 }
@@ -4872,11 +4819,10 @@ fn cleanup_keeps_a_worktree_whose_recorded_path_is_a_symlink() {
             ],
         );
         std::os::unix::fs::symlink(&moved, &wt).unwrap();
-        let out =
-            stdout(
-                repo.arc(&repo.root)
-                    .args(["integrate", &id, "--cleanup", "--discard", scope]),
-            );
+        let out = stdout(
+            repo.arc(&repo.root)
+                .args(["land", &id, "--cleanup", "--discard", scope]),
+        );
         assert!(moved.join("target").exists(), "{scope}: {out}");
         assert!(
             out.contains("the recorded path is a symlink"),
@@ -4896,7 +4842,7 @@ fn discard_ignored_user_default_and_flag_override() {
         .unwrap();
         ignored_discard_content(&wt);
         let mut cmd = repo.arc(&repo.root);
-        cmd.args(["integrate", &id]);
+        cmd.args(["land", &id]);
         if override_flag {
             cmd.args(["--discard", "artifacts"]);
         }
@@ -4920,7 +4866,7 @@ fn discard_ignored_keeps_untracked_file() {
     fs::write(wt.join("local.txt"), "local").unwrap();
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(wt.exists(), "{out}");
     assert!(
@@ -4937,7 +4883,7 @@ fn discard_ignored_keeps_tracked_edit() {
     fs::write(wt.join("README.md"), "local edit").unwrap();
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(wt.exists(), "{out}");
     assert!(
@@ -4964,7 +4910,7 @@ fn discard_ignored_keeps_unpromoted_outbox() {
     fs::write(&entry, serde_json::to_vec(&body).unwrap()).unwrap();
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(wt.exists(), "{out}");
     assert!(entry.exists(), "{out}");
@@ -4978,13 +4924,7 @@ fn discard_ignored_keeps_unpromoted_outbox() {
 fn discard_ignored_conflicts_with_no_cleanup() {
     let repo = Repo::new();
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "example",
-            "--discard",
-            "ignored",
-            "--no-cleanup",
-        ])
+        .args(["land", "example", "--discard", "ignored", "--no-cleanup"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("cannot be used with"));
@@ -4999,7 +4939,7 @@ fn discard_ignored_queue_removes_ignored_content() {
     );
     ignored_discard_content(&wt);
     let out = stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "--tag",
         "discard-fixture",
         "--discard",
@@ -5038,7 +4978,7 @@ fn discard_dry_runs_name_scope_without_removing_content() {
             );
             ignored_discard_content(&wt);
             let mut cmd = repo.arc(&repo.root);
-            cmd.arg("integrate");
+            cmd.arg("land");
             if queue {
                 cmd.args(["--tag", "discard-fixture"]);
             } else {
@@ -5062,7 +5002,7 @@ fn discard_ignored_retains_artifact_recognizer() {
     fixture_cache_tag(&wt, FIXTURE_CACHE_SIGNATURE);
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(!wt.exists(), "{out}");
     assert!(out.contains("discarded target/ (CACHEDIR.TAG)"), "{out}");
@@ -5076,7 +5016,7 @@ fn discard_ignored_keeps_other_arc_content() {
     fs::write(wt.join(".arc/local"), "local").unwrap();
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(wt.join(".arc/local").exists(), "{out}");
     assert!(
@@ -5091,10 +5031,7 @@ fn assert_cleanup_hidden_index_flag(scope: &str, flag: &str) {
     git(&wt, &["update-index", flag, "README.md"]);
     fs::write(wt.join("README.md"), "hidden local edit\n").unwrap();
     assert!(!git_out(&wt, &["status", "--porcelain"]).contains("README.md"));
-    let out = stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", scope]),
-    );
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--discard", scope]));
     assert!(wt.exists(), "{scope} {flag}: {out}");
     assert!(out.contains("README.md"), "{out}");
     assert_eq!(
@@ -5152,7 +5089,7 @@ fn assert_cleanup_style_from_before_policy_diff(key: &str) {
             fs::write(wt.join("target/output"), "local build").unwrap();
         }
         let mut dry = repo.arc(&repo.root);
-        dry.arg("integrate");
+        dry.arg("land");
         if queue {
             dry.args(["--tag", "series"]);
         } else {
@@ -5162,7 +5099,7 @@ fn assert_cleanup_style_from_before_policy_diff(key: &str) {
         let plan = stdout(&mut dry);
         assert!(plan.contains("integration.discard = artifacts"), "{plan}");
         let mut cmd = repo.arc(&repo.root);
-        cmd.arg("integrate");
+        cmd.arg("land");
         if queue {
             cmd.args(["--tag", "series"]);
         } else {
@@ -5208,10 +5145,7 @@ fn cleanup_arc_cache_keeps_checkout_even_when_recognized() {
         git(&wt, &["commit", "-m", "test: ignore arc cache"]);
         stdout(repo.arc(&wt).args(["snapshot", &id, "--verify"]));
         approve(&repo, &id);
-        let out = stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", &id, "--discard", scope]),
-        );
+        let out = stdout(repo.arc(&repo.root).args(["land", &id, "--discard", scope]));
         assert!(wt.join(".arc/cache/content").exists(), "{out}");
         assert!(out.contains(".arc/cache/"), "{out}");
     }
@@ -5247,7 +5181,7 @@ fn cleanup_ignored_nested_clone_preserves_private_history_and_work() {
     fs::write(nested.join("untracked.txt"), "nested work").unwrap();
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(nested.exists(), "{out}");
     assert!(out.contains("target/dependency"), "{out}");
@@ -5277,7 +5211,7 @@ fn cleanup_ignored_nested_linked_worktree_preserves_work() {
     fs::write(nested.join("untracked.txt"), "linked work").unwrap();
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(nested.exists(), "{out}");
     assert!(out.contains("target/dependency"), "{out}");
@@ -5299,7 +5233,7 @@ fn cleanup_worktree_config_cannot_hide_executable_mode_edit() {
     assert!(!git_out(&wt, &["status", "--porcelain"]).contains("README.md"));
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(wt.exists(), "{out}");
     assert!(out.contains("README.md"), "{out}");
@@ -5334,7 +5268,7 @@ fn cleanup_fsmonitor_hook_cannot_hide_tracked_edit() {
     assert!(!git_out(&wt, &["status", "--porcelain"]).contains("README.md"));
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(wt.exists(), "{out}");
     assert!(out.contains("README.md"), "{out}");
@@ -5357,7 +5291,7 @@ fn cleanup_configured_untracked_cache_and_visibility_keep_untracked_work() {
     fs::write(wt.join("untracked.txt"), "local").unwrap();
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(wt.exists(), "{out}");
     assert!(out.contains("untracked.txt"), "{out}");
@@ -5418,7 +5352,7 @@ fn cleanup_submodule_ignore_cannot_hide_local_work() {
         assert!(!git_out(&wt, &["status", "--porcelain"]).contains("sub"));
         let out = stdout(
             repo.arc(&repo.root)
-                .args(["integrate", &id, "--discard", "ignored"]),
+                .args(["land", &id, "--discard", "ignored"]),
         );
         assert!(wt.join("sub/local.txt").exists(), "{out}");
         assert!(
@@ -5435,7 +5369,7 @@ fn cleanup_ignored_repository_symlink_is_not_followed() {
     std::os::unix::fs::symlink(&repo.root, wt.join("target/repository-link")).unwrap();
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(!wt.exists(), "{out}");
     assert!(repo.root.join(".git").exists(), "{out}");
@@ -5452,7 +5386,7 @@ fn cleanup_clean_hidden_index_entry_keeps_checkout() {
     git(&wt, &["update-index", "--skip-worktree", "README.md"]);
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "artifacts"]),
+            .args(["land", &id, "--discard", "artifacts"]),
     );
     assert!(wt.exists(), "{out}");
     assert!(out.contains("README.md"), "{out}");
@@ -5472,7 +5406,7 @@ fn cleanup_worktree_config_cannot_hide_symlink_type_edit() {
     assert!(!git_out(&wt, &["status", "--porcelain"]).contains("link"));
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(wt.exists(), "{out}");
     assert!(
@@ -5506,7 +5440,7 @@ fn cleanup_worktree_config_cannot_redirect_content_inventory() {
     assert!(!git_out(&wt, &["status", "--porcelain"]).contains("README.md"));
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(wt.exists(), "{out}");
     assert!(out.contains("README.md"), "{out}");
@@ -5649,10 +5583,7 @@ fn assert_repository_cleanup_retains(scope: &str, recognizer: &str, kind: &str, 
         );
     }
     repository_cleanup_boundary(&repo, &wt, recognizer);
-    let out = stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", scope]),
-    );
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--discard", scope]));
     assert!(nested.exists(), "{scope} {recognizer} {kind}: {out}");
     let relative = nested.strip_prefix(&wt).unwrap().to_str().unwrap();
     assert!(out.contains(relative), "{out}");
@@ -5743,7 +5674,7 @@ fn cleanup_repository_plain_directory_discards_under_ignored() {
     fs::write(wt.join("target/deep/output"), "plain ignored build output").unwrap();
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", "ignored"]),
+            .args(["land", &id, "--discard", "ignored"]),
     );
     assert!(!wt.exists(), "{out}");
     assert!(
@@ -5765,7 +5696,7 @@ fn cleanup_repository_scan_read_error_keeps_both_scopes() {
         assert!(fs::read_dir(&blocked).is_err());
         let result = repo
             .arc(&repo.root)
-            .args(["integrate", &id, "--discard", scope])
+            .args(["land", &id, "--discard", scope])
             .output()
             .unwrap();
         if blocked.exists() {
@@ -5803,10 +5734,7 @@ fn cleanup_repository_symlinks_are_not_followed_in_both_scopes() {
         );
         std::os::unix::fs::symlink(&external, wt.join("target/repository-link")).unwrap();
         let head = repo.head(&external);
-        let out = stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", &id, "--discard", scope]),
-        );
+        let out = stdout(repo.arc(&repo.root).args(["land", &id, "--discard", scope]));
         assert!(!wt.exists(), "{out}");
         assert_eq!(repo.head(&external), head);
         assert!(out.contains("discarded target/ (CACHEDIR.TAG)"), "{out}");
@@ -5873,10 +5801,7 @@ fn assert_cleanup_retains_repository_in_tracked_directory(scope: &str, ignored: 
             assert!(status.is_empty(), "{status}");
         }
     }
-    let out = stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &id, "--discard", scope]),
-    );
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--discard", scope]));
     assert!(nested.exists(), "{out}");
     assert!(
         out.contains(&format!("{relative} (nested Git repository)")),
@@ -5925,7 +5850,7 @@ fn confirmation_target_advance_never_ships_an_unevaluated_tree() {
     let mut child = spawn_arc_at_rendezvous(
         &repo,
         &repo.root,
-        &["integrate", &id, "--shape", "no-ff"],
+        &["land", &id, "--shape", "no-ff"],
         "integration-budget-confirmation",
         &[],
     );
@@ -6116,7 +6041,7 @@ fn bare_dotfiles_guarded_integration_and_assert_integrated_route() {
 
     // 1. Without GIT_WORK_TREE, integrate refuses and names both supported routes.
     fx.arc_in(&wt)
-        .args(["integrate", &change_id, "--dry-run"])
+        .args(["land", &change_id, "--dry-run"])
         .assert()
         .failure()
         .stderr(
@@ -6130,7 +6055,7 @@ fn bare_dotfiles_guarded_integration_and_assert_integrated_route() {
     // edits, guarded integrate refuses before mutating any ref or file.
     fs::write(fx.fake_home.join(".bashrc"), "export A=local-edit\n").unwrap();
     fx.arc_bare()
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .failure()
         .stderr(predicates::str::contains("tracked modifications"));
@@ -6143,12 +6068,12 @@ fn bare_dotfiles_guarded_integration_and_assert_integrated_route() {
 
     // 3. Guarded integrate --dry-run and integrate --cleanup succeed beside
     // readable and 0o000 sentinels, updating fake-home and removing the linked worktree.
-    let dry_run = stdout(fx.arc_bare().args(["integrate", &change_id, "--dry-run"]));
+    let dry_run = stdout(fx.arc_bare().args(["land", &change_id, "--dry-run"]));
     assert!(
         dry_run.contains("dry-run: would integrate") && dry_run.contains("into arch-linux"),
         "{dry_run}"
     );
-    let landed = stdout(fx.arc_bare().args(["integrate", &change_id, "--cleanup"]));
+    let landed = stdout(fx.arc_bare().args(["land", &change_id, "--cleanup"]));
     assert!(
         landed.contains(&format!("integrated: {approved_head}"))
             && landed.contains("removed worktree"),
@@ -6187,7 +6112,7 @@ fn bare_dotfiles_guarded_integration_and_assert_integrated_route() {
     );
     fs::write(fx.fake_home.join("collide.conf"), "local-untracked\n").unwrap();
     fx.arc_bare()
-        .args(["integrate", &collide_id])
+        .args(["land", &collide_id])
         .assert()
         .failure()
         .stderr(predicates::str::contains(
@@ -6245,17 +6170,17 @@ fn bare_integrate_infers_change_from_worktree_and_refuses_on_master() {
             .args(["review", &change_id, "--verdict", "approved"]),
     );
 
-    // On master, bare `arc integrate` still refuses with the selector error.
+    // On master, bare `arc land` still refuses with the selector error.
     repo.arc(&repo.root)
-        .args(["integrate"])
+        .args(["land"])
         .assert()
         .failure()
         .stderr(predicates::str::contains(
             "provide a change or at least one --tag",
         ));
 
-    // Inside the open change worktree, bare `arc integrate` infers and integrates it.
-    repo.arc(&wt).args(["integrate"]).assert().success();
+    // Inside the open change worktree, bare `arc land` infers and integrates it.
+    repo.arc(&wt).args(["land"]).assert().success();
     let status = json_stdout(repo.arc(&repo.root).args(["status", &change_id, "--json"]));
     assert_eq!(status["closure"]["outcome"], "integrated", "{status}");
     assert!(repo.root.join("infer.txt").exists());
@@ -6284,7 +6209,7 @@ fn plan_flag_links_changes_and_advises_on_integrate_and_land() {
         .failure()
         .stderr(predicates::str::contains("not a plan"));
 
-    // 1. `arc begin --plan <plan>` links journal_ref and advises on `arc integrate`.
+    // 1. `arc begin --plan <plan>` links journal_ref and advises on `arc land`.
     let begin_plan = write_journal("begin-plan-topic", "plan");
     let c1 = opened_change_id(&stdout(repo.arc(&repo.root).args([
         "begin",
@@ -6299,11 +6224,7 @@ fn plan_flag_links_changes_and_advises_on_integrate_and_land() {
         repo.arc(&wt1)
             .args(["review", &c1, "--verdict", "approved"]),
     );
-    let int1 = repo
-        .arc(&repo.root)
-        .args(["integrate", &c1])
-        .output()
-        .unwrap();
+    let int1 = repo.arc(&repo.root).args(["land", &c1]).output().unwrap();
     assert!(
         int1.status.success(),
         "{}",
@@ -6323,7 +6244,7 @@ fn plan_flag_links_changes_and_advises_on_integrate_and_land() {
         "{int1_err}"
     );
 
-    // 2. `arc brief --plan <plan>` (without --plan-slice) links plan_ref and advises on `arc integrate`.
+    // 2. `arc brief --plan <plan>` (without --plan-slice) links plan_ref and advises on `arc land`.
     let brief_plan = write_journal("brief-plan-topic", "plan");
     let c2 = opened_change_id(&stdout(
         repo.arc(&repo.root).args(["begin", "brief-plan-flag"]),
@@ -6351,11 +6272,7 @@ fn plan_flag_links_changes_and_advises_on_integrate_and_land() {
         repo.arc(&wt2)
             .args(["review", &c2, "--verdict", "approved"]),
     );
-    let int2 = repo
-        .arc(&repo.root)
-        .args(["integrate", &c2])
-        .output()
-        .unwrap();
+    let int2 = repo.arc(&repo.root).args(["land", &c2]).output().unwrap();
     assert!(
         int2.status.success(),
         "{}",
@@ -6429,7 +6346,7 @@ fn plan_flag_links_changes_and_advises_on_integrate_and_land() {
     );
     let landed = land_repo
         .arc(&land_repo.root)
-        .args(["integrate", "--together", &c3])
+        .args(["land", "--together", &c3])
         .output()
         .unwrap();
     assert!(
@@ -6485,7 +6402,7 @@ fn cleanup_keeps_t3_host_worktree_and_adopted_branch() {
         .assert()
         .success();
 
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
     assert!(
         out.contains(&format!(
             "kept worktree {}: host-owned (t3); settling the T3 thread releases it",
@@ -6531,10 +6448,7 @@ fn cleanup_keeps_t3_host_worktree_and_adopted_branch() {
     );
     assert!(!wt_ext.exists());
 
-    let ext_out = stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &ext_id, "--cleanup"]),
-    );
+    let ext_out = stdout(repo.arc(&repo.root).args(["land", &ext_id, "--cleanup"]));
     assert!(
         ext_out.contains("kept branch t3/ext-feat: not created by arc"),
         "{ext_out}"
@@ -6548,10 +6462,7 @@ fn cleanup_keeps_t3_host_worktree_and_adopted_branch() {
     let (arc_id, arc_wt) = approved_change(&repo, "arc-created", "arc.txt", "arc\n");
     let arc_state = json_stdout(repo.arc(&repo.root).args(["show", &arc_id, "--json"]));
     assert_eq!(arc_state["branch_created"], true);
-    let arc_out = stdout(
-        repo.arc(&repo.root)
-            .args(["integrate", &arc_id, "--cleanup"]),
-    );
+    let arc_out = stdout(repo.arc(&repo.root).args(["land", &arc_id, "--cleanup"]));
     assert!(
         arc_out.contains("deleted branch arc/arc-created"),
         "{arc_out}"
@@ -6578,7 +6489,7 @@ fn cleanup_ignores_checkout_host_when_worktree_created_is_true() {
     assert_eq!(state["worktree_created"], true);
     assert_eq!(state["checkout_host"], "t3");
 
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &id, "--cleanup"]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &id, "--cleanup"]));
     assert!(out.contains("removed worktree"), "{out}");
     assert!(
         out.contains("deleted branch arc/host-provenance-only"),
@@ -6618,9 +6529,9 @@ fn integrate_together_mode_is_strictly_by_flag_and_refuses_mismatched_flags() {
     let basis_file = repo.home.join("basis.json");
     fs::write(&basis_file, "{}").unwrap();
     let queue_only_cases: Vec<Vec<&str>> = vec![
-        vec!["integrate", "--together", &id, "--provisional"],
+        vec!["land", "--together", &id, "--provisional"],
         vec![
-            "integrate",
+            "land",
             "--together",
             &id,
             "--provisional",
@@ -6628,25 +6539,25 @@ fn integrate_together_mode_is_strictly_by_flag_and_refuses_mismatched_flags() {
             "rep-1",
         ],
         vec![
-            "integrate",
+            "land",
             "--together",
             &id,
             "--provisional",
             "--for-forge",
             "pr:1",
         ],
-        vec!["integrate", "--together", &id, "--shape", "ff-only"],
-        vec!["integrate", "--together", &id, "--message", "merge msg"],
+        vec!["land", "--together", &id, "--shape", "ff-only"],
+        vec!["land", "--together", &id, "--message", "merge msg"],
         vec![
-            "integrate",
+            "land",
             "--together",
             &id,
             "--expect-basis",
             basis_file.to_str().unwrap(),
         ],
-        vec!["integrate", "--together", &id, "--tag", "series"],
+        vec!["land", "--together", &id, "--tag", "series"],
         vec![
-            "integrate",
+            "land",
             "--together",
             &id,
             "--debt",
@@ -6655,7 +6566,7 @@ fn integrate_together_mode_is_strictly_by_flag_and_refuses_mismatched_flags() {
             "high",
         ],
         vec![
-            "integrate",
+            "land",
             "--together",
             &id,
             "--debt",
@@ -6664,7 +6575,7 @@ fn integrate_together_mode_is_strictly_by_flag_and_refuses_mismatched_flags() {
             "nothing-read",
         ],
         vec![
-            "integrate",
+            "land",
             "--together",
             &id,
             "--debt",
@@ -6673,7 +6584,7 @@ fn integrate_together_mode_is_strictly_by_flag_and_refuses_mismatched_flags() {
             "ev-1",
         ],
         vec![
-            "integrate",
+            "land",
             "--together",
             &id,
             "--debt",
@@ -6692,16 +6603,16 @@ fn integrate_together_mode_is_strictly_by_flag_and_refuses_mismatched_flags() {
 
     // Bare worktree inference is refused with exit 2 in --together mode.
     repo.arc(&wt)
-        .args(["integrate", "--together"])
+        .args(["land", "--together"])
         .assert()
         .code(2)
         .stderr(predicates::str::contains("named change arguments"));
 
     // Together-only flags refused with exit 2 when --together is absent.
     let together_only_cases: Vec<Vec<&str>> = vec![
-        vec!["integrate", &id, "--preview"],
+        vec!["land", &id, "--preview"],
         vec![
-            "integrate",
+            "land",
             &id,
             "--preview",
             "--diagnose",
@@ -6709,10 +6620,10 @@ fn integrate_together_mode_is_strictly_by_flag_and_refuses_mismatched_flags() {
             "--max-comparisons",
             "2",
         ],
-        vec!["integrate", &id, "--diagnose", "smoke:cli:t"],
-        vec!["integrate", &id, "--evidence", "full=a:b:c:d:e"],
-        vec!["integrate", &id, "--max-comparisons", "2"],
-        vec!["integrate", &id, "--max-attempts", "2"],
+        vec!["land", &id, "--diagnose", "smoke:cli:t"],
+        vec!["land", &id, "--evidence", "full=a:b:c:d:e"],
+        vec!["land", &id, "--max-comparisons", "2"],
+        vec!["land", &id, "--max-attempts", "2"],
     ];
     for args in together_only_cases {
         repo.arc(&repo.root)
@@ -6725,7 +6636,7 @@ fn integrate_together_mode_is_strictly_by_flag_and_refuses_mismatched_flags() {
     // Recovery flag conflicts and requirements exit 2.
     for args in [
         vec![
-            "integrate",
+            "land",
             "--recover",
             "att-1",
             "--abandon",
@@ -6733,11 +6644,11 @@ fn integrate_together_mode_is_strictly_by_flag_and_refuses_mismatched_flags() {
             "--reason",
             "x",
         ],
-        vec!["integrate", "--abandon", "att-1"],
-        vec!["integrate", "--reason", "x"],
-        vec!["integrate", "--recover", "att-1", &id],
-        vec!["integrate", "--recover", "att-1", "--shape", "ff-only"],
-        vec!["integrate", "--recover", "att-1", "--provisional"],
+        vec!["land", "--abandon", "att-1"],
+        vec!["land", "--reason", "x"],
+        vec!["land", "--recover", "att-1", &id],
+        vec!["land", "--recover", "att-1", "--shape", "ff-only"],
+        vec!["land", "--recover", "att-1", "--provisional"],
     ] {
         repo.arc(&repo.root).args(&args).assert().code(2);
     }
@@ -6745,7 +6656,7 @@ fn integrate_together_mode_is_strictly_by_flag_and_refuses_mismatched_flags() {
     // --into maps to land's target branch in --together --dry-run --json.
     git(&repo.root, &["branch", "release"]);
     let plan = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "--together",
         &id,
         "--into",
@@ -6759,7 +6670,7 @@ fn integrate_together_mode_is_strictly_by_flag_and_refuses_mismatched_flags() {
 
     // Single-change --together still selects atomic landing (never by count).
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &id])
+        .args(["land", "--together", &id])
         .assert()
         .success()
         .stdout(predicates::str::contains("landed:"));
@@ -6783,11 +6694,10 @@ fn integrate_together_multi_member_cleanup_and_warning_on_unmerged_branch() {
     let a_head = repo.head(&a_wt);
     let (b_id, b_wt) =
         approved_change_based_on(&repo, "stack-b", "b.txt", "b\n", &[&a_id], Some(&a_head));
-    let out =
-        stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", "--together", &a_id, &b_id, "--cleanup"]),
-        );
+    let out = stdout(
+        repo.arc(&repo.root)
+            .args(["land", "--together", &a_id, &b_id, "--cleanup"]),
+    );
     assert!(out.contains("landed:"), "{out}");
     assert!(!a_wt.exists(), "a worktree should be removed:\n{out}");
     assert!(!b_wt.exists(), "b worktree should be removed:\n{out}");
@@ -6804,7 +6714,7 @@ fn integrate_together_multi_member_cleanup_and_warning_on_unmerged_branch() {
     let (y_id, y_wt) = approved_change(&repo2, "comp-y", "y.txt", "y\n");
     let output = repo2
         .arc(&repo2.root)
-        .args(["integrate", "--together", &x_id, &y_id, "--cleanup"])
+        .args(["land", "--together", &x_id, &y_id, "--cleanup"])
         .output()
         .unwrap();
     assert!(
@@ -6843,7 +6753,7 @@ fn integrate_together_recover_and_abandon_on_integrate() {
     let crashed = repo_rec
         .arc(&repo_rec.root)
         .env("ARC_TEST_LANDING_CRASH", "moved")
-        .args(["integrate", "--together", &c1, &c2])
+        .args(["land", "--together", &c1, &c2])
         .output()
         .unwrap();
     assert_eq!(crashed.status.code(), Some(86));
@@ -6854,7 +6764,7 @@ fn integrate_together_recover_and_abandon_on_integrate() {
         .to_string();
     repo_rec
         .arc(&repo_rec.root)
-        .args(["integrate", "--recover", &attempt])
+        .args(["land", "--recover", &attempt])
         .assert()
         .success();
     assert!(events_of_repo(&repo_rec)
@@ -6870,7 +6780,7 @@ fn integrate_together_recover_and_abandon_on_integrate() {
     let crashed = repo_ab
         .arc(&repo_ab.root)
         .env("ARC_TEST_LANDING_CRASH", "prepared")
-        .args(["integrate", "--together", &d1, &d2])
+        .args(["land", "--together", &d1, &d2])
         .output()
         .unwrap();
     assert_eq!(crashed.status.code(), Some(86));
@@ -6882,7 +6792,7 @@ fn integrate_together_recover_and_abandon_on_integrate() {
     repo_ab
         .arc(&repo_ab.root)
         .args([
-            "integrate",
+            "land",
             "--abandon",
             &attempt,
             "--reason",
@@ -6938,7 +6848,7 @@ fn integrate_together_gate_failure_closes_nothing() {
         .success();
 
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &a_id, &b_id])
+        .args(["land", "--together", &a_id, &b_id])
         .assert()
         .code(5);
     assert_eq!(repo.head(&repo.root), master_before);
@@ -7356,7 +7266,7 @@ fn integrate_queue_emits_confined_t3_settle_cues() {
         .arc(&repo.root)
         .env("T3CODE_HOME", &t3_home)
         .env("T3CODE_THREAD_ID", "thr-same")
-        .args(["integrate", &same_id, "--dry-run", "--json"])
+        .args(["land", &same_id, "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(dry_json.status.success());
@@ -7370,7 +7280,7 @@ fn integrate_queue_emits_confined_t3_settle_cues() {
         .arc(&repo.root)
         .env("T3CODE_HOME", &t3_home)
         .env("T3CODE_THREAD_ID", "thr-same")
-        .args(["integrate", &same_id])
+        .args(["land", &same_id])
         .output()
         .unwrap();
     assert!(
@@ -7395,7 +7305,7 @@ fn integrate_queue_emits_confined_t3_settle_cues() {
         .arc(&repo.root)
         .env("T3CODE_HOME", &t3_home)
         .env("T3CODE_THREAD_ID", "thr-other")
-        .args(["integrate", &diff_id])
+        .args(["land", &diff_id])
         .output()
         .unwrap();
     assert!(
@@ -7423,7 +7333,7 @@ fn integrate_queue_emits_confined_t3_settle_cues() {
     );
     let silent_out = repo
         .arc(&repo.root)
-        .args(["integrate", &silent_id])
+        .args(["land", &silent_id])
         .output()
         .unwrap();
     assert!(
@@ -7464,14 +7374,7 @@ fn integrate_together_deduplicates_t3_settle_cues_and_respects_confinement() {
         .arc(&repo.root)
         .env("T3CODE_HOME", &t3_home)
         .env("T3CODE_THREAD_ID", "thr-acting")
-        .args([
-            "integrate",
-            "--together",
-            &a_id,
-            &b_id,
-            "--dry-run",
-            "--json",
-        ])
+        .args(["land", "--together", &a_id, &b_id, "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(dry_json.status.success());
@@ -7487,7 +7390,7 @@ fn integrate_together_deduplicates_t3_settle_cues_and_respects_confinement() {
         .arc(&repo.root)
         .env("T3CODE_HOME", &t3_home)
         .env("T3CODE_THREAD_ID", "thr-acting")
-        .args(["integrate", "--together", &a_id, &b_id])
+        .args(["land", "--together", &a_id, &b_id])
         .output()
         .unwrap();
     assert!(
@@ -7526,7 +7429,7 @@ fn integrate_together_deduplicates_t3_settle_cues_and_respects_confinement() {
     );
     let quiet = repo2
         .arc(&repo2.root)
-        .args(["integrate", "--together", &c_id, &d_id])
+        .args(["land", "--together", &c_id, &d_id])
         .output()
         .unwrap();
     assert!(

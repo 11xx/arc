@@ -760,7 +760,7 @@ impl Ctx {
     /// Refuse now, if this repository requires a declared actor and nobody
     /// declared one.
     ///
-    /// The append itself is guarded, but `begin`, `verify`, and `integrate` do
+    /// The append itself is guarded, but `begin`, `verify`, and `land` do
     /// irreversible work before they record anything — a branch, an arbitrary
     /// command, a merge — and any of those landing while the ledger refuses
     /// the event is a worse outcome than either answer on its own. The answer

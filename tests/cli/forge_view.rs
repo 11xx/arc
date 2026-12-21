@@ -233,7 +233,7 @@ fn forge_narration_cannot_clear_local_changes_requested() {
         .unwrap()
         .is_empty());
     repo.arc(&wt).args(["check", &id]).assert().failure();
-    repo.arc(&wt).args(["integrate", &id]).assert().failure();
+    repo.arc(&wt).args(["land", &id]).assert().failure();
 }
 
 fn files(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
@@ -776,7 +776,7 @@ fn forge_round_trip_section_belongs_to_changes_with_forge_facts() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "plain"])
+        .args(["land", "plain"])
         .assert()
         .success();
     let text = stdout(repo.arc(&repo.root).args(["show", "plain"]));

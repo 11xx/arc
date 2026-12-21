@@ -3045,7 +3045,7 @@ fn auto_log_narrates_integrate_when_enabled() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "feat-x"])
+        .args(["land", "feat-x"])
         .assert()
         .success();
 
@@ -13236,7 +13236,7 @@ fn a_plan_with_every_promotion_closed_reads_closed_and_stays_live() {
     );
 
     repo.arc(&repo.root)
-        .args(["integrate", "roadmap-one"])
+        .args(["land", "roadmap-one"])
         .assert()
         .success();
     assert_eq!(open_row(&repo, &plan)["promotion_state"], "closed");
@@ -13258,7 +13258,7 @@ fn a_plan_with_one_open_promotion_keeps_its_ordinary_row() {
     promoted_change(&repo, "umbrella-two", &plan);
 
     repo.arc(&repo.root)
-        .args(["integrate", "umbrella-one"])
+        .args(["land", "umbrella-one"])
         .assert()
         .success();
     assert!(
@@ -13267,7 +13267,7 @@ fn a_plan_with_one_open_promotion_keeps_its_ordinary_row() {
     );
 
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", "umbrella-two"])
+        .args(["land", "--shape", "no-ff", "umbrella-two"])
         .assert()
         .success();
     assert_eq!(open_row(&repo, &plan)["promotion_state"], "closed");
@@ -13302,13 +13302,13 @@ fn integrate_names_the_consume_command_for_the_last_promotion() {
     promoted_change(&repo, "wave-two", &plan);
 
     repo.arc(&repo.root)
-        .args(["integrate", "wave-one"])
+        .args(["land", "wave-one"])
         .assert()
         .success()
         .stderr(predicates::str::contains("arc journal consume").not());
 
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", "wave-two"])
+        .args(["land", "--shape", "no-ff", "wave-two"])
         .assert()
         .success()
         .stderr(predicates::str::contains("every promotion"))
@@ -13953,11 +13953,10 @@ fn audit_fix_integrate_promotes_spool_and_removes_empty_outbox_checkout() {
     ]));
     assert_eq!(spool_files_in(&wt.join(".arc").join("outbox")).len(), 1);
 
-    let integrated =
-        stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", "spooled-integrate", "--cleanup"]),
-        );
+    let integrated = stdout(
+        repo.arc(&repo.root)
+            .args(["land", "spooled-integrate", "--cleanup"]),
+    );
     assert!(integrated.contains("spool: 1 write(s)"), "{integrated}");
     assert!(integrated.contains("promoted 1, kept 0"), "{integrated}");
     assert!(!wt.exists(), "{integrated}");
@@ -14963,7 +14962,7 @@ fn audit_fix_outbox_foreign_or_unpromoted_content_keeps_checkout() {
         fs::write(wt.join(".arc/outbox").join(name), body).unwrap();
         let out = stdout(
             repo.arc(&repo.root)
-                .args(["integrate", "outbox-content", "--cleanup"]),
+                .args(["land", "outbox-content", "--cleanup"]),
         );
         assert!(
             out.contains("holds local content not in the branch"),
@@ -14998,7 +14997,7 @@ fn third_round_foreign_matching_outbox_metadata_keeps_checkout() {
         }
         let out = stdout(
             repo.arc(&repo.root)
-                .args(["integrate", "foreign-ignore", "--cleanup"]),
+                .args(["land", "foreign-ignore", "--cleanup"]),
         );
         assert!(wt.exists(), "{out}");
         assert_eq!(fs::read(wt.join(".arc/outbox/.gitignore")).unwrap(), b"*\n");
@@ -15028,7 +15027,7 @@ fn third_round_replaced_owned_outbox_metadata_keeps_checkout() {
     .unwrap();
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", "replaced-ignore", "--cleanup"]),
+            .args(["land", "replaced-ignore", "--cleanup"]),
     );
     assert!(out.contains("promoted 1, kept 0"), "{out}");
     assert!(wt.exists(), "{out}");
@@ -15066,11 +15065,10 @@ fn first_spool_survives_unwritable_linked_git_directory() {
         repo.arc(&wt)
             .args(["review", "confined-spool", "--verdict", "approved"]),
     );
-    let integrated =
-        stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", "confined-spool", "--cleanup"]),
-        );
+    let integrated = stdout(
+        repo.arc(&repo.root)
+            .args(["land", "confined-spool", "--cleanup"]),
+    );
     assert!(wt.exists(), "{integrated}");
     assert_eq!(
         git_out(&wt, &["branch", "--show-current"]),
@@ -20957,7 +20955,7 @@ fn ob0_polish_integrated_linked_item_excluded_from_waited_by_and_release() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "done-change"])
+        .args(["land", "done-change"])
         .assert()
         .success();
 
@@ -25844,7 +25842,7 @@ fn conclusion_advises_open_same_topic_plan_and_surfaces_closure_hints() {
     let plan = plan_named(&repo, "migration");
     promoted_change(&repo, "mig-one", &plan);
     repo.arc(&repo.root)
-        .args(["integrate", "mig-one"])
+        .args(["land", "mig-one"])
         .assert()
         .success();
 
@@ -25919,7 +25917,7 @@ fn conclusion_advises_open_same_topic_plan_and_surfaces_closure_hints() {
     promoted_change(&repo, "late-one", &late_plan);
     promoted_change(&repo, "late-two", &late_plan);
     repo.arc(&repo.root)
-        .args(["integrate", "late-one"])
+        .args(["land", "late-one"])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -25927,7 +25925,7 @@ fn conclusion_advises_open_same_topic_plan_and_surfaces_closure_hints() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", "late-two"])
+        .args(["land", "--shape", "no-ff", "late-two"])
         .assert()
         .success()
         .stderr(predicates::str::contains("every promotion").not())

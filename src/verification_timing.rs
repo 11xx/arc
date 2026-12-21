@@ -219,7 +219,7 @@ impl VerificationStageTimings {
     }
 }
 
-/// Monotonic stage timings observed during one `arc integrate` or `arc land`
+/// Monotonic stage timings observed during one `arc land` or `arc land --together`
 /// completion. Every stage is optional: `None` preserves an honest gap (legacy
 /// records, interrupted landings, partial movement, hooks running after
 /// publication, or push work Arc did not observe).
@@ -490,7 +490,7 @@ impl VerificationStageCollector {
     }
 }
 
-/// In-memory accumulator for one `arc integrate` or `arc land` attempt.
+/// In-memory accumulator for one `arc land` or `arc land --together` attempt.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LandingStageRecorder {
     origin_ns: Option<u64>,

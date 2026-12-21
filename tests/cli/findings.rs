@@ -679,7 +679,7 @@ fn finding_resolution_survives_rebase_via_patch_id_and_blocks_when_dropped() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .success();
 
@@ -2817,12 +2817,12 @@ fn final_round_ships_repair_and_data_safety_deferral_with_named_debt() {
 
     let plan = stdout(
         repo.arc(&worktree)
-            .args(["integrate", "one-review", "--dry-run"]),
+            .args(["land", "one-review", "--dry-run"]),
     );
     assert!(plan.contains("findings-deferred"), "{plan}");
     stdout(
         repo.arc(&worktree)
-            .args(["integrate", "one-review", "--debt", "unused manual route"]),
+            .args(["land", "one-review", "--debt", "unused manual route"]),
     );
     let shipped = json_stdout(
         repo.arc(&repo.root)
@@ -3718,7 +3718,7 @@ unaffected excluded.txt -- out of scope
         "unexpected excluded disqualification advisory: {adv_excl}"
     );
     repo.arc(&repo.root)
-        .args(["integrate", &change_excl])
+        .args(["land", &change_excl])
         .assert()
         .code(3);
 
@@ -3803,7 +3803,7 @@ unaffected excluded.txt -- out of scope
         "unexpected danger disqualification advisory: {adv_danger}"
     );
     repo.arc(&repo.root)
-        .args(["integrate", &change_danger])
+        .args(["land", &change_danger])
         .assert()
         .code(3);
 }
@@ -4645,10 +4645,7 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
         .args(["check", &cid])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &cid])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &cid]).assert().success();
 
     // Closed change refuses `arc review-rounds`.
     repo.arc(&repo.root)

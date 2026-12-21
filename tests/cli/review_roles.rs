@@ -89,12 +89,7 @@ fn a_planner_and_orchestrator_can_clear_work_implemented_for_another_model() {
         .env("ARC_ACTOR", REVIEWER_B)
         .env("ARC_HARNESS", "claude")
         .env("ARC_MODEL", MODEL_B)
-        .args([
-            "integrate",
-            "role-cleared",
-            "--debt",
-            "a deeper read is owed",
-        ])
+        .args(["land", "role-cleared", "--debt", "a deeper read is owed"])
         .assert()
         .success();
 
@@ -161,7 +156,7 @@ fn an_implementer_can_never_clear_its_own_work_even_when_trailers_disagree() {
         .env("ARC_HARNESS", "claude")
         .env("ARC_MODEL", MODEL_B)
         .args([
-            "integrate",
+            "land",
             "role-refused",
             "--debt",
             "an independent read is owed",
@@ -244,7 +239,7 @@ fn a_rebased_snapshot_keeps_its_author_and_lists_the_landing_session_as_integrat
         .env("ARC_HARNESS", "claude")
         .env("ARC_MODEL", MODEL_B)
         .args([
-            "integrate",
+            "land",
             "role-rebased",
             "--debt",
             "an independent read is owed",
@@ -302,7 +297,7 @@ fn a_debt_with_no_ledger_record_treats_trailers_as_declared_evidence() {
         .env("ARC_HARNESS", "claude")
         .env("ARC_MODEL", MODEL_B)
         .args([
-            "integrate",
+            "land",
             "role-declared",
             "--debt",
             "an independent read is owed",
@@ -383,7 +378,7 @@ fn integrate_with_debt(repo: &Repo, slug: &str, actor: &str, model: &str) {
         .env("ARC_ACTOR", actor)
         .env("ARC_HARNESS", "claude")
         .env("ARC_MODEL", model)
-        .args(["integrate", slug, "--debt", "an independent read is owed"])
+        .args(["land", slug, "--debt", "an independent read is owed"])
         .assert()
         .success();
 }
@@ -1067,7 +1062,7 @@ fn integration_on_behalf_of_another_subject_displays_the_invoking_integrator() {
         .env("ARC_HARNESS", "claude")
         .env("ARC_MODEL", MODEL_B)
         .env("ARC_ON_BEHALF_OF", "Other-C")
-        .args(["integrate", "integrator", "--debt", "owed"])
+        .args(["land", "integrator", "--debt", "owed"])
         .assert()
         .success();
 
@@ -1523,7 +1518,7 @@ fn a_solo_snapshot_keeps_the_model_the_patchset_recorded_for_itself() {
         .env("ARC_ACTOR", "Lander")
         .env("ARC_HARNESS", "claude")
         .env("ARC_MODEL", "claude-opus-5-5#max")
-        .args(["integrate", "solo-model"])
+        .args(["land", "solo-model"])
         .assert()
         .failure();
 }
@@ -1579,7 +1574,7 @@ fn a_replay_keeps_the_recorded_model_of_every_contributor() {
         .env("ARC_ACTOR", "Lander")
         .env("ARC_HARNESS", "claude")
         .env("ARC_MODEL", MODEL_B)
-        .args(["integrate", "two-contributors"])
+        .args(["land", "two-contributors"])
         .assert()
         .failure();
 
@@ -1679,7 +1674,7 @@ fn a_later_brief_does_not_erase_another_contributors_recorded_model() {
         .env("ARC_ACTOR", "Lander")
         .env("ARC_HARNESS", "claude")
         .env("ARC_MODEL", MODEL_B)
-        .args(["integrate", "contributor-brief"])
+        .args(["land", "contributor-brief"])
         .assert()
         .failure();
 }
@@ -1745,7 +1740,7 @@ fn a_later_brief_does_not_erase_an_on_behalf_of_subjects_recorded_model() {
         .env("ARC_ACTOR", "Lander")
         .env("ARC_HARNESS", "claude")
         .env("ARC_MODEL", MODEL_B)
-        .args(["integrate", "subject-brief"])
+        .args(["land", "subject-brief"])
         .assert()
         .failure();
 }
@@ -1902,7 +1897,7 @@ fn a_non_authoring_record_does_not_replace_an_authors_coordinate() {
                 .env("ARC_ACTOR", "Lander")
                 .env("ARC_HARNESS", "claude")
                 .env("ARC_MODEL", MODEL_A)
-                .args(["integrate", slug.as_str()])
+                .args(["land", slug.as_str()])
                 .output()
                 .unwrap();
             if integrated.status.success() {
@@ -2249,7 +2244,7 @@ fn the_gate_rejects_an_approval_whose_observed_model_is_the_implementers() {
     let refused = repo
         .arc(&repo.root)
         .env("ARC_ACTOR", REVIEWER_B)
-        .args(["integrate", "gate-observed"])
+        .args(["land", "gate-observed"])
         .output()
         .unwrap();
     assert!(!refused.status.success(), "{refused:?}");
@@ -2337,7 +2332,7 @@ fn byte_identical_fallback_rebase_carries_approval_and_requires_destination_gate
         repo.arc(&worktree)
             .args(["verify", "approved-replay", "--all"]),
     );
-    stdout(repo.arc(&worktree).args(["integrate", "approved-replay"]));
+    stdout(repo.arc(&worktree).args(["land", "approved-replay"]));
     let shipped = status(&repo, "approved-replay");
     assert_eq!(
         shipped["closure"]["authorization"]["replayed_approval"]["kind"], "replayed-identical",

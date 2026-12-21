@@ -342,7 +342,7 @@ fn stats_uses_command_time_and_legacy_events_replay_unchanged() {
     assert_eq!(bytes(), before, "reading modified legacy events");
 }
 
-/// Claim: `arc integrate` records monotonic stage timings (`lock_wait`,
+/// Claim: `arc land` records monotonic stage timings (`lock_wait`,
 /// `verification` marked `reused`, `ref_update`, and absent `hooks`/`push`),
 /// measures an induced lock wait in `lock_wait.elapsed_ms`, preserves
 /// `closure.stage_timings` across closed-change cache reads, and leaves
@@ -388,7 +388,7 @@ fn integrate_stage_timings_measure_lock_wait_and_preserve_gaps() {
         fs::File::from_raw_fd(fd)
     };
     let mut cmd = repo.arc(&repo.root);
-    cmd.args(["integrate", &id]);
+    cmd.args(["land", &id]);
     let integrator = thread::spawn(move || cmd.output().unwrap());
     let mut ready = libc::pollfd {
         fd: notifications.as_raw_fd(),
@@ -493,7 +493,7 @@ fn integrate_stage_timings_measure_lock_wait_and_preserve_gaps() {
     fs::set_permissions(&ref_hook, fs::Permissions::from_mode(0o755)).unwrap();
     repo2
         .arc(&repo2.root)
-        .args(["integrate", &id2, "--cleanup"])
+        .args(["land", &id2, "--cleanup"])
         .assert()
         .success();
     assert!(

@@ -410,7 +410,7 @@ fn plan_debt_with(
     }
     if kind == Some(DebtMissing::ReplayedUnread) {
         bail!(
-            "replayed-unread is derived, never declared: `arc integrate --together --debt` records it for an \
+            "replayed-unread is derived, never declared: `arc land --together --debt` records it for an \
              approved member it replayed onto a base the approval did not read"
         );
     }
@@ -534,7 +534,7 @@ fn plan_debt_of(
     };
     ensure_append_allowed(st, &payload)?;
     let event = ctx.event(store, change_id, payload)?;
-    // One judgment is one obligation: an `arc integrate --debt` retried after
+    // One judgment is one obligation: an `arc land --debt` retried after
     // a refusal answers with the debt its first attempt recorded.
     let restated = st
         .debt

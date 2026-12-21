@@ -2804,7 +2804,7 @@ fn integrated_by(repo: &Repo, slug: &str, session: &str, extra: &[&str]) -> Stri
         .assert()
         .success();
     acting(repo, &repo.root, session)
-        .args(["integrate", slug])
+        .args(["land", slug])
         .assert()
         .success();
     change
@@ -3287,7 +3287,7 @@ fn shipped_change(repo: &Repo, slug: &str) -> Shipped {
         .assert()
         .success();
     lead(repo, &repo.root)
-        .args(["integrate", slug])
+        .args(["land", slug])
         .assert()
         .success();
     Shipped {

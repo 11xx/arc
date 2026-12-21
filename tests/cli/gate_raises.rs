@@ -82,14 +82,14 @@ fn unrecorded(path: &str) {
         let before = repo.head(&repo.root);
         match path {
             "integrate" => refusal(
-                repo.arc(&repo.root).args(["integrate", &id]),
+                repo.arc(&repo.root).args(["land", &id]),
                 "requires an applicable accepted raise record",
             ),
             "land" => {
                 let (other, _, _) = change_with_patchset(&repo, "other-member");
                 refusal(
                     repo.arc(&repo.root).args([
-                        "integrate",
+                        "land",
                         "--together",
                         &id,
                         &other,
@@ -155,16 +155,11 @@ fn raise_boundary_binds_review_and_becomes_the_next_targets_budget() {
     assert_eq!(st["gate_status"][0]["budget"]["budget_ms"], 10400);
     refusal(repo.arc(&wt).args(["check", &id]), "fresh snapshot");
     snapshot(&repo, &wt);
-    refusal(repo.arc(&repo.root).args(["integrate", &id]), "approval");
+    refusal(repo.arc(&repo.root).args(["land", &id]), "approval");
     assert!(stdout(repo.arc(&wt).args(["show", &id])).contains("Budget review checklist"));
     let before = repo.head(&repo.root);
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            &id,
-            "--debt",
-            "Independent review remains owed",
-        ])
+        .args(["land", &id, "--debt", "Independent review remains owed"])
         .assert()
         .success();
     assert_ne!(repo.head(&repo.root), before);
@@ -547,10 +542,7 @@ fn raise_total_only_uses_the_declaration_sum() {
     let total = &st["budget_raises"][0]["raise"]["increases"][0];
     assert_eq!(total["declaration_sum_ms"], 10400);
     assert!(total["execution"].is_null());
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
 }
 
 /// Claim: exported raises preserve their execution and counting evidence but
@@ -892,10 +884,7 @@ fn raise_gate_and_total_transitions_are_explicit_and_atomic() {
             .len(),
         2
     );
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
 }
 
 /// Claim: modified renames earn only net growth, overlapping paths count once,
@@ -1521,7 +1510,7 @@ fn removal_mismatches(route: &str, mode: &str) -> Vec<String> {
     match route {
         "integrate" => {
             observe("check", repo.arc(&wt).args(["check", &id]));
-            observe("integrate", repo.arc(&repo.root).args(["integrate", &id]));
+            observe("integrate", repo.arc(&repo.root).args(["land", &id]));
             if allowed && repo.head(&repo.root) != before {
                 let committed = git_out(&repo.root, &["show", "HEAD:.arc/gates.toml"]);
                 assert_eq!(committed.trim(), own.trim());
@@ -1534,7 +1523,7 @@ fn removal_mismatches(route: &str, mode: &str) -> Vec<String> {
                 repo.arc(&repo.root)
                     .env("ARC_TEST_COMMAND_RUN_MS", "8000")
                     .args([
-                        "integrate",
+                        "land",
                         "--together",
                         &id,
                         &other,
@@ -1607,13 +1596,13 @@ fn removal_mismatches(route: &str, mode: &str) -> Vec<String> {
 /// these declaration diffs or dropping the target obligation before integration.
 #[test]
 fn raise_removal_accepts_check_and_integrate() {
-    removal_rules("integrate", true);
+    removal_rules("land", true);
 }
 
 /// Check and integrate on a change making the refused declaration diff `mode`.
 fn removal_refused_by_check_and_integrate(mode: &str) {
     assert!(!removal_allowed(mode));
-    let mismatches = removal_mismatches("integrate", mode);
+    let mismatches = removal_mismatches("land", mode);
     assert!(mismatches.is_empty(), "{mode}: {mismatches:#?}");
 }
 

@@ -30,7 +30,7 @@ fn ledger(count: usize) -> Repo {
             .assert()
             .success();
         repo.arc(&repo.root)
-            .args(["integrate", &slug])
+            .args(["land", &slug])
             .assert()
             .success();
         let worktree = repo.home.join(".worktrees").join(format!("repo-{slug}"));

@@ -33,7 +33,7 @@ fn every_leaf_command_has_an_io_classification() {
         "done",
         "rebase",
         "hold",
-        "integrate",
+        "land",
         "debt",
         "audit",
         "close",

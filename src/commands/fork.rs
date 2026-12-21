@@ -208,7 +208,7 @@ pub fn begin(ctx: &Ctx, slug: &str, base_branch: Option<&str>) -> Result<i32> {
     println!("worktree: {}", worktree.display());
     println!("cd {}", worktree.display());
     println!();
-    println!("{FORK_CONTRACT} `arc integrate` refuses a change on a fork branch.");
+    println!("{FORK_CONTRACT} `arc land` refuses a change on a fork branch.");
     Ok(0)
 }
 

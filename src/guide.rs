@@ -629,7 +629,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          outside the change lifecycle — unintegrated by
                          intent; the operator decides what to merge, rebase,
                          or discard. A fork's work is unintegrable: a change
-                         whose branch is a fork's is refused by `integrate`
+                         whose branch is a fork's is refused by `land`
                          and `check` from every directory, and `begin`
                          refuses to open one. `arc fork retire <slug>
                          <outcome>` records the
@@ -654,7 +654,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          storage; a filename inspects one exact artifact. A
                          plan whose every promotion has closed reads
                          `promotions: closed` while staying listed, and
-                         `integrate`/`close` name the `journal consume` that
+                         `land`/`close` name the `journal consume` that
                          makes closing the loop a decision.
 
   Plans carry portable planned-by metadata: `--planned-by` takes a JSON
@@ -1371,7 +1371,7 @@ RUN A CHANGE
   Nothing submits or marks a change ready: `arc snapshot` records a patchset
   and `arc check` computes readiness. `arc close <change> --abandoned` abandons.
   arc check                          Integration preflight; exit code names the blocker.
-  arc integrate <c>...               Guarded integration once the gates are green.
+  arc land <c>...                    Guarded integration once the gates are green.
     --shape ff-only|no-ff            Resolved style; built-in ff-only.
     <c> <c> <c>, or --tag <t>        Land a queue, in dependency order.
   arc replica bundle export <change> --output <file|-> [--since <sha256>]
@@ -1565,7 +1565,7 @@ RUN A CHANGE
   repository the command was typed in; the run says which tree it used when
   that is not the one you are standing in. Which gates are required is read
   from the change's target branch, wherever you stand, plus any gate the change
-  itself adds, so `status`, `verify`, and `integrate` agree on what is owed; a
+  itself adds, so `status`, `verify`, and `land` agree on what is owed; a
   change cannot delete or weaken a gate its target declares, and `status` lists
   where the declarations in play differ. A change whose target branch cannot be
   resolved is blocked (`target-unreadable`), since nothing says what it owes.
@@ -1680,7 +1680,7 @@ RUN A CHANGE
   `verify --against` exit 0 without appending evidence or preparing
   worktrees, saying plainly that no gate is declared (pointing callers to
   `arc verify --command <cmd>` for ad hoc verification); `verify --gate`
-  still refuses undeclared gates and `arc integrate --together` keeps its empty-gate refusal.
+  still refuses undeclared gates and `arc land --together` keeps its empty-gate refusal.
   `arc verify --dry-run` (and `--json` for `arc-verify-preview/1`) previews
   the exact repository, change, profile, event, evaluated revision/tree,
   selected gates, and reuse vs. execute/forced-rerun disposition without
@@ -1818,10 +1818,10 @@ RUN A CHANGE
   contradiction resolve that path as `changed` (never failing evaluation) and
   report `conflicts` plus a `siblings-conflict` advisory. When `siblings = "enforce"`
   and `missing_changed` is non-empty (or the enforced block, merge base, or git
-  diff cannot be evaluated), `arc check` and `arc integrate` block with exit 22
+  diff cannot be evaluated), `arc check` and `arc land` block with exit 22
   (`siblings-unchanged`), between 12 (`acceptance-probes-not-green`) and 24
   (`siblings-excluded`). When the effective enforced contract has any
-  `excluded_touched` path, `arc check` and `arc integrate` block with exit 24
+  `excluded_touched` path, `arc check` and `arc land` block with exit 24
   (`siblings-excluded`), between 22 (`siblings-unchanged`) and 23
   (`items-unproved`). In advisory mode, untouched `changed` paths emit a
   `siblings-unchanged` advisory and touched excluded paths emit an
@@ -1927,7 +1927,7 @@ RUN A CHANGE
   For how probes, checked siblings, and per-item proof combine in bounded plans,
   see `arc guide bounded-plans`.
 
-  `snapshot` and `integrate` refuse a patchset containing a commit whose raw
+  `snapshot` and `land` refuse a patchset containing a commit whose raw
   author or committer address uses .invalid, .example, .test, .localhost,
   example.com, example.org or example.net, including subdomains. A snapshot
   base override cannot hide introduced commits. Integration, provisional
@@ -1962,7 +1962,7 @@ RUN A CHANGE
   (with `--continue`/`--abort`) replays onto an open parent while keeping the
   target unchanged (`arc rebase --help`).
 
-  `integrate --shape ff-only|no-ff` selects the local integration shape.
+  `land --shape ff-only|no-ff` selects the local integration shape.
   Without a flag, operator defaults, target project defaults, user config,
   and built-in ff-only apply in that order. Resolution and history validation
   run under the target and change locks against the policy consumed by
@@ -2011,7 +2011,7 @@ RUN A CHANGE
   `Reviewed-by`, `Orchestrated-by`) over `target..head` via a `role_additions`
   rewrite applied atomically with the target ref move (no-op when nothing is
   missing; respects `commit.gpgsign`; refuses commits reachable from another
-  branch, tag, or stacked open change, naming `arc integrate --together` or `--no-trailers`,
+  branch, tag, or stacked open change, naming `arc land --together` or `--no-trailers`,
   and moves only the source branch, target, and required `refs/arc/*` pins),
   while `--shape no-ff` appends applicable missing trailers directly onto the
   merge commit message without rewriting branch commits (omitting `Reviewed-by`
@@ -2021,7 +2021,7 @@ RUN A CHANGE
   `arc-integration-plan/1`) and enforces the same shared-history refusal
   without mutating Git state.
 
-  Several changes, or `--tag`, make `integrate` a queue in dependency order.
+  Several changes, or `--tag`, make `land` a queue in dependency order.
   Dry-run prerequisites follow supersession successors through projected
   closures with the same missing-change and cycle safeguards as execution.
   Under ff-only it lands the stacked prefix and stops at the first member
@@ -2072,7 +2072,7 @@ RUN A CHANGE
   each prerequisite's satisfying closure, the empty blocking-finding and hold
   vectors, the normalized gate and policy values consumed, and the danger
   determination. A debt declaration is recorded in the basis only when its
-  waiver supplied the approval or let it stand. `integrate --dry-run` prints
+  waiver supplied the approval or let it stand. `land --dry-run` prints
   the basis it would record. Before merging, readiness is recomputed and the
   basis rebuilt; if readiness fails or the basis differs, nothing is written.
   A final-round change request ships with `reviewed_with_findings` in the
@@ -2089,7 +2089,7 @@ RUN A CHANGE
   repository whose target branch has no worktree in Git's inventory, guarded
   integration accepts an explicit bare checkout (`GIT_DIR` + `GIT_WORK_TREE`)
   whose `HEAD` is on the target branch with no tracked modifications; otherwise
-  `begin` and `integrate` name that route alongside manual integration plus
+  `begin` and `land` name that route alongside manual integration plus
   `close --assert-integrated`.
 
   A closed change is judged at the head its closure recorded, or at its
@@ -2135,9 +2135,9 @@ RUN A CHANGE
   The decision is one function of facts observed under the target and change
   locks: a plan naming the target revision, the approved head, the tree the
   merge must ship, and the basis to record, or a refusal. The merge runs from
-  the plan and is confirmed against it. `integrate --dry-run --json` prints
+  the plan and is confirmed against it. `land --dry-run --json` prints
   that plan, decided the same way, as `arc-integration-plan/1`. Handing it
-  back with `integrate --expect-basis <file>` never changes the decision; it
+  back with `land --expect-basis <file>` never changes the decision; it
   names what moved since — the approved head, the target revision, the gate
   or policy declarations, the approval, or provisional routing and prerequisites
   — in one line beside a refusal, or
@@ -2152,7 +2152,7 @@ RUN A CHANGE
   preparing the merge; nothing was written; re-run once the worktree has
   settled", and writes nothing.
 
-  When no checkout holds the target, `integrate` takes over the change's own
+  When no checkout holds the target, `land` takes over the change's own
   checkout only if it still holds the change branch and is a non-symlink
   worktree arc created whose owner marker matches, a non-symlink slot checkout
   whose on-disk lease token and pool ownership registration still match this
@@ -2172,15 +2172,15 @@ RUN A CHANGE
   transitively. `status`, `show` and `check` list a change's component with
   each member's state.
 
-  No integration path takes a member alone. `integrate`, a queue of `integrate
+  No integration path takes a member alone. `land`, a queue of `land
   a b` (its members are gated and moved one at a time), provisional
   integration, and `close --assert-integrated` refuse while another member is
-  open, with blocker `lands-with` (exit 19) and the remedy `arc integrate --together` naming
+  open, with blocker `lands-with` (exit 19) and the remedy `arc land --together` naming
   every open member. An integrated member satisfies its part. A member
   abandoned or superseded wedges the rest with the same blocker until the
   relation is withdrawn, and the remedy names that withdrawal.
 
-  `arc integrate --together <change>... [--into T] [--debt <why>] [--no-trailers] [--dry-run [--json]]`
+  `arc land --together <change>... [--into T] [--debt <why>] [--no-trailers] [--dry-run [--json]]`
   (or `--cleanup`) installs several changes in one guarded transition, in
   dependency order: each after every member it is `blocked_by`, ties in the
   order given; a cycle refuses. Earlier members satisfy prerequisites, recorded
@@ -2215,7 +2215,7 @@ RUN A CHANGE
   Explicit `--debt` selects `replayed-unread` for an approved replay onto
   a different parent even if the edit is identical. Completion records the
   approval, recorded base and landed parent (`arc guide debt-obligations`).
-  For a member without approval, `--debt` follows `arc integrate --debt`,
+  For a member without approval, `--debt` follows `arc land --debt`,
   including an ineligible read's event, findings reason and qualifiers.
   With or without debt, landing requires integration
   authority. Each required gate must cover the combined head under its
@@ -2231,7 +2231,7 @@ RUN A CHANGE
   union, each gate with its binding and the members requiring it. A dry run
   produces no composed head. Execution prepares an attempt before replay.
 
-  `arc integrate --together --preview <change>... [--json]` computes the ordered trees in
+  `arc land --together --preview <change>... [--json]` computes the ordered trees in
   disposable Git storage. The same target, debt and trailer options apply.
   It checks replay identity and projects unsigned ancestry. It reports each
   plan, the before and after trees, gates still owed and the first failing
@@ -2245,7 +2245,7 @@ RUN A CHANGE
   Git drivers and checkout checks involving submodules can prevent an
   isolated comparison. Gate environments stay unobserved.
   Add `--diagnose GATE:TARGET:NAME --max-comparisons N` to compare supplied
-  check evidence for whole components. See `arc integrate --help`.
+  check evidence for whole components. See `arc land --help`.
 
   Across repositories, preview retains single-change integration preflight.
   It supports fast-forwards from the recorded base and refuses unsupported
@@ -2260,7 +2260,7 @@ RUN A CHANGE
   directory, and a `landing-prepared` event names the attempt. Until it
   finishes, its members show `pending landing <attempt>` (blocker
   `landing-pending`, exit 20) and refuse every other terminal transition,
-  naming `arc integrate --recover <attempt>`. The gates every member requires
+  naming `arc land --recover <attempt>`. The gates every member requires
   run once, with no ledger or change lock held, and their evidence carries
   `landing: <attempt>`. A stack runs the planned gate union at its top head,
   using the selected destination even when its recorded target differs;
@@ -2329,12 +2329,12 @@ RUN A CHANGE
   at most 2n-1 attempts. With a budget of 1, a failed landing names the
   option and that bound.
 
-  `arc integrate --recover <attempt>` finishes an interrupted attempt. It
+  `arc land --recover <attempt>` finishes an interrupted attempt. It
   publishes a saved `authorized` completion whose applied ref exists, after
   bringing a target checkout still at the old tree to the new one; it
   abandons an attempt whose applied ref is absent and whose target never
   moved; anything else it reports as movement arc did not authorize, and
-  closes nothing. Run again, it changes nothing. `arc integrate --abandon
+  closes nothing. Run again, it changes nothing. `arc land --abandon
   <attempt> --reason <why>` abandons an attempt whose target arc did not
   move. Once the attempt is finished, either frees each slot leased to it,
   leaving the checkout detached where it stands, and touches no other
@@ -2351,14 +2351,14 @@ RUN A CHANGE
   <project>::<partner> --reason <why>` withdraws both sides when reachable,
   and still withdraws the local side by recorded project or `repository_id`
   when the partner repository is retired, unregistered, or unreachable.
-  `status`, `check`, `integrate`, provisional integration, `close
-  --assert-integrated`, and single-repo `integrate --together` evaluate cross-repo partners:
+  `status`, `check`, `land`, provisional integration, `close
+  --assert-integrated`, and single-repo `land --together` evaluate cross-repo partners:
   an `integrated` partner satisfies the edge; an `open` partner blocks solo
-  integration (exit 19) naming `arc integrate --together <local> <project>::<partner>`; an
+  integration (exit 19) naming `arc land --together <local> <project>::<partner>`; an
   `abandoned`, `superseded`, `missing`, or unreachable partner fails closed
   (exit 19) naming `--remove-lands-with`.
 
-  `arc integrate --together <local> <project>::<partner>...` coordinates 2+ repositories in
+  `arc land --together <local> <project>::<partner>...` coordinates 2+ repositories in
   two phases. Changes for each repository are grouped contiguously, and the
   set must close under all open same-repo and cross-repo `lands-with` edges.
   Phase 1 preflights every repository read-only (integration authority,
@@ -2371,7 +2371,7 @@ RUN A CHANGE
   naturally `integrated`. If a later repository fails at install time, arc
   prints a partial-landing recovery report naming already-landed commits, the
   failing repository and reason, and recovery commands (`arc rebase` / `arc
-  integrate`).
+  land`).
 
   A member exported alone carries every finished landing's events: a
   completion and the gate evidence it names reproduce the member's closure
@@ -2411,9 +2411,9 @@ RUN A CHANGE
 
   `integration.cleanup` governs branch and worktree cleanup after integration
   (built-in false). A slot checkout is never removed; its release detaches it
-  and deletes the merged branch (arc guide slots). `integrate --cleanup` enables it; `--no-cleanup` overrides
+  and deletes the merged branch (arc guide slots). `land --cleanup` enables it; `--no-cleanup` overrides
   a configured true. `integration.discard` selects `"artifacts"` (built-in) or
-  `"ignored"`. `integrate --discard <artifacts|ignored>` overrides that scope,
+  `"ignored"`. `land --discard <artifacts|ignored>` overrides that scope,
   implies cleanup, and conflicts with `--no-cleanup` for single changes and
   queues. The ignored scope discards every Git-ignored file and directory
   outside `.arc/`, as classified by the parent checkout's Git ignore rules.
@@ -2531,7 +2531,7 @@ RUN A CHANGE
   Release copy is recorded per change and rendered at release; arc imposes
   no file convention. While an open change has no changelog record, `arc
   status` and `arc check` advise one under the code `no-changelog-entry`,
-  never as a blocker, and `arc integrate` prints that advice once it has
+  never as a blocker, and `arc land` prints that advice once it has
   merged such a change. Recording `--none --reason` that the change needs
   no entry answers the advice and projects nothing; the latest record wins.
   A repository that keeps no changelog declares `none = "<reason>"` in
@@ -2672,7 +2672,7 @@ PAIR REPLICA STORES
   A change built on a paired worker moves in four steps: `arc snapshot` then
   `arc replica bundle export` (adding `--git-bundle` for `refs/arc/*` objects) on the worker;
   carry the bundle and Git objects; `arc replica accept` on the authority (`arc guide
-  delivery`); then review and `arc integrate` there. Return the signed closure
+  delivery`); then review and `arc land` there. Return the signed closure
   via authority `arc replica bundle export <change>` -> worker `arc replica bundle import --publisher <auth>
   --received-sha256 <sha>` (enrolling `<auth>` for `facts, rewrite,
   review-input, debt-input, integration` with explicit `actors`;
@@ -2775,7 +2775,7 @@ PAIR REPLICA STORES
   records `authority confirm-return`, and exports that confirmation. The
   origin reacquires authority only after importing it. A recipient that has
   forwarded authority cannot confirm its return.
-  arc integrate CHANGE --provisional [--into STAGING-BRANCH]
+  arc land CHANGE --provisional [--into STAGING-BRANCH]
       [--for-replica NAME | --for-forge REFERENCE] [--message TEXT]
       [--debt REASON [--kind KIND]] [--dry-run] [--json] [--expect-basis FILE]
   arc check CHANGE --provisional [--into STAGING-BRANCH] [--explain | --json]
@@ -2783,7 +2783,7 @@ PAIR REPLICA STORES
       [--provisional EVENT-ID ...] --because REASON
 
   Explicit provisional preparation is available on paired replicas without
-  authority. Plain integrate refuses there with exit 17. Preparation creates
+  authority. Plain `arc land` refuses there with exit 17. Preparation creates
   an unsigned no-ff merge through plumbing and updates only an unchecked
   staging ref and refs/arc/provisional/<change>/<event>. The default staging
   ref is refs/heads/arc/provisional/<local-replica>/<recorded-target>. Supplied
@@ -2799,7 +2799,7 @@ PAIR REPLICA STORES
   the union of explicit project/operator declarations and protected branches.
   Recipient routing defaults to the known authority holder. An authority
   offer in flight requires --for-replica or --for-forge.
-  Check reports an executable `integrate --provisional --dry-run` command with
+  Check reports an executable `land --provisional --dry-run` command with
   explicit recipient routing and the selected staging destination when authority
   is in flight.
   A forge reference is opaque: preparation performs no transport and grants no authority.
@@ -2873,7 +2873,7 @@ PAIR REPLICA STORES
 
   Imports have a dry-run preview, are idempotent, and record a receipt with the
   source replica and bundle digest. A paired replica without authority is
-  refused by `integrate`.
+  refused by `land`.
 
   Journal artifacts travel between paired replicas as a versioned bundle:
   each body, the events recorded about it, its digest, the exporting replica,
@@ -3642,7 +3642,7 @@ REVIEW COVERAGE AND DEBT
   `review_options` in status and review offers `declare_debt` then
   `request_review` for ordinary scope, with `declare_debt` as the next action.
   Required-review or undetermined-danger scope offers `request_review` alone.
-  The list is advisory. A lead can use `arc integrate --debt` to ship with
+  The list is advisory. A lead can use `arc land --debt` to ship with
   missing review owed. For contested verdicts see `arc guide debt-obligations`.
   A refusal remains the next action unless final-round triage qualifies
   under `arc guide repair`.
@@ -3663,7 +3663,7 @@ REVIEW COVERAGE AND DEBT
   recorder. Its planner is the plan's recorded planners, else an asserted
   `Planned-by`, else the brief's recorder; its orchestrator is the invoker
   recorded beside an `--on-behalf-of` subject, and its integrator the actor of
-  `arc integrate`, never the subject that command was invoked on behalf of.
+  `arc land`, never the subject that command was invoked on behalf of.
   Planning, orchestrating and integrating somebody else's work are not
   authorship. A clean `arc rebase` that arc performs itself with `git replay`,
   run in a repository without the project's configuration, whose ref arc
@@ -3802,7 +3802,7 @@ REVIEW COVERAGE AND DEBT
   verdict from somebody other than its author. Elsewhere authorship refuses
   no approval, but assessed clearance gates only a clearing one, which an
   author's own read never is under a ladder (`arc guide debt-clearance`).
-  `arc integrate --debt` still lands such a change and leaves its review
+  `arc land --debt` still lands such a change and leaves its review
   owed. Declare no danger paths
   and every change is in scope. `arc begin --dangerous` raises a single change
   whatever it turns out to touch, and nothing lowers it afterwards — a project
@@ -3839,7 +3839,7 @@ REVIEW COVERAGE AND DEBT
   never alone on a dangerous path. An external approval never supersedes a
   local refusal. A change request carries findings, and a
   rejection of the head closes the change. A `[contribution] history =
-  "squash"|"preserve"` declaration makes `integrate` record the change ready to
+  "squash"|"preserve"` declaration makes `land` record the change ready to
   send instead of merging it, refusing merge commits and, under squash, more
   than one commit. The event and projected state retain the effective
   destination branch, evaluated revision and authorization. Reuse requires
@@ -3856,7 +3856,7 @@ REVIEW COVERAGE AND DEBT
   directory before moving them.
 
   A debt is declared with `arc debt <change> --reason <why>`, or at the merge
-  with `arc integrate <change> --debt "<why>"`. An equivalent declaration
+  with `arc land <change> --debt "<why>"`. An equivalent declaration
   reuses the obligation by syncing its exact backing publication, whether a
   loose event file or an import batch, without copying an imported event.
   Equivalence compares extents at their signature-only or role-addition
@@ -3870,11 +3870,11 @@ REVIEW COVERAGE AND DEBT
   ones (`arc guide rewrites-evidence`). Any other message or content rewrite
   leaves the waiver stale even when the patchset's mapped head matches the
   branch; a fresh snapshot and declaration are required for that head. A refused
-  `arc integrate --debt` keeps the debt it declared; declaring it again with
+  `arc land --debt` keeps the debt it declared; declaring it again with
   the same reason, kind, and declarer against the same patchset and coverage
   records nothing and prints the debt already in force.
 
-  `arc integrate --debt ... --dry-run` plans the integration as it reads once
+  `arc land --debt ... --dry-run` plans the integration as it reads once
   the debt is declared, and writes no event. The plan says `would declare
   debt` with its kind, reason, bound patchset and, for `ineligible-review`, the
   named read and qualifiers. A debt the change already
@@ -3898,14 +3898,14 @@ REVIEW COVERAGE AND DEBT
     merge-resolution-unread  approved, then a resolution nobody read
     repair-unread            approved, then authored work nobody read
     replayed-unread          approved, replayed onto a different parent
-                             with explicit `arc integrate --together --debt`
+                             with explicit `arc land --together --debt`
     contributor-only         verdicts on the shipped patchset, all its own
     ineligible-review        a read happened without supplying clearance
     independent-review       a read by somebody independent, unsupplied
     findings-deferred        final-round change request shipped after triage
 
   arc derives the kind from the ledger; `--kind <k>` on `arc debt` and on
-  `arc integrate --debt` declares one instead, and a declared kind wins. Only
+  `arc land --debt` declares one instead, and a declared kind wins. Only
   the caller can say a resolution was what went unread, because the ledger
   sees a repair and a merge resolution the same way.
 
@@ -3914,7 +3914,7 @@ REVIEW COVERAGE AND DEBT
   obligation. The finding and its named home remain tracked separately.
 
   `replayed-unread` is derived. Import refuses a ledger declaring it.
-  `arc integrate --together --debt` records it when an eligible approval covers the
+  `arc land --together --debt` records it when an eligible approval covers the
   original patchset and replay succeeds on a different parent, even for
   an identical edit. Without `--debt`, an eligible approval can carry as
   `replayed-identical` (`arc guide change-landing`). The debt names the
@@ -3930,7 +3930,7 @@ REVIEW COVERAGE AND DEBT
   independent. Under assessed clearance a findings approval also derives this
   kind (`arc guide debt-clearance`).
 
-  `arc integrate --debt <why> --kind ineligible-review` (and `arc debt`)
+  `arc land --debt <why> --kind ineligible-review` (and `arc debt`)
   records beside the debt:
 
     read         the verdict or audit event of that read: `--read <event>`,
@@ -3962,7 +3962,7 @@ REVIEW COVERAGE AND DEBT
   brief's recorder. The implementer is the identity of the patchset's recorded
   contributor set when nonempty, else its effective author; the
   orchestrator is the invoker recorded beside an `--on-behalf-of` subject, and
-  the integrator is the actor of `arc integrate`.
+  the integrator is the actor of `arc land`.
 
   Production also names the `Implemented-by` values of the commits in the
   patchset's range, read when the debt is declared and kept verbatim, without
@@ -4219,7 +4219,7 @@ IMPORTANCE
 
     arc debt <change> --reason <why> --importance <rank> [--note <why>]
     arc debt <change> --importance <rank> [--note <why>]
-    arc integrate <change> --debt <why> --importance <rank>
+    arc land <change> --debt <why> --importance <rank>
 
   Ranking writes an append-only `debt-importance-declared` event naming the
   in-force debt event as provenance (`against`). The latest rank attaches to
@@ -4340,7 +4340,7 @@ REVIEW CLEARANCE
   their identities must remain independent of the complete author set.
   No read before the debt declaration or without required coverage
   discharges it. An approval that only finds cannot gate integration;
-  `arc integrate --debt` derives `ineligible-review` naming that read.
+  `arc land --debt` derives `ineligible-review` naming that read.
   Changes-requested findings, failed gates and other refusals remain binding.
 
   `[policy] review_clearance_since = "<RFC 3339>"` sets an inclusive recording
@@ -4636,7 +4636,7 @@ EXTERNAL REFUSALS ON REPLAY AND REPAIR
   carrying its local approval and relying on its local change request for
   final-round repair.
   Each replay step must pass this check. On a distinct final head, a
-  separately eligible missing-review waiver (`arc integrate --debt`) can
+  separately eligible missing-review waiver (`arc land --debt`) can
   still apply under destination policy. A refusal on the final head alone
   or on both revisions blocks that head even with debt. Required gates
   and other integration checks still apply.
@@ -4781,7 +4781,7 @@ CONTRIBUTION TRAILERS
                        Review snapshots and squash use the same rule;
                        rewrites retain patchset attribution.
                        --json emits arc-trailers/1 with trailers and notes.
-    check and integrate advise when a commit in target..head lacks any
+    check and land advise when a commit in target..head lacks any
     projected contribution trailer (`Planned-by`, `Implemented-by`,
     `Reviewed-by`, `Orchestrated-by`) applicable to that commit's phase and
     resulting block, under missing-contribution-trailers. Per-commit scoping
@@ -4792,9 +4792,9 @@ CONTRIBUTION TRAILERS
     orchestrators on subsequent commits (preserving commits that already
     declare valid `Orchestrated-by`), and omits unsupported post-final-patchset
     role assertions from `--shape no-ff` merge commits. By default (`[trailers]
-    auto = true`), `arc integrate` and `arc integrate --together` auto-stamp missing applicable
+    auto = true`), `arc land` and `arc land --together` auto-stamp missing applicable
     trailers at integration time (on `target..head` via `role_additions` for
-    fast-forward / `arc integrate --together`, or onto the merge commit message for `--shape
+    fast-forward / `arc land --together`, or onto the merge commit message for `--shape
     no-ff`; `--no-trailers` or `[trailers] auto = false` opts out). For PRs,
     contribution repos, or manual pre-integration stamping, the advisory names
     `arc history rewrite trailers --sync` (and `--from <rev> --append <line>` only
@@ -4859,7 +4859,7 @@ CONTRIBUTION TRAILERS
                                   other value is refused
     Invalid, empty, multiline, mixed, or excessive (> 3 distinct) declarations
     refuse `arc verify`, `arc check` (raising `gates-not-green`, exit 5, in
-    `gate_declaration_errors`), `arc integrate`, and `arc integrate --together`, and report as
+    `gate_declaration_errors`), `arc land`, and `arc land --together`, and report as
     `gate-trailers-invalid` in `arc doctor`.
     Valid declarations bind into verification-reuse identity, so changing
     `Witness:` or `Change-size:` trailers invalidates prior passes even at an
@@ -5624,7 +5624,7 @@ RULES THAT CHANGE WHAT YOU DO
     target move, content-changing edit, or non-role message edit leaves it
     stale and forces a fresh run; `publication --skip-green` reuses its pass
     only at the target revision it ran on. An arc that predates the key ignores it and treats the
-    gate as tree-bound. A single `integrate` runs no
+    gate as tree-bound. A single `land` runs no
     gate; it checks that the merge it made carries the tree that was
     evaluated, and undoes it otherwise. A queue runs the ones with no answer
     at that tree, because it moves the target itself and every member behind
@@ -5696,9 +5696,9 @@ RULES THAT CHANGE WHAT YOU DO
     that holds the content clean, else in the change's worktree when that
     does, so a change editing a probe's script, or adding a gate with the
     script its probe runs, is judged by its own copy. With neither, a report
-    that only observes, such as `status`, `check` or `integrate --dry-run`,
+    that only observes, such as `status`, `check` or `land --dry-run`,
     runs the probe nowhere and counts no receipt: the gate reports
-    `needs_evaluation`. `integrate` runs it in a checkout made for the
+    `needs_evaluation`. `land` runs it in a checkout made for the
     content, without build preparation, and removes that before merging or
     refusing. Readiness counts
     the evidence only when the two identities agree; a receipt from another
@@ -5801,7 +5801,7 @@ RULES THAT CHANGE WHAT YOU DO
     incomplete transitions, detached events, and unrelated files gain no
     provenance.
   - A spool made inside a change's worktree is deleted with that worktree, so
-    `snapshot` and `integrate` file it from the change's recorded worktree
+    `snapshot` and `land` file it from the change's recorded worktree
     first and print what they promoted; one they cannot file is named and left
     intact rather than blocking the command. `arc catchup` lists every spool
     still waiting in an open change's worktree.
@@ -6486,8 +6486,8 @@ RULES THAT CHANGE WHAT YOU DO
     Who to delegate to is the caller's policy, not arc's.
   - A delegated session binds its boundary with `ARC_ROLE` or `--role`. An
     implementer may not record a verdict, an external verdict, `resolve`,
-    `hold`, `audit`, `debt`, `close`, or `integrate`. A
-    reviewer may not run `debt`, `close`, or `integrate`. Recording a brief
+    `hold`, `audit`, `debt`, `close`, or `land`. A
+    reviewer may not run `debt`, `close`, or `land`. Recording a brief
     or a guard decision, `run correction`, changing review rounds and
     suspending budgets (`arc gates suspend`) require the lead role. `arc gates resume`
     is open to any role. An unset role is `lead`, with full access.
@@ -6499,7 +6499,7 @@ EXIT CODES
   errors exit 2. forge link policy/tuple/host mismatches exit 10.
 
   `arc check` is the integration preflight and its code names the blocker.
-  `integrate` and `rebase` refuse in the same vocabulary, and a queue exits
+  `land` and `rebase` refuse in the same vocabulary, and a queue exits
   with the code of the member that stopped it, so one table reads the same
   way whether one change was integrated or twenty.
 
@@ -6518,9 +6518,9 @@ EXIT CODES
       branch that cannot be resolved.
     `arc check` exits 7 while a prerequisite change is unresolved.
     `arc check` exits 19 while a must-land-together partner is open or
-      closed without integrating; the change lands only with `arc integrate --together`.
+      closed without integrating; the change lands only with `arc land --together`.
     `arc check` exits 20 while a pending landing attempt holds the change;
-      `arc integrate --recover <attempt>` finishes it.
+      `arc land --recover <attempt>` finishes it.
     `arc check` exits 21 when the patchset that would ship holds a commit
       with a reserved-domain address (`arc guide change-integration`).
     `arc check` exits 11 when the target conflicts or ff-only ancestry
@@ -6646,7 +6646,7 @@ FILES
     [journals] dirs = { "<prefix>" = "<journal-dir>" }
                                          journal by path prefix; the longest
                                          matching prefix wins
-    [journal] auto_log = true            begin/integrate/close log to journal;
+    [journal] auto_log = true            begin/land/close log to journal;
                                          unreadable configuration disables it
                                          and reports why on stderr
     [identity] detect = true             an undeclared harness, session, and
@@ -6688,7 +6688,7 @@ FILES
     [candidates] evaluation_reuse = "matching-coordinates" | "never"
                                                  no default; `never` wins
     [trailers] auto = true | false               default true; auto-stamp on
-                                                 integrate/land (`false` wins)
+                                                 land/land --together (`false` wins)
 
   Under `source_roots`, `arc doctor` requires each tracked path to match
   exactly one of `paths` and `acknowledged_safe`. Live `arc status` and
@@ -6703,9 +6703,9 @@ FILES
   known keys must have valid types and values; refusals name the file and
   key. User configuration accepts style only.
   `integration.cleanup` governs post-integration branch and worktree cleanup;
-  `integrate --no-cleanup` overrides it for every selected change.
+  `land --no-cleanup` overrides it for every selected change.
   `integration.discard` resolves through the style layers and accepts
-  `"artifacts"` (built-in) or `"ignored"`. `integrate --discard` selects the
+  `"artifacts"` (built-in) or `"ignored"`. `land --discard` selects the
   scope, implies cleanup, and conflicts with `--no-cleanup`. The ignored
   scope uses the parent checkout's Git ignore rules. A worktree containing
   another repository is never removed under either scope. Cleanup walks the
@@ -6817,7 +6817,7 @@ FILES
   `directory` is a literal absolute path or a path relative to the source
   checkout. Without it, storage under the Git common directory is keyed by
   the canonical checkout path, independently of its tree or administrative
-  allocation. Stable storage survives `integrate --cleanup`. `[slots]`
+  allocation. Stable storage survives `land --cleanup`. `[slots]`
   declares arc's pool of fixed-path checkouts (arc guide slots). A project
   driver recreating a fixed `--worktree` path beside `../build` owns that
   allocation and drains its external writers before checkout cleanup.
@@ -6967,8 +6967,8 @@ GATES
   `mode` (`advisory` | `legacy` | `hard`). Which integration gates need budgets
   is in `arc guide gate-costs`; `arc guide gates-together` covers profile/batch
   totals. Effective suites validate every profile and the unqualified case;
-  missing budgets or excessive sums fail doctor and block check, accept,
-  integrate and land even when gate rows are green.
+  missing budgets or excessive sums fail doctor and block check, accept
+  and land even when gate rows are green.
 
   Effective budgets take the minimum of applicable destination, change-head,
   operator and staging declarations; effective `budget_mode` takes the strictest
@@ -7006,14 +7006,14 @@ GATES
   `arc gates` counts excused, suspended and advisory-overrun runs. Work
   references/excuses adopt store format 12 (refused <=11); budgets adopt store
   format 9 (refused <=8) on budget writes/imports. Every evidence consumer
-  judges budgets and modes in force: verify, status, integrate, accept, land,
+  judges budgets and modes in force: verify, status, accept, land,
   candidate verify/select/promote and publication.
 
   `arc gates suspend --for DURATION | --until RFC3339 --reason TEXT [GATE]...`
   records a ledger-local budget suspension (actor, reason, start, end, gates;
   max 24h; no GATE covers all); `arc gates resume` ends active suspensions.
   While covering a gate, passing over-budget runs are accepted wherever
-  integration or candidate evidence is judged (verify, status, check, integrate,
+  integration or candidate evidence is judged (verify, status, check,
   accept, land, candidate verify/select/promote) at judgement time: earlier
   receipts count, and ending the suspension refuses them again. Failing gates,
   missing budgets, excessive sums, operator ceilings and raise rules still
@@ -7776,7 +7776,7 @@ GATE RAISES
   checklist names old/new values, scope, allowance, execution, reason, total and
   ceiling. A debt-backed raise is evidence with review owed, never reviewed.
 
-  Integrate, accept, both landing forms, candidate selection/promotion and fresh
+  Land, accept, both landing forms, candidate selection/promotion and fresh
   or cached publication refuse an unrecorded or stale declaration increase even
   when every run fits the old budgets. Each landing member owns its allowance;
   records and line credit are never pooled. An associated publication change uses
@@ -7903,7 +7903,7 @@ SLOTS
     invalidate = "<command>"    # discards outputs on an identity change
     default = true              # begin uses a slot for worktree checkouts
     warm = "<command>"          # what `arc slots warm` builds a slot with
-    warm_after_integrate = true # integrate starts one warm (default false)
+    warm_after_integrate = true # land starts one warm (default false)
 
   A pattern without `/` matches a file name at any depth, one with `/`
   matches from the checkout root, and `*` and `?` stay within one path
@@ -7965,7 +7965,7 @@ SLOTS
   Gates, environment probes and preparation in a slot hold its use lock
   shared, waiting for an operation that changes the checkout. Begin's
   switch, warming, integration's target-checkout takeover and merge,
-  integrate's and close's detach, release, recover,
+  land's and close's detach, release, recover,
   `rebase` replay and `rewrite` in a slot checkout hold it exclusively
   without waiting and refuse while it is held. One arc process holds a slot's lock once; nested
   work shares that hold. A command in a slot runs under an arc holder that
@@ -8010,7 +8010,7 @@ SLOTS
   slot at a time; `--limit` (default 1) bounds how many. Without
   `warm`, it refuses naming the key.
 
-  With `warm_after_integrate = true`, a successful `arc integrate` starts one
+  With `warm_after_integrate = true`, a successful `arc land` starts one
   detached `arc slots warm --limit 1`, its output in `warm.log` in the pool
   root, but only when the pool exists and no slot's use lock is held, so no
   gate or begin of this repository is running in a slot. It never blocks or
@@ -8028,7 +8028,7 @@ SLOTS
   landing. `arc slots release
   <slot> --token <t>` frees a lease whose change is closed or absent, or
   whose landing attempt is finished; both it and `arc slots recover` refuse
-  while the attempt is pending, naming `arc integrate --recover <attempt>`,
+  while the attempt is pending, naming `arc land --recover <attempt>`,
   which frees the slot itself.
   `arc slots recover <slot> --token <t>` resumes a phase: a begin whose
   change exists records the lease on it only when the owned, clean checkout
@@ -8143,7 +8143,7 @@ PROGRESS
   requiring proof, readiness requires at least one discriminating acceptance
   probe on the current patchset's brief bound to that item (`arc brief --for`
   or `--probes-json` `items`; `arc guide probes`). Until covered and
-  discharged, `arc check` and `arc integrate` refuse with exit 23
+  discharged, `arc check` and `arc land` refuse with exit 23
   (`items-unproved`, after exit 12 and before exit 4), and `status`, `check
   --json`, and `show --json` list `unproved_items`. After integration,
   `arc progress` and `arc milestone` report `proof` (`required` on the series),
@@ -8693,8 +8693,8 @@ BOUNDED PLANS
   Execution, review, and debt (`arc guide change-commands`, `arc guide debt-review`, `arc guide debt-clearance`, `arc guide contributions`):
     Record checked premises with `arc keep`, snapshot reviewable heads with
     `arc snapshot`, inspect readiness with `arc check`, record user-visible
-    changes with `arc changelog`, and land with `arc integrate --cleanup` (or
-    `arc integrate --together` for atomic multi-change landings). Defer review-debt clearance
+    changes with `arc changelog`, and land with `arc land --cleanup` (or
+    `arc land --together` for atomic multi-change landings). Defer review-debt clearance
     eligibility to Arc's clearance policy. Declare `arc debt` whenever independent
     review is skipped, deferred, or ineligible.
 
@@ -8735,16 +8735,16 @@ SCHEMAS
     `arc-accept/1` arc replica accept --json
     `arc-export/1` arc replica bundle export --json
     `arc-import/1` arc replica bundle import --json
-    `arc-integration-plan/1` arc integrate --dry-run --json
-    `arc-landing-plan/1` arc integrate --together --dry-run --json
-    `arc-composition-preview/1` arc integrate --together --preview --json
-    `arc-composition-diagnosis/1` arc integrate --together --preview --diagnose --json
-    `arc-multi-repo-landing-plan/1` arc integrate --together <local> <proj>::<chg> --dry-run --json
+    `arc-integration-plan/1` arc land --dry-run --json
+    `arc-landing-plan/1` arc land --together --dry-run --json
+    `arc-composition-preview/1` arc land --together --preview --json
+    `arc-composition-diagnosis/1` arc land --together --preview --diagnose --json
+    `arc-multi-repo-landing-plan/1` arc land --together <local> <proj>::<chg> --dry-run --json
     `arc-verify-preview/1` arc verify --dry-run --json
     `arc-check-timings/1` optional gate timings file; guide gate-costs
     `arc-gate-delta/1` gate selector stdin
     `arc-gate-selection/1` gate selector stdout
-    `arc-provisional-transition/2` arc integrate --provisional --json
+    `arc-provisional-transition/2` arc land --provisional --json
     `arc-brief/2` arc brief --json
     `arc-journal-artifact/3` arc journal show --json
     `arc-journal-entry/1` arc journal show <entry address> --json
@@ -8965,7 +8965,7 @@ WHAT ARC WILL NOT DO
   Ledger and repository:
     arc never deletes or rewrites a ledger event file.
     arc rewrites a branch only through `arc history rewrite`, which records the map
-      it produced, and merges only through `arc integrate` when every
+      it produced, and merges only through `arc land` when every
       required gate is green.
     arc never force-removes a checkout it did not create. Worktree removal
       refuses while dirty or untracked content is present, `fork retire
@@ -9250,7 +9250,7 @@ RUN A CHANGE
   arc gates [measure|compare|pair]  costs, measurements, receipts and paired runs
   arc verify --all               run the gates and record the evidence
   arc check                      preflight integration
-  arc integrate                  queue mode; --together lands atomically by flag
+  arc land                       queue mode; --together lands atomically by flag
   arc close <change> --abandoned   stop without landing
   Readiness is computed, not declared: nothing marks a change ready.
 

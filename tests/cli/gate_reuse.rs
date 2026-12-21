@@ -954,10 +954,7 @@ fn reuse_counts_once_reevaluates_destination_mode_and_preserves_d7_guards() {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .code(5);
+    repo.arc(&repo.root).args(["land", &id]).assert().code(5);
     assert_eq!(repo.head(&repo.root), before);
 
     // Switching to hard also refuses the reused slow receipt!
@@ -980,10 +977,7 @@ fn reuse_counts_once_reevaluates_destination_mode_and_preserves_d7_guards() {
         )],
     );
     assert!(gate_green(&repo, &wt, &id, "unit"));
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
 
     // D7 negative control: after integrating on an advisory overrun, a later change under
     // legacy mode on a busy host CANNOT borrow a work reference from that advisory overrun!

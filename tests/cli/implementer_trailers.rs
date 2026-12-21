@@ -47,7 +47,7 @@ fn trailed_change(repo: &Repo, slug: &str, commits: &[&[&str]]) -> String {
 
 fn integrate_with_debt(repo: &Repo, slug: &str) {
     repo.arc(&repo.root)
-        .args(["integrate", slug, "--debt", "nobody looked"])
+        .args(["land", slug, "--debt", "nobody looked"])
         .assert()
         .success();
 }
@@ -265,7 +265,7 @@ fn a_same_model_verdict_may_authorize_integration_but_leaves_review_debt_owed() 
     assert_eq!(status["has_valid_approval"], true, "{status}");
     assert_ne!(status["approval_waived_by_debt"], true, "{status}");
     repo.arc(&repo.root)
-        .args(["integrate", "verdict"])
+        .args(["land", "verdict"])
         .assert()
         .success();
     let debt = debt_of(&repo, "verdict");
@@ -321,7 +321,7 @@ fn a_review_by_the_implementers_model_warns_and_cannot_gate_under_the_policy() {
     let out = String::from_utf8_lossy(&output.stdout);
     assert!(out.contains("does not gate"), "{out}");
     repo.arc(&repo.root)
-        .args(["integrate", "reviewed"])
+        .args(["land", "reviewed"])
         .assert()
         .failure();
 
@@ -334,7 +334,7 @@ fn a_review_by_the_implementers_model_warns_and_cannot_gate_under_the_policy() {
         .success()
         .stderr(predicates::str::contains("ledger").not());
     repo.arc(&repo.root)
-        .args(["integrate", "reviewed"])
+        .args(["land", "reviewed"])
         .assert()
         .success();
 }
@@ -351,7 +351,7 @@ fn a_review_by_the_implementers_model_warns_where_policy_permits_it() {
         .success()
         .stderr(predicates::str::contains("ledger"));
     repo.arc(&repo.root)
-        .args(["integrate", "lenient"])
+        .args(["land", "lenient"])
         .assert()
         .success();
 }

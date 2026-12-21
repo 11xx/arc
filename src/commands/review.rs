@@ -2130,7 +2130,7 @@ fn report_inert_approval_from_report(change_id: &str, report: &StatusReport) -> 
     println!("note: this approval does not gate — {reason}.");
     println!(
         "      integration will still refuse. Record the review this change owes with \
-`arc integrate {change_id} --debt <reason>`, or obtain a verdict from a \
+`arc land {change_id} --debt <reason>`, or obtain a verdict from a \
 different actor."
     );
     true

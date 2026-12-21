@@ -64,10 +64,7 @@ fn exit_75_records_not_admitted_and_blocks_integration_as_unrun() {
     assert!(check.contains("was not admitted"), "{check}");
     assert!(!check.contains("the gate failed"), "{check}");
     repo.arc(&wt).args(["check"]).assert().code(5);
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .code(5);
+    repo.arc(&repo.root).args(["land", &id]).assert().code(5);
 
     let rerun = stdout_any_status(repo.arc(&wt).args(["verify", "--all", "--skip-green"]));
     assert!(!rerun.contains("skipped"), "{rerun}");
@@ -289,7 +286,7 @@ fn retired_bypass_does_not_authorize_integration() {
     let (id, wt, _) = bypassed_change(&repo, "integration-history");
     let before = repo.head(&repo.root);
     repo.arc(&repo.root)
-        .args(["integrate", &id, "--debt", "review remains owed"])
+        .args(["land", &id, "--debt", "review remains owed"])
         .assert()
         .code(5)
         .stderr(predicates::str::contains("satisfies no gate requirement"));
@@ -333,7 +330,7 @@ fn retired_bypass_import_grants_nothing() {
     assert_eq!(raw["verifications"][0]["result"], "bypassed", "{raw}");
     receiver
         .arc(&receiver.root)
-        .args(["integrate", &id, "--debt", "review remains owed"])
+        .args(["land", &id, "--debt", "review remains owed"])
         .assert()
         .code(5);
 }
@@ -356,7 +353,7 @@ fn bypass_history_landing(composed: bool) {
     let before = repo.head(&repo.root);
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &lower,
             &upper,

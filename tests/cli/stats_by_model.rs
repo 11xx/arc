@@ -69,7 +69,7 @@ fn stats_by_model_groups_coordinates_separates_labels_and_computes_rates() {
             "codex",
             "--model",
             "gpt-6.1-sol#xhigh",
-            "integrate",
+            "land",
             &c1,
         ])
         .assert()
@@ -118,7 +118,7 @@ fn stats_by_model_groups_coordinates_separates_labels_and_computes_rates() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["--actor", "lead", "--on-behalf-of", sol, "integrate", &c2])
+        .args(["--actor", "lead", "--on-behalf-of", sol, "land", &c2])
         .assert()
         .success();
 
@@ -1559,14 +1559,7 @@ fn stats_by_model_marks_historical_placeholder_labels_in_text_and_preserves_json
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args([
-            "--actor",
-            "lead",
-            "--on-behalf-of",
-            real_long,
-            "integrate",
-            &c1,
-        ])
+        .args(["--actor", "lead", "--on-behalf-of", real_long, "land", &c1])
         .assert()
         .success();
 

@@ -81,15 +81,11 @@ fn a_change_with_an_open_partner_integrates_only_together() {
     assert_eq!(report["lands_with"]["members"][0]["status"], "open");
     assert_eq!(report["next_action"], "land_together");
 
-    let alone = repo
-        .arc(&repo.root)
-        .args(["integrate", &a])
-        .output()
-        .unwrap();
+    let alone = repo.arc(&repo.root).args(["land", &a]).output().unwrap();
     assert_eq!(alone.status.code(), Some(19), "{}", stderr_of(&alone));
     let mut pair = [a.clone(), b.clone()];
     pair.sort();
-    let remedy = format!("arc integrate --together {} {}", pair[0], pair[1]);
+    let remedy = format!("arc land --together {} {}", pair[0], pair[1]);
     assert!(
         String::from_utf8_lossy(&alone.stderr).contains(&remedy),
         "{}",
@@ -98,7 +94,7 @@ fn a_change_with_an_open_partner_integrates_only_together() {
 
     let queue = repo
         .arc(&repo.root)
-        .args(["integrate", &a, &b])
+        .args(["land", &a, &b])
         .output()
         .unwrap();
     assert_eq!(queue.status.code(), Some(19), "{}", stderr_of(&queue));
@@ -169,11 +165,7 @@ fn an_abandoned_member_wedges_its_component_until_the_relation_is_withdrawn() {
         .assert()
         .success();
 
-    let wedged = repo
-        .arc(&repo.root)
-        .args(["integrate", &b])
-        .output()
-        .unwrap();
+    let wedged = repo.arc(&repo.root).args(["land", &b]).output().unwrap();
     assert_eq!(wedged.status.code(), Some(19), "{}", stderr_of(&wedged));
     assert!(
         stderr_of(&wedged).contains(&format!("--remove-lands-with {c}")),
@@ -181,10 +173,7 @@ fn an_abandoned_member_wedges_its_component_until_the_relation_is_withdrawn() {
         stderr_of(&wedged)
     );
 
-    repo.arc(&repo.root)
-        .args(["integrate", &a])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &a]).assert().success();
     repo.arc(&repo.root)
         .args([
             "metadata",
@@ -270,7 +259,7 @@ fn empty_gate_landing_refuses_before_preparation(composed: bool) {
     let before = repo.head(&repo.root);
     let events_before = repository_events(&repo);
     let args = [
-        "integrate",
+        "land",
         "--together",
         &lower,
         &upper,
@@ -354,7 +343,7 @@ fn a_stack_lands_with_one_gate_run_and_each_member_keeps_its_own_range() {
 
     let landed = repo
         .arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .output()
         .unwrap();
     assert!(landed.status.success(), "{}", stderr_of(&landed));
@@ -434,7 +423,7 @@ fn a_stack_members_own_time_excludes_the_gate_its_landing_ran_elsewhere() {
     // A gate run longer than the landing command leaves it no own time.
     repo.arc(&repo.root)
         .env("ARC_TEST_COMMAND_RUN_MS", "600000")
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .assert()
         .success();
     let lander = repository_events(&repo)
@@ -507,7 +496,7 @@ fn the_lander_is_each_members_integrator_in_cost_attribution() {
         .env("ARC_HARNESS", "claude")
         .env("ARC_SESSION", LANDER)
         .env_remove("ARC_ACTOR")
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .assert()
         .success();
     let key = format!("claude:{LANDER}");
@@ -599,7 +588,7 @@ fn a_member_weakening_policy_does_not_govern_the_audits_of_a_later_member() {
 
     let landed = repo
         .arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .output()
         .unwrap();
     assert!(landed.status.success(), "{}", stderr_of(&landed));
@@ -650,13 +639,13 @@ fn related_members_land_only_together() {
 
     let alone = repo
         .arc(&repo.root)
-        .args(["integrate", &lower])
+        .args(["land", &lower])
         .output()
         .unwrap();
     assert_eq!(alone.status.code(), Some(19), "{}", stderr_of(&alone));
     let single = repo
         .arc(&repo.root)
-        .args(["integrate", "--together", &lower])
+        .args(["land", "--together", &lower])
         .output()
         .unwrap();
     assert_eq!(single.status.code(), Some(19), "{}", stderr_of(&single));
@@ -668,7 +657,7 @@ fn related_members_land_only_together() {
     assert_eq!(git_out(&repo.root, &["rev-parse", "master"]), before);
 
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .assert()
         .success();
     assert_eq!(git_out(&repo.root, &["rev-parse", "master"]), upper_head);
@@ -709,7 +698,7 @@ fn a_gate_the_top_member_adds_fails_and_nothing_closes() {
     let before = git_out(&repo.root, &["rev-parse", "master"]);
 
     let plan = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "--together",
         &lower,
         &upper,
@@ -724,7 +713,7 @@ fn a_gate_the_top_member_adds_fails_and_nothing_closes() {
 
     let landed = repo
         .arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .output()
         .unwrap();
     assert_eq!(landed.status.code(), Some(5), "{}", stderr_of(&landed));
@@ -771,7 +760,7 @@ fn an_earlier_member_satisfies_a_prerequisite_inside_the_landing() {
         .success();
 
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &upper, &lower])
+        .args(["land", "--together", &upper, &lower])
         .assert()
         .success();
     let report = status(&repo, &upper);
@@ -809,14 +798,14 @@ fn debt_lands_an_unapproved_member_and_keeps_its_obligation() {
 
     let refused = repo
         .arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .output()
         .unwrap();
     assert_eq!(refused.status.code(), Some(3), "{}", stderr_of(&refused));
 
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &lower,
             &upper,
@@ -845,7 +834,7 @@ fn contested_request_blocks_landing_debt_on_a_stack_and_on_replay() {
         contest_verdict(&repo, &second);
         let target = repo.head(&repo.root);
         let args = [
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -944,7 +933,7 @@ fn a_fact_that_moves_during_the_gate_refuses_commit_naming_it() {
         let mut child = spawn_arc_keeping_stderr_with_env(
             &repo,
             &repo.root,
-            &["integrate", "--together", &lower, &upper],
+            &["land", "--together", &lower, &upper],
             &[("ARC_LAND_PAUSE", release.to_str().unwrap())],
         );
         wait_for_gate_run(&repo, &upper);
@@ -1005,7 +994,7 @@ fn recovery_after_every_crash_point_closes_exactly_what_landed() {
         let mut land = repo.arc_shell(
             &repo.root,
             &format!(
-                "echo $$ > \"$HOME/lander.pid\"; exec \"$ARC_UNDER_TEST\" integrate --together {lower} {upper}"
+                "echo $$ > \"$HOME/lander.pid\"; exec \"$ARC_UNDER_TEST\" land --together {lower} {upper}"
             ),
         );
         if point == "gate" {
@@ -1029,7 +1018,7 @@ fn recovery_after_every_crash_point_closes_exactly_what_landed() {
             );
             let integrate = repo
                 .arc(&repo.root)
-                .args(["integrate", change])
+                .args(["land", change])
                 .output()
                 .unwrap();
             assert_eq!(
@@ -1043,7 +1032,7 @@ fn recovery_after_every_crash_point_closes_exactly_what_landed() {
         for run in 0..2 {
             let recovered = repo
                 .arc(&repo.root)
-                .args(["integrate", "--recover", &attempt])
+                .args(["land", "--recover", &attempt])
                 .output()
                 .unwrap();
             assert!(
@@ -1101,7 +1090,7 @@ fn a_target_moved_by_someone_else_is_never_published_as_the_landing() {
     let crashed = repo
         .arc(&repo.root)
         .env("ARC_TEST_LANDING_CRASH", "authorized")
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .output()
         .unwrap();
     assert_eq!(crashed.status.code(), Some(86), "{}", stderr_of(&crashed));
@@ -1114,7 +1103,7 @@ fn a_target_moved_by_someone_else_is_never_published_as_the_landing() {
     for _ in 0..2 {
         let recovered = repo
             .arc(&repo.root)
-            .args(["integrate", "--recover", &attempt])
+            .args(["land", "--recover", &attempt])
             .output()
             .unwrap();
         assert_eq!(
@@ -1145,14 +1134,14 @@ fn a_target_moved_by_someone_else_is_never_published_as_the_landing() {
         .unwrap();
     assert!(!close.status.success());
     assert!(
-        stderr_of(&close).contains(&format!("arc integrate --recover {attempt}")),
+        stderr_of(&close).contains(&format!("arc land --recover {attempt}")),
         "{}",
         stderr_of(&close)
     );
 
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             "--abandon",
             &attempt,
@@ -1205,7 +1194,7 @@ fn a_commit_bound_gate_passed_at_a_same_tree_commit_runs_again() {
 
     let landed = repo
         .arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .output()
         .unwrap();
     assert_eq!(landed.status.code(), Some(5), "{}", stderr_of(&landed));
@@ -1243,7 +1232,7 @@ fn an_exported_member_arrives_integrated_via_its_landing() {
     let ((lower, _, lower_head), (upper, _, _)) = stack(&repo);
     let before = git_out(&repo.root, &["rev-parse", "master"]);
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .assert()
         .success();
     let bundle = repo.home.join("lower.json");
@@ -1281,7 +1270,7 @@ fn an_exported_member_arrives_integrated_via_its_landing() {
     other
         .arc(&other.root)
         .env("ARC_TEST_LANDING_CRASH", "prepared")
-        .args(["integrate", "--together", &low, &up])
+        .args(["land", "--together", &low, &up])
         .assert()
         .failure();
     let pending = other.home.join("pending.json");
@@ -1324,7 +1313,7 @@ fn a_squash_or_merge_target_refuses_a_multi_commit_landing() {
         let before = git_out(&repo.root, &["rev-parse", "master"]);
         let refused = repo
             .arc(&repo.root)
-            .args(["integrate", "--together", &lower, &upper])
+            .args(["land", "--together", &lower, &upper])
             .output()
             .unwrap();
         assert!(!refused.status.success(), "{needle}");
@@ -1348,14 +1337,7 @@ fn target_lands_every_member_on_the_named_branch() {
     let ((lower, _, _), (upper, _, upper_head)) = stack(&repo);
     let master = git_out(&repo.root, &["rev-parse", "master"]);
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "--together",
-            &lower,
-            &upper,
-            "--into",
-            "release",
-        ])
+        .args(["land", "--together", &lower, &upper, "--into", "release"])
         .assert()
         .success();
     assert_eq!(git_out(&repo.root, &["rev-parse", "release"]), upper_head);
@@ -1386,7 +1368,7 @@ fn a_stack_verifies_the_selected_destinations_gate_union() {
         let (lower, _, lower_head) = reviewed_change(&repo, "lower", Some(&release));
         let (upper, _, upper_head) = reviewed_change(&repo, "upper", Some(&lower_head));
         let plan = json_stdout(repo.arc(&repo.root).args([
-            "integrate",
+            "land",
             "--together",
             &lower,
             &upper,
@@ -1398,14 +1380,7 @@ fn a_stack_verifies_the_selected_destinations_gate_union() {
         assert_eq!(plan["shape"], "stack", "{plan}");
         let landed = repo
             .arc(&repo.root)
-            .args([
-                "integrate",
-                "--together",
-                &lower,
-                &upper,
-                "--into",
-                "release",
-            ])
+            .args(["land", "--together", &lower, &upper, "--into", "release"])
             .output()
             .unwrap();
         assert_eq!(
@@ -1469,7 +1444,7 @@ fn a_landed_member_reads_integrated_to_every_reader_and_open_before_it() {
     let repo = gated_repo();
     let ((lower, lower_tree, lower_head), (upper, _, _)) = stack(&repo);
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .assert()
         .success();
 
@@ -1560,7 +1535,7 @@ fn an_audited_landed_member_imports_with_its_audit() {
     let repo = gated_repo();
     let ((lower, _, _), (upper, _, _)) = stack(&repo);
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -1616,7 +1591,7 @@ fn replayed_unread_is_never_declared() {
             "replayed-unread",
         ],
         vec![
-            "integrate",
+            "land",
             change.as_str(),
             "--debt",
             "r",
@@ -1670,7 +1645,7 @@ fn explicit_replay_debt_names_the_context_of_the_replayed_member() {
     let before = git_out(&repo.root, &["rev-parse", "master"]);
 
     let carry = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "--together",
         &first,
         &second,
@@ -1688,7 +1663,7 @@ fn explicit_replay_debt_names_the_context_of_the_replayed_member() {
         .any(|event| event["event_type"] == "landing-prepared"));
 
     let plan = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "--together",
         &first,
         &second,
@@ -1705,7 +1680,7 @@ fn explicit_replay_debt_names_the_context_of_the_replayed_member() {
     let landed = repo
         .arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -1782,7 +1757,7 @@ fn composed_landing_carries_only_identical_edits() {
     let ((first, _, _), (second, _, _)) = independent(&repo);
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", "--together", &first, &second]),
+            .args(["land", "--together", &first, &second]),
     );
     let landed = status(&repo, &second);
     assert_eq!(
@@ -1820,7 +1795,7 @@ fn composed_landing_carries_only_identical_edits() {
     let before = repo.head(&repo.root);
     let refused = repo
         .arc(&repo.root)
-        .args(["integrate", "--together", &first, &second])
+        .args(["land", "--together", &first, &second])
         .output()
         .unwrap();
     assert_eq!(refused.status.code(), Some(3), "{}", stderr_of(&refused));
@@ -1843,7 +1818,7 @@ fn an_audit_of_the_landed_revision_discharges_replayed_unread() {
     let ((first, _, _), (second, _, _)) = independent(&repo);
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -1909,7 +1884,7 @@ fn a_member_that_conflicts_on_replay_closes_nothing_and_names_the_rebase() {
     let refused = repo
         .arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &changes[0],
             &changes[1],
@@ -1961,7 +1936,7 @@ fn a_failed_composed_attempt_leaves_no_trial_commit_in_revision_resolution() {
     let failed = repo
         .arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -2008,7 +1983,7 @@ fn a_composed_attempt_gates_in_a_checkout_it_owns_and_gives_it_back() {
     let ((first, _, _), (second, _, _)) = independent(&repo);
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -2037,7 +2012,7 @@ fn a_composed_attempt_gates_in_a_checkout_it_owns_and_gives_it_back() {
     let landed = repo
         .arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -2099,7 +2074,7 @@ fn a_failed_landing_splits_within_its_budget_and_closes_only_what_landed() {
     let repo = Repo::new();
     repo.redeclare_gates("[gates.no-d]\ncommand = \"test ! -f d.txt\"\n");
     let members = approved(&repo, &["a", "b", "c", "d"]);
-    let mut args = vec!["integrate", "--together"];
+    let mut args = vec!["land", "--together"];
     args.extend(members.iter().map(String::as_str));
     args.extend(["--debt", "context unread"]);
 
@@ -2200,7 +2175,7 @@ fn a_split_landing_counts_each_member_up_to_its_own_completion() {
         .env("ARC_TEST_COMMAND_RUN_MS", "1000")
         .env("ARC_TEST_COMMAND_PREPARE_MS", "0")
         .args([
-            "integrate",
+            "land",
             "--together",
             a,
             d,
@@ -2235,7 +2210,7 @@ fn a_split_landing_counts_each_member_up_to_its_own_completion() {
     assert_eq!(shown["gate_ms"], 1000, "{shown}");
 }
 
-/// Claim: of changes one `arc integrate` queue integrates, each counts the
+/// Claim: of changes one `arc land` queue integrates, each counts the
 /// queue command up to its own integration, less every gate run the command
 /// had recorded by then, whichever change it ran for: A's gate of 1s, B's
 /// gate of 1s and B's integration at 4s give B 2s, in `arc gates` and
@@ -2249,7 +2224,7 @@ fn an_integration_queue_counts_each_change_up_to_its_own_integration() {
     repo.arc(&repo.root)
         .env("ARC_TEST_COMMAND_RUN_MS", "1000")
         .env("ARC_TEST_COMMAND_PREPARE_MS", "0")
-        .args(["integrate", first, second])
+        .args(["land", first, second])
         .assert()
         .success();
     let integrated = change_events(&repo, second)
@@ -2293,7 +2268,7 @@ fn a_landing_figure_does_not_need_its_partners_ledger() {
     let repo = gated_repo();
     let ((lower, _, _), (upper, _, _)) = stack(&repo);
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .assert()
         .success();
     let (row, shown) = figures(&repo, &lower);
@@ -2372,7 +2347,7 @@ fn a_contracted_cycle_makes_a_landing_unsplittable() {
     let refused = repo
         .arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &a,
             &b,
@@ -2462,7 +2437,7 @@ fn a_split_landing_travels_member_by_member_without_its_trial_commits() {
     let landed = repo
         .arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -2546,7 +2521,7 @@ fn a_completion_needs_debt_authority_only_when_it_carries_debt() {
     let repo = gated_repo();
     let ((lower, _, _), (upper, _, _)) = stack(&repo);
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .assert()
         .success();
     let clean = export_to(&repo, &lower, "clean.json");
@@ -2577,7 +2552,7 @@ fn a_completion_needs_debt_authority_only_when_it_carries_debt() {
     stdout(repo.arc(&upper_tree).args(["snapshot", "upper"]));
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &lower,
             &upper,
@@ -2635,7 +2610,7 @@ fn a_completion_confers_integration_never_rewrite_authority() {
     let ((first, _, _), (second, _, second_head)) = independent(&repo);
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -2729,7 +2704,7 @@ fn an_imported_declaration_of_replayed_unread_is_refused() {
     let ((first, _, _), (second, _, _)) = independent(&repo);
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -2816,7 +2791,7 @@ fn a_relation_written_during_commit_follows_the_completion() {
     let mut landing = spawn_arc_at_rendezvous(
         &repo,
         &repo.root,
-        &["integrate", "--together", &lower, &upper],
+        &["land", "--together", &lower, &upper],
         "landing-revalidated",
         &[],
     );
@@ -2880,7 +2855,7 @@ fn recovery_at_the_composed_crash_point_runs_twice_to_the_same_end() {
             .arc(&repo.root)
             .env("ARC_TEST_LANDING_CRASH", point)
             .args([
-                "integrate",
+                "land",
                 "--together",
                 &first,
                 &second,
@@ -2917,7 +2892,7 @@ fn recovery_at_the_composed_crash_point_runs_twice_to_the_same_end() {
         for run in 0..2 {
             let recovered = repo
                 .arc(&repo.root)
-                .args(["integrate", "--recover", &attempt])
+                .args(["land", "--recover", &attempt])
                 .output()
                 .unwrap();
             assert!(
@@ -3001,7 +2976,7 @@ fn a_slot_a_pending_landing_holds_is_not_released_under_it() {
         &repo,
         &repo.root,
         &[
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -3042,7 +3017,7 @@ fn a_slot_a_pending_landing_holds_is_not_released_under_it() {
         assert!(!refused.status.success(), "{verb}: {}", stderr_of(&refused));
         assert!(
             stderr_of(&refused).contains(&attempt)
-                && stderr_of(&refused).contains("arc integrate --recover"),
+                && stderr_of(&refused).contains("arc land --recover"),
             "{verb}: {}",
             stderr_of(&refused)
         );
@@ -3050,7 +3025,7 @@ fn a_slot_a_pending_landing_holds_is_not_released_under_it() {
     }
 
     repo.arc(&repo.root)
-        .args(["integrate", "--recover", &attempt])
+        .args(["land", "--recover", &attempt])
         .assert()
         .success();
     assert!(lease(&repo)["lease"].is_null());
@@ -3068,7 +3043,7 @@ fn an_extent_of_a_replayed_member_is_the_range_it_landed_as() {
     let ((first, _, first_head), (second, _, _)) = independent(&repo);
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -3171,7 +3146,7 @@ fn recovery_frees_the_slot_its_attempt_holds_and_no_other() {
         );
         let bystanding = slot_leased_to(&repo, &bystander).expect("the bystander holds a slot");
         let land = [
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -3235,7 +3210,7 @@ fn recovery_frees_the_slot_its_attempt_holds_and_no_other() {
         for run in 0..2 {
             let recovered = repo
                 .arc(&repo.root)
-                .args(["integrate", "--recover", &attempt])
+                .args(["land", "--recover", &attempt])
                 .output()
                 .unwrap();
             assert!(
@@ -3345,7 +3320,7 @@ fn an_imported_completion_names_only_patchsets_the_receiver_holds() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &first, &second])
+        .args(["land", "--together", &first, &second])
         .assert()
         .success();
     let first_bundle = export_to(&repo, &first, "first.json");
@@ -3443,7 +3418,7 @@ fn a_held_partner_follows_rewrites_imported_with_the_completion() {
     let signed_lower = repo.head(&lower_tree);
     assert_ne!(signed_lower, old_lower);
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .assert()
         .success();
     let bundle = export_to(&repo, &upper, "upper-completed.json");
@@ -3517,7 +3492,7 @@ fn every_commit_a_replayed_member_landed_as_locates_to_it() {
     let original = git_out(&worktree, &["rev-list", "--reverse", "HEAD~2..HEAD"]);
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -3585,7 +3560,7 @@ fn unapproved_replayed(repo: &Repo) -> (String, String, String, String) {
     stdout(repo.arc(&worktree).args(["snapshot", "second"]));
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &first,
             &second,
@@ -3684,7 +3659,7 @@ fn a_stack_members_extent_is_its_patchset_range() {
     let ((lower, _, lower_head), (upper, worktree, upper_head)) = stack(&repo);
     let _ = worktree;
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &lower, &upper])
+        .args(["land", "--together", &lower, &upper])
         .assert()
         .success();
     let whole = audit_event(&repo, &upper, &["--extent", "whole"]);
@@ -3880,15 +3855,14 @@ fn cross_repo_lands_with_is_symmetric_blocks_both_repos_and_stamps_format_15() {
         );
         assert_eq!(status["next_action"], "land_together", "{status}");
 
-        let integrate = fx.arc(dir).args(["integrate", local]).output().unwrap();
+        let integrate = fx.arc(dir).args(["land", local]).output().unwrap();
         assert_eq!(
             integrate.status.code(),
             Some(19),
             "{}",
             stderr_of(&integrate)
         );
-        let expected_remedy =
-            format!("arc integrate --together {local} {partner_proj}::{partner_chg}");
+        let expected_remedy = format!("arc land --together {local} {partner_proj}::{partner_chg}");
         assert!(
             stderr_of(&integrate).contains(&expected_remedy),
             "expected remedy {expected_remedy:?} in:\n{}",
@@ -3897,7 +3871,7 @@ fn cross_repo_lands_with_is_symmetric_blocks_both_repos_and_stamps_format_15() {
 
         let solo_land = fx
             .arc(dir)
-            .args(["integrate", "--together", local])
+            .args(["land", "--together", local])
             .output()
             .unwrap();
         assert_eq!(
@@ -4038,7 +4012,7 @@ fn cross_repo_wedged_abandoned_partner_and_withdrawal() {
         .success();
 
     fx.arc(&fx.host)
-        .args(["integrate", &host_chg])
+        .args(["land", &host_chg])
         .assert()
         .success();
 }
@@ -4073,11 +4047,7 @@ fn cross_repo_unreachable_partner_fails_closed_and_allows_local_withdrawal() {
     );
     assert_eq!(report["next_action"], "withdraw_lands_with", "{report}");
 
-    let integrate = fx
-        .arc(&fx.host)
-        .args(["integrate", &host_chg])
-        .output()
-        .unwrap();
+    let integrate = fx.arc(&fx.host).args(["land", &host_chg]).output().unwrap();
     assert_eq!(
         integrate.status.code(),
         Some(19),
@@ -4109,7 +4079,7 @@ fn cross_repo_unreachable_partner_fails_closed_and_allows_local_withdrawal() {
         .success();
 
     fx.arc(&fx.host)
-        .args(["integrate", &host_chg])
+        .args(["land", &host_chg])
         .assert()
         .success();
 }
@@ -4141,7 +4111,7 @@ fn cross_repo_land_preflight_refuses_unready_side_with_zero_writes_and_dry_run_s
     let dry_fail = fx
         .arc(&fx.host)
         .args([
-            "integrate",
+            "land",
             "--together",
             &host_chg,
             &format!("ext::{ext_chg}"),
@@ -4159,12 +4129,7 @@ fn cross_repo_land_preflight_refuses_unready_side_with_zero_writes_and_dry_run_s
     // Non-dry-run must also refuse with ZERO mutations in either repository.
     let real_fail = fx
         .arc(&fx.host)
-        .args([
-            "integrate",
-            "--together",
-            &host_chg,
-            &format!("ext::{ext_chg}"),
-        ])
+        .args(["land", "--together", &host_chg, &format!("ext::{ext_chg}")])
         .output()
         .unwrap();
     assert_eq!(
@@ -4185,7 +4150,7 @@ fn cross_repo_land_preflight_refuses_unready_side_with_zero_writes_and_dry_run_s
         .success();
 
     let plan_host_first = json_stdout(fx.arc(&fx.host).args([
-        "integrate",
+        "land",
         "--together",
         &host_chg,
         &format!("ext::{ext_chg}"),
@@ -4199,7 +4164,7 @@ fn cross_repo_land_preflight_refuses_unready_side_with_zero_writes_and_dry_run_s
     assert_eq!(fx.base.head(&fx.ext), ext_before);
 
     let plan_ext_first = json_stdout(fx.arc(&fx.host).args([
-        "integrate",
+        "land",
         "--together",
         &format!("ext::{ext_chg}"),
         &host_chg,
@@ -4238,12 +4203,7 @@ fn cross_repo_land_integrates_both_repos_in_declared_order_and_checks_closure() 
 
     let incomplete = fx
         .arc(&fx.host)
-        .args([
-            "integrate",
-            "--together",
-            &host_chg,
-            &format!("ext::{ext_chg}"),
-        ])
+        .args(["land", "--together", &host_chg, &format!("ext::{ext_chg}")])
         .output()
         .unwrap();
     assert_eq!(
@@ -4273,7 +4233,7 @@ fn cross_repo_land_integrates_both_repos_in_declared_order_and_checks_closure() 
 
     // Land host first, then ext.
     let out = stdout(fx.arc(&fx.host).args([
-        "integrate",
+        "land",
         "--together",
         &host_chg,
         &format!("ext::{ext_chg}"),
@@ -4305,12 +4265,11 @@ fn cross_repo_land_integrates_both_repos_in_declared_order_and_checks_closure() 
         .assert()
         .success();
 
-    let out_rev = stdout(fx.arc(&fx.host).args([
-        "integrate",
-        "--together",
-        &format!("ext::{ext_2}"),
-        &host_2,
-    ]));
+    let out_rev =
+        stdout(
+            fx.arc(&fx.host)
+                .args(["land", "--together", &format!("ext::{ext_2}"), &host_2]),
+        );
     let pos_ext2 = out_rev.find("landed (1/2) ext:").expect(&out_rev);
     let pos_host2 = out_rev.find("landed (2/2) host:").expect(&out_rev);
     assert!(pos_ext2 < pos_host2, "{out_rev}");
@@ -4321,7 +4280,7 @@ fn cross_repo_land_integrates_both_repos_in_declared_order_and_checks_closure() 
 /// Claim: if repo 1 lands in Phase 2 and repo 2 fails at install time (e.g.
 /// concurrent target movement), `arc land` prints a partial-landing recovery
 /// report naming the landed repo/change/commit, the failing repo/change, and
-/// exact recovery commands (`arc rebase` / `arc integrate`), and following that
+/// exact recovery commands (`arc rebase` / `arc land`), and following that
 /// recovery completes repo 2 cleanly because repo 1 is already `integrated`.
 #[test]
 fn cross_repo_land_partial_failure_prints_recovery_report_and_recovers() {
@@ -4342,12 +4301,7 @@ fn cross_repo_land_partial_failure_prints_recovery_report_and_recovers() {
     let release = fx.base.home.join("release-multi-land");
     let child = fx.base.spawn_arc_piped_with_env(
         &fx.host,
-        &[
-            "integrate",
-            "--together",
-            &host_chg,
-            &format!("ext::{ext_chg}"),
-        ],
+        &["land", "--together", &host_chg, &format!("ext::{ext_chg}")],
         &[("ARC_MULTI_LAND_PAUSE", &release)],
     );
 
@@ -4379,7 +4333,7 @@ fn cross_repo_land_partial_failure_prints_recovery_report_and_recovers() {
     assert!(err.contains(&host_head), "{err}");
     assert!(err.contains(&ext_chg), "{err}");
     assert!(err.contains(&format!("arc rebase {ext_chg}")), "{err}");
-    assert!(err.contains(&format!("arc integrate {ext_chg}")), "{err}");
+    assert!(err.contains(&format!("arc land {ext_chg}")), "{err}");
 
     // Follow recovery in ext: rebase, verify, review/integrate (host is already
     // integrated so cross-repo lands-with is naturally satisfied).
@@ -4391,10 +4345,7 @@ fn cross_repo_land_partial_failure_prints_recovery_report_and_recovers() {
         .args(["verify", &ext_chg, "--all"])
         .assert()
         .success();
-    fx.arc(&fx.ext)
-        .args(["integrate", &ext_chg])
-        .assert()
-        .success();
+    fx.arc(&fx.ext).args(["land", &ext_chg]).assert().success();
     assert_eq!(
         fx.status(&fx.ext, &ext_chg)["closure"]["outcome"],
         "integrated"
@@ -4460,7 +4411,7 @@ Composed land refuses with exit 24 when stable.txt is touched.
             .args(["review", &change, "--verdict", "approved"]),
     );
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &change])
+        .args(["land", "--together", &change])
         .assert()
         .code(24);
 
@@ -4517,7 +4468,7 @@ Composed land refuses with exit 24 when stable.txt is touched.
     stdout(repo2.arc(&repo2.root).args(["snapshot", &change2]));
     repo2
         .arc(&repo2.root)
-        .args(["integrate", "--together", &change2])
+        .args(["land", "--together", &change2])
         .assert()
         .code(3);
 }
@@ -4554,7 +4505,7 @@ fn land_stage_timings_cover_execution_reuse_parallel_hooks_split_and_recovery() 
     let (a, _, a_head) = reviewed_change(&repo, "stack-a", None);
     let (b, _, _) = reviewed_change(&repo, "stack-b", Some(&a_head));
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &a, &b])
+        .args(["land", "--together", &a, &b])
         .assert()
         .success();
     let completions: Vec<Value> = repository_events(&repo)
@@ -4598,7 +4549,7 @@ fn land_stage_timings_cover_execution_reuse_parallel_hooks_split_and_recovery() 
         .success();
     repo_reuse
         .arc(&repo_reuse.root)
-        .args(["integrate", "--together", &r1, &r2])
+        .args(["land", "--together", &r1, &r2])
         .assert()
         .success();
     let reuse_completion = repository_events(&repo_reuse)
@@ -4640,7 +4591,7 @@ fn land_stage_timings_cover_execution_reuse_parallel_hooks_split_and_recovery() 
     repo_par
         .arc(&repo_par.root)
         .env("GATE_SLEEP", "0.35")
-        .args(["integrate", "--together", &p1])
+        .args(["land", "--together", &p1])
         .assert()
         .success();
     let par_completion = repository_events(&repo_par)
@@ -4684,7 +4635,7 @@ fn land_stage_timings_cover_execution_reuse_parallel_hooks_split_and_recovery() 
     repo_hook
         .arc(&repo_hook.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &h1,
             &h2,
@@ -4709,7 +4660,7 @@ fn land_stage_timings_cover_execution_reuse_parallel_hooks_split_and_recovery() 
     repo_hook
         .arc(&repo_hook.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &h1,
             &h2,
@@ -4741,7 +4692,7 @@ fn land_stage_timings_cover_execution_reuse_parallel_hooks_split_and_recovery() 
     let split = repo_split
         .arc(&repo_split.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &sa,
             &sd,
@@ -4785,7 +4736,7 @@ fn land_stage_timings_cover_execution_reuse_parallel_hooks_split_and_recovery() 
         let crashed = repo_crash
             .arc(&repo_crash.root)
             .env("ARC_TEST_LANDING_CRASH", phase)
-            .args(["integrate", "--together", &c1, &c2])
+            .args(["land", "--together", &c1, &c2])
             .output()
             .unwrap();
         assert_eq!(crashed.status.code(), Some(86), "{}", stderr_of(&crashed));
@@ -4796,7 +4747,7 @@ fn land_stage_timings_cover_execution_reuse_parallel_hooks_split_and_recovery() 
             .to_string();
         repo_crash
             .arc(&repo_crash.root)
-            .args(["integrate", "--recover", &attempt])
+            .args(["land", "--recover", &attempt])
             .assert()
             .success();
         let rec_completion = repository_events(&repo_crash)

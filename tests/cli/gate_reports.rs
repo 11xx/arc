@@ -1461,7 +1461,7 @@ fn landing_stack_members_charge_shared_execution_once() {
             .success();
     }
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &a, &b])
+        .args(["land", "--together", &a, &b])
         .assert()
         .success();
     rewrite_event(&repo, &b, "verification-recorded", |v| {
@@ -2547,7 +2547,7 @@ fn overrun_observations_group_deduplicate_reconstruct_landings_and_preserve_stri
         "strict budget refusal must hold: {check}"
     );
     repo.arc(&repo.root)
-        .args(["integrate", &alpha])
+        .args(["land", &alpha])
         .assert()
         .failure();
 
@@ -2563,7 +2563,7 @@ fn overrun_observations_group_deduplicate_reconstruct_landings_and_preserve_stri
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &land_a, &land_b])
+        .args(["land", "--together", &land_a, &land_b])
         .assert()
         .success();
 
@@ -2799,10 +2799,7 @@ fn gates_and_workspace_gates_project_performance_items_priority_recovery_and_reo
             .args(["review", "--verdict", "approved"])
             .assert()
             .success();
-        repo.arc(&repo.root)
-            .args(["integrate", &id])
-            .assert()
-            .success();
+        repo.arc(&repo.root).args(["land", &id]).assert().success();
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
 
@@ -2945,7 +2942,7 @@ fn landing_stage_distributions_use_exact_percentiles_deduplicate_stacks_and_surf
         .success();
 
     repo.arc(&repo.root)
-        .args(["integrate", "--together", &m1, &m2, &m3])
+        .args(["land", "--together", &m1, &m2, &m3])
         .assert()
         .success();
 
@@ -3008,10 +3005,7 @@ fn landing_stage_distributions_use_exact_percentiles_deduplicate_stacks_and_surf
             .args(["review", &id, "--verdict", "approved"])
             .assert()
             .success();
-        repo.arc(&repo.root)
-            .args(["integrate", &id])
-            .assert()
-            .success();
+        repo.arc(&repo.root).args(["land", &id]).assert().success();
         rewrite_event(&repo, &id, "change-integrated", |v| {
             let mut st = json!({
                 "lock_wait": {"start_offset_ms": 0, "elapsed_ms": lock_ms},
@@ -3289,7 +3283,7 @@ fn show_surfaces_stage_timings_and_gate_wall_cpu_with_honest_legacy_gaps() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &modern])
+        .args(["land", &modern])
         .assert()
         .success();
 
@@ -3330,7 +3324,7 @@ fn show_surfaces_stage_timings_and_gate_wall_cpu_with_honest_legacy_gaps() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &legacy])
+        .args(["land", &legacy])
         .assert()
         .success();
     rewrite_event(&repo, &legacy, "verification-recorded", |v| {
@@ -3439,10 +3433,7 @@ fn mixed_cold_and_warm_fixture_records_preparation_and_execution_separately() {
             .args(["review", &id, "--verdict", "approved"])
             .assert()
             .success();
-        repo.arc(&repo.root)
-            .args(["integrate", &id])
-            .assert()
-            .success();
+        repo.arc(&repo.root).args(["land", &id]).assert().success();
         rewrite_event(&repo, &id, "change-integrated", |v| {
             v["stage_timings"] = json!({
                 "lock_wait": {"start_offset_ms": 0, "elapsed_ms": 4},

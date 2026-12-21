@@ -251,7 +251,7 @@ fn workspace_backlog_and_show_project_recorded_event_identity() {
         .env("ARC_HARNESS", "claude")
         .env("ARC_SESSION", "debt-session")
         .env("ARC_MODEL", "debt-model#high")
-        .args(["integrate", change_id, "--debt", "review later"])
+        .args(["land", change_id, "--debt", "review later"])
         .assert()
         .success();
 
@@ -1548,10 +1548,7 @@ fn workspace_backlog_names_a_path_more_than_one_obligation_carries() {
             .success();
         // Integration merges into the target, which has to be the checkout.
         git(&repo.root, &["checkout", "master"]);
-        repo.arc(&repo.root)
-            .args(["integrate", slug])
-            .assert()
-            .success();
+        repo.arc(&repo.root).args(["land", slug]).assert().success();
     }
 
     let mut report = repo.arc(&repo.root);
@@ -1594,7 +1591,7 @@ fn workspace_backlog_preserves_an_unreadable_debt_range() {
         .success();
     git(&repo.root, &["checkout", "master"]);
     repo.arc(&repo.root)
-        .args(["integrate", "feat-unreadable"])
+        .args(["land", "feat-unreadable"])
         .assert()
         .success();
 
@@ -1695,7 +1692,7 @@ fn workspace_backlog_debt_rows_carry_the_kind_and_its_coordinates() {
         .success();
     git(&repo.root, &["checkout", "master"]);
     repo.arc(&repo.root)
-        .args(["integrate", "feat-owed", "--debt", "a second pass is owed"])
+        .args(["land", "feat-owed", "--debt", "a second pass is owed"])
         .assert()
         .success();
 
@@ -1976,7 +1973,7 @@ fn workspace_backlog_distinguishes_recorded_debt_from_legacy_default() {
         );
         stdout(repo.arc(&worktree).args(["snapshot", slug]));
         repo.arc(&repo.root)
-            .args(["integrate", slug, "--debt", "unreviewed on purpose"])
+            .args(["land", slug, "--debt", "unreviewed on purpose"])
             .assert()
             .success();
         change_id
@@ -2333,7 +2330,7 @@ fn workspace_backlog_ranks_by_a_declared_fact_and_keeps_them_separate() {
         .assert()
         .success();
     shared(&debt_project)
-        .args(["integrate", "feat-complete", "--debt", "review later"])
+        .args(["land", "feat-complete", "--debt", "review later"])
         .assert()
         .success();
 
@@ -3335,7 +3332,7 @@ fn workspace_report_debt_rows_carry_the_declaration() {
     let reason = "review is deferred until a second reader is available";
     repo.arc(&repo.root)
         .env("ARC_ACTOR", "debt-declarer")
-        .args(["integrate", "owed-report", "--debt", reason])
+        .args(["land", "owed-report", "--debt", reason])
         .assert()
         .success();
 
@@ -3981,7 +3978,7 @@ fn workspace_backlog_caps_debt_puts_active_work_first_and_supports_active_and_al
             .assert()
             .success();
         git(root, &["checkout", "master"]);
-        repo.arc(root).args(["integrate", slug]).assert().success();
+        repo.arc(root).args(["land", slug]).assert().success();
     };
 
     // 8 historical debt obligations on active-app, 5 on legacy-lib.

@@ -118,7 +118,7 @@ fn integrated(repo: &Repo, slug: &str) -> String {
         .assert()
         .success();
     anonymous(repo, &repo.root)
-        .args(["integrate", slug])
+        .args(["land", slug])
         .assert()
         .success();
     settle(repo, &change, "06:00:00");
@@ -977,7 +977,7 @@ fn land(repo: &Repo, slug: &str, change: &str) {
         .assert()
         .success();
     anonymous(repo, &repo.root)
-        .args(["integrate", slug])
+        .args(["land", slug])
         .assert()
         .success();
     settle(repo, change, "06:00:00");
@@ -2146,7 +2146,7 @@ fn stacked_replayed_landing_and_history_rewrite_resolve_consistently() {
         .to_string();
     anonymous(&repo, &repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             &lower,
             &upper,

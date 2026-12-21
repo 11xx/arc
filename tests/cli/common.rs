@@ -462,7 +462,7 @@ fn copy_tree(source: &Path, destination: &Path) {
 
 /// This process's seed directory, beside the fixtures in the system temporary
 /// directory. A seed is a Git repository, and one left inside the checkout's
-/// build directory is local content that keeps `arc integrate --cleanup` from
+/// build directory is local content that keeps `arc land --cleanup` from
 /// removing the checkout. Statics are never dropped, so each process removes
 /// the directories its exited predecessors left.
 fn seed_scratch() -> &'static Path {
@@ -701,10 +701,7 @@ pub(crate) fn complete_change(repo: &Repo, slug: &str) {
         .args(["review", slug, "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", slug])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", slug]).assert().success();
 }
 
 pub(crate) fn json_file_bytes(value: &serde_json::Value) -> Vec<u8> {

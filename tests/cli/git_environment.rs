@@ -378,7 +378,7 @@ fn integrate_refuses_a_previously_recorded_placeholder_patchset() {
     ] {
         repo.arc(&repo.root)
             .env_remove("ARC_TEST_FIXTURE_IDENTITY")
-            .args(["integrate", &change])
+            .args(["land", &change])
             .args(options)
             .assert()
             .failure()
@@ -428,7 +428,7 @@ fn readiness_names_a_recorded_reserved_identity_as_integration_refuses_it() {
             String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap(),
         )
     };
-    let (code, refused) = guarded(&["integrate", &change, "--dry-run"]);
+    let (code, refused) = guarded(&["land", &change, "--dry-run"]);
     assert_eq!(code, Some(1), "{refused}");
     let refusal = refused
         .lines()

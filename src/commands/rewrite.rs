@@ -314,7 +314,7 @@ pub(crate) fn check_integrate_shared_safety(
         land_ids.extend(same_branch_changes.iter().cloned());
         bail!(
             "refusing to auto-stamp contribution trailers on {}: branch {branch} is shared with \
-             open change(s) {}; land stacked changes together with `arc integrate --together {}`, or pass \
+             open change(s) {}; land stacked changes together with `arc land --together {}`, or pass \
              `--no-trailers` (or set `[trailers] auto = false`) to integrate without rewriting \
              commits",
             short(&candidates[0]),
@@ -393,7 +393,7 @@ pub(crate) fn check_integrate_shared_safety(
                 land_ids.extend(open_changes.iter().cloned());
                 bail!(
                     "refusing to auto-stamp contribution trailers on {}: commits are shared with \
-                     {} (open changes: {}); land stacked changes together with `arc integrate --together {}`, or \
+                     {} (open changes: {}); land stacked changes together with `arc land --together {}`, or \
                      pass `--no-trailers` (or set `[trailers] auto = false`) to integrate without \
                      rewriting commits",
                     short(commit),
@@ -435,7 +435,7 @@ pub(crate) fn check_integrate_shared_safety(
         land_ids.extend(stacked_open.iter().cloned());
         bail!(
             "refusing to auto-stamp contribution trailers on {}: open change(s) {} sit on top of \
-             these commits; land stacked changes together with `arc integrate --together {}`, or pass \
+             these commits; land stacked changes together with `arc land --together {}`, or pass \
              `--no-trailers` (or set `[trailers] auto = false`) to integrate without rewriting \
              commits",
             short(&candidates[0]),
@@ -535,7 +535,7 @@ pub(crate) fn prepare_auto_stamp_for_integrate(
         branch.clone(),
         from,
         approved_head.to_string(),
-        "arc integrate",
+        "arc land",
         false,
     );
     let mut applied_lines = BTreeSet::new();

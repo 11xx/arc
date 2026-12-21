@@ -33,7 +33,7 @@ fn open_changes(count: usize) -> Repo {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "owed"])
+        .args(["land", "owed"])
         .assert()
         .success();
     repo

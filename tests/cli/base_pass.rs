@@ -37,10 +37,7 @@ fn warm(repo: &Repo) {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
 }
 
 fn state(repo: &Repo, wt: &Path) -> Value {
@@ -108,10 +105,7 @@ fn warmed_documentation_integrates_without_execution() {
             .all(|gate| gate["history"]["base_passes"] == 1),
         "{report}"
     );
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     let s = json_stdout(repo.arc(&wt).args(["show", &id, "--json"]));
     assert_eq!(s["closure"]["outcome"], "integrated");
 }
@@ -184,10 +178,7 @@ fn publication_runs_every_participating_gate() {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     let baseline_count = baseline_files(&repo).len();
     repo.arc(&repo.root)
         .args([
@@ -538,10 +529,7 @@ fn reused_integration_records_no_fictitious_execution() {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     let files = baseline_files(&repo);
     assert_eq!(files.len(), 2);
     let baseline: Value =
@@ -651,8 +639,8 @@ fn racing_integrations_record_exact_successful_baselines() {
             .success();
         ids.push(id);
     }
-    let a = repo.spawn_arc_piped(&repo.root, &["integrate", &ids[0]]);
-    let b = repo.spawn_arc_piped(&repo.root, &["integrate", &ids[1]]);
+    let a = repo.spawn_arc_piped(&repo.root, &["land", &ids[0]]);
+    let b = repo.spawn_arc_piped(&repo.root, &["land", &ids[1]]);
     let outcomes = [a.wait_with_output().unwrap(), b.wait_with_output().unwrap()];
     let successes = outcomes
         .iter()
@@ -720,7 +708,7 @@ fn both_landing_forms_record_only_the_final_tree() {
         }
         repo.arc(&repo.root)
             .args([
-                "integrate",
+                "land",
                 "--together",
                 &lower,
                 &upper,
@@ -759,7 +747,7 @@ fn landing_crash_and_recovery_do_not_publish_prepared_baselines() {
             .arc(&repo.root)
             .env("ARC_TEST_LANDING_CRASH", point)
             .args([
-                "integrate",
+                "land",
                 "--together",
                 &lower,
                 &upper,
@@ -780,7 +768,7 @@ fn landing_crash_and_recovery_do_not_publish_prepared_baselines() {
             .find_map(|line| line.strip_prefix("landing: "))
             .unwrap();
         repo.arc(&repo.root)
-            .args(["integrate", "--recover", attempt])
+            .args(["land", "--recover", attempt])
             .assert()
             .success();
         if point == "authorized" {
@@ -818,10 +806,7 @@ fn named_verification_reuses_and_records_profiled_executions() {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     let file = baseline_files(&repo).pop().unwrap();
     let baseline: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
     assert_eq!(
@@ -1144,10 +1129,7 @@ fn missing_execution_objects_cause_full_execution() {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     let file = baseline_files(&repo).pop().unwrap();
     let record: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
     let revision = record["baseline"]["gates"]["unit"]["execution"]["revision"]
@@ -1265,7 +1247,7 @@ fn provisional_integration_consumes_evidence_without_a_baseline() {
     let before = worker.head(&worker.root);
     worker
         .arc(&wt)
-        .args(["integrate", &id, "--provisional"])
+        .args(["land", &id, "--provisional"])
         .assert()
         .success();
     assert_eq!(worker.head(&worker.root), before);
@@ -1529,10 +1511,7 @@ fn publication_does_not_reduce_unrelated_changes() {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     begin(&repo, "unrelated", "unrelated.md");
     let output = repo
         .arc(&repo.root)
@@ -1579,10 +1558,7 @@ fn retention_bounds_refs_and_preserves_existing_receipts() {
             .args(["review", "--verdict", "approved"])
             .assert()
             .success();
-        repo.arc(&repo.root)
-            .args(["integrate", &id])
-            .assert()
-            .success();
+        repo.arc(&repo.root).args(["land", &id]).assert().success();
     }
     let refs = git_out(
         &repo.root,
@@ -1647,10 +1623,7 @@ fn publication_audits_without_the_integrating_cache_snapshot() {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     fs::remove_file(baseline_files(&repo).pop().unwrap()).unwrap();
     repo.arc(&repo.root)
         .args(["publication", "--target", "master", "--skip-green"])
@@ -1677,7 +1650,7 @@ fn raised_baseline(changed_command: bool) -> (Repo, String, String) {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &warm])
+        .args(["land", &warm])
         .assert()
         .success();
     let before = repo.head(&repo.root);
@@ -1718,10 +1691,7 @@ fn raised_baseline(changed_command: bool) -> (Repo, String, String) {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     let after = repo.head(&repo.root);
     (repo, before, after)
 }
@@ -1823,10 +1793,7 @@ fn integrate_base_change(repo: &Repo, id: &str, wt: &Path) {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", id]).assert().success();
 }
 
 /// Claim: consecutive unaffected integrations reuse real executions across empty

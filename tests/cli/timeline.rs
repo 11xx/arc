@@ -119,7 +119,7 @@ fn integrate_dry_run_reports_without_mutating() {
 
     let assert = repo
         .arc(&repo.root)
-        .args(["integrate", "feat-x", "--dry-run"])
+        .args(["land", "feat-x", "--dry-run"])
         .assert()
         .code(0);
     let out = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
@@ -139,7 +139,7 @@ fn integrate_dry_run_reports_without_mutating() {
 
     // The real integration still succeeds and does append the closure event.
     repo.arc(&repo.root)
-        .args(["integrate", "feat-x"])
+        .args(["land", "feat-x"])
         .assert()
         .success();
     assert!(event_count(&repo, &change_id) > events_before);

@@ -29,9 +29,7 @@ fn ledger_events(repo: &Repo) -> usize {
 
 fn integrate(repo: &Repo, slug: &str, dry_run: bool, extra: &[&str]) -> std::process::Output {
     let mut command = repo.arc(&repo.root);
-    command
-        .args(["integrate", slug, "--debt", REASON])
-        .args(extra);
+    command.args(["land", slug, "--debt", REASON]).args(extra);
     if dry_run {
         command.arg("--dry-run");
     }
@@ -72,7 +70,7 @@ fn a_dry_run_derives_the_kind_the_real_run_would_record() {
     let repo = repo_forbidding_self_approval();
     snapshotted(&repo, "derived");
     let plan = json_stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "derived",
         "--debt",
         REASON,
@@ -106,7 +104,7 @@ fn a_dry_run_shows_the_named_read_and_qualifiers() {
     assert!(out.contains("same-family, below-floor"), "{out}");
 
     let mut json_args = vec![
-        "integrate",
+        "land",
         "ineligible",
         "--debt",
         REASON,
@@ -135,11 +133,10 @@ fn a_dry_run_shows_the_named_read_and_qualifiers() {
 fn a_plan_without_a_debt_carries_none() {
     let repo = repo_forbidding_self_approval();
     read_by_approved(&repo, "plain");
-    let plan =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["integrate", "plain", "--dry-run", "--json"]),
-        );
+    let plan = json_stdout(
+        repo.arc(&repo.root)
+            .args(["land", "plain", "--dry-run", "--json"]),
+    );
     assert!(plan.get("debt").is_none(), "{plan}");
 }
 
@@ -224,7 +221,7 @@ fn a_dry_run_agrees_with_the_real_run_on_head_policy_and_basis() {
     snapshotted(&repo, "agreed");
     let plan_path = repo.home.join("plan.json");
     let plan = stdout(repo.arc(&repo.root).args([
-        "integrate",
+        "land",
         "agreed",
         "--debt",
         REASON,
@@ -276,7 +273,7 @@ fn a_dry_run_without_a_debt_still_refuses_a_missing_review() {
     snapshotted(&repo, "unreviewed");
     let refused = repo
         .arc(&repo.root)
-        .args(["integrate", "unreviewed", "--dry-run"])
+        .args(["land", "unreviewed", "--dry-run"])
         .output()
         .unwrap();
     assert!(!refused.status.success());
@@ -308,14 +305,7 @@ fn a_dry_run_never_projects_debt_past_a_changes_requested_veto() {
     );
     let json = repo
         .arc(&repo.root)
-        .args([
-            "integrate",
-            "vetoed",
-            "--debt",
-            REASON,
-            "--dry-run",
-            "--json",
-        ])
+        .args(["land", "vetoed", "--debt", REASON, "--dry-run", "--json"])
         .output()
         .unwrap();
     assert!(!json.status.success());
@@ -355,16 +345,13 @@ fn contested_request_blocks_planned_and_declared_debt_until_superseded() {
     assert!(status.get("approval_waived_by_debt").is_none());
     assert_eq!(status["integrate_ready"], false);
     repo.arc(&repo.root).args(["check", &id]).assert().code(3);
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .code(3);
+    repo.arc(&repo.root).args(["land", &id]).assert().code(3);
     assert_eq!(repo.head(&repo.root), target);
 
     let resolution = read_by(&repo, &id, "resolve", "fixture-resolver");
     let plan = json_stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &id, "--dry-run", "--json"]),
+            .args(["land", &id, "--dry-run", "--json"]),
     );
     assert_eq!(plan["authorization"]["verdict_event_id"], resolution);
     assert!(plan["authorization"]["audit_debt_event_id"].is_null());
@@ -418,14 +405,11 @@ fn executed_after_another_declaration(slug: &str, declarer: Option<&str>, reason
     let repo = repo_forbidding_self_approval();
     snapshotted(&repo, slug);
     let plan_path = repo.home.join("plan.json");
-    let plan = stdout(repo.arc(&repo.root).args([
-        "integrate",
-        slug,
-        "--debt",
-        REASON,
-        "--dry-run",
-        "--json",
-    ]));
+    let plan =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["land", slug, "--debt", REASON, "--dry-run", "--json"]),
+        );
     fs::write(&plan_path, plan).unwrap();
     let mut declaration = repo.arc(&repo.root);
     if let Some(declarer) = declarer {

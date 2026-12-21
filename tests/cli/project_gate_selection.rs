@@ -64,7 +64,7 @@ fn project_paths_cover_source_and_warmed_documentation_skips_execution() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "warm-project-gates"])
+        .args(["land", "warm-project-gates"])
         .assert()
         .success();
     let docs = begin(&repo, "warm-docs", "notes.md");

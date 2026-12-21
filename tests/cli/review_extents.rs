@@ -36,7 +36,7 @@ fn owed_with(repo: &Repo, slug: &str, extent: &[&str]) {
             .args(["debt", slug, "--reason", "nobody read it"])
             .args(extent),
     );
-    stdout(repo.arc(&repo.root).args(["integrate", slug]));
+    stdout(repo.arc(&repo.root).args(["land", slug]));
 }
 
 /// An approving audit of `slug` by an independent auditor, reading `extent`.
@@ -223,7 +223,7 @@ fn an_unestablished_extent_discharges_only_an_unestablished_obligation() {
     extent_change(&repo, "legacy");
     stdout(
         repo.arc(&repo.root)
-            .args(["integrate", "legacy", "--debt", "nobody read it"]),
+            .args(["land", "legacy", "--debt", "nobody read it"]),
     );
     let debt = debt_of(&repo, "legacy");
     assert!(debt.get("extent").is_none(), "{debt}");

@@ -431,7 +431,7 @@ fn a_receipt_reopening_a_finding_keeps_integration_blocked() {
         .success();
     let refused = repo
         .arc(&repo.root)
-        .args(["integrate", "reopen"])
+        .args(["land", "reopen"])
         .output()
         .unwrap();
     assert!(!refused.status.success(), "integration was not blocked");
@@ -460,7 +460,7 @@ fn owed(repo: &Repo, slug: &str, trailer: Option<&str>) {
     }
     stdout(snapshot.args(["snapshot", slug]));
     repo.arc(&repo.root)
-        .args(["integrate", slug, "--debt", "nobody read it"])
+        .args(["land", slug, "--debt", "nobody read it"])
         .assert()
         .success();
 }

@@ -179,7 +179,7 @@ fn a_clean_merge_breaking_a_gate_is_refused_before_it_can_ship() {
 
     let before = repo.head(&repo.root);
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", "paired"])
+        .args(["land", "--shape", "no-ff", "paired"])
         .assert()
         .code(5);
     assert_eq!(repo.head(&repo.root), before, "the merge must not have run");
@@ -208,7 +208,7 @@ fn evidence_at_the_merged_tree_authorizes_the_merge_that_carries_it() {
     assert_eq!(ready["gates"][0]["evaluated_tree"], merged_tree, "{ready}");
 
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", "paired"])
+        .args(["land", "--shape", "no-ff", "paired"])
         .assert()
         .success();
     // What shipped is the content that was evaluated, not merely a merge of
@@ -388,7 +388,7 @@ fn a_head_already_on_the_target_tip_integrates_on_its_own_evidence() {
     // evidence recorded there is evidence about what ships.
     let recorded = verification_events(&repo);
     repo.arc(&repo.root)
-        .args(["integrate", "paired"])
+        .args(["land", "paired"])
         .assert()
         .success();
     assert_eq!(

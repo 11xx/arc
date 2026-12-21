@@ -1051,7 +1051,7 @@ fn integration_warns_for_foreign_claim_but_still_succeeds_when_green() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "claimed-green"])
+        .args(["land", "claimed-green"])
         .assert()
         .success()
         .stderr(predicates::str::contains(
@@ -1072,7 +1072,7 @@ fn transition_lock_serializes_hold_against_integrate() {
     let mut integrate = spawn_arc_with_session(
         &repo,
         &repo.root,
-        &["integrate", "hold-integrate-race"],
+        &["land", "hold-integrate-race"],
         "lead-integrate",
     );
     let mut hold = spawn_arc_with_session(
@@ -1132,7 +1132,7 @@ fn concurrent_integrations_serialize_on_the_target_branch_lock() {
     let mut first = spawn_arc_paused_on_target_lock(
         &repo,
         &repo.root,
-        &["integrate", "--shape", "no-ff", "target-race-a"],
+        &["land", "--shape", "no-ff", "target-race-a"],
         "master",
     );
     release_lock_wait(&mut first);
@@ -1141,7 +1141,7 @@ fn concurrent_integrations_serialize_on_the_target_branch_lock() {
     let mut second = spawn_arc_paused_on_lock(
         &repo,
         &repo.root,
-        &["integrate", "--shape", "no-ff", "target-race-b"],
+        &["land", "--shape", "no-ff", "target-race-b"],
         "replica-state",
         &[],
     );
@@ -1685,7 +1685,7 @@ fn sentinel_missing_claim_coordinates_never_match_recorded_empty_values() {
         for field in &missing {
             cmd.env_remove(format!("ARC_{}", field.to_ascii_uppercase()));
         }
-        cmd.args(["integrate", "empty-claim"])
+        cmd.args(["land", "empty-claim"])
             .assert()
             .success()
             .stderr(predicates::str::contains(
@@ -1704,7 +1704,7 @@ fn sentinel_complete_claim_coordinates_match_the_recorded_owner() {
     );
     stdout(repo.arc(&worktree).args(["claim", "complete-claim"]));
     repo.arc(&repo.root)
-        .args(["integrate", "complete-claim"])
+        .args(["land", "complete-claim"])
         .assert()
         .success()
         .stderr(predicates::str::contains("warning: active foreign claim").not());

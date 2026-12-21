@@ -1897,7 +1897,7 @@ fn imported_integrated_findings_replay_after_local_dispositions() {
     stdout(
         source
             .arc(&source.root)
-            .args(["integrate", change, "--no-cleanup"]),
+            .args(["land", change, "--no-cleanup"]),
     );
     stdout(source.arc(&source.root).args([
         "replica",
@@ -2048,7 +2048,7 @@ fn imported_findings_replay_after_receiver_integration_and_trust_revocation() {
     stdout(
         receiver
             .arc(&receiver.root)
-            .args(["integrate", change, "--no-cleanup"]),
+            .args(["land", change, "--no-cleanup"]),
     );
     enroll(
         &receiver,
@@ -2310,7 +2310,7 @@ Touching excluded paths blocks with exit 24 until reverted or authorized.
     );
     source
         .arc(&source.root)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .code(24);
 
@@ -2398,7 +2398,7 @@ Touching excluded paths blocks with exit 24 until reverted or authorized.
         .code(24);
     receiver
         .arc(&receiver.root)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .code(24);
 
@@ -2561,7 +2561,7 @@ fn final_round_max_lines_bounds_repair_and_requires_waiver_to_raise() {
     );
     assert_eq!(check_within["final_round_max_lines"], 4, "{check_within}");
     git(&source.root, &["checkout", "master"]);
-    stdout(source.arc(&source.root).args(["integrate", &within_id]));
+    stdout(source.arc(&source.root).args(["land", &within_id]));
 
     // Reset master back to base_rev for clean independent branches below.
     git(&source.root, &["reset", "--hard", &base_rev]);
@@ -2602,7 +2602,7 @@ fn final_round_max_lines_bounds_repair_and_requires_waiver_to_raise() {
     git(&source.root, &["checkout", "master"]);
     source
         .arc(&source.root)
-        .args(["integrate", &over_id])
+        .args(["land", &over_id])
         .assert()
         .code(3);
 

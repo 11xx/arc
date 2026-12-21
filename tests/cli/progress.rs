@@ -145,7 +145,7 @@ fn a_linked_items_stage_follows_its_change_without_a_progress_write() {
     assert_eq!(row["stage"], "reviewed");
     assert_eq!(row["verdict"], "approved");
 
-    stdout(repo.arc(&repo.root).args(["integrate", "reader"]));
+    stdout(repo.arc(&repo.root).args(["land", "reader"]));
     let row = stage(&repo, &file, "i1");
     assert_eq!(row["stage"], "integrated");
     assert!(row["integrated_at"].is_string(), "{row}");
@@ -1578,7 +1578,7 @@ fn a_link_into_another_project_follows_that_ledger() {
         repo.arc(&other)
             .args(["review", "remote-slice", "--verdict", "approved"]),
     );
-    stdout(repo.arc(&other).args(["integrate", "remote-slice"]));
+    stdout(repo.arc(&other).args(["land", "remote-slice"]));
     let row = stage(&repo, &file, "i1");
     assert_eq!(row["stage"], "integrated", "{row}");
     assert_eq!(row["revision"], repo.head(&other).as_str());
@@ -3874,7 +3874,7 @@ fn progress_link_repeatable_item_is_atomic_and_rejects_commas() {
     }
     assert_eq!(series(&mid, &s2)["items"][0]["stage"], "reviewed");
 
-    stdout(repo.arc(&repo.root).args(["integrate", &change_id]));
+    stdout(repo.arc(&repo.root).args(["land", &change_id]));
     let landed = report(&repo, &repo.root, &[]);
     for idx in 0..3 {
         assert_eq!(series(&landed, &s1)["items"][idx]["stage"], "integrated");
@@ -3995,7 +3995,7 @@ fn progress_proof_mode_and_proved_projection() {
         repo.arc(&repo.root)
             .args(["review", &change_id, "--verdict", "approved"]),
     );
-    stdout(repo.arc(&repo.root).args(["integrate", &change_id]));
+    stdout(repo.arc(&repo.root).args(["land", &change_id]));
 
     let after_json = report(&repo, &repo.root, &[&req]);
     let item = &series(&after_json, &req)["items"][0];
@@ -4263,7 +4263,7 @@ fn progress_invalidates_integrated_probe_proof_when_live_policy_tightens_timeout
         repo.arc(&repo.root)
             .args(["review", &change_id, "--verdict", "approved"]),
     );
-    stdout(repo.arc(&repo.root).args(["integrate", &change_id]));
+    stdout(repo.arc(&repo.root).args(["land", &change_id]));
 
     let before_policy = report(&repo, &repo.root, &[&req]);
     let before_item = &series(&before_policy, &req)["items"][0];
@@ -5200,7 +5200,7 @@ fn settlement_separates_shipped_source_from_landing_and_later_receipts() {
         arc(&["verify", &id, "--all"]);
     }
     arc(&[
-        "integrate",
+        "land",
         "--together",
         &first,
         &id,
@@ -6087,14 +6087,10 @@ fn settlement_discharge_keeps_the_independent_deferred_finding() {
         "--to",
         "backlog:i1",
     ]));
-    stdout(repo.arc(&wt).args([
-        "integrate",
-        &change,
-        "--debt",
-        "fixture",
-        "--importance",
-        "low",
-    ]));
+    stdout(
+        repo.arc(&wt)
+            .args(["land", &change, "--debt", "fixture", "--importance", "low"]),
+    );
     let dispatch = |subject: &str| {
         stdout(repo.arc(cwd).args([
             "run",

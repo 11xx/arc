@@ -88,7 +88,7 @@ fn launches(command: &str, ambient: usize) -> u64 {
     run(&["verify", "probe", "--all"]);
     run(&["review", "probe", "--verdict", "approved"]);
     git(&repo.root, &["checkout", "master"]);
-    run(&["integrate", "probe"])
+    run(&["land", "probe"])
 }
 
 macro_rules! budget {
@@ -170,7 +170,7 @@ fn launches_with_history(command: &str, historical: usize) -> u64 {
             .success();
         git(&repo.root, &["checkout", "master"]);
         repo.arc(&repo.root)
-            .args(["integrate", &slug])
+            .args(["land", &slug])
             .assert()
             .success();
     }
@@ -196,7 +196,7 @@ fn launches_with_history(command: &str, historical: usize) -> u64 {
         return run(&["catchup", "--json"]);
     }
     git(&repo.root, &["checkout", "master"]);
-    run(&["integrate", "probe"])
+    run(&["land", "probe"])
 }
 
 /// Claim: closed changes integrated at distinct historical commits add no
@@ -211,7 +211,7 @@ fn distinct_historical_revisions_do_not_add_git_launches() {
         ("status", 0),
         ("review", 0),
         ("verify", 0),
-        ("integrate", 0),
+        ("land", 0),
         // `catchup` runs one batched `for-each-ref` divergence check once any
         // non-open branch exists; compare 1 vs 6 historical changes to verify
         // launches stay O(1) across distinct historical revisions.

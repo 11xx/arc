@@ -1299,7 +1299,7 @@ fn milestone_counts_multiple_items_on_one_change_and_proved_items() {
         repo.arc(&repo.root)
             .args(["review", &change_id, "--verdict", "approved"]),
     );
-    stdout(repo.arc(&repo.root).args(["integrate", &change_id]));
+    stdout(repo.arc(&repo.root).args(["land", &change_id]));
 
     let done_doc = json_stdout(repo.arc(&repo.root).args(["milestone", &ms, "--json"]));
     assert_eq!(done_doc["schema"], "arc-milestone/1");

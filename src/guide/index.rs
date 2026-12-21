@@ -26,7 +26,7 @@ const SECTIONS: &[Section] = &[
     Section { name: "change-bundles", family: "change", title: "History export, objects and custody", start: "  Change history checksums hash compact JSON with recursively sorted object" },
     Section { name: "change-gates", family: "change", title: "Gate execution and atomic review input", start: "  A gate runs where its change lives, under `arc guide gate-confinement`." },
     Section { name: "probes", family: "probes", title: "Acceptance probes and brief bases", start: "  Each acceptance probe declared on the patchset's brief blocks readiness" },
-    Section { name: "change-integration", family: "change", title: "Replay, integration shapes and shipped evidence", start: "  `snapshot` and `integrate` refuse a patchset containing a commit whose raw" },
+    Section { name: "change-integration", family: "change", title: "Replay, integration shapes and shipped evidence", start: "  `snapshot` and `land` refuse a patchset containing a commit whose raw" },
     Section { name: "change-landing", family: "change", title: "Landings and must-land-together relations", start: "  Some changes must reach their target together or not at all. `arc metadata" },
     Section { name: "cleanup", family: "cleanup", title: "Integration cleanup and retained checkouts", start: "  `integration.cleanup` governs branch and worktree cleanup after integration" },
     Section { name: "change-finalization", family: "change", title: "Retention, checkouts and release copy", start: "  Integration prints the integrated revision and closure event before" },

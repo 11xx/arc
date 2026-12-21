@@ -61,7 +61,7 @@ fn a_queue_lands_every_change_in_dependency_order_under_one_summary() {
     // the order they were opened in.
     let assertion = repo
         .arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", &third, &first, &second])
+        .args(["land", "--shape", "no-ff", &third, &first, &second])
         .assert()
         .success();
     let out = String::from_utf8_lossy(&assertion.get_output().stdout).into_owned();
@@ -108,14 +108,7 @@ fn a_conflicting_replay_stops_the_queue_and_leaves_the_rest_unattempted() {
 
     let assertion = repo
         .arc(&repo.root)
-        .args([
-            "integrate",
-            "--shape",
-            "no-ff",
-            &first,
-            &blocked,
-            &untouched,
-        ])
+        .args(["land", "--shape", "no-ff", &first, &blocked, &untouched])
         .assert()
         .code(11);
     let out = String::from_utf8_lossy(&assertion.get_output().stdout).into_owned();
@@ -160,14 +153,7 @@ fn a_change_without_a_verdict_stops_the_queue_by_its_own_blocker() {
 
     let assertion = repo
         .arc(&repo.root)
-        .args([
-            "integrate",
-            "--shape",
-            "no-ff",
-            &first,
-            &unreviewed,
-            &behind,
-        ])
+        .args(["land", "--shape", "no-ff", &first, &unreviewed, &behind])
         .assert()
         .code(3);
     let out = String::from_utf8_lossy(&assertion.get_output().stdout).into_owned();
@@ -194,14 +180,7 @@ fn a_dry_run_reports_the_plan_and_merges_nothing() {
 
     let assertion = repo
         .arc(&repo.root)
-        .args([
-            "integrate",
-            "--shape",
-            "no-ff",
-            &first,
-            &second,
-            "--dry-run",
-        ])
+        .args(["land", "--shape", "no-ff", &first, &second, "--dry-run"])
         .assert()
         .success();
     let out = String::from_utf8_lossy(&assertion.get_output().stdout).into_owned();
@@ -249,7 +228,7 @@ fn a_gate_already_green_at_the_merged_tree_is_not_rerun_by_the_queue() {
     let unevaluated = gate_runs(&repo, &second);
 
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", &first, &second])
+        .args(["land", "--shape", "no-ff", &first, &second])
         .assert()
         .success();
 
@@ -320,17 +299,17 @@ fn a_queue_refuses_the_flags_that_name_one_merge() {
     let (second, _) = approved(&repo, "flags-second", "second.txt", "second\n");
 
     repo.arc(&repo.root)
-        .args(["integrate", &first, &second, "--into", "master"])
+        .args(["land", &first, &second, "--into", "master"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("--into is only valid"));
     repo.arc(&repo.root)
-        .args(["integrate", &first, &second, "--message", "custom"])
+        .args(["land", &first, &second, "--message", "custom"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("--message is only valid"));
     repo.arc(&repo.root)
-        .args(["integrate", &first, &first])
+        .args(["land", &first, &first])
         .assert()
         .failure()
         .stderr(predicates::str::contains("named more than once"));
@@ -356,8 +335,8 @@ fn a_queue_refuses_a_debt_reason_and_records_none() {
     let counts = [events(&repo, &first).len(), events(&repo, &second).len()];
 
     for selector in [
-        vec!["integrate", &first, &second],
-        vec!["integrate", "--tag", "#debt-series"],
+        vec!["land", &first, &second],
+        vec!["land", "--tag", "#debt-series"],
     ] {
         let mut command = repo.arc(&repo.root);
         command.args(selector);
@@ -392,7 +371,7 @@ fn a_queue_refuses_a_debt_reason_and_records_none() {
     // One change still takes the reason, declared before the merge.
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             &first,
             "--debt",
             "no independent reviewer reachable",
@@ -434,7 +413,7 @@ fn queue_actor_refusal_precedes_gate_preparation() {
         let assertion = repo
             .arc(&repo.root)
             .env_remove("ARC_ACTOR")
-            .args(["integrate", "--shape", "no-ff", &first, &second])
+            .args(["land", "--shape", "no-ff", &first, &second])
             .assert()
             .failure();
         let out = String::from_utf8_lossy(&assertion.get_output().stdout);
@@ -496,10 +475,10 @@ fn queue_approval_uses_projected_policy() {
     );
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["integrate", &first, &second, "--dry-run"]),
+            .args(["land", &first, &second, "--dry-run"]),
     );
     assert!(out.contains(&format!("would land: {second}")), "{out}");
-    stdout(repo.arc(&repo.root).args(["integrate", &first, &second]));
+    stdout(repo.arc(&repo.root).args(["land", &first, &second]));
 }
 
 #[test]
@@ -518,14 +497,7 @@ fn queue_unresolved_projection_retains_review_veto() {
     repo.commit(&repo.root, "target.txt", "target\n", "test: diverge");
     let assertion = repo
         .arc(&repo.root)
-        .args([
-            "integrate",
-            &first,
-            &second,
-            "--shape",
-            "no-ff",
-            "--dry-run",
-        ])
+        .args(["land", &first, &second, "--shape", "no-ff", "--dry-run"])
         .assert()
         .code(3);
     let out = String::from_utf8_lossy(&assertion.get_output().stdout);
@@ -611,7 +583,7 @@ fn queue_refreshes_actor_policy_after_an_earlier_member_lands() {
     let assertion = repo
         .arc(&repo.root)
         .env_remove("ARC_ACTOR")
-        .args(["integrate", "--shape", "no-ff", &first, &second])
+        .args(["land", "--shape", "no-ff", &first, &second])
         .assert()
         .failure();
     let out = String::from_utf8_lossy(&assertion.get_output().stdout);
@@ -677,14 +649,7 @@ fn queue_unresolved_projection_external_veto_requests_external_decision() {
     repo.commit(&repo.root, "target.txt", "target\n", "test: diverge");
     let assertion = repo
         .arc(&repo.root)
-        .args([
-            "integrate",
-            &first,
-            &second,
-            "--shape",
-            "no-ff",
-            "--dry-run",
-        ])
+        .args(["land", &first, &second, "--shape", "no-ff", "--dry-run"])
         .assert()
         .code(3);
     let out = String::from_utf8_lossy(&assertion.get_output().stdout);
@@ -711,7 +676,7 @@ fn queue_records_stage_timings_separating_reuse_from_merged_tree_execution() {
     let (second, _) = approved(&repo, "timing-second", "second.txt", "second\n");
 
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", &first, &second])
+        .args(["land", "--shape", "no-ff", &first, &second])
         .assert()
         .success();
 

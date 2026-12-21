@@ -478,7 +478,7 @@ pub fn markdown(
     if let Some(attempt) = &report.pending_landing {
         let _ = writeln!(
             w,
-            "- **Pending landing** `{attempt}`: finish it with `arc integrate --recover {attempt}`"
+            "- **Pending landing** `{attempt}`: finish it with `arc land --recover {attempt}`"
         );
     }
     if let Some(lands_with) = &report.lands_with {
@@ -2004,7 +2004,7 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                 let attempt = report.pending_landing.as_deref().unwrap_or("?");
                 let _ = writeln!(
                     out,
-                    "  - landing {attempt} holds this change; finish it with `arc integrate --recover \
+                    "  - landing {attempt} holds this change; finish it with `arc land --recover \
                      {attempt}`"
                 );
             }
@@ -2347,12 +2347,12 @@ pub fn next_step(report: &StatusReport) -> String {
         ("restore_target", target) => format!(
             "restore target branch {target}; the change is judged by the declarations on it"
         ),
-        ("recover_landing", attempt) => format!("arc integrate --recover {attempt}"),
+        ("recover_landing", attempt) => format!("arc land --recover {attempt}"),
         ("land_together", _) | ("withdraw_lands_with", _) => report
             .lands_with
             .as_ref()
             .map(|lands_with| lands_with.remedy(change))
-            .unwrap_or_else(|| format!("arc integrate --together {change}")),
+            .unwrap_or_else(|| format!("arc land --together {change}")),
         ("repair_blockers", _) => {
             let withdrawals: String = dependencies_with_status(report, "wedged")
                 .map(|dependency| format!(" --remove-blocked-by {dependency}"))
@@ -2486,8 +2486,8 @@ pub fn next_step(report: &StatusReport) -> String {
         ("await_receiver", _) => {
             format!("send the change to its receiver, then record their decision: {external}")
         }
-        ("integrate", _) if report.integration_mode == crate::integration::Mode::Provisional => format!("arc integrate {change} --provisional{}", report.provisional_staging_destination.as_ref().map(|branch| format!(" --into {}", crate::context::shell_quote(branch))).unwrap_or_default()),
-        ("integrate", _) => format!("arc integrate {change}"),
+        ("integrate", _) if report.integration_mode == crate::integration::Mode::Provisional => format!("arc land {change} --provisional{}", report.provisional_staging_destination.as_ref().map(|branch| format!(" --into {}", crate::context::shell_quote(branch))).unwrap_or_default()),
+        ("integrate", _) => format!("arc land {change}"),
         ("request_review", _) => {
             format!("ask a reviewer independent of the contributors to run: {review}")
         }

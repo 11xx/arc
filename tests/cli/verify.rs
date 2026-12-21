@@ -224,7 +224,7 @@ fn verify_all_parallel_overlaps_gates_and_appends_evidence_in_name_order() {
         worktrees_before
     );
     repo.arc(&repo.root)
-        .args(["integrate", "parallel-gates"])
+        .args(["land", "parallel-gates"])
         .assert()
         .success();
 }
@@ -3996,7 +3996,7 @@ fn change_flag_works_where_the_positional_does() {
 
     // An optional positional that never called infer takes it too.
     repo.arc(&worktree)
-        .args(["--change", "flagged", "integrate", "--dry-run"])
+        .args(["--change", "flagged", "land", "--dry-run"])
         .assert()
         .stderr(predicates::str::contains("provide a change").not());
 
@@ -4590,10 +4590,7 @@ fn a_recorded_tree_survives_garbage_collection() {
         .args(["review", "durable", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&wt)
-        .args(["integrate", "durable"])
-        .assert()
-        .success();
+    repo.arc(&wt).args(["land", "durable"]).assert().success();
     let kept = stdout_lines(&repo.root, "refs/arc/tree/");
     // The clean tree is now reachable from the integration commit and is
     // released; the dirty one never was, so it stays pinned.
@@ -5715,7 +5712,7 @@ fn evidence_recorded_before_arc_kept_the_tree_still_counts_at_its_own_head() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "legacy-evidence"])
+        .args(["land", "legacy-evidence"])
         .assert()
         .success();
 }
@@ -7778,7 +7775,7 @@ fn proof_required_item_blocks_until_covered_by_discharged_probe() {
     assert_eq!(check["unproved_items"][0]["topic"], "proofs");
     assert_eq!(check["unproved_items"][0]["item"], "i1");
     repo.arc(&repo.root)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .code(23);
 
@@ -8121,7 +8118,7 @@ fn proof_check_fails_closed_on_unreadable_or_unresolvable_journal_and_allows_abs
         "{explain}"
     );
     repo.arc(&repo.root)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .code(23);
 
@@ -8496,7 +8493,7 @@ Both declared sibling paths change between base and patchset head.
         serde_json::json!(["second.txt"])
     );
     repo.arc(&repo.root)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .code(22);
 
@@ -8997,7 +8994,7 @@ Probe discriminates and sibling changes.
 
     let int_out = repo
         .arc(&repo.root)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .code(22)
         .get_output()
@@ -10342,10 +10339,7 @@ fn advisory_overrun_end_to_end_and_refused_routes_leave_destination_unchanged() 
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     let cfg: serde_json::Value =
         serde_json::from_slice(&fs::read(repo.root.join(".git/arc/config.json")).unwrap()).unwrap();
     assert_eq!(cfg["schema_version"], 17, "expected store format 17: {cfg}");
@@ -10394,7 +10388,7 @@ fn advisory_overrun_end_to_end_and_refused_routes_leave_destination_unchanged() 
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &id_fail])
+        .args(["land", &id_fail])
         .assert()
         .code(5);
     assert_eq!(repo.head(&repo.root), before_fail);
@@ -10411,10 +10405,7 @@ fn advisory_overrun_end_to_end_and_refused_routes_leave_destination_unchanged() 
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id_to])
-        .assert()
-        .code(5);
+    repo.arc(&repo.root).args(["land", &id_to]).assert().code(5);
     assert_eq!(repo.head(&repo.root), before_to);
 
     // 4. Stale tree under advisory target -> refused, destination unchanged.
@@ -10439,7 +10430,7 @@ fn advisory_overrun_end_to_end_and_refused_routes_leave_destination_unchanged() 
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &id_stale])
+        .args(["land", &id_stale])
         .assert()
         .code(5);
     assert_eq!(repo.head(&repo.root), before_stale);
@@ -10466,7 +10457,7 @@ fn advisory_overrun_end_to_end_and_refused_routes_leave_destination_unchanged() 
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &id_wit])
+        .args(["land", &id_wit])
         .assert()
         .code(5);
     assert_eq!(repo.head(&repo.root), before_wit);
@@ -10495,7 +10486,7 @@ fn advisory_overrun_end_to_end_and_refused_routes_leave_destination_unchanged() 
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &id_newer])
+        .args(["land", &id_newer])
         .assert()
         .code(5);
     assert_eq!(repo.head(&repo.root), before_newer);
@@ -10524,7 +10515,7 @@ fn advisory_overrun_end_to_end_and_refused_routes_leave_destination_unchanged() 
         .success();
     hard_repo
         .arc(&hard_repo.root)
-        .args(["integrate", &ref_id])
+        .args(["land", &ref_id])
         .assert()
         .success();
     let before_hard = hard_repo.head(&hard_repo.root);
@@ -10556,7 +10547,7 @@ fn advisory_overrun_end_to_end_and_refused_routes_leave_destination_unchanged() 
         .success();
     hard_repo
         .arc(&hard_repo.root)
-        .args(["integrate", &hard_id])
+        .args(["land", &hard_id])
         .assert()
         .code(5);
     assert_eq!(hard_repo.head(&hard_repo.root), before_hard);
@@ -10580,7 +10571,7 @@ fn bare_dotfiles_worktree_verification_bounds_snapshots_and_distinguishes_proof(
     );
     assert!(
         opened.contains("integration-route: bare repository")
-            && opened.contains("arc integrate")
+            && opened.contains("arc land")
             && opened.contains("arc close")
             && opened.contains("--assert-integrated"),
         "begin must surface bare-repository integration routes:\n{opened}"

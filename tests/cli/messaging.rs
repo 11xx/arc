@@ -22,10 +22,7 @@ fn debt_with_reason(repo: &Repo, slug: &str, files: &[(&str, &str)], reason: &st
         .args(["debt", slug, "--reason", reason, "--kind", "nothing-read"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", slug])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", slug]).assert().success();
     git(
         &repo.root,
         &["worktree", "remove", worktree.to_str().unwrap()],
@@ -1570,10 +1567,7 @@ fn catchup_marks_debt_surfaces_missing_at_head() {
         ])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", slug])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", slug]).assert().success();
 
     // Remove `removed.txt` at HEAD while keeping `kept.txt`.
     fs::remove_file(repo.root.join("removed.txt")).unwrap();
@@ -1808,7 +1802,7 @@ fn duplicate_folds_cover_status_line_is_blocked_list_and_message_list() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &id_a])
+        .args(["land", &id_a])
         .assert()
         .success();
 
@@ -2967,7 +2961,7 @@ fn catchup_reports_and_clears_t3_checkout_residue() {
         .success();
     repo.arc(&t3_wt)
         .env("T3CODE_HOME", &t3_home)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .success();
     assert!(

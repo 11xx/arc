@@ -21,7 +21,7 @@ const RETIRED_TOP_LEVEL: &[(&str, &str)] = &[
     ("accept", "arc replica accept"),
     ("rewrite", "arc history rewrite"),
     ("cost", "arc run cost"),
-    ("land", "arc integrate --together"),
+    ("integrate", "arc land"),
     ("squash", "arc snapshot <CHANGE> --squash -m <MSG>"),
     ("review-rounds", "arc rounds limit"),
     ("review-ladder", "arc rounds ladder"),
@@ -194,24 +194,27 @@ fn retired_verbs_are_hidden_from_help_and_journal_map() {
     }
 }
 
-/// Claim: `arc land` refuses before opening the ledger, acquiring locks, or
+/// Claim: `arc integrate` refuses before opening the ledger, acquiring locks, or
 /// mutating refs or events, in both an uninitialized repo and an initialized
-/// repo with two ready changes under held exclusive locks.
+/// repo with ready changes under held exclusive locks.
 #[test]
-fn retired_land_takes_no_locks_and_writes_nothing() {
+fn retired_integrate_takes_no_locks_and_writes_nothing() {
     // (a) Uninitialized Git repo: `.git/arc` must not be created.
     let uninit = Repo::new();
     assert!(!uninit.root.join(".git/arc").exists());
     let before_master = uninit.head(&uninit.root);
     let out = uninit
         .arc(&uninit.root)
-        .args(["land", "c1", "c2", "--target", "master"])
+        .args(["integrate", "c1"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("arc integrate --together"), "{stderr}");
+    assert!(
+        stderr.contains("arc land") && stderr.contains("arc land --together"),
+        "{stderr}"
+    );
     assert!(!uninit.root.join(".git/arc").exists());
     assert_eq!(uninit.head(&uninit.root), before_master);
 
@@ -248,13 +251,16 @@ fn retired_land_takes_no_locks_and_writes_nothing() {
 
     let out = repo
         .arc(&repo.root)
-        .args(["land", &c1, &c2, "--target", "master"])
+        .args(["integrate", &c1])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("arc integrate --together"), "{stderr}");
+    assert!(
+        stderr.contains("arc land") && stderr.contains("arc land --together"),
+        "{stderr}"
+    );
 
     assert_eq!(repo.head(&repo.root), before_master);
     assert_eq!(git_out(&repo.root, &["for-each-ref"]), before_refs);
@@ -269,4 +275,39 @@ fn retired_land_takes_no_locks_and_writes_nothing() {
             .filter(|p| !p.to_string_lossy().contains("/locks/"))
             .count()
     );
+}
+
+/// Claim: `arc land` refuses foreign flags `--onto`, `--keep-branch`, and
+/// `--squash` with exit 2, zero writes, and the corresponding teaching tip.
+#[test]
+fn land_refuses_foreign_flags_with_teaching_tips() {
+    let repo = Repo::new();
+    let before_master = repo.head(&repo.root);
+    let before_refs = git_out(&repo.root, &["for-each-ref"]);
+    assert!(!repo.root.join(".git/arc").exists());
+
+    for (args, needle) in [
+        (vec!["land", "--onto", "master", "c1"], "--into <BRANCH>"),
+        (vec!["land", "--onto=master", "c1"], "--into <BRANCH>"),
+        (vec!["land", "--keep-branch", "c1"], "--no-cleanup"),
+        (
+            vec!["land", "--squash", "c1"],
+            "arc snapshot <CHANGE> --squash -m <MSG>",
+        ),
+    ] {
+        let out = repo.arc(&repo.root).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?} stdout non-empty");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(needle),
+            "{args:?}: expected {needle:?} in:\n{stderr}"
+        );
+        assert!(
+            !repo.root.join(".git/arc").exists(),
+            "{args:?} created .git/arc"
+        );
+        assert_eq!(repo.head(&repo.root), before_master);
+        assert_eq!(git_out(&repo.root, &["for-each-ref"]), before_refs);
+    }
 }

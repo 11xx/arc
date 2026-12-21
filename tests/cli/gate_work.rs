@@ -97,10 +97,7 @@ fn busy_host_acceptance_uses_the_newest_fitting_reference_and_is_visible() {
     let config: Value =
         serde_json::from_slice(&fs::read(repo.root.join(".git/arc/config.json")).unwrap()).unwrap();
     assert_eq!(config["schema_version"], 12);
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
 }
 
 /// I5: a quiet host cannot excuse an over-clock pass. Rejects instruction-only acceptance.
@@ -163,10 +160,7 @@ fn lowering_the_budget_retires_the_reference_without_rewriting_history() {
     repo.arc(&wt).args(["check", &id]).assert().code(5);
     repo.arc(&wt).args(["verify", "--all"]).assert().code(1);
     let head = repo.head(&repo.root);
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .code(5);
+    repo.arc(&repo.root).args(["land", &id]).assert().code(5);
     assert_eq!(repo.head(&repo.root), head);
 }
 
@@ -230,10 +224,7 @@ fn an_excused_run_cannot_seed_a_base_pass() {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     let files = fs::read_dir(repo.root.join(".git/arc/repository/events")).unwrap();
     for path in files.map(|e| e.unwrap().path()) {
         let value: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
@@ -258,7 +249,7 @@ fn imported_excuses_preserve_the_reference_and_follow_receiver_budgets() {
         .success();
     source
         .arc(&source.root)
-        .args(["integrate", &source_id])
+        .args(["land", &source_id])
         .assert()
         .success();
     let (id, wt, _) = change_with_patchset(&source, "transport-work");

@@ -73,10 +73,7 @@ fn an_over_budget_pass_is_refused_until_a_suspension_covers_its_gate() {
     assert_eq!(verify_over(&repo, &wt).0, 1);
     let before = repo.head(&repo.root);
     repo.arc(&wt).args(["check", &id]).assert().code(5);
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .code(5);
+    repo.arc(&repo.root).args(["land", &id]).assert().code(5);
     assert_eq!(repo.head(&repo.root), before);
 
     let recorded = suspend(&repo, &["--for", "1h"]);
@@ -129,10 +126,7 @@ fn an_over_budget_pass_is_refused_until_a_suspension_covers_its_gate() {
         serde_json::from_slice(&fs::read(repo.root.join(".git/arc/config.json")).unwrap()).unwrap();
     assert_eq!(config["schema_version"], 13);
 
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     assert_ne!(repo.head(&repo.root), before);
 }
 
@@ -243,10 +237,7 @@ fn a_failing_gate_fails_under_a_suspension() {
     );
     let before = repo.head(&repo.root);
     repo.arc(&wt).args(["check", &id]).assert().failure();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .failure();
+    repo.arc(&repo.root).args(["land", &id]).assert().failure();
     assert_eq!(repo.head(&repo.root), before);
 }
 
@@ -396,10 +387,7 @@ fn a_run_accepted_under_a_suspension_cannot_seed_a_base_pass() {
     approve(&repo, &wt);
     suspend(&repo, &["--for", "1h"]);
     assert_eq!(verify_over(&repo, &wt).0, 0);
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     for (_, event) in repository_events(&repo) {
         if event["event_type"] == "gate-baseline-recorded" {
             assert!(

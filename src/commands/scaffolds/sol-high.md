@@ -33,7 +33,7 @@ design demands it>
 - Over-determination fence: if a target, symbol, or precondition is missing,
   `arc stage <change> blocked-on --note "<what>"`, release the claim, and
   stop — never work around a missing target to satisfy the literal goal.
-- Never run `review`, `integrate`, or `close`; the lead gates those.
+- Never run `review`, `land`, or `close`; the lead gates those.
 
 ## Sandbox facts (arc-driving executors)
 

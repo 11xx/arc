@@ -22,7 +22,7 @@ pub(super) fn assessed_repo() -> Repo {
 fn owed(repo: &Repo, slug: &str) {
     snapshotted(repo, slug);
     repo.arc(&repo.root)
-        .args(["integrate", slug, "--debt", "nobody read it"])
+        .args(["land", slug, "--debt", "nobody read it"])
         .assert()
         .success();
 }
@@ -101,12 +101,7 @@ fn an_independent_person_clears_an_ineligible_review_debt() {
     snapshotted(&repo, "pdebt");
     approve(&repo, "pdebt");
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "pdebt",
-            "--debt",
-            "a findings seat approved it",
-        ])
+        .args(["land", "pdebt", "--debt", "a findings seat approved it"])
         .assert()
         .success();
     assert_eq!(debt_of(&repo, "pdebt")["missing"], "ineligible-review");
@@ -213,17 +208,12 @@ fn a_findings_only_approval_cannot_integrate_without_debt() {
     assert_eq!(assessed["kind"], "findings", "{check}");
     assert_eq!(assessed["findings_reason"], "no-ladder", "{check}");
     repo.arc(&repo.root)
-        .args(["integrate", "findings"])
+        .args(["land", "findings"])
         .assert()
         .failure();
 
     repo.arc(&repo.root)
-        .args([
-            "integrate",
-            "findings",
-            "--debt",
-            "a findings seat approved it",
-        ])
+        .args(["land", "findings", "--debt", "a findings seat approved it"])
         .assert()
         .success();
     let debt = debt_of(&repo, "findings");
@@ -240,8 +230,8 @@ fn a_findings_only_approval_cannot_integrate_without_debt() {
 fn a_landing_keeps_the_same_ineligible_read_as_integrate_debt() {
     let mut debts = Vec::new();
     for (args, command) in [
-        (vec!["integrate"], "integrate"),
-        (vec!["integrate", "--together"], "integrate --together"),
+        (vec!["land"], "land"),
+        (vec!["land", "--together"], "integrate --together"),
     ] {
         let repo = assessed_repo();
         repo.redeclare_gates("[gates.smoke]\ncommand = \"true\"\n");
@@ -295,12 +285,12 @@ fn an_external_approval_cannot_integrate_without_debt() {
     let status = status_of(&repo, "external");
     assert_eq!(status["has_valid_approval"], false, "{status}");
     repo.arc(&repo.root)
-        .args(["integrate", "external"])
+        .args(["land", "external"])
         .assert()
         .failure();
 
     repo.arc(&repo.root)
-        .args(["integrate", "external", "--debt", "decided upstream"])
+        .args(["land", "external", "--debt", "decided upstream"])
         .assert()
         .success();
     let debt = debt_of(&repo, "external");
@@ -322,7 +312,7 @@ fn a_debt_never_lands_over_a_refusal() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "refused", "--debt", "owed anyway"])
+        .args(["land", "refused", "--debt", "owed anyway"])
         .assert()
         .failure();
     assert_eq!(status_of(&repo, "refused")["state"], "open");
@@ -385,7 +375,7 @@ fn integration_clearance_is_independent_of_the_invoking_checkout() {
 
     let plan = |cwd: &Path, debt: bool| {
         let mut command = repo.arc(cwd);
-        command.args(["integrate", "destination", "--dry-run", "--json"]);
+        command.args(["land", "destination", "--dry-run", "--json"]);
         if debt {
             command.args(["--debt", "independent review remains owed"]);
         }
@@ -396,7 +386,7 @@ fn integration_clearance_is_independent_of_the_invoking_checkout() {
     assert_eq!(ordinary["debt"]["kind"], "independent-review", "{ordinary}");
     assert_eq!(ordinary, plan(&caller, true));
     repo.arc(&caller)
-        .args(["integrate", "destination"])
+        .args(["land", "destination"])
         .assert()
         .success();
     assert!(debt_of(&repo, "destination").is_null());

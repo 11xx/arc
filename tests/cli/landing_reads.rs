@@ -80,10 +80,7 @@ fn land(repo: &Repo, slug: &str) {
         .args(["review", slug, "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", slug])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", slug]).assert().success();
 }
 
 /// The changes the ledger holds: a directory each, and each change an import
@@ -225,12 +222,12 @@ fn integration_reads(extra: usize) -> (Value, Value, u64) {
         .args(["review", "landing", "--verdict", "approved"])
         .assert()
         .success();
-    let (record, counts, code) = traced(&repo, &repo.root, &["integrate", "landing"]);
+    let (record, counts, code) = traced(&repo, &repo.root, &["land", "landing"]);
     assert_eq!(code, Some(0), "{record}");
     (record, counts, changes_held(&repo))
 }
 
-/// Claim: `arc integrate` reads the repository events once per read of the
+/// Claim: `arc land` reads the repository events once per read of the
 /// ledger it makes, however many changes the ledger holds: the change once
 /// before the locks, the confirming re-read under them, the readiness report
 /// and the confirmation. Rejects a change read that materializes the
@@ -279,7 +276,7 @@ fn queued_integration_reads(extra: usize) -> Value {
         .args(["metadata", &landing, "--tag", "#queued"])
         .assert()
         .success();
-    let (record, _, code) = traced(&repo, &repo.root, &["integrate", "--tag", "#queued"]);
+    let (record, _, code) = traced(&repo, &repo.root, &["land", "--tag", "#queued"]);
     assert_eq!(code, Some(0), "{record}");
     record
 }
@@ -320,7 +317,7 @@ fn replica_integration_reads(extra: usize) -> (Value, Value, String) {
         .args(["review", "landing", "--verdict", "approved"])
         .assert()
         .success();
-    let (record, _, code) = traced(&repo, &repo.root, &["integrate", "landing"]);
+    let (record, _, code) = traced(&repo, &repo.root, &["land", "landing"]);
     assert_eq!(code, Some(0), "{record}");
     let integrated = stdout(repo.arc(&repo.root).args(["events", "--change", &landing]))
         .lines()
@@ -339,7 +336,7 @@ fn replica_integration_reads(extra: usize) -> (Value, Value, String) {
     (record, integrated, grants[0].clone())
 }
 
-/// Claim: `arc integrate` reads the replica state once, whatever it derives
+/// Claim: `arc land` reads the replica state once, whatever it derives
 /// from it and however many changes the ledger holds: the authority refusal,
 /// every scope derivation, the readiness reports' refusals and the authority
 /// the integration records all answer from the read made under the
@@ -391,12 +388,12 @@ fn integration_with_prerequisites(count: usize) -> Value {
     for index in 0..count {
         let slug = format!("prerequisite-{index}");
         approved_on(&repo, &slug, &base, &[]);
-        stdout(repo.arc(&repo.root).args(["integrate", &slug]));
+        stdout(repo.arc(&repo.root).args(["land", &slug]));
         base = format!("arc/{slug}");
         prerequisites.push(slug);
     }
     approved_on(&repo, "dependent", &base, &prerequisites);
-    let (record, _, code) = traced(&repo, &repo.root, &["integrate", "dependent"]);
+    let (record, _, code) = traced(&repo, &repo.root, &["land", "dependent"]);
     assert_eq!(code, Some(0), "{record}");
     record
 }

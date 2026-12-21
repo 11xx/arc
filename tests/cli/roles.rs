@@ -37,7 +37,7 @@ fn implementer_role_refuses_lead_owned_commands_without_appending_events() {
             vec!["hold", "role-guard", "--release", "01HOLD"],
         ),
         ("close", "lead", vec!["close", "role-guard", "--abandoned"]),
-        ("integrate", "lead", vec!["integrate", "role-guard"]),
+        ("land", "lead", vec!["land", "role-guard"]),
     ];
 
     for (name, required, args) in refused {
@@ -95,7 +95,7 @@ fn reviewer_role_can_review_and_resolve_but_cannot_close_or_integrate() {
 
     let allowed_events = event_count(&repo, &change_id);
     for (name, args) in [
-        ("integrate", vec!["integrate", "reviewer-role"]),
+        ("land", vec!["land", "reviewer-role"]),
         ("close", vec!["close", "reviewer-role", "--abandoned"]),
     ] {
         repo.arc(&repo.root)

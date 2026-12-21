@@ -1539,7 +1539,7 @@ fn scope_growth_advisory_routes_status_and_inbox_to_lead_and_resets_on_brief_upd
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", &cid2])
+        .args(["land", &cid2])
         .assert()
         .success();
 }
@@ -2470,19 +2470,19 @@ fn independent_first_verdicts_across_trusted_stores_require_explicit_resolution(
             .code(3);
         r_normal
             .arc(&r_normal.root)
-            .args(["integrate", "subject", "--dry-run", "--json"])
+            .args(["land", "subject", "--dry-run", "--json"])
             .assert()
             .code(3);
         let master_before = r_normal.head(&r_normal.root);
         r_normal
             .arc(&r_normal.root)
-            .args(["integrate", "subject"])
+            .args(["land", "subject"])
             .assert()
             .code(3);
         assert_eq!(r_normal.head(&r_normal.root), master_before);
 
         let plan_debt = json_stdout(r_normal.arc(&r_normal.root).args([
-            "integrate",
+            "land",
             "subject",
             "--debt",
             "read owed",
@@ -2495,7 +2495,7 @@ fn independent_first_verdicts_across_trusted_stores_require_explicit_resolution(
         let debt_before = r_debt.head(&r_debt.root);
         r_debt
             .arc(&r_debt.root)
-            .args(["integrate", "subject", "--debt", "read owed"])
+            .args(["land", "subject", "--debt", "read owed"])
             .assert()
             .success();
         assert_ne!(r_debt.head(&r_debt.root), debt_before);
@@ -2521,12 +2521,12 @@ fn independent_first_verdicts_across_trusted_stores_require_explicit_resolution(
         assert!(st["verdict"].is_null());
         r.arc(&r.root).args(["check", "subject"]).assert().code(3);
         r.arc(&r.root)
-            .args(["integrate", "subject", "--dry-run", "--json"])
+            .args(["land", "subject", "--dry-run", "--json"])
             .assert()
             .code(3);
         r.arc(&r.root)
             .args([
-                "integrate",
+                "land",
                 "subject",
                 "--debt",
                 "read owed",
@@ -2536,13 +2536,10 @@ fn independent_first_verdicts_across_trusted_stores_require_explicit_resolution(
             .assert()
             .code(3);
         let master_before = r.head(&r.root);
-        r.arc(&r.root)
-            .args(["integrate", "subject"])
-            .assert()
-            .code(3);
+        r.arc(&r.root).args(["land", "subject"]).assert().code(3);
         assert_eq!(r.head(&r.root), master_before);
         r.arc(&r.root)
-            .args(["integrate", "subject", "--debt", "read owed"])
+            .args(["land", "subject", "--debt", "read owed"])
             .assert()
             .code(3);
         assert_eq!(r.head(&r.root), master_before);
@@ -2623,7 +2620,7 @@ fn independent_first_verdicts_across_trusted_stores_require_explicit_resolution(
         .success();
     r_res
         .arc(&r_res.root)
-        .args(["integrate", "subject"])
+        .args(["land", "subject"])
         .assert()
         .success();
 
@@ -2658,7 +2655,7 @@ fn independent_first_verdicts_across_trusted_stores_require_explicit_resolution(
         .success();
     r_trust
         .arc(&r_trust.root)
-        .args(["integrate", "subject"])
+        .args(["land", "subject"])
         .assert()
         .success();
 }
@@ -2706,7 +2703,7 @@ fn corroboration_ineligible_sibling_and_local_precedence_controls() {
     assert_eq!(st["verdict"]["event_id"], v1);
     r_corr_single
         .arc(&r_corr_single.root)
-        .args(["integrate", "subject"])
+        .args(["land", "subject"])
         .assert()
         .success();
 
@@ -2731,7 +2728,7 @@ fn corroboration_ineligible_sibling_and_local_precedence_controls() {
     assert_eq!(st["verdict"]["event_id"], left_id);
     r_corr_foreign
         .arc(&r_corr_foreign.root)
-        .args(["integrate", "subject"])
+        .args(["land", "subject"])
         .assert()
         .success();
 
@@ -2759,7 +2756,7 @@ fn corroboration_ineligible_sibling_and_local_precedence_controls() {
         .success();
     r_corr_local
         .arc(&r_corr_local.root)
-        .args(["integrate", "subject"])
+        .args(["land", "subject"])
         .assert()
         .success();
 
@@ -2790,10 +2787,7 @@ fn corroboration_ineligible_sibling_and_local_precedence_controls() {
         assert_eq!(st["eligible_verdict_tips"].as_array().unwrap().len(), 1);
         assert!(st.get("verdict_contested").is_none());
         assert_eq!(st["verdict"]["event_id"], expected_id);
-        r.arc(&r.root)
-            .args(["integrate", "subject"])
-            .assert()
-            .success();
+        r.arc(&r.root).args(["land", "subject"]).assert().success();
     }
 
     // Local precedence controls: early local app vs later foreign req, late local app vs early foreign req, local req vs foreign app.
@@ -2834,7 +2828,7 @@ fn corroboration_ineligible_sibling_and_local_precedence_controls() {
     assert_eq!(st["verdict"]["event_id"], local_early_id);
     r_loc_early
         .arc(&r_loc_early.root)
-        .args(["integrate", "subject"])
+        .args(["land", "subject"])
         .assert()
         .success();
 
@@ -2860,7 +2854,7 @@ fn corroboration_ineligible_sibling_and_local_precedence_controls() {
     assert_eq!(st["verdict"]["event_id"], local_late_id);
     r_loc_late
         .arc(&r_loc_late.root)
-        .args(["integrate", "subject"])
+        .args(["land", "subject"])
         .assert()
         .success();
 
@@ -2892,7 +2886,7 @@ fn corroboration_ineligible_sibling_and_local_precedence_controls() {
         .code(3);
     r_loc_req
         .arc(&r_loc_req.root)
-        .args(["integrate", "subject", "--debt", "read owed"])
+        .args(["land", "subject", "--debt", "read owed"])
         .assert()
         .code(3);
 }
@@ -2942,7 +2936,7 @@ fn common_predecessor_forks_and_waived_contested_status_agreement() {
         .code(3);
     r_app
         .arc(&r_app.root)
-        .args(["integrate", "subject"])
+        .args(["land", "subject"])
         .assert()
         .code(3);
 
@@ -2969,7 +2963,7 @@ fn common_predecessor_forks_and_waived_contested_status_agreement() {
         .success();
     r_app_debt
         .arc(&r_app_debt.root)
-        .args(["integrate", "subject"])
+        .args(["land", "subject"])
         .assert()
         .success();
 
@@ -2983,7 +2977,7 @@ fn common_predecessor_forks_and_waived_contested_status_agreement() {
         .code(3);
     r_req
         .arc(&r_req.root)
-        .args(["integrate", "subject", "--debt", "read owed"])
+        .args(["land", "subject", "--debt", "read owed"])
         .assert()
         .code(3);
     assert_eq!(r_req.head(&r_req.root), target_before);
@@ -2995,7 +2989,7 @@ fn common_predecessor_forks_and_waived_contested_status_agreement() {
     assert_eq!(st_res["verdict"]["event_id"], res_id);
     r_req
         .arc(&r_req.root)
-        .args(["integrate", "subject"])
+        .args(["land", "subject"])
         .assert()
         .success();
 }
@@ -3017,7 +3011,7 @@ fn single_store_modern_legacy_sv1_pre_a2_relationless_and_closed_historical_cont
     assert_eq!(st["verdict"]["event_id"], v2);
     r_mod
         .arc(&r_mod.root)
-        .args(["integrate", "subject"])
+        .args(["land", "subject"])
         .assert()
         .success();
 
@@ -3072,7 +3066,7 @@ fn single_store_modern_legacy_sv1_pre_a2_relationless_and_closed_historical_cont
             .code(expect_exit);
         r_leg
             .arc(&r_leg.root)
-            .args(["integrate", "subject"])
+            .args(["land", "subject"])
             .assert()
             .code(expect_exit);
     }
@@ -3114,7 +3108,7 @@ fn single_store_modern_legacy_sv1_pre_a2_relationless_and_closed_historical_cont
     assert_eq!(st_pre["eligible_verdict_tips"].as_array().unwrap().len(), 2);
     r_pre
         .arc(&r_pre.root)
-        .args(["integrate", "subject", "--debt", "read owed"])
+        .args(["land", "subject", "--debt", "read owed"])
         .assert()
         .code(3);
 
@@ -3257,10 +3251,7 @@ fn contested_request_still_blocks_external_approval_after_reword() {
     // A standing contested request on the latest patchset must still block both
     // `check` and `integrate` even after a non-signature rewrite.
     r.arc(&r.root).args(["check", "subject"]).assert().code(3);
-    r.arc(&r.root)
-        .args(["integrate", "subject"])
-        .assert()
-        .code(3);
+    r.arc(&r.root).args(["land", "subject"]).assert().code(3);
     assert_eq!(r.head(&r.root), master_before);
 }
 

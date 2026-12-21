@@ -74,7 +74,7 @@ fn integrate(repo: &Repo, change: &str, worktree: &Path, extra: &[&str]) {
         .assert()
         .success();
     let mut command = repo.arc(&repo.root);
-    command.args(["integrate", change]).args(extra);
+    command.args(["land", change]).args(extra);
     stdout(&mut command);
 }
 
@@ -299,7 +299,7 @@ fn integration_takeover_refuses_shared_slot_use_without_changing_checkout_or_tar
     assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_SH) }, 0);
 
     repo.arc(&repo.root)
-        .args(["integrate", &change])
+        .args(["land", &change])
         .assert()
         .failure()
         .stderr(predicates::str::contains("in use"));
@@ -309,7 +309,7 @@ fn integration_takeover_refuses_shared_slot_use_without_changing_checkout_or_tar
     assert_eq!(fs::read(&state_path).unwrap(), state);
     assert!(!stdout(repo.arc(&repo.root).args(["log", &change])).contains("change-integrated"));
     drop(held);
-    stdout(repo.arc(&repo.root).args(["integrate", &change]));
+    stdout(repo.arc(&repo.root).args(["land", &change]));
     assert_eq!(git_out(&repo.root, &["rev-parse", "master"]), head);
     assert!(detached(&worktree));
     assert!(lease_of(&repo, 0).is_null());
@@ -350,7 +350,7 @@ fn integration_takeover_refuses_replaced_or_stale_leased_slot() {
     fs::write(&user_file, "keep me\n").unwrap();
 
     repo.arc(&repo.root)
-        .args(["integrate", &change])
+        .args(["land", &change])
         .assert()
         .failure()
         .stderr(predicates::str::contains("no worktree has"));
@@ -386,7 +386,7 @@ fn integration_takeover_refuses_replaced_or_stale_leased_slot() {
 
     stale_repo
         .arc(&stale_repo.root)
-        .args(["integrate", &stale_change])
+        .args(["land", &stale_change])
         .assert()
         .failure()
         .stderr(predicates::str::contains("no worktree has"));
@@ -1200,7 +1200,7 @@ fn warm_after_integrate_starts_one_warm_only_when_no_slot_is_in_use() {
         .args(["review", &change, "--verdict", "approved"])
         .assert()
         .success();
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &change]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &change]));
     assert!(out.contains("no warm started: slot-02 is in use"), "{out}");
     thread::sleep(Duration::from_secs(1));
     assert!(
@@ -1216,7 +1216,7 @@ fn warm_after_integrate_starts_one_warm_only_when_no_slot_is_in_use() {
         .args(["review", &change, "--verdict", "approved"])
         .assert()
         .success();
-    let out = stdout(repo.arc(&repo.root).args(["integrate", &change]));
+    let out = stdout(repo.arc(&repo.root).args(["land", &change]));
     assert_eq!(
         out.matches("started `arc slots warm --limit 1`").count(),
         1,

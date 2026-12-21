@@ -50,7 +50,7 @@ fn integrated_owing_review_opened_with(begin: &[&str]) -> Fixture {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", WORK, "--debt", "no second reviewer reachable"])
+        .args(["land", WORK, "--debt", "no second reviewer reachable"])
         .assert()
         .success();
     let integrated = git_out(&repo.root, &["rev-parse", "master"]);

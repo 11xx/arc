@@ -837,7 +837,7 @@ pub fn begin(
             .map(|(_, tree)| tree.display().to_string())
             .unwrap_or_else(|| "<work-tree>".to_string());
         println!(
-            "integration-route: bare repository — use `GIT_DIR={common} GIT_WORK_TREE={work_tree} arc integrate {change_id}` (when {target_branch} is HEAD with no tracked edits), or integrate manually and run `arc close {change_id} --assert-integrated <commit> --target-before {target_head}`"
+            "integration-route: bare repository: use `GIT_DIR={common} GIT_WORK_TREE={work_tree} arc land {change_id}` (when {target_branch} is HEAD with no tracked edits), or integrate manually and run `arc close {change_id} --assert-integrated <commit> --target-before {target_head}`"
         );
     }
     if let Some(scaffold) = &inherited_contract.brief_scaffold {

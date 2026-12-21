@@ -143,7 +143,7 @@ fn default_storage_survives_integrate_cleanup_and_fixed_path_reallocation() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "first-slot", "--cleanup"])
+        .args(["land", "first-slot", "--cleanup"])
         .assert()
         .success();
     assert!(!slot.exists());

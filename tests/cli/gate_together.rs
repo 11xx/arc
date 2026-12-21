@@ -174,10 +174,7 @@ fn measured_batch_runs_together_after_standalone_and_keeps_own_receipts() {
     let gates = json_stdout(repo.arc(&wt).args(["gates", "--json"]));
     assert_eq!(gates["gates"][0]["declaration"]["concurrent"], true);
     assert!(gates["gates"][0]["concurrent_acceptance"]["measured_at"].is_string());
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     let closed = json_stdout(repo.arc(&wt).args(["show", &id, "--json"]));
     let authorization = &closed["closure"]["authorization"]["gates"]["a"]["concurrent_acceptance"];
     assert_eq!(authorization.as_object().unwrap().len(), 4);
@@ -553,7 +550,7 @@ fn required_set_callers_use_the_accepted_batch() {
                 repo.arc(&repo.root)
                     .env("BATCH_MODE", "together")
                     .args([
-                        "integrate",
+                        "land",
                         "--together",
                         &lower,
                         &upper,
@@ -601,7 +598,7 @@ fn batch_members_support_raises_base_passes_and_standalone_publication() {
         .success();
     approve(&repo, &wt);
     repo.arc(&repo.root)
-        .args(["integrate", &warm_id])
+        .args(["land", &warm_id])
         .assert()
         .success();
     let id = opened_change_id(&stdout(repo.arc(&repo.root).args(["begin", "docs"])));
@@ -619,10 +616,7 @@ fn batch_members_support_raises_base_passes_and_standalone_publication() {
         "{state}"
     );
     approve(&repo, &docs);
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .success();
+    repo.arc(&repo.root).args(["land", &id]).assert().success();
     fs::remove_file(repo.home.join("executions")).unwrap();
     repo.arc(&repo.root)
         .args(["publication", "--target", "master"])
@@ -772,7 +766,7 @@ fn landing_coalescing_preserves_lock_and_admission_requirements() {
         approve(&repo, &upper_wt);
         let mut plan = repo.arc(&repo.root);
         plan.args([
-            "integrate",
+            "land",
             "--together",
             &lower,
             &upper,

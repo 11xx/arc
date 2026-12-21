@@ -1221,7 +1221,7 @@ fn series_coordinate_collapses_integrated_changes_by_default_and_keeps_json_full
         repo.arc(&repo.root)
             .args(["review", "landed", "--verdict", "approved"]),
     );
-    stdout(repo.arc(&repo.root).args(["integrate", "landed"]));
+    stdout(repo.arc(&repo.root).args(["land", "landed"]));
     git(
         &repo.root,
         &["worktree", "remove", landed_wt.to_str().unwrap()],

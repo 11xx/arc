@@ -51,7 +51,7 @@ fn iterating_change() {
 
     let integrate = repo
         .arc(&repo.root)
-        .args(["integrate", "iterating-change"])
+        .args(["land", "iterating-change"])
         .output()
         .unwrap();
     assert_eq!(integrate.status.code(), Some(13));
@@ -833,7 +833,7 @@ fn green_path_integrates_with_merge_commit() {
 
     // Integrate from the main checkout, which has master checked out.
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", "feat-x"])
+        .args(["land", "--shape", "no-ff", "feat-x"])
         .assert()
         .success();
 
@@ -995,7 +995,7 @@ fn blocking_finding_blocks_until_resolved_and_reapproved() {
 
     repo.arc(&wt).args(["check", "fix-y"]).assert().code(2);
     repo.arc(&repo.root)
-        .args(["integrate", "fix-y"])
+        .args(["land", "fix-y"])
         .assert()
         .code(2);
 
@@ -1048,7 +1048,7 @@ fn approval_goes_stale_when_head_moves() {
     repo.commit(&wt, "z.txt", "z2\n", "fix: z again");
     repo.arc(&wt).args(["check", "fix-z"]).assert().code(3);
     repo.arc(&repo.root)
-        .args(["integrate", "fix-z"])
+        .args(["land", "fix-z"])
         .assert()
         .code(3);
 }
@@ -1095,7 +1095,7 @@ fn conflicting_target_movement_requires_rebase_before_integration() {
     assert_eq!(status["next_action"], "rebase");
 
     repo.arc(&repo.root)
-        .args(["integrate", "conflict-r"])
+        .args(["land", "conflict-r"])
         .assert()
         .code(11);
     assert_eq!(
@@ -1138,7 +1138,7 @@ fn non_conflicting_target_movement_requires_explicit_merge_shape() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "--shape", "no-ff", "clean-r"])
+        .args(["land", "--shape", "no-ff", "clean-r"])
         .assert()
         .success();
     assert_eq!(
@@ -1161,7 +1161,7 @@ fn integrate_cleanup_from_inside_change_worktree() {
         .success();
 
     repo.arc(&wt)
-        .args(["integrate", "fix-c", "--cleanup"])
+        .args(["land", "fix-c", "--cleanup"])
         .assert()
         .success();
 
@@ -1194,7 +1194,7 @@ fn hold_blocks_integration() {
         .to_string();
     repo.arc(&wt).args(["check", "fix-h"]).assert().code(4);
     repo.arc(&repo.root)
-        .args(["integrate", "fix-h"])
+        .args(["land", "fix-h"])
         .assert()
         .code(4);
 
@@ -1478,7 +1478,7 @@ fn brief_author_only_review_warns_but_remains_integrate_ready() {
     assert!(tagged.contains("brief-author-only-review"), "{tagged}");
 
     repo.arc(&repo.root)
-        .args(["integrate", "briefed"])
+        .args(["land", "briefed"])
         .assert()
         .success();
 }
@@ -1533,7 +1533,7 @@ fn guarded_integration_records_exact_authorization_basis() {
             .args(["review", "first", "--verdict", "approved"]),
     );
     repo.arc(&repo.root)
-        .args(["integrate", "first"])
+        .args(["land", "first"])
         .assert()
         .success();
 
@@ -1581,7 +1581,7 @@ fn guarded_integration_records_exact_authorization_basis() {
     // The dry run prints the basis it would record, and writes nothing.
     let dry_out = repo
         .arc(&worktree)
-        .args(["integrate", "second", "--dry-run"])
+        .args(["land", "second", "--dry-run"])
         .assert()
         .get_output()
         .clone();
@@ -1599,7 +1599,7 @@ fn guarded_integration_records_exact_authorization_basis() {
     assert!(dry.contains("git_identity=shared"), "{dry}");
 
     repo.arc(&worktree)
-        .args(["integrate", "second", "--into", "master"])
+        .args(["land", "second", "--into", "master"])
         .assert()
         .success();
 
@@ -1665,7 +1665,7 @@ fn an_old_authorization_basis_reads_without_a_danger_determination() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "legacy-danger"])
+        .args(["land", "legacy-danger"])
         .assert()
         .success();
 
@@ -1791,7 +1791,7 @@ fn guarded_and_asserted_integrations_have_distinct_event_types_and_targets() {
             .args(["review", "guarded", "--verdict", "approved"]),
     );
     repo.arc(&repo.root)
-        .args(["integrate", "guarded"])
+        .args(["land", "guarded"])
         .assert()
         .success();
 
@@ -2324,7 +2324,7 @@ fn closure_retention_policy() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "land-r"])
+        .args(["land", "land-r"])
         .assert()
         .success();
     let refs = git_out(
@@ -3351,7 +3351,7 @@ fn query_debt_orders_by_kind_then_by_age() {
                 .success();
         }
         repo.arc(&repo.root)
-            .args(["integrate", slug, "--debt", "reviewer unavailable"])
+            .args(["land", slug, "--debt", "reviewer unavailable"])
             .assert()
             .success();
     };

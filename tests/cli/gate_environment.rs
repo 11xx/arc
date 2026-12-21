@@ -109,7 +109,7 @@ fn newer_other_environment_does_not_hide_an_inherited_pass() {
         .success();
     repo.arc(&repo.root)
         .env("ARC_TEST_ENV", "here")
-        .args(["integrate", "env-gate"])
+        .args(["land", "env-gate"])
         .assert()
         .success();
 }
@@ -172,7 +172,7 @@ fn another_environment_is_inapplicable_without_a_local_pass() {
         .code(5);
     repo.arc(&repo.root)
         .env("ARC_TEST_ENV", "here")
-        .args(["integrate", "env-gate"])
+        .args(["land", "env-gate"])
         .assert()
         .code(5);
     repo.arc(&worktree)
@@ -738,7 +738,7 @@ fn integration_probes_the_script_the_change_edits() {
         .success();
     repo.arc(&repo.root)
         .env("ARC_TEST_ENV", "A")
-        .args(["integrate", "env-gate"])
+        .args(["land", "env-gate"])
         .assert()
         .success();
     assert_eq!(
@@ -763,7 +763,7 @@ fn integration_probes_a_script_the_change_adds() {
     });
     repo.arc(&repo.root)
         .env("ARC_TEST_ENV", "A")
-        .args(["integrate", "env-gate"])
+        .args(["land", "env-gate"])
         .assert()
         .success();
     assert!(repo.root.join("probe.sh").exists());
@@ -788,7 +788,7 @@ fn integration_refuses_evidence_the_candidate_probe_does_not_yield() {
     let refused = repo
         .arc(&repo.root)
         .env("ARC_TEST_ENV", "B")
-        .args(["integrate", "env-gate"])
+        .args(["land", "env-gate"])
         .assert()
         .code(5);
     let stderr = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
@@ -799,7 +799,7 @@ fn integration_refuses_evidence_the_candidate_probe_does_not_yield() {
     assert_eq!(registered_worktrees(&repo), before - 1);
     repo.arc(&repo.root)
         .env("ARC_TEST_ENV", "A")
-        .args(["integrate", "env-gate"])
+        .args(["land", "env-gate"])
         .assert()
         .success();
     assert_eq!(registered_worktrees(&repo), before - 1);
@@ -922,7 +922,7 @@ fn integration_probe_removes_its_checkout_despite_invalid_preparation() {
     let output = repo
         .arc(&repo.root)
         .env("ARC_TEST_ENV", "B")
-        .args(["integrate", "env-gate"])
+        .args(["land", "env-gate"])
         .output()
         .unwrap();
     assert_eq!(

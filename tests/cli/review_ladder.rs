@@ -54,7 +54,7 @@ fn commit_registry(repo: &Repo, id: &str) {
         .assert()
         .success();
     repo.arc(&worktree)
-        .args(["integrate", id, "--debt", "fixture registry"])
+        .args(["land", id, "--debt", "fixture registry"])
         .assert()
         .success();
 }
@@ -213,7 +213,7 @@ fn show_uses_the_recorded_integration_destination() {
         .success();
     repo.arc(&worktree)
         .args([
-            "integrate",
+            "land",
             "subject",
             "--into",
             "alternate",
@@ -315,7 +315,7 @@ fn audit_context_follows_the_accepted_registry_without_moving_authorization() {
     commit_registry(&repo, "before");
     let worktree = committed_subject(&repo, "audit-context");
     repo.arc(&worktree)
-        .args(["integrate", "audit-context", "--debt", "fixture unread"])
+        .args(["land", "audit-context", "--debt", "fixture unread"])
         .assert()
         .success();
     let file = repo.root.join(".arc/review-ladder.toml");
@@ -456,7 +456,7 @@ fn replayed_author_context_uses_only_the_members_landed_range() {
     let beta = reviewed_trailed_subject(&repo, "beta", "beta#high");
     repo.arc(&repo.root)
         .args([
-            "integrate",
+            "land",
             "--together",
             "alpha",
             "beta",

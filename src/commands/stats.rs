@@ -2226,7 +2226,7 @@ fn provenance(store: &Store, change_ids: &[String], json: bool) -> Result<()> {
 /// recorded after the patchset, each run spanning its `run_ms` (or legacy
 /// `duration_ms`) back from its own event, so concurrent runs count once.
 /// `integration` runs from the
-/// recorded start of `arc integrate`, or without one from the last event
+/// recorded start of `arc land`, or without one from the last event
 /// before the integration event, to that event. `waiting` is the rest. A
 /// reuse runs nothing and takes no time.
 #[derive(Serialize, Debug, PartialEq)]
@@ -2250,7 +2250,7 @@ struct Landing {
     gate_seconds: u64,
     waiting_seconds: u64,
     integration_seconds: u64,
-    /// `recorded` when the integration event records when `arc integrate`
+    /// `recorded` when the integration event records when `arc land`
     /// started; `last-event` when the phase opens at the last event before it.
     integration_start: &'static str,
     /// Each gate's own observed run time inside the window, keyed by gate
@@ -3929,7 +3929,7 @@ mod tests {
         assert!(landing.rebased);
     }
 
-    /// Claim: an integration event that records when `arc integrate` started
+    /// Claim: an integration event that records when `arc land` started
     /// times the integration phase from that start, so the wait before the
     /// command was invoked counts as waiting. Rejects timing it from the last
     /// event before the integration, which charges the 300 seconds between

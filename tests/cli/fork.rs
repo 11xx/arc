@@ -27,7 +27,7 @@ fn fork_begin_creates_worktree_marker_and_refuses_integration() {
     assert!(out.contains("branch: fork/demo"), "{out}");
     assert!(out.contains("Fork contract:"), "{out}");
     assert!(
-        out.contains("`arc integrate` refuses a change on a fork branch."),
+        out.contains("`arc land` refuses a change on a fork branch."),
         "{out}"
     );
 
@@ -68,7 +68,7 @@ fn fork_begin_creates_worktree_marker_and_refuses_integration() {
     // stands in: from the fork worktree, an unnamed integration is the
     // ordinary refusal to run without naming work.
     repo.arc(&worktree)
-        .args(["integrate"])
+        .args(["land"])
         .assert()
         .code(1)
         .stderr(predicates::str::contains(
@@ -232,7 +232,7 @@ fn fork_advice_names_commands_clap_actually_defines() {
     stdout(repo.arc(&repo.root).args(["fork", "begin", "named"]));
     let promoted = change_on_fork_branch(&repo, "promoted", "fork/named");
     repo.arc(&repo.root)
-        .args(["integrate", &promoted])
+        .args(["land", &promoted])
         .assert()
         .code(15)
         .stderr(predicates::str::contains("arc fork retire named <outcome>"));
@@ -901,7 +901,7 @@ fn fork_refusal_preserves_a_slug_containing_fork_separator_text() {
     let change_id = change_on_fork_branch(&repo, "promoted", &format!("fork/{slug}"));
 
     repo.arc(&repo.root)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .code(15)
         .stderr(predicates::str::contains(
@@ -946,7 +946,7 @@ fn an_ordinary_change_integrates_from_inside_an_adopted_primary_checkout() {
     assert_eq!(listed["forks"][0]["worktree"], repo.root.to_str().unwrap());
 
     repo.arc(&repo.root)
-        .args(["integrate", &change_id])
+        .args(["land", &change_id])
         .assert()
         .success();
 }
@@ -991,7 +991,7 @@ fn integrate_debt_does_not_record_an_obligation_for_a_fork_branch() {
     let change_id = change_on_fork_branch(&repo, "debt-from-fork", "fork/debt-context");
 
     repo.arc(&repo.root)
-        .args(["integrate", &change_id, "--debt", "no reviewer reachable"])
+        .args(["land", &change_id, "--debt", "no reviewer reachable"])
         .assert()
         .code(15)
         .stderr(predicates::str::contains(
@@ -1507,7 +1507,7 @@ fn a_change_on_a_fork_branch_is_refused_from_every_directory() {
 
     for cwd in [&repo.root, &fork_checkout, &unrelated] {
         repo.arc(cwd)
-            .args(["integrate", &change_id])
+            .args(["land", &change_id])
             .assert()
             .code(15)
             .stderr(predicates::str::contains(
@@ -1564,7 +1564,7 @@ fn a_change_on_an_ordinary_branch_is_unaffected_by_the_callers_directory() {
         );
         // The refusal is not the fork's either: no fork message is printed.
         repo.arc(cwd)
-            .args(["integrate", &change_id, "--dry-run"])
+            .args(["land", &change_id, "--dry-run"])
             .assert()
             .code(3)
             .stderr(predicates::str::contains("fork worktree").not());
@@ -1721,7 +1721,7 @@ fn begin_from_fork_opens_a_change_carrying_the_fork_work() {
             "fork review evidence is not this change's coverage: {report}"
         );
         repo.arc(cwd)
-            .args(["integrate", "promoted", "--dry-run"])
+            .args(["land", "promoted", "--dry-run"])
             .assert()
             .code(3)
             .stderr(predicates::str::contains("fork worktree").not());
@@ -2083,7 +2083,7 @@ fn a_change_on_an_adopted_branch_is_refused_by_integrate() {
         let status = json_stdout(repo.arc(cwd).args(["status", &change_id, "--json"]));
         assert_eq!(status["fork"], "demo", "{status}");
         repo.arc(cwd)
-            .args(["integrate", &change_id])
+            .args(["land", &change_id])
             .assert()
             .code(15)
             .stderr(predicates::str::contains(
@@ -2445,7 +2445,7 @@ fn diverged_fork_change_keeps_the_fork_refusal() {
     });
     for flags in [vec![], vec!["--dry-run", "--json"]] {
         repo.arc(&repo.root)
-            .args(["integrate", &id])
+            .args(["land", &id])
             .args(flags)
             .assert()
             .code(15)

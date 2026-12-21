@@ -231,7 +231,7 @@ fn landing_holder(store: &Store, id: &str) -> Result<Option<&'static str>> {
 fn refuse_pending_landing(store: &Store, name: &str, id: &str) -> Result<()> {
     if landing_holder(store, id)? == Some("landing-pending") {
         bail!(
-            "{name} is held by pending landing {id}; finish it with `arc integrate --recover {id}`, \
+            "{name} is held by pending landing {id}; finish it with `arc land --recover {id}`, \
              which frees the slot"
         );
     }

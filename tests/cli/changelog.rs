@@ -38,11 +38,7 @@ fn integrate(repo: &Repo, slug: &str) -> String {
         .args(["review", slug, "--verdict", "approved"])
         .assert()
         .success();
-    let out = repo
-        .arc(&repo.root)
-        .args(["integrate", slug])
-        .output()
-        .unwrap();
+    let out = repo.arc(&repo.root).args(["land", slug]).output().unwrap();
     assert!(out.status.success());
     String::from_utf8_lossy(&out.stderr).into_owned()
 }

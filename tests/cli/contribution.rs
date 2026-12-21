@@ -59,13 +59,13 @@ fn integrate_records_a_contribution_ready_to_send_and_merges_nothing() {
     let target_before = git_out(&repo.root, &["rev-parse", "master"]);
 
     repo.arc(&repo.root)
-        .args(["integrate", "send-me", "--dry-run"])
+        .args(["land", "send-me", "--dry-run"])
         .assert()
         .success()
         .stdout(predicates::str::contains("would record"))
         .stdout(predicates::str::contains("nothing would be merged"));
     repo.arc(&repo.root)
-        .args(["integrate", "send-me"])
+        .args(["land", "send-me"])
         .assert()
         .success()
         .stdout(predicates::str::contains("ready to send"));
@@ -84,7 +84,7 @@ fn integrate_records_a_contribution_ready_to_send_and_merges_nothing() {
 
     // A second run at the same head records nothing new.
     repo.arc(&repo.root)
-        .args(["integrate", "send-me"])
+        .args(["land", "send-me"])
         .assert()
         .success()
         .stdout(predicates::str::contains("already ready to send"));
@@ -100,7 +100,7 @@ fn squash_history_needs_one_commit_and_squash_makes_it_a_new_patchset() {
     let tree = git_out(&worktree, &["rev-parse", "HEAD^{tree}"]);
 
     repo.arc(&repo.root)
-        .args(["integrate", "squash-me"])
+        .args(["land", "squash-me"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("arc snapshot --squash"));
@@ -127,7 +127,7 @@ fn squash_history_needs_one_commit_and_squash_makes_it_a_new_patchset() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["integrate", "squash-me"])
+        .args(["land", "squash-me"])
         .assert()
         .success()
         .stdout(predicates::str::contains("squash history"));
@@ -155,7 +155,7 @@ fn a_merge_commit_in_contributed_history_is_refused() {
     gate_and_approve(&repo, &worktree, "merged-in");
 
     repo.arc(&repo.root)
-        .args(["integrate", "merged-in"])
+        .args(["land", "merged-in"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("merge commit"));
@@ -484,8 +484,8 @@ fn missing_contribution_trailers_do_not_block_integration() {
         gate_and_approve(&repo, &wt, "advisory-only");
         if contribution {
             for args in [
-                vec!["integrate", "advisory-only", "--dry-run"],
-                vec!["integrate", "advisory-only", "--no-cleanup"],
+                vec!["land", "advisory-only", "--dry-run"],
+                vec!["land", "advisory-only", "--no-cleanup"],
             ] {
                 repo.arc(&wt)
                     .args(args)
@@ -496,20 +496,20 @@ fn missing_contribution_trailers_do_not_block_integration() {
         } else {
             // With `--no-trailers`, missing trailers remain advisory-only and never block.
             repo.arc(&wt)
-                .args(["integrate", "advisory-only", "--no-trailers", "--dry-run"])
+                .args(["land", "advisory-only", "--no-trailers", "--dry-run"])
                 .assert()
                 .success()
                 .stderr(predicates::str::contains("arc history rewrite trailers"));
             // By default (`[trailers] auto = true`), dry-run previews auto-stamping
             // and integration stamps the missing projected trailer automatically.
             repo.arc(&wt)
-                .args(["integrate", "advisory-only", "--dry-run"])
+                .args(["land", "advisory-only", "--dry-run"])
                 .assert()
                 .success()
                 .stdout(predicates::str::contains("auto-trailers:"))
                 .stdout(predicates::str::contains("Planned-by: lead:planner"));
             repo.arc(&wt)
-                .args(["integrate", "advisory-only", "--no-cleanup"])
+                .args(["land", "advisory-only", "--no-cleanup"])
                 .assert()
                 .success();
             let msg = git_out(&repo.root, &["show", "-s", "--format=%B", "master"]);
@@ -834,10 +834,7 @@ fn budget_refusal_blocks_contribution_readiness() {
         .args(["review", "--verdict", "approved"])
         .assert()
         .success();
-    repo.arc(&repo.root)
-        .args(["integrate", &id])
-        .assert()
-        .code(5);
+    repo.arc(&repo.root).args(["land", &id]).assert().code(5);
     let shown = json_stdout(repo.arc(&wt).args(["show", &id, "--json"]));
     assert!(shown["ready_to_send"].is_null());
 }

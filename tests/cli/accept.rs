@@ -2019,7 +2019,7 @@ fn accept_delivery_preflight_refuses_a_change_its_landing_integrated() {
         .receiver
         .arc(&d.receiver.root)
         .env("ARC_ROLE", "lead")
-        .args(["integrate", "--together", &d.change])
+        .args(["land", "--together", &d.change])
         .output()
         .unwrap();
     assert!(
@@ -3052,7 +3052,7 @@ fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_o
             .arc(&authority.root)
             .env("ARC_ACTOR", "lead-auth")
             .env("ARC_ROLE", "lead")
-            .args(["integrate", &change]),
+            .args(["land", &change]),
     );
     let auth_master = authority.head(&authority.root);
     let auth_status = json_stdout(
