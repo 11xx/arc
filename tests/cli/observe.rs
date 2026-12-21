@@ -1946,8 +1946,38 @@ fn query_filters_on_typed_flags_not_the_exported_identity() {
     assert_eq!(ids(&filtered), vec![mine.clone()], "{filtered}");
 
     let debts = json_stdout(repo.arc(&repo.root).args(["list", "--debt", "--json"]));
+    assert_eq!(debts["schema"], "arc-debt-list/1", "{debts}");
     assert_eq!(ids(&debts["items"]).len(), 2, "{debts}");
     assert!(ids(&debts["items"]).contains(&theirs), "{debts}");
+
+    // Passing --actor before or after `list --debt` stays in arc-debt-list/1 mode
+    // instead of switching to a bare `list` array filtered by opener.
+    for argv in [
+        vec!["--actor", "somebody-else", "list", "--debt", "--json"],
+        vec!["list", "--debt", "--json", "--actor", "somebody-else"],
+    ] {
+        let debts_with_actor = json_stdout(repo.arc(&repo.root).args(argv));
+        assert_eq!(
+            debts_with_actor["schema"], "arc-debt-list/1",
+            "{debts_with_actor}"
+        );
+        assert_eq!(
+            ids(&debts_with_actor["items"]).len(),
+            2,
+            "{debts_with_actor}"
+        );
+    }
+
+    // Passing global --actor or --harness before `list` does not filter by opener.
+    let unfiltered = json_stdout(repo.arc(&repo.root).args([
+        "--actor",
+        "somebody-else",
+        "--harness",
+        "codex",
+        "list",
+        "--json",
+    ]));
+    assert_eq!(ids(&unfiltered).len(), 2, "{unfiltered}");
 
     // The identity still reaches the ledger: it is recorded, not consulted.
     let opened_harnesses = json_stdout(repo.arc(&repo.root).args(["show", &theirs, "--json"]));

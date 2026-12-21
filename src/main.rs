@@ -750,10 +750,10 @@ enum Cmd {
         /// Only changes whose latest verdict is this
         #[arg(long, value_enum)]
         verdict: Option<Verdict>,
-        /// Only changes opened by this actor; filters only when explicitly typed
+        /// Only changes opened by this actor; filters only when typed after `list` without `--debt`
         #[arg(long)]
         actor: Option<String>,
-        /// Only changes opened from this harness; filters only when explicitly typed
+        /// Only changes opened from this harness; filters only when typed after `list` without `--debt`
         #[arg(long)]
         harness: Option<String>,
         /// Report changes whose patchset, integration, or closure commit matches this revision
@@ -2858,8 +2858,11 @@ enum Cmd {
     /// path integration would write that is already there without being tracked
     /// is refused by name. A head the target already contains closes at the
     /// target revision that holds it, without a merge commit. When no checkout
-    /// holds the target, integration takes over the change's own checkout if it
-    /// still holds the change branch and leaves it on the target. Integration
+    /// holds the target, integration takes over the change's recorded checkout
+    /// only when it is a non-symlink worktree arc created with a matching owner
+    /// marker, a leased slot with matching lease token and pool registration, or
+    /// the primary checkout moved by `begin --no-worktree`; an external or
+    /// host-owned linked worktree is refused. Integration
     /// in a slot requires exclusive use before takeover or merge and retains
     /// it through the slot's release; a busy slot refuses before either
     /// checkout or target changes.
@@ -6949,11 +6952,29 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
             }
         }
     }
-    if let Some(Cmd::List { actor, harness, .. }) = cli.cmd.as_mut() {
+    if let Some(Cmd::List {
+        actor,
+        harness,
+        debt,
+        ..
+    }) = cli.cmd.as_mut()
+    {
+        let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
         let list = matches.subcommand_matches("list");
-        for (id, filter) in [("actor", actor), ("harness", harness)] {
-            if !typed_on_command_line(list, id) {
-                *filter = None;
+        for (id, flag, filter, global) in [
+            ("actor", "--actor", actor, &mut cli.actor),
+            ("harness", "--harness", harness, &mut cli.harness),
+        ] {
+            let typed_after = typed_on_command_line(list, id)
+                && flag_typed_after_subcommand(&raw_args, "list", flag);
+            if *debt || !typed_after {
+                if global.is_none() {
+                    if let Some(value) = filter.take() {
+                        *global = Some(value);
+                    }
+                } else {
+                    *filter = None;
+                }
             }
         }
     }
@@ -7688,6 +7709,58 @@ fn refuse_change_role_values(matches: &ArgMatches) -> Result<(), clap::Error> {
 
 fn typed_on_command_line(matches: Option<&ArgMatches>, id: &str) -> bool {
     matches.and_then(|matches| matches.value_source(id)) == Some(ValueSource::CommandLine)
+}
+
+/// Whether `flag` (as `--name` or `--name=...`) was typed after the first
+/// positional `subcommand` token in `args` (before any `--` terminator).
+/// Distinguishes global identity flags passed before a subcommand from local
+/// filter flags sharing the same name after it.
+fn flag_typed_after_subcommand(args: &[std::ffi::OsString], subcommand: &str, flag: &str) -> bool {
+    const GLOBAL_VALUE_FLAGS: &[&str] = &[
+        "--actor",
+        "--harness",
+        "--session",
+        "--session-link",
+        "--model",
+        "--on-behalf-of",
+        "--role",
+        "--change",
+        "--sandbox",
+        "--get",
+        "--fields",
+    ];
+    let prefix = format!("{flag}=");
+    let mut i = 1;
+    let mut after_subcommand = false;
+    while i < args.len() {
+        let Some(token) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if token == "--" {
+            break;
+        }
+        if !after_subcommand {
+            if GLOBAL_VALUE_FLAGS.contains(&token) {
+                i += 2;
+                continue;
+            }
+            if token.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if token == subcommand {
+                after_subcommand = true;
+            }
+            i += 1;
+            continue;
+        }
+        if token == flag || token.starts_with(&prefix) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Teaching refusals for retired top-level verbs and `arc journal`

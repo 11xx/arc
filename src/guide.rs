@@ -745,8 +745,8 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                      artifact on stderr; `<file.md>#<entry-id>` checks it.
     another project  `<project>::<entry-id>` or `<project>::<file.md>` reads
                      by slug or label; `<journal-dir>::` names the directory.
-    known topic      `arc journal show --latest <topic> [--kind <k>]` (also
-                     `latest`); bare `show <topic>` reads newest live.
+    known topic      `arc journal show --latest <topic> [--kind <k>]`; bare
+                     `show <topic>` reads newest live.
     no filename      `arc journal list [--kind <k>] [--active] [--archived]
                      [--filed [--session ID] [--stale N]]
                      [--inventory [--file F]]` covers `memories` (`--kind
@@ -985,7 +985,7 @@ SETTLE A QUESTION (before it is work)
   arc journal suggest <file> --question <id> --option <opt> --body-file -
                          Suggest an option without settling the question;
                          every question view shows it beside the options.
-  arc journal show --latest <topic> [--kind <k>]   (also `latest`)
+  arc journal show --latest <topic> [--kind <k>]
                          One topic's newest artifact, hot before cold; inside
                          one second the successor relation and recording order
                          decide, never the filename suffix.
@@ -3950,7 +3950,7 @@ REVIEW COVERAGE AND DEBT
 
   A later independent verdict on the shipped patchset or audit of its
   revision can discharge this debt. The clearance and coverage rules in
-  `arc guide debt-clearance` and `arc guide debt-obligations` apply.
+  `arc guide debt-clearance` apply.
 
   `arc list --debt`, `arc catchup --all`, the workspace backlog, the
   debt advisory, `arc show` and `arc explain` show the qualifiers, the read's
