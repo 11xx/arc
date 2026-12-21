@@ -92,7 +92,10 @@ fn assert_read_once(counts: &Value, what: &str) {
 fn a_commit_lookup_reads_the_ledger_once_and_walks_no_range_per_change() {
     let repo = Repo::new();
     let (change, first) = ledger(&repo);
-    let (counts, output) = counted(&repo, &["cost", "show", "--json", "--commit", &first]);
+    let (counts, output) = counted(
+        &repo,
+        &["run", "cost", "show", "--json", "--commit", &first],
+    );
     assert_read_once(&counts, "cost show --commit");
     let processes = counts["git_processes"].as_u64().unwrap();
     assert!(
@@ -110,7 +113,7 @@ fn a_commit_lookup_reads_the_ledger_once_and_walks_no_range_per_change() {
 fn a_whole_ledger_cost_view_and_catchup_read_the_ledger_once() {
     let repo = Repo::new();
     ledger(&repo);
-    let (counts, output) = counted(&repo, &["cost", "show", "--all", "--json"]);
+    let (counts, output) = counted(&repo, &["run", "cost", "show", "--all", "--json"]);
     assert_read_once(&counts, "cost show --all");
     let view: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(view["target"]["changes"], CHANGES, "{view}");
@@ -132,7 +135,7 @@ fn a_commit_no_change_records_still_answers_so() {
         "chore: outside any change",
     );
     let outside = head(&repo.root);
-    let (counts, output) = counted(&repo, &["cost", "show", "--commit", &outside]);
+    let (counts, output) = counted(&repo, &["run", "cost", "show", "--commit", &outside]);
     assert!(output.contains("no change records this commit"), "{output}");
     assert_read_once(&counts, "cost show --commit");
 }

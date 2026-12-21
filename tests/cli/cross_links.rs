@@ -64,11 +64,14 @@ fn a_patchset_records_its_journal_links_and_thread() {
     assert!(log.contains("thread t3:thread-9"), "{log}");
 
     // The artifact names the patchsets that cite it.
-    let inventory =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "inventory", &file, "--json"]),
-        );
+    let inventory = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        &file,
+        "--json",
+    ]));
     assert_eq!(inventory["schema"], "arc-journal-inventory/6");
     let citation = &inventory["patchset_citations"][file.as_str()][0];
     assert_eq!(citation["change_id"], change_id, "{inventory}");
@@ -169,7 +172,14 @@ fn exported_changes_carry_their_cross_links() {
 
     let bundle = repo.home.join("linked.json");
     repo.arc(&repo.root)
-        .args(["export", &change_id, "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change_id,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let text = fs::read_to_string(&bundle).unwrap();
@@ -180,7 +190,7 @@ fn exported_changes_carry_their_cross_links() {
     deliver_git_objects(&repo, &other);
     other
         .arc(&other.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let events = stdout(other.arc(&other.root).args([
@@ -372,11 +382,14 @@ fn snapshot_carries_opening_and_plan_references_by_default() {
     );
     let log = stdout(repo.arc(&repo.root).args(["log", &change_id]));
     assert!(log.contains("2 journal link(s) via begin, brief"), "{log}");
-    let inventory =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "inventory", &plan, "--json"]),
-        );
+    let inventory = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        &plan,
+        "--json",
+    ]));
     assert_eq!(
         inventory["patchset_citations"][plan.as_str()][0]["via"],
         "brief",

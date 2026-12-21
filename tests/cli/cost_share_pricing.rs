@@ -155,7 +155,7 @@ fn view(repo: &Repo, change: &str, table: &str, harness: &str, session: &str) ->
     let prices = prices(repo, table);
     let view = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json", "--prices", &prices, change]),
+            .args(["run", "cost", "show", "--json", "--prices", &prices, change]),
     );
     let row = view["sessions"]
         .as_array()
@@ -350,7 +350,7 @@ fn segment_shares_added_up_keep_their_cache_write_ttls() {
     let later = run_change(&repo, "later", "claude", CLAUDE, "10:10:00", "10:30:00");
     let prices = prices(&repo, TTL_TABLE);
     let view = json_stdout(repo.arc(&repo.root).args([
-        "cost", "show", "--json", "--prices", &prices, &morning, &later,
+        "run", "cost", "show", "--json", "--prices", &prices, &morning, &later,
     ]));
     same_price(
         &list_price(&view["union"]),
@@ -519,7 +519,10 @@ fn retained_facts_keep_the_attribution_uncertainty() {
     let tapes = tapes_figure(claude_backend(&repo), CLAUDE, TTL_TABLE);
     let estimate = tapes["list_price_estimate"].clone();
     let change = executed_change(&repo, "claude", CLAUDE);
-    stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", &change]),
+    );
     fs::remove_dir_all(repo.home.join(".claude/projects")).unwrap();
     let (row, union) = view(&repo, &change, TTL_TABLE, "claude", CLAUDE);
     assert_eq!(row["measurement"]["source"], "retained", "{row:#}");
@@ -578,7 +581,7 @@ fn segments_one_model_served_keep_their_own_attribution_uncertainty() {
     let later = run_change(&repo, "later", "claude", CLAUDE, "10:10:00", "10:30:00");
     let prices = prices(&repo, TTL_TABLE);
     let view = json_stdout(repo.arc(&repo.root).args([
-        "cost", "show", "--json", "--prices", &prices, &morning, &later,
+        "run", "cost", "show", "--json", "--prices", &prices, &morning, &later,
     ]));
     let key = format!("claude:{CLAUDE}");
     same_price(&list_price(&view["union"]), session, &key);

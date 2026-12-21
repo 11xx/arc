@@ -284,6 +284,7 @@ fn brief_cause_is_canonical_validated_and_required_after_v1() {
     let change_id = begin(&source, "brief-causes");
     record(&source, "brief-causes", "initial contract\n", None);
     let finding = stdout(source.arc(&source.root).args([
+        "rounds",
         "finding",
         "brief-causes",
         "--summary",
@@ -354,6 +355,8 @@ fn brief_cause_is_canonical_validated_and_required_after_v1() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "brief-causes",
             "--output",
@@ -365,7 +368,7 @@ fn brief_cause_is_canonical_validated_and_required_after_v1() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let imported = json_stdout(
@@ -437,11 +440,13 @@ fn an_ambiguous_cause_prefix_refuses_rather_than_picking_one() {
     record(&repo, "ambiguous-cause", "initial contract\n", None);
     let mut finding_ids = Vec::new();
     for summary in ["first premise is false", "second premise is false"] {
-        let out =
-            stdout(
-                repo.arc(&repo.root)
-                    .args(["finding", "ambiguous-cause", "--summary", summary]),
-            );
+        let out = stdout(repo.arc(&repo.root).args([
+            "rounds",
+            "finding",
+            "ambiguous-cause",
+            "--summary",
+            summary,
+        ]));
         finding_ids.push(
             out.lines()
                 .find_map(|line| line.strip_prefix("finding: "))
@@ -1821,7 +1826,10 @@ fn brief_probe_item_binding_and_validation() {
         show_text.contains("for widgets:i1, widgets:i2"),
         "{show_text}"
     );
-    let rescue_text = stdout(repo.arc(&repo.root).args(["rescue", &change_id]));
+    let rescue_text = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", &change_id, "--transcript"]),
+    );
     assert!(
         rescue_text.contains("for widgets:i1, widgets:i2"),
         "{rescue_text}"

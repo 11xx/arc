@@ -175,7 +175,7 @@ fn run(repo: &Repo, change: &str, start: &str, end: &str) -> String {
 fn report(repo: &Repo, args: &[&str]) -> Value {
     let report = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json"])
+            .args(["run", "cost", "show", "--json"])
             .args(args),
     );
     assert_eq!(report["schema"], "arc-cost/1", "{report}");
@@ -341,7 +341,7 @@ fn a_lead_across_two_sequential_changes_splits_exactly() {
         .as_u64()
         .or(tokens["known_subtotal"].as_u64());
     assert_eq!(shown, Some(11101 + 4 * 600), "{alone}");
-    let text = stdout(repo.arc(&repo.root).args(["cost", "show", &first]));
+    let text = stdout(repo.arc(&repo.root).args(["run", "cost", "show", &first]));
     assert!(text.contains("split ×2"), "{text}");
     assert!(text.contains("unattributed shared (1 session)"), "{text}");
     assert!(
@@ -403,10 +403,11 @@ fn interleaved_changes_leave_the_overlap_unattributed_unless_allocated() {
         Some(100000 + 500),
         "{other}"
     );
-    let text = stdout(
-        repo.arc(&repo.root)
-            .args(["cost", "show", &first, "--allocate", "even"]),
-    );
+    let text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["run", "cost", "show", &first, "--allocate", "even"]),
+        );
     assert!(text.contains("total allocated even"), "{text}");
     assert!(text.contains("overlap"), "{text}");
 }
@@ -481,7 +482,10 @@ fn a_retained_split_survives_source_rotation() {
     pi_session(&repo, EXECUTOR, &[("10:05:00", 10), ("10:25:00", 100)]);
     run(&repo, "kept-one", "08:59:00", "10:10:00");
     run(&repo, "kept-two", "10:20:00", "10:30:00");
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "kept-one"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "kept-one"]),
+    );
     let recording = repo
         .home
         .join(".pi/agent/sessions/--fixture-project--")
@@ -554,6 +558,7 @@ fn list_prices_follow_hand_arithmetic_and_absent_tables_leave_the_harness_figure
         request(3000.0),
     );
     let text = stdout(repo.arc(&repo.root).args([
+        "run",
         "cost",
         "show",
         "priced-one",
@@ -582,10 +587,11 @@ fn list_prices_follow_hand_arithmetic_and_absent_tables_leave_the_harness_figure
             .contains("no price table is loaded"),
         "{bare}"
     );
-    let text = stdout(
-        repo.arc(&repo.root)
-            .args(["cost", "show", "priced-one", "priced-two"]),
-    );
+    let text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["run", "cost", "show", "priced-one", "priced-two"]),
+        );
     let header = text.lines().nth(1).unwrap();
     assert!(
         header.contains("money") && !header.contains("list"),
@@ -616,7 +622,10 @@ fn a_fresh_read_disagreeing_with_retained_segments_shows_the_conflict() {
     pi_session(&repo, EXECUTOR, &[("10:05:00", 10), ("10:25:00", 100)]);
     run(&repo, "held-one", "08:59:00", "10:10:00");
     run(&repo, "held-two", "10:20:00", "10:30:00");
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "held-one"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "held-one"]),
+    );
     let [path] = &retained_events(&repo)[..] else {
         panic!("one retention");
     };
@@ -647,7 +656,10 @@ fn retained_segments_the_ledger_no_longer_gives_leave_the_session_whole() {
     pi_session(&repo, EXECUTOR, &[("10:05:00", 10), ("10:25:00", 100)]);
     run(&repo, "moved-one", "08:59:00", "10:10:00");
     run(&repo, "moved-two", "10:20:00", "10:30:00");
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "moved-one"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "moved-one"]),
+    );
     fs::remove_file(
         repo.home
             .join(".pi/agent/sessions/--fixture-project--")
@@ -673,7 +685,7 @@ fn note_passes(repo: &Repo, target: &str) -> (u64, String) {
     let output = stdout(
         repo.arc(&repo.root)
             .env("ARC_TEST_LEDGER_READS", &path)
-            .args(["cost", "note", target]),
+            .args(["run", "cost", "note", target]),
     );
     let counts: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     (
@@ -724,7 +736,7 @@ fn shared_note_refresh_costs_one_measurement_and_preserves_every_cut() {
     let (one, _) = note_passes(&repo, &changes[0]);
     assert!(one > 0);
     for change in &changes[1..] {
-        stdout(repo.arc(&repo.root).args(["cost", "note", change]));
+        stdout(repo.arc(&repo.root).args(["run", "cost", "note", change]));
     }
     for _ in 0..2 {
         let (passes, output) = note_passes(&repo, "--all");
@@ -767,7 +779,7 @@ fn note_refresh_rechecks_recordings_plans_and_prices_between_changes() {
             repo.arc(&repo.root)
                 .env("ARC_AGENT_STATUS", &status)
                 .env("TAPES_PRICES", &prices)
-                .args(["cost", "note", target]),
+                .args(["run", "cost", "note", target]),
         )
     };
     let body = || {

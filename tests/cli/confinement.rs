@@ -391,7 +391,13 @@ fn landing_preparation_cannot_drop_destination_confinement() {
     );
     let output = repo
         .arc(&repo.root)
-        .args(["land", &change, "--debt", "fixture replay"])
+        .args([
+            "integrate",
+            "--together",
+            &change,
+            "--debt",
+            "fixture replay",
+        ])
         .output()
         .unwrap();
     assert!(

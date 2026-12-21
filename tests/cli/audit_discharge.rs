@@ -54,7 +54,7 @@ fn assert_owed(repo: &Repo, slug: &str, read: &str) {
         "the read stays recorded: {status}"
     );
     assert!(
-        stdout(repo.arc(&repo.root).args(["query", "--debt"])).contains(slug),
+        stdout(repo.arc(&repo.root).args(["list", "--debt"])).contains(slug),
         "still queued"
     );
 }
@@ -181,5 +181,5 @@ fn eligible_refusing_audit_discharges_ineligible_review() {
     let debt = debt_of(&repo, "ineligible");
     assert_eq!(debt["standing"], "discharged", "{debt}");
     assert_eq!(debt["discharged_by_event_id"], event_of(&output), "{debt}");
-    assert!(!stdout(repo.arc(&repo.root).args(["query", "--debt"])).contains("ineligible"));
+    assert!(!stdout(repo.arc(&repo.root).args(["list", "--debt"])).contains("ineligible"));
 }

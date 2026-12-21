@@ -126,7 +126,7 @@ fn snapshot(repo: &Repo, name: &str, threads: Value) -> PathBuf {
 fn report(repo: &Repo, args: &[&str]) -> Value {
     let report = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json"])
+            .args(["run", "cost", "show", "--json"])
             .args(args),
     );
     assert_eq!(report["schema"], "arc-cost/1", "{report}");
@@ -232,7 +232,7 @@ fn an_executor_whose_dispatches_all_ended_keeps_its_figure_unless_listed() {
     let view = json_stdout(
         repo.arc(&repo.root)
             .env("ARC_AGENT_STATUS", &listed)
-            .args(["cost", "show", "--json", &change]),
+            .args(["run", "cost", "show", "--json", &change]),
     );
     let figure = usd(&work(&view, &format!("change:{change}"))["direct"]);
     assert_eq!(figure["status"], "incomplete", "{view}");
@@ -254,7 +254,10 @@ fn retained_executor_facts_are_final_only_after_the_run_ended() {
     let change = begin(&repo, "kept", &[]);
     let run = dispatch(&repo, &change, "fixture-route");
     bind(&repo, &run, "kept-exec");
-    stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", &change]),
+    );
     end(&repo, &run);
     let source = fs::read(&path).unwrap();
     fs::remove_file(&path).unwrap();
@@ -288,7 +291,10 @@ fn retained_executor_facts_are_final_only_after_the_run_ended() {
         .as_bytes(),
     );
     fs::write(&path, grown).unwrap();
-    let retained = stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
+    let retained = stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", &change]),
+    );
     assert!(retained.contains("retained: pi:kept-exec"), "{retained}");
     fs::remove_file(&path).unwrap();
     let view = report(&repo, &[&change]);
@@ -425,7 +431,7 @@ fn the_table_total_is_the_json_union_and_direct_figure() {
         "{view}"
     );
 
-    let text = stdout(repo.arc(&repo.root).args(["cost", "show", &change]));
+    let text = stdout(repo.arc(&repo.root).args(["run", "cost", "show", &change]));
     let total = text_line(&text, "total");
     assert!(
         total.ends_with(table["total"]["status"].as_str().unwrap()),
@@ -445,7 +451,7 @@ fn the_table_total_is_the_json_union_and_direct_figure() {
     }
     let detail = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--detail", &change]),
+            .args(["run", "cost", "show", "--detail", &change]),
     );
     assert!(detail.contains("harness-calculated estimate"), "{detail}");
 }
@@ -585,7 +591,7 @@ fn every_range_selects_exactly_its_changes_and_counts_a_session_once() {
 
     let none = repo
         .arc(&repo.root)
-        .args(["cost", "show", "--tag", "absent-tag"])
+        .args(["run", "cost", "show", "--tag", "absent-tag"])
         .output()
         .unwrap();
     assert!(!none.status.success());
@@ -626,7 +632,7 @@ fn group_subtotals_sum_to_the_total_within_one_partition_and_withhold_across() {
         json_stdout(
             repo.arc(&repo.root)
                 .env("ARC_AGENT_STATUS", &ended)
-                .args(["cost", "show", "--json", "--by", by, &change]),
+                .args(["run", "cost", "show", "--json", "--by", by, &change]),
         )
     };
 
@@ -662,7 +668,7 @@ fn group_subtotals_sum_to_the_total_within_one_partition_and_withhold_across() {
     let text = stdout(
         repo.arc(&repo.root)
             .env("ARC_AGENT_STATUS", &ended)
-            .args(["cost", "show", "--by", "role", &change]),
+            .args(["run", "cost", "show", "--by", "role", &change]),
     );
     assert!(
         text_line(&text, "subtotal role implementer").contains("$0.0800"),

@@ -106,7 +106,7 @@ fn squash_history_needs_one_commit_and_squash_makes_it_a_new_patchset() {
         .stderr(predicates::str::contains("arc squash"));
 
     repo.arc(&worktree)
-        .args(["squash", "squash-me", "-m", "feat: a and b"])
+        .args(["snapshot", "squash-me", "--squash", "-m", "feat: a and b"])
         .assert()
         .success();
     assert_eq!(git_out(&worktree, &["rev-parse", "HEAD^{tree}"]), tree);
@@ -178,7 +178,7 @@ fn audit_squash_restores_tracked_state_after_a_hook_changes_it() {
         )).unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         repo.arc(&worktree)
-            .args(["squash", "-m", "feat: combine"])
+            .args(["snapshot", "--squash", "-m", "feat: combine"])
             .assert()
             .failure();
         assert_eq!(repo.head(&worktree), original_head);
@@ -231,7 +231,7 @@ fn squash_preserves_untracked_content_obstructing_a_tracked_path() {
             fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
             let result = repo
                 .arc(&worktree)
-                .args(["squash", "-m", "feat: combine"])
+                .args(["snapshot", "--squash", "-m", "feat: combine"])
                 .output()
                 .unwrap();
             assert!(!result.status.success());
@@ -413,6 +413,7 @@ fn change_role_advisory_disappears_after_trailer_rewrite() {
         "{report}"
     );
     stdout(repo.arc(&wt).args([
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -441,6 +442,7 @@ fn change_role_advisory_disappears_after_trailer_rewrite() {
     assert!(status["closure"].is_null(), "{status}");
     assert_eq!(status["has_valid_approval"], true, "{status}");
     stdout(repo.arc(&wt).args([
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -659,6 +661,8 @@ fn change_roles_stamp_store_format_on_record_and_import() {
     assert_eq!(stamp["schema_version"], 7, "{stamp}");
     let bundle = repo.home.join("roles.json");
     stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
         "export",
         "portable-roles",
         "--output",
@@ -670,7 +674,7 @@ fn change_roles_stamp_store_format_on_record_and_import() {
     stdout(
         other
             .arc(&other.root)
-            .args(["import", bundle.to_str().unwrap()]),
+            .args(["replica", "bundle", "import", bundle.to_str().unwrap()]),
     );
     let stamp: serde_json::Value =
         serde_json::from_slice(&fs::read(other.root.join(".git/arc/config.json")).unwrap())
@@ -701,7 +705,13 @@ fn change_trailers_share_subject_attribution_across_ceremonies() {
                 ],
                 "squash" => {
                     commit_file(&wt, "two", "two");
-                    vec!["squash", "subject-credit", "-m", "feat: combine"]
+                    vec![
+                        "snapshot",
+                        "subject-credit",
+                        "--squash",
+                        "-m",
+                        "feat: combine",
+                    ]
                 }
                 _ => vec!["snapshot", "subject-credit"],
             };
@@ -727,6 +737,7 @@ fn change_trailers_share_subject_attribution_across_ceremonies() {
             stdout(
                 repo.arc(&wt)
                     .args([
+                        "history",
                         "rewrite",
                         "trailers",
                         "--from",

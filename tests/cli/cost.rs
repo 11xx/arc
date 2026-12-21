@@ -180,7 +180,7 @@ fn file_artifact(repo: &Repo, kind: &str, topic: &str) -> String {
 fn report(repo: &Repo, target: &str) -> Value {
     let report = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", target, "--json"]),
+            .args(["run", "cost", "show", target, "--json"]),
     );
     assert_eq!(report["schema"], "arc-cost/1", "{report}");
     report
@@ -292,7 +292,10 @@ fn review_pre_dispatch_consumption_withholds_assignment_after_retention() {
         usd(&session(&fresh, "pi:preexisting")["totals"]),
         Some(0.03)
     );
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "resumed"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "resumed"]),
+    );
     fs::remove_file(path).unwrap();
     let rotated = report(&repo, "resumed");
     assert_eq!(
@@ -345,12 +348,19 @@ fn review_native_pi_parent_path_resolves_to_its_id_and_is_never_transported() {
         fresh["union"]["identity"]["groups"],
         json!([[format!("pi:{parent_id}"), format!("pi:{fork_id}")]])
     );
-    stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
-    let bundle = repo.home.join("native-export.json");
     stdout(
         repo.arc(&repo.root)
-            .args(["export", &change, "--output", bundle.to_str().unwrap()]),
+            .args(["run", "cost", "retain", &change]),
     );
+    let bundle = repo.home.join("native-export.json");
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &change,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let retained: Value = serde_json::from_slice(&fs::read(bundle).unwrap()).unwrap();
     for event in retained["repository_events"]
         .as_array()
@@ -395,7 +405,7 @@ fn review_lineage_error_text_is_replaced_by_fixed_categories() {
     );
     stdout(
         repo.arc(&repo.root)
-            .args(["cost", "retain", "private-error"]),
+            .args(["run", "cost", "retain", "private-error"]),
     );
     let events = stdout(repo.arc(&repo.root).args(["events", "--repository"]));
     for event in events
@@ -435,12 +445,19 @@ fn native_lineage_notes_are_counted_as_unknown_without_retaining_their_text() {
     );
     assert_eq!(view["coverage"]["identity"]["status"], "incomplete");
     assert!(!view.to_string().contains(child_dir.to_str().unwrap()));
-    stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
-    let bundle = repo.home.join("notes.json");
     stdout(
         repo.arc(&repo.root)
-            .args(["export", &change, "--output", bundle.to_str().unwrap()]),
+            .args(["run", "cost", "retain", &change]),
     );
+    let bundle = repo.home.join("notes.json");
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &change,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     assert!(!fs::read_to_string(bundle)
         .unwrap()
         .contains(child_dir.to_str().unwrap()));
@@ -457,12 +474,19 @@ fn review_legacy_retained_locators_are_sanitized_and_refused_for_transport() {
         "pi",
         "legacy-private",
     );
-    stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
-    let input = repo.home.join("unsafe-import.json");
     stdout(
         repo.arc(&repo.root)
-            .args(["export", &change, "--output", input.to_str().unwrap()]),
+            .args(["run", "cost", "retain", &change]),
     );
+    let input = repo.home.join("unsafe-import.json");
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &change,
+        "--output",
+        input.to_str().unwrap(),
+    ]));
     let mut exported: Value = serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
     let imported = exported["repository_events"]
         .as_array_mut()
@@ -475,7 +499,7 @@ fn review_legacy_retained_locators_are_sanitized_and_refused_for_transport() {
     fs::write(&input, serde_json::to_vec(&exported).unwrap()).unwrap();
     let refusal = repo
         .arc(&repo.root)
-        .args(["import", input.to_str().unwrap()])
+        .args(["replica", "bundle", "import", input.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!refusal.status.success());
@@ -504,7 +528,14 @@ fn review_legacy_retained_locators_are_sanitized_and_refused_for_transport() {
     let bundle = repo.home.join("unsafe-export.json");
     let output = repo
         .arc(&repo.root)
-        .args(["export", &change, "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -522,10 +553,14 @@ fn review_conflicting_bindings_withhold_assignment_and_keep_each_session() {
     let run = dispatch(&repo, "--change", &change);
     bind(&repo, &run, "pi", "executor-one");
     let path = repo.home.join("conflict.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &change, "--output", path.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &change,
+        "--output",
+        path.to_str().unwrap(),
+    ]));
     let mut bundle: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let events = bundle["repository_events"].as_array_mut().unwrap();
     let mut second = events
@@ -539,7 +574,7 @@ fn review_conflicting_bindings_withhold_assignment_and_keep_each_session() {
     fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
     stdout(
         repo.arc(&repo.root)
-            .args(["import", path.to_str().unwrap()]),
+            .args(["replica", "bundle", "import", path.to_str().unwrap()]),
     );
     let view = report(&repo, &change);
     assert_eq!(
@@ -609,7 +644,7 @@ fn a_shared_plan_counts_once_in_the_union_and_in_each_inclusive_view() {
 
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--detail", &plan]),
+            .args(["run", "cost", "show", "--detail", &plan]),
     );
     assert!(text.contains("harness-calculated estimate"), "{text}");
     assert!(text.contains("0.1 USD"), "{text}");
@@ -690,7 +725,7 @@ fn rereading_and_retaining_again_add_no_consumption() {
 
     let retained = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "retain", "reread-change"]),
+            .args(["run", "cost", "retain", "reread-change"]),
     );
     assert!(
         retained.contains("retained: pi:retained-session"),
@@ -698,7 +733,7 @@ fn rereading_and_retaining_again_add_no_consumption() {
     );
     let again = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "retain", "reread-change"]),
+            .args(["run", "cost", "retain", "reread-change"]),
     );
     assert!(
         again.contains("already retained: pi:retained-session"),
@@ -758,7 +793,7 @@ fn a_claude_and_codex_set_refuses_a_raw_input_sum() {
     assert_eq!(codex_input["amount"], 700, "{report}");
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--detail", "mixed"]),
+            .args(["run", "cost", "show", "--detail", "mixed"]),
     );
     assert!(text.contains("refused"), "{text}");
 }
@@ -844,7 +879,7 @@ fn an_absent_amount_stays_absent_never_zero() {
     assert!(usd(&missing["totals"]).is_none(), "{report}");
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--detail", "absent"]),
+            .args(["run", "cost", "show", "--detail", "absent"]),
     );
     assert!(!text.contains(" 0 USD"), "{text}");
 }
@@ -868,7 +903,8 @@ fn transition_and_begin_from_journal_add_no_consumption() {
         .success();
     let discussion = json_stdout(repo.arc(&repo.root).args([
         "journal",
-        "latest",
+        "show",
+        "--latest",
         "moving-subject",
         "--kind",
         "discussion",
@@ -931,7 +967,10 @@ fn a_rewound_pi_recording_counts_consumption_on_every_retained_branch() {
         (&input["status"], &input["amount"]),
         (&json!("complete"), &json!(20))
     );
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "rewound"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "rewound"]),
+    );
     fs::remove_file(path).unwrap();
     let rotated = super::cost::report(&repo, "rewound");
     assert_eq!(rotated["union"], report["union"]);
@@ -952,7 +991,10 @@ fn retained_facts_reproduce_the_report_after_the_source_rotates() {
         "rotating-session",
     );
     let fresh = report(&repo, "rotating");
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "rotating"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "rotating"]),
+    );
 
     // Same length, different bytes: a fresh read at the retained frontier
     // that disagrees with the retained facts is a conflict, shown.
@@ -975,7 +1017,7 @@ fn retained_facts_reproduce_the_report_after_the_source_rotates() {
     assert_eq!(rotated["union"], fresh["union"]);
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--detail", "rotating"]),
+            .args(["run", "cost", "show", "--detail", "rotating"]),
     );
     assert!(text.contains("retained"), "{text}");
 }
@@ -1007,7 +1049,7 @@ fn a_never_dispatched_lead_session_is_outside_assignment_coverage() {
         .contains("outside assignment coverage"));
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--detail", &change]),
+            .args(["run", "cost", "show", "--detail", &change]),
     );
     assert!(text.contains("outside assignment coverage"), "{text}");
     assert!(text.contains("test:session-a"), "{text}");
@@ -1071,7 +1113,10 @@ fn a_bound_fork_withholds_exact_unions_and_retains_identity_after_rotation() {
     );
     assert_eq!(usd(&session(&fresh, "pi:parent")["totals"]), Some(0.04));
     assert_eq!(usd(&session(&fresh, "pi:fork")["totals"]), Some(0.06));
-    stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", &change]),
+    );
     fs::remove_file(parent).unwrap();
     fs::remove_file(fork).unwrap();
     let rotated = report(&repo, &change);
@@ -1086,7 +1131,7 @@ fn a_bound_fork_withholds_exact_unions_and_retains_identity_after_rotation() {
     );
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--detail", &change]),
+            .args(["run", "cost", "show", "--detail", &change]),
     );
     assert!(
         text.contains("at least 0.06 USD, at most 0.1 USD"),
@@ -1145,7 +1190,7 @@ fn a_failed_lineage_read_is_unknown_and_survives_retention() {
     assert_eq!(recorded_bound(input)["at_most"], 300);
     stdout(
         repo.arc(&repo.root)
-            .args(["cost", "retain", "failed-lineage"]),
+            .args(["run", "cost", "retain", "failed-lineage"]),
     );
     fs::remove_file(recording).unwrap();
     fs::remove_file(other).unwrap();
@@ -1312,7 +1357,10 @@ fn a_declared_claude_fork_withholds_union_after_retention_and_rotation() {
         quantity(&fork_row["totals"], "resource-quantity", Some("input"))["amount"],
         200
     );
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "claude-fork"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "claude-fork"]),
+    );
     fs::remove_file(origin).unwrap();
     fs::remove_file(fork).unwrap();
     let rotated = report(&repo, "claude-fork");
@@ -1363,7 +1411,10 @@ fn a_declared_claude_fork_has_complete_identity_when_its_origin_is_outside_the_f
         quantity(&fresh["union"], "resource-quantity", Some("input"))["amount"],
         250
     );
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "fork-only"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "fork-only"]),
+    );
     fs::remove_file(fork).unwrap();
     fs::remove_file(unrelated).unwrap();
     let rotated = report(&repo, "fork-only");
@@ -1404,7 +1455,8 @@ fn review_journal_aliases_select_the_same_runs_and_changes_through_transitions()
     );
     let successor = json_stdout(repo.arc(&repo.root).args([
         "journal",
-        "latest",
+        "show",
+        "--latest",
         "aliases",
         "--kind",
         "discussion",
@@ -1449,7 +1501,7 @@ fn unreadable_journal_membership_qualifies_a_partial_cost_view() {
     assert!(!view["coverage"]["selection"]
         .to_string()
         .contains(alias.to_str().unwrap()));
-    stdout(repo.arc(&repo.root).args(["cost", "retain", &plan]));
+    stdout(repo.arc(&repo.root).args(["run", "cost", "retain", &plan]));
 }
 
 #[cfg(unix)]
@@ -1476,7 +1528,10 @@ fn unrelated_unavailable_journal_reference_keeps_healthy_costs_and_retention() {
     let after = report(&repo, &healthy);
     assert_eq!(after["sessions"], before["sessions"]);
     assert_eq!(after["union"], before["union"]);
-    stdout(repo.arc(&repo.root).args(["cost", "retain", &healthy]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", &healthy]),
+    );
 }
 
 #[test]
@@ -1525,7 +1580,10 @@ fn bad_ledger_records_and_imports_preserve_healthy_session_figures() {
         } else {
             assert_eq!(after["union"], before["union"]);
         }
-        let retained = stdout(repo.arc(&repo.root).args(["cost", "retain", &healthy]));
+        let retained = stdout(
+            repo.arc(&repo.root)
+                .args(["run", "cost", "retain", &healthy]),
+        );
         assert!(
             retained.contains("retained: pi:healthy-ledger"),
             "{retained}"
@@ -1576,7 +1634,7 @@ fn unreadable_change_opening_preserves_sessions_with_uncertain_journal_membershi
         Some(0.02)
     );
     assert!(usd(&direct["union"]).is_none());
-    let retained = stdout(repo.arc(&repo.root).args(["cost", "retain", &plan]));
+    let retained = stdout(repo.arc(&repo.root).args(["run", "cost", "retain", &plan]));
     assert!(retained.contains("retained: pi:healthy-plan"));
     assert!(retained.contains("retained: pi:readable-peer"));
 }
@@ -1609,7 +1667,7 @@ fn an_unrelated_nonportable_binding_preserves_healthy_costs() {
     assert!(!after.to_string().contains(locator.to_str().unwrap()));
     let retained = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "retain", "healthy-binding"]),
+            .args(["run", "cost", "retain", "healthy-binding"]),
     );
     assert!(retained.contains("retained: pi:healthy-binding"));
 }
@@ -1626,7 +1684,7 @@ fn corrupt_retained_facts_do_not_spoil_healthy_fresh_figures() {
     );
     stdout(
         repo.arc(&repo.root)
-            .args(["cost", "retain", "fresh-healthy"]),
+            .args(["run", "cost", "retain", "fresh-healthy"]),
     );
     let before = report(&repo, "fresh-healthy");
     for entry in fs::read_dir(repo.root.join(".git/arc/repository/events")).unwrap() {
@@ -1651,7 +1709,7 @@ fn corrupt_retained_facts_do_not_spoil_healthy_fresh_figures() {
     assert_eq!(after["coverage"]["ledger"]["status"], "incomplete");
     let retained = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "retain", "fresh-healthy"]),
+            .args(["run", "cost", "retain", "fresh-healthy"]),
     );
     assert!(retained.contains("retained: pi:fresh-healthy"));
 }
@@ -1680,7 +1738,10 @@ fn unavailable_source_journal_preserves_independent_change_costs() {
     assert!(usd(&item["inclusive"]).is_none());
     assert_eq!(view["coverage"]["selection"]["status"], "incomplete");
     assert_eq!(usd(&view["sessions"][0]["totals"]), Some(0.03));
-    stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", &change]),
+    );
 }
 
 #[test]
@@ -1688,7 +1749,7 @@ fn an_unreadable_target_without_any_readable_dispatch_refuses() {
     let repo = Repo::new();
     let output = repo
         .arc(&repo.root)
-        .args(["cost", "show", "missing-plan.md", "--json"])
+        .args(["run", "cost", "show", "missing-plan.md", "--json"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -1847,7 +1908,10 @@ fn mixed_zero_and_positive_request_prices_remain_qualified_after_retention() {
         coverage,
         &json!({"measured": 1, "missing": 0, "unpriced": 1})
     );
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "mixed-price"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "mixed-price"]),
+    );
     fs::remove_file(path).unwrap();
     assert_eq!(report(&repo, "mixed-price")["union"], fresh["union"]);
 }
@@ -1940,7 +2004,10 @@ fn a_claude_total_reports_its_residual_per_counter_and_retains_it() {
         "{fresh}"
     );
     assert!(!fresh.to_string().contains(repo.home.to_str().unwrap()));
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "residual"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "residual"]),
+    );
     fs::remove_file(path).unwrap();
     let rotated = super::cost::report(&repo, "residual");
     assert_eq!(
@@ -2055,7 +2122,10 @@ fn retained_source_mismatch_residual_replays_and_exports_preserving_primary_tota
         let fresh_row = session(&fresh, &format!("claude:{id}"));
         let expected_digest = fresh_row["measurement"]["digest"].clone();
         let expected_frontier = fresh_row["measurement"]["frontier"].clone();
-        stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
+        stdout(
+            repo.arc(&repo.root)
+                .args(["run", "cost", "retain", &change]),
+        );
 
         let mut rewrote = false;
         for entry in fs::read_dir(repo.root.join(".git/arc/repository/events")).unwrap() {
@@ -2111,7 +2181,7 @@ fn retained_source_mismatch_residual_replays_and_exports_preserving_primary_tota
 
         let detail = stdout(
             repo.arc(&repo.root)
-                .args(["cost", "show", "--detail", &change]),
+                .args(["run", "cost", "show", "--detail", &change]),
         );
         assert!(detail.contains(reason), "{detail}");
         assert!(!detail.contains(repo.home.to_str().unwrap()), "{detail}");
@@ -2119,16 +2189,20 @@ fn retained_source_mismatch_residual_replays_and_exports_preserving_primary_tota
         // Bundle export and import preserve the portable mismatch reason and primary totals.
         let bundle = repo.home.join("residual-mismatch-bundle.json");
         stdout(repo.arc(&repo.root).args([
+            "replica",
+            "bundle",
             "export",
             &change,
             "--output",
             bundle.to_str().unwrap(),
         ]));
         let peer = Repo::new();
-        stdout(
-            peer.arc(&peer.root)
-                .args(["import", bundle.to_str().unwrap()]),
-        );
+        stdout(peer.arc(&peer.root).args([
+            "replica",
+            "bundle",
+            "import",
+            bundle.to_str().unwrap(),
+        ]));
         let imported = report(&peer, &change);
         let imported_row = session(&imported, &format!("claude:{id}"));
         assert_eq!(
@@ -2174,7 +2248,7 @@ fn a_written_zero_cost_beside_usage_stays_unpriced() {
     );
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--detail", "zero-total"]),
+            .args(["run", "cost", "show", "--detail", "zero-total"]),
     );
     assert!(!text.contains(" 0 USD"), "{text}");
 }
@@ -2300,7 +2374,10 @@ fn tampered_retained_accounting_fields_degrade_field_by_field() {
         "pi",
         "tampered-pi",
     );
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "tampered"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "tampered"]),
+    );
     let leak = "/home/user/recording.jsonl";
     for entry in fs::read_dir(repo.root.join(".git/arc/repository/events")).unwrap() {
         let path = entry.unwrap().path();
@@ -2562,7 +2639,7 @@ fn a_stopped_request_and_an_unreadable_record_qualify_every_category_by_type() {
     );
     stdout(
         repo.arc(&repo.root)
-            .args(["cost", "retain", "stopped-unreadable"]),
+            .args(["run", "cost", "retain", "stopped-unreadable"]),
     );
     fs::remove_file(path).unwrap();
     let retained = report(&repo, "stopped-unreadable");
@@ -2630,7 +2707,7 @@ fn tampered_retained_disjoint_gaps_degrade_category_by_category() {
     );
     stdout(
         repo.arc(&repo.root)
-            .args(["cost", "retain", "tampered-gaps"]),
+            .args(["run", "cost", "retain", "tampered-gaps"]),
     );
     let leak = "/home/user/recording.jsonl";
     for entry in fs::read_dir(repo.root.join(".git/arc/repository/events")).unwrap() {
@@ -2672,7 +2749,10 @@ fn retained_disjoint_facts_without_category_gaps_are_not_complete() {
         "pi",
         "no-gaps",
     );
-    stdout(repo.arc(&repo.root).args(["cost", "retain", "no-gaps"]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", "no-gaps"]),
+    );
     for entry in fs::read_dir(repo.root.join(".git/arc/repository/events")).unwrap() {
         let path = entry.unwrap().path();
         let mut event: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -2832,7 +2912,7 @@ fn a_lead_acting_on_two_changes_is_divided_by_span_beside_its_whole_figure() {
     }
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--detail", &first]),
+            .args(["run", "cost", "show", "--detail", &first]),
     );
     assert!(text.contains("pi:lead-session"), "{text}");
     assert!(
@@ -2891,7 +2971,7 @@ fn retention_keeps_a_participant_and_prices_it_after_its_source_is_deleted() {
     integrated_by(&repo, "second", LEAD, &[]);
 
     let fresh = report(&repo, &first);
-    let output = stdout(repo.arc(&repo.root).args(["cost", "retain", &first]));
+    let output = stdout(repo.arc(&repo.root).args(["run", "cost", "retain", &first]));
     assert!(output.contains("retained: pi:lead-session"), "{output}");
     fs::remove_file(path).unwrap();
 
@@ -2907,7 +2987,7 @@ fn retention_keeps_a_participant_and_prices_it_after_its_source_is_deleted() {
     );
     assert_eq!(rotated["union"], fresh["union"], "{rotated}");
     // Retaining again records nothing new.
-    let again = stdout(repo.arc(&repo.root).args(["cost", "retain", &first]));
+    let again = stdout(repo.arc(&repo.root).args(["run", "cost", "retain", &first]));
     assert!(again.contains("pi:lead-session"), "{again}");
 }
 
@@ -3059,7 +3139,10 @@ fn participant_facts_carry_no_locator() {
     let repo = Repo::new();
     pi_recording(&repo, LEAD, &[0.2], false);
     let change = integrated_by(&repo, "private", LEAD, &[]);
-    stdout(repo.arc(&repo.root).args(["cost", "retain", &change]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "retain", &change]),
+    );
     let home = repo.home.to_string_lossy().to_string();
     let mut retained = 0;
     for entry in fs::read_dir(repo.root.join(".git/arc/repository/events")).unwrap() {
@@ -3073,7 +3156,7 @@ fn participant_facts_carry_no_locator() {
     assert_eq!(retained, 1);
     let view = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", &change, "--json"]),
+            .args(["run", "cost", "show", &change, "--json"]),
     );
     assert!(!view.contains(&home), "{view}");
 }
@@ -3217,7 +3300,7 @@ fn shipped_change(repo: &Repo, slug: &str) -> Shipped {
 fn commit_view(repo: &Repo, commit: &str) -> Value {
     let view = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", commit, "--json"]),
+            .args(["run", "cost", "show", "--commit", commit, "--json"]),
     );
     assert_eq!(view["schema"], "arc-cost-commit/1", "{view}");
     view
@@ -3260,10 +3343,11 @@ fn a_commit_of_a_two_commit_change_shows_the_changes_figures_and_its_executor_ru
     let second = commit_view(&repo, &shipped.second);
     assert_eq!(second["position"], json!({"index": 2, "of": 2}), "{second}");
 
-    let text = stdout(
-        repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &shipped.first]),
-    );
+    let text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["run", "cost", "show", "--commit", &shipped.first]),
+        );
     assert!(text.contains("commit 1 of 2"), "{text}");
     assert!(
         text.contains("shared by the change's 2 commits; no figure is per commit"),
@@ -3283,7 +3367,7 @@ fn a_commit_outside_every_change_answers_that_none_records_it() {
 
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &init]),
+            .args(["run", "cost", "show", "--commit", &init]),
     );
     assert!(text.contains("no change records this commit"), "{text}");
     assert!(!text.contains("harness-calculated"), "{text}");
@@ -3319,10 +3403,11 @@ fn a_reviewed_by_trailer_maps_to_the_participant_that_approved_and_an_unrecorded
     let unrecorded = trailer_row(&second, "Reviewed-by");
     assert_eq!(unrecorded["status"], "no-session-recorded", "{second}");
     assert_eq!(unrecorded["sessions"], json!([]), "{second}");
-    let text = stdout(
-        repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &shipped.second]),
-    );
+    let text =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["run", "cost", "show", "--commit", &shipped.second]),
+        );
     assert!(text.contains("no session recorded"), "{text}");
 }
 
@@ -3336,7 +3421,10 @@ fn a_note_is_the_commit_view_as_text_and_reads_incomplete_until_a_refresh() {
     fs::write(&recording, body).unwrap();
     let shipped = shipped_change(&repo, "two");
 
-    stdout(repo.arc(&repo.root).args(["cost", "note", &shipped.change]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "note", &shipped.change]),
+    );
     for commit in [&shipped.first, &shipped.second] {
         let note = note_of(&repo, commit);
         let opening = note.lines().next().unwrap();
@@ -3357,7 +3445,7 @@ fn a_note_is_the_commit_view_as_text_and_reads_incomplete_until_a_refresh() {
         &repo.root,
         &["notes", "--ref=arc-cost", "list", &shipped.first],
     );
-    let output = stdout(repo.arc(&repo.root).args(["cost", "note", "--all"]));
+    let output = stdout(repo.arc(&repo.root).args(["run", "cost", "note", "--all"]));
     assert!(output.contains(&shipped.first[..12]), "{output}");
     for commit in [&shipped.first, &shipped.second] {
         let note = note_of(&repo, commit);
@@ -3371,7 +3459,7 @@ fn a_note_is_the_commit_view_as_text_and_reads_incomplete_until_a_refresh() {
     assert_ne!(before, after);
 
     // A refresh with nothing to change leaves every note as it is.
-    let settled = stdout(repo.arc(&repo.root).args(["cost", "note", "--all"]));
+    let settled = stdout(repo.arc(&repo.root).args(["run", "cost", "note", "--all"]));
     assert!(settled.contains("unchanged"), "{settled}");
     let again = git_out(
         &repo.root,
@@ -3402,7 +3490,10 @@ fn a_note_for_a_commit_resolves_to_its_change_and_never_reaches_a_push_refspec()
     );
     let shipped = shipped_change(&repo, "two");
 
-    stdout(repo.arc(&repo.root).args(["cost", "note", &shipped.second]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "note", &shipped.second]),
+    );
     assert!(note_of(&repo, &shipped.first).starts_with("arc cost as of"));
     assert!(note_of(&repo, &shipped.second).starts_with("arc cost as of"));
     let config = fs::read_to_string(repo.root.join(".git/config")).unwrap();
@@ -3423,7 +3514,7 @@ fn a_note_carries_no_path_link_or_raw_error_text_even_from_a_tampered_retained_f
     let shipped = shipped_change(&repo, "two");
     stdout(
         repo.arc(&repo.root)
-            .args(["cost", "retain", &shipped.change]),
+            .args(["run", "cost", "retain", &shipped.change]),
     );
     let values = stdout(repo.arc(&repo.root).args(["events", "--repository"]));
     for mut held in values
@@ -3450,7 +3541,10 @@ fn a_note_carries_no_path_link_or_raw_error_text_even_from_a_tampered_retained_f
     )
     .unwrap();
 
-    stdout(repo.arc(&repo.root).args(["cost", "note", &shipped.change]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "note", &shipped.change]),
+    );
     let home = repo.home.display().to_string();
     for commit in [&shipped.first, &shipped.second] {
         let note = note_of(&repo, commit);
@@ -3490,7 +3584,7 @@ fn note_refresh_keeps_distinct_stores_and_rechecks_codex_lineage() {
         let output = stdout(
             repo.arc(&repo.root)
                 .env("ARC_TEST_LEDGER_READS", &path)
-                .args(["cost", "note", target]),
+                .args(["run", "cost", "note", target]),
         );
         let counts: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         (
@@ -3530,7 +3624,7 @@ fn run_cost_grouped_subcommands_match_top_level_cost() {
 
     let flat = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", &change, "--json"]),
+            .args(["run", "cost", "show", &change, "--json"]),
     );
     let grouped = json_stdout(
         repo.arc(&repo.root)
@@ -3550,7 +3644,7 @@ fn run_cost_grouped_subcommands_match_top_level_cost() {
         .success();
     let flat_note = repo
         .arc(&repo.root)
-        .args(["cost", "note", &change])
+        .args(["run", "cost", "note", &change])
         .output()
         .unwrap();
     let grouped_note = repo

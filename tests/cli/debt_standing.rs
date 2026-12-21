@@ -159,7 +159,7 @@ fn assert_newer_approval_leaves_no_debt(rebase: bool) {
     let status = json_stdout(repo.arc(&repo.root).args(["status", slug, "--json"]));
     assert_eq!(status["debt_outstanding"], false, "{status}");
     assert!(status["debt_standing"].is_null(), "{status}");
-    assert!(stdout(repo.arc(&repo.root).args(["query", "--debt"]))
+    assert!(stdout(repo.arc(&repo.root).args(["list", "--debt"]))
         .trim()
         .is_empty());
     let debt_event = draft["debt"]["event_id"].as_str().unwrap();

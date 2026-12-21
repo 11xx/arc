@@ -79,6 +79,8 @@ impl Delivery {
         let head = source.head(&source.root);
         let input = source.home.join("delivery ; $.json");
         stdout(source.arc(&source.root).args([
+            "replica",
+            "bundle",
             "export",
             &change,
             "--output",
@@ -114,6 +116,7 @@ impl Delivery {
     fn command(&self) -> AssertCommand {
         let mut command = self.receiver.arc(&self.receiver.root);
         command.env("ARC_ROLE", "lead").args([
+            "replica",
             "accept",
             self.input.to_str().unwrap(),
             "--branch",
@@ -200,6 +203,7 @@ fn accept_delivery_digest_refusal_is_side_effect_free() {
     let mut command = d.receiver.arc(&d.receiver.root);
     let output = command
         .args([
+            "replica",
             "accept",
             d.input.to_str().unwrap(),
             "--branch",
@@ -279,6 +283,8 @@ fn rebased_delivery_names_publishing_remedy(record_rewrite: bool) {
             .success();
     }
     stdout(d.source.arc(&d.source.root).args([
+        "replica",
+        "bundle",
         "export",
         &d.change,
         "--output",
@@ -417,6 +423,8 @@ fn accept_delivery_requires_lead_and_paired_authority() {
 impl Delivery {
     fn export(&self) {
         stdout(self.source.arc(&self.source.root).args([
+            "replica",
+            "bundle",
             "export",
             &self.change,
             "--output",
@@ -612,6 +620,8 @@ fn accept_delivery_retry_preserves_patchset_and_attribution() {
 impl Delivery {
     fn import(&self) {
         stdout(self.receiver.arc(&self.receiver.root).args([
+            "replica",
+            "bundle",
             "import",
             self.input.to_str().unwrap(),
             "--publisher",
@@ -1230,6 +1240,7 @@ fn accept_delivery_text_reports_partial_signing_effects_before_refusal() {
         .arc(&d.receiver.root)
         .env("ARC_ROLE", "lead")
         .args([
+            "replica",
             "accept",
             d.input.to_str().unwrap(),
             "--branch",
@@ -1744,6 +1755,7 @@ fn accept_delivery_text_binding_failure_names_retained_owner_and_unpublished_bin
         .arc(&d.receiver.root)
         .env("ARC_ROLE", "lead")
         .args([
+            "replica",
             "accept",
             d.input.to_str().unwrap(),
             "--branch",
@@ -1810,6 +1822,8 @@ impl Delivery {
         ]));
         let sidecar = self.source.home.join("delivery.custody");
         stdout(self.source.arc(&self.source.root).args([
+            "replica",
+            "bundle",
             "export",
             &self.change,
             "--output",
@@ -2005,7 +2019,7 @@ fn accept_delivery_preflight_refuses_a_change_its_landing_integrated() {
         .receiver
         .arc(&d.receiver.root)
         .env("ARC_ROLE", "lead")
-        .args(["land", &d.change])
+        .args(["integrate", "--together", &d.change])
         .output()
         .unwrap();
     assert!(
@@ -2170,6 +2184,7 @@ fn accept_succeeds_for_unrelated_change_despite_unlanded_rewrite_conflict() {
     d.receiver
         .arc(&other_wt)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -2350,6 +2365,7 @@ fn accept_succeeds_under_facts_only_policy_despite_unrelated_untrusted_rewrites(
         .arc(&unrelated_wt)
         .env("ARC_ACTOR", "worker")
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -2406,6 +2422,8 @@ fn accept_succeeds_under_facts_only_policy_despite_unrelated_untrusted_rewrites(
     // Export the fresh delivery change with default scoped delivery (`change-closure`).
     let scoped_path = d.source.home.join("scoped-delivery.json");
     let export_summary = json_stdout(d.source.arc(&d.source.root).args([
+        "replica",
+        "bundle",
         "export",
         &d.change,
         "--output",
@@ -2425,6 +2443,8 @@ fn accept_succeeds_under_facts_only_policy_despite_unrelated_untrusted_rewrites(
     // Explicit `--scope full-repository` stays distinct and carries the unrelated rewrites.
     let broad_path = d.source.home.join("broad-delivery.json");
     let broad_summary = json_stdout(d.source.arc(&d.source.root).args([
+        "replica",
+        "bundle",
         "export",
         &d.change,
         "--scope",
@@ -2567,6 +2587,8 @@ fn accept_refuses_required_unauthorized_rewrite_atomically_with_remedy() {
 
     let bundle_path = d.source.home.join("required-rw-delivery.json");
     stdout(d.source.arc(&d.source.root).args([
+        "replica",
+        "bundle",
         "export",
         &d.change,
         "--output",
@@ -2747,7 +2769,7 @@ fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_o
         authority
             .arc(&authority.root)
             .env("ARC_ACTOR", "lead-auth")
-            .args(["rewrite", "sign"]),
+            .args(["history", "rewrite", "sign"]),
     );
     let unrelated_repo_events: Vec<String> =
         fs::read_dir(authority.root.join(".git/arc/repository/events"))
@@ -2808,6 +2830,7 @@ fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_o
     // Rewrite commit trailers so ps1_head is retained under refs/arc/retained/<change>/*
     // (unreachable from refs/heads/<branch>) and snapshot ps-02 at the rewritten head.
     stdout(worker.arc(&worker.root).env("ARC_ACTOR", "worker").args([
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -2845,6 +2868,8 @@ fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_o
     let worker_bundle = worker.home.join("worker-delivery.json");
     let worker_git_bundle = worker.home.join("worker-delivery.git.bundle");
     stdout(worker.arc(&worker.root).args([
+        "replica",
+        "bundle",
         "export",
         &change,
         "--output",
@@ -2931,6 +2956,7 @@ fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_o
         .env("ARC_ACTOR", "lead-auth")
         .env("ARC_ROLE", "lead")
         .args([
+            "replica",
             "accept",
             worker_bundle.to_str().unwrap(),
             "--branch",
@@ -2968,6 +2994,7 @@ fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_o
         .env("ARC_ACTOR", "lead-auth")
         .env("ARC_ROLE", "lead")
         .args([
+            "replica",
             "accept",
             worker_bundle.to_str().unwrap(),
             "--branch",
@@ -2993,6 +3020,7 @@ fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_o
         .env("ARC_ACTOR", "lead-auth")
         .env("ARC_ROLE", "lead")
         .args([
+            "replica",
             "accept",
             worker_bundle.to_str().unwrap(),
             "--branch",
@@ -3062,6 +3090,8 @@ fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_o
     let return_bundle = authority.home.join("return-closure.json");
     let return_git_bundle = authority.home.join("return-closure.git.bundle");
     let return_export = json_stdout(authority.arc(&authority.root).args([
+        "replica",
+        "bundle",
         "export",
         &change,
         "--output",
@@ -3090,6 +3120,8 @@ fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_o
     worker
         .arc(&worker.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             return_bundle.to_str().unwrap(),
             "--publisher",
@@ -3106,6 +3138,8 @@ fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_o
         &["bundle", "unbundle", return_git_bundle.to_str().unwrap()],
     );
     let imported = json_stdout(worker.arc(&worker.root).args([
+        "replica",
+        "bundle",
         "import",
         return_bundle.to_str().unwrap(),
         "--publisher",
@@ -3119,6 +3153,8 @@ fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_o
 
     // Repeat return import is idempotent.
     let imported_again = json_stdout(worker.arc(&worker.root).args([
+        "replica",
+        "bundle",
         "import",
         return_bundle.to_str().unwrap(),
         "--publisher",

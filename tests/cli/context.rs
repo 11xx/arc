@@ -424,7 +424,7 @@ fn session_link_stays_out_of_git_messages_trailers_and_changelog() {
         let rewrite = repo
             .arc(&worktree)
             .args([
-                "rewrite",
+                "history", "rewrite",
                 "trailers",
                 "--from",
                 "HEAD",
@@ -493,7 +493,7 @@ fn resume_json_uses_arc_resume_schema() {
     let output = stdout(repo.arc(&repo.root).args(["begin", "contextual"]));
     let change_id = opened_change_id(&output);
     let worktree = repo.home.join(".worktrees/repo-contextual");
-    let output = stdout(repo.arc(&worktree).args(["resume", "--json"]));
+    let output = stdout(repo.arc(&worktree).args(["catchup", &change_id, "--json"]));
     let value: serde_json::Value = serde_json::from_str(&output).unwrap();
 
     assert_eq!(value["schema"], "arc-resume/8");
@@ -509,36 +509,30 @@ fn resume_reports_worktree_state_and_head_drift() {
     let worktree = repo.home.join(".worktrees/repo-resume-worktree");
 
     repo.arc(&worktree)
-        .arg("resume")
+        .args(["catchup", "resume-worktree"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "Branch head: no patchset recorded",
-        ))
-        .stdout(predicate::str::contains("Uncommitted edits: absent"));
+        .stdout(predicate::str::contains("(no patchset)"))
+        .stdout(predicate::str::contains("(clean)"));
 
     repo.commit(&worktree, "first.txt", "first\n", "test: add first");
     stdout(repo.arc(&worktree).arg("snapshot"));
 
     repo.arc(&worktree)
-        .arg("resume")
+        .args(["catchup", "resume-worktree"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("## Worktree"))
-        .stdout(predicate::str::contains(
-            "Branch head: matches the newest patchset",
-        ))
-        .stdout(predicate::str::contains("Uncommitted edits: absent"));
+        .stdout(predicate::str::contains("Where:"))
+        .stdout(predicate::str::contains("(matches patchset)"))
+        .stdout(predicate::str::contains("(clean)"));
 
     repo.commit(&worktree, "second.txt", "second\n", "test: add second");
     repo.arc(&worktree)
-        .arg("resume")
+        .args(["catchup", "resume-worktree"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "Branch head: has moved past the newest patchset",
-        ))
-        .stdout(predicate::str::contains("Uncommitted edits: absent"));
+        .stdout(predicate::str::contains("(moved past patchset)"))
+        .stdout(predicate::str::contains("(clean)"));
 }
 
 #[test]
@@ -550,7 +544,7 @@ fn prompt_is_empty_outside_change_worktree() {
         .success();
 
     repo.arc(&repo.home)
-        .arg("prompt")
+        .args(["status", "--line"])
         .assert()
         .success()
         .stdout("");
@@ -932,6 +926,8 @@ fn ambiguous_codex_prefix_keeps_session_resolution_unknown() {
     let bundle = repo.home.join("unresolved-bundle.json");
     repo.arc(&repo.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "ambiguous-codex-id",
             "--output",
@@ -947,7 +943,7 @@ fn ambiguous_codex_prefix_keeps_session_resolution_unknown() {
     deliver_git_objects(&repo, &recipient);
     recipient
         .arc(&recipient.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let imported = opened_event(&recipient, &opened_change_id(&opened));
@@ -2266,7 +2262,7 @@ fn optional_subcommand_still_rejects_usage_errors() {
     repo.arc(&repo.root).arg("nosuchcommand").assert().code(2);
     repo.arc(&repo.root).arg("--nosuchflag").assert().code(2);
     repo.arc(&repo.root)
-        .args(["inbox", "--nosuchflag"])
+        .args(["catchup", "--nosuchflag"])
         .assert()
         .code(2);
 }
@@ -2324,10 +2320,25 @@ fn without_observation(actual: &str) -> String {
 }
 
 fn startup(repo: &Repo, cwd: &Path, args: &[&str]) -> serde_json::Value {
+    let mut globals = Vec::new();
+    let mut sub = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i], "--actor" | "--harness" | "--session" | "--role") && i + 1 < args.len()
+        {
+            globals.push(args[i]);
+            globals.push(args[i + 1]);
+            i += 2;
+        } else {
+            sub.push(args[i]);
+            i += 1;
+        }
+    }
     let out = repo
         .arc(cwd)
-        .args(["resume", "--startup", "--json"])
-        .args(args)
+        .args(globals)
+        .args(["catchup", "--startup", "--json"])
+        .args(sub)
         .env("ARC_SESSION", "other-CANARY")
         .env("ARC_ROLE", "implementer")
         .output()
@@ -2396,7 +2407,7 @@ fn startup_selects_occupied_dirty_checkout_without_handoff_and_preserves_evidenc
     assert_eq!(v["journal"], "inaccessible");
     assert_eq!(v["incomplete"], true);
     assert!(!v.to_string().contains(&other));
-    let text = stdout(repo.arc(&work).args(["resume", "--startup"]));
+    let text = stdout(repo.arc(&work).args(["catchup", "--startup"]));
     assert!(
         text.len() <= 8192
             && text.contains(&change)
@@ -2495,7 +2506,7 @@ fn startup_requires_checkout_agreement_and_never_falls_back_from_explicit_input(
     assert_eq!(v["safe_read"], "choose");
     for option in ["--get", "--fields"] {
         repo.arc(&work)
-            .args(["resume", "--startup", option, "schema"])
+            .args(["catchup", "--startup", option, "schema"])
             .assert()
             .failure()
             .code(2);
@@ -2565,7 +2576,7 @@ fn startup_redacts_large_private_data_and_preserves_probe_and_reference_counts()
     assert_eq!(partial["omitted"], view["omitted"]);
     let text = stdout(
         repo.arc(&work)
-            .args(["resume", "--startup", "--subject-only", &id]),
+            .args(["catchup", "--startup", "--subject-only", &id]),
     );
     assert!(
         text.len() <= 8192
@@ -2573,13 +2584,13 @@ fn startup_redacts_large_private_data_and_preserves_probe_and_reference_counts()
             && text.contains("peer-changes-unchecked")
             && text.contains("Omitted probes")
     );
-    let body = stdout(repo.arc(&work).args(["resume", "--startup"]));
+    let body = stdout(repo.arc(&work).args(["catchup", "--startup"]));
     assert!(
         body.len() <= 8192 && !body.contains("CANARY") && body.contains("Omitted probes"),
         "{body}"
     );
     assert_eq!(
-        stdout(repo.arc(&work).args(["resume", "--get", "schema"]))
+        stdout(repo.arc(&work).args(["catchup", &id, "--get", "schema"]))
             .trim()
             .trim_matches('"'),
         "arc-resume/8"
@@ -2680,7 +2691,7 @@ environment = "touch \"$HOME/CANARY\"; echo stable"
             .env_remove("ARC_SESSION")
             .env_remove("ARC_HARNESS")
             .env("CODEX_THREAD_ID", "session-a")
-            .args(["resume", "--startup", "--json"]),
+            .args(["catchup", "--startup", "--json"]),
     );
     assert_eq!(v["claim"]["owner"], "unknown", "{v}");
     assert_eq!(v["claim"]["stale"], true);
@@ -2773,7 +2784,7 @@ fn startup_counts_omitted_choices_and_cannot_hide_an_unreadable_competitor() {
 fn inspected(repo: &Repo, id: &str, reductions: u64) -> serde_json::Value {
     let out = repo
         .arc(&repo.root)
-        .args(["resume", "--startup", "--subject-only", id, "--json"])
+        .args(["catchup", "--startup", "--subject-only", id, "--json"])
         .env("ARC_TRACE", "1")
         .output()
         .unwrap();
@@ -2809,7 +2820,7 @@ fn startup_subject_only_needs_one_literal_and_distinguishes_damage_from_absence(
     let id = begin_change(&repo, "literal", None);
     let peer = begin_change(&repo, "peer", Some(&id));
     repo.arc(&repo.root)
-        .args(["resume", "--subject-only", &id])
+        .args(["catchup", "--subject-only", &id])
         .assert()
         .code(2);
     for args in [
@@ -2993,12 +3004,16 @@ fn startup_subject_only_preserves_import_localization_and_rejects_damaged_batche
     stdout(
         source
             .arc(&source.root)
-            .args(["export", &id, "--output"])
+            .args(["replica", "bundle", "export", &id, "--output"])
             .arg(&bundle),
     );
     let repo = Repo::new();
     deliver_git_objects(&source, &repo);
-    stdout(repo.arc(&repo.root).arg("import").arg(&bundle));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["replica", "bundle", "import"])
+            .arg(&bundle),
+    );
     assert!(!event_dir(&repo, &id).exists());
     let scoped = inspected(&repo, &id, 1);
     let full = startup(&repo, &repo.root, &[&id]);
@@ -3402,7 +3417,7 @@ fn startup_activity_recovers_planning_through_archive_and_retraction() {
     }
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["resume", "--startup", "--item", "road:i1"]),
+            .args(["catchup", "--startup", "--item", "road:i1"]),
     );
     assert!(
         text.len() <= 8192
@@ -3454,7 +3469,7 @@ fn startup_activity_omits_references_to_hidden_items() {
     assert_eq!(view["omitted"]["sources"], 1);
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["resume", "--startup", "--journal", file]),
+            .args(["catchup", "--startup", "--journal", file]),
     );
     assert!(text.contains("Omitted sources: 1"), "{text}");
     assert!(!text.contains("index=12"), "{text}");
@@ -3480,7 +3495,7 @@ fn startup_activity_limits_subjects_and_follows_only_published_transitions() {
         &["--subject-only"],
     ] {
         repo.arc(&repo.root)
-            .args(["resume", "--startup"])
+            .args(["catchup", "--startup"])
             .args(args)
             .args(flags)
             .assert()
@@ -3576,10 +3591,14 @@ fn startup_activity_separates_prior_briefs_conflicts_and_missing_evidence() {
         "CANARY-one",
     ]));
     let path = repo.home.join("bundle.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &id, "--output", path.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        path.to_str().unwrap(),
+    ]));
     let mut bundle: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let events = bundle["repository_events"].as_array_mut().unwrap();
     let mut duplicate = events
@@ -3593,7 +3612,7 @@ fn startup_activity_separates_prior_briefs_conflicts_and_missing_evidence() {
     fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
     stdout(
         repo.arc(&repo.root)
-            .args(["import", path.to_str().unwrap()]),
+            .args(["replica", "bundle", "import", path.to_str().unwrap()]),
     );
     fs::write(dir.join(&plan), "# CANARY 🌿\n".repeat(4000)).unwrap();
     let drift = known();
@@ -3658,7 +3677,7 @@ fn startup_activity_bounds_repeated_items_runs_and_untrusted_inputs() {
             16
         );
     }
-    let text = stdout(repo.arc(&repo.root).args(["resume", "--startup", &id]));
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--startup", &id]));
     assert!(
         text.len() <= 8192
             && text.contains("Omitted runs")
@@ -3727,14 +3746,14 @@ fn startup_activity_rootless_and_explicit_lookup_do_not_select_peers() {
         vec![
             "--change",
             &unrelated,
-            "resume",
+            "catchup",
             "--startup",
             "--item",
             "bound:i1",
         ],
-        vec!["resume", "--item", "bound:i1"],
+        vec!["catchup", "--item", "bound:i1"],
         vec![
-            "resume",
+            "catchup",
             "--startup",
             "--item",
             "bound:i1",
@@ -3859,8 +3878,25 @@ fn startup_delta_requires_private_pinned_matching_evidence_and_preserves_the_fre
         "generation-CANARY",
     ];
     let cmd = |flags: &[&str]| {
+        let mut globals = Vec::new();
+        let mut sub = Vec::new();
+        let mut i = 0;
+        while i < flags.len() {
+            if matches!(flags[i], "--actor" | "--harness" | "--session" | "--role")
+                && i + 1 < flags.len()
+            {
+                globals.push(flags[i]);
+                globals.push(flags[i + 1]);
+                i += 2;
+            } else {
+                sub.push(flags[i]);
+                i += 1;
+            }
+        }
         let mut cmd = repo.arc(&work);
-        cmd.args(["resume", "--startup", &id]).args(flags);
+        cmd.args(globals)
+            .args(["catchup", "--startup", &id])
+            .args(sub);
         cmd
     };
     let out = cmd(&identity).arg("--json").output().unwrap();
@@ -3946,11 +3982,11 @@ fn startup_delta_requires_private_pinned_matching_evidence_and_preserves_the_fre
         let (file, digest) = prior_file(&repo, &serde_json::to_vec(&bad).unwrap());
         read(&identity, &file, Some(&digest));
     }
-    let help = stdout(repo.arc(&work).args(["resume", "--help"]));
+    let help = stdout(repo.arc(&work).args(["catchup", "--help"]));
     for flag in ["--since", "--since-sha256", "--startup-context"] {
         assert!(help.contains(flag));
         repo.arc(&work)
-            .args(["resume", &id, flag, "not-startup"])
+            .args(["catchup", &id, flag, "not-startup"])
             .assert()
             .failure();
     }
@@ -3967,13 +4003,13 @@ fn startup_delta_finds_an_older_import_below_the_latest_event() {
         stdout(
             source
                 .arc(&work)
-                .args(["export", &id, "--output"])
+                .args(["replica", "bundle", "export", &id, "--output"])
                 .arg(&bundle),
         );
         stdout(
             destination
                 .arc(&destination.root)
-                .arg("import")
+                .args(["replica", "bundle", "import"])
                 .arg(&bundle),
         );
     };
@@ -3995,7 +4031,7 @@ fn startup_delta_finds_an_older_import_below_the_latest_event() {
         stdout(
             destination
                 .arc(&destination.root)
-                .args(["export", &id, "--output"])
+                .args(["replica", "bundle", "export", &id, "--output"])
                 .arg(&bundle),
         );
         let v: serde_json::Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
@@ -4028,7 +4064,8 @@ fn startup_delta_separates_active_guard_decisions_from_review_and_routing() {
     let before = compared(&repo, &work, &[&id], "session-a", None);
     stdout(
         repo.arc(&work).args([
-            "guard-decision",
+            "rounds",
+            "guard",
             &id,
             "scope-growth",
             "narrow-repair",
@@ -4278,7 +4315,7 @@ fn startup_root_cold_start_surfaces_active_series_workbenches_and_exits_without_
     fs::set_permissions(&repo_wb_path, fs::Permissions::from_mode(0o000)).unwrap();
 
     let nl = startup(&repo, &repo.root, &[]);
-    let nl_text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    let nl_text = stdout(repo.arc(&repo.root).args(["catchup", "--startup"]));
     fs::set_permissions(&repo_wb_path, fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(!repo.root.join(".git/arc").exists());
@@ -4485,7 +4522,7 @@ fn startup_root_cold_start_enforces_wire_bound_and_omits_oversize_identifiers() 
     }));
     assert!(view["omitted"]["choices"].as_u64().unwrap() >= 1, "{view}");
 
-    let text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--startup"]));
     assert!(
         text.len() <= 8192
             && !text.contains("CANARY")
@@ -4619,7 +4656,7 @@ fn startup_activity_orders_open_items_and_open_linked_changes_first_with_coheren
     let text =
         stdout(
             repo.arc(&repo.root)
-                .args(["resume", "--startup", "--journal", &series_file]),
+                .args(["catchup", "--startup", "--journal", &series_file]),
         );
     assert!(
         text.len() <= 8192
@@ -4859,7 +4896,7 @@ fn startup_sources_emit_validated_bare_filenames_and_omit_invalid_or_oversize_na
     let valid_text =
         stdout(
             repo.arc(&repo.root)
-                .args(["resume", "--startup", "--journal", &valid_todo]),
+                .args(["catchup", "--startup", "--journal", &valid_todo]),
         );
     assert!(
         valid_text.len() <= 8192
@@ -4887,7 +4924,7 @@ fn startup_sources_emit_validated_bare_filenames_and_omit_invalid_or_oversize_na
     let over_text =
         stdout(
             repo.arc(&repo.root)
-                .args(["resume", "--startup", "--journal", &oversize_todo]),
+                .args(["catchup", "--startup", "--journal", &oversize_todo]),
         );
     assert!(
         over_text.len() <= 8192
@@ -4914,7 +4951,7 @@ fn startup_sources_emit_validated_bare_filenames_and_omit_invalid_or_oversize_na
     let bad_text =
         stdout(
             repo.arc(&repo.root)
-                .args(["resume", "--startup", "--journal", bad_name]),
+                .args(["catchup", "--startup", "--journal", bad_name]),
         );
     assert!(
         bad_text.len() <= 8192
@@ -4974,7 +5011,7 @@ fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolat
     };
 
     // Orient mode (no-ledger) and journal mode (unbound) hints have no trailing spaces.
-    let no_ledger_text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    let no_ledger_text = stdout(repo.arc(&repo.root).args(["catchup", "--startup"]));
     assert_no_trailing_ws(&no_ledger_text);
     assert!(
         no_ledger_text.contains("Inspect only: arc guide orient"),
@@ -4987,7 +5024,7 @@ fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolat
 
     let plain = repo.home.join("unbound-dir");
     fs::create_dir(&plain).unwrap();
-    let unbound_text = stdout(repo.arc(&plain).args(["resume", "--startup"]));
+    let unbound_text = stdout(repo.arc(&plain).args(["catchup", "--startup"]));
     assert_no_trailing_ws(&unbound_text);
     assert!(
         unbound_text.contains("Inspect only: arc journal dir --explain"),
@@ -5040,7 +5077,7 @@ fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolat
     let choose_json = startup(&repo, &repo.root, &[]);
     assert_eq!(choose_json["safe_read"], "choose", "{choose_json}");
     assert_eq!(choose_json["exits"]["active_claims"], 0, "{choose_json}");
-    let choose_text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    let choose_text = stdout(repo.arc(&repo.root).args(["catchup", "--startup"]));
     assert_no_trailing_ws(&choose_text);
     assert!(
         choose_text.contains("Inspect only: arc resume --startup <CHANGE>")
@@ -5053,7 +5090,10 @@ fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolat
     );
 
     // Change mode: interpolated `arc log <id>` hint.
-    let change_text = stdout(repo.arc(&repo.root).args(["resume", "--startup", &open_id]));
+    let change_text = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--startup", &open_id]),
+    );
     assert_no_trailing_ws(&change_text);
     assert!(
         change_text.contains(&format!("Inspect only: arc log {open_id}")),
@@ -5081,7 +5121,7 @@ fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolat
     let series_text =
         stdout(
             repo.arc(&repo.root)
-                .args(["resume", "--startup", "--journal", &series_file]),
+                .args(["catchup", "--startup", "--journal", &series_file]),
         );
     assert_no_trailing_ws(&series_text);
     assert!(
@@ -5116,7 +5156,7 @@ fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolat
     assert_eq!(i1_view["items"][0]["change_id"], done_id);
     let i1_text = stdout(
         repo.arc(&repo.root)
-            .args(["resume", "--startup", "--item", "ergo:i1"]),
+            .args(["catchup", "--startup", "--item", "ergo:i1"]),
     );
     assert_no_trailing_ws(&i1_text);
     assert!(
@@ -5127,7 +5167,7 @@ fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolat
         "{i1_text}"
     );
     let i1_by_file_text = stdout(repo.arc(&repo.root).args([
-        "resume",
+        "catchup",
         "--startup",
         "--item",
         &format!("{series_file}:i1"),
@@ -5141,7 +5181,7 @@ fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolat
     // Unlinked item (`--item ergo:i3`): keeps `state=open` in text and shows bare source filename.
     let i3_text = stdout(
         repo.arc(&repo.root)
-            .args(["resume", "--startup", "--item", "ergo:i3"]),
+            .args(["catchup", "--startup", "--item", "ergo:i3"]),
     );
     assert_no_trailing_ws(&i3_text);
     assert!(
@@ -5181,7 +5221,7 @@ fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolat
     let active_text =
         stdout(
             repo.arc(&repo.root)
-                .args(["resume", "--startup", "--item", "ergo:i3"]),
+                .args(["catchup", "--startup", "--item", "ergo:i3"]),
         );
     assert_no_trailing_ws(&active_text);
     assert!(
@@ -5340,7 +5380,7 @@ fn startup_surfaces_compact_privacy_safe_decision_basis_and_tracks_corrections()
     // Text view is readable, stays under 8192 bytes, and keeps CANARY out.
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["resume", "--startup", "--journal", &decision]),
+            .args(["catchup", "--startup", "--journal", &decision]),
     );
     assert!(
         text.len() <= 8192
@@ -5461,9 +5501,9 @@ fn startup_makes_zero_t3_projection_reads_and_emits_no_t3_delegates() {
     );
 
     for args in [
-        vec!["resume", "--startup", "--json"],
-        vec!["resume", "--startup", &change_id, "--json"],
-        vec!["resume", "--startup"],
+        vec!["catchup", "--startup", "--json"],
+        vec!["catchup", "--startup", &change_id, "--json"],
+        vec!["catchup", "--startup"],
     ] {
         let output = repo
             .arc(&wt)
@@ -5543,7 +5583,7 @@ fn startup_distinguishes_open_planning_rows_from_retired_delivery() {
     assert_eq!(view["recent_retirements"][0]["conclusion"], conclusion);
     assert_eq!(view["recent_retirements"][0]["complete"], 1);
     assert_eq!(view["recent_retirements"][0]["total"], 1);
-    let text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--startup"]));
     assert!(
         text.contains(&conclusion) && !text.contains("CANARY"),
         "{text}"
@@ -5585,40 +5625,44 @@ fn derived_handoff_links_survive_no_brief_and_report_head_drift_in_both_directio
     assert_eq!(reverse["advisory_handoff"], expected);
     assert_eq!(reverse["linked_changes"][0]["change_id"], change);
     assert!(reverse["change_id"].is_null());
-    let ordinary = json_stdout(repo.arc(&repo.root).args(["resume", &change, "--json"]));
+    let ordinary = json_stdout(repo.arc(&repo.root).args(["catchup", &change, "--json"]));
     assert_eq!(ordinary["journal"]["advisory_handoff"], expected);
     assert_eq!(ordinary["journal"]["open_items"][0]["file"], file);
     assert!(startup(&repo, &work, &["--subject-only", &change])["advisory_handoff"].is_null());
-    for args in [
-        vec!["resume"],
-        vec!["resume", "--startup"],
-        vec!["resume", "--startup", "--journal", file],
+    for (is_summary, args) in [
+        (true, vec!["catchup", &change]),
+        (false, vec!["catchup", "--startup"]),
+        (false, vec!["catchup", "--startup", "--journal", file]),
     ] {
         let text = stdout(repo.arc(&work).args(&args));
         assert!(
             text.contains(file) && text.to_lowercase().contains("advisory"),
             "{text}"
         );
-        if args.len() > 1 {
+        if !is_summary {
             assert!(text.len() <= 8192 && !text.contains("CANARY"), "{text}");
         }
         if args.len() <= 2 {
-            let action = if args.len() == 1 {
-                "arc integrate "
+            if is_summary {
+                assert!(
+                    text.contains("arc integrate ")
+                        && text
+                            .contains("Read the advisory handoff before acting on the next step."),
+                    "{text}"
+                );
             } else {
-                "action=integrate"
-            };
-            assert!(
-                text.find(file).unwrap() < text.find(action).unwrap(),
-                "{text}"
-            );
+                assert!(
+                    text.find(file).unwrap() < text.find("action=integrate").unwrap(),
+                    "{text}"
+                );
+            }
         }
     }
     repo.commit(&work, "after", "after", "test: advance branch");
     for view in [
         startup(&repo, &work, &[]),
         startup(&repo, &repo.root, &["--journal", file]),
-        json_stdout(repo.arc(&work).args(["resume", "--json"]))["journal"].clone(),
+        json_stdout(repo.arc(&work).args(["catchup", &change, "--json"]))["journal"].clone(),
     ] {
         assert_eq!(
             view["advisory_handoff"]["head_status"], "mismatch",
@@ -5742,7 +5786,7 @@ fn derived_handoff_links_keep_the_spooled_observation_and_withhold_oversize_name
         assert!(view["gaps"].to_string().contains("source-name-omitted"));
         assert!(!view.to_string().contains(&topic));
     }
-    assert!(stdout(repo.arc(&work).arg("resume")).contains(file));
+    assert!(stdout(repo.arc(&work).args(["catchup", &change])).contains(file));
 }
 
 #[test]
@@ -5826,7 +5870,7 @@ fn startup_choices_group_by_active_series_report_typed_stage_and_name_omitted_ca
     assert_eq!(c_ungrouped["stage"], "snapshotted", "{c_ungrouped}");
     assert_eq!(c_ungrouped["has_patchset"], true, "{c_ungrouped}");
 
-    let text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--startup"]));
     assert!(text.len() <= 8192, "exceeded 8 KiB: {}", text.len());
     assert!(!text.contains("CANARY"), "leaked canary:\n{text}");
     for (i, line) in text.lines().enumerate() {
@@ -6011,7 +6055,7 @@ fn startup_planning_only_surfaces_open_items_questions_lanes_and_recent_session_
     fs::set_permissions(&wb_path, fs::Permissions::from_mode(0o000)).unwrap();
 
     let view = startup(&repo, &repo.root, &[]);
-    let text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--startup"]));
     fs::set_permissions(&wb_path, fs::Permissions::from_mode(0o755)).unwrap();
 
     assert_eq!(view["selection"], "no-ledger", "{view}");
@@ -6301,7 +6345,7 @@ fn startup_flags_concluded_plans_without_leaking_prose_or_claiming_active_planni
     );
 
     let view = startup(&repo, &repo.root, &[]);
-    let text = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--startup"]));
 
     assert_eq!(view["schema"], "arc-startup/1", "{view}");
     assert_eq!(view["selection"], "no-ledger", "{view}");
@@ -6348,7 +6392,7 @@ fn startup_flags_concluded_plans_without_leaking_prose_or_claiming_active_planni
     let follow_todo = write_artifact("fari-overlay", "todo", "# CANARY follow-up todo\n");
 
     let view2 = startup(&repo, &repo.root, &[]);
-    let text2 = stdout(repo.arc(&repo.root).args(["resume", "--startup"]));
+    let text2 = stdout(repo.arc(&repo.root).args(["catchup", "--startup"]));
     fs::set_permissions(&t3_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
     assert_eq!(view2["safe_read"], "planning", "{view2}");
@@ -6612,7 +6656,7 @@ fn catchup_startup_parity_flags_and_t3_privacy_wall() {
     let resume_so =
         json_stdout(
             repo.arc(&wt)
-                .args(["resume", "--startup", "--subject-only", &id, "--json"]),
+                .args(["catchup", "--startup", "--subject-only", &id, "--json"]),
         );
     assert_eq!(catchup_so["schema"], "arc-startup/1");
     assert_eq!(catchup_so["incomplete"], true);
@@ -6627,7 +6671,7 @@ fn catchup_startup_parity_flags_and_t3_privacy_wall() {
         "--json",
     ]));
     let resume_item = json_stdout(repo.arc(&repo.root).args([
-        "resume",
+        "catchup",
         "--startup",
         "--item",
         "parity-series:i1",
@@ -6645,7 +6689,7 @@ fn catchup_startup_parity_flags_and_t3_privacy_wall() {
         "--json",
     ]));
     let resume_journal = json_stdout(repo.arc(&repo.root).args([
-        "resume",
+        "catchup",
         "--startup",
         "--journal",
         &note_file,

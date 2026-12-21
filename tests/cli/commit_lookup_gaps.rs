@@ -47,7 +47,7 @@ fn an_unreadable_change_turns_a_no_match_into_the_gap() {
 
     let assert = repo
         .arc(&repo.root)
-        .args(["cost", "show", "--commit", &commit, "--json"])
+        .args(["run", "cost", "show", "--commit", &commit, "--json"])
         .assert()
         .success();
     let output = assert.get_output();
@@ -68,14 +68,14 @@ fn an_unreadable_change_turns_a_no_match_into_the_gap() {
 
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &commit]),
+            .args(["run", "cost", "show", "--commit", &commit]),
     );
     assert!(!text.contains("no change records this commit"), "{text}");
     assert!(text.contains(&unreadable), "{text}");
 
     let refused = repo
         .arc(&repo.root)
-        .args(["cost", "note", &commit])
+        .args(["run", "cost", "note", &commit])
         .assert()
         .failure();
     let stderr = String::from_utf8_lossy(&refused.get_output().stderr).to_string();
@@ -98,7 +98,7 @@ fn a_match_beside_an_unreadable_change_is_qualified() {
 
     let view = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &commit, "--json"]),
+            .args(["run", "cost", "show", "--commit", &commit, "--json"]),
     );
     assert_eq!(view["change"]["id"], visible, "{view:#}");
     assert_eq!(view["lookup"]["status"], "may-not-be-unique", "{view:#}");
@@ -109,12 +109,12 @@ fn a_match_beside_an_unreadable_change_is_qualified() {
     );
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &commit]),
+            .args(["run", "cost", "show", "--commit", &commit]),
     );
     assert!(text.contains("may not be unique"), "{text}");
 
     // A note written from that lookup carries the same qualification.
-    stdout(repo.arc(&repo.root).args(["cost", "note", &commit]));
+    stdout(repo.arc(&repo.root).args(["run", "cost", "note", &commit]));
     let note = String::from_utf8(
         std::process::Command::new("git")
             .args(["notes", "--ref=arc-cost", "show", &commit])
@@ -137,7 +137,7 @@ fn a_complete_lookup_carries_no_qualification() {
     let (_, commit) = snapshotted(&repo, "visible");
     let view = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &commit, "--json"]),
+            .args(["run", "cost", "show", "--commit", &commit, "--json"]),
     );
     assert!(view.get("lookup").is_none(), "{view:#}");
 }

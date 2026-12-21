@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 fn list(repo: &Repo, args: &[&str]) -> Value {
     json_stdout(
         repo.arc(&repo.root)
-            .args(["debt-list", "--json"])
+            .args(["list", "--debt", "--json"])
             .args(args),
     )
 }
@@ -47,12 +47,16 @@ fn empty_discovery_creates_nothing_and_reads_do_not_grant_write_roles() {
     stdout(repo.arc(&repo.root).args(["integrate", "list"]));
     let before = ledger(&root);
     for role in ["implementer", "reviewer"] {
-        let text = stdout(repo.arc(&repo.root).env("ARC_ROLE", role).arg("debt-list"));
+        let text = stdout(
+            repo.arc(&repo.root)
+                .env("ARC_ROLE", role)
+                .args(["list", "--debt"]),
+        );
         assert!(text.starts_with(&format!("{id} [high]")), "{text}");
         let packet = json_stdout(
             repo.arc(&repo.root)
                 .env("ARC_ROLE", role)
-                .args(["debt-list", "--packet"]),
+                .args(["list", "--debt", "--packet"]),
         );
         assert_eq!(packet["items"][0]["change_id"], id);
         repo.arc(&repo.root)
@@ -64,7 +68,7 @@ fn empty_discovery_creates_nothing_and_reads_do_not_grant_write_roles() {
     assert_eq!(before, ledger(&root));
     fs::rename(root.join("config.json"), root.join("saved.json")).unwrap();
     repo.arc(&repo.root)
-        .args(["debt-list", "--json"])
+        .args(["list", "--debt", "--json"])
         .assert()
         .failure()
         .stdout("")
@@ -114,7 +118,7 @@ fn production_filters_intersect_in_inbox_order_and_unknown_models_stay_unresolve
         "--importance",
         "high",
     ]));
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     let all = list(&repo, &["--session", "unrelated"]);
     assert_eq!(all["schema"], "arc-debt-list/1");
     assert_eq!(all["items"].as_array().unwrap().len(), 2);
@@ -209,7 +213,7 @@ fn packet_pins_what_landed_and_round_trips_through_the_receipt_guards() {
     );
     let head = repo.head(&repo.root);
     let before = ledger(&repo.root.join(".git/arc"));
-    let export = || stdout(repo.arc(&repo.root).args(["debt-list", "--packet"]));
+    let export = || stdout(repo.arc(&repo.root).args(["list", "--debt", "--packet"]));
     let raw = export();
     assert_eq!(raw, export());
     let packet: Value = serde_json::from_str(&raw).unwrap();
@@ -282,7 +286,7 @@ fn unreadable_changes_or_missing_range_objects_cannot_produce_a_partial_packet()
     });
     assert_eq!(list(&repo, &[])["items"][0]["change_id"], id);
     repo.arc(&repo.root)
-        .args(["debt-list", "--packet"])
+        .args(["list", "--debt", "--packet"])
         .assert()
         .failure()
         .stdout("")
@@ -292,7 +296,7 @@ fn unreadable_changes_or_missing_range_objects_cannot_produce_a_partial_packet()
         event.as_object_mut().unwrap().remove("target_before");
     });
     repo.arc(&repo.root)
-        .args(["debt-list", "--packet"])
+        .args(["list", "--debt", "--packet"])
         .assert()
         .failure()
         .stdout("")
@@ -306,7 +310,7 @@ fn unreadable_changes_or_missing_range_objects_cannot_produce_a_partial_packet()
     fs::write(path, "corrupt").unwrap();
     for flag in ["--packet", "--json"] {
         repo.arc(&repo.root)
-            .args(["debt-list", flag])
+            .args(["list", "--debt", flag])
             .assert()
             .failure()
             .stdout("")

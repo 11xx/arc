@@ -645,7 +645,8 @@ fn composed_landing_runs_distinct_member_witnesses() {
 
     repo.arc(&repo.root)
         .args([
-            "land",
+            "integrate",
+            "--together",
             &alpha_id,
             &beta_id,
             "--dry-run",
@@ -656,7 +657,14 @@ fn composed_landing_runs_distinct_member_witnesses() {
         .success();
 
     repo.arc(&repo.root)
-        .args(["land", &alpha_id, &beta_id, "--debt", "composed"])
+        .args([
+            "integrate",
+            "--together",
+            &alpha_id,
+            &beta_id,
+            "--debt",
+            "composed",
+        ])
         .assert()
         .success();
 
@@ -883,7 +891,14 @@ fn stacked_landing_executes_and_binds_each_members_witness_declaration() {
         .code(1);
     let master_before = repo.head(&repo.root);
     repo.arc(&repo.root)
-        .args(["land", &alpha_id, &beta_id, "--debt", "stack"])
+        .args([
+            "integrate",
+            "--together",
+            &alpha_id,
+            &beta_id,
+            "--debt",
+            "stack",
+        ])
         .assert()
         .code(5);
     assert_eq!(repo.head(&repo.root), master_before);
@@ -898,7 +913,14 @@ fn stacked_landing_executes_and_binds_each_members_witness_declaration() {
     // beta's distinct combined obligation is already green/reusable; both bind distinct receipts.
     fs::write(&allow_alpha, "ok\n").unwrap();
     repo.arc(&repo.root)
-        .args(["land", &alpha_id, &beta_id, "--debt", "stack"])
+        .args([
+            "integrate",
+            "--together",
+            &alpha_id,
+            &beta_id,
+            "--debt",
+            "stack",
+        ])
         .assert()
         .success();
 
@@ -962,7 +984,8 @@ fn composed_landing_total_budget_counts_distinct_witness_obligations() {
     let dry = repo
         .arc(&repo.root)
         .args([
-            "land",
+            "integrate",
+            "--together",
             &alpha_id,
             &beta_id,
             "--dry-run",
@@ -980,7 +1003,14 @@ fn composed_landing_total_budget_counts_distinct_witness_obligations() {
     let master_before = repo.head(&repo.root);
     repo.arc(&repo.root)
         .env("ARC_TEST_COMMAND_RUN_MS", "5500")
-        .args(["land", &alpha_id, &beta_id, "--debt", "composed"])
+        .args([
+            "integrate",
+            "--together",
+            &alpha_id,
+            &beta_id,
+            "--debt",
+            "composed",
+        ])
         .assert()
         .code(5);
     assert_eq!(repo.head(&repo.root), master_before);
@@ -1009,7 +1039,7 @@ fn composed_landing_total_budget_counts_distinct_witness_obligations() {
     repo2
         .arc(&repo2.root)
         .env("ARC_TEST_COMMAND_RUN_MS", "5500")
-        .args(["land", &a2, &b2, "--debt", "composed"])
+        .args(["integrate", "--together", &a2, &b2, "--debt", "composed"])
         .assert()
         .success();
 }

@@ -685,7 +685,14 @@ fn a_recorded_rewrite_translates_revisions_instead_of_migrating_events() {
     // explain away a missing original.
     let bundle = repo.home.join("bundle.json");
     repo.arc(&repo.root)
-        .args(["export", "rewritten", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "rewritten",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let exported: serde_json::Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
@@ -895,7 +902,7 @@ fn catchup_build_warning_is_scoped_to_arc_checkouts() {
     )
     .unwrap();
     fs::create_dir(repo.root.join("nested")).unwrap();
-    for args in [&["catchup"][..], &["journal", "catchup"][..]] {
+    for args in [&["catchup"][..], &["catchup", "--journal"][..]] {
         let out = stdout(repo.arc(&repo.root.join("nested")).args(args));
         if env!("ARC_BUILD_COMMIT") != "unknown" {
             assert_eq!(
@@ -1032,13 +1039,20 @@ fn doctor_reads_import_batches_a_fixed_number_of_times_however_many_changes() {
     let bundle = source.home.join("received.json");
     source
         .arc(&source.root)
-        .args(["export", &imported, "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &imported,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let repo = Repo::new();
     deliver_git_objects(&source, &repo);
     repo.arc(&repo.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
 
@@ -1061,7 +1075,10 @@ fn doctor_reads_import_batches_a_fixed_number_of_times_however_many_changes() {
                 .then(|| event["event_id"].as_str().unwrap().to_string())
         })
         .expect("the hold is an event");
-    stdout(repo.arc(&repo.root).args(["release-hold", &held, &hold]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["hold", &held, "--release", &hold]),
+    );
     rewrite_event(&repo, &held, "hold-released", |event| {
         event["hold_event_id"] = serde_json::json!("01J00000000000000000000000");
     });
@@ -1105,6 +1122,7 @@ fn doctor_counts_debt_as_the_ledger_reads_it_after_a_history_rewrite() {
         .assert()
         .success();
     let out = stdout(repo.arc(&repo.root).args([
+        "history",
         "rewrite",
         "trailers",
         "--include-shared",
@@ -1130,7 +1148,7 @@ fn doctor_counts_debt_as_the_ledger_reads_it_after_a_history_rewrite() {
 
     let status = json_stdout(repo.arc(&repo.root).args(["status", "rewritten", "--json"]));
     assert_eq!(status["debt"]["standing"], "discharged", "{status}");
-    assert!(stdout(repo.arc(&repo.root).args(["query", "--debt"]))
+    assert!(stdout(repo.arc(&repo.root).args(["list", "--debt"]))
         .trim()
         .is_empty());
     let report = json_stdout(repo.arc(&repo.root).args(["doctor", "--json"]));

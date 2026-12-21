@@ -41,6 +41,7 @@ fn diff_findings_marks_changed_blobs_drifted_and_unchanged_blobs_anchored() {
     stdout(repo.arc(&wt).args(["snapshot", "anchor-view"]));
     repo.arc(&wt)
         .args([
+            "rounds",
             "finding",
             "anchor-view",
             "--summary",
@@ -54,6 +55,7 @@ fn diff_findings_marks_changed_blobs_drifted_and_unchanged_blobs_anchored() {
         .success();
     repo.arc(&wt)
         .args([
+            "rounds",
             "finding",
             "anchor-view",
             "--summary",

@@ -121,7 +121,7 @@ fn reviewer_measurement(message_error: &str) -> Value {
         repo.arc(&repo.root)
             .env("PATH", path)
             .env("XDG_DATA_HOME", data_home)
-            .args(["cost", "show", "--json", &change]),
+            .args(["run", "cost", "show", "--json", &change]),
     );
     view["sessions"]
         .as_array()

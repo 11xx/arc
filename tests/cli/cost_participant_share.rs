@@ -118,7 +118,7 @@ fn verdict(repo: &Repo, session: &str, change: &str, clock: &str) {
 fn report(repo: &Repo, args: &[&str]) -> Value {
     let report = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json"])
+            .args(["run", "cost", "show", "--json"])
             .args(args),
     );
     assert_eq!(report["schema"], "arc-cost/1", "{report}");
@@ -262,7 +262,7 @@ fn a_reviewer_with_only_verdicts_gets_labelled_estimated_shares_that_conserve() 
         Some(1117),
         "{view:#}"
     );
-    let text = stdout(repo.arc(&repo.root).args(["cost", "show", &a, &b]));
+    let text = stdout(repo.arc(&repo.root).args(["run", "cost", "show", &a, &b]));
     assert!(
         text.contains("total with estimates (working stretches, idle 45m)"),
         "{text}"
@@ -367,11 +367,15 @@ fn allocate_following_gives_what_remains_between_items_to_the_next() {
         .iter()
         .all(|quantity| quantity["allocated"] == true));
     assert_eq!(uncached(&work(&view, &a)["allocated"]["direct"]), Some(10));
-    let text =
-        stdout(
-            repo.arc(&repo.root)
-                .args(["cost", "show", &a, &b, "--allocate", "following"]),
-        );
+    let text = stdout(repo.arc(&repo.root).args([
+        "run",
+        "cost",
+        "show",
+        &a,
+        &b,
+        "--allocate",
+        "following",
+    ]));
     assert!(text.contains("total allocated following"), "{text}");
 }
 
@@ -519,7 +523,11 @@ fn participant_row<'a>(container: &'a Value, key: &str) -> &'a Value {
 }
 
 fn evidence_events(repo: &Repo, args: &[&str], session: &str) -> Vec<Value> {
-    let out = stdout(repo.arc(&repo.root).args(["cost", "evidence"]).args(args));
+    let out = stdout(
+        repo.arc(&repo.root)
+            .args(["run", "cost", "evidence"])
+            .args(args),
+    );
     out.lines()
         .skip(1)
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -706,9 +714,9 @@ fn a_divided_participant_with_only_brief_events_on_one_change_shows_non_acting_s
 
     // Compact table, `--detail`, and `--by role` on single B show `non-acting` and never `implementer`.
     for args in [
-        vec!["cost", "show", &b],
-        vec!["cost", "show", "--detail", &b],
-        vec!["cost", "show", "--by", "role", &b],
+        vec!["run", "cost", "show", &b],
+        vec!["run", "cost", "show", "--detail", &b],
+        vec!["run", "cost", "show", "--by", "role", &b],
     ] {
         let text = stdout(repo.arc(&repo.root).args(&args));
         assert!(text.contains("non-acting"), "{args:?}:\n{text}");

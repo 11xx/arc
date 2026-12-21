@@ -12,7 +12,14 @@ struct Fixture {
 
 fn export(repo: &Repo, change: &str, path: &Path, since: Option<&str>) {
     let mut cmd = repo.arc(&repo.root);
-    cmd.args(["export", change, "--output", path.to_str().unwrap()]);
+    cmd.args([
+        "replica",
+        "bundle",
+        "export",
+        change,
+        "--output",
+        path.to_str().unwrap(),
+    ]);
     if let Some(since) = since {
         cmd.args(["--since", since]);
     }
@@ -125,6 +132,8 @@ fn enroll(receiver: &Repo, bundle: &serde_json::Value, rewrite: bool) {
 fn receive(receiver: &Repo, path: &Path, dry_run: bool) -> AssertCommand {
     let mut cmd = receiver.arc(&receiver.root);
     cmd.args([
+        "replica",
+        "bundle",
         "import",
         path.to_str().unwrap(),
         "--publisher",
@@ -309,7 +318,7 @@ fn projected_falsification_requires_publisher_rewrite_authority() {
     deliver_git_objects(&f.source, &receiver);
     for dry_run in [true, false] {
         let mut cmd = receiver.arc(&receiver.root);
-        cmd.args(["import", f.full.to_str().unwrap()]);
+        cmd.args(["replica", "bundle", "import", f.full.to_str().unwrap()]);
         if dry_run {
             cmd.arg("--dry-run");
         }

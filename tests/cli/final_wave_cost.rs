@@ -101,7 +101,7 @@ fn executed_change(repo: &Repo, slug: &str, executors: &[(&str, &str)]) -> Strin
 fn report(repo: &Repo, args: &[&str]) -> Value {
     let report = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json"])
+            .args(["run", "cost", "show", "--json"])
             .args(args),
     );
     assert_eq!(report["schema"], "arc-cost/1", "{report}");
@@ -307,7 +307,7 @@ fn a_bounded_list_price_shows_its_upper_bound() {
 
     let table = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", &change, "--prices", &prices]),
+            .args(["run", "cost", "show", &change, "--prices", &prices]),
     );
     assert!(table.contains("$2.0000–$2.5000"), "{table}");
     assert!(table.contains("$3.5000–$4.0000"), "{table}");

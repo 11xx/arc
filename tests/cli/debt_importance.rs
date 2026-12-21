@@ -64,8 +64,13 @@ fn low_importance_never_weakens_or_discharges_debt() {
         "{status}"
     );
 
-    let queued = stdout(repo.arc(&repo.root).args(["query", "--debt"]));
-    assert!(queued.lines().any(|line| line == change_id), "{queued}");
+    let queued = stdout(repo.arc(&repo.root).args(["list", "--debt"]));
+    assert!(
+        queued
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(change_id.as_str())),
+        "{queued}"
+    );
 
     // Same independent audit discharges it.
     repo.arc(&repo.root)
@@ -109,10 +114,10 @@ fn unified_queue_ordering_and_importance_filters_across_all_views() {
         low_id.clone(),
     ];
 
-    // 1. arc query --debt
-    let query_ids: Vec<String> = stdout(repo.arc(&repo.root).args(["query", "--debt"]))
+    // 1. arc list --debt
+    let query_ids: Vec<String> = stdout(repo.arc(&repo.root).args(["list", "--debt"]))
         .lines()
-        .map(str::to_string)
+        .map(|line| line.split_whitespace().next().unwrap().to_string())
         .collect();
     assert_eq!(query_ids, expected);
 
@@ -120,15 +125,15 @@ fn unified_queue_ordering_and_importance_filters_across_all_views() {
     let crit_only: Vec<String> =
         stdout(
             repo.arc(&repo.root)
-                .args(["query", "--debt", "--importance", "critical"]),
+                .args(["list", "--debt", "--importance", "critical"]),
         )
         .lines()
-        .map(str::to_string)
+        .map(|line| line.split_whitespace().next().unwrap().to_string())
         .collect();
     assert_eq!(crit_only, vec![crit_id.clone()]);
 
     let crit_and_low: Vec<String> = stdout(repo.arc(&repo.root).args([
-        "query",
+        "list",
         "--debt",
         "--importance",
         "critical",
@@ -136,30 +141,31 @@ fn unified_queue_ordering_and_importance_filters_across_all_views() {
         "low",
     ]))
     .lines()
-    .map(str::to_string)
+    .map(|line| line.split_whitespace().next().unwrap().to_string())
     .collect();
     assert_eq!(crit_and_low, vec![crit_id.clone(), low_id.clone()]);
 
     let high_plus: Vec<String> =
         stdout(
             repo.arc(&repo.root)
-                .args(["query", "--debt", "--min-importance", "high"]),
+                .args(["list", "--debt", "--min-importance", "high"]),
         )
         .lines()
-        .map(str::to_string)
+        .map(|line| line.split_whitespace().next().unwrap().to_string())
         .collect();
     assert_eq!(high_plus, vec![crit_id.clone(), high_id.clone()]);
 
-    // 1c. query --debt --json exposes debt_importance and debt_importance_source
-    let query_json = json_stdout(repo.arc(&repo.root).args(["query", "--debt", "--json"]));
+    // 1c. list --debt --json exposes debt.importance.rank and debt.importance.source
+    let query_json =
+        json_stdout(repo.arc(&repo.root).args(["list", "--debt", "--json"]))["items"].clone();
     assert_eq!(query_json[0]["change_id"], crit_id);
-    assert_eq!(query_json[0]["debt_importance"], "critical");
-    assert_eq!(query_json[0]["debt_importance_source"], "declared");
-    assert_eq!(query_json[2]["debt_importance"], "normal");
-    assert_eq!(query_json[2]["debt_importance_source"], "default");
+    assert_eq!(query_json[0]["debt"]["importance"]["rank"], "critical");
+    assert_eq!(query_json[0]["debt"]["importance"]["source"], "declared");
+    assert_eq!(query_json[2]["debt"]["importance"]["rank"], "normal");
+    assert_eq!(query_json[2]["debt"]["importance"]["source"], "default");
 
     // 2. arc inbox (--json & text)
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     let inbox_ids: Vec<String> = inbox["debt-owed"]
         .as_array()
         .unwrap()
@@ -173,7 +179,7 @@ fn unified_queue_ordering_and_importance_filters_across_all_views() {
         "critical"
     );
     assert_eq!(inbox["debt-owed-by-importance"][0]["count"], 1);
-    let inbox_text = stdout(repo.arc(&repo.root).args(["inbox"]));
+    let inbox_text = stdout(repo.arc(&repo.root).args(["catchup"]));
     assert!(
         inbox_text.contains("by importance: critical 1, high 1, normal 1, low 1"),
         "{inbox_text}"
@@ -316,7 +322,7 @@ fn declared_danger_path_and_dangerous_flag_enforce_high_minimum() {
     let repo = repo_with_policy(
         "[policy]\nforbid_self_approval = true\n\n[danger]\npaths = [\"src/gpu/**\"]\n",
     );
-    let (_, _) = begin_and_snapshot(&repo, "gpu-fix", "src/gpu/mem.rs", &[]);
+    let (fix_id, _) = begin_and_snapshot(&repo, "gpu-fix", "src/gpu/mem.rs", &[]);
     integrate_with_debt(&repo, "gpu-fix", &[]);
 
     let status = json_stdout(repo.arc(&repo.root).args(["status", "gpu-fix", "--json"]));
@@ -372,16 +378,21 @@ fn declared_danger_path_and_dangerous_flag_enforce_high_minimum() {
 
     // A second undeclared declared-path debt stays high and sorts ahead of the
     // explicitly downgraded low debt.
-    let (_, _) = begin_and_snapshot(&repo, "gpu-real", "src/gpu/alloc.rs", &[]);
+    let (real_id, _) = begin_and_snapshot(&repo, "gpu-real", "src/gpu/alloc.rs", &[]);
     integrate_with_debt(&repo, "gpu-real", &[]);
-    let debt_queue = json_stdout(repo.arc(&repo.root).args(["query", "--debt", "--json"]));
-    let slugs: Vec<&str> = debt_queue
+    let debt_queue =
+        json_stdout(repo.arc(&repo.root).args(["list", "--debt", "--json"]))["items"].clone();
+    let change_ids: Vec<&str> = debt_queue
         .as_array()
         .unwrap()
         .iter()
-        .map(|row| row["slug"].as_str().unwrap())
+        .map(|row| row["change_id"].as_str().unwrap())
         .collect();
-    assert_eq!(slugs, vec!["gpu-real", "gpu-fix"], "{debt_queue}");
+    assert_eq!(
+        change_ids,
+        vec![real_id.as_str(), fix_id.as_str()],
+        "{debt_queue}"
+    );
 
     // Declaring critical raises effective rank above the default.
     repo.arc(&repo.root)
@@ -592,6 +603,8 @@ fn bundle_transport_preserves_importance_and_refuses_dangling_debt_ref() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "portable",
             "--output",
@@ -604,7 +617,7 @@ fn bundle_transport_preserves_importance_and_refuses_dangling_debt_ref() {
     let dest = Repo::new();
     deliver_git_objects(&source, &dest);
     dest.arc(&dest.root)
-        .args(["import", bundle_path.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle_path.to_str().unwrap()])
         .assert()
         .success();
     let imported = json_stdout(dest.arc(&dest.root).args(["show", &change_id, "--json"]));
@@ -631,6 +644,8 @@ fn bundle_transport_preserves_importance_and_refuses_dangling_debt_ref() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "portable",
             "--output",
@@ -643,7 +658,7 @@ fn bundle_transport_preserves_importance_and_refuses_dangling_debt_ref() {
     deliver_git_objects(&source, &dest2);
     let out = dest2
         .arc(&dest2.root)
-        .args(["import", bad_bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bad_bundle.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!out.status.success(), "dangling debt_event_id must refuse");
@@ -840,6 +855,8 @@ fn importance_requires_debt_input_or_waiver_and_views_display_it() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "auth-imp",
             "--output",
@@ -881,6 +898,8 @@ fn importance_requires_debt_input_or_waiver_and_views_display_it() {
     receiver_no_facts
         .arc(&receiver_no_facts.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             bundle_path.to_str().unwrap(),
             "--publisher",
@@ -901,6 +920,8 @@ fn importance_requires_debt_input_or_waiver_and_views_display_it() {
     receiver_facts_only
         .arc(&receiver_facts_only.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             bundle_path.to_str().unwrap(),
             "--publisher",
@@ -929,6 +950,8 @@ fn importance_requires_debt_input_or_waiver_and_views_display_it() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "auth-imp",
             "--output",
@@ -967,6 +990,8 @@ fn importance_requires_debt_input_or_waiver_and_views_display_it() {
     receiver_facts_only
         .arc(&receiver_facts_only.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             delta_bundle.to_str().unwrap(),
             "--publisher",
@@ -985,6 +1010,8 @@ fn importance_requires_debt_input_or_waiver_and_views_display_it() {
     receiver_facts_only
         .arc(&receiver_facts_only.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             delta_bundle.to_str().unwrap(),
             "--publisher",
@@ -1010,6 +1037,8 @@ fn importance_requires_debt_input_or_waiver_and_views_display_it() {
     receiver_ok
         .arc(&receiver_ok.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             bundle_path.to_str().unwrap(),
             "--publisher",
@@ -1199,11 +1228,14 @@ fn check_debt_predecessor(land: bool) {
     if land {
         let head = source.head(&tree);
         let (other, _) = begin_and_snapshot(&source, "other", "other.txt", &["--base", &head]);
-        stdout(
-            source
-                .arc(&source.root)
-                .args(["land", &id, &other, "--debt", "owed"]),
-        );
+        stdout(source.arc(&source.root).args([
+            "integrate",
+            "--together",
+            &id,
+            &other,
+            "--debt",
+            "owed",
+        ]));
     } else {
         stdout(
             source
@@ -1213,6 +1245,8 @@ fn check_debt_predecessor(land: bool) {
     }
     let prefix = source.home.join("prefix.json");
     let exported = stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -1228,22 +1262,27 @@ fn check_debt_predecessor(land: bool) {
             .args(["debt", &id, "--importance", "high"]),
     );
     let full = source.home.join("full.json");
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", &id, "--output", full.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        full.to_str().unwrap(),
+    ]));
     let dest = Repo::new();
     deliver_git_objects(&source, &dest);
     let import = |path: &Path| {
         stdout(
             dest.arc(&dest.root)
-                .args(["import", path.to_str().unwrap()]),
+                .args(["replica", "bundle", "import", path.to_str().unwrap()]),
         );
     };
     import(&prefix);
     let delta = source.home.join("delta.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--since",
@@ -1289,7 +1328,7 @@ fn check_debt_predecessor(land: bool) {
     deliver_git_objects(&source, &fresh);
     for dry in [true, false] {
         let mut cmd = fresh.arc(&fresh.root);
-        cmd.args(["import", bad.to_str().unwrap()]);
+        cmd.args(["replica", "bundle", "import", bad.to_str().unwrap()]);
         if dry {
             cmd.arg("--dry-run");
         }
@@ -1305,7 +1344,7 @@ fn check_debt_predecessor(land: bool) {
     stdout(
         fresh
             .arc(&fresh.root)
-            .args(["import", full.to_str().unwrap()]),
+            .args(["replica", "bundle", "import", full.to_str().unwrap()]),
     );
     if land {
         let explanation = json_stdout(fresh.arc(&fresh.root).args(["explain", &id, "--json"]));

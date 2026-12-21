@@ -129,7 +129,7 @@ fn executed_change(repo: &Repo, slug: &str, executors: &[&str]) -> String {
 fn report(repo: &Repo, args: &[&str]) -> Value {
     json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json"])
+            .args(["run", "cost", "show", "--json"])
             .args(args),
     )
 }
@@ -287,6 +287,7 @@ fn footprint_of_a_bound_native_child_selects_its_work() {
     let refused = repo
         .arc(&repo.root)
         .args([
+            "run",
             "cost",
             "show",
             "--footprint",

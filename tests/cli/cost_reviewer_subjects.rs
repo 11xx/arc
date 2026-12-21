@@ -197,7 +197,7 @@ fn end_run(repo: &Repo, dispatch: &str) {
 fn report(repo: &Repo, change: &str) -> Value {
     let report = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json", change]),
+            .args(["run", "cost", "show", "--json", change]),
     );
     assert_eq!(report["schema"], "arc-cost/1", "{report}");
     report
@@ -235,7 +235,7 @@ fn commit_view(repo: &Repo, worktree: &Path) -> Value {
     let commit = git_out(worktree, &["rev-parse", "HEAD"]);
     json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &commit, "--json"]),
+            .args(["run", "cost", "show", "--commit", &commit, "--json"]),
     )
 }
 
@@ -340,7 +340,7 @@ fn a_bound_implementer_s_own_verdict_answers_a_reviewed_by_trailer() {
     let row = session(&view, &key).unwrap_or_else(|| panic!("no executor row: {view:#}"));
     assert_eq!(row["kind"], "executor", "{row:#}");
     assert_eq!(row["roles"], json!(["implementer", "reviewer"]), "{row:#}");
-    let text = stdout(repo.arc(&repo.root).args(["cost", "show", &change]));
+    let text = stdout(repo.arc(&repo.root).args(["run", "cost", "show", &change]));
     assert!(
         text.lines()
             .any(|line| line.contains("impl,review") && line.contains(&EXECUTOR[..8])),
@@ -500,7 +500,7 @@ fn a_commit_view_states_a_session_s_figure_as_the_table_does() {
     let sha = git_out(&worktree, &["rev-parse", "HEAD"]);
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &sha]),
+            .args(["run", "cost", "show", "--commit", &sha]),
     );
     let line = format!("participant {key}  {}", table_status.as_str().unwrap());
     assert!(
@@ -533,7 +533,7 @@ fn a_counter_reset_reads_as_prose() {
     );
     let detail = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--detail", &change]),
+            .args(["run", "cost", "show", "--detail", &change]),
     );
     assert!(!detail.contains("the since-reset"), "{detail}");
 }
@@ -568,7 +568,7 @@ fn a_retained_kebab_coverage_reason_reads_as_prose() {
     integrate(&repo, &worktree, "retained");
     audit_for(&repo, &change, &format!("codex:{RESTARTED}"));
     lead(&repo, &repo.root)
-        .args(["cost", "retain", &change])
+        .args(["run", "cost", "retain", &change])
         .assert()
         .success();
     let prose = "the counters cover only what followed their last reset, not the whole session";

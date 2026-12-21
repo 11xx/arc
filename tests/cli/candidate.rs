@@ -476,17 +476,25 @@ fn export_and_import_carry_candidates() {
     let bundle = source.home.join("answer.json");
     source
         .arc(&source.root)
-        .args(["export", "answer", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "answer",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
     let destination = Repo::new();
     deliver_git_objects(&source, &destination);
-    let imported = stdout(
-        destination
-            .arc(&destination.root)
-            .args(["import", bundle.to_str().unwrap()]),
-    );
+    let imported = stdout(destination.arc(&destination.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+    ]));
     assert!(imported.contains("pinned"), "{imported}");
 
     let there = list(&destination, &destination.root);
@@ -532,7 +540,14 @@ fn import_refuses_a_bundle_whose_adoption_drops_a_producer() {
     let path = source.home.join("later.json");
     source
         .arc(&source.root)
-        .args(["export", "later", "--output", path.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "later",
+            "--output",
+            path.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let mut bundle: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -547,7 +562,7 @@ fn import_refuses_a_bundle_whose_adoption_drops_a_producer() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", path.to_str().unwrap()])
+        .args(["replica", "bundle", "import", path.to_str().unwrap()])
         .assert()
         .failure()
         .stderr(predicates::str::contains("adoption-drops-producer"));

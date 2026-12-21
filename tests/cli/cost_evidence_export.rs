@@ -188,7 +188,7 @@ fn run(
 fn export(repo: &Repo, args: &[&str]) -> (String, String) {
     let output = repo
         .arc(&repo.root)
-        .args(["cost", "evidence"])
+        .args(["run", "cost", "evidence"])
         .args(args)
         .assert()
         .success()
@@ -933,7 +933,7 @@ fn a_journal_artifact_is_named_by_its_file() {
 fn a_bare_export_is_refused() {
     let repo = Repo::new();
     repo.arc(&repo.root)
-        .args(["cost", "evidence"])
+        .args(["run", "cost", "evidence"])
         .assert()
         .failure();
 }
@@ -1245,7 +1245,7 @@ fn an_occupied_output_directory_is_refused_before_the_read() {
         // `missing` names no work: a read before the check refuses it instead.
         let output = repo
             .arc(&repo.root)
-            .args(["cost", "evidence", "missing", "--output-dir"])
+            .args(["run", "cost", "evidence", "missing", "--output-dir"])
             .arg(dir)
             .assert()
             .failure()
@@ -1380,6 +1380,7 @@ fn unselected_journal_dispatches_keep_distinct_identities_and_export_portable_fi
     // 1. `cost show --json` with selected change + selected journal artifact:
     //    exact dispatch identities stay distinct and membership is unchanged.
     let show = json_stdout(repo.arc(&repo.root).args([
+        "run",
         "cost",
         "show",
         "--json",
@@ -1532,7 +1533,7 @@ fn layered(
 
 fn commit_view_json(repo: &Repo, commit: &str) -> (Value, String) {
     let output = anonymous(repo, &repo.root)
-        .args(["cost", "show", "--commit", commit, "--json"])
+        .args(["run", "cost", "show", "--commit", commit, "--json"])
         .output()
         .unwrap();
     assert!(
@@ -1614,7 +1615,7 @@ fn stacked_two_and_three_level_open_and_integrated_commits_have_one_owner() {
     }
 
     // `cost note` on the upper change notes only its own commits, never lower layers.
-    stdout(anonymous(&repo, &repo.root).args(["cost", "note", &l3]));
+    stdout(anonymous(&repo, &repo.root).args(["run", "cost", "note", &l3]));
     assert_eq!(
         noted_commits(&repo),
         c3.iter().cloned().collect::<BTreeSet<_>>()
@@ -1626,8 +1627,8 @@ fn stacked_two_and_three_level_open_and_integrated_commits_have_one_owner() {
     }
 
     // Noting by a lower interior commit resolves to the lower layer and notes only it.
-    stdout(anonymous(&repo, &repo.root).args(["cost", "note", &c1[0]]));
-    stdout(anonymous(&repo, &repo.root).args(["cost", "note", &l2]));
+    stdout(anonymous(&repo, &repo.root).args(["run", "cost", "note", &c1[0]]));
+    stdout(anonymous(&repo, &repo.root).args(["run", "cost", "note", &l2]));
     let all_six: BTreeSet<String> = c1.iter().chain(&c2).chain(&c3).cloned().collect();
     assert_eq!(noted_commits(&repo), all_six);
     for (change_id, own) in [(&l1, &c1), (&l2, &c2), (&l3, &c3)] {
@@ -1639,7 +1640,7 @@ fn stacked_two_and_three_level_open_and_integrated_commits_have_one_owner() {
     }
 
     // `cost note --all` refreshes every noted commit with zero ambiguity.
-    let refresh = stdout(anonymous(&repo, &repo.root).args(["cost", "note", "--all"]));
+    let refresh = stdout(anonymous(&repo, &repo.root).args(["run", "cost", "note", "--all"]));
     assert_eq!(refresh.matches("unchanged: ").count(), 6, "{refresh}");
 
     // `cost evidence --all` exports each layer's own commits with zero shared labels.
@@ -1701,7 +1702,7 @@ fn stacked_two_and_three_level_open_and_integrated_commits_have_one_owner() {
         }
     }
 
-    let refresh_after = stdout(anonymous(&repo, &repo.root).args(["cost", "note", "--all"]));
+    let refresh_after = stdout(anonymous(&repo, &repo.root).args(["run", "cost", "note", "--all"]));
     assert_eq!(
         refresh_after.matches("written: ").count(),
         6,
@@ -1775,8 +1776,8 @@ fn stacked_rebase_parent_and_moved_parent_keep_unique_commit_ownership_and_resol
     run_both(&repo, &lower, &upper);
 
     // Note both layers before parent moves so pre-rebase commits hold notes.
-    stdout(anonymous(&repo, &repo.root).args(["cost", "note", &lower]));
-    stdout(anonymous(&repo, &repo.root).args(["cost", "note", &upper]));
+    stdout(anonymous(&repo, &repo.root).args(["run", "cost", "note", &lower]));
+    stdout(anonymous(&repo, &repo.root).args(["run", "cost", "note", &upper]));
 
     // Parent moves forward with a third commit while child is not yet rebased.
     repo.commit(
@@ -1871,7 +1872,7 @@ fn stacked_rebase_parent_and_moved_parent_keep_unique_commit_ownership_and_resol
     }
 
     // `cost note <upper>` writes notes only on the child's own rebased commits.
-    let note_upper = stdout(anonymous(&repo, &repo.root).args(["cost", "note", &upper]));
+    let note_upper = stdout(anonymous(&repo, &repo.root).args(["run", "cost", "note", &upper]));
     for sha in &new_upper {
         assert!(note_upper.contains(&sha[..12]), "{note_upper}");
     }
@@ -1880,7 +1881,7 @@ fn stacked_rebase_parent_and_moved_parent_keep_unique_commit_ownership_and_resol
     }
 
     // `cost note --all` refreshes both old rewritten notes and current notes cleanly.
-    let refresh = stdout(anonymous(&repo, &repo.root).args(["cost", "note", "--all"]));
+    let refresh = stdout(anonymous(&repo, &repo.root).args(["run", "cost", "note", "--all"]));
     for (old, new) in old_upper.iter().zip(&new_upper) {
         let note = note_body(&repo, old);
         assert!(note.contains(&format!("change {upper}")), "{note}");
@@ -1921,7 +1922,7 @@ fn genuine_non_stacked_overlaps_and_shared_heads_stay_ambiguous() {
 
     for sha in &commits {
         let err = anonymous(&repo, &repo.root)
-            .args(["cost", "show", "--commit", sha])
+            .args(["run", "cost", "show", "--commit", sha])
             .assert()
             .failure();
         let stderr = String::from_utf8_lossy(&err.get_output().stderr).into_owned();
@@ -1930,7 +1931,7 @@ fn genuine_non_stacked_overlaps_and_shared_heads_stay_ambiguous() {
         assert!(stderr.contains(&second), "{stderr}");
 
         let note_err = anonymous(&repo, &repo.root)
-            .args(["cost", "note", sha])
+            .args(["run", "cost", "note", sha])
             .assert()
             .failure();
         let note_stderr = String::from_utf8_lossy(&note_err.get_output().stderr).into_owned();
@@ -1984,7 +1985,7 @@ fn genuine_non_stacked_overlaps_and_shared_heads_stay_ambiguous() {
 
     // The shared non-stacked commit X is genuinely ambiguous.
     let err = anonymous(&overlap_repo, &overlap_repo.root)
-        .args(["cost", "show", "--commit", &common_x])
+        .args(["run", "cost", "show", "--commit", &common_x])
         .assert()
         .failure();
     let stderr = String::from_utf8_lossy(&err.get_output().stderr).into_owned();
@@ -2079,7 +2080,7 @@ fn missing_commit_history_is_reported_honestly_across_lookup_notes_and_evidence(
 
     // Looking up the missing recorded commit directly fails naming its change.
     let direct_err = anonymous(&repo, &repo.root)
-        .args(["cost", "show", "--commit", missing_head])
+        .args(["run", "cost", "show", "--commit", missing_head])
         .assert()
         .failure();
     let direct_stderr = String::from_utf8_lossy(&direct_err.get_output().stderr).into_owned();
@@ -2091,7 +2092,7 @@ fn missing_commit_history_is_reported_honestly_across_lookup_notes_and_evidence(
 
     // `cost note <missing>` refuses explicitly instead of silently succeeding.
     let note_err = anonymous(&repo, &repo.root)
-        .args(["cost", "note", &missing])
+        .args(["run", "cost", "note", &missing])
         .assert()
         .failure();
     let note_stderr = String::from_utf8_lossy(&note_err.get_output().stderr).into_owned();
@@ -2144,7 +2145,14 @@ fn stacked_replayed_landing_and_history_rewrite_resolve_consistently() {
         .trim()
         .to_string();
     anonymous(&repo, &repo.root)
-        .args(["land", &lower, &upper, "--debt", "context unread"])
+        .args([
+            "integrate",
+            "--together",
+            &lower,
+            &upper,
+            "--debt",
+            "context unread",
+        ])
         .assert()
         .success();
     settle(&repo, &lower, "06:00:00");
@@ -2200,7 +2208,7 @@ fn stacked_replayed_landing_and_history_rewrite_resolve_consistently() {
     run_both(&rw_repo, &rw_lower, &rw_upper);
 
     // Note lower before rewrite so the pre-rewrite commit carries a note.
-    stdout(anonymous(&rw_repo, &rw_repo.root).args(["cost", "note", &rw_lower]));
+    stdout(anonymous(&rw_repo, &rw_repo.root).args(["run", "cost", "note", &rw_lower]));
 
     // Rewrite lower's two commits in place on master (same base, new SHAs) and
     // record the rewrite map while upper still sits on old_lower.
@@ -2282,11 +2290,11 @@ fn stacked_replayed_landing_and_history_rewrite_resolve_consistently() {
     // `cost note <rw_upper>` notes only upper's own commits; `cost note --all`
     // refreshes old_lower notes as rewritten to new_lower.
     let upper_note_out =
-        stdout(anonymous(&rw_repo, &rw_repo.root).args(["cost", "note", &rw_upper]));
+        stdout(anonymous(&rw_repo, &rw_repo.root).args(["run", "cost", "note", &rw_upper]));
     for sha in &old_lower {
         assert!(!upper_note_out.contains(&sha[..12]), "{upper_note_out}");
     }
-    stdout(anonymous(&rw_repo, &rw_repo.root).args(["cost", "note", "--all"]));
+    stdout(anonymous(&rw_repo, &rw_repo.root).args(["run", "cost", "note", "--all"]));
     let old_note = note_body(&rw_repo, &old_lower[0]);
     assert!(
         old_note.contains(&format!("change {rw_lower}")),

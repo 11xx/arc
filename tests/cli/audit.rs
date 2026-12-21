@@ -85,7 +85,14 @@ fn import_refuses_a_history_that_contradicts_itself() {
         .success();
     let bundle = repo.home.join("twice.json");
     repo.arc(&repo.root)
-        .args(["export", "twice", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "twice",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -123,14 +130,20 @@ fn import_refuses_a_history_that_contradicts_itself() {
     // no preflight, because it is believed.
     other
         .arc(&other.root)
-        .args(["import", bundle.to_str().unwrap(), "--dry-run"])
+        .args([
+            "replica",
+            "bundle",
+            "import",
+            bundle.to_str().unwrap(),
+            "--dry-run",
+        ])
         .assert()
         .failure()
         .stderr(predicates::str::contains("bundle closes"))
         .stderr(predicates::str::contains("twice"));
     other
         .arc(&other.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .failure()
         .stderr(predicates::str::contains("bundle closes"))
@@ -357,7 +370,7 @@ fn integrate_declares_the_debt_in_one_step() {
         .args(["integrate", "onestep", "--debt", "quota exhausted"])
         .assert()
         .success();
-    let ids = stdout(repo.arc(&repo.root).args(["query", "--debt"]));
+    let ids = stdout(repo.arc(&repo.root).args(["list", "--debt"]));
     assert!(ids.contains("onestep"), "{ids}");
 }
 
@@ -459,7 +472,7 @@ fn audit_discharges_the_debt_without_rewriting_the_shipped_verdict() {
     assert_eq!(status["verdict"]["actor"], "Solo");
     assert!(status["verdict"]["patchset_id"].is_string());
 
-    let remaining = stdout(repo.arc(&repo.root).args(["query", "--debt"]));
+    let remaining = stdout(repo.arc(&repo.root).args(["list", "--debt"]));
     assert!(!remaining.contains("audited"), "{remaining}");
 }
 
@@ -623,6 +636,7 @@ fn review_map_attributes_findings_to_their_recorded_subject() {
     repo.arc(&worktree)
         .env("ARC_ACTOR", "Lead")
         .args([
+            "rounds",
             "finding",
             "attributed-findings",
             "--on-behalf-of",
@@ -785,8 +799,9 @@ fn outstanding_debt_appears_in_the_inbox_and_catchup_after_closure() {
         .assert()
         .success();
 
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
-    assert_eq!(inbox["schema"], "arc-inbox/11");
+    let catchup_full = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    assert_eq!(catchup_full["schema"], "arc-catchup/12");
+    let inbox = catchup_full["ledger"].clone();
     let owed = inbox["debt-owed"].as_array().unwrap();
     assert_eq!(owed.len(), 1, "{owed:?}");
     assert_eq!(owed[0]["next_actor"], "reviewer");
@@ -813,15 +828,16 @@ fn outstanding_debt_appears_in_the_inbox_and_catchup_after_closure() {
     assert_eq!(catchup["schema"], "arc-catchup/12");
     assert_eq!(catchup["ledger"]["debt-owed"][0]["debt"], status["debt"]);
 
-    let text = stdout(repo.arc(&repo.root).args(["inbox"]));
-    assert!(text.contains("## debt-owed"), "{text}");
+    let text = stdout(repo.arc(&repo.root).args(["catchup"]));
+    assert!(text.contains("debt-owed (1):"), "{text}");
 
     let filtered = json_stdout(repo.arc(&repo.root).args([
-        "inbox",
+        "catchup",
         "--assigned-to",
         "somebody-else",
         "--json",
-    ]));
+    ]))["ledger"]
+        .clone();
     assert!(
         filtered["debt-owed"].as_array().unwrap().is_empty(),
         "{}",
@@ -841,7 +857,7 @@ fn outstanding_debt_appears_in_the_inbox_and_catchup_after_closure() {
         .args(["audit", "queued", "--verdict", "approved"])
         .assert()
         .success();
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert!(inbox["debt-owed"].as_array().unwrap().is_empty());
 }
 
@@ -1108,6 +1124,7 @@ fn audit_findings_are_listed_separately_and_pointed_at() {
     let finding_id = json["findings"][0]["id"].as_str().unwrap();
     repo.arc(&repo.root)
         .args([
+            "rounds",
             "reply",
             "readable",
             finding_id,
@@ -1430,6 +1447,7 @@ fn sarif_rule_ids(repo: &Repo, change: &str, audit: bool) -> Vec<String> {
 /// File a minor standalone finding and return its ID.
 fn file_minor_finding(repo: &Repo, worktree: &Path, change: &str, summary: &str) -> String {
     stdout(repo.arc(worktree).args([
+        "rounds",
         "finding",
         change,
         "--summary",
@@ -1449,6 +1467,7 @@ fn import_refuses_a_post_integration_disposition_its_change_could_not_take() {
     let worktree = self_approved_change(&source, "crafted");
     let file = |summary: &str| -> String {
         stdout(source.arc(&worktree).args([
+            "rounds",
             "finding",
             "crafted",
             "--summary",
@@ -1494,6 +1513,8 @@ fn import_refuses_a_post_integration_disposition_its_change_could_not_take() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "crafted",
             "--output",
@@ -1511,7 +1532,7 @@ fn import_refuses_a_post_integration_disposition_its_change_could_not_take() {
         deliver_git_objects(&source, &destination);
         let assert = destination
             .arc(&destination.root)
-            .args(["import", path.to_str().unwrap()])
+            .args(["replica", "bundle", "import", path.to_str().unwrap()])
             .assert();
         (destination, assert)
     };
@@ -1613,7 +1634,13 @@ fn open_only_events_still_refuse_after_integration() {
     finding_left_open_at_ship(&repo, "frozen");
 
     repo.arc(&repo.root)
-        .args(["finding", "frozen", "--summary", "raised too late"])
+        .args([
+            "rounds",
+            "finding",
+            "frozen",
+            "--summary",
+            "raised too late",
+        ])
         .assert()
         .failure()
         .stderr(predicates::str::contains("event is open-only"));
@@ -1624,6 +1651,7 @@ fn a_finding_released_at_ship_takes_no_disposition_after_integration() {
     let repo = repo_forbidding_self_approval();
     let worktree = self_approved_change(&repo, "released");
     let output = stdout(repo.arc(&worktree).args([
+        "rounds",
         "finding",
         "released",
         "--summary",
@@ -1721,6 +1749,7 @@ fn explain_lists_a_post_integration_disposition_as_later_knowledge() {
 fn finding_left_open_at_ship(repo: &Repo, slug: &str) -> String {
     let worktree = self_approved_change(repo, slug);
     let output = stdout(repo.arc(&worktree).args([
+        "rounds",
         "finding",
         slug,
         "--summary",
@@ -1794,7 +1823,14 @@ fn audit_events_survive_a_bundle_round_trip() {
         .success();
     let bundle = repo.home.join("bundle.json");
     repo.arc(&repo.root)
-        .args(["export", "roundtrip", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "roundtrip",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -1805,7 +1841,7 @@ fn audit_events_survive_a_bundle_round_trip() {
     deliver_git_objects(&repo, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicates::str::contains("unknown event type").not());
@@ -1843,13 +1879,13 @@ fn an_open_change_with_a_debt_is_not_yet_owed_work() {
         .assert()
         .success();
 
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert!(
         inbox["debt-owed"].as_array().unwrap().is_empty(),
         "{}",
         inbox["debt-owed"]
     );
-    assert!(stdout(repo.arc(&repo.root).args(["query", "--debt"]))
+    assert!(stdout(repo.arc(&repo.root).args(["list", "--debt"]))
         .trim()
         .is_empty());
 
@@ -1866,7 +1902,7 @@ fn an_open_change_with_a_debt_is_not_yet_owed_work() {
         .args(["integrate", "pending"])
         .assert()
         .success();
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert_eq!(inbox["debt-owed"].as_array().unwrap().len(), 1);
 }
 
@@ -2704,7 +2740,7 @@ fn an_independent_verdict_on_the_shipped_patchset_discharges_the_debt() {
         stdout(repo.arc(&repo.root).args(["show", "reviewed-early"]))
             .contains("Discharged by: Reviewer@high (gpt-5.6-premerge#high)")
     );
-    let remaining = stdout(repo.arc(&repo.root).args(["query", "--debt"]));
+    let remaining = stdout(repo.arc(&repo.root).args(["list", "--debt"]));
     assert!(!remaining.contains("reviewed-early"), "{remaining}");
 }
 
@@ -3038,7 +3074,7 @@ fn a_provisional_approval_gates_while_recording_what_it_still_owes() {
     assert!(check.contains("provisional-approval"), "{check}");
     assert!(check.contains("reviewer is an unmeasured model"), "{check}");
 
-    let owed = stdout(repo.arc(&repo.root).args(["query", "--provisional"]));
+    let owed = stdout(repo.arc(&repo.root).args(["list", "--provisional"]));
     assert!(owed.contains(&change_id), "{owed}");
 }
 
@@ -3140,7 +3176,7 @@ fn an_ordinary_verdict_records_no_obligation() {
     let status = json_stdout(repo.arc(&worktree).args(["status", "ordinary", "--json"]));
     assert!(status["verdict"]["provisional"].is_null());
     assert_eq!(status["provisional_approval_outstanding"], false);
-    assert!(!stdout(repo.arc(&repo.root).args(["query", "--provisional"])).contains(&change_id));
+    assert!(!stdout(repo.arc(&repo.root).args(["list", "--provisional"])).contains(&change_id));
 }
 
 /// An audit discharges a provisional approval exactly as it discharges debt:
@@ -3165,7 +3201,7 @@ fn an_audit_discharges_a_provisional_approval() {
         .args(["integrate", "discharged"])
         .assert()
         .success();
-    assert!(stdout(repo.arc(&repo.root).args(["query", "--provisional"])).contains(&change_id));
+    assert!(stdout(repo.arc(&repo.root).args(["list", "--provisional"])).contains(&change_id));
 
     repo.arc(&repo.root)
         .env("ARC_ACTOR", "proven-auditor")
@@ -3173,7 +3209,7 @@ fn an_audit_discharges_a_provisional_approval() {
         .assert()
         .success();
 
-    let owed = stdout(repo.arc(&repo.root).args(["query", "--provisional"]));
+    let owed = stdout(repo.arc(&repo.root).args(["list", "--provisional"]));
     assert!(!owed.contains(&change_id), "{owed}");
 }
 
@@ -3223,13 +3259,13 @@ fn a_later_verdict_does_not_mask_a_provisional_approval_that_still_gates() {
     // not clear the obligation the way any later verdict once did.
     repo.arc(&worktree)
         .env("ARC_ACTOR", "dave")
-        .args(["finding", "masked", "--summary", "a passing note"])
+        .args(["rounds", "finding", "masked", "--summary", "a passing note"])
         .assert()
         .success();
 
     let status = json_stdout(repo.arc(&worktree).args(["status", "masked", "--json"]));
     assert_eq!(status["provisional_approval_outstanding"], true, "{status}");
-    assert!(stdout(repo.arc(&repo.root).args(["query", "--provisional"])).contains(&change_id));
+    assert!(stdout(repo.arc(&repo.root).args(["list", "--provisional"])).contains(&change_id));
     let check = stdout(repo.arc(&worktree).args(["check", "masked"]));
     assert!(check.contains("provisional-approval"), "{check}");
 }
@@ -3261,7 +3297,7 @@ fn a_provisional_approval_stops_being_owed_once_a_new_patchset_strands_it() {
         status["provisional_approval_outstanding"], false,
         "{status}"
     );
-    assert!(!stdout(repo.arc(&repo.root).args(["query", "--provisional"])).contains(&change_id));
+    assert!(!stdout(repo.arc(&repo.root).args(["list", "--provisional"])).contains(&change_id));
     // The stranded approval no longer approves anything, so check blocks on
     // that, and only a report that rendered its advisories can say the
     // provisional one is absent.
@@ -3314,7 +3350,7 @@ fn an_independent_approval_of_the_same_patchset_corroborates() {
         status["provisional_approval_outstanding"], false,
         "{status}"
     );
-    assert!(!stdout(repo.arc(&repo.root).args(["query", "--provisional"])).contains(&change_id));
+    assert!(!stdout(repo.arc(&repo.root).args(["list", "--provisional"])).contains(&change_id));
 }
 
 /// A reviewer confirming its own unproven verdict is the one thing that
@@ -3346,7 +3382,7 @@ fn a_reviewer_cannot_corroborate_its_own_provisional_approval() {
             .args(["status", "self-corroborated", "--json"]),
     );
     assert_eq!(status["provisional_approval_outstanding"], true, "{status}");
-    assert!(stdout(repo.arc(&repo.root).args(["query", "--provisional"])).contains(&change_id));
+    assert!(stdout(repo.arc(&repo.root).args(["list", "--provisional"])).contains(&change_id));
 }
 
 /// Only an approval discharges the review gate, so only an approval can owe
@@ -3446,7 +3482,7 @@ fn the_change_author_cannot_corroborate_a_provisional_approval() {
             .args(["status", "author-corroborates", "--json"]),
     );
     assert_eq!(status["provisional_approval_outstanding"], true, "{status}");
-    assert!(stdout(repo.arc(&repo.root).args(["query", "--provisional"])).contains(&change_id));
+    assert!(stdout(repo.arc(&repo.root).args(["list", "--provisional"])).contains(&change_id));
 }
 
 /// A superseding verdict leaves no approval gating the change, so there is no
@@ -3480,7 +3516,7 @@ fn a_superseding_verdict_leaves_no_provisional_obligation() {
         status["provisional_approval_outstanding"], false,
         "{status}"
     );
-    assert!(!stdout(repo.arc(&repo.root).args(["query", "--provisional"])).contains(&change_id));
+    assert!(!stdout(repo.arc(&repo.root).args(["list", "--provisional"])).contains(&change_id));
 }
 
 /// A reviewer cannot launder its own obligation by re-approving without the
@@ -3512,7 +3548,7 @@ fn re_approving_without_the_flag_does_not_clear_the_obligation() {
             .args(["status", "relaundered", "--json"]),
     );
     assert_eq!(status["provisional_approval_outstanding"], true, "{status}");
-    assert!(stdout(repo.arc(&repo.root).args(["query", "--provisional"])).contains(&change_id));
+    assert!(stdout(repo.arc(&repo.root).args(["list", "--provisional"])).contains(&change_id));
 }
 
 /// An audit by the reviewer whose verdict is owed corroboration is not
@@ -3544,7 +3580,7 @@ fn an_audit_by_the_provisional_reviewer_does_not_discharge() {
         .assert()
         .success();
 
-    assert!(stdout(repo.arc(&repo.root).args(["query", "--provisional"])).contains(&change_id));
+    assert!(stdout(repo.arc(&repo.root).args(["list", "--provisional"])).contains(&change_id));
 }
 
 /// Corroboration is of one patchset. An approval of a different patchset is a
@@ -3579,7 +3615,7 @@ fn an_approval_of_another_patchset_does_not_corroborate() {
             .args(["status", "other-patchset", "--json"]),
     );
     assert_eq!(status["provisional_approval_outstanding"], true, "{status}");
-    assert!(stdout(repo.arc(&repo.root).args(["query", "--provisional"])).contains(&change_id));
+    assert!(stdout(repo.arc(&repo.root).args(["list", "--provisional"])).contains(&change_id));
 }
 
 #[test]
@@ -3819,7 +3855,7 @@ fn a_legacy_debt_event_still_discharge_and_render_without_typed_fields() {
     assert_eq!(before["debt_outstanding"], true, "{before}");
     assert!(before["debt"].get("missing").is_none(), "{before}");
     assert!(before["debt"].get("coverage").is_none(), "{before}");
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     let row = &inbox["debt-owed"][0];
     assert_eq!(row["debt"], before["debt"]);
     assert!(row.get("debt_missing").is_none());
@@ -4198,7 +4234,7 @@ fn the_inbox_and_catchup_split_their_debt_count_by_kind() {
         .assert()
         .success();
 
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     let split = inbox["debt-owed-by-kind"].as_array().unwrap();
     assert_eq!(split.len(), 2, "{inbox}");
     assert_eq!(split[0]["kind"], "nothing-read", "{inbox}");
@@ -4206,9 +4242,9 @@ fn the_inbox_and_catchup_split_their_debt_count_by_kind() {
     assert_eq!(split[1]["kind"], "contributor-only", "{inbox}");
     assert_eq!(split[1]["count"], 1, "{inbox}");
 
-    let text = stdout(repo.arc(&repo.root).args(["inbox"]));
+    let text = stdout(repo.arc(&repo.root).args(["catchup"]));
     assert!(
-        text.contains("by kind: nothing-read 1, contributor-only 1"),
+        text.contains("2 outstanding (nothing-read 1, contributor-only 1)"),
         "{text}"
     );
     assert!(
@@ -4476,7 +4512,7 @@ fn declared_debt_routes_ready_change_to_integration() {
     );
 
     // Inbox: the lead-facing ready row appears and no reviewer is assigned.
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert!(
         bucket_has(&inbox, "ready-to-integrate", &change_id),
         "{inbox}"
@@ -4496,7 +4532,7 @@ fn declared_debt_routes_ready_change_to_integration() {
         .assert()
         .success()
         .stdout(predicates::str::contains("integrated:"));
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert!(bucket_has(&inbox, "debt-owed", &change_id), "{inbox}");
 }
 
@@ -4555,7 +4591,7 @@ fn review_options_route_the_lead_without_writing() {
         "{review_text}"
     );
     assert_eq!(status["danger"]["dangerous"], false, "{status}");
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     let row = inbox["needs-review"]
         .as_array()
         .unwrap()
@@ -4703,7 +4739,7 @@ fn review_options_route_the_lead_without_writing() {
             .assert()
             .success();
         repo.arc(&repo.root)
-            .args(["inbox", "--json"])
+            .args(["catchup", "--json"])
             .assert()
             .success();
         // Exit 3 is check's no-valid-approval answer — the guidance itself.
@@ -4769,6 +4805,8 @@ fn equivalent_imported_debt_reuses_its_backing_publication() {
     ]));
     let bundle = source.home.join("debt-bundle.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         "imported-debt",
         "--output",
@@ -4776,11 +4814,12 @@ fn equivalent_imported_debt_reuses_its_backing_publication() {
     ]));
     let receiver = Repo::new();
     deliver_git_objects(&source, &receiver);
-    stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["import", bundle.to_str().unwrap()]),
-    );
+    stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+    ]));
     let before =
         json_stdout(
             receiver
@@ -5026,6 +5065,7 @@ fn mapped_debt_reaffirmation_confirms_the_unchanged_backing_event() {
     let old_tree = git_out(&worktree, &["rev-parse", "HEAD^{tree}"]);
     super::rewrite::arc_signing(&repo, &key, &worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",

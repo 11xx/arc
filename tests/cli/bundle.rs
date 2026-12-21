@@ -43,7 +43,14 @@ fn importing_an_integration_stamps_the_destination_store_format() {
         .success();
     let bundle = repo.home.join("shipped.json");
     repo.arc(&repo.root)
-        .args(["export", "shipped", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "shipped",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -63,7 +70,7 @@ fn importing_an_integration_stamps_the_destination_store_format() {
 
     other
         .arc(&other.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let config: serde_json::Value =
@@ -85,7 +92,14 @@ fn importing_a_no_entry_changelog_record_stamps_store_format_seven() {
     );
     let bundle = repo.home.join("internal.json");
     repo.arc(&repo.root)
-        .args(["export", "internal", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "internal",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -99,7 +113,7 @@ fn importing_a_no_entry_changelog_record_stamps_store_format_seven() {
     let config_path = other.root.join(".git/arc/config.json");
     other
         .arc(&other.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let config: serde_json::Value =
@@ -175,6 +189,8 @@ fn importing_a_waiver_only_integration_stamps_store_format_three() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "waiver-only",
             "--output",
@@ -199,7 +215,7 @@ fn importing_a_waiver_only_integration_stamps_store_format_three() {
 
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let config: serde_json::Value =
@@ -219,7 +235,14 @@ fn a_bundle_from_a_newer_arc_is_refused_rather_than_partially_imported() {
     );
     let bundle = repo.home.join("future.json");
     repo.arc(&repo.root)
-        .args(["export", "future", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "future",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -232,7 +255,7 @@ fn a_bundle_from_a_newer_arc_is_refused_rather_than_partially_imported() {
     deliver_git_objects(&repo, &other);
     other
         .arc(&other.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .failure();
 }
@@ -263,7 +286,14 @@ fn import_reads_the_previous_bundle_version_and_refuses_older() {
         .success();
     let bundle = repo.home.join("previous.json");
     repo.arc(&repo.root)
-        .args(["export", "previous", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "previous",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
@@ -275,7 +305,7 @@ fn import_reads_the_previous_bundle_version_and_refuses_older() {
     deliver_git_objects(&repo, &older);
     older
         .arc(&older.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .failure()
         .stderr(predicates::str::contains("unsupported bundle schema"));
@@ -286,7 +316,7 @@ fn import_reads_the_previous_bundle_version_and_refuses_older() {
     deliver_git_objects(&repo, &other);
     other
         .arc(&other.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let show = json_stdout(other.arc(&other.root).args(["show", "previous", "--json"]));
@@ -305,11 +335,25 @@ fn export_is_deterministic() {
     let second = repo.home.join("second.json");
 
     repo.arc(&repo.root)
-        .args(["export", "move-d", "--output", first.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "move-d",
+            "--output",
+            first.to_str().unwrap(),
+        ])
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["export", "move-d", "--output", second.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "move-d",
+            "--output",
+            second.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -351,7 +395,14 @@ fn bundle_roundtrip_preserves_claim_stage_and_snapshot_provenance_events() {
     let bundle = source.home.join("claim-bundle.json");
     source
         .arc(&source.root)
-        .args(["export", "move-claim", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "move-claim",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let exported: serde_json::Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
@@ -391,7 +442,7 @@ fn bundle_roundtrip_preserves_claim_stage_and_snapshot_provenance_events() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicates::str::contains("unknown event type").not());
@@ -399,6 +450,8 @@ fn bundle_roundtrip_preserves_claim_stage_and_snapshot_provenance_events() {
     destination
         .arc(&destination.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             &change_id,
             "--output",
@@ -456,6 +509,8 @@ fn verdict_event_without_body_remains_readable() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "old-verdict",
             "--output",
@@ -468,7 +523,7 @@ fn verdict_event_without_body_remains_readable() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let status = json_stdout(
@@ -507,7 +562,7 @@ fn claim_events_without_generation_fields_are_rejected() {
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["release-claim", "old-claim-generation"])
+        .args(["claim", "--release", "old-claim-generation"])
         .assert()
         .success();
     // The claim protocol shipped with generations from the start: the binary
@@ -531,7 +586,14 @@ fn export_import_roundtrip_is_byte_identical() {
     let bundle = source.home.join("bundle.json");
     source
         .arc(&source.root)
-        .args(["export", "move-r", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "move-r",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -539,13 +601,20 @@ fn export_import_roundtrip_is_byte_identical() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let roundtrip = destination.home.join("roundtrip.json");
     destination
         .arc(&destination.root)
-        .args(["export", "move-r", "--output", roundtrip.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "move-r",
+            "--output",
+            roundtrip.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -561,14 +630,21 @@ fn export_import_roundtrip_is_byte_identical() {
     let continued = destination.home.join("continued.json");
     destination
         .arc(&destination.root)
-        .args(["export", "move-r", "--output", continued.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "move-r",
+            "--output",
+            continued.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let third = Repo::new();
     deliver_git_objects(&destination, &third);
     third
         .arc(&third.root)
-        .args(["import", continued.to_str().unwrap()])
+        .args(["replica", "bundle", "import", continued.to_str().unwrap()])
         .assert()
         .success();
 }
@@ -580,7 +656,14 @@ fn import_is_idempotent() {
     let bundle = source.home.join("bundle.json");
     source
         .arc(&source.root)
-        .args(["export", "move-i", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "move-i",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let event_count = serde_json::from_slice::<serde_json::Value>(&fs::read(&bundle).unwrap())
@@ -592,12 +675,12 @@ fn import_is_idempotent() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicates::str::contains(format!(
@@ -612,7 +695,14 @@ fn import_conflict_writes_nothing() {
     let bundle = source.home.join("bundle.json");
     source
         .arc(&source.root)
-        .args(["export", "move-c", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "move-c",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -620,7 +710,7 @@ fn import_conflict_writes_nothing() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let bundle_json: serde_json::Value =
@@ -640,7 +730,7 @@ fn import_conflict_writes_nothing() {
 
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .code(1)
         .stdout(predicates::str::contains(format!("conflict: {event_id}")))
@@ -676,6 +766,8 @@ fn import_rejects_malformed_known_events_before_writing() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "move-malformed",
             "--output",
@@ -702,7 +794,7 @@ fn import_rejects_malformed_known_events_before_writing() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle_path.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle_path.to_str().unwrap()])
         .assert()
         .failure()
         .stderr(predicates::str::contains(" is malformed"));
@@ -721,7 +813,12 @@ fn import_rejects_malformed_known_events_before_writing() {
     deliver_git_objects(&source, &malformed_envelope_destination);
     malformed_envelope_destination
         .arc(&malformed_envelope_destination.root)
-        .args(["import", malformed_envelope_path.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "import",
+            malformed_envelope_path.to_str().unwrap(),
+        ])
         .assert()
         .failure()
         .stderr(predicates::str::contains(" is malformed"));
@@ -745,7 +842,12 @@ fn import_rejects_malformed_known_events_before_writing() {
     deliver_git_objects(&source, &ownerless_destination);
     ownerless_destination
         .arc(&ownerless_destination.root)
-        .args(["import", ownerless_path.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "import",
+            ownerless_path.to_str().unwrap(),
+        ])
         .assert()
         .failure()
         .stderr(predicates::str::contains("has no session"));
@@ -775,6 +877,8 @@ fn import_rejects_malformed_changelog_before_writing() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "move-changelog",
             "--output",
@@ -798,7 +902,7 @@ fn import_rejects_malformed_changelog_before_writing() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle_path.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle_path.to_str().unwrap()])
         .assert()
         .failure()
         .stderr(predicates::str::contains(" is malformed"));
@@ -818,6 +922,8 @@ fn import_replays_combined_history_before_writing() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "move-combined",
             "--output",
@@ -853,7 +959,7 @@ fn import_replays_combined_history_before_writing() {
 
     destination
         .arc(&destination.root)
-        .args(["import", bundle_path.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle_path.to_str().unwrap()])
         .assert()
         .failure()
         .stderr(predicates::str::contains(
@@ -878,6 +984,8 @@ fn stale_imported_release_stage_and_snapshot_cannot_mutate_a_replacement_claim()
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "move-stale-claim",
             "--output",
@@ -890,13 +998,13 @@ fn stale_imported_release_stage_and_snapshot_cannot_mutate_a_replacement_claim()
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", initial.to_str().unwrap()])
+        .args(["replica", "bundle", "import", initial.to_str().unwrap()])
         .assert()
         .success();
     destination
         .arc(&destination.root)
         .env("ARC_SESSION", "lead")
-        .args(["release-claim", "move-stale-claim"])
+        .args(["claim", "--release", "move-stale-claim"])
         .assert()
         .success();
     destination
@@ -935,13 +1043,15 @@ fn stale_imported_release_stage_and_snapshot_cannot_mutate_a_replacement_claim()
     source
         .arc(&source.root)
         .env("ARC_SESSION", "source-lead")
-        .args(["release-claim", "move-stale-claim"])
+        .args(["claim", "--release", "move-stale-claim"])
         .assert()
         .success();
     let updated = source.home.join("updated.json");
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "move-stale-claim",
             "--output",
@@ -953,7 +1063,7 @@ fn stale_imported_release_stage_and_snapshot_cannot_mutate_a_replacement_claim()
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", updated.to_str().unwrap()])
+        .args(["replica", "bundle", "import", updated.to_str().unwrap()])
         .assert()
         .success();
     let status: serde_json::Value = serde_json::from_str(&stdout(
@@ -985,7 +1095,14 @@ fn import_dry_run_into_fresh_repo_writes_nothing() {
     let bundle = source.home.join("bundle.json");
     source
         .arc(&source.root)
-        .args(["export", "move-p", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "move-p",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let event_count = serde_json::from_slice::<serde_json::Value>(&fs::read(&bundle).unwrap())
@@ -997,7 +1114,13 @@ fn import_dry_run_into_fresh_repo_writes_nothing() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap(), "--dry-run"])
+        .args([
+            "replica",
+            "bundle",
+            "import",
+            bundle.to_str().unwrap(),
+            "--dry-run",
+        ])
         .assert()
         .success()
         .stdout(predicates::str::contains(format!(
@@ -1015,7 +1138,14 @@ fn import_restores_patchset_retention_refs() {
     let (change_id, _, head) = change_with_patchset(&repo, "move-k");
     let bundle = repo.home.join("bundle.json");
     repo.arc(&repo.root)
-        .args(["export", "move-k", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "move-k",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let change_dir = repo.root.join(".git/arc/changes").join(&change_id);
@@ -1024,7 +1154,7 @@ fn import_restores_patchset_retention_refs() {
     git(&repo.root, &["update-ref", "-d", &retention_ref]);
 
     repo.arc(&repo.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     assert_eq!(git_out(&repo.root, &["rev-parse", &retention_ref]), head);
@@ -1069,7 +1199,14 @@ fn import_preserves_unknown_event_bytes() {
     let bundle = source.home.join("bundle.json");
     source
         .arc(&source.root)
-        .args(["export", "move-u", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "move-u",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -1077,7 +1214,7 @@ fn import_preserves_unknown_event_bytes() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicates::str::contains(format!(
@@ -1126,7 +1263,14 @@ fn export_import_roundtrips_message_events() {
     let bundle = source.home.join("bundle.json");
     source
         .arc(&source.root)
-        .args(["export", "msg-move", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "msg-move",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -1134,13 +1278,15 @@ fn export_import_roundtrips_message_events() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let roundtrip = destination.home.join("roundtrip.json");
     destination
         .arc(&destination.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "msg-move",
             "--output",
@@ -1153,7 +1299,7 @@ fn export_import_roundtrips_message_events() {
     let messages = json_stdout(
         destination
             .arc(&destination.root)
-            .args(["messages", "--json"]),
+            .args(["message", "--list", "--json"]),
     );
     let messages = messages.as_array().unwrap();
     assert_eq!(messages.len(), 1);
@@ -1228,6 +1374,8 @@ fn export_import_preserves_plan_links_on_every_brief_version() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "brief-bundle",
             "--output",
@@ -1240,7 +1388,7 @@ fn export_import_preserves_plan_links_on_every_brief_version() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     for (version, plan_ref, plan_slice, body) in [
@@ -1328,6 +1476,8 @@ fn a_delta_bundle_extends_a_verified_prefix() {
     let (change_id, worktree, _head) = change_with_patchset(&source, "delta");
     let full = source.home.join("delta-full.json");
     let reported = stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &change_id,
         "--output",
@@ -1342,7 +1492,7 @@ fn a_delta_bundle_extends_a_verified_prefix() {
     deliver_git_objects(&source, &recipient);
     recipient
         .arc(&recipient.root)
-        .args(["import", full.to_str().unwrap()])
+        .args(["replica", "bundle", "import", full.to_str().unwrap()])
         .assert()
         .success();
     let prefix_only = event_files(&recipient, &change_id);
@@ -1351,6 +1501,8 @@ fn a_delta_bundle_extends_a_verified_prefix() {
     stdout(source.arc(&worktree).args(["snapshot", "delta"]));
     let delta = source.home.join("delta-suffix.json");
     let reported = stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &change_id,
         "--since",
@@ -1380,6 +1532,8 @@ fn a_delta_bundle_extends_a_verified_prefix() {
 
     deliver_git_objects(&source, &recipient);
     let preview = stdout(recipient.arc(&recipient.root).args([
+        "replica",
+        "bundle",
         "import",
         delta.to_str().unwrap(),
         "--dry-run",
@@ -1392,7 +1546,7 @@ fn a_delta_bundle_extends_a_verified_prefix() {
     );
     recipient
         .arc(&recipient.root)
-        .args(["import", delta.to_str().unwrap()])
+        .args(["replica", "bundle", "import", delta.to_str().unwrap()])
         .assert()
         .success();
 
@@ -1402,6 +1556,8 @@ fn a_delta_bundle_extends_a_verified_prefix() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             &change_id,
             "--output",
@@ -1413,7 +1569,7 @@ fn a_delta_bundle_extends_a_verified_prefix() {
     deliver_git_objects(&source, &other);
     other
         .arc(&other.root)
-        .args(["import", full_after.to_str().unwrap()])
+        .args(["replica", "bundle", "import", full_after.to_str().unwrap()])
         .assert()
         .success();
     assert_eq!(
@@ -1424,11 +1580,12 @@ fn a_delta_bundle_extends_a_verified_prefix() {
 
     // Re-importing the same suffix changes nothing.
     let after = event_files(&recipient, &change_id);
-    let again = stdout(
-        recipient
-            .arc(&recipient.root)
-            .args(["import", delta.to_str().unwrap()]),
-    );
+    let again = stdout(recipient.arc(&recipient.root).args([
+        "replica",
+        "bundle",
+        "import",
+        delta.to_str().unwrap(),
+    ]));
     assert!(again.contains("summary: new=0"), "{again}");
     assert_eq!(event_files(&recipient, &change_id), after);
 
@@ -1439,6 +1596,8 @@ fn a_delta_bundle_extends_a_verified_prefix() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             &change_id,
             "--since",
@@ -1463,6 +1622,8 @@ fn a_suffix_over_an_unheld_prefix_is_refused() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             &change_id,
             "--since",
@@ -1477,6 +1638,8 @@ fn a_suffix_over_an_unheld_prefix_is_refused() {
 
     let full = source.home.join("wrong-full.json");
     let reported = stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &change_id,
         "--output",
@@ -1494,6 +1657,8 @@ fn a_suffix_over_an_unheld_prefix_is_refused() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             &change_id,
             "--since",
@@ -1515,7 +1680,7 @@ fn a_suffix_over_an_unheld_prefix_is_refused() {
     deliver_git_objects(&source, &fresh);
     fresh
         .arc(&fresh.root)
-        .args(["import", delta.to_str().unwrap()])
+        .args(["replica", "bundle", "import", delta.to_str().unwrap()])
         .assert()
         .code(1)
         .stderr(predicates::str::contains("nothing was imported"));
@@ -1525,7 +1690,7 @@ fn a_suffix_over_an_unheld_prefix_is_refused() {
     deliver_git_objects(&source, &holder);
     holder
         .arc(&holder.root)
-        .args(["import", full.to_str().unwrap()])
+        .args(["replica", "bundle", "import", full.to_str().unwrap()])
         .assert()
         .success();
     let before = event_files(&holder, &change_id);
@@ -1534,7 +1699,7 @@ fn a_suffix_over_an_unheld_prefix_is_refused() {
     fs::write(&delta, json_file_bytes(&value)).unwrap();
     holder
         .arc(&holder.root)
-        .args(["import", delta.to_str().unwrap()])
+        .args(["replica", "bundle", "import", delta.to_str().unwrap()])
         .assert()
         .code(1)
         .stderr(predicates::str::contains("does not cover prefix"));
@@ -1554,7 +1719,7 @@ fn importing_previous_bundles_preserves_absent_model_provenance() {
     let mut fixture = json_stdout(
         source
             .arc(&source.root)
-            .args(["export", &change, "--output", "-"]),
+            .args(["replica", "bundle", "export", &change, "--output", "-"]),
     );
     fixture.as_object_mut().unwrap().remove("objects");
     fixture["store_format"] = serde_json::json!(6);
@@ -1574,7 +1739,7 @@ fn importing_previous_bundles_preserves_absent_model_provenance() {
         fs::write(&path, serde_json::to_vec(&fixture).unwrap()).unwrap();
         recipient
             .arc(&recipient.root)
-            .args(["import", path.to_str().unwrap()])
+            .args(["replica", "bundle", "import", path.to_str().unwrap()])
             .assert()
             .success();
         let state = json_stdout(
@@ -1587,7 +1752,7 @@ fn importing_previous_bundles_preserves_absent_model_provenance() {
         let exported = json_stdout(
             recipient
                 .arc(&recipient.root)
-                .args(["export", &change, "--output", "-"]),
+                .args(["replica", "bundle", "export", &change, "--output", "-"]),
         );
         assert_eq!(exported["schema"], "arc-bundle/6");
         assert_eq!(exported["events"], fixture["events"]);
@@ -1611,6 +1776,8 @@ fn export_objects_include_against_evidence_and_retained_trees() {
     );
     let objects_path = repo.home.join("objects.json");
     let bundle = json_stdout(repo.arc(&worktree).args([
+        "replica",
+        "bundle",
         "export",
         "closure",
         "--output",
@@ -1655,17 +1822,18 @@ fn export_objects_include_against_evidence_and_retained_trees() {
     let recipient = Repo::new();
     recipient
         .arc(&recipient.root)
-        .args(["import", path.to_str().unwrap()])
+        .args(["replica", "bundle", "import", path.to_str().unwrap()])
         .assert()
         .failure()
         .stderr(predicates::str::contains("evaluated-tree"))
         .stderr(predicates::str::contains("synthesized-merge"));
     deliver_git_objects(&repo, &recipient);
-    stdout(
-        recipient
-            .arc(&recipient.root)
-            .args(["import", path.to_str().unwrap()]),
-    );
+    stdout(recipient.arc(&recipient.root).args([
+        "replica",
+        "bundle",
+        "import",
+        path.to_str().unwrap(),
+    ]));
 }
 
 #[test]
@@ -1676,12 +1844,14 @@ fn import_objects_refuses_missing_before_writing_and_allows_provenance_only() {
             .arc(&source.root)
             .args(["begin", "missing-closure", "--no-worktree"]),
     );
-    let mut bundle =
-        json_stdout(
-            source
-                .arc(&source.root)
-                .args(["export", "missing-closure", "--output", "-"]),
-        );
+    let mut bundle = json_stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        "missing-closure",
+        "--output",
+        "-",
+    ]));
     let oid = "0123456789012345678901234567890123456789";
     bundle["objects"] = serde_json::json!([{ "oid": oid, "role": "evaluated-tree" }]);
     let path = source.home.join("missing.json");
@@ -1689,7 +1859,7 @@ fn import_objects_refuses_missing_before_writing_and_allows_provenance_only() {
     let recipient = Repo::new();
     for extra in [None, Some("--dry-run")] {
         let mut command = recipient.arc(&recipient.root);
-        command.args(["import", path.to_str().unwrap()]);
+        command.args(["replica", "bundle", "import", path.to_str().unwrap()]);
         if let Some(extra) = extra {
             command.arg(extra);
         }
@@ -1706,6 +1876,8 @@ fn import_objects_refuses_missing_before_writing_and_allows_provenance_only() {
         assert!(!recipient.root.join(".git/arc").exists());
     }
     let text = stdout(recipient.arc(&recipient.root).args([
+        "replica",
+        "bundle",
         "import",
         path.to_str().unwrap(),
         "--provenance-only",
@@ -1796,7 +1968,7 @@ fn partial_clone_import_checks_are_local(dry_run: bool, provenance_only: bool, l
     let mut bundle = json_stdout(
         source
             .arc(&source.root)
-            .args(["export", "promised", "--output", "-"]),
+            .args(["replica", "bundle", "export", "promised", "--output", "-"]),
     );
     if legacy {
         bundle.as_object_mut().unwrap().remove("objects");
@@ -1808,7 +1980,7 @@ fn partial_clone_import_checks_are_local(dry_run: bool, provenance_only: bool, l
     let before = files_under(&clone.join(".git"));
     let mut command = recipient.arc(&clone);
     command
-        .args(["import", path.to_str().unwrap()])
+        .args(["replica", "bundle", "import", path.to_str().unwrap()])
         .env("GIT_NO_LAZY_FETCH", "0")
         .env("ARC_TEST_PROMISOR_CONTACT", &contact);
     if dry_run {
@@ -1886,18 +2058,24 @@ fn delta_export_objects_only_describe_exported_events() {
             .args(["begin", "delta-closure", "--no-worktree"]),
     );
     stdout(repo.arc(&repo.root).args(["snapshot", "delta-closure"]));
-    let prefix =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["export", "delta-closure", "--output", "-"]),
-        );
+    let prefix = json_stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        "delta-closure",
+        "--output",
+        "-",
+    ]));
     stdout(repo.arc(&repo.root).args([
+        "rounds",
         "comment",
         "delta-closure",
         "--body",
         "suffix without Git objects",
     ]));
     let delta = json_stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
         "export",
         "delta-closure",
         "--output",
@@ -1918,14 +2096,19 @@ fn delta_export_objects_include_only_the_suffix_patchset() {
     repo.commit(&repo.root, "work.txt", "first\n", "test: first head");
     stdout(repo.arc(&repo.root).args(["snapshot", "delta-patchsets"]));
     let first_head = repo.head(&repo.root);
-    let prefix =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["export", "delta-patchsets", "--output", "-"]),
-        );
+    let prefix = json_stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        "delta-patchsets",
+        "--output",
+        "-",
+    ]));
     repo.commit(&repo.root, "work.txt", "second\n", "test: second head");
     stdout(repo.arc(&repo.root).args(["snapshot", "delta-patchsets"]));
     let delta = json_stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
         "export",
         "delta-patchsets",
         "--output",
@@ -1963,12 +2146,14 @@ fn export_objects_label_disposition_commits() {
         );
     let change = opened_change_id(&opened);
     stdout(repo.arc(&repo.root).args([
+        "rounds",
         "finding",
         "disposition-closure",
         "--summary",
         "fixture finding",
     ]));
     stdout(repo.arc(&repo.root).args([
+        "rounds",
         "comment",
         "disposition-closure",
         "--body",
@@ -1987,11 +2172,14 @@ fn export_objects_label_disposition_commits() {
         serde_json::to_vec(&disposition).unwrap(),
     )
     .unwrap();
-    let bundle =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["export", "disposition-closure", "--output", "-"]),
-        );
+    let bundle = json_stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        "disposition-closure",
+        "--output",
+        "-",
+    ]));
     assert!(bundle["objects"].as_array().unwrap().contains(
         &serde_json::json!({"oid": repo.head(&repo.root), "role": "disposition-commit"})
     ));
@@ -2027,6 +2215,8 @@ fn final_round_max_lines_stamps_store_format_16_only_when_persisted() {
     assert!(read_schema(&plain) < 16, "plain={}", read_schema(&plain));
     let plain_bundle = plain.home.join("plain.json");
     stdout(plain.arc(&plain.root).args([
+        "replica",
+        "bundle",
         "export",
         &plain_id,
         "--output",
@@ -2034,11 +2224,12 @@ fn final_round_max_lines_stamps_store_format_16_only_when_persisted() {
     ]));
     let plain_recv = Repo::new();
     deliver_git_objects(&plain, &plain_recv);
-    stdout(
-        plain_recv
-            .arc(&plain_recv.root)
-            .args(["import", plain_bundle.to_str().unwrap()]),
-    );
+    stdout(plain_recv.arc(&plain_recv.root).args([
+        "replica",
+        "bundle",
+        "import",
+        plain_bundle.to_str().unwrap(),
+    ]));
     assert!(
         read_schema(&plain_recv) < 16,
         "plain_recv={}",
@@ -2057,6 +2248,8 @@ fn final_round_max_lines_stamps_store_format_16_only_when_persisted() {
     assert_eq!(read_schema(&src_open), 16);
     let open_bundle = src_open.home.join("open16.json");
     stdout(src_open.arc(&src_open.root).args([
+        "replica",
+        "bundle",
         "export",
         &open_id,
         "--output",
@@ -2064,11 +2257,12 @@ fn final_round_max_lines_stamps_store_format_16_only_when_persisted() {
     ]));
     let recv_open = Repo::new();
     deliver_git_objects(&src_open, &recv_open);
-    stdout(
-        recv_open
-            .arc(&recv_open.root)
-            .args(["import", open_bundle.to_str().unwrap()]),
-    );
+    stdout(recv_open.arc(&recv_open.root).args([
+        "replica",
+        "bundle",
+        "import",
+        open_bundle.to_str().unwrap(),
+    ]));
     assert_eq!(read_schema(&recv_open), 16);
 
     // Local brief capturing a plan `arc-policy` `final_round_max_lines` stamps 16
@@ -2112,6 +2306,8 @@ fn final_round_max_lines_stamps_store_format_16_only_when_persisted() {
     assert_eq!(read_schema(&src_plan), 16);
     let plan_bundle = src_plan.home.join("plan16.json");
     stdout(src_plan.arc(&src_plan.root).args([
+        "replica",
+        "bundle",
         "export",
         &plan_id,
         "--output",
@@ -2119,11 +2315,12 @@ fn final_round_max_lines_stamps_store_format_16_only_when_persisted() {
     ]));
     let recv_plan = Repo::new();
     deliver_git_objects(&src_plan, &recv_plan);
-    stdout(
-        recv_plan
-            .arc(&recv_plan.root)
-            .args(["import", plan_bundle.to_str().unwrap()]),
-    );
+    stdout(recv_plan.arc(&recv_plan.root).args([
+        "replica",
+        "bundle",
+        "import",
+        plan_bundle.to_str().unwrap(),
+    ]));
     assert_eq!(read_schema(&recv_plan), 16);
 
     // Inherited milestone `milestone_final_round_max_lines` stamps 16 locally and on import.
@@ -2165,6 +2362,8 @@ fn final_round_max_lines_stamps_store_format_16_only_when_persisted() {
     assert_eq!(read_schema(&src_ms), 16);
     let ms_bundle = src_ms.home.join("ms16.json");
     stdout(src_ms.arc(&src_ms.root).args([
+        "replica",
+        "bundle",
         "export",
         &ms_id,
         "--output",
@@ -2172,11 +2371,12 @@ fn final_round_max_lines_stamps_store_format_16_only_when_persisted() {
     ]));
     let recv_ms = Repo::new();
     deliver_git_objects(&src_ms, &recv_ms);
-    stdout(
-        recv_ms
-            .arc(&recv_ms.root)
-            .args(["import", ms_bundle.to_str().unwrap()]),
-    );
+    stdout(recv_ms.arc(&recv_ms.root).args([
+        "replica",
+        "bundle",
+        "import",
+        ms_bundle.to_str().unwrap(),
+    ]));
     assert_eq!(read_schema(&recv_ms), 16);
 }
 
@@ -2360,6 +2560,8 @@ fn scoped_export_includes_required_dependencies_and_excludes_unrelated_events() 
     let bundle_path = source.home.join("target-scoped.json");
     let objects_path = source.home.join("target-objects.json");
     let summary = json_stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &target,
         "--output",
@@ -2403,6 +2605,8 @@ fn scoped_export_includes_required_dependencies_and_excludes_unrelated_events() 
     // Explicit `--scope full-repository` includes U's repository events too.
     let broad_path = source.home.join("target-full.json");
     let broad_summary = json_stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &target,
         "--scope",
@@ -2428,7 +2632,7 @@ fn scoped_export_includes_required_dependencies_and_excludes_unrelated_events() 
     for _ in 0..2 {
         receiver
             .arc(&receiver.root)
-            .args(["import", bundle_path.to_str().unwrap()])
+            .args(["replica", "bundle", "import", bundle_path.to_str().unwrap()])
             .assert()
             .success();
     }
@@ -2502,7 +2706,14 @@ fn scoped_export_and_import_refuse_cyclic_incomplete_and_contradictory_dependenc
     let cyc_out = cyclic.home.join("cyc.json");
     let refused = cyclic
         .arc(&cyclic.root)
-        .args(["export", &a, "--output", cyc_out.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &a,
+            "--output",
+            cyc_out.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(!refused.status.success());
@@ -2519,6 +2730,8 @@ fn scoped_export_and_import_refuse_cyclic_incomplete_and_contradictory_dependenc
     let valid_b_path = cyclic.home.join("valid-b.json");
     fs::remove_file(&cycle_event_path).unwrap();
     stdout(cyclic.arc(&cyclic.root).args([
+        "replica",
+        "bundle",
         "export",
         &b,
         "--output",
@@ -2540,7 +2753,12 @@ fn scoped_export_and_import_refuse_cyclic_incomplete_and_contradictory_dependenc
     deliver_git_objects(&cyclic, &cyc_receiver);
     for dry_run in [true, false] {
         let mut cmd = cyc_receiver.arc(&cyc_receiver.root);
-        cmd.args(["import", cyclic_bundle_path.to_str().unwrap()]);
+        cmd.args([
+            "replica",
+            "bundle",
+            "import",
+            cyclic_bundle_path.to_str().unwrap(),
+        ]);
         if dry_run {
             cmd.arg("--dry-run");
         }
@@ -2580,6 +2798,8 @@ fn scoped_export_and_import_refuse_cyclic_incomplete_and_contradictory_dependenc
     );
     let valid_path = source.home.join("valid-dep.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &child,
         "--output",
@@ -2607,7 +2827,12 @@ fn scoped_export_and_import_refuse_cyclic_incomplete_and_contradictory_dependenc
     deliver_git_objects(&source, &receiver);
     for dry_run in [true, false] {
         let mut cmd = receiver.arc(&receiver.root);
-        cmd.args(["import", incomplete_path.to_str().unwrap()]);
+        cmd.args([
+            "replica",
+            "bundle",
+            "import",
+            incomplete_path.to_str().unwrap(),
+        ]);
         if dry_run {
             cmd.arg("--dry-run");
         }
@@ -2667,7 +2892,14 @@ fn scoped_export_and_import_refuse_cyclic_incomplete_and_contradictory_dependenc
     let conflict_out = source.home.join("conflict-export.json");
     let refused_export = source
         .arc(&source.root)
-        .args(["export", &succ, "--output", conflict_out.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &succ,
+            "--output",
+            conflict_out.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(!refused_export.status.success());
@@ -2753,6 +2985,7 @@ fn blocked_by_prerequisite_with_untrusted_rewrite_and_absent_blocker_export_clea
     let p_head = source.head(&prereq_wt);
     stdout(source.arc(&prereq_wt).args(["snapshot", &prereq]));
     stdout(source.arc(&prereq_wt).args([
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -2776,6 +3009,8 @@ fn blocked_by_prerequisite_with_untrusted_rewrite_and_absent_blocker_export_clea
 
     let x_bundle_path = source.home.join("target-x.json");
     let x_summary = json_stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &target,
         "--output",
@@ -2809,6 +3044,8 @@ fn blocked_by_prerequisite_with_untrusted_rewrite_and_absent_blocker_export_clea
     authority
         .arc(&authority.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             x_bundle_path.to_str().unwrap(),
             "--publisher",
@@ -2824,6 +3061,8 @@ fn blocked_by_prerequisite_with_untrusted_rewrite_and_absent_blocker_export_clea
     // scopes without demanding `arc metadata X --unblock P`.
     let b_scoped_path = authority.home.join("b-scoped.json");
     let b_scoped = json_stdout(authority.arc(&authority.root).args([
+        "replica",
+        "bundle",
         "export",
         &target,
         "--output",
@@ -2839,6 +3078,8 @@ fn blocked_by_prerequisite_with_untrusted_rewrite_and_absent_blocker_export_clea
 
     let b_full_path = authority.home.join("b-full.json");
     let b_full = json_stdout(authority.arc(&authority.root).args([
+        "replica",
+        "bundle",
         "export",
         &target,
         "--scope",
@@ -2896,6 +3137,7 @@ fn export_git_bundle_carries_evaluated_tree_keep_and_retained_objects_read_only(
     // Rewrite commit trailers so refs/arc/retained/<change>/* holds the replaced
     // commit ps1_head outside refs/heads/<branch> while keep pins move forward.
     stdout(source.arc(&source.root).args([
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -2927,6 +3169,8 @@ fn export_git_bundle_carries_evaluated_tree_keep_and_retained_objects_read_only(
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             &change,
             "--output",
@@ -2944,6 +3188,8 @@ fn export_git_bundle_carries_evaluated_tree_keep_and_retained_objects_read_only(
     let bundle_path = source.home.join("nonbranch.bundle.json");
     let git_bundle_path = source.home.join("nonbranch.objects.bundle");
     let summary = json_stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &change,
         "--output",
@@ -2982,7 +3228,7 @@ fn export_git_bundle_carries_evaluated_tree_keep_and_retained_objects_read_only(
     git(&receiver.root, &["update-ref", "refs/heads/master", &base]);
     receiver
         .arc(&receiver.root)
-        .args(["import", bundle_path.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle_path.to_str().unwrap()])
         .assert()
         .failure()
         .stderr(
@@ -2999,11 +3245,12 @@ fn export_git_bundle_carries_evaluated_tree_keep_and_retained_objects_read_only(
         &receiver.root,
         &["bundle", "unbundle", git_bundle_path.to_str().unwrap()],
     );
-    stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["import", bundle_path.to_str().unwrap()]),
-    );
+    stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle_path.to_str().unwrap(),
+    ]));
 
     // Receiver pins evaluated-tree, synthesized-merge, keep, and retained refs.
     assert!(!git_out(
@@ -3029,6 +3276,8 @@ fn export_git_bundle_carries_evaluated_tree_keep_and_retained_objects_read_only(
         &["bundle", "unbundle", git_bundle_path.to_str().unwrap()],
     );
     let second = json_stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
         "import",
         bundle_path.to_str().unwrap(),
         "--json",

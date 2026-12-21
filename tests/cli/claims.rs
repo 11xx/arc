@@ -221,14 +221,14 @@ fn claim_lifecycle_reports_defaults_renewal_conflict_release_and_expiry() {
         .stderr(predicates::str::contains("stage=launch"));
     repo.arc(&repo.root)
         .env("ARC_SESSION", "lead-session")
-        .args(["release-claim", "claim-life"])
+        .args(["claim", "--release", "claim-life"])
         .assert()
         .success();
     let released: serde_json::Value =
         serde_json::from_str(&stdout(repo.arc(&repo.root).args(["status", "claim-life"]))).unwrap();
     assert!(released["claim"].is_null());
     repo.arc(&repo.root)
-        .args(["release-claim", "claim-life"])
+        .args(["claim", "--release", "claim-life"])
         .assert()
         .code(8);
 
@@ -247,7 +247,7 @@ fn claim_lifecycle_reports_defaults_renewal_conflict_release_and_expiry() {
         .assert()
         .code(8);
     repo.arc(&repo.root)
-        .args(["release-claim", "claim-life"])
+        .args(["claim", "--release", "claim-life"])
         .assert()
         .code(8);
     repo.arc(&repo.root)
@@ -337,7 +337,7 @@ fn concurrent_claims_have_one_winner_and_stage_release_replay_stays_readable() {
 
     repo.arc(&repo.root)
         .env("ARC_SESSION", "lead")
-        .args(["release-claim", "claim-race"])
+        .args(["claim", "--release", "claim-race"])
         .assert()
         .success();
     for iteration in 0..12 {
@@ -354,7 +354,7 @@ fn concurrent_claims_have_one_winner_and_stage_release_replay_stays_readable() {
         let mut release = spawn_arc_with_session(
             &repo,
             &repo.root,
-            &["release-claim", "claim-race"],
+            &["claim", "--release", "claim-race"],
             &format!("lead-{iteration}"),
         );
         let stage_status = wait_for_exit(&mut stage);
@@ -609,7 +609,7 @@ fn stale_claims_are_time_derived_and_watch_until_stalled_reaches() {
         );
     repo.arc(&repo.root)
         .env("ARC_SESSION", "lead-recovery")
-        .args(["release-claim", "stale-launch"])
+        .args(["claim", "--release", "stale-launch"])
         .assert()
         .success();
 
@@ -1397,7 +1397,7 @@ fn artifact_claim_releases_with_each_owner_outcome() {
             .assert()
             .success();
         repo.arc(&repo.root)
-            .args(["release-claim", &file, "--outcome", outcome])
+            .args(["claim", "--release", &file, "--outcome", outcome])
             .assert()
             .success();
         let released = journal_event_log(&dir)
@@ -1601,7 +1601,7 @@ fn rescue_take_requires_an_artifact_claim_another_identity_left_expired() {
     repo.arc(&repo.root)
         .env("ARC_SESSION", "session-b")
         .env("ARC_ACTOR", "other")
-        .args(["rescue", &file, "--take"])
+        .args(["claim", &file, "--take"])
         .assert()
         .code(8)
         .stderr(predicates::str::contains(
@@ -1613,7 +1613,7 @@ fn rescue_take_requires_an_artifact_claim_another_identity_left_expired() {
         repo.arc(&repo.root)
             .env("ARC_SESSION", "session-b")
             .env("ARC_ACTOR", "other")
-            .args(["rescue", &file, "--take"]),
+            .args(["claim", &file, "--take"]),
     );
     // What a successor reads is the checkpoint the previous holder left.
     assert!(taken.contains("next: rerun the gate"), "{taken}");

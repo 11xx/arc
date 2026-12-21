@@ -420,6 +420,7 @@ fn chain_review_counts_recorded_final_patchset_evidence_exactly() {
     let worktree = tagged_patchset(&repo, "review-counts");
     stdout(repo.arc(&worktree).args(["snapshot", "review-counts"]));
     stdout(repo.arc(&repo.root).args([
+        "rounds",
         "finding",
         "review-counts",
         "--summary",
@@ -474,6 +475,7 @@ fn chain_review_ignores_superseded_patchsets() {
         "approved",
     ]));
     stdout(repo.arc(&repo.root).args([
+        "rounds",
         "finding",
         "review-stale",
         "--summary",

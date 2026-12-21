@@ -139,16 +139,20 @@ fn each_cost_report_reads_every_session_through_one_backend_set() {
         let measured = changes(&repo, first, count, sessions);
         let total = first + count;
         let what = format!("{total} changes");
-        let json = assert_one_set(&repo, &["cost", "show", "--all", "--json"], &what);
+        let json = assert_one_set(&repo, &["run", "cost", "show", "--all", "--json"], &what);
         let view: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(view["target"]["changes"], total, "{view}");
-        let text = assert_one_set(&repo, &["cost", "show", "--all"], &what);
+        let text = assert_one_set(&repo, &["run", "cost", "show", "--all"], &what);
         assert!(text.contains("exec-"), "{text}");
         let (change, head) = &measured[0];
-        assert_one_set(&repo, &["cost", "show", "--json", change], &what);
-        assert_one_set(&repo, &["cost", "show", "--json", "--commit", head], &what);
-        assert_one_set(&repo, &["cost", "evidence", change], &what);
-        let retained = assert_one_set(&repo, &["cost", "retain", change], &what);
+        assert_one_set(&repo, &["run", "cost", "show", "--json", change], &what);
+        assert_one_set(
+            &repo,
+            &["run", "cost", "show", "--json", "--commit", head],
+            &what,
+        );
+        assert_one_set(&repo, &["run", "cost", "evidence", change], &what);
+        let retained = assert_one_set(&repo, &["run", "cost", "retain", change], &what);
         assert!(retained.contains("retained: pi:exec-"), "{retained}");
     }
 }
@@ -163,12 +167,12 @@ fn a_note_refresh_reads_every_change_through_one_backend_set() {
     for (first, count) in [(0, 1), (1, 3)] {
         let measured = changes(&repo, first, count, 2);
         for (change, _) in &measured {
-            stdout(repo.arc(&repo.root).args(["cost", "note", change]));
+            stdout(repo.arc(&repo.root).args(["run", "cost", "note", change]));
         }
         let total = first + count;
         let what = format!("{total} noted changes");
-        assert_one_set(&repo, &["cost", "note", &measured[0].0], &what);
-        let output = assert_one_set(&repo, &["cost", "note", "--all"], &what);
+        assert_one_set(&repo, &["run", "cost", "note", &measured[0].0], &what);
+        let output = assert_one_set(&repo, &["run", "cost", "note", "--all"], &what);
         let reported = output
             .lines()
             .filter(|line| line.starts_with("unchanged: ") || line.starts_with("written: "))

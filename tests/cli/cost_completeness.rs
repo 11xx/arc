@@ -143,7 +143,7 @@ fn report(repo: &Repo, target: &str, status: &Path) -> Value {
     let report = json_stdout(
         repo.arc(&repo.root)
             .env("ARC_AGENT_STATUS", status)
-            .args(["cost", "show", target, "--json"]),
+            .args(["run", "cost", "show", target, "--json"]),
     );
     assert_eq!(report["schema"], "arc-cost/1", "{report}");
     report
@@ -318,7 +318,7 @@ fn an_ended_participant_prices_complete() {
     let text = stdout(
         repo.arc(&repo.root)
             .env("ARC_AGENT_STATUS", &status)
-            .args(["cost", "show", "--detail", &change]),
+            .args(["run", "cost", "show", "--detail", &change]),
     );
     assert!(text.contains("liveness: ended"), "{text}");
 }
@@ -438,7 +438,7 @@ fn retained_facts_keep_the_liveness_they_were_taken_under() {
         stdout(
             repo.arc(&repo.root)
                 .env("ARC_AGENT_STATUS", status)
-                .args(["cost", "retain", &change]),
+                .args(["run", "cost", "retain", &change]),
         )
     };
     let direct = |view: &Value| usd(&work(view, &format!("change:{change}"))["direct"]).clone();

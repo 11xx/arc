@@ -189,14 +189,21 @@ fn a_complete_ordered_correspondence_closes_asserted_and_shows_it() {
 
     let bundle = repo.home.join("picked.json");
     repo.arc(&repo.root)
-        .args(["export", &change, "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let recipient = Repo::new();
     deliver_git_objects(&repo, &recipient);
     let imported = recipient
         .arc(&recipient.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(

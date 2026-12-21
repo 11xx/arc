@@ -135,7 +135,7 @@ fn audit_for(repo: &Repo, change: &str, subject: &str) {
 fn report(repo: &Repo, args: &[&str]) -> Value {
     let report = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json"])
+            .args(["run", "cost", "show", "--json"])
             .args(args),
     );
     assert_eq!(report["schema"], "arc-cost/1", "{report}");
@@ -367,7 +367,7 @@ fn a_dispatch_route_naming_its_harness_names_it_once_in_the_agent_cell() {
     let view = report(&repo, &[&change]);
     let row = table_row(&view, &format!("claude:{EXECUTOR}"));
     assert_eq!(row["agent"], route, "{row:#}");
-    let text = stdout(repo.arc(&repo.root).args(["cost", "show", &change]));
+    let text = stdout(repo.arc(&repo.root).args(["run", "cost", "show", &change]));
     assert!(!text.contains("claude:claude:"), "{text}");
 }
 
@@ -389,7 +389,7 @@ fn an_implementer_trailer_finds_the_run_whose_route_names_its_harness() {
     let commit = git_out(&worktree, &["rev-parse", "HEAD"]);
     let view = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &commit, "--json"]),
+            .args(["run", "cost", "show", "--commit", &commit, "--json"]),
     );
     let implemented = view["roles"]
         .as_array()

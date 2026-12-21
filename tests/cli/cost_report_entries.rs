@@ -102,7 +102,7 @@ fn counted(repo: &Repo, args: &[&str]) -> (Value, String) {
     let output = stdout(
         repo.arc(&repo.root)
             .env("ARC_TEST_LEDGER_READS", &counts)
-            .args(["cost", "show"])
+            .args(["run", "cost", "show"])
             .args(args),
     );
     let counts: Value = serde_json::from_slice(&fs::read(&counts).unwrap()).unwrap();
@@ -167,7 +167,7 @@ fn noted_changes(repo: &Repo, first: usize, count: usize) {
             &format!("test: extend {slug}"),
         );
         stdout(repo.arc(&worktree).args(["snapshot", &slug]));
-        stdout(repo.arc(&repo.root).args(["cost", "note", &slug]));
+        stdout(repo.arc(&repo.root).args(["run", "cost", "note", &slug]));
     }
 }
 
@@ -177,7 +177,7 @@ fn noted(repo: &Repo, args: &[&str]) -> (Value, String) {
     let output = stdout(
         repo.arc(&repo.root)
             .env("ARC_TEST_LEDGER_READS", &counts)
-            .args(["cost", "note"])
+            .args(["run", "cost", "note"])
             .args(args),
     );
     let counts: Value = serde_json::from_slice(&fs::read(&counts).unwrap()).unwrap();

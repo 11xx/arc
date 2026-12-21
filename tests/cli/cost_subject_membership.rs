@@ -190,7 +190,7 @@ fn disposition_for(repo: &Repo, change: &str, subject: &str) {
 fn report(repo: &Repo, args: &[&str]) -> Value {
     let report = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--json"])
+            .args(["run", "cost", "show", "--json"])
             .args(args),
     );
     assert_eq!(report["schema"], "arc-cost/1", "{report}");
@@ -287,7 +287,7 @@ fn a_session_s_own_event_of_any_kind_is_part_of_its_footprint() {
         .assert()
         .success();
     acting(&repo, &repo.root, "codex", REVIEWER)
-        .args(["comment", &commented, "--body", "read it"])
+        .args(["rounds", "comment", &commented, "--body", "read it"])
         .assert()
         .success();
 
@@ -322,7 +322,7 @@ fn a_reviewed_by_trailer_finds_a_subject_reviewer_by_its_recording_s_model() {
 
     let view = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &commit, "--json"]),
+            .args(["run", "cost", "show", "--commit", &commit, "--json"]),
     );
     let reviewed = commit_role(&view, "Reviewed-by");
     assert_eq!(reviewed["status"], "recorded", "{reviewed:#}");
@@ -337,7 +337,7 @@ fn a_reviewed_by_trailer_finds_a_subject_reviewer_by_its_recording_s_model() {
 
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &commit]),
+            .args(["run", "cost", "show", "--commit", &commit]),
     );
     assert!(text.contains("model from its recording"), "{text}");
 }
@@ -362,7 +362,7 @@ fn a_subject_reviewer_with_no_model_of_its_own_is_named_unmatched() {
 
     let view = json_stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &commit, "--json"]),
+            .args(["run", "cost", "show", "--commit", &commit, "--json"]),
     );
     let reviewed = commit_role(&view, "Reviewed-by");
     assert_eq!(reviewed["sessions"], json!([]), "{reviewed:#}");
@@ -373,7 +373,7 @@ fn a_subject_reviewer_with_no_model_of_its_own_is_named_unmatched() {
     );
     let text = stdout(
         repo.arc(&repo.root)
-            .args(["cost", "show", "--commit", &commit]),
+            .args(["run", "cost", "show", "--commit", &commit]),
     );
     assert!(
         text.contains(&format!(
@@ -433,7 +433,7 @@ fn an_opencode_subject_its_reader_locates_is_a_participant() {
         repo.arc(&repo.root)
             .env("PATH", path)
             .env("XDG_DATA_HOME", data_home)
-            .args(["cost", "show", "--json", &change]),
+            .args(["run", "cost", "show", "--json", &change]),
     );
     let row = session(&view, &subject).unwrap_or_else(|| panic!("no reviewer row: {view:#}"));
     assert_eq!(row["kind"], "participant", "{row:#}");
@@ -521,6 +521,6 @@ fn a_route_naming_another_harness_is_shown_beside_the_agent() {
         "{measured:#}"
     );
     assert_eq!(measured["agent_source"], "recording", "{measured:#}");
-    let text = stdout(repo.arc(&repo.root).args(["cost", "show", &change]));
+    let text = stdout(repo.arc(&repo.root).args(["run", "cost", "show", &change]));
     assert!(!text.contains("claude:codex:"), "{text}");
 }

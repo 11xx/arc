@@ -278,7 +278,14 @@ fn assert_executor_patchsets(f: &Fixture) {
 
 fn append_roles(f: &Fixture, from: &str, roles: &[&str]) {
     let mut command = f.lead();
-    command.args(["rewrite", "trailers", "--from", from, "--no-sign"]);
+    command.args([
+        "history",
+        "rewrite",
+        "trailers",
+        "--from",
+        from,
+        "--no-sign",
+    ]);
     for role in roles {
         command.args(["--append", role]);
     }
@@ -396,6 +403,7 @@ fn refused_role_rewrite(case: &str) {
             "drop" => {
                 append_roles(&f, "HEAD", &["Planned-by: claude:planner-model#high"]);
                 stdout(f.lead().args([
+                    "history",
                     "rewrite",
                     "trailers",
                     "--from",
@@ -420,6 +428,7 @@ fn refused_role_rewrite(case: &str) {
                     command.env("ARC_ACTOR", EXECUTOR);
                 }
                 stdout(command.args([
+                    "history",
                     "rewrite",
                     "trailers",
                     "--from",
@@ -582,6 +591,7 @@ fn lead_flow_preserves_executor_through_replay_role_append_and_integration() {
         assert_eq!(f.status()["has_valid_approval"], true);
         let replayed = git_out(&f.worktree, &["rev-parse", "HEAD^"]);
         stdout(f.lead().args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -1152,7 +1162,8 @@ fn debt_discovery_finds_each_completed_executor_by_session_and_model() {
         ("executor-two", "other-writer"),
     ] {
         let result = json_stdout(f.lead().args([
-            "debt-list",
+            "list",
+            "--debt",
             "--production-session",
             session,
             "--author",

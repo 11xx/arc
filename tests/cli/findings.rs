@@ -6,6 +6,7 @@ fn finding_with_reply_target(repo: &Repo, slug: &str) -> (std::path::PathBuf, St
     repo.commit(&wt, "reviewed.rs", "broken\n", "test: add reviewed file");
     stdout(repo.arc(&wt).args(["snapshot", slug]));
     let output = stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         slug,
         "--summary",
@@ -81,6 +82,7 @@ fn inline_finding_can_be_replied_to_by_finding_id() {
     let (wt, _, finding_ids, _) = inline_findings(&repo, "inline-finding-id-reply");
     repo.arc(&wt)
         .args([
+            "rounds",
             "reply",
             "inline-finding-id-reply",
             &finding_ids[0],
@@ -118,6 +120,7 @@ fn inline_finding_prefixes_reject_ambiguity_without_writing() {
 
     repo.arc(&wt)
         .args([
+            "rounds",
             "reply",
             "inline-finding-prefix-reply",
             "f",
@@ -134,6 +137,7 @@ fn inline_finding_prefixes_reject_ambiguity_without_writing() {
         .unwrap();
     repo.arc(&wt)
         .args([
+            "rounds",
             "reply",
             "inline-finding-prefix-reply",
             &finding_ids[0][..unique_prefix_len],
@@ -144,6 +148,7 @@ fn inline_finding_prefixes_reject_ambiguity_without_writing() {
         .success();
     repo.arc(&wt)
         .args([
+            "rounds",
             "reply",
             "inline-finding-prefix-reply",
             &finding_ids[1],
@@ -183,6 +188,7 @@ fn shared_origin_event_reply_attaches_to_no_finding() {
     let (wt, change_id, finding_ids, verdict_event) = inline_findings(&repo, "shared-origin-reply");
     repo.arc(&wt)
         .args([
+            "rounds",
             "reply",
             "shared-origin-reply",
             &finding_ids[0],
@@ -221,6 +227,7 @@ fn reply_replays_when_its_event_id_sorts_before_its_parent() {
         .join(".worktrees")
         .join("repo-out-of-order-finding-reply");
     let finding = stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         "out-of-order-finding-reply",
         "--summary",
@@ -231,6 +238,7 @@ fn reply_replays_when_its_event_id_sorts_before_its_parent() {
         .find_map(|line| line.strip_prefix("event: "))
         .unwrap();
     stdout(repo.arc(&wt).args([
+        "rounds",
         "reply",
         "out-of-order-finding-reply",
         finding_event,
@@ -278,6 +286,7 @@ fn finding_replies_are_json_objects_in_ledger_order() {
     let repo = Repo::new();
     let (wt, finding_event) = finding_with_reply_target(&repo, "finding-json-replies");
     let first = stdout(repo.arc(&wt).args([
+        "rounds",
         "reply",
         "finding-json-replies",
         &finding_event,
@@ -289,6 +298,7 @@ fn finding_replies_are_json_objects_in_ledger_order() {
         .find_map(|line| line.strip_prefix("event: "))
         .unwrap();
     let second = stdout(repo.arc(&wt).args([
+        "rounds",
         "reply",
         "finding-json-replies",
         &finding_event,
@@ -321,6 +331,7 @@ fn finding_replies_render_under_their_finding() {
     let (wt, finding_event) = finding_with_reply_target(&repo, "finding-show-replies");
     repo.arc(&wt)
         .args([
+            "rounds",
             "reply",
             "finding-show-replies",
             &finding_event,
@@ -342,6 +353,7 @@ fn finding_replies_are_excluded_from_sarif() {
     let (wt, finding_event) = finding_with_reply_target(&repo, "finding-sarif-replies");
     repo.arc(&wt)
         .args([
+            "rounds",
             "reply",
             "finding-sarif-replies",
             &finding_event,
@@ -370,6 +382,7 @@ fn comment_replies_still_render_under_their_comment() {
         .join(".worktrees")
         .join("repo-comment-reply-regression");
     let output = stdout(repo.arc(&wt).args([
+        "rounds",
         "comment",
         "comment-reply-regression",
         "--body",
@@ -382,6 +395,7 @@ fn comment_replies_still_render_under_their_comment() {
         .to_string();
     repo.arc(&wt)
         .args([
+            "rounds",
             "reply",
             "comment-reply-regression",
             &comment_event,
@@ -415,6 +429,7 @@ fn findings_sarif_and_reviewer_checklist_are_role_scoped() {
     stdout(repo.arc(&wt).args(["snapshot", "sarif-view"]));
     repo.arc(&wt)
         .args([
+            "rounds",
             "finding",
             "sarif-view",
             "--summary",
@@ -463,6 +478,7 @@ fn read_surfaces_carry_the_finding_body_and_anchor() {
     repo.commit(&wt, "reviewed.rs", "broken\n", "test: add reviewed file");
     stdout(repo.arc(&wt).args(["snapshot", "legible"]));
     stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         "legible",
         "--summary",
@@ -519,6 +535,7 @@ fn a_backwards_anchor_range_renders_as_its_start() {
     repo.commit(&wt, "reviewed.rs", "broken\n", "test: add reviewed file");
     stdout(repo.arc(&wt).args(["snapshot", "backwards"]));
     stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         "backwards",
         "--summary",
@@ -577,6 +594,7 @@ fn blocking_findings_name_the_patchset_they_predate() {
     repo.commit(&wt, "one.rs", "first\n", "feat: first");
     stdout(repo.arc(&wt).args(["snapshot", "eras"]));
     stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         "eras",
         "--summary",
@@ -602,6 +620,7 @@ fn finding_resolution_survives_rebase_via_patch_id_and_blocks_when_dropped() {
     repo.commit(&wt, "feature.rs", "broken\n", "feat: initial change");
     stdout(repo.arc(&wt).args(["snapshot", "rebase-finding"]));
     let finding_out = stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         "rebase-finding",
         "--summary",
@@ -672,6 +691,7 @@ fn finding_resolution_survives_rebase_via_patch_id_and_blocks_when_dropped() {
     repo.commit(&wt2, "other.rs", "v1\n", "feat: base change");
     stdout(repo.arc(&wt2).args(["snapshot", "dropped-finding"]));
     let finding_out2 = stdout(repo.arc(&wt2).args([
+        "rounds",
         "finding",
         "dropped-finding",
         "--summary",
@@ -725,6 +745,7 @@ fn reverted_resolution_reopens_blocking_finding_before_and_after_rebase() {
     repo.commit(&wt1, "direct.rs", "broken\n", "feat: broken");
     stdout(repo.arc(&wt1).args(["snapshot", "direct-revert"]));
     let fid1 = stdout(repo.arc(&wt1).args([
+        "rounds",
         "finding",
         "direct-revert",
         "--summary",
@@ -772,6 +793,7 @@ fn reverted_resolution_reopens_blocking_finding_before_and_after_rebase() {
     repo.commit(&wt2, "rebased.rs", "broken\n", "feat: broken");
     stdout(repo.arc(&wt2).args(["snapshot", "rebase-revert"]));
     let fid2 = stdout(repo.arc(&wt2).args([
+        "rounds",
         "finding",
         "rebase-revert",
         "--summary",
@@ -828,6 +850,7 @@ fn rewritten_unsnapshotted_resolution_survives_rebase_and_gc() {
     repo.commit(&wt, "gc.rs", "broken\n", "feat: initial");
     stdout(repo.arc(&wt).args(["snapshot", "rewrite-rebase-gc"]));
     let fid = stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         "rewrite-rebase-gc",
         "--summary",
@@ -855,6 +878,7 @@ fn rewritten_unsnapshotted_resolution_survives_rebase_and_gc() {
     ]));
     repo.arc(&wt)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -900,6 +924,7 @@ fn reverted_fix_with_unrelated_edit_partial_rollback_and_merges() {
     repo.commit(&wt1, "a.txt", "broken\n", "feat: broken");
     stdout(repo.arc(&wt1).args(["snapshot", "revert-plus-edit"]));
     let fid1 = stdout(repo.arc(&wt1).args([
+        "rounds",
         "finding",
         "revert-plus-edit",
         "--summary",
@@ -947,6 +972,7 @@ fn reverted_fix_with_unrelated_edit_partial_rollback_and_merges() {
     repo.commit(&wt2, "a.txt", "broken\n", "feat: broken");
     stdout(repo.arc(&wt2).args(["snapshot", "rebase-revert-edit"]));
     let fid2 = stdout(repo.arc(&wt2).args([
+        "rounds",
         "finding",
         "rebase-revert-edit",
         "--summary",
@@ -1007,6 +1033,7 @@ fn reverted_fix_with_unrelated_edit_partial_rollback_and_merges() {
     git(&wt3, &["commit", "-m", "feat: two broken files"]);
     stdout(repo.arc(&wt3).args(["snapshot", "partial-rollback"]));
     let fid3 = stdout(repo.arc(&wt3).args([
+        "rounds",
         "finding",
         "partial-rollback",
         "--summary",
@@ -1053,6 +1080,7 @@ fn reverted_fix_with_unrelated_edit_partial_rollback_and_merges() {
     repo.commit(&wt4, "ok.txt", "broken\n", "feat: broken");
     stdout(repo.arc(&wt4).args(["snapshot", "surviving-followups"]));
     let fid4 = stdout(repo.arc(&wt4).args([
+        "rounds",
         "finding",
         "surviving-followups",
         "--summary",
@@ -1129,6 +1157,7 @@ fn region_bound_fix_survival_handles_nearby_edits_copies_reapply_and_raw_paths()
     repo.commit(&wt1a, "f.txt", "broken\nsetting=old\n", "feat: initial");
     stdout(repo.arc(&wt1a).args(["snapshot", "nearby-separate"]));
     let fid1a = stdout(repo.arc(&wt1a).args([
+        "rounds",
         "finding",
         "nearby-separate",
         "--summary",
@@ -1182,6 +1211,7 @@ fn region_bound_fix_survival_handles_nearby_edits_copies_reapply_and_raw_paths()
     repo.commit(&wt1b, "f.txt", "broken\nsetting=old\n", "feat: initial");
     stdout(repo.arc(&wt1b).args(["snapshot", "nearby-combined"]));
     let fid1b = stdout(repo.arc(&wt1b).args([
+        "rounds",
         "finding",
         "nearby-combined",
         "--summary",
@@ -1229,6 +1259,7 @@ fn region_bound_fix_survival_handles_nearby_edits_copies_reapply_and_raw_paths()
     repo.commit(&wt2, "f.txt", "broken\nsetting=old\n", "feat: initial");
     stdout(repo.arc(&wt2).args(["snapshot", "unrelated-copy"]));
     let fid2 = stdout(repo.arc(&wt2).args([
+        "rounds",
         "finding",
         "unrelated-copy",
         "--summary",
@@ -1275,6 +1306,7 @@ fn region_bound_fix_survival_handles_nearby_edits_copies_reapply_and_raw_paths()
     repo.commit(&wt3, "f.txt", "broken\nsetting=old\n", "feat: initial");
     stdout(repo.arc(&wt3).args(["snapshot", "revert-reapply-edit"]));
     let fid3 = stdout(repo.arc(&wt3).args([
+        "rounds",
         "finding",
         "revert-reapply-edit",
         "--summary",
@@ -1330,6 +1362,7 @@ fn region_bound_fix_survival_handles_nearby_edits_copies_reapply_and_raw_paths()
         git(&wt4, &["commit", "-m", "feat: non-utf8 initial"]);
         stdout(repo.arc(&wt4).args(["snapshot", "non-utf8-path"]));
         let fid4 = stdout(repo.arc(&wt4).args([
+            "rounds",
             "finding",
             "non-utf8-path",
             "--summary",
@@ -1380,6 +1413,7 @@ fn exterior_window_fix_survival_covers_insertion_interhunk_relocation_partial_an
     repo.commit(&wt1, "f.txt", "A\nB\nC\n", "feat: initial");
     stdout(repo.arc(&wt1).args(["snapshot", "insert-adjacent-edit"]));
     let fid1 = stdout(repo.arc(&wt1).args([
+        "rounds",
         "finding",
         "insert-adjacent-edit",
         "--summary",
@@ -1446,6 +1480,7 @@ fn exterior_window_fix_survival_covers_insertion_interhunk_relocation_partial_an
     );
     stdout(repo.arc(&wt2).args(["snapshot", "interhunk-config"]));
     let fid2 = stdout(repo.arc(&wt2).args([
+        "rounds",
         "finding",
         "interhunk-config",
         "--summary",
@@ -1507,6 +1542,7 @@ fn exterior_window_fix_survival_covers_insertion_interhunk_relocation_partial_an
     repo.commit(&wt3, "f.txt", "A\nBAD\nB\nC\nD\n", "feat: initial");
     stdout(repo.arc(&wt3).args(["snapshot", "relocated-copy"]));
     let fid3 = stdout(repo.arc(&wt3).args([
+        "rounds",
         "finding",
         "relocated-copy",
         "--summary",
@@ -1557,6 +1593,7 @@ fn exterior_window_fix_survival_covers_insertion_interhunk_relocation_partial_an
     );
     stdout(repo.arc(&wt4).args(["snapshot", "partial-hunk"]));
     let fid4 = stdout(repo.arc(&wt4).args([
+        "rounds",
         "finding",
         "partial-hunk",
         "--summary",
@@ -1607,6 +1644,7 @@ fn exterior_window_fix_survival_covers_insertion_interhunk_relocation_partial_an
     repo.commit(&wt5, "f.txt", "A\nBAD", "feat: missing newline and BAD");
     stdout(repo.arc(&wt5).args(["snapshot", "mixed-eof-newline"]));
     let fid5 = stdout(repo.arc(&wt5).args([
+        "rounds",
         "finding",
         "mixed-eof-newline",
         "--summary",
@@ -1664,6 +1702,7 @@ fn multi_commit_span_tracking_handles_adjacent_expansion_and_neighbor_duplicate_
     repo.commit(&wt1, "f.txt", "A\nB\nC\n", "feat: initial");
     stdout(repo.arc(&wt1).args(["snapshot", "split-neighbor-guard"]));
     let fid1 = stdout(repo.arc(&wt1).args([
+        "rounds",
         "finding",
         "split-neighbor-guard",
         "--summary",
@@ -1738,6 +1777,7 @@ fn multi_commit_span_tracking_handles_adjacent_expansion_and_neighbor_duplicate_
     repo.commit(&wt2, "f.txt", "A\nBAD\nB\nBAD\nC\n", "feat: two BAD lines");
     stdout(repo.arc(&wt2).args(["snapshot", "neighbor-dup-rollback"]));
     let fid2 = stdout(repo.arc(&wt2).args([
+        "rounds",
         "finding",
         "neighbor-dup-rollback",
         "--summary",
@@ -1817,6 +1857,7 @@ fn intermediate_binary_and_removed_adjacent_duplicate_still_reopen_rollbacks() {
     repo.commit(&wt1a, "f.txt", "A\nBAD\nB\nC\n", "feat: initial");
     stdout(repo.arc(&wt1a).args(["snapshot", "binary-intermediate"]));
     let fid1a = stdout(repo.arc(&wt1a).args([
+        "rounds",
         "finding",
         "binary-intermediate",
         "--summary",
@@ -1872,6 +1913,7 @@ fn intermediate_binary_and_removed_adjacent_duplicate_still_reopen_rollbacks() {
     repo.commit(&wt1b, "f.txt", "A\nBAD\nB\nC\n", "feat: initial");
     stdout(repo.arc(&wt1b).args(["snapshot", "binary-side-merge"]));
     let fid1b = stdout(repo.arc(&wt1b).args([
+        "rounds",
         "finding",
         "binary-side-merge",
         "--summary",
@@ -1927,6 +1969,7 @@ fn intermediate_binary_and_removed_adjacent_duplicate_still_reopen_rollbacks() {
     repo.commit(&wt2, "f.txt", "A\nBAD\nBAD\nC\n", "feat: adjacent BADs");
     stdout(repo.arc(&wt2).args(["snapshot", "removed-adj-dup"]));
     let fid2 = stdout(repo.arc(&wt2).args([
+        "rounds",
         "finding",
         "removed-adj-dup",
         "--summary",
@@ -1991,6 +2034,7 @@ fn binary_detour_after_adjacent_split_preserves_guard_span_on_restoration() {
     repo.commit(&wt, "f.txt", "A\nB\nC\n", "feat: initial");
     stdout(repo.arc(&wt).args(["snapshot", "binary-guard-split"]));
     let fid = stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         "binary-guard-split",
         "--summary",
@@ -2095,6 +2139,7 @@ fn merge_of_two_opaque_parents_restoring_second_parent_text_is_parent_order_symm
         repo.commit(&wt, "f.txt", "A\nB\nC\n", "feat: initial");
         stdout(repo.arc(&wt).args(["snapshot", slug]));
         let fid = stdout(repo.arc(&wt).args([
+            "rounds",
             "finding",
             slug,
             "--summary",
@@ -2192,6 +2237,7 @@ fn mixed_merge_and_post_merge_guard_deletion_are_parent_order_invariant() {
         repo.commit(&wt, "f.txt", "A\nB\nC\n", "feat: initial");
         stdout(repo.arc(&wt).args(["snapshot", slug]));
         let fid = stdout(repo.arc(&wt).args([
+            "rounds",
             "finding",
             slug,
             "--summary",
@@ -2292,6 +2338,7 @@ fn mixed_merge_and_post_merge_guard_deletion_are_parent_order_invariant() {
         repo.commit(&wt, "f.txt", "A\nB\nC\n", "feat: initial");
         stdout(repo.arc(&wt).args(["snapshot", slug]));
         let fid = stdout(repo.arc(&wt).args([
+            "rounds",
             "finding",
             slug,
             "--summary",
@@ -2421,6 +2468,7 @@ fn tracked_config_cap_overflow_fails_closed_symmetrically() {
     repo.commit(&wt, "f.txt", "A\nB\nC\n", "feat: initial");
     stdout(repo.arc(&wt).args(["snapshot", slug]));
     let fid = stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         slug,
         "--summary",
@@ -2588,6 +2636,7 @@ fn a_resolution_distinguishes_a_rewrite_an_ambiguous_edit_and_a_revert() {
     );
     stdout(repo.arc(&worktree).args(["snapshot", name]));
     let output = stdout(repo.arc(&worktree).args([
+        "rounds",
         "finding",
         name,
         "--blocking",
@@ -2760,7 +2809,7 @@ fn final_round_ships_repair_and_data_safety_deferral_with_named_debt() {
     let check = json_stdout(repo.arc(&worktree).args(["check", "one-review", "--json"]));
     assert_eq!(check["reviewed_with_findings"]["limit"], 1, "{check}");
     assert!(check.to_string().contains(":i1"), "{check}");
-    let queue = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let queue = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert_eq!(
         queue["finding_deferrals"][0]["finding"], deferred,
         "{queue}"
@@ -2813,7 +2862,7 @@ fn final_round_ships_repair_and_data_safety_deferral_with_named_debt() {
         "--evidence",
         "Follow-up landed",
     ]));
-    let queue = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let queue = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert!(queue.get("finding_deferrals").is_none(), "{queue}");
 }
 
@@ -2847,6 +2896,7 @@ fn final_round_repair_cannot_bypass_the_external_refusal_of_the_reviewed_head() 
         .find_map(|line| line.strip_prefix("finding: "))
         .unwrap();
     stdout(repo.arc(&worktree).args([
+        "rounds",
         "external",
         "verdict",
         name,
@@ -2897,10 +2947,13 @@ fn a_foreign_series_home_checks_its_linked_changes_lifecycle() {
     );
     repo.commit(&repo.root, "work.txt", "work\n", "feat: add work");
     stdout(repo.arc(&repo.root).args(["snapshot", "origin"]));
-    let output = stdout(
-        repo.arc(&repo.root)
-            .args(["finding", "origin", "--summary", "Follow up"]),
-    );
+    let output = stdout(repo.arc(&repo.root).args([
+        "rounds",
+        "finding",
+        "origin",
+        "--summary",
+        "Follow up",
+    ]));
     let finding = output
         .lines()
         .find_map(|line| line.strip_prefix("finding: "))
@@ -2995,6 +3048,7 @@ fn status_check_show_and_findings_agree_on_reopened_and_rewritten_resolutions() 
     );
     stdout(repo.arc(&wt_a).args(["snapshot", "multiline-refactor"]));
     let fid_a = stdout(repo.arc(&wt_a).args([
+        "rounds",
         "finding",
         "multiline-refactor",
         "--summary",
@@ -3089,6 +3143,7 @@ fn status_check_show_and_findings_agree_on_reopened_and_rewritten_resolutions() 
     );
     stdout(repo.arc(&wt_b).args(["snapshot", "unified-survival"]));
     let fid_b = stdout(repo.arc(&wt_b).args([
+        "rounds",
         "finding",
         "unified-survival",
         "--summary",
@@ -3311,6 +3366,7 @@ fn plain_git_rebase_and_arc_rebase_carry_unchanged_resolutions_and_reopen_altere
     repo.commit(&wt1, "service.rs", "broken()\n", "feat: add service");
     stdout(repo.arc(&wt1).args(["snapshot", "plain-git-rebase"]));
     let fid1 = stdout(repo.arc(&wt1).args([
+        "rounds",
         "finding",
         "plain-git-rebase",
         "--summary",
@@ -3437,6 +3493,7 @@ fn plain_git_rebase_and_arc_rebase_carry_unchanged_resolutions_and_reopen_altere
     repo.commit(&wt2, "worker.rs", "broken()\n", "feat: add worker");
     stdout(repo.arc(&wt2).args(["snapshot", "arc-rebase-patch-id"]));
     let fid2 = stdout(repo.arc(&wt2).args([
+        "rounds",
         "finding",
         "arc-rebase-patch-id",
         "--summary",
@@ -4233,7 +4290,8 @@ fn inbox_and_status_route_round_limited_changes_to_lead() {
     stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
 
     // Before any CR: ordinary reviewer routing applies.
-    let inbox_before = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox_before =
+        json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     let nr_before = inbox_before["needs-review"].as_array().unwrap();
     assert_eq!(nr_before.len(), 1, "{inbox_before}");
     assert_eq!(nr_before[0]["next_actor"], "reviewer", "{inbox_before}");
@@ -4264,7 +4322,7 @@ fn inbox_and_status_route_round_limited_changes_to_lead() {
     assert_eq!(status_cr["next_action"], "triage_round_limit");
     assert_eq!(status_cr["review_rounds"], 1, "{status_cr}");
     assert_eq!(status_cr["review_rounds_completed"], 1, "{status_cr}");
-    let inbox_cr = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox_cr = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     let cr_rows = inbox_cr["changes-requested"].as_array().unwrap();
     assert_eq!(cr_rows.len(), 1, "{inbox_cr}");
     assert_eq!(cr_rows[0]["next_actor"], "lead", "{inbox_cr}");
@@ -4287,7 +4345,7 @@ fn inbox_and_status_route_round_limited_changes_to_lead() {
         !status_ok["reviewed_with_findings"].is_null(),
         "{status_ok}"
     );
-    let inbox_ok = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox_ok = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert!(
         inbox_ok["needs-review"].as_array().unwrap().is_empty(),
         "qualified final-round change must not ask for another review: {inbox_ok}"
@@ -4322,7 +4380,8 @@ fn inbox_and_status_route_round_limited_changes_to_lead() {
             .is_none_or(Vec::is_empty),
         "{status_disq}"
     );
-    let inbox_disq = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let inbox_disq =
+        json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     let nr_disq = inbox_disq["needs-review"].as_array().unwrap();
     assert_eq!(nr_disq.len(), 1, "{inbox_disq}");
     assert_eq!(nr_disq[0]["next_actor"], "lead", "{inbox_disq}");
@@ -4373,7 +4432,8 @@ fn inbox_and_status_route_round_limited_changes_to_lead() {
         .lines()
         .find_map(|line| line.strip_prefix("finding: "))
         .unwrap();
-    let plain_inbox_cr = json_stdout(plain.arc(&plain.root).args(["inbox", "--json"]));
+    let plain_inbox_cr =
+        json_stdout(plain.arc(&plain.root).args(["catchup", "--json"]))["ledger"].clone();
     assert_eq!(
         plain_inbox_cr["changes-requested"][0]["next_actor"], "implementer",
         "{plain_inbox_cr}"
@@ -4389,7 +4449,8 @@ fn inbox_and_status_route_round_limited_changes_to_lead() {
         "HEAD",
     ]));
     stdout(plain.arc(&plain.root).args(["snapshot", &plain_cid]));
-    let plain_inbox_nr = json_stdout(plain.arc(&plain.root).args(["inbox", "--json"]));
+    let plain_inbox_nr =
+        json_stdout(plain.arc(&plain.root).args(["catchup", "--json"]))["ledger"].clone();
     assert_eq!(
         plain_inbox_nr["needs-review"][0]["next_actor"], "reviewer",
         "{plain_inbox_nr}"
@@ -4449,7 +4510,7 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
     assert!(st_r1.get("review_rounds").is_none(), "{st_r1}");
     assert_eq!(st_r1["routing_review_rounds"], 2, "{st_r1}");
     assert_eq!(st_r1["review_rounds_completed"], 1, "{st_r1}");
-    let in_r1 = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let in_r1 = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert_eq!(
         in_r1["changes-requested"][0]["next_actor"], "implementer",
         "{in_r1}"
@@ -4460,7 +4521,7 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
         "resolve", &cid, f1, "--status", "resolved", "--commit", "HEAD",
     ]));
     stdout(repo.arc(&repo.root).args(["snapshot", &cid]));
-    let in_r1_fix = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let in_r1_fix = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert_eq!(
         in_r1_fix["needs-review"][0]["next_actor"], "reviewer",
         "{in_r1_fix}"
@@ -4488,7 +4549,7 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
         .unwrap();
     let st_r2_cr = json_stdout(repo.arc(&repo.root).args(["status", &cid]));
     assert_eq!(st_r2_cr["next_action"], "triage_round_limit");
-    let in_r2_cr = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let in_r2_cr = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert_eq!(
         in_r2_cr["changes-requested"][0]["next_actor"], "lead",
         "{in_r2_cr}"
@@ -4511,7 +4572,7 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
         st_r2["review_options"].as_array().is_none_or(Vec::is_empty),
         "{st_r2}"
     );
-    let in_r2_fix = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let in_r2_fix = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert_eq!(
         in_r2_fix["needs-review"][0]["next_actor"], "lead",
         "{in_r2_fix}"
@@ -4520,11 +4581,11 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
 
     // Non-lead role is refused on `arc review-rounds`.
     repo.arc(&repo.root)
-        .args(["--role", "implementer", "review-rounds", &cid, "4"])
+        .args(["--role", "implementer", "rounds", "limit", &cid, "4"])
         .assert()
         .failure();
     repo.arc(&repo.root)
-        .args(["--role", "reviewer", "review-rounds", &cid, "4"])
+        .args(["--role", "reviewer", "rounds", "limit", &cid, "4"])
         .assert()
         .failure();
 
@@ -4532,7 +4593,8 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
     // `review_rounds` unset (never enabling unreviewed-repair merging on an undeclared repo).
     repo.arc(&repo.root)
         .args([
-            "review-rounds",
+            "rounds",
+            "limit",
             &cid,
             "4",
             "--reason",
@@ -4544,7 +4606,7 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
     assert!(st_ext.get("review_rounds").is_none(), "{st_ext}");
     assert_eq!(st_ext["routing_review_rounds"], 4, "{st_ext}");
     assert_eq!(st_ext["next_action"], "request_review", "{st_ext}");
-    let in_ext = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let in_ext = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]))["ledger"].clone();
     assert_eq!(
         in_ext["needs-review"][0]["next_actor"], "reviewer",
         "{in_ext}"
@@ -4553,7 +4615,8 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
     // Mid-change `unlimited` lifts the routing cap completely.
     repo.arc(&repo.root)
         .args([
-            "review-rounds",
+            "rounds",
+            "limit",
             &cid,
             "unlimited",
             "--reason",
@@ -4589,7 +4652,7 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
 
     // Closed change refuses `arc review-rounds`.
     repo.arc(&repo.root)
-        .args(["review-rounds", &cid, "5"])
+        .args(["rounds", "limit", &cid, "5"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("open-only"));
@@ -4655,7 +4718,8 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
     assert!(u_st.get("review_rounds").is_none(), "{u_st}");
     assert!(u_st.get("routing_review_rounds").is_none(), "{u_st}");
     assert_eq!(u_st["next_action"], "request_review", "{u_st}");
-    let u_in = json_stdout(declared.arc(&declared.root).args(["inbox", "--json"]));
+    let u_in =
+        json_stdout(declared.arc(&declared.root).args(["catchup", "--json"]))["ledger"].clone();
     assert_eq!(u_in["needs-review"][0]["next_actor"], "reviewer", "{u_in}");
 
     // Normal change under rounds=1 extended mid-change to 3 updates both caps to 3.
@@ -4703,7 +4767,8 @@ fn built_in_two_round_routing_brake_and_one_off_review_rounds_overrides() {
     declared
         .arc(&declared.root)
         .args([
-            "review-rounds",
+            "rounds",
+            "limit",
             &d_cid,
             "3",
             "--reason",

@@ -107,10 +107,14 @@ fn aliases_conflicts_and_resumed_spans_are_lossless_and_read_only() {
     let unbound = dispatch(&repo, "--change", &change);
     dispatch(&repo, "--fork", "unrelated");
     let path = repo.home.join("bundle.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &change, "--output", path.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &change,
+        "--output",
+        path.to_str().unwrap(),
+    ]));
     let mut bundle: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let events = bundle["repository_events"].as_array_mut().unwrap();
     let mut imported = events
@@ -124,7 +128,7 @@ fn aliases_conflicts_and_resumed_spans_are_lossless_and_read_only() {
     fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
     stdout(
         repo.arc(&repo.root)
-            .args(["import", path.to_str().unwrap()]),
+            .args(["replica", "bundle", "import", path.to_str().unwrap()]),
     );
     let before = files(&repo);
     let doc = report(&repo, "--milestone", "ship");
@@ -871,10 +875,14 @@ fn dispatch_transport_preserves_intent_and_refuses_malformed_evidence_before_wri
     let declared = intent(json!([{"kind":"directory","name":"lib/é","mode":"write"}]));
     let id = dispatch_intent(&repo, &change, &declared);
     let path = repo.home.join("bundle.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &change, "--output", path.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &change,
+        "--output",
+        path.to_str().unwrap(),
+    ]));
     let mut bundle: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let receiver = Repo::new();
     deliver_git_objects(&repo, &receiver);
@@ -886,6 +894,8 @@ fn dispatch_transport_preserves_intent_and_refuses_malformed_evidence_before_wri
         let digest = hex::encode(Sha256::digest(fs::read(&path).unwrap()));
         let mut cmd = receiver.arc(&receiver.root);
         cmd.args([
+            "replica",
+            "bundle",
             "import",
             path.to_str().unwrap(),
             "--publisher",
@@ -944,7 +954,14 @@ fn dispatch_transport_preserves_intent_and_refuses_malformed_evidence_before_wri
     fs::write(local, event.to_string()).unwrap();
     for args in [
         vec!["coordinate", "--change", &change, "--overlap"],
-        vec!["export", &change, "--output", path.to_str().unwrap()],
+        vec![
+            "replica",
+            "bundle",
+            "export",
+            &change,
+            "--output",
+            path.to_str().unwrap(),
+        ],
     ] {
         let output = repo.arc(&repo.root).args(args).output().unwrap();
         assert!(!output.status.success());

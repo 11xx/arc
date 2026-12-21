@@ -45,6 +45,7 @@ fn gated_change(repo: &Repo, slug: &str, file: &str) -> (String, PathBuf, String
 fn record(repo: &Repo, cwd: &Path, slug: &str, verdict: &str, revision: &str) {
     repo.arc(cwd)
         .args([
+            "rounds",
             "external",
             "verdict",
             slug,
@@ -237,7 +238,7 @@ fn a_debt_beside_an_external_approval_stays_out_of_the_basis() {
         .success();
     let status = json_stdout(repo.arc(&repo.root).args(["status", "ext-debt", "--json"]));
     assert_eq!(status["closure"]["authorization"], *basis, "{status}");
-    let owed = stdout(repo.arc(&repo.root).args(["query", "--debt"]));
+    let owed = stdout(repo.arc(&repo.root).args(["list", "--debt"]));
     assert!(owed.contains("ext-debt"), "{owed}");
 }
 
@@ -253,6 +254,7 @@ fn an_external_change_request_carries_findings_and_refuses() {
     .unwrap();
     repo.arc(&worktree)
         .args([
+            "rounds",
             "external",
             "verdict",
             "ext-changes",
@@ -309,7 +311,7 @@ fn an_external_verdict_refuses_a_finding_with_a_misspelled_blocking_field() {
     let (change_id, worktree, head) = change_with_patchset(&repo, "ext-misspelled");
     let before = event_count(&repo, &change_id);
     repo.arc(&worktree)
-        .args(["external", "verdict", "ext-misspelled"])
+        .args(["rounds", "external", "verdict", "ext-misspelled"])
         .args(["--verdict", "changes-requested"])
         .args(["--decided-by", "Upstream Maintainer"])
         .args(["--reference", "https://example.invalid/pull/9"])

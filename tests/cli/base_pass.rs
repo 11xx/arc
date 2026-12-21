@@ -503,7 +503,14 @@ fn reuse_replays_and_exports_without_the_source_change() {
     assert_eq!(bases(&state(&repo, &wt)), 2);
     let bundle = repo.home.join("portable.json");
     repo.arc(&wt)
-        .args(["export", &id, "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &id,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let bundle: Value = serde_json::from_slice(&fs::read(bundle).unwrap()).unwrap();
@@ -713,7 +720,8 @@ fn both_landing_forms_record_only_the_final_tree() {
         }
         repo.arc(&repo.root)
             .args([
-                "land",
+                "integrate",
+                "--together",
                 &lower,
                 &upper,
                 "--debt",
@@ -751,7 +759,8 @@ fn landing_crash_and_recovery_do_not_publish_prepared_baselines() {
             .arc(&repo.root)
             .env("ARC_TEST_LANDING_CRASH", point)
             .args([
-                "land",
+                "integrate",
+                "--together",
                 &lower,
                 &upper,
                 "--debt",
@@ -771,7 +780,7 @@ fn landing_crash_and_recovery_do_not_publish_prepared_baselines() {
             .find_map(|line| line.strip_prefix("landing: "))
             .unwrap();
         repo.arc(&repo.root)
-            .args(["land", "--recover", attempt])
+            .args(["integrate", "--recover", attempt])
             .assert()
             .success();
         if point == "authorized" {
@@ -948,7 +957,14 @@ fn standalone_import_requires_baseline_integration_authority() {
     let input = source.home.join("transport.json");
     source
         .arc(&wt)
-        .args(["export", &id, "--output", input.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &id,
+            "--output",
+            input.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let original: Value = serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
@@ -997,6 +1013,8 @@ fn standalone_import_requires_baseline_integration_authority() {
         let output = receiver
             .arc(&receiver.root)
             .args([
+                "replica",
+                "bundle",
                 "import",
                 input.to_str().unwrap(),
                 "--publisher",
@@ -1940,7 +1958,14 @@ fn two_baselines_replay_export_import_and_audit_independently() {
     let input = source.home.join("two-baselines.json");
     source
         .arc(&wt)
-        .args(["export", &id, "--output", input.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &id,
+            "--output",
+            input.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let mut bundle: Value = serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
@@ -1998,6 +2023,8 @@ fn two_baselines_replay_export_import_and_audit_independently() {
     receiver
         .arc(&receiver.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             input.to_str().unwrap(),
             "--publisher",

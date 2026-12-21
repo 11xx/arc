@@ -814,7 +814,7 @@ pub(crate) fn assert_export_format(bundle: &serde_json::Value) {
     fs::write(&file, serde_json::to_vec(&newer).unwrap()).unwrap();
     receiver
         .arc(&receiver.root)
-        .arg("import")
+        .args(["replica", "bundle", "import"])
         .arg(file)
         .assert()
         .failure()
