@@ -224,7 +224,8 @@ fn reads_show_the_qualifiers_and_reviewer() {
     let repo = repo_forbidding_self_approval();
     owed_change(&repo, "shown");
 
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let catchup = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    let inbox = &catchup["ledger"];
     let row = &inbox["debt-owed"][0];
     assert_eq!(row["debt_missing"], "ineligible-review", "{inbox}");
     assert_eq!(
@@ -235,14 +236,13 @@ fn reads_show_the_qualifiers_and_reviewer() {
     assert_eq!(inbox["debt-owed-by-kind"][0]["kind"], "ineligible-review");
 
     let line = "ineligible read: same-family; reviewer Reviewer (fixture-opus#medium)";
-    for command in [["inbox"].as_slice(), ["catchup"].as_slice()] {
-        let text = stdout(repo.arc(&repo.root).args(command));
-        assert!(text.contains(line), "{command:?}: {text}");
-    }
+    let text = stdout(repo.arc(&repo.root).args(["catchup"]));
+    assert!(text.contains(line), "catchup: {text}");
 
-    let rows = json_stdout(repo.arc(&repo.root).args(["query", "--debt", "--json"]));
+    let rows = json_stdout(repo.arc(&repo.root).args(["list", "--debt", "--json"]));
+    assert_eq!(rows["schema"], "arc-debt-list/1", "{rows}");
     assert_eq!(
-        rows[0]["debt_ineligible"]["reviewer_model"], SAME_FAMILY_REVIEWER,
+        rows["items"][0]["debt"]["coverage"][0]["model"], SAME_FAMILY_REVIEWER,
         "{rows}"
     );
 
@@ -297,10 +297,13 @@ fn within_the_kind_a_below_floor_read_is_worked_first() {
     )
     .success();
 
-    let order = stdout(repo.arc(&repo.root).args(["query", "--debt"]));
+    let order = stdout(repo.arc(&repo.root).args(["list", "--debt"]));
     let mut lines = order.lines();
     let first = json_stdout(repo.arc(&repo.root).args(["status", "weak", "--json"]));
-    assert_eq!(lines.next().unwrap(), first["change_id"].as_str().unwrap());
+    assert_eq!(
+        lines.next().unwrap().split_whitespace().next().unwrap(),
+        first["change_id"].as_str().unwrap()
+    );
 }
 
 #[test]
@@ -331,7 +334,8 @@ fn a_kind_weaker_than_independent_review_and_stronger_than_contributor_only_sort
         ])
         .assert()
         .success();
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let catchup = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    let inbox = &catchup["ledger"];
     let kinds: Vec<&str> = inbox["debt-owed-by-kind"]
         .as_array()
         .unwrap()

@@ -1758,22 +1758,20 @@ fn resume_surfaces_the_source_forks_journal_artifacts() {
         "# Review of demo\n\nOne finding left open.\n",
     );
 
-    let resumed = json_stdout(repo.arc(&repo.root).args(["resume", "promoted", "--json"]));
+    let resumed = json_stdout(repo.arc(&repo.root).args(["catchup", "promoted", "--json"]));
     let artifacts = resumed["journal"]["from_fork_items"].as_array().unwrap();
     assert!(
         artifacts.iter().any(|item| item["file"] == review.as_str()),
         "{resumed}"
     );
 
-    let text = stdout(repo.arc(&repo.root).args(["resume", "promoted"]));
-    assert!(text.contains("## From Fork"), "{text}");
-    assert!(text.contains("Source head:"), "{text}");
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "promoted"]));
+    assert!(text.contains("What: promoted"), "{text}");
+    assert!(text.contains("Where:"), "{text}");
+    assert!(text.contains("Blockers:"), "{text}");
+    assert!(text.contains("Next step:"), "{text}");
     assert!(text.contains("### From the fork"), "{text}");
     assert!(text.contains(&review), "{text}");
-    assert!(
-        text.contains("not review coverage"),
-        "the link grants no credit and says so: {text}"
-    );
 }
 
 /// One fork can feed several changes: each owns its patchset and its link, and
@@ -2326,7 +2324,9 @@ fn catchup_surfaces_branches_and_worktrees_no_owner_names() {
         .assert()
         .success();
 
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let catchup = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    assert_eq!(catchup["schema"], "arc-catchup/12");
+    let inbox = &catchup["ledger"];
     assert_eq!(inbox["schema"], "arc-inbox/11");
     let names = |bucket: &str| -> Vec<String> {
         inbox[bucket]
@@ -2414,7 +2414,8 @@ fn catchup_surfaces_branches_and_worktrees_no_owner_names() {
 #[test]
 fn an_owned_repository_reports_no_unowned_surface() {
     let repo = Repo::new();
-    let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
+    let catchup = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    let inbox = &catchup["ledger"];
     for bucket in ["unowned_branches", "merged_branches", "unowned_worktrees"] {
         assert!(
             inbox[bucket].as_array().unwrap().is_empty(),
@@ -2581,8 +2582,8 @@ fn inbox_cleanup_keeps_the_branch_work_integrates_into() {
         .success();
     repo.commit(&repo.root, "work.txt", "work\n", "feat: work");
     let merged_names = || {
-        let inbox = json_stdout(repo.arc(&repo.root).args(["inbox", "--json"]));
-        inbox["merged_branches"].to_string()
+        let catchup = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+        catchup["ledger"]["merged_branches"].to_string()
     };
     assert!(!merged_names().contains("master"), "{}", merged_names());
 

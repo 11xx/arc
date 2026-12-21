@@ -145,7 +145,10 @@ fn cohort_bounds_precede_counts_and_lost_pickups_are_outside_current_work() {
     )
     .unwrap();
     let ordinary = || {
-        let filed = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+        let filed = json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "list", "--filed", "--json"]),
+        );
         let backlog =
             json_stdout(
                 repo.arc(&repo.root)

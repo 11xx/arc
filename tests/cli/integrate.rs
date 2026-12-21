@@ -1197,15 +1197,18 @@ fn reports_over_many_changes_read_past_a_broken_policy() {
     );
     let listed = stdout(repo.arc(&repo.root).args(["list"]));
     assert!(listed.contains(&change_id), "{listed}");
-    let queried = stdout(repo.arc(&repo.root).args(["query", "--tag", "series"]));
+    let queried = stdout(repo.arc(&repo.root).args(["list", "--tag", "series"]));
     assert!(queried.contains(&change_id), "{queried}");
-    let blockers = json_stdout(repo.arc(&repo.root).args(["blocker-status", &change_id]));
+    let blockers = json_stdout(
+        repo.arc(&repo.root)
+            .args(["is-blocked", &change_id, "--json"]),
+    );
     assert_eq!(blockers["blocked"], false, "{blockers}");
     repo.arc(&repo.root)
         .args(["is-blocked", &change_id])
         .assert()
         .success();
-    repo.arc(&repo.root).args(["inbox"]).assert().success();
+    repo.arc(&repo.root).args(["catchup"]).assert().success();
 }
 
 fn closed_earlier_patchset_fixture() -> (Repo, String) {
@@ -6426,7 +6429,7 @@ fn plan_flag_links_changes_and_advises_on_integrate_and_land() {
     );
     let landed = land_repo
         .arc(&land_repo.root)
-        .args(["land", &c3])
+        .args(["integrate", "--together", &c3])
         .output()
         .unwrap();
     assert!(
@@ -7158,14 +7161,12 @@ fn rounds_namespace_maps_parity_and_role_boundaries() {
         .args(["rounds", "ladder", "show", "--json"])
         .output()
         .unwrap();
-    let ladder_old = repo
-        .arc(&repo.root)
-        .args(["review-ladder", "show", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(ladder_new.status.code(), ladder_old.status.code());
-    assert_eq!(ladder_new.stderr, ladder_old.stderr);
-    assert_eq!(ladder_new.stdout, ladder_old.stdout);
+    assert_eq!(ladder_new.status.code(), Some(1), "{ladder_new:?}");
+    let ladder_err = String::from_utf8_lossy(&ladder_new.stderr);
+    assert!(
+        ladder_err.contains("no accepted review ladder"),
+        "{ladder_err}"
+    );
 
     // Guard reaches the same handler (rejects bogus token cleanly as lead).
     repo.arc(&repo.root)

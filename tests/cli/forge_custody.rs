@@ -327,6 +327,8 @@ fn forge_custody_round_trip_recovers_generations_and_original_objects() {
     let objects = source.home.join("objects.json");
     let sidecar = source.home.join("forge.custody");
     let exported = stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -419,6 +421,8 @@ fn forge_observed_commit_is_pinned_on_import_without_a_rewrite() {
     let bundle = source.home.join("forge.json");
     let objects = source.home.join("objects.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -464,6 +468,8 @@ fn forge_incomplete_custody_never_claims_complete() {
     let bundle = source.home.join("forge.json");
     let sidecar = source.home.join("forge.custody");
     let exported = stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -524,6 +530,8 @@ fn forge_incomplete_custody_never_claims_complete() {
     let repaired = source.home.join("repaired.custody");
     let bundle = source.home.join("repaired.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -563,6 +571,8 @@ fn forge_bundle_binding_a_sidecar_reports_unsupplied_custody() {
     let bundle = source.home.join("forge.json");
     let sidecar = source.home.join("forge.custody");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -574,6 +584,8 @@ fn forge_bundle_binding_a_sidecar_reports_unsupplied_custody() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             &id,
             "--output",
@@ -700,6 +712,8 @@ fn forge_custody_corruption_and_unsafe_paths_refuse_before_publication() {
     let bundle_path = source.home.join("forge.json");
     let sidecar = source.home.join("forge.custody");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &source_id,
         "--output",
@@ -898,6 +912,8 @@ fn admitted_change_command(repo: &Repo, path: &Path) -> AssertCommand {
     repo.declare_gates_locally(&format!("[[replica.publishers]]\nprincipal='fixture-change'\nsource_replica_id='{source}'\n[[replica.publishers.origins]]\nreplica_id='{source}'\nroles=['facts','rewrite']\nactors=[]\n"));
     let mut command = repo.arc(&repo.root);
     command.args([
+        "replica",
+        "bundle",
         "import",
         path.to_str().unwrap(),
         "--publisher",
@@ -923,6 +939,8 @@ fn exported_with_custody() -> (Repo, String, PathBuf, PathBuf) {
     let bundle = source.home.join("forge.json");
     let sidecar = source.home.join("forge.custody");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -1039,6 +1057,8 @@ fn forge_failed_custody_export_leaves_nothing_behind() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             &id,
             "--output",
@@ -1055,6 +1075,8 @@ fn forge_failed_custody_export_leaves_nothing_behind() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             &id,
             "--output",
@@ -1072,6 +1094,8 @@ fn forge_failed_custody_export_leaves_nothing_behind() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             &id,
             "--output",
@@ -1087,6 +1111,8 @@ fn forge_failed_custody_export_leaves_nothing_behind() {
     // Success replaces the empty directory with the finished sidecar alone.
     fs::remove_file(sidecar.join("keep")).unwrap();
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -1190,6 +1216,8 @@ fn forge_bundle_in_the_earlier_object_roles_still_imports() {
     ]));
     let bundle_path = source.home.join("forge.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -1366,7 +1394,14 @@ fn doctor_and_reads_do_not_follow_a_symlinked_custody_ancestor() {
 }
 
 fn export_args<'a>(id: &'a str, output: &'a Path, extra: &[&'a str]) -> Vec<&'a str> {
-    let mut args = vec!["export", id, "--output", output.to_str().unwrap()];
+    let mut args = vec![
+        "replica",
+        "bundle",
+        "export",
+        id,
+        "--output",
+        output.to_str().unwrap(),
+    ];
     args.extend_from_slice(extra);
     args
 }
@@ -1552,7 +1587,15 @@ fn an_export_to_standard_output_still_publishes_its_sidecar() {
     let sidecar = source.home.join("sidecar");
     let output = source
         .arc(&source.root)
-        .args(["export", &id, "--output", "-", "--custody-dir"])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &id,
+            "--output",
+            "-",
+            "--custody-dir",
+        ])
         .arg(&sidecar)
         .output()
         .unwrap();
@@ -1567,6 +1610,8 @@ fn custody_transfer_summaries_are_structured_json() {
     let second_bundle = source.home.join("json-export.json");
     let second_sidecar = source.home.join("json-export.custody");
     let exported = json_stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -1625,6 +1670,8 @@ fn export_json_summary_requires_a_file_before_writing_artifacts() {
     let objects = repo.home.join("objects.json");
     repo.arc(&repo.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             &id,
             "--output",

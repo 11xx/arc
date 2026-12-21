@@ -1596,7 +1596,7 @@ fn every_typed_append_and_reanswered_question_exchanges_in_both_directions() {
         .assert()
         .success();
     a.arc(&a.root)
-        .args(["release-claim", &file, "--outcome", "paused"])
+        .args(["claim", "--release", &file, "--outcome", "paused"])
         .assert()
         .success();
     for repo in [&a, &b] {
@@ -2100,7 +2100,7 @@ fn legacy_reanswers_without_block_digests_exchange() {
     pair(&a, &b, "a", "b");
     let file = discussion_with_records(&a);
     a.arc(&a.root)
-        .args(["release-claim", &file, "--outcome", "paused"])
+        .args(["claim", "--release", &file, "--outcome", "paused"])
         .assert()
         .success();
     let legacy = || {

@@ -313,6 +313,8 @@ fn admitted_with_roles(repo: &Repo, path: &Path, roles: &str) -> AssertCommand {
     repo.declare_gates_locally(&format!("[[replica.publishers]]\nprincipal='fixture-round-trip'\nsource_replica_id='{source}'\n[[replica.publishers.origins]]\nreplica_id='{source}'\nroles=[{roles}]\nactors=['tester']\n"));
     let mut command = repo.arc(&repo.root);
     command.args([
+        "replica",
+        "bundle",
         "import",
         path.to_str().unwrap(),
         "--publisher",
@@ -360,6 +362,8 @@ fn forge_round_trip_related_change_and_custody_closure_imports_offline() {
     let exported = repo.home.join("round-trip.json");
     let sidecar = repo.home.join("sidecar");
     stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
         "export",
         &destination,
         "--output",
@@ -419,7 +423,7 @@ fn forge_round_trip_related_change_and_custody_closure_imports_offline() {
         integrated
     );
     let query = stdout(replica.arc(&replica.root).args([
-        "query",
+        "list",
         "--forge",
         "example:forge.example.invalid/sample/project#1",
     ]));
@@ -610,10 +614,14 @@ fn recorded_git_support_that_is_a_held_tag_is_unavailable_unexported_and_unpinne
     );
     let tag = git_out(&repo.root, &["rev-parse", "v1"]);
     let control = repo.home.join("control-bundle.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &id, "--output", control.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        control.to_str().unwrap(),
+    ]));
     let control: Value = serde_json::from_slice(&fs::read(&control).unwrap()).unwrap();
     assert!(control["objects"]
         .as_array()
@@ -636,10 +644,14 @@ fn recorded_git_support_that_is_a_held_tag_is_unavailable_unexported_and_unpinne
     assert_eq!(availability.len(), 1, "{shown}");
     assert_eq!(availability[0]["availability"], "unavailable");
     let bundle = repo.home.join("tag-bundle.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &id, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let exported: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
     let held_as_support = |oid: &str| {
         exported["objects"]
@@ -711,10 +723,14 @@ fn disclosure_repository_ledger_source_exports_without_a_fake_related_change() {
         &candidate_doc,
     ));
     let bundle = repo.home.join("repository-source.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &id, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let exported: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
     assert!(exported.get("related_changes").is_none());
     assert!(exported["repository_events"]
@@ -807,10 +823,14 @@ fn compact_provenance_rejects_placeholder_and_malformed_coordinates_before_publi
     doc["comment"]["authors"][0]["harness"] = Value::Null;
     assert!(stdout(&mut declare(&repo, &id, &doc)).contains("Author: model not recorded"));
     let bundle = repo.home.join("bad-author.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &id, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let mut foreign: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
     for event in foreign["events"].as_array_mut().unwrap() {
         if event["event_type"] == "context-declared" {
@@ -898,10 +918,14 @@ fn forge_delivery_predecessor_change_closure_survives_offline_import() {
     later["previous_evidence"] = json!("outcome-1");
     stdout(&mut send(&repo, &recipient, &later));
     let bundle = repo.home.join("outcome-closure.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &recipient, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &recipient,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let exported: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
     let related: Vec<_> = exported["related_changes"]
         .as_array()
@@ -937,21 +961,28 @@ fn forge_delivery_predecessor_change_closure_survives_offline_import() {
 fn forge_delivery_disclosure_aliases_and_conflicts_use_the_shared_source_selector() {
     let (repo, id) = setup();
     let seed = repo.home.join("seed.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &id, "--output", seed.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        seed.to_str().unwrap(),
+    ]));
     let replica = Repo::new();
     deliver_git_objects(&repo, &replica);
-    stdout(
-        replica
-            .arc(&replica.root)
-            .args(["import", seed.to_str().unwrap()]),
-    );
+    stdout(replica.arc(&replica.root).args([
+        "replica",
+        "bundle",
+        "import",
+        seed.to_str().unwrap(),
+    ]));
     let a = observe(&repo, &id, "shared-read", "g1", "first", None);
     let b = observe(&replica, &id, "shared-read", "g1", "first", None);
     let exchanged = replica.home.join("exchange.json");
     stdout(replica.arc(&replica.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -959,7 +990,7 @@ fn forge_delivery_disclosure_aliases_and_conflicts_use_the_shared_source_selecto
     ]));
     stdout(
         repo.arc(&repo.root)
-            .args(["import", exchanged.to_str().unwrap()]),
+            .args(["replica", "bundle", "import", exchanged.to_str().unwrap()]),
     );
     let mut sent = delivery();
     sent["sources"] = json!([source(&id, &b, "g1")]);
@@ -988,14 +1019,17 @@ fn forge_delivery_disclosure_aliases_and_conflicts_use_the_shared_source_selecto
         .contains(&json!(b)));
     let conflicting = Repo::new();
     deliver_git_objects(&repo, &conflicting);
-    stdout(
-        conflicting
-            .arc(&conflicting.root)
-            .args(["import", seed.to_str().unwrap()]),
-    );
+    stdout(conflicting.arc(&conflicting.root).args([
+        "replica",
+        "bundle",
+        "import",
+        seed.to_str().unwrap(),
+    ]));
     observe(&conflicting, &id, "shared-read", "g1", "other", None);
     let conflict = conflicting.home.join("conflict.json");
     stdout(conflicting.arc(&conflicting.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -1003,7 +1037,7 @@ fn forge_delivery_disclosure_aliases_and_conflicts_use_the_shared_source_selecto
     ]));
     stdout(
         repo.arc(&repo.root)
-            .args(["import", conflict.to_str().unwrap()]),
+            .args(["replica", "bundle", "import", conflict.to_str().unwrap()]),
     );
     let before = event_count(&repo, &id);
     sent["attempt_id"] = json!("attempt-2");
@@ -1051,6 +1085,8 @@ fn admitted_from_every_origin(repo: &Repo, path: &Path) -> AssertCommand {
     repo.declare_gates_locally(&config);
     let mut command = repo.arc(&repo.root);
     command.args([
+        "replica",
+        "bundle",
         "import",
         path.to_str().unwrap(),
         "--publisher",
@@ -1065,16 +1101,20 @@ fn admitted_from_every_origin(repo: &Repo, path: &Path) -> AssertCommand {
 fn forge_delivery_and_disclosure_recorded_before_a_conflict_import_into_a_fresh_receiver() {
     let (repo, id) = setup();
     let seed = repo.home.join("seed.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &id, "--output", seed.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        seed.to_str().unwrap(),
+    ]));
     let rival = Repo::new();
     deliver_git_objects(&repo, &rival);
     stdout(
         rival
             .arc(&rival.root)
-            .args(["import", seed.to_str().unwrap()]),
+            .args(["replica", "bundle", "import", seed.to_str().unwrap()]),
     );
     let observation = observe(&repo, &id, "shared-read", "g1", "first", None);
     let mut sent = delivery();
@@ -1087,19 +1127,24 @@ fn forge_delivery_and_disclosure_recorded_before_a_conflict_import_into_a_fresh_
     ));
     observe(&rival, &id, "shared-read", "g1", "other", None);
     let conflict = rival.home.join("conflict.json");
-    stdout(
-        rival
-            .arc(&rival.root)
-            .args(["export", &id, "--output", conflict.to_str().unwrap()]),
-    );
+    stdout(rival.arc(&rival.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        conflict.to_str().unwrap(),
+    ]));
     stdout(
         repo.arc(&repo.root)
-            .args(["import", conflict.to_str().unwrap()]),
+            .args(["replica", "bundle", "import", conflict.to_str().unwrap()]),
     );
     let mut previous = repo;
     for round in 0..2 {
         let bundle = previous.home.join(format!("fresh-{round}.json"));
         stdout(previous.arc(&previous.root).args([
+            "replica",
+            "bundle",
             "export",
             &id,
             "--output",
@@ -1124,10 +1169,14 @@ fn forge_import_refuses_a_delivery_source_no_recorded_read_supports() {
     sent["sources"] = json!([source(&id, &observation, "g1")]);
     stdout(&mut send(&repo, &id, &sent));
     let bundle = repo.home.join("tampered-delivery.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &id, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let mut value: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
     for event in value["events"].as_array_mut().unwrap() {
         if event["delivery"]["sources"][0].is_object() {
@@ -1244,10 +1293,14 @@ fn an_import_admits_a_read_recorded_after_a_receipt_naming_a_rewritten_successor
     let (repo, origin, _) = shipped_origin_needing_the_map();
     observe(&repo, &origin, "read-2", "g2", "second", Some("g1"));
     let bundle = repo.home.join("shipped-origin.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &origin, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &origin,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let receiving = Repo::new();
     deliver_git_objects(&repo, &receiving);
     stdout(&mut admitted_with_roles(

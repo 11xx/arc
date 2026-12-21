@@ -242,20 +242,26 @@ fn journal_source_answers_for_an_intake_item() {
             .assert()
             .failure();
     }
-    let filed =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "filed", "--session", "T1", "--json"]),
-        );
+    let filed = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--filed",
+        "--session",
+        "T1",
+        "--json",
+    ]));
     assert!(filed["sessions"].as_array().unwrap().is_empty(), "{filed}");
-    let filed = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let filed = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     assert_eq!(filed["sessions"][0]["session"], "triage", "{filed}");
     assert_eq!(
         filed["sessions"][0]["items"][0]["sources"][0],
         serde_json::json!({"intake": "tray", "item": "T1", "item_key": "T1"}),
         "{filed}"
     );
-    let filed = stdout(repo.arc(&repo.root).args(["journal", "filed"]));
+    let filed = stdout(repo.arc(&repo.root).args(["journal", "list", "--filed"]));
     assert!(
         filed.contains("    source: intake=tray item=T1 item-key=T1\n"),
         "{filed}"

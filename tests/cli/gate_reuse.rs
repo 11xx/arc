@@ -336,6 +336,7 @@ fn a_commit_bound_gate_reruns_after_a_trailer_rewrite_at_the_same_tree() {
     // tree-bound gate and the commit-bound gate stay green and are reused.
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--no-sign",
@@ -368,6 +369,7 @@ fn a_commit_bound_gate_reruns_after_a_trailer_rewrite_at_the_same_tree() {
     // the tree-bound gate green.
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--no-sign",
@@ -445,7 +447,7 @@ fn a_commit_bound_gate_carries_across_signature_only_rewrites() {
     assert_eq!(runs(&repo, "history"), 1);
 
     crate::rewrite::arc_signing(&repo, &key, &worktree)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .assert()
         .success();
     assert_ne!(repo.head(&worktree), verified);
@@ -509,7 +511,7 @@ fn a_commit_bound_carry_rejects_a_same_tree_target_move() {
         &["commit", "--allow-empty", "-m", "chore: empty target move"],
     );
     repo.arc(&worktree)
-        .args(["rewrite", "trailers", "--sync", "--no-sign"])
+        .args(["history", "rewrite", "trailers", "--sync", "--no-sign"])
         .assert()
         .success();
 
@@ -570,6 +572,7 @@ fn a_commit_bound_synthesized_merge_carries_across_role_additions_only_for_uncha
     // must keep the commit-bound synthesized-merge pass green.
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--no-sign",
@@ -603,6 +606,7 @@ fn a_commit_bound_synthesized_merge_carries_across_role_additions_only_for_uncha
     // synthesized-merge pass while keeping the tree-bound pass green.
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--no-sign",
@@ -703,6 +707,7 @@ fn a_commit_bound_carry_rejects_target_rollback_and_against_older_ancestor() {
     // Append a complete role trailer so the commit-bound pass is carried.
     repo.arc(&worktree)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--no-sign",
@@ -780,6 +785,7 @@ fn a_commit_bound_carry_rejects_target_rollback_and_against_older_ancestor() {
     assert!(gate_green(&repo, &attested_wt, &attested_id, "history"));
     repo.arc(&attested_wt)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--no-sign",
@@ -837,17 +843,22 @@ fn a_direct_verification_target_revision_survives_gc_and_imports_cleanly() {
 
     // Export the bundle, deliver Git objects, and import into a fresh receiver.
     let bundle = repo.home.join("gc-target-rev.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &id, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let receiver = Repo::new();
     deliver_git_objects(&repo, &receiver);
-    stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["import", bundle.to_str().unwrap()]),
-    );
+    stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+    ]));
 
     // Receiver must also retain target_revision even after delivery refs are
     // removed and git gc runs.

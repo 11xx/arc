@@ -1889,7 +1889,7 @@ fn journal_catchup_and_the_workspace_views_list_an_open_workbench() {
     fs::write(path.join("notebook.org"), vec![b'x'; 2048]).unwrap();
     let name = path.file_name().unwrap().to_str().unwrap().to_string();
 
-    let catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let catchup = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     let section = catchup
         .find("workbenches (1 open):")
         .unwrap_or_else(|| panic!("{catchup}"));
@@ -1901,7 +1901,10 @@ fn journal_catchup_and_the_workspace_views_list_an_open_workbench() {
         catchup[section..].contains("purpose: gate walltime notebook"),
         "{catchup}"
     );
-    let catchup = json_stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let catchup = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
     let row = &catchup["workbenches"][0];
     assert_eq!(row["name"], name.as_str(), "{catchup}");
     assert_eq!(row["files"], 1, "{row}");
@@ -1961,7 +1964,7 @@ fn the_workspace_views_surface_a_stale_workbench_and_an_unknown_one() {
     age_files(&path, fifteen_days);
     let name = path.file_name().unwrap().to_str().unwrap().to_string();
 
-    let catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let catchup = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     assert!(catchup.contains("untouched 15d (stale)"), "{catchup}");
     assert!(
         catchup.contains("1 open workbenches untouched for >14 days"),
@@ -1997,7 +2000,7 @@ fn the_workspace_views_surface_a_stale_workbench_and_an_unknown_one() {
         command.env("ARC_TEST_WORKBENCH_WALK_LIMIT", "2").args(args);
         command
     };
-    let catchup = stdout(&mut partial(&["journal", "catchup"]));
+    let catchup = stdout(&mut partial(&["catchup", "--journal"]));
     assert!(!catchup.contains("(stale)"), "{catchup}");
     assert!(catchup.contains("staleness unknown"), "{catchup}");
     let backlog = stdout(&mut partial(&["workspace", "backlog"]));
@@ -2558,13 +2561,16 @@ fn orientation_views_early_stop_on_large_fresh_workbench_and_cap_large_stale_wor
 
     // Large stale workbench: orientation views cap at 2,000 entries and keep
     // staleness unknown, while `journal workbench list` walks all 3,100 files.
-    let j_catchup_json = json_stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let j_catchup_json = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
     let row = &j_catchup_json["workbenches"][0];
     assert_eq!(row["size_partial"], true, "{row}");
     assert_eq!(row["stale"], serde_json::Value::Null, "{row}");
     assert!(row["files"].as_u64().unwrap() <= 2_000, "{row}");
 
-    let j_catchup_text = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let j_catchup_text = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     assert!(
         j_catchup_text.contains("staleness unknown: the walk stopped at 2000 entries"),
         "{j_catchup_text}"
@@ -2597,12 +2603,12 @@ fn orientation_views_early_stop_on_large_fresh_workbench_and_cap_large_stale_wor
         .unwrap();
 
     for args in [
-        &["journal", "catchup", "--json"][..],
+        &["catchup", "--journal", "--json"][..],
         &["journal", "open", "--json"][..],
         &["catchup", "--sessions", "0", "--json"][..],
     ] {
         let json = json_stdout(repo.arc(&repo.root).args(args));
-        let row = if args[0] == "catchup" {
+        let row = if args[0] == "catchup" && !args.contains(&"--journal") {
             &json["journal"]["workbenches"][0]
         } else {
             &json["workbenches"][0]
@@ -2615,7 +2621,7 @@ fn orientation_views_early_stop_on_large_fresh_workbench_and_cap_large_stale_wor
         );
     }
 
-    let fresh_text = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let fresh_text = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     assert!(!fresh_text.contains("staleness unknown"), "{fresh_text}");
     assert!(!fresh_text.contains("(stale)"), "{fresh_text}");
 }

@@ -266,7 +266,7 @@ fn forge_views_leave_ledger_and_append_policy_untouched() {
         vec!["forge", "show", &id, "--history", "--json"],
         vec!["forge", "show", &id, "--body", "g1"],
         vec![
-            "query",
+            "list",
             "--forge",
             "example:forge.example.invalid/sample/project#1",
             "--json",
@@ -304,6 +304,7 @@ fn forge_bindings_refuse_bad_sources_before_snapshot_or_finding() {
     for source in ["read-1:g2", "read-1:no-generation", "read:g1", "missing:g1"] {
         repo.arc(&wt)
             .args([
+                "rounds",
                 "finding",
                 &id,
                 "--summary",
@@ -329,6 +330,7 @@ fn forge_bindings_refuse_bad_sources_before_snapshot_or_finding() {
     }
     assert_eq!(event_count(&repo, &id), before);
     stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         &id,
         "--summary",
@@ -386,7 +388,7 @@ fn forge_identity_lookup_returns_all_changes_and_superseded_links() {
         &document("another-read", "g1", "first", None),
     );
     let query: Value = serde_json::from_str(&stdout(repo.arc(&repo.root).args([
-        "query",
+        "list",
         "--forge",
         "example:forge.example.invalid/sample/project#1",
         "--json",
@@ -516,6 +518,8 @@ fn forge_source_bindings_round_trip_with_their_original_frontier() {
     let bundle = repo.home.join("held.json");
     let sidecar = repo.home.join("held-custody");
     stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -526,6 +530,8 @@ fn forge_source_bindings_round_trip_with_their_original_frontier() {
     let destination = Repo::new();
     deliver_git_objects(&repo, &destination);
     stdout(destination.arc(&destination.root).args([
+        "replica",
+        "bundle",
         "import",
         bundle.to_str().unwrap(),
         "--custody-dir",
@@ -827,6 +833,7 @@ fn forge_show_and_show_render_readable_text_without_raw_json_dumps() {
     );
     let wt = snapshot(&repo, &id);
     stdout(repo.arc(&wt).args([
+        "rounds",
         "finding",
         &id,
         "--summary",

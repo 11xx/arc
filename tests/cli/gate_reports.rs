@@ -344,14 +344,14 @@ fn reports_hold_one_typed_ledger_read_without_reducing_states() {
     let bundle = source.home.join("gate-costs.json");
     source
         .arc(&source.root)
-        .args(["export", &imported, "--output"])
+        .args(["replica", "bundle", "export", &imported, "--output"])
         .arg(&bundle)
         .assert()
         .success();
     let repo = declared("true");
     deliver_git_objects(&source, &repo);
     repo.arc(&repo.root)
-        .arg("import")
+        .args(["replica", "bundle", "import"])
         .arg(&bundle)
         .assert()
         .success();
@@ -1461,7 +1461,7 @@ fn landing_stack_members_charge_shared_execution_once() {
             .success();
     }
     repo.arc(&repo.root)
-        .args(["land", &a, &b])
+        .args(["integrate", "--together", &a, &b])
         .assert()
         .success();
     rewrite_event(&repo, &b, "verification-recorded", |v| {
@@ -2563,7 +2563,7 @@ fn overrun_observations_group_deduplicate_reconstruct_landings_and_preserve_stri
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["land", &land_a, &land_b])
+        .args(["integrate", "--together", &land_a, &land_b])
         .assert()
         .success();
 
@@ -2945,7 +2945,7 @@ fn landing_stage_distributions_use_exact_percentiles_deduplicate_stacks_and_surf
         .success();
 
     repo.arc(&repo.root)
-        .args(["land", &m1, &m2, &m3])
+        .args(["integrate", "--together", &m1, &m2, &m3])
         .assert()
         .success();
 

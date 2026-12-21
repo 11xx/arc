@@ -343,6 +343,8 @@ fn publication_receipts_transport_objects_and_refuse_foreign_ref_names() {
     let bundle_file = source.home.join("publication-bundle.json");
     arc(&source, &wt)
         .args([
+            "replica",
+            "bundle",
             "export",
             "transport-publication",
             "--output",
@@ -369,7 +371,7 @@ fn publication_receipts_transport_objects_and_refuse_foreign_ref_names() {
     let receiver = Repo::new();
     deliver_git_objects(&source, &receiver);
     arc(&receiver, &receiver.root)
-        .args(["import", bundle_file.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle_file.to_str().unwrap()])
         .assert()
         .success();
     assert_eq!(git_out(&receiver.root, &["rev-parse", pin]), revision);
@@ -387,7 +389,12 @@ fn publication_receipts_transport_objects_and_refuse_foreign_ref_names() {
     deliver_git_objects(&source, &other);
     let old = other.head(&other.root);
     arc(&other, &other.root)
-        .args(["import", malformed_file.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "import",
+            malformed_file.to_str().unwrap(),
+        ])
         .assert()
         .failure()
         .stderr(predicates::str::contains(

@@ -350,7 +350,14 @@ fn a_suspension_binds_only_the_ledger_that_recorded_it() {
     let bundle = source.home.join("carried.json");
     source
         .arc(&source.root)
-        .args(["export", &carried, "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &carried,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let exported: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();

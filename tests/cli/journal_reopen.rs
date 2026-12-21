@@ -136,7 +136,10 @@ fn reopen_single_and_multi_file_restores_all_views_append_only() {
     let shown = stdout(repo.arc(&repo.root).args(["journal", "show", &todo]));
     assert!(shown.contains("Needs fix."), "{shown}");
 
-    let catchup = json_stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let catchup = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
     let catchup_todo = catchup["files"]
         .as_array()
         .unwrap()
@@ -151,7 +154,10 @@ fn reopen_single_and_multi_file_restores_all_views_append_only() {
         .iter()
         .any(|line| line.as_str().unwrap_or_default().contains("reopened")));
 
-    let filed = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let filed = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     let filed_todo = filed["sessions"]
         .as_array()
         .unwrap()
@@ -181,8 +187,11 @@ fn reopen_single_and_multi_file_restores_all_views_append_only() {
     assert!(multi_out.contains(&format!("reopened: {decision} [was superseded]")));
     assert!(multi_out.contains(&format!("reopened: {discussion} [was done]")));
 
-    let memories = json_stdout(repo.arc(&repo.root).args(["journal", "memories", "--json"]));
-    assert!(memories["memories"]
+    let memories = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--kind", "memory", "--active", "--json"]),
+    );
+    assert!(memories["artifacts"]
         .as_array()
         .unwrap()
         .iter()
@@ -250,10 +259,14 @@ fn reopen_supports_repeated_consume_reopen_consume_cycles() {
         .unwrap();
     assert_eq!(mid_row["consumed"], "discarded", "{mid_row}");
 
-    let inv_mid = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "inventory", &todo, "--json"]),
-    );
+    let inv_mid = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        &todo,
+        "--json",
+    ]));
     assert_eq!(inv_mid["items"][0]["resolution"], "discarded", "{inv_mid}");
 
     repo.arc(&repo.root)
@@ -269,7 +282,10 @@ fn reopen_supports_repeated_consume_reopen_consume_cycles() {
         .any(|item| item["file"] == todo));
 
     consume_artifact(&repo, &todo, "superseded");
-    let filed = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let filed = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     let filed_row = filed["sessions"]
         .as_array()
         .unwrap()
@@ -768,11 +784,10 @@ fn reopen_works_in_global_journal() {
         .args(["journal", "--global", "consume", &mem, "--outcome", "done"])
         .assert()
         .success();
-    let mems_before = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "--global", "memories", "--json"]),
-    );
-    assert!(mems_before["memories"].as_array().unwrap().is_empty());
+    let mems_before = json_stdout(repo.arc(&repo.root).args([
+        "journal", "list", "--global", "--kind", "memory", "--active", "--json",
+    ]));
+    assert!(mems_before["artifacts"].as_array().unwrap().is_empty());
 
     let dry = stdout(repo.arc(&repo.root).args([
         "journal",
@@ -797,11 +812,10 @@ fn reopen_works_in_global_journal() {
         .assert()
         .success();
 
-    let mems_after = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "--global", "memories", "--json"]),
-    );
-    assert!(mems_after["memories"]
+    let mems_after = json_stdout(repo.arc(&repo.root).args([
+        "journal", "list", "--global", "--kind", "memory", "--active", "--json",
+    ]));
+    assert!(mems_after["artifacts"]
         .as_array()
         .unwrap()
         .iter()
@@ -1244,7 +1258,10 @@ fn reopen_imported_from_peer_does_not_clear_later_distinct_consumption() {
         .unwrap();
     assert_eq!(beta_row["consumed"], "done", "{beta_row}");
 
-    let beta_filed = json_stdout(beta.arc(&beta.root).args(["journal", "filed", "--json"]));
+    let beta_filed = json_stdout(
+        beta.arc(&beta.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     let beta_filed_row = beta_filed["sessions"]
         .as_array()
         .unwrap()
@@ -1254,11 +1271,14 @@ fn reopen_imported_from_peer_does_not_clear_later_distinct_consumption() {
         .unwrap();
     assert_eq!(beta_filed_row["fate"], "done", "{beta_filed_row}");
 
-    let beta_inv =
-        json_stdout(
-            beta.arc(&beta.root)
-                .args(["journal", "inventory", &file, "--json"]),
-        );
+    let beta_inv = json_stdout(beta.arc(&beta.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        &file,
+        "--json",
+    ]));
     assert_eq!(beta_inv["items"][0]["resolution"], "done", "{beta_inv}");
 
     let beta_doctor = doctor_json(&beta);
@@ -1916,8 +1936,11 @@ fn reopen_allows_ordinary_superseded_notes_under_both_selectors() {
     );
     assert!(open_files.contains(&batch_todo.as_str()), "{open_files:?}");
 
-    let memories = json_stdout(repo.arc(&repo.root).args(["journal", "memories", "--json"]));
-    assert!(memories["memories"]
+    let memories = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--kind", "memory", "--active", "--json"]),
+    );
+    assert!(memories["artifacts"]
         .as_array()
         .unwrap()
         .iter()
@@ -2011,12 +2034,11 @@ fn reopen_protects_imported_global_memory_promotions_across_operator_homes() {
         .assert()
         .success();
 
-    let beta_global_memories = json_stdout(
-        beta.arc(&beta.root)
-            .args(["journal", "--global", "memories", "--json"]),
-    );
+    let beta_global_memories = json_stdout(beta.arc(&beta.root).args([
+        "journal", "list", "--global", "--kind", "memory", "--active", "--json",
+    ]));
     assert!(
-        beta_global_memories["memories"]
+        beta_global_memories["artifacts"]
             .as_array()
             .unwrap()
             .is_empty(),
@@ -2103,8 +2125,11 @@ fn reopen_protects_imported_global_memory_promotions_across_operator_homes() {
         );
     }
 
-    let beta_memories = json_stdout(beta.arc(&beta.root).args(["journal", "memories", "--json"]));
-    let live_files: Vec<&str> = beta_memories["memories"]
+    let beta_memories = json_stdout(
+        beta.arc(&beta.root)
+            .args(["journal", "list", "--kind", "memory", "--active", "--json"]),
+    );
+    let live_files: Vec<&str> = beta_memories["artifacts"]
         .as_array()
         .unwrap()
         .iter()
@@ -2548,12 +2573,11 @@ fn reopen_protects_imported_legacy_global_memory_promotions_across_operator_home
         .args(["journal", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
-    let beta_global = json_stdout(
-        beta.arc(&beta.root)
-            .args(["journal", "--global", "memories", "--json"]),
-    );
+    let beta_global = json_stdout(beta.arc(&beta.root).args([
+        "journal", "list", "--global", "--kind", "memory", "--active", "--json",
+    ]));
     assert!(
-        beta_global["memories"].as_array().unwrap().is_empty(),
+        beta_global["artifacts"].as_array().unwrap().is_empty(),
         "{beta_global}"
     );
 
@@ -2644,8 +2668,11 @@ fn reopen_protects_imported_legacy_global_memory_promotions_across_operator_home
 
     // Both legacy promotions stay retired on beta while alpha retains its
     // global successors; ordinary-note controls are live again on beta.
-    let beta_memories = json_stdout(beta.arc(&beta.root).args(["journal", "memories", "--json"]));
-    let beta_live_memories: Vec<&str> = beta_memories["memories"]
+    let beta_memories = json_stdout(
+        beta.arc(&beta.root)
+            .args(["journal", "list", "--kind", "memory", "--active", "--json"]),
+    );
+    let beta_live_memories: Vec<&str> = beta_memories["artifacts"]
         .as_array()
         .unwrap()
         .iter()
@@ -2675,13 +2702,11 @@ fn reopen_protects_imported_legacy_global_memory_promotions_across_operator_home
         .iter()
         .any(|item| item["file"] == fake_todo));
 
-    let alpha_global = json_stdout(
-        alpha
-            .arc(&alpha.root)
-            .args(["journal", "--global", "memories", "--json"]),
-    );
+    let alpha_global = json_stdout(alpha.arc(&alpha.root).args([
+        "journal", "list", "--global", "--kind", "memory", "--active", "--json",
+    ]));
     assert_eq!(
-        alpha_global["memories"].as_array().unwrap().len(),
+        alpha_global["artifacts"].as_array().unwrap().len(),
         2,
         "{alpha_global}"
     );

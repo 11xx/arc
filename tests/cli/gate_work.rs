@@ -270,7 +270,14 @@ fn imported_excuses_preserve_the_reference_and_follow_receiver_budgets() {
     let path = source.home.join("work-bundle.json");
     source
         .arc(&wt)
-        .args(["export", &id, "--output", path.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &id,
+            "--output",
+            path.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let bundle: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -288,6 +295,8 @@ fn imported_excuses_preserve_the_reference_and_follow_receiver_budgets() {
     receiver
         .arc(&receiver.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             path.to_str().unwrap(),
             "--publisher",

@@ -169,9 +169,6 @@ fn query_commit_finds_change_by_patchset_head() {
     let (_id, wt, head) = change_with_patchset(&repo, "feat-x");
     let _ = wt;
 
-    let out = stdout(
-        repo.arc(&repo.root)
-            .args(["query", "--commit", &head[..12]]),
-    );
+    let out = stdout(repo.arc(&repo.root).args(["list", "--commit", &head[..12]]));
     assert!(out.contains("feat-x"), "{out}");
 }

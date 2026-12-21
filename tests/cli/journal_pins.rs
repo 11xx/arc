@@ -66,7 +66,7 @@ fn pinned_todo_leaves_the_open_queue_until_unpinned() {
         "pins are not listed first:\n{catchup}"
     );
     assert!(catchup.contains("standing reference for compositor work"));
-    let journal_catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let journal_catchup = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     assert!(journal_catchup.contains(&format!("  {file}  Render levels")));
 
     let unpinned = stdout(repo.arc(&repo.root).args(["journal", "unpin", &file]));
@@ -253,7 +253,10 @@ fn filed_never_marks_a_pinned_item_stale() {
     stdout(repo.arc(&repo.root).args(["journal", "pin", &pinned]));
     age_journal_events(&dir, 30 * 86_400);
 
-    let filed = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let filed = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     let fate = |file: &str| {
         filed["sessions"]
             .as_array()

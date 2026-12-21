@@ -460,7 +460,7 @@ fn import_stamped_review(receiver: &Repo, bundle: &Path, reader: &str, trusted: 
         ));
         receiver
             .arc(&receiver.root)
-            .arg("import")
+            .args(["replica", "bundle", "import"])
             .arg(bundle)
             .args(["--publisher", "channel", "--received-sha256", &digest])
             .assert()
@@ -480,7 +480,7 @@ fn composed_import_authority_cannot_be_supplied_by_the_ladder() {
     let bundle = source.home.join("foreign.json");
     source
         .arc(&source.root)
-        .args(["export", "foreign", "--output"])
+        .args(["replica", "bundle", "export", "foreign", "--output"])
         .arg(&bundle)
         .assert()
         .success();
@@ -564,7 +564,13 @@ fn a_foreign_preintegration_verdict_uses_the_receivers_registry() {
     let bundle = source.home.join("verdict.json");
     source
         .arc(&source.root)
-        .args(["export", "received-verdict", "--output"])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "received-verdict",
+            "--output",
+        ])
         .arg(&bundle)
         .assert()
         .success();
@@ -719,15 +725,8 @@ fn assert_checkout_clearance_is_not_loosened(commit_policy: bool) {
                 .args(["status", "checkout-clearance", "--json"]),
         );
         assert_eq!(status["debt_outstanding"], true);
-        let query = stdout(repo.arc(&wt).args(["query", "--debt"]));
+        let query = stdout(repo.arc(&wt).args(["list", "--debt"]));
         assert!(query.contains("checkout-clearance"), "{query}");
-        let inbox = json_stdout(repo.arc(&wt).args(["inbox", "--json"]));
-        assert!(
-            inbox["debt-owed"]
-                .to_string()
-                .contains("checkout-clearance"),
-            "{inbox}"
-        );
         let catchup = json_stdout(repo.arc(&wt).args(["catchup", "--json"]));
         assert!(
             catchup["ledger"]["debt-owed"]
@@ -847,7 +846,13 @@ fn reviewed_replayed_ladder_change_keeps_verdict_and_audit_under_prior_authority
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["land", "ladder-debt", "--debt", "fixture ladder unread"])
+        .args([
+            "integrate",
+            "--together",
+            "ladder-debt",
+            "--debt",
+            "fixture ladder unread",
+        ])
         .assert()
         .success();
     audit(&repo, "ladder-debt", Some(FABLE));
@@ -1173,7 +1178,7 @@ mod basis_time {
             let bundle = source.home.join("basis-bundle.json");
             source
                 .arc(&source.root)
-                .args(["export", "transport-time", "--output"])
+                .args(["replica", "bundle", "export", "transport-time", "--output"])
                 .arg(&bundle)
                 .assert()
                 .success();

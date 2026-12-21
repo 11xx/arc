@@ -14,6 +14,8 @@ fn enrolled_import_requires_exact_received_provenance_without_writes() {
     );
     let input = source.home.join("bundle.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         "admission",
         "--output",
@@ -25,7 +27,7 @@ fn enrolled_import_requires_exact_received_provenance_without_writes() {
     receiver.declare_gates_locally(&format!("[[replica.publishers]]\nprincipal='channel'\nsource_replica_id='{}'\n[[replica.publishers.origins]]\nreplica_id='{}'\nroles=['facts']\nactors=[]\n", bundle["repository_id"].as_str().unwrap(), bundle["repository_id"].as_str().unwrap()));
     for preview in [false, true] {
         let mut cmd = receiver.arc(&receiver.root);
-        cmd.args(["import", input.to_str().unwrap()]);
+        cmd.args(["replica", "bundle", "import", input.to_str().unwrap()]);
         if preview {
             cmd.arg("--dry-run");
         }
@@ -34,6 +36,8 @@ fn enrolled_import_requires_exact_received_provenance_without_writes() {
             .stderr(predicates::str::contains("--publisher"));
         let mut cmd = receiver.arc(&receiver.root);
         cmd.args([
+            "replica",
+            "bundle",
             "import",
             input.to_str().unwrap(),
             "--publisher",
@@ -85,6 +89,8 @@ fn exported_review() -> (Repo, PathBuf, serde_json::Value) {
     ]));
     let path = repo.home.join("bundle.json");
     stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
         "export",
         "review-origin",
         "--output",
@@ -112,6 +118,8 @@ pub(crate) fn received(repo: &Repo, path: &Path, dry_run: bool) -> AssertCommand
     let digest = hex::encode(Sha256::digest(fs::read(path).unwrap()));
     let mut cmd = repo.arc(&repo.root);
     cmd.args([
+        "replica",
+        "bundle",
         "import",
         path.to_str().unwrap(),
         "--publisher",
@@ -236,6 +244,8 @@ fn digest_principal_exporter_and_origin_refuse_preview_and_execution() {
         let digest = hex::encode(Sha256::digest(fs::read(&path).unwrap()));
         let mut cmd = receiver.arc(&receiver.root);
         cmd.args([
+            "replica",
+            "bundle",
             "import",
             path.to_str().unwrap(),
             "--publisher",
@@ -375,10 +385,12 @@ fn relay_export_preserves_origin_and_identifies_the_exporter() {
     stdout(
         relay
             .arc(&relay.root)
-            .args(["import", path.to_str().unwrap()]),
+            .args(["replica", "bundle", "import", path.to_str().unwrap()]),
     );
     let output = relay.home.join("relay.json");
     stdout(relay.arc(&relay.root).args([
+        "replica",
+        "bundle",
         "export",
         bundle["change_id"].as_str().unwrap(),
         "--output",
@@ -596,11 +608,12 @@ fn legacy_event_files_and_imports_have_unknown_admission_and_no_foreign_approval
         "legacy-unknown"
     );
     assert_eq!(state["has_valid_approval"], false);
-    stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["import", path.to_str().unwrap()]),
-    );
+    stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
+        "import",
+        path.to_str().unwrap(),
+    ]));
     assert_eq!(
         status(&receiver, &bundle)["verdict_assessments"][0]["admission_provenance"],
         "legacy-unknown"
@@ -632,7 +645,7 @@ fn paired_imports_require_enrollment_and_project_identity() {
     ]));
     for preview in [false, true] {
         let mut cmd = receiver.arc(&receiver.root);
-        cmd.args(["import", path.to_str().unwrap()]);
+        cmd.args(["replica", "bundle", "import", path.to_str().unwrap()]);
         if preview {
             cmd.arg("--dry-run");
         }
@@ -880,6 +893,8 @@ fn full_and_delta_batches_and_repository_only_deltas_are_idempotent() {
         .is_none());
     let output = receiver.home.join("reexport.json");
     stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
         "export",
         original["change_id"].as_str().unwrap(),
         "--output",
@@ -1180,11 +1195,12 @@ fn legacy_import_cannot_gain_local_review_credit_by_claiming_the_receiver_origin
         .unwrap();
     verdict["repository_id"] = identity["repository_id"].clone();
     write_bundle(&path, &mut bundle);
-    stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["import", path.to_str().unwrap()]),
-    );
+    stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
+        "import",
+        path.to_str().unwrap(),
+    ]));
     let state = status(&receiver, &bundle);
     assert_eq!(state["has_valid_approval"], false, "{state}");
     assert_eq!(
@@ -1214,6 +1230,8 @@ fn digest_objects_and_authorization_refuse_before_publication() {
     for preview in [false, true] {
         let mut command = receiver.arc(&receiver.root);
         command.args([
+            "replica",
+            "bundle",
             "import",
             input.to_str().unwrap(),
             "--provenance-only",
@@ -1234,6 +1252,8 @@ fn digest_objects_and_authorization_refuse_before_publication() {
     receiver
         .arc(&receiver.root)
         .args([
+            "replica",
+            "bundle",
             "import",
             input.to_str().unwrap(),
             "--publisher",
@@ -1354,11 +1374,12 @@ fn receipts_cannot_cross_change_content_or_scope() {
         event["change_id"] = serde_json::json!("legacy-collision");
     }
     write_bundle(&input, &mut legacy);
-    stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["import", input.to_str().unwrap()]),
-    );
+    stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
+        "import",
+        input.to_str().unwrap(),
+    ]));
     enroll(
         &receiver,
         &original,
@@ -1460,6 +1481,7 @@ fn untrusted_disposition_cannot_release_a_local_blocker() {
             .args(["review", &change, "--verdict", "approved"]),
     );
     stdout(receiver.arc(&receiver.root).args([
+        "rounds",
         "finding",
         &change,
         "--blocking",
@@ -1496,7 +1518,7 @@ fn untrusted_disposition_cannot_release_a_local_blocker() {
     let prefix = json_stdout(
         receiver
             .arc(&receiver.root)
-            .args(["export", &change, "--output", "-"]),
+            .args(["replica", "bundle", "export", &change, "--output", "-"]),
     );
     bundle["events"] = prefix["events"].clone();
     bundle["events"]
@@ -1762,11 +1784,17 @@ fn receipt_readers_reject_changed_content_and_scope() {
         fs::write(path, serde_json::to_vec(&batch).unwrap()).unwrap();
         for verb in ["show", "status", "check", "explain", "export"] {
             let mut command = receiver.arc(&receiver.root);
-            command.args([verb, bundle["change_id"].as_str().unwrap()]);
             if verb == "export" {
-                command.args(["--output", "-"]);
+                command.args([
+                    "replica",
+                    "bundle",
+                    "export",
+                    bundle["change_id"].as_str().unwrap(),
+                    "--output",
+                    "-",
+                ]);
             } else {
-                command.arg("--json");
+                command.args([verb, bundle["change_id"].as_str().unwrap(), "--json"]);
             }
             command
                 .assert()
@@ -1807,11 +1835,14 @@ fn trusted_foreign_provisional_cannot_shadow_local_approval() {
         "--provisional",
         "needs corroboration",
     ]));
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", change, "--output", input.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        change,
+        "--output",
+        input.to_str().unwrap(),
+    ]));
     received(&receiver, &input, false).assert().success();
     let after = status(&receiver, &bundle);
     assert_eq!(after["verdict"]["event_id"], before["verdict"]["event_id"]);
@@ -1824,12 +1855,7 @@ fn trusted_foreign_provisional_cannot_shadow_local_approval() {
     assert_eq!(foreign["gating_eligible"], true);
     assert_eq!(foreign["selected_authorizing_event"], false);
     assert_eq!(after["provisional_approval_outstanding"], false, "{after}");
-    assert!(!stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["query", "--provisional"])
-    )
-    .contains(change));
+    assert!(!stdout(receiver.arc(&receiver.root).args(["list", "--provisional"])).contains(change));
     assert!(
         !stdout(receiver.arc(&receiver.root).args(["check", change]))
             .contains("provisional-approval")
@@ -1851,6 +1877,7 @@ fn imported_integrated_findings_replay_after_local_dispositions() {
     let (source, input, bundle) = exported_review();
     let change = bundle["change_id"].as_str().unwrap();
     let finding = stdout(source.arc(&source.root).args([
+        "rounds",
         "finding",
         change,
         "--blocking",
@@ -1872,11 +1899,14 @@ fn imported_integrated_findings_replay_after_local_dispositions() {
             .arc(&source.root)
             .args(["integrate", change, "--no-cleanup"]),
     );
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", change, "--output", input.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        change,
+        "--output",
+        input.to_str().unwrap(),
+    ]));
     let receiver = Repo::new();
     deliver_git_objects(&source, &receiver);
     enroll(
@@ -1952,6 +1982,8 @@ fn imported_integrated_findings_replay_after_local_dispositions() {
     );
     let relay = receiver.home.join("relay.json");
     stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
         "export",
         change,
         "--output",
@@ -1959,11 +1991,12 @@ fn imported_integrated_findings_replay_after_local_dispositions() {
     ]));
     let downstream = Repo::new();
     deliver_git_objects(&source, &downstream);
-    stdout(
-        downstream
-            .arc(&downstream.root)
-            .args(["import", relay.to_str().unwrap()]),
-    );
+    stdout(downstream.arc(&downstream.root).args([
+        "replica",
+        "bundle",
+        "import",
+        relay.to_str().unwrap(),
+    ]));
     stdout(
         downstream
             .arc(&downstream.root)
@@ -1976,6 +2009,7 @@ fn imported_findings_replay_after_receiver_integration_and_trust_revocation() {
     let (source, input, bundle) = exported_review();
     let change = bundle["change_id"].as_str().unwrap();
     let finding = stdout(source.arc(&source.root).args([
+        "rounds",
         "finding",
         change,
         "--blocking",
@@ -1992,11 +2026,14 @@ fn imported_findings_replay_after_receiver_integration_and_trust_revocation() {
             .env("ARC_ACTOR", "operator")
             .args(["resolve", change, &finding, "--status", "resolved"]),
     );
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", change, "--output", input.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        change,
+        "--output",
+        input.to_str().unwrap(),
+    ]));
     let receiver = Repo::new();
     deliver_git_objects(&source, &receiver);
     bind_branch(&receiver, &source, &bundle);
@@ -2026,6 +2063,7 @@ fn imported_findings_replay_after_receiver_integration_and_trust_revocation() {
             .args(["resolve", change, &finding, "--status", "resolved"]),
     );
     stdout(receiver.arc(&receiver.root).args([
+        "rounds",
         "reply",
         change,
         &finding,
@@ -2056,7 +2094,7 @@ fn imported_findings_replay_after_receiver_integration_and_trust_revocation() {
     stdout(
         receiver
             .arc(&receiver.root)
-            .args(["export", change, "--output", "-"]),
+            .args(["replica", "bundle", "export", change, "--output", "-"]),
     );
 }
 
@@ -2279,6 +2317,8 @@ Touching excluded paths blocks with exit 24 until reverted or authorized.
     // Export v1 and import into receiver where source has facts + review-authority (NO waiver).
     let bundle1_path = source.home.join("bundle1.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &change_id,
         "--output",
@@ -2339,6 +2379,8 @@ Touching excluded paths blocks with exit 24 until reverted or authorized.
     // Import v2 into receiver WITHOUT Role::Waiver: v1's enforced exclusions must remain in force (exit 24).
     let bundle2_path = source.home.join("bundle2.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &change_id,
         "--output",
@@ -2390,6 +2432,8 @@ Touching excluded paths blocks with exit 24 until reverted or authorized.
     ]));
     let bundle3_path = source.home.join("bundle3.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &change_id,
         "--output",
@@ -2600,6 +2644,8 @@ fn final_round_max_lines_bounds_repair_and_requires_waiver_to_raise() {
 
     let open_bundle_path = source.home.join("open-raise.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &open_raise_id,
         "--output",
@@ -2610,6 +2656,8 @@ fn final_round_max_lines_bounds_repair_and_requires_waiver_to_raise() {
 
     let brief_bundle_path = source.home.join("brief-raise.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &brief_raise_id,
         "--output",
@@ -2710,7 +2758,8 @@ fn imported_guard_decisions_are_history_even_with_review_and_waiver_authority() 
         .as_str()
         .unwrap();
     stdout(source.arc(&work).args([
-        "guard-decision",
+        "rounds",
+        "guard",
         &id,
         "scope-growth",
         "narrow-repair",
@@ -2720,11 +2769,14 @@ fn imported_guard_decisions_are_history_even_with_review_and_waiver_authority() 
         &rationale,
     ]));
     let path = source.home.join("decisions.json");
-    stdout(
-        source
-            .arc(&work)
-            .args(["export", &id, "--output", path.to_str().unwrap()]),
-    );
+    stdout(source.arc(&work).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        path.to_str().unwrap(),
+    ]));
     let mut bundle: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let receiver = Repo::new();
     deliver_git_objects(&source, &receiver);
@@ -2789,7 +2841,7 @@ fn revision_and_approval_follow_only_independently_admitted_events() {
         ));
         receiver
             .arc(&receiver.root)
-            .args(["import", path.to_str().unwrap()])
+            .args(["replica", "bundle", "import", path.to_str().unwrap()])
             .assert()
             .success();
     };
@@ -3051,6 +3103,7 @@ fn authorization_refusal_on_related_change_names_delivered_change() {
         "approved",
     ]));
     stdout(source.arc(&rel_wt).args([
+        "history",
         "rewrite",
         "trailers",
         "--from",
@@ -3077,6 +3130,8 @@ fn authorization_refusal_on_related_change_names_delivered_change() {
 
     let bundle_path = source.home.join("delivered.json");
     stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
         "export",
         &delivered,
         "--output",

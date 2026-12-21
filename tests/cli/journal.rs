@@ -96,11 +96,14 @@ fn inventory_preserves_unreadable_ledger_and_open_parity() {
         .write_stdin("# Slice\n")
         .assert()
         .success();
-    let inventory =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "inventory", file, "--json"]),
-        );
+    let inventory = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        file,
+        "--json",
+    ]));
     assert_eq!(
         inventory["items"][0]["promotions"]
             .as_array()
@@ -122,10 +125,14 @@ fn inventory_preserves_unreadable_ledger_and_open_parity() {
     let dir = event_dir(&repo, change["change_id"].as_str().unwrap());
     let event = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
     fs::write(event, "invalid event").unwrap();
-    let broken = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "inventory", file, "--json"]),
-    );
+    let broken = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        file,
+        "--json",
+    ]));
     assert_eq!(broken["ledger"]["state"], "unreadable");
     assert!(broken["items"][0]["promotions"].is_null());
 }
@@ -183,11 +190,14 @@ fn inventory_retains_answered_and_retracted_questions_without_active_counts() {
         .write_stdin("Choose a\n")
         .assert()
         .success();
-    let inventory =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "inventory", file, "--json"]),
-        );
+    let inventory = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        file,
+        "--json",
+    ]));
     assert_eq!(
         inventory["items"][0]["question_history"][0]["state"],
         "answered"
@@ -206,11 +216,14 @@ fn inventory_retains_answered_and_retracted_questions_without_active_counts() {
         .write_stdin("Reconsider choice\n")
         .assert()
         .success();
-    let inventory =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "inventory", file, "--json"]),
-        );
+    let inventory = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        file,
+        "--json",
+    ]));
     assert_eq!(
         inventory["items"][0]["question_history"][0]["state"],
         "retracted"
@@ -266,7 +279,7 @@ fn cold_legacy_requires_classification_and_inventory_refuses_duplicates() {
         .success();
     fs::write(hot.join(file), "# Conflicting copy\n").unwrap();
     repo.arc(&repo.root)
-        .args(["journal", "inventory", file, "--json"])
+        .args(["journal", "list", "--inventory", "--file", file, "--json"])
         .assert()
         .failure();
 }
@@ -435,7 +448,7 @@ fn journal_catchup_renders_events_as_human_lines() {
         .args(["journal", "log", "topic-a", "human message"])
         .assert()
         .success();
-    let output = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let output = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     assert!(
         output.contains("- 20") && output.contains(" test session-a topic-a: human message"),
         "{output}"
@@ -810,11 +823,11 @@ fn journal_reads_answer_from_inside_the_journal_directory() {
         vec!["journal", "dir", "--explain"],
         vec!["journal", "discussion", &discussion],
         vec!["journal", "show", &todo],
-        vec!["journal", "latest", "inside", "--json"],
+        vec!["journal", "show", "--latest", "inside", "--json"],
         vec!["journal", "list", "--json"],
         vec!["journal", "open", "--json"],
         vec!["journal", "questions", "--json"],
-        vec!["journal", "memories", "--json"],
+        vec!["journal", "list", "--kind", "memory", "--active", "--json"],
         vec!["journal", "events"],
     ];
     for args in commands {
@@ -826,9 +839,13 @@ fn journal_reads_answer_from_inside_the_journal_directory() {
     let mut from_checkout =
         json_stdout(
             repo.arc(&repo.root)
-                .args(["journal", "inventory", "--json"]),
+                .args(["journal", "list", "--inventory", "--json"]),
         );
-    let mut from_journal = json_stdout(repo.arc(&dir).args(["journal", "inventory", "--json"]));
+    let mut from_journal =
+        json_stdout(
+            repo.arc(&dir)
+                .args(["journal", "list", "--inventory", "--json"]),
+        );
     strip_clock_fields(&mut from_checkout);
     strip_clock_fields(&mut from_journal);
     assert_eq!(from_checkout, from_journal);
@@ -1218,13 +1235,16 @@ fn journal_catchup_lists_newest_first_and_json_parses() {
         .success();
 
     // Text form is newest-first.
-    let text = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     let beta = text.find("beta").unwrap();
     let alpha = text.find("alpha").unwrap();
     assert!(beta < alpha, "beta (newer) must list before alpha:\n{text}");
 
     // JSON form parses and preserves order + parsed fields.
-    let json = stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let json = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
     let v: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
     let files = v["files"].as_array().unwrap();
     assert_eq!(files.len(), 2);
@@ -1236,10 +1256,11 @@ fn journal_catchup_lists_newest_first_and_json_parses() {
     assert_eq!(v["journal_tail"].as_array().unwrap().len(), 1);
 
     // --limit caps the artifact list.
-    let limited = stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "catchup", "--limit", "1", "--json"]),
-    );
+    let limited =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["catchup", "--journal", "--limit", "1", "--json"]),
+        );
     let lv: serde_json::Value = serde_json::from_str(limited.trim()).unwrap();
     assert_eq!(lv["files"].as_array().unwrap().len(), 1);
     assert_eq!(lv["files"][0]["topic"], "beta");
@@ -1275,30 +1296,37 @@ fn journal_memory_note_lists_and_catchup_leads() {
         "Newer fact",
     ]));
 
-    let text = stdout(repo.arc(&repo.root).args(["journal", "memories"]));
+    let text = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--kind", "memory", "--active"]),
+    );
     assert!(text.find("# Newer fact").unwrap() < text.find("# Older fact").unwrap());
     let value: serde_json::Value = serde_json::from_str(&stdout(
-        repo.arc(&repo.root).args(["journal", "memories", "--json"]),
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--kind", "memory", "--active", "--json"]),
     ))
     .unwrap();
-    assert_eq!(value["memories"].as_array().unwrap().len(), 2);
-    assert_eq!(value["memories"][0]["topic"], "newer-fact");
-    assert_eq!(value["memories"][0]["heading"], "# Newer fact");
-    assert!(value["memories"][0].get("kind").is_none());
-    assert!(value["memories"][0].get("lane").is_none());
+    assert_eq!(value["artifacts"].as_array().unwrap().len(), 2);
+    assert_eq!(value["artifacts"][0]["topic"], "newer-fact");
+    assert_eq!(value["artifacts"][0]["heading"], "# Newer fact");
+    assert_eq!(value["artifacts"][0]["kind"], "memory");
+    assert!(value["artifacts"][0].get("lane").is_none());
 
     let catchup = stdout(
         repo.arc(&repo.root)
-            .args(["journal", "catchup", "--limit", "1"]),
+            .args(["catchup", "--journal", "--limit", "1"]),
     );
     assert!(catchup.contains("# Newer fact"));
     assert!(catchup.contains("# Older fact"));
     assert!(catchup.find("lanes:").unwrap() < catchup.find("memory:").unwrap());
     assert!(catchup.find("memory:").unwrap() < catchup.find("artifacts (newest first):").unwrap());
-    let catchup: serde_json::Value = serde_json::from_str(&stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "catchup", "--limit", "1", "--json"]),
-    ))
+    let catchup: serde_json::Value = serde_json::from_str(&stdout(repo.arc(&repo.root).args([
+        "catchup",
+        "--journal",
+        "--limit",
+        "1",
+        "--json",
+    ])))
     .unwrap();
     assert_eq!(catchup["memories"].as_array().unwrap().len(), 2);
 }
@@ -1346,10 +1374,13 @@ fn journal_memory_retire_via_consume() {
         .args(["journal", "consume", &retired, "--outcome", "superseded"])
         .assert()
         .success();
-    let memories = stdout(repo.arc(&repo.root).args(["journal", "memories"]));
+    let memories = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--kind", "memory", "--active"]),
+    );
     assert!(!memories.contains("Retired fact"), "{memories}");
     assert!(memories.contains("Live fact"), "{memories}");
-    let catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let catchup = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     let memory_block = catchup
         .split_once("memory:\n")
         .unwrap()
@@ -1414,6 +1445,8 @@ fn incident_is_not_actionable() {
         repo.arc(&repo.root)
             .args([
                 "journal",
+                "note",
+                "--kind",
                 "incident",
                 "quota-exhaustion",
                 "--body-file",
@@ -1806,7 +1839,7 @@ fn journal_archive_moves_records_and_catchup_reads_cold_with_hot_journal() {
     assert!(hot.join("events.jsonl").is_file());
     assert!(!cold.join("events.jsonl").exists());
 
-    let hot_catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let hot_catchup = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     let row = format!("  {name}  ");
     assert!(
         !hot_catchup.lines().any(|line| line.starts_with(&row)),
@@ -1814,7 +1847,7 @@ fn journal_archive_moves_records_and_catchup_reads_cold_with_hot_journal() {
     );
     let cold_catchup = stdout(
         repo.arc(&repo.root)
-            .args(["journal", "catchup", "--archived"]),
+            .args(["catchup", "--journal", "--archived"]),
     );
     assert!(
         cold_catchup.lines().any(|line| line.starts_with(&row)),
@@ -1875,7 +1908,7 @@ fn journal_inventory_shares_storage_and_terminal_facts() {
         .to_string();
     let hot = json_stdout(
         repo.arc(&repo.root)
-            .args(["journal", "inventory", "--json"]),
+            .args(["journal", "list", "--inventory", "--json"]),
     );
     assert_eq!(hot["schema"], "arc-journal-inventory/6");
     assert_eq!(hot["items"][0]["storage"], "hot");
@@ -1883,25 +1916,32 @@ fn journal_inventory_shares_storage_and_terminal_facts() {
         .args(["journal", "consume", &file])
         .assert()
         .success();
-    let active = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "inventory", "--json"]),
-    );
+    let active =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "list", "--inventory", "--json"]),
+        );
     assert!(active["items"].as_array().unwrap().is_empty());
-    let exact = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "inventory", &file, "--json"]),
-    );
+    let exact = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        &file,
+        "--json",
+    ]));
     assert_eq!(exact["items"][0]["availability"], "terminal");
     repo.arc(&repo.root)
         .args(["journal", "archive", &file])
         .assert()
         .success();
-    let cold =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "inventory", "--archived", "--json"]),
-        );
+    let cold = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--archived",
+        "--json",
+    ]));
     assert_eq!(cold["items"][0]["storage"], "archived");
     assert_eq!(cold["items"][0]["resolution"], "done");
 }
@@ -1958,7 +1998,7 @@ fn unresolved_discussion_can_be_shelved_and_explicitly_amended_in_cold_storage()
     let archived =
         json_stdout(
             repo.arc(&repo.root)
-                .args(["journal", "catchup", "--archived", "--json"]),
+                .args(["catchup", "--journal", "--archived", "--json"]),
         );
     let row = archived["files"]
         .as_array()
@@ -2548,12 +2588,14 @@ fn journal_catchup_shows_lanes_block() {
         .args(["journal", "lane", "open", "work-a"])
         .assert()
         .success();
-    let text = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let text = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     assert!(text.starts_with("lanes:\n"), "{text}");
     assert!(text.find("lanes:").unwrap() < text.find("artifacts (newest first):").unwrap());
-    let value: serde_json::Value = serde_json::from_str(&stdout(
-        repo.arc(&repo.root).args(["journal", "catchup", "--json"]),
-    ))
+    let value: serde_json::Value = serde_json::from_str(&stdout(repo.arc(&repo.root).args([
+        "catchup",
+        "--journal",
+        "--json",
+    ])))
     .unwrap();
     assert_eq!(value["lanes"][0]["topic"], "work-a");
 }
@@ -5115,7 +5157,10 @@ fn journal_evidence_counts_in_filed_and_keeps_the_item_open() {
             .success();
     }
 
-    let report = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let report = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     assert_eq!(report["schema"], "arc-journal-filed/1");
     let items: Vec<&serde_json::Value> = report["sessions"]
         .as_array()
@@ -5130,7 +5175,7 @@ fn journal_evidence_counts_in_filed_and_keeps_the_item_open() {
     assert_eq!(item(&argued)["fate"], "open", "{report}");
     assert_eq!(report["counts"]["open"], 2, "{report}");
 
-    let text = stdout(repo.arc(&repo.root).args(["journal", "filed"]));
+    let text = stdout(repo.arc(&repo.root).args(["journal", "list", "--filed"]));
     let argued_line = text.lines().find(|line| line.contains(&argued)).unwrap();
     assert!(argued_line.contains("evidence 2"), "{text}");
     let quiet_line = text.lines().find(|line| line.contains(&quiet)).unwrap();
@@ -5155,7 +5200,10 @@ fn journal_evidence_refreshes_the_activity_staleness_measures() {
             .collect::<String>(),
     )
     .unwrap();
-    let stale = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let stale = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     assert_eq!(stale["stale_count"], 1, "{stale}");
 
     repo.arc(&repo.root)
@@ -5163,7 +5211,10 @@ fn journal_evidence_refreshes_the_activity_staleness_measures() {
         .write_stdin("Still wanted.\n")
         .assert()
         .success();
-    let touched = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let touched = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     assert_eq!(touched["stale_count"], 0, "{touched}");
 }
 
@@ -5356,7 +5407,10 @@ fn journal_filed_ignores_unknown_schema_evidence() {
         "{event}"
     )
     .unwrap();
-    let report = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let report = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     assert_eq!(report["sessions"][0]["items"][0]["evidence"], 0, "{report}");
 }
 
@@ -7304,7 +7358,7 @@ fn a_question_carries_its_branches_and_the_answer_picks_one() {
         .assert()
         .failure();
 
-    let catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let catchup = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     assert!(
         catchup.contains(&format!("asked {question} [closing]")),
         "{catchup}"
@@ -7849,19 +7903,21 @@ fn journal_latest_resolves_newest_by_topic_and_honors_a_kind_filter() {
     )
     .unwrap();
 
-    let newest = stdout(repo.arc(&repo.root).args(["journal", "latest", "deploy"]));
+    let newest = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", "--latest", "deploy"]),
+    );
     assert_eq!(newest, "# Deploy conclusion\n");
 
     let handoff = stdout(
         repo.arc(&repo.root)
-            .args(["journal", "latest", "deploy", "--kind", "handoff"]),
+            .args(["journal", "show", "--latest", "deploy", "--kind", "handoff"]),
     );
     assert_eq!(handoff, "# Second handoff\n");
 
-    let value: serde_json::Value = serde_json::from_str(&stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "latest", "deploy", "--kind", "handoff", "--json"]),
-    ))
+    let value: serde_json::Value = serde_json::from_str(&stdout(repo.arc(&repo.root).args([
+        "journal", "show", "--latest", "deploy", "--kind", "handoff", "--json",
+    ])))
     .unwrap();
     assert_eq!(value["schema"], "arc-journal-latest/1");
     assert_eq!(value["file"], "20260101T000100Z-deploy-handoff.md");
@@ -7887,14 +7943,14 @@ fn journal_latest_falls_back_to_cold_storage_and_reports_a_missing_topic() {
 
     let value: serde_json::Value = serde_json::from_str(&stdout(
         repo.arc(&repo.root)
-            .args(["journal", "latest", "retired", "--json"]),
+            .args(["journal", "show", "--latest", "retired", "--json"]),
     ))
     .unwrap();
     assert_eq!(value["storage"], "cold");
     assert_eq!(value["file"], name);
 
     repo.arc(&repo.root)
-        .args(["journal", "latest", "never-filed"])
+        .args(["journal", "show", "--latest", "never-filed"])
         .assert()
         .failure()
         .stderr(predicates::prelude::predicate::str::contains(
@@ -7949,20 +8005,18 @@ fn journal_latest_prefers_a_same_second_successor() {
         Some(later),
     );
 
-    let value = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "latest", "deploy", "--kind", "plan", "--json"]),
-    );
+    let value = json_stdout(repo.arc(&repo.root).args([
+        "journal", "show", "--latest", "deploy", "--kind", "plan", "--json",
+    ]));
     assert_eq!(value["file"], successor);
     assert_eq!(
         value["body"],
         "supersedes: 20260101T000000Z-deploy-later.md\n\n# New plan\n"
     );
 
-    let value = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "latest", "deploy", "--kind", "later", "--json"]),
-    );
+    let value = json_stdout(repo.arc(&repo.root).args([
+        "journal", "show", "--latest", "deploy", "--kind", "later", "--json",
+    ]));
     assert_eq!(value["file"], later);
     assert_eq!(
         value["body"],
@@ -7972,7 +8026,7 @@ fn journal_latest_prefers_a_same_second_successor() {
     // Without a kind the terminal successor answers for the topic as well.
     let value = json_stdout(
         repo.arc(&repo.root)
-            .args(["journal", "latest", "deploy", "--json"]),
+            .args(["journal", "show", "--latest", "deploy", "--json"]),
     );
     assert_eq!(value["file"], successor);
 }
@@ -7987,10 +8041,9 @@ fn journal_latest_same_second_without_a_relation_uses_recording_order() {
     record_artifact(&hot, first, "# First\n", "note", None);
     record_artifact(&hot, second, "# Second\n", "note", None);
 
-    let value = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "latest", "notes", "--kind", "todo", "--json"]),
-    );
+    let value = json_stdout(repo.arc(&repo.root).args([
+        "journal", "show", "--latest", "notes", "--kind", "todo", "--json",
+    ]));
     assert_eq!(value["file"], second);
     assert_eq!(value["body"], "# Second\n");
 }
@@ -8007,10 +8060,9 @@ fn journal_latest_does_not_order_by_filename_suffix() {
     record_artifact(&hot, suffixed, "# Suffixed\n", "note", None);
     record_artifact(&hot, bare, "# Bare\n", "note", None);
 
-    let value = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "latest", "notes", "--kind", "todo", "--json"]),
-    );
+    let value = json_stdout(repo.arc(&repo.root).args([
+        "journal", "show", "--latest", "notes", "--kind", "todo", "--json",
+    ]));
     assert_eq!(value["file"], bare);
     assert_eq!(value["body"], "# Bare\n");
 }
@@ -8028,7 +8080,7 @@ fn journal_latest_hot_beats_cold_when_both_hold_a_match() {
 
     let value = json_stdout(
         repo.arc(&repo.root)
-            .args(["journal", "latest", "both", "--json"]),
+            .args(["journal", "show", "--latest", "both", "--json"]),
     );
     assert_eq!(value["file"], hot_file);
     assert_eq!(value["storage"], "hot");
@@ -9254,7 +9306,7 @@ fn journal_transition_moves_a_feature_request_into_a_discussion() {
         .success()
         .stdout(predicates::str::contains("topic transition-me"));
 
-    let tail = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let tail = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     assert!(
         tail.contains(&format!("transitioned {source} -> {successor}")),
         "{tail}"
@@ -10812,7 +10864,10 @@ fn journal_open_and_catchup_show_a_corrected_title() {
 
     let open = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
     assert_eq!(open["open"][0]["heading"], "# Right title", "{open}");
-    let catchup = json_stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let catchup = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
     assert_eq!(catchup["files"][0]["heading"], "# Right title", "{catchup}");
     // The artifact keeps the heading it was filed with.
     assert!(artifact_body(&repo, &file).contains("# Wrong title"));
@@ -12281,7 +12336,7 @@ fn a_checkpoint_correction_supersedes_the_earlier_one_and_doctor_reports_two_tip
     let body = fs::read_to_string(dir.join(&file)).unwrap();
     assert!(body.contains("first\n") && body.contains("second\n"));
     // Views follow the uncorrected tip.
-    let rescued = stdout(repo.arc(&repo.root).args(["rescue", &file]));
+    let rescued = stdout(repo.arc(&repo.root).args(["catchup", &file]));
     assert!(rescued.contains("next: second"), "{rescued}");
     assert!(!rescued.contains("next: first"), "{rescued}");
     repo.arc(&repo.root)
@@ -12292,7 +12347,7 @@ fn a_checkpoint_correction_supersedes_the_earlier_one_and_doctor_reports_two_tip
     // Two claims whose tips no `--supersedes` edge converges are two answers
     // to what a successor should read.
     repo.arc(&repo.root)
-        .args(["release-claim", &file])
+        .args(["claim", "--release", &file])
         .assert()
         .success();
     repo.arc(&repo.root)
@@ -12373,8 +12428,14 @@ fn sequential_checkpoints_leave_one_tip_without_an_edge() {
             .success();
     }
 
-    let inventory =
-        json_stdout(as_actor(&repo, "model-a").args(["journal", "inventory", &file, "--json"]));
+    let inventory = json_stdout(as_actor(&repo, "model-a").args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        &file,
+        "--json",
+    ]));
     let tips = inventory["items"][0]["checkpoint_tips"].as_array().unwrap();
     assert_eq!(tips.len(), 1, "{inventory}");
     assert_eq!(tips[0]["checkpoint"]["next"], "third");
@@ -12411,7 +12472,7 @@ fn a_takeover_converges_several_ended_claims_in_one_checkpoint() {
             .success();
         ended.push(last_checkpoint_id(&repo));
         as_actor(&repo, actor)
-            .args(["release-claim", &file])
+            .args(["claim", "--release", &file])
             .assert()
             .success();
     }
@@ -12449,8 +12510,14 @@ fn a_takeover_converges_several_ended_claims_in_one_checkpoint() {
         .collect();
     assert_eq!(recorded, vec![ended[0].as_str(), ended[1].as_str()]);
 
-    let inventory =
-        json_stdout(as_actor(&repo, "model-c").args(["journal", "inventory", &file, "--json"]));
+    let inventory = json_stdout(as_actor(&repo, "model-c").args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        &file,
+        "--json",
+    ]));
     let tips: Vec<&str> = inventory["items"][0]["checkpoint_tips"]
         .as_array()
         .unwrap()
@@ -12574,7 +12641,10 @@ fn a_takeover_checkpoint_converges_a_tip_from_the_previous_claim() {
 
     let mut release = repo.arc(&repo.root);
     first_owner(&mut release);
-    release.args(["release-claim", &file]).assert().success();
+    release
+        .args(["claim", "--release", &file])
+        .assert()
+        .success();
 
     let mut claim = repo.arc(&repo.root);
     second_owner(&mut claim);
@@ -12597,11 +12667,14 @@ fn a_takeover_checkpoint_converges_a_tip_from_the_previous_claim() {
         .assert()
         .success();
 
-    let inventory =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "inventory", &file, "--json"]),
-        );
+    let inventory = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        &file,
+        "--json",
+    ]));
     let tips: Vec<&str> = inventory["items"][0]["checkpoint_tips"]
         .as_array()
         .unwrap()
@@ -12811,7 +12884,7 @@ fn journal_reattribute_repairs_only_the_selected_creation_event() {
         .success()
         .stdout(predicates::str::contains("# first-mistype"));
     repo.arc(&repo.root)
-        .args(["journal", "inventory", &file, "--json"])
+        .args(["journal", "list", "--inventory", "--file", &file, "--json"])
         .assert()
         .success();
 
@@ -13327,9 +13400,11 @@ fn consume_refuses_open_claims_and_ends_acknowledged_ones_without_an_owner_outco
         .args(["journal", "consume", &file, "--acknowledge-claim", &live])
         .assert()
         .success();
-    let catchup: serde_json::Value = serde_json::from_str(&stdout(
-        repo.arc(&repo.root).args(["journal", "catchup", "--json"]),
-    ))
+    let catchup: serde_json::Value = serde_json::from_str(&stdout(repo.arc(&repo.root).args([
+        "catchup",
+        "--journal",
+        "--json",
+    ])))
     .unwrap();
     let claim = catchup["claims"]
         .as_array()
@@ -13367,7 +13442,10 @@ fn transition_refuses_an_open_claim_and_accepts_the_acknowledgment() {
         ])
         .assert()
         .success();
-    let ended = stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let ended = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
     let ended: serde_json::Value = serde_json::from_str(&ended).unwrap();
     let claim = ended["claims"]
         .as_array()
@@ -13422,9 +13500,11 @@ fn begin_from_journal_promotes_the_invokers_claim_and_ends_every_other() {
     assert!(!events
         .iter()
         .any(|event| event["event"] == "claim-released" && event["claim_id"] == theirs.as_str()));
-    let catchup: serde_json::Value = serde_json::from_str(&stdout(
-        repo.arc(&repo.root).args(["journal", "catchup", "--json"]),
-    ))
+    let catchup: serde_json::Value = serde_json::from_str(&stdout(repo.arc(&repo.root).args([
+        "catchup",
+        "--journal",
+        "--json",
+    ])))
     .unwrap();
     let displaced = catchup["claims"]
         .as_array()
@@ -13453,7 +13533,7 @@ fn the_artifact_claim_capability_is_marked_once_and_separates_unknown_from_never
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["release-claim", &claimed])
+        .args(["claim", "--release", &claimed])
         .assert()
         .success();
     // Filed after the marker and never claimed: nobody started it.
@@ -13463,7 +13543,7 @@ fn the_artifact_claim_capability_is_marked_once_and_separates_unknown_from_never
         .assert()
         .success();
     repo.arc(&repo.root)
-        .args(["release-claim", &after, "--outcome", "abandoned"])
+        .args(["claim", "--release", &after, "--outcome", "abandoned"])
         .assert()
         .success();
     let (_, untouched) = journal_artifact(&repo, "filed-untouched", "todo", "# Untouched\n");
@@ -13518,7 +13598,7 @@ fn a_lane_and_an_artifact_claim_render_on_the_same_row() {
         text.contains("[claimed by tester via test: active]"),
         "{text}"
     );
-    let catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let catchup = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     assert!(catchup.contains("lanes:"), "{catchup}");
     assert!(catchup.contains("artifact claims:"), "{catchup}");
 }
@@ -13537,7 +13617,7 @@ fn a_consumed_artifact_reports_terminal_availability() {
         .assert()
         .success();
     let rescued: serde_json::Value = serde_json::from_str(&stdout(
-        repo.arc(&repo.root).args(["rescue", &file, "--json"]),
+        repo.arc(&repo.root).args(["catchup", &file, "--json"]),
     ))
     .unwrap();
     assert_eq!(rescued["availability"], "terminal");
@@ -13586,7 +13666,7 @@ fn journal_note_uniquifies_a_name_already_taken_in_cold_storage() {
     assert_eq!(filed["file"], name);
     assert_eq!(filed["topic"], "collide");
 
-    let catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let catchup = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     assert!(catchup.contains(&name), "{catchup}");
 
     repo.arc(&repo.root)
@@ -14049,10 +14129,11 @@ fn repository_id(repo: &Repo, cwd: &Path) -> String {
 }
 
 fn inventory_item(repo: &Repo, file: &str) -> serde_json::Value {
-    let inventory = json_stdout(
-        repo.arc(&repo.root)
-            .args(["journal", "inventory", "--json"]),
-    );
+    let inventory =
+        json_stdout(
+            repo.arc(&repo.root)
+                .args(["journal", "list", "--inventory", "--json"]),
+        );
     inventory["items"]
         .as_array()
         .unwrap()
@@ -14806,7 +14887,11 @@ fn foreign_artifact_subject_refusal(command: &str) {
     let sibling = sibling_project(&owner, "subject-caller");
     let before = fs::read(owner_journal.join("events.jsonl")).unwrap();
     for file in [&hot, &cold] {
-        let mut args = vec![command, file.as_str()];
+        let mut args = match command {
+            "release-claim" => vec!["claim", "--release", file.as_str()],
+            "rescue" => vec!["catchup", file.as_str()],
+            _ => vec![command, file.as_str()],
+        };
         if command == "stage" {
             args.push("implementing");
         }
@@ -15039,7 +15124,7 @@ fn global_memory_outside_repository_and_sandbox_containment() {
     );
     assert!(!stdout(
         repo.arc(&repo.home)
-            .args(["journal", "memories", "--global"])
+            .args(["journal", "list", "--global", "--kind", "memory", "--active"])
     )
     .contains("Operator rule"));
     assert!(!dir.join("bindings.jsonl").exists());
@@ -15138,7 +15223,11 @@ fn promote_memory_to_global_links_and_consumes_project_copy() {
     )
     .unwrap()
     .contains(file));
-    assert!(!stdout(repo.arc(&repo.root).args(["journal", "memories"])).contains("Shared rule"));
+    assert!(!stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--kind", "memory", "--active"])
+    )
+    .contains("Shared rule"));
     repo.arc(&repo.root)
         .args(["journal", "promote", file, "--global"])
         .assert()
@@ -15260,7 +15349,7 @@ fn filed_requires_ledger_discovery_for_legacy_pickups_and_rollups() {
         .assert()
         .success();
     let dir = journal_dir(&repo);
-    let args = ["journal", "filed", "--json"];
+    let args = ["journal", "list", "--filed", "--json"];
     let healthy = json_stdout(repo.arc(&tree).args(args));
     let item = &healthy["sessions"][0]["items"][0];
     assert_eq!(item["file"], file);
@@ -15283,7 +15372,7 @@ fn filed_requires_ledger_discovery_for_legacy_pickups_and_rollups() {
     let config = repo.root.join(".git/config");
     let original = fs::read_to_string(&config).unwrap();
     fs::write(&config, format!("{original}\n[broken\n")).unwrap();
-    for flags in [&args[..], &args[..2]] {
+    for flags in [&args[..], &args[..3]] {
         repo.arc(&tree)
             .env("ARC_JOURNAL_DIR", &dir)
             .args(flags)
@@ -15356,7 +15445,7 @@ fn filed_distinguishes_missing_git_metadata_from_a_plain_or_global_journal() {
     fs::remove_file(repo.root.join(".git/HEAD")).unwrap();
     repo.arc(&repo.root)
         .env("ARC_JOURNAL_DIR", &dir)
-        .args(["journal", "filed", "--json"])
+        .args(["journal", "list", "--filed", "--json"])
         .assert()
         .failure()
         .stdout("")
@@ -15417,7 +15506,10 @@ fn filed_groups_origins_and_tracks_fates_and_recorded_inactivity() {
             .collect::<String>(),
     )
     .unwrap();
-    let report = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let report = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     assert_eq!(report["schema"], "arc-journal-filed/1");
     assert_eq!(report["stale_count"], 1);
     assert_eq!(
@@ -15447,7 +15539,8 @@ fn filed_groups_origins_and_tracks_fates_and_recorded_inactivity() {
     }
     let filtered = json_stdout(repo.arc(&repo.root).args([
         "journal",
-        "filed",
+        "list",
+        "--filed",
         "--session",
         "session-b",
         "--json",
@@ -15467,7 +15560,10 @@ fn filed_groups_origins_and_tracks_fates_and_recorded_inactivity() {
         .args(["claim", &open])
         .assert()
         .success();
-    let touched = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let touched = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     assert_eq!(touched["stale_count"], 0);
 }
 
@@ -15675,7 +15771,8 @@ fn filed_retains_distillation_sources_archived_fates_and_thresholds() {
     .unwrap();
     let report = json_stdout(repo.arc(&repo.root).args([
         "journal",
-        "filed",
+        "list",
+        "--filed",
         "--session",
         "source-session",
         "--stale",
@@ -15690,7 +15787,8 @@ fn filed_retains_distillation_sources_archived_fates_and_thresholds() {
     assert_eq!(item["sources"][0]["item_key"], "request-a");
     let absent = json_stdout(repo.arc(&repo.root).args([
         "journal",
-        "filed",
+        "list",
+        "--filed",
         "--session",
         "absent",
         "--json",
@@ -15704,7 +15802,10 @@ fn filed_retains_distillation_sources_archived_fates_and_thresholds() {
         .args(["journal", "archive", file])
         .assert()
         .success();
-    let archived = json_stdout(repo.arc(&dir).args(["journal", "filed", "--json"]));
+    let archived = json_stdout(
+        repo.arc(&dir)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     assert_eq!(archived["sessions"][0]["items"][0]["fate"], "done");
     assert_eq!(archived["stale_count"], 0);
 }
@@ -15717,11 +15818,14 @@ fn filed_reads_preserve_the_event_log_and_ignore_append_policy() {
     let before = fs::read(dir.join("events.jsonl")).unwrap();
     fs::create_dir_all(repo.root.join(".arc")).unwrap();
     fs::write(repo.root.join(".arc/policy.toml"), "not valid toml [").unwrap();
-    let value = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let value = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     assert_eq!(value["counts"]["open"], 1);
     assert_eq!(fs::read(dir.join("events.jsonl")).unwrap(), before);
     repo.arc(&repo.root)
-        .args(["journal", "filed", "--help"])
+        .args(["journal", "list", "--filed", "--help"])
         .assert()
         .success()
         .stdout(predicates::str::contains("arc-journal-filed/1"));
@@ -15878,7 +15982,7 @@ fn global_memory_promotion_claim_hint_names_accepted_recovery() {
         .stderr(predicates::str::contains("--acknowledge-claim").not());
     stdout(
         repo.arc(&repo.root)
-            .args(["release-claim", &file, "--outcome", "paused"]),
+            .args(["claim", "--release", &file, "--outcome", "paused"]),
     );
     stdout(
         repo.arc(&repo.root)
@@ -16253,7 +16357,8 @@ fn filed_counts_transition_successors_and_names_their_writers() {
     .unwrap();
     let report = json_stdout(repo.arc(&repo.root).args([
         "journal",
-        "filed",
+        "list",
+        "--filed",
         "--session",
         "session-b",
         "--json",
@@ -16296,7 +16401,10 @@ fn filed_counts_transition_successors_and_names_their_writers() {
         "{catchup}"
     );
     assert_eq!(writer["unfiled"], false, "{catchup}");
-    let report = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let report = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     assert_eq!(
         report["sessions"]
             .as_array()
@@ -16307,7 +16415,7 @@ fn filed_counts_transition_successors_and_names_their_writers() {
         3,
         "{report}"
     );
-    let text = stdout(repo.arc(&repo.root).args(["journal", "filed"]));
+    let text = stdout(repo.arc(&repo.root).args(["journal", "list", "--filed"]));
     assert!(text.contains(&format!("supersedes: {plan}")), "{text}");
     let receiver = Repo::new();
     pair_filed_repositories(&repo, &receiver);
@@ -16328,7 +16436,7 @@ fn filed_counts_transition_successors_and_names_their_writers() {
     let imported = json_stdout(
         receiver
             .arc(&receiver.root)
-            .args(["journal", "filed", "--json"]),
+            .args(["journal", "list", "--filed", "--json"]),
     );
     let writer = imported["sessions"]
         .as_array()
@@ -16376,7 +16484,10 @@ fn filed_counts_direct_imported_spooled_and_promoted_artifacts() {
         "spool",
         "--promote",
     ]));
-    let report = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let report = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     let spool = report["sessions"]
         .as_array()
         .unwrap()
@@ -16432,7 +16543,7 @@ fn filed_counts_direct_imported_spooled_and_promoted_artifacts() {
     let imported = json_stdout(
         receiver
             .arc(&receiver.root)
-            .args(["journal", "filed", "--json"]),
+            .args(["journal", "list", "--filed", "--json"]),
     );
     assert_eq!(
         imported["sessions"][0]["session"], "session-a",
@@ -16464,7 +16575,7 @@ fn filed_counts_direct_imported_spooled_and_promoted_artifacts() {
     let report = json_stdout(
         repo.arc(&repo.root)
             .env("ARC_JOURNAL_DIR", global)
-            .args(["journal", "filed", "--json"]),
+            .args(["journal", "list", "--filed", "--json"]),
     );
     assert_eq!(
         report["sessions"][0]["session"], "memory-writer",
@@ -16950,7 +17061,8 @@ fn filed_excludes_pending_transition_intent_and_keeps_writer_unfiled() {
         }
         let report = json_stdout(repo.arc(&repo.root).args([
             "journal",
-            "filed",
+            "list",
+            "--filed",
             "--session",
             "pending-writer",
             "--json",
@@ -16989,7 +17101,8 @@ fn filed_excludes_pending_transition_intent_and_keeps_writer_unfiled() {
     );
     let report = json_stdout(repo.arc(&repo.root).args([
         "journal",
-        "filed",
+        "list",
+        "--filed",
         "--session",
         "pending-writer",
         "--json",
@@ -17165,7 +17278,8 @@ fn transition_short_write_keeps_source_unfiled() {
     );
     let filed = json_stdout(repo.arc(&repo.root).args([
         "journal",
-        "filed",
+        "list",
+        "--filed",
         "--session",
         "short-writer",
         "--json",
@@ -17258,11 +17372,14 @@ fn transition_retry_verifies_prepared_custom_body_and_preserves_prefix_evidence(
         .assert()
         .success()
         .stdout(predicates::str::contains("pending transitions"));
-    let inventory =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "inventory", successor, "--json"]),
-        );
+    let inventory = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "list",
+        "--inventory",
+        "--file",
+        successor,
+        "--json",
+    ]));
     assert_eq!(inventory["items"][0]["availability"], "pending-transition");
     let workspace =
         json_stdout(
@@ -17287,7 +17404,10 @@ fn transition_retry_verifies_prepared_custom_body_and_preserves_prefix_evidence(
         .assert()
         .success()
         .stdout(predicates::str::contains("1 pending transitions"));
-    let catchup = json_stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let catchup = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
     assert_eq!(catchup["schema"], "arc-journal-catchup/9");
     assert!(catchup["files"]
         .as_array()
@@ -17305,7 +17425,8 @@ fn transition_retry_verifies_prepared_custom_body_and_preserves_prefix_evidence(
     );
     let filed = json_stdout(repo.arc(&repo.root).args([
         "journal",
-        "filed",
+        "list",
+        "--filed",
         "--session",
         "prepared-writer",
         "--json",
@@ -17342,7 +17463,8 @@ fn transition_retry_verifies_prepared_custom_body_and_preserves_prefix_evidence(
     );
     let filed = json_stdout(repo.arc(&repo.root).args([
         "journal",
-        "filed",
+        "list",
+        "--filed",
         "--session",
         "prepared-writer",
         "--json",
@@ -18378,7 +18500,7 @@ fn ownership_round_trip_preserves_identity_whitespace() {
     for args in [
         vec!["claim", &file],
         vec!["claim", &file],
-        vec!["release-claim", &file],
+        vec!["claim", "--release", &file],
         vec!["journal", "lane", "open", "spaces"],
         vec!["journal", "lane", "renew", "spaces"],
         vec!["journal", "lane", "close", "spaces", "--outcome", "done"],
@@ -18786,9 +18908,15 @@ fn every_view_prints_a_corrected_title() {
         .assert()
         .success();
     let wanted = serde_json::json!("# Corrected title");
-    let memories = json_stdout(repo.arc(&repo.root).args(["journal", "memories", "--json"]));
-    assert_eq!(memories["memories"][0]["heading"], wanted, "{memories:#}");
-    let catchup = json_stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let memories = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--kind", "memory", "--active", "--json"]),
+    );
+    assert_eq!(memories["artifacts"][0]["heading"], wanted, "{memories:#}");
+    let catchup = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
     assert_eq!(catchup["memories"][0]["heading"], wanted, "{catchup:#}");
     let list = json_stdout(repo.arc(&repo.root).args(["journal", "list", "--json"]));
     let listed = list["artifacts"]
@@ -18801,13 +18929,18 @@ fn every_view_prints_a_corrected_title() {
         .cloned()
         .unwrap_or_else(|| panic!("{list:#}"));
     assert_eq!(listed["heading"], wanted, "{list:#}");
-    let latest =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "latest", "kept-fact", "--json"]),
-        );
+    let latest = json_stdout(repo.arc(&repo.root).args([
+        "journal",
+        "show",
+        "--latest",
+        "kept-fact",
+        "--json",
+    ]));
     assert_eq!(latest["heading"], wanted, "{latest:#}");
-    let text = stdout(repo.arc(&repo.root).args(["journal", "memories"]));
+    let text = stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--kind", "memory", "--active"]),
+    );
     assert!(text.contains("Corrected title"), "{text}");
 }
 
@@ -18994,7 +19127,7 @@ fn discovery_rows_print_the_held_filename() {
 
     let open = stdout(repo.arc(&repo.root).args(["journal", "open"]));
     let list = stdout(repo.arc(&repo.root).args(["journal", "list"]));
-    let catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup"]));
+    let catchup = stdout(repo.arc(&repo.root).args(["catchup", "--journal"]));
     for (view, rows) in [("open", &open), ("list", &list), ("catchup", &catchup)] {
         for file in [bare, suffixed] {
             assert!(
@@ -20917,8 +21050,14 @@ fn journal_projection_cache_is_byte_identical_invalidates_immediately_and_falls_
     );
 
     let _ = fs::remove_file(&cache_file);
-    let cold_catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
-    let warm_catchup = stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let cold_catchup = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
+    let warm_catchup = stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
     let mut cold_catchup_json: serde_json::Value = serde_json::from_str(&cold_catchup).unwrap();
     let mut warm_catchup_json: serde_json::Value = serde_json::from_str(&warm_catchup).unwrap();
     strip_ages(&mut cold_catchup_json);
@@ -20980,7 +21119,10 @@ fn journal_projection_cache_is_byte_identical_invalidates_immediately_and_falls_
         .write_stdin("Observed.\n")
         .assert()
         .success();
-    let after_ev = json_stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let after_ev = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
     let tail = after_ev["journal_tail"].as_array().unwrap();
     assert!(
         tail.iter()
@@ -24529,7 +24671,7 @@ fn park_and_unpark_preserve_file_kind_ids_claims_and_history_across_all_views() 
     // 2. `journal filed --json`: all four show `fate: "parked"` and are never stale.
     let filed_parked = json_stdout(
         repo.arc(&repo.root)
-            .args(["journal", "filed", "--stale", "0", "--json"]),
+            .args(["journal", "list", "--filed", "--stale", "0", "--json"]),
     );
     assert_eq!(filed_parked["stale_count"], 0, "{filed_parked}");
     assert_eq!(filed_parked["counts"]["parked"], 4, "{filed_parked}");
@@ -24551,7 +24693,10 @@ fn park_and_unpark_preserve_file_kind_ids_claims_and_history_across_all_views() 
     // 3. `journal list` and `journal catchup`: surface parked state cleanly.
     let list_text = stdout(repo.arc(&repo.root).args(["journal", "list"]));
     assert!(list_text.contains("[parked: wait for Q4]"), "{list_text}");
-    let catchup = json_stdout(repo.arc(&repo.root).args(["journal", "catchup", "--json"]));
+    let catchup = json_stdout(
+        repo.arc(&repo.root)
+            .args(["catchup", "--journal", "--json"]),
+    );
     assert!(catchup["journal_tail"]
         .as_array()
         .unwrap()
@@ -26161,29 +26306,11 @@ fn journal_show_latest_matches_latest_and_requires_latest_for_kind() {
         .success();
 
     // Hot beats cold, and `--kind` narrows resolution.
-    assert_eq!(
-        stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "show", "--latest", "tail-topic"])
-        ),
-        stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "latest", "tail-topic"])
-        )
-    );
-    assert_eq!(
-        json_stdout(repo.arc(&repo.root).args([
-            "journal",
-            "show",
-            "--latest",
-            "tail-topic",
-            "--json"
-        ])),
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "latest", "tail-topic", "--json"])
-        )
-    );
+    assert!(!stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "show", "--latest", "tail-topic"])
+    )
+    .is_empty());
     let plan_json = json_stdout(repo.arc(&repo.root).args([
         "journal",
         "show",
@@ -26202,13 +26329,6 @@ fn journal_show_latest_matches_latest_and_requires_latest_for_kind() {
         "--kind",
         "note",
     ]));
-    assert_eq!(
-        note_text,
-        stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "latest", "tail-topic", "--kind", "note",])
-        )
-    );
     assert!(
         note_text.contains("second") && !note_text.contains("first"),
         "{note_text}"
@@ -26222,13 +26342,6 @@ fn journal_show_latest_matches_latest_and_requires_latest_for_kind() {
         "cold-topic",
         "--json",
     ]));
-    assert_eq!(
-        cold_json,
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "latest", "cold-topic", "--json"])
-        )
-    );
     assert_eq!(cold_json["storage"], "cold");
     assert_eq!(cold_json["file"], cold_only);
 
@@ -26296,8 +26409,7 @@ fn journal_list_filters_match_memories_filed_and_inventory() {
     .to_string_lossy()
     .into_owned();
 
-    // `--kind memory --active` matches `memories`; plain `--kind memory` keeps consumed items.
-    let memories_json = json_stdout(repo.arc(&repo.root).args(["journal", "memories", "--json"]));
+    // `--kind memory --active` excludes consumed memories; plain `--kind memory` keeps them.
     let mem_active_json = json_stdout(
         repo.arc(&repo.root)
             .args(["journal", "list", "--kind", "memory", "--active", "--json"]),
@@ -26308,13 +26420,6 @@ fn journal_list_filters_match_memories_filed_and_inventory() {
         .iter()
         .map(|row| row["file"].as_str().unwrap())
         .collect();
-    let memories_files: Vec<_> = memories_json["memories"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["file"].as_str().unwrap())
-        .collect();
-    assert_eq!(mem_active_files, memories_files);
     assert_eq!(mem_active_files, vec![live_mem.as_str()]);
 
     let mem_all_json = json_stdout(
@@ -26363,27 +26468,14 @@ fn journal_list_filters_match_memories_filed_and_inventory() {
             .env("ARC_SESSION", "sess-unrelated")
             .args(["journal", "list", "--filed", "--stale", "7"]),
     );
-    assert_eq!(
-        filed_all_text,
-        stdout(
-            repo.arc(&repo.root)
-                .env("ARC_SESSION", "sess-unrelated")
-                .args(["journal", "filed", "--stale", "7"])
-        )
-    );
+    assert!(filed_all_text.contains(&todo_file), "{filed_all_text}");
     let filed_all_json = json_stdout(
         repo.arc(&repo.root)
             .env("ARC_SESSION", "sess-unrelated")
             .args(["journal", "list", "--filed", "--stale", "7", "--json"]),
     );
-    assert_eq!(
-        filed_all_json,
-        json_stdout(
-            repo.arc(&repo.root)
-                .env("ARC_SESSION", "sess-unrelated")
-                .args(["journal", "filed", "--stale", "7", "--json"])
-        )
-    );
+    assert_eq!(filed_all_json["schema"], "arc-journal-filed/1");
+    assert!(filed_all_json.to_string().contains(&todo_file));
     let filed_sess_json = json_stdout(repo.arc(&repo.root).args([
         "journal",
         "list",
@@ -26392,19 +26484,9 @@ fn journal_list_filters_match_memories_filed_and_inventory() {
         "sess-writer-a",
         "--json",
     ]));
-    assert_eq!(
-        filed_sess_json,
-        json_stdout(repo.arc(&repo.root).args([
-            "journal",
-            "filed",
-            "--session",
-            "sess-writer-a",
-            "--json",
-        ]))
-    );
     assert_eq!(filed_sess_json["sessions"].as_array().unwrap().len(), 1);
 
-    // `--inventory`, `--file`, `--archived`, and `--kind` match `journal inventory`.
+    // `--inventory`, `--file`, `--archived`, and `--kind` filter inventory output.
     let inv_list_json = json_stdout(repo.arc(&repo.root).args([
         "journal",
         "list",
@@ -26413,20 +26495,7 @@ fn journal_list_filters_match_memories_filed_and_inventory() {
         "todo",
         "--json",
     ]));
-    let inv_direct_json = json_stdout(repo.arc(&repo.root).args([
-        "journal",
-        "inventory",
-        "--kind",
-        "todo",
-        "--json",
-    ]));
     assert_eq!(inv_list_json["schema"], "arc-journal-inventory/6");
-    assert_eq!(inv_list_json["schema"], inv_direct_json["schema"]);
-    assert_eq!(inv_list_json["ledger"], inv_direct_json["ledger"]);
-    assert_eq!(
-        inv_list_json["items"][0]["file"],
-        inv_direct_json["items"][0]["file"]
-    );
     assert_eq!(inv_list_json["items"][0]["file"], todo_file);
 
     let inv_file_json = json_stdout(repo.arc(&repo.root).args([
@@ -26437,25 +26506,13 @@ fn journal_list_filters_match_memories_filed_and_inventory() {
         &todo_file,
         "--json",
     ]));
-    let inv_file_direct =
-        json_stdout(
+    assert_eq!(inv_file_json["items"][0]["file"], todo_file);
+    let inv_file_text =
+        stdout(
             repo.arc(&repo.root)
-                .args(["journal", "inventory", &todo_file, "--json"]),
+                .args(["journal", "list", "--inventory", "--file", &todo_file]),
         );
-    assert_eq!(
-        inv_file_json["items"][0]["file"],
-        inv_file_direct["items"][0]["file"]
-    );
-    assert_eq!(
-        stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "list", "--inventory", "--file", &todo_file])
-        ),
-        stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "inventory", &todo_file])
-        )
-    );
+    assert!(inv_file_text.contains(&todo_file), "{inv_file_text}");
 
     let inv_arch_json = json_stdout(repo.arc(&repo.root).args([
         "journal",
@@ -26464,14 +26521,10 @@ fn journal_list_filters_match_memories_filed_and_inventory() {
         "--archived",
         "--json",
     ]));
-    let inv_arch_direct =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["journal", "inventory", "--archived", "--json"]),
-        );
-    assert_eq!(
-        inv_arch_json["items"].as_array().unwrap().len(),
-        inv_arch_direct["items"].as_array().unwrap().len()
+    assert_eq!(inv_arch_json["schema"], "arc-journal-inventory/6");
+    assert!(
+        inv_arch_json["items"].as_array().unwrap().is_empty(),
+        "{inv_arch_json}"
     );
 
     // Invalid flag combinations fail cleanly with exit 2.

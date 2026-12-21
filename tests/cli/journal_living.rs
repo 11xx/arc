@@ -241,7 +241,8 @@ fn keyed_evidence_retries_return_the_original_receipt_across_targets_and_writers
     assert_eq!(item["events"][0]["recorded_by"]["session"], "finder");
     let filed = json_stdout(repo.arc(&repo.root).args([
         "journal",
-        "filed",
+        "list",
+        "--filed",
         "--session",
         "recording",
         "--json",
@@ -773,7 +774,10 @@ fn typed_evidence_serializes_competing_retries_and_keeps_the_exact_payload() {
     assert_eq!(link["corrected"][0][1], "Amended");
     assert_eq!(link["source"]["session"], "recording");
     assert_ne!(link["writer"]["session"], "next");
-    let filed = json_stdout(repo.arc(&repo.root).args(["journal", "filed", "--json"]));
+    let filed = json_stdout(
+        repo.arc(&repo.root)
+            .args(["journal", "list", "--filed", "--json"]),
+    );
     assert!(filed.to_string().contains(id));
     let shown = json_stdout(repo.arc(&repo.root).args(["journal", "show", id, "--json"]));
     assert_eq!(shown["entry"]["link"]["relation"]["basis"], digest);

@@ -89,7 +89,8 @@ fn unrecorded(path: &str) {
                 let (other, _, _) = change_with_patchset(&repo, "other-member");
                 refusal(
                     repo.arc(&repo.root).args([
-                        "land",
+                        "integrate",
+                        "--together",
                         &id,
                         &other,
                         "--debt",
@@ -564,7 +565,14 @@ fn raise_import_keeps_facts_and_rejudges_receiver_constraints() {
     let before = shown(&repo, &wt, &id)["budget_raises"].clone();
     let bundle = repo.home.join("raise.json");
     repo.arc(&wt)
-        .args(["export", &id, "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &id,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let receiver = Repo::new();
@@ -580,7 +588,7 @@ fn raise_import_keeps_facts_and_rejudges_receiver_constraints() {
     git(&receiver.root, &["reset", "--hard", &repo.head(&repo.root)]);
     receiver
         .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let state = shown(&receiver, &receiver.root, &id);
@@ -1159,7 +1167,14 @@ fn raise_export_advertises_the_adopted_store_format() {
     snapshot(&repo, &wt);
     let file = repo.home.join("wire.json");
     repo.arc(&wt)
-        .args(["export", &id, "--output", file.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &id,
+            "--output",
+            file.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let value: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -1174,7 +1189,7 @@ fn raise_export_advertises_the_adopted_store_format() {
     deliver_git_objects(&repo, &receiver);
     receiver
         .arc(&receiver.root)
-        .args(["import", file.to_str().unwrap()])
+        .args(["replica", "bundle", "import", file.to_str().unwrap()])
         .assert()
         .success();
 }
@@ -1518,7 +1533,14 @@ fn removal_mismatches(route: &str, mode: &str) -> Vec<String> {
                 "land",
                 repo.arc(&repo.root)
                     .env("ARC_TEST_COMMAND_RUN_MS", "8000")
-                    .args(["land", &id, &other, "--debt", "combined review owed"]),
+                    .args([
+                        "integrate",
+                        "--together",
+                        &id,
+                        &other,
+                        "--debt",
+                        "combined review owed",
+                    ]),
             );
         }
         "candidate" => {
@@ -1797,6 +1819,7 @@ fn raise_follows_signature_only_and_role_addition_rewrites_but_refuses_non_role(
     // Role-addition trailer append preserves the raise, approval, and gate.
     repo.arc(&wt)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",
@@ -1819,7 +1842,7 @@ fn raise_follows_signature_only_and_role_addition_rewrites_but_refuses_non_role(
 
     // Signature-only rewrite preserves the raise as well.
     crate::rewrite::arc_signing(&repo, &key, &wt)
-        .args(["rewrite", "sign", "--key", &key.fingerprint])
+        .args(["history", "rewrite", "sign", "--key", &key.fingerprint])
         .assert()
         .success();
     let after_sign = repo.head(&wt);
@@ -1836,6 +1859,7 @@ fn raise_follows_signature_only_and_role_addition_rewrites_but_refuses_non_role(
     // evidence intact.
     repo.arc(&wt)
         .args([
+            "history",
             "rewrite",
             "trailers",
             "--from",

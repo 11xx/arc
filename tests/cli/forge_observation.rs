@@ -344,17 +344,22 @@ fn forge_observations_round_trip_unchanged_and_do_not_change_readiness() {
     assert!(after.is_boolean());
     assert_eq!(after, before);
     let bundle = repo.home.join("forge.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &id, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let destination = Repo::new();
     deliver_git_objects(&repo, &destination);
-    stdout(
-        destination
-            .arc(&destination.root)
-            .args(["import", bundle.to_str().unwrap()]),
-    );
+    stdout(destination.arc(&destination.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+    ]));
     assert_eq!(
         state(&destination, &id)["forge"]["observations"],
         original["forge"]["observations"]
@@ -394,18 +399,22 @@ fn forge_complete_collection_survives_an_incomplete_read() {
 fn exchange_read(conflicting: bool) {
     let (source, id) = setup();
     let seed = source.home.join("seed.json");
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", &id, "--output", seed.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        seed.to_str().unwrap(),
+    ]));
     let replica = Repo::new();
     deliver_git_objects(&source, &replica);
-    stdout(
-        replica
-            .arc(&replica.root)
-            .args(["import", seed.to_str().unwrap()]),
-    );
+    stdout(replica.arc(&replica.root).args([
+        "replica",
+        "bundle",
+        "import",
+        seed.to_str().unwrap(),
+    ]));
     let mut first = document("shared-read", "shared-generation", "first", None);
     first["observed_head_sha"] = json!(source.head(&source.root));
     first["observed_base_sha"] = first["observed_head_sha"].clone();
@@ -426,16 +435,20 @@ fn exchange_read(conflicting: bool) {
         b["observation_id"].as_str().unwrap(),
     ]));
     let bundle = replica.home.join("replica.json");
-    stdout(
-        replica
-            .arc(&replica.root)
-            .args(["export", &id, "--output", bundle.to_str().unwrap()]),
-    );
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["import", bundle.to_str().unwrap()]),
-    );
+    stdout(replica.arc(&replica.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+    ]));
     let shown = state(&source, &id);
     let observations = shown["forge"]["observations"].as_array().unwrap();
     if conflicting {
@@ -467,16 +480,20 @@ fn exchange_read(conflicting: bool) {
         assert_eq!(shown["forge"]["link"]["unresolved_binding"], false);
         assert_eq!(observations[0]["aliases"][0], b["observation_id"]);
     }
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", &id, "--output", seed.to_str().unwrap()]),
-    );
-    stdout(
-        replica
-            .arc(&replica.root)
-            .args(["import", seed.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        seed.to_str().unwrap(),
+    ]));
+    stdout(replica.arc(&replica.root).args([
+        "replica",
+        "bundle",
+        "import",
+        seed.to_str().unwrap(),
+    ]));
     assert_eq!(
         state(&replica, &id)["forge"]["observations"],
         shown["forge"]["observations"]
@@ -525,15 +542,19 @@ fn forge_invalid_stored_observation_remains_readable_and_unresolved() {
         .assert()
         .failure();
     let bundle = repo.home.join("invalid.json");
-    stdout(
-        repo.arc(&repo.root)
-            .args(["export", &id, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(repo.arc(&repo.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let receiving = Repo::new();
     deliver_git_objects(&repo, &receiving);
     receiving
         .arc(&receiving.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .failure();
     assert!(!event_dir(&receiving, &id).exists());
@@ -758,35 +779,43 @@ fn forge_admission_preserves_initially_ready_boolean_readiness() {
 /// source's Git objects, and return that receiver.
 fn relay(source: &Repo, id: &str, name: &str) -> Repo {
     let bundle = source.home.join(format!("{name}.json"));
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", id, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let receiver = Repo::new();
     deliver_git_objects(source, &receiver);
-    stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["import", bundle.to_str().unwrap()]),
-    );
+    stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+    ]));
     receiver
 }
 
 /// Import `source`'s change into `receiver`, which already holds the change.
 fn merge_into(source: &Repo, receiver: &Repo, id: &str, name: &str) {
     let bundle = source.home.join(format!("{name}.json"));
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", id, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     deliver_git_objects(source, receiver);
-    stdout(
-        receiver
-            .arc(&receiver.root)
-            .args(["import", bundle.to_str().unwrap()]),
-    );
+    stdout(receiver.arc(&receiver.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+    ]));
 }
 
 fn pr_read(repo: &Repo, read: &str, generation: &str, body: &str, previous: Option<(&str, &str)>) {
@@ -1017,11 +1046,14 @@ fn tampered_bundle_is_refused(event_type: &str, reason: &str, tamper: impl Fn(&m
     let checks = checks_read(&source, &id, "c1", "cg1");
     project(&source, &id, "checks", &checks);
     let bundle = source.home.join("tampered.json");
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", &id, "--output", bundle.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
     let mut value: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
     let mut changed = false;
     for event in value["events"].as_array_mut().unwrap() {
@@ -1037,7 +1069,7 @@ fn tampered_bundle_is_refused(event_type: &str, reason: &str, tamper: impl Fn(&m
     deliver_git_objects(&source, &receiver);
     receiver
         .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .failure()
         .stderr(predicates::str::contains(reason));

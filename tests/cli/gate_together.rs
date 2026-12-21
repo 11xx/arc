@@ -421,7 +421,14 @@ fn foreign_and_corrupt_measurements_cannot_authorize_receipts() {
     repo.arc(&wt).args(["verify", "--all"]).assert().success();
     let bundle = repo.home.join("batch.json");
     repo.arc(&wt)
-        .args(["export", &source_id, "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &source_id,
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let receiver = Repo::new();
@@ -435,7 +442,7 @@ fn foreign_and_corrupt_measurements_cannot_authorize_receipts() {
     git(&receiver.root, &["branch", branch, &repo.head(&wt)]);
     receiver
         .arc(&receiver.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
     let imported = receiver.home.join("imported");
@@ -546,7 +553,8 @@ fn required_set_callers_use_the_accepted_batch() {
                 repo.arc(&repo.root)
                     .env("BATCH_MODE", "together")
                     .args([
-                        "land",
+                        "integrate",
+                        "--together",
                         &lower,
                         &upper,
                         "--debt",
@@ -764,7 +772,8 @@ fn landing_coalescing_preserves_lock_and_admission_requirements() {
         approve(&repo, &upper_wt);
         let mut plan = repo.arc(&repo.root);
         plan.args([
-            "land",
+            "integrate",
+            "--together",
             &lower,
             &upper,
             "--dry-run",

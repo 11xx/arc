@@ -184,7 +184,7 @@ fn an_audit_by_the_implementers_model_at_another_effort_warns() {
     assert_eq!(debt["standing"], "owed", "{debt}");
     assert!(debt["discharged_by"].is_null(), "{debt}");
     assert!(
-        stdout(repo.arc(&repo.root).args(["query", "--debt"])).contains("warned"),
+        stdout(repo.arc(&repo.root).args(["list", "--debt"])).contains("warned"),
         "same-model audit removed the change from the debt queue"
     );
 

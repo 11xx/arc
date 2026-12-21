@@ -719,7 +719,14 @@ fn forge_events_round_trip_through_export_import() {
     let bundle = source.home.join("forge-bundle.json");
     source
         .arc(&source.root)
-        .args(["export", "roundtrip", "--output", bundle.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            "roundtrip",
+            "--output",
+            bundle.to_str().unwrap(),
+        ])
         .assert()
         .success();
 
@@ -727,7 +734,7 @@ fn forge_events_round_trip_through_export_import() {
     deliver_git_objects(&source, &destination);
     destination
         .arc(&destination.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
 
@@ -778,6 +785,8 @@ fn typed_consumers_tolerate_imported_unknown_event_type() {
     source
         .arc(&source.root)
         .args([
+            "replica",
+            "bundle",
             "export",
             "future-typed",
             "--output",
@@ -789,7 +798,7 @@ fn typed_consumers_tolerate_imported_unknown_event_type() {
     let dest = Repo::new();
     deliver_git_objects(&source, &dest);
     dest.arc(&dest.root)
-        .args(["import", bundle.to_str().unwrap()])
+        .args(["replica", "bundle", "import", bundle.to_str().unwrap()])
         .assert()
         .success();
 
@@ -836,7 +845,14 @@ fn typed_consumers_tolerate_imported_unknown_event_type() {
     );
     let reexport = dest.home.join("reexport.json");
     dest.arc(&dest.root)
-        .args(["export", &change_id, "--output", reexport.to_str().unwrap()])
+        .args([
+            "replica",
+            "bundle",
+            "export",
+            &change_id,
+            "--output",
+            reexport.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let reexported: serde_json::Value =
@@ -870,7 +886,15 @@ fn forge_rewrite_preserves_observed_shas_until_real_readback() {
     // Crossing a timestamp boundary must preserve every non-signature byte.
     thread::sleep(Duration::from_secs(2));
     arc_signing(&repo, &key, &wt)
-        .args(["rewrite", "sign", "--from", &a, "--key", &key.fingerprint])
+        .args([
+            "history",
+            "rewrite",
+            "sign",
+            "--from",
+            &a,
+            "--key",
+            &key.fingerprint,
+        ])
         .assert()
         .success();
     git_signing(&wt, &key, &["verify-commit", "HEAD"]);
@@ -1041,18 +1065,22 @@ fn import_interleaved_checks(legacy: bool, linked: bool) {
         link_at(&source, &id, "1", &head, "arc/interleaved-checks");
     }
     let seed = source.home.join("seed.json");
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", &id, "--output", seed.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        seed.to_str().unwrap(),
+    ]));
     let replica = Repo::new();
     deliver_git_objects(&source, &replica);
-    stdout(
-        replica
-            .arc(&replica.root)
-            .args(["import", seed.to_str().unwrap()]),
-    );
+    stdout(replica.arc(&replica.root).args([
+        "replica",
+        "bundle",
+        "import",
+        seed.to_str().unwrap(),
+    ]));
     link_at(&replica, &id, "2", &head, "arc/interleaved-checks");
     stdout(
         replica
@@ -1078,16 +1106,20 @@ fn import_interleaved_checks(legacy: bool, linked: bool) {
         }
     }
     let bundle = source.home.join("checks.json");
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", &id, "--output", bundle.to_str().unwrap()]),
-    );
-    stdout(
-        replica
-            .arc(&replica.root)
-            .args(["import", bundle.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
+    stdout(replica.arc(&replica.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+    ]));
     let status = status_json(&replica, &id);
     assert_eq!(status["forge"]["link"]["pr_number"], 2);
     assert_eq!(status["forge"]["pr_state"]["state"], "open");
@@ -1095,6 +1127,8 @@ fn import_interleaved_checks(legacy: bool, linked: bool) {
     assert_eq!(status["forge"]["forge_ready"], false, "{status}");
     let reexport = replica.home.join("reexport.json");
     stdout(replica.arc(&replica.root).args([
+        "replica",
+        "bundle",
         "export",
         &id,
         "--output",
@@ -1102,11 +1136,12 @@ fn import_interleaved_checks(legacy: bool, linked: bool) {
     ]));
     let third = Repo::new();
     deliver_git_objects(&source, &third);
-    stdout(
-        third
-            .arc(&third.root)
-            .args(["import", reexport.to_str().unwrap()]),
-    );
+    stdout(third.arc(&third.root).args([
+        "replica",
+        "bundle",
+        "import",
+        reexport.to_str().unwrap(),
+    ]));
     assert_eq!(
         status_json(&third, &id)["forge"]["checks_applicable"],
         false
@@ -1174,18 +1209,22 @@ fn forge_legacy_lifecycle_cannot_acquire_a_foreign_link_on_import() {
     let (id, wt, head) = forge_change(&source, "legacy-lifecycle");
     declare_same_repo(&source, &id, "arc/legacy-lifecycle");
     let seed = source.home.join("seed.json");
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", &id, "--output", seed.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        seed.to_str().unwrap(),
+    ]));
     let replica = Repo::new();
     deliver_git_objects(&source, &replica);
-    stdout(
-        replica
-            .arc(&replica.root)
-            .args(["import", seed.to_str().unwrap()]),
-    );
+    stdout(replica.arc(&replica.root).args([
+        "replica",
+        "bundle",
+        "import",
+        seed.to_str().unwrap(),
+    ]));
     link_at(&replica, &id, "2", &head, "arc/legacy-lifecycle");
     stdout(replica.arc(&replica.root).args([
         "forge",
@@ -1213,16 +1252,20 @@ fn forge_legacy_lifecycle_cannot_acquire_a_foreign_link_on_import() {
         }
     });
     let bundle = source.home.join("lifecycle.json");
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", &id, "--output", bundle.to_str().unwrap()]),
-    );
-    stdout(
-        replica
-            .arc(&replica.root)
-            .args(["import", bundle.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
+    stdout(replica.arc(&replica.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+    ]));
     let status = status_json(&replica, &id);
     assert!(status["forge"]["pr_state"].is_null(), "{status}");
     assert_eq!(status["forge"]["forge_ready"], false, "{status}");
@@ -1235,18 +1278,22 @@ fn foreign_link_before_unlinked_checks(legacy: bool) {
     let (id, wt, head) = forge_change(&source, "foreign-link");
     declare_same_repo(&source, &id, "arc/foreign-link");
     let seed = source.home.join("seed.json");
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", &id, "--output", seed.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        seed.to_str().unwrap(),
+    ]));
     let replica = Repo::new();
     deliver_git_objects(&source, &replica);
-    stdout(
-        replica
-            .arc(&replica.root)
-            .args(["import", seed.to_str().unwrap()]),
-    );
+    stdout(replica.arc(&replica.root).args([
+        "replica",
+        "bundle",
+        "import",
+        seed.to_str().unwrap(),
+    ]));
     link_at(&replica, &id, "2", &head, "arc/foreign-link");
     stdout(
         replica
@@ -1269,30 +1316,40 @@ fn foreign_link_before_unlinked_checks(legacy: bool) {
         });
     }
     let bundle = source.home.join("checks.json");
-    stdout(
-        source
-            .arc(&source.root)
-            .args(["export", &id, "--output", bundle.to_str().unwrap()]),
-    );
-    stdout(
-        replica
-            .arc(&replica.root)
-            .args(["import", bundle.to_str().unwrap()]),
-    );
+    stdout(source.arc(&source.root).args([
+        "replica",
+        "bundle",
+        "export",
+        &id,
+        "--output",
+        bundle.to_str().unwrap(),
+    ]));
+    stdout(replica.arc(&replica.root).args([
+        "replica",
+        "bundle",
+        "import",
+        bundle.to_str().unwrap(),
+    ]));
     let mut holders = vec![replica];
     for round in 0..2 {
         let from = holders.last().unwrap();
         let reexport = from.home.join(format!("reexport-{round}.json"));
-        stdout(
-            from.arc(&from.root)
-                .args(["export", &id, "--output", reexport.to_str().unwrap()]),
-        );
+        stdout(from.arc(&from.root).args([
+            "replica",
+            "bundle",
+            "export",
+            &id,
+            "--output",
+            reexport.to_str().unwrap(),
+        ]));
         let next = Repo::new();
         deliver_git_objects(&source, &next);
-        stdout(
-            next.arc(&next.root)
-                .args(["import", reexport.to_str().unwrap()]),
-        );
+        stdout(next.arc(&next.root).args([
+            "replica",
+            "bundle",
+            "import",
+            reexport.to_str().unwrap(),
+        ]));
         holders.push(next);
     }
     for repo in &holders {

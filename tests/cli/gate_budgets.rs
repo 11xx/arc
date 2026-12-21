@@ -469,7 +469,14 @@ fn imported_timing_and_absence_are_judged_at_the_receiver() {
         let path = source.home.join("budget-bundle.json");
         source
             .arc(&wt)
-            .args(["export", &id, "--output", path.to_str().unwrap()])
+            .args([
+                "replica",
+                "bundle",
+                "export",
+                &id,
+                "--output",
+                path.to_str().unwrap(),
+            ])
             .assert()
             .success();
         let bundle: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -495,6 +502,8 @@ fn imported_timing_and_absence_are_judged_at_the_receiver() {
         receiver
             .arc(&receiver.root)
             .args([
+                "replica",
+                "bundle",
                 "import",
                 path.to_str().unwrap(),
                 "--publisher",
