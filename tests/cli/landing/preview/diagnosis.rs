@@ -34,7 +34,7 @@ fn record(repo: &Repo, ids: &[&str], label: &str, control: &str, actual: Option<
         .env("OBSERVATION", &path);
     if ids.len() > 1 {
         command
-            .args(["land", "--no-trailers"])
+            .args(["integrate", "--together", "--no-trailers"])
             .args(ids)
             .assert()
             .code(5);
@@ -67,7 +67,8 @@ fn diagnose(repo: &Repo, members: &[&str], cap: usize, inputs: &[(&str, &str)]) 
     let mut cmd = repo.arc(&repo.root);
     cmd.env("MARKER", repo.home.join("unexpected-execution"))
         .args([
-            "land",
+            "integrate",
+            "--together",
             "--preview",
             "--no-trailers",
             "--json",
@@ -120,7 +121,8 @@ fn independent_passes_and_joint_failure_need_all_matching_controls() {
     let before = inventory(&repo);
     let mut plain = repo.arc(&repo.root);
     plain.args([
-        "land",
+        "integrate",
+        "--together",
         &a,
         &b,
         "--preview",
@@ -267,7 +269,8 @@ fn diagnosis_is_confined_to_preview_even_on_conflict_and_with_a_busy_pool() {
     fs::remove_file(repo.home.join("identity")).unwrap();
     let before = inventory(&repo);
     let args = [
-        "land",
+        "integrate",
+        "--together",
         &a,
         &b,
         "--diagnose",
@@ -286,13 +289,20 @@ fn diagnosis_is_confined_to_preview_even_on_conflict_and_with_a_busy_pool() {
     }
     for cap in ["0", "33"] {
         repo.arc(&repo.root)
-            .args(&args[..6])
+            .args(&args[..7])
             .args([cap, "--preview"])
             .assert()
             .code(2);
     }
     repo.arc(&repo.root)
-        .args(["land", &a, &b, "--evidence", "full=missing"])
+        .args([
+            "integrate",
+            "--together",
+            &a,
+            &b,
+            "--evidence",
+            "full=missing",
+        ])
         .assert()
         .code(2);
     let out = repo
@@ -320,7 +330,7 @@ fn budget_and_admission_are_not_check_failures() {
         let ((a, _, _), (b, _, _)) = independent(&repo);
         repo.arc(&repo.root)
             .env("ARC_TEST_COMMAND_RUN_MS", "6000")
-            .args(["land", &a, &b, "--no-trailers"])
+            .args(["integrate", "--together", &a, &b, "--no-trailers"])
             .assert()
             .code(5);
         let terminal = change_events(&repo, &b)

@@ -410,7 +410,7 @@ fn plan_debt_with(
     }
     if kind == Some(DebtMissing::ReplayedUnread) {
         bail!(
-            "replayed-unread is derived, never declared: `arc land --debt` records it for an \
+            "replayed-unread is derived, never declared: `arc integrate --together --debt` records it for an \
              approved member it replayed onto a base the approval did not read"
         );
     }

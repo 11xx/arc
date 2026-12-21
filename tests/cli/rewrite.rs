@@ -3387,7 +3387,7 @@ fn failed_publication_on_resume_reports_previously_applied_refs() {
         "{error}"
     );
     assert!(!error.contains("were restored"), "{error}");
-    assert!(error.contains("arc rewrite sign"), "{error}");
+    assert!(error.contains("arc history rewrite sign"), "{error}");
     assert_eq!(ref_snapshot(&worktree), applied);
     assert!(intent_path(&repo).exists());
     repo.arc(&worktree).args(args).assert().success();

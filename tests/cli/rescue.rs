@@ -63,7 +63,7 @@ fn stale_foreign_claim_is_abandoned_and_reports_owner() {
     age_event(&repo, &change_id, "claim-set", 5);
 
     repo.arc(&worktree)
-        .arg("rescue")
+        .args(["catchup", &change_id, "--transcript"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -80,7 +80,7 @@ fn fresh_foreign_claim_is_not_abandoned() {
     claim_from_dead_session(&repo, "fresh-rescue");
 
     repo.arc(&worktree)
-        .arg("rescue")
+        .args(["catchup", "--transcript"])
         .assert()
         .success()
         .stdout(predicate::str::contains("State: active"))
@@ -93,13 +93,13 @@ fn rescue_reports_dirty_and_clean_worktrees() {
     let (_, worktree) = begin(&repo, "dirty-rescue");
 
     repo.arc(&worktree)
-        .arg("rescue")
+        .args(["catchup", "--transcript"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Uncommitted edits: absent"));
     fs::write(worktree.join("uncommitted.txt"), "work\n").unwrap();
     repo.arc(&worktree)
-        .arg("rescue")
+        .args(["catchup", "--transcript"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Uncommitted edits: present"));
@@ -111,7 +111,7 @@ fn rescue_reports_missing_patchset_without_head_drift() {
     let (_, worktree) = begin(&repo, "no-patchset-rescue");
 
     repo.arc(&worktree)
-        .arg("rescue")
+        .args(["catchup", "--transcript"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -201,11 +201,14 @@ fn take_refuses_a_fresh_claim_without_changing_owner() {
 fn rescue_json_uses_versioned_schema() {
     let repo = Repo::new();
     let (_, worktree) = begin(&repo, "json-rescue");
-    let output = stdout(repo.arc(&worktree).args(["rescue", "--json"]));
+    let output = stdout(
+        repo.arc(&worktree)
+            .args(["catchup", "--transcript", "--json"]),
+    );
     let value: serde_json::Value = serde_json::from_str(&output).unwrap();
 
     assert_eq!(value["schema"], "arc-rescue/5");
-    assert!(value.get("transcript").is_none());
+    assert!(value.get("transcript").is_some(), "{value}");
 }
 
 /// One recording, read through the linked tapes library. Nothing named
@@ -798,7 +801,10 @@ fn rescue_surfaces_advisory_t3_delegates_and_drill_down() {
     claim_from_session(&repo, "t3-rescue-delegates", "codex", native_session);
     age_event(&repo, &change_id, "claim-set", 5);
 
-    let json_out = stdout(repo.arc(&worktree).args(["rescue", "--json"]));
+    let json_out = stdout(
+        repo.arc(&worktree)
+            .args(["catchup", "--transcript", "--json"]),
+    );
     let value: serde_json::Value = serde_json::from_str(&json_out).unwrap();
     assert_eq!(value["schema"], "arc-rescue/5");
     let expected_cmd = format!("tapes exchange --delegates t3-thread://v2/{env_id}/{thread_id}");
@@ -820,7 +826,7 @@ fn rescue_surfaces_advisory_t3_delegates_and_drill_down() {
     assert!(!json_out.contains("CANARY-T3-MSG"), "{json_out}");
 
     // Text output surfaces the advisory section and fixed drill-down command.
-    let text_out = stdout(repo.arc(&worktree).arg("rescue"));
+    let text_out = stdout(repo.arc(&worktree).args(["catchup", "--transcript"]));
     assert!(
         text_out.contains("## T3 Delegates (advisory, t3-projection)"),
         "{text_out}"
@@ -836,7 +842,7 @@ fn rescue_surfaces_advisory_t3_delegates_and_drill_down() {
     assert!(!text_out.contains("CANARY-T3-MSG"), "{text_out}");
 
     // `--take` preserves the abandoned owner's T3 delegates rather than the rescuer's.
-    let take_json = stdout(repo.arc(&worktree).args(["rescue", "--take", "--json"]));
+    let take_json = stdout(repo.arc(&worktree).args(["claim", "--take", "--json"]));
     let take_val: serde_json::Value = serde_json::from_str(&take_json).unwrap();
     assert_eq!(
         take_val["t3_delegates"]["thread_id"], thread_id,
@@ -853,8 +859,9 @@ fn rescue_surfaces_advisory_t3_delegates_and_drill_down() {
     );
     let link_change = opened_change_id(&out);
     let link_json: serde_json::Value = serde_json::from_str(&stdout(repo.arc(&repo.root).args([
-        "rescue",
+        "catchup",
         &link_change,
+        "--transcript",
         "--json",
     ])))
     .unwrap();
@@ -872,8 +879,12 @@ fn rescue_surfaces_advisory_t3_delegates_and_drill_down() {
         "codex",
         "019f0000-0000-7000-8000-000000000011",
     );
-    let empty_val: serde_json::Value =
-        serde_json::from_str(&stdout(repo.arc(&empty_wt).args(["rescue", "--json"]))).unwrap();
+    let empty_val: serde_json::Value = serde_json::from_str(&stdout(repo.arc(&empty_wt).args([
+        "catchup",
+        "--transcript",
+        "--json",
+    ])))
+    .unwrap();
     assert!(empty_val.get("t3_delegates").is_none(), "{empty_val}");
 }
 
@@ -887,7 +898,7 @@ fn rescue_omits_t3_delegates_cleanly_when_store_is_missing_unreadable_or_mismatc
     // 1. Missing T3 store.
     let out = repo
         .arc(&worktree)
-        .args(["rescue", "--json"])
+        .args(["catchup", "--transcript", "--json"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -906,7 +917,7 @@ fn rescue_omits_t3_delegates_cleanly_when_store_is_missing_unreadable_or_mismatc
     fs::write(&db, b"not a valid sqlite database\x00\xff").unwrap();
     let out = repo
         .arc(&worktree)
-        .args(["rescue", "--json"])
+        .args(["catchup", "--transcript", "--json"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -933,7 +944,7 @@ fn rescue_omits_t3_delegates_cleanly_when_store_is_missing_unreadable_or_mismatc
     assert!(created.success());
     let out = repo
         .arc(&worktree)
-        .args(["rescue", "--json"])
+        .args(["catchup", "--transcript", "--json"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -1604,14 +1615,16 @@ fn session_rescue_surfaces_planning_context_and_refuses_take() {
     );
     assert!(fallback_text.contains("Slice 1 worker"), "{fallback_text}");
 
-    // 3. `--take` is refused cleanly on session-level rescue.
+    // 3. Retired `arc rescue` refuses with exit 2; `arc catchup --session` rejects `--take`.
     repo.arc(&repo.root)
         .args(["rescue", "--session", lead_session, "--take"])
         .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "--take only applies to change or artifact claims",
-        ));
+        .code(2)
+        .stderr(predicate::str::contains("arc catchup --session"));
+    repo.arc(&repo.root)
+        .args(["catchup", "--session", lead_session, "--take"])
+        .assert()
+        .code(2);
 
     // 4. Explicit missing change still fails cleanly.
     repo.arc(&repo.root)

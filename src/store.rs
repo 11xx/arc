@@ -2072,8 +2072,8 @@ impl Store {
         body.push(b'\n');
         write_exclusive(&path, &body).with_context(|| {
             format!(
-                "a rewrite is already in progress; finish it by running `arc rewrite sign` or \
-                 `arc rewrite trailers` again, or remove {}",
+                "a rewrite is already in progress; finish it by running `arc history rewrite sign` or \
+                 `arc history rewrite trailers` again, or remove {}",
                 path.display()
             )
         })
@@ -5303,7 +5303,7 @@ mod closed_cache {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    const CACHE_VERSION: u32 = 3;
+    const CACHE_VERSION: u32 = 4;
     const SUBDIR: &str = "closed-states";
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 

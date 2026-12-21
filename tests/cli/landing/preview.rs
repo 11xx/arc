@@ -90,11 +90,15 @@ fn projected_stack_and_replay_match_disposable_install_layer_for_layer() {
     relate(&repo, &b, &c);
     let before = inventory(&repo);
     let now = Instant::now();
-    let report =
-        json_stdout(
-            repo.arc(&repo.root)
-                .args(["land", &b, &a, &c, "--preview", "--json"]),
-        );
+    let report = json_stdout(repo.arc(&repo.root).args([
+        "integrate",
+        "--together",
+        &b,
+        &a,
+        &c,
+        "--preview",
+        "--json",
+    ]));
     assert_eq!(report["schema"], "arc-composition-preview/1");
     assert_eq!(report["diagnostic_only"], true);
     let view = &report["repositories"][0];
@@ -123,10 +127,17 @@ fn projected_stack_and_replay_match_disposable_install_layer_for_layer() {
         view["plan"]["members"][2]["auto_trailers"],
         json!(["Implemented-by: codex:worker#medium"])
     );
-    let plain = stdout(repo.arc(&repo.root).args(["land", &b, &a, &c, "--preview"]));
+    let plain =
+        stdout(
+            repo.arc(&repo.root)
+                .args(["integrate", "--together", &b, &a, &c, "--preview"]),
+        );
     assert!(plain.contains("Diagnostic only") && plain.contains(view["tree"].as_str().unwrap()));
     unchanged(&repo, &before);
-    stdout(repo.arc(&repo.root).args(["land", &b, &a, &c]));
+    stdout(
+        repo.arc(&repo.root)
+            .args(["integrate", "--together", &b, &a, &c]),
+    );
     assert_ne!(git_out(&repo.root, &["rev-parse", "master~2"]), first);
     for (i, id) in [&a, &b, &c].into_iter().enumerate() {
         let layer = &view["layers"][i];
@@ -167,7 +178,14 @@ fn conflicting_prefix_cannot_be_installed_or_split() {
         ids.push(id);
     }
     let before = inventory(&repo);
-    let args = ["land", &ids[0], &ids[1], "--preview", "--json"];
+    let args = [
+        "integrate",
+        "--together",
+        &ids[0],
+        &ids[1],
+        "--preview",
+        "--json",
+    ];
     let out = repo.arc(&repo.root).args(args).output().unwrap();
     assert_eq!(out.status.code(), Some(11), "{}", stderr_of(&out));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -213,7 +231,7 @@ fn no_hooks_signing_gates_probes_or_repair_and_no_missing_object_fallback() {
     for key in ["core.fsmonitor", "gpg.program", "credential.helper"] {
         git(&repo.root, &["config", key, hook.to_str().unwrap()]);
     }
-    let args = ["land", &a, &b, "--preview", "--json"];
+    let args = ["integrate", "--together", &a, &b, "--preview", "--json"];
     let before = inventory(&repo);
     let report = json_stdout(repo.arc(&repo.root).args(args));
     assert_eq!(
@@ -250,7 +268,7 @@ fn no_hooks_signing_gates_probes_or_repair_and_no_missing_object_fallback() {
     let before = inventory(&empty);
     empty
         .arc(&empty.root)
-        .args(["land", "missing", "--preview"])
+        .args(["integrate", "--together", "missing", "--preview"])
         .assert()
         .failure();
     unchanged(&empty, &before);
@@ -297,7 +315,7 @@ exec '{}' "$@"
     );
     let out = repo
         .arc(&repo.root)
-        .args(["land", &a, &b, "--preview", "--json"])
+        .args(["integrate", "--together", &a, &b, "--preview", "--json"])
         .env("PATH", path)
         .output()
         .unwrap();
@@ -325,11 +343,18 @@ fn cross_project_preview_requires_each_single_member_to_be_ready() {
         fx.arc(&fx.host)
             .args(["metadata", &a, "--lands-with", &foreign]),
     );
-    let args = ["land", &foreign, &a, "--preview", "--json"];
+    let args = [
+        "integrate",
+        "--together",
+        &foreign,
+        &a,
+        "--preview",
+        "--json",
+    ];
     let before = inventory(&fx.base);
     fx.arc(&fx.host).args(args).assert().code(5).stdout("");
     fx.arc(&fx.host)
-        .args(["land", &a, "--preview"])
+        .args(["integrate", "--together", &a, "--preview"])
         .assert()
         .code(19);
     unchanged(&fx.base, &before);
@@ -376,7 +401,7 @@ fn clean_replay_with_changed_edit_reports_the_unread_obligation() {
         stdout(repo.arc(wt).args(["review", id, "--verdict", "approved"]));
     }
     let before = inventory(&repo);
-    let args = ["land", &a, &b, "--preview", "--json"];
+    let args = ["integrate", "--together", &a, &b, "--preview", "--json"];
     let result = repo.arc(&repo.root).args(args).output().unwrap();
     assert_eq!(result.status.code(), Some(3), "{}", stderr_of(&result));
     let refused: Value = serde_json::from_slice(&result.stdout).unwrap();
@@ -402,7 +427,7 @@ fn clean_replay_with_changed_edit_reports_the_unread_obligation() {
 fn stale_branches_and_invalid_budgets_refuse_without_repair() {
     let repo = gated_repo();
     let ((a, _, _), (b, wt, _)) = independent(&repo);
-    let args = ["land", &a, &b, "--preview", "--json"];
+    let args = ["integrate", "--together", &a, &b, "--preview", "--json"];
     repo.declare_gates_locally(
         "[budget]\ntotal='9s'\n[gates.smoke]\ncommand='test -f README.md'\nbudget='10s'\n",
     );
@@ -445,7 +470,8 @@ fn authority_refusal_precedes_unsupported_equivalence() {
     let before = inventory(&repo);
     repo.arc(&repo.root)
         .args([
-            "land",
+            "integrate",
+            "--together",
             &id,
             "--preview",
             "--debt",
@@ -462,7 +488,7 @@ fn an_unapproved_patchset_retains_its_obligation_and_closure() {
     let repo = gated_repo();
     let (a, _, _) = reviewed_change(&repo, "first", None);
     let (b, _, _) = change_with_patchset(&repo, "second");
-    let args = ["land", &a, &b, "--preview", "--json"];
+    let args = ["integrate", "--together", &a, &b, "--preview", "--json"];
     let before = inventory(&repo);
     repo.arc(&repo.root).args(args).assert().code(3);
     let data = json_stdout(
@@ -496,7 +522,8 @@ fn divergent_target_planning_preserves_claim_and_occupied_pool() {
     );
     let before = inventory(&repo);
     let data = json_stdout(repo.arc(&repo.root).args([
-        "land",
+        "integrate",
+        "--together",
         &a,
         &b,
         "--preview",
@@ -529,7 +556,7 @@ fn missing_blob_is_unknown_even_when_replay_only_needs_the_tree() {
     .unwrap();
     let before = inventory(&repo);
     repo.arc(&repo.root)
-        .args(["land", &a, "--preview", "--json"])
+        .args(["integrate", "--together", &a, "--preview", "--json"])
         .assert()
         .failure()
         .stdout("");

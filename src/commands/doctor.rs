@@ -829,7 +829,7 @@ fn inspect_custody(store: &Store, problems: &mut Vec<Finding>, advice: &mut Vec<
                 detail: format!(
                     "{} does not hold the bytes its name digests ({reason}), so arc reads \
                      the content as corrupt; delete it and supply the bytes again with \
-                     `arc forge observe --custody-dir` or `arc import --custody-dir`",
+                     `arc forge observe --custody-dir` or `arc replica bundle import --custody-dir`",
                     path.display()
                 ),
             },
@@ -900,7 +900,7 @@ fn inspect_receipts(
                 code,
                 detail: format!(
                     "{cited}, whose bytes {state}; record the receipt file again with `arc \
-                     review --receipt` or `arc audit --receipt`, or import it with `arc import \
+                     review --receipt` or `arc audit --receipt`, or import it with `arc replica bundle import \
                      --custody-dir` from a sidecar that carries it"
                 ),
             });

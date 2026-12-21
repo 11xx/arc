@@ -336,7 +336,12 @@ fn closing_names_its_outputs_and_leaves_the_open_views() {
     let open = json_stdout(repo.arc(&repo.root).args(["journal", "open", "--json"]));
     assert_eq!(open["workbenches"], serde_json::json!([]));
     let catchup = stdout(repo.arc(&repo.root).args(["catchup"]));
-    assert!(!catchup.contains("research-"), "{catchup}");
+    assert!(!catchup.contains("open workbenches"), "{catchup}");
+    let after_sessions = catchup
+        .split_once("\nlanes:\n")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&catchup);
+    assert!(!after_sessions.contains("research-"), "{catchup}");
     let index = fs::read_to_string(path.join("WORKBENCH.md")).unwrap();
     assert!(index.contains("State: closed"), "{index}");
     assert!(index.contains(&format!("Produced: change {change}, artifact {artifact}")));

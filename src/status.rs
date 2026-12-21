@@ -4064,7 +4064,7 @@ fn build_report(
             advisories.push(Advisory {
                 code: "review-round-limit",
                 detail: format!(
-                    "routing loop brake reached at {limit} change-request round(s); decide next step as lead, run an explicit review, declare debt on a repair snapshot, or extend with `arc review-rounds {} <N|unlimited>`",
+                    "routing loop brake reached at {limit} change-request round(s); decide next step as lead, run an explicit review, declare debt on a repair snapshot, or extend with `arc rounds limit {} <N|unlimited>`",
                     state.slug
                 ),
             });
@@ -5991,13 +5991,13 @@ fn missing_role_trailers_advisory(
             .iter()
             .map(|(line, _)| format!(" --append {}", crate::context::shell_quote(line)))
             .collect::<String>();
-        format!("`arc rewrite trailers --sync` (or `arc rewrite trailers --from {first}{append}`)")
+        format!("`arc history rewrite trailers --sync` (or `arc history rewrite trailers --from {first}{append}`)")
     } else {
-        "`arc rewrite trailers --sync`".to_string()
+        "`arc history rewrite trailers --sync`".to_string()
     };
     let detail = if policy.contribution.is_none() && policy.trailers.auto {
         format!(
-            "projected contribution trailers missing: {details}; `arc integrate` and `arc land` \
+            "projected contribution trailers missing: {details}; `arc integrate` and `arc integrate --together` \
              auto-stamp them by default (or run {remedy} before integration for PRs or with \
              `--no-trailers`); appending complete role trailers preserves approvals, debt waivers, \
              and gates"
@@ -6038,7 +6038,7 @@ fn placeholder_role_trailers_advisory(messages: &[(String, Vec<u8>)]) -> Option<
         code: "placeholder-contribution-trailers",
         detail: format!(
             "commit role trailers carry values that are no coordinate: {}; an unestablished \
-             value is omitted, never written: before integration run `arc rewrite trailers \
+             value is omitted, never written: before integration run `arc history rewrite trailers \
              --from {first} --edits <file>`, where <file> opens with `# arc-trailer-edits/1` \
              and holds, for each line named above, one line of tab-separated fields: the \
              commit, `drop` and the exact line to omit it, or the commit, `replace`, the \
@@ -6075,7 +6075,7 @@ fn single_participant_role_trailers_advisory(messages: &[(String, Vec<u8>)]) -> 
         detail: format!(
             "commit role trailers credit planning or orchestration without another implementer: \
              {}; `Planned-by` and `Orchestrated-by` credit work done for another participant: \
-             before integration run `arc rewrite trailers --from {first} --edits <file>`, \
+             before integration run `arc history rewrite trailers --from {first} --edits <file>`, \
              where <file> opens with `# arc-trailer-edits/1` and holds, for each line named \
              above, `<commit>\\tdrop\\t<exact line>` to omit it; dropping trailers with \
              --edits requires a fresh snapshot and approval or declared debt",

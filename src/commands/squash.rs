@@ -15,62 +15,6 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
-pub fn squash(
-    ctx: &Ctx,
-    reference: &str,
-    message: &str,
-    contributors: Option<Vec<String>>,
-    solo: bool,
-) -> Result<()> {
-    let message = message.trim();
-    if message.is_empty() {
-        bail!("--message must name the single commit");
-    }
-    let requested_contributors = super::review::contributor_declaration(ctx, contributors, solo)?;
-    let store = ctx.store()?;
-    let change_id = store.resolve_change(reference)?;
-    // Held from the claim check until the patchset is recorded: a claim taken
-    // while the commit is made would otherwise refuse the patchset after the
-    // branch has moved.
-    let transition = store.lock_transition(&change_id)?;
-    let st = store.state(&change_id)?;
-    ensure_patchset_allowed(&st)?;
-    let worktree = require_clean_worktree(&ctx.cwd, &st.branch)?;
-    let (base, head, range, count) = branch_range(&ctx.cwd, &st)?;
-    match count {
-        0 => bail!("{} adds no commit to {}", st.branch, st.target_branch),
-        1 => {
-            println!("{}: already one commit on {}", change_id, st.target_branch);
-            return Ok(());
-        }
-        _ => {}
-    }
-    // The single commit is recorded as a patchset, so a claim that would
-    // refuse that recording refuses the squash while the branch is untouched.
-    super::review::ensure_attribution_over_claim(
-        ctx,
-        &st,
-        requested_contributors.is_some(),
-        chrono::Utc::now(),
-    )?;
-    let _ = range;
-    let squashed = rewrite_single_commit(&ctx.cwd, &worktree, &st.branch, &base, &head, message)?;
-    println!(
-        "squashed: {count} commits since {} into {squashed} (the tree of {head})",
-        st.target_branch
-    );
-    super::review::snapshot_holding(
-        ctx,
-        &store,
-        &change_id,
-        &transition,
-        None,
-        None,
-        super::review::SnapshotRequest::attributed(requested_contributors),
-    )
-    .map(drop)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn squash_for_snapshot(
     ctx: &Ctx,

@@ -3036,7 +3036,7 @@ fn scoped_and_broad_authorization_refusals_report_exact_closure_remedies() {
             && err_out.contains(&origin)
             && err_out.contains("missing capability [Rewrite]")
             && err_out.contains("outside")
-            && err_out.contains("arc export"),
+            && err_out.contains("arc replica bundle export"),
         "{err_out}"
     );
     assert!(!receiver.root.join(".git/arc/changes").exists());

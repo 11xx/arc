@@ -6,7 +6,6 @@ use super::*;
 #[test]
 fn every_leaf_command_has_an_io_classification() {
     const WRITING_COMMANDS: &[&str] = &[
-        "accept",
         "slots release",
         "slots recover",
         "slots warm",
@@ -18,21 +17,12 @@ fn every_leaf_command_has_an_io_classification() {
         "take",
         "metadata",
         "iterating",
-        "guard-decision",
-        "review-rounds",
-        "import",
         "claim",
-        "release-claim",
         "stage",
-        "squash",
         "snapshot",
         "keep",
-        "comment",
-        "finding",
-        "reply",
         "resolve",
         "review",
-        "external verdict",
         "publication",
         "gates pair",
         "gates raise",
@@ -42,11 +32,8 @@ fn every_leaf_command_has_an_io_classification() {
         "verify",
         "done",
         "rebase",
-        "rescue",
         "hold",
-        "release-hold",
         "integrate",
-        "land",
         "debt",
         "audit",
         "close",
@@ -66,8 +53,6 @@ fn every_leaf_command_has_an_io_classification() {
         "history rewrite",
         "history rewrite sign",
         "history rewrite trailers",
-        "rewrite sign",
-        "rewrite trailers",
         "candidate register",
         "candidate judge",
         "candidate retire",
@@ -77,18 +62,13 @@ fn every_leaf_command_has_an_io_classification() {
         "context read",
         "context declare",
         "context capture",
-        "pass open",
         "checkpoint record",
-        "pass complete",
-        "pass abandon",
         "run dispatch",
         "run bind",
         "run correction",
         "run end",
         "run cost retain",
-        "cost retain",
         "policy write",
-        "review-ladder import",
         "rounds limit",
         "rounds ladder import",
         "rounds guard",
@@ -164,10 +144,7 @@ fn every_leaf_command_has_an_io_classification() {
         "journal plan",
         "journal conclusion",
         "journal decision",
-        "journal incident",
         "journal memory",
-        "journal later",
-        "journal review",
         "journal feedback",
         "journal log",
         "journal source-attach",
@@ -332,7 +309,11 @@ fn review_and_audit_direct_readers_to_the_target_ladder() {
                     "{name}: {help}"
                 );
             }
-            let ladder = cli.find_subcommand("review-ladder").unwrap();
+            let ladder = cli
+                .find_subcommand("rounds")
+                .unwrap()
+                .find_subcommand("ladder")
+                .unwrap();
             for verb in ["import", "show"] {
                 assert!(ladder.find_subcommand(verb).is_some(), "{verb}");
             }
@@ -539,19 +520,14 @@ fn bare_command_groups_are_read_only_and_fit_thirty_line_maps() {
         "replica",
         "replica bundle",
         "receipt",
-        "external",
         "slots",
         "fork",
         "history",
-        "rewrite",
         "candidate",
         "context",
-        "pass",
         "checkpoint",
         "run",
         "run cost",
-        "cost",
-        "review-ladder",
         "rounds",
         "rounds ladder",
         "rounds external",

@@ -4067,11 +4067,11 @@ fn workspace_backlog_caps_debt_puts_active_work_first_and_supports_active_and_al
         "expected open changes and active series ahead of historical debt:\n{default_text}"
     );
     assert!(
-        default_text.contains("(+5 more — pass --all or arc debt-list)"),
+        default_text.contains("(+5 more: pass --all or arc list --debt)"),
         "expected active-app debt list capped at 3 (+5 more):\n{default_text}"
     );
     assert!(
-        default_text.contains("(+2 more — pass --all or arc debt-list)"),
+        default_text.contains("(+2 more: pass --all or arc list --debt)"),
         "expected legacy-lib debt list capped at 3 (+2 more):\n{default_text}"
     );
     let default_debt_rows = default_text
@@ -4097,7 +4097,7 @@ fn workspace_backlog_caps_debt_puts_active_work_first_and_supports_active_and_al
         "expected all 13 debt rows with --all:\n{all_text}"
     );
     assert!(
-        !all_text.contains("pass --all or arc debt-list"),
+        !all_text.contains("pass --all or arc list --debt"),
         "`--all` should not truncate debt rows:\n{all_text}"
     );
     assert!(

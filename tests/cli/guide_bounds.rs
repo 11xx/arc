@@ -65,12 +65,14 @@ fn gate_round_method_is_indexed_and_names_its_commands() {
         .step_by(2)
         .filter(|span| span.starts_with("arc journal "))
         .collect();
-    for kind in ["conclusion", "incident", "todo"] {
+    for prefix in [
+        "arc journal conclusion ",
+        "arc journal note --kind incident ",
+        "arc journal todo ",
+    ] {
         assert!(
-            journal_writes
-                .iter()
-                .any(|span| span.starts_with(&format!("arc journal {kind} "))),
-            "gate-rounds omits arc journal {kind}"
+            journal_writes.iter().any(|span| span.starts_with(prefix)),
+            "gate-rounds omits {prefix}"
         );
     }
     for span in journal_writes {
@@ -175,12 +177,12 @@ fn orient_guide_matches_onboard_search_and_stays_within_ceiling() {
     );
     for needle in [
         "onboarding",
-        "`arc resume`",
+        "`arc catchup`",
         "open_items",
         "open_questions",
         "active_lanes",
         "recent_session",
-        "`arc rescue --session <id>`",
+        "`arc catchup --session <id>`",
     ] {
         assert!(orient.contains(needle), "orient omits {needle}");
     }

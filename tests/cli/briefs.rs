@@ -723,7 +723,7 @@ fn brief_base_drift() {
         .success()
         .stdout(predicates::str::contains(annotation));
     repo.arc(&repo.root)
-        .args(["resume", &change_id])
+        .args(["catchup", &change_id])
         .assert()
         .success()
         .stdout(predicates::str::contains(annotation));

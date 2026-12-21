@@ -314,7 +314,7 @@ pub(crate) fn check_integrate_shared_safety(
         land_ids.extend(same_branch_changes.iter().cloned());
         bail!(
             "refusing to auto-stamp contribution trailers on {}: branch {branch} is shared with \
-             open change(s) {}; land stacked changes together with `arc land {}`, or pass \
+             open change(s) {}; land stacked changes together with `arc integrate --together {}`, or pass \
              `--no-trailers` (or set `[trailers] auto = false`) to integrate without rewriting \
              commits",
             short(&candidates[0]),
@@ -393,7 +393,7 @@ pub(crate) fn check_integrate_shared_safety(
                 land_ids.extend(open_changes.iter().cloned());
                 bail!(
                     "refusing to auto-stamp contribution trailers on {}: commits are shared with \
-                     {} (open changes: {}); land stacked changes together with `arc land {}`, or \
+                     {} (open changes: {}); land stacked changes together with `arc integrate --together {}`, or \
                      pass `--no-trailers` (or set `[trailers] auto = false`) to integrate without \
                      rewriting commits",
                     short(commit),
@@ -435,7 +435,7 @@ pub(crate) fn check_integrate_shared_safety(
         land_ids.extend(stacked_open.iter().cloned());
         bail!(
             "refusing to auto-stamp contribution trailers on {}: open change(s) {} sit on top of \
-             these commits; land stacked changes together with `arc land {}`, or pass \
+             these commits; land stacked changes together with `arc integrate --together {}`, or pass \
              `--no-trailers` (or set `[trailers] auto = false`) to integrate without rewriting \
              commits",
             short(&candidates[0]),
@@ -488,8 +488,8 @@ pub(crate) fn prepare_auto_stamp_for_integrate(
     let targets = load_targets()?;
     if store.rewrite_intent()?.is_some() {
         bail!(
-            "an unfinished history rewrite is on record; finish it with `arc rewrite trailers` \
-             or `arc rewrite sign` before integrating, or pass `--no-trailers`"
+            "an unfinished history rewrite is on record; finish it with `arc history rewrite trailers` \
+             or `arc history rewrite sign` before integrating, or pass `--no-trailers`"
         );
     }
     if gitio::fresh_read(|| gitio::branch_head(&cwd, &branch))? != approved_head {
@@ -1844,7 +1844,7 @@ fn apply(ctx: &Ctx, store: &Store, intent: &RewriteIntent, write_intent: bool) -
                             "ref moves from this attempt were restored; refs already applied by a previous attempt remain applied"
                         };
                         return Err(error.context(format!(
-                            "rewrite was not recorded; {effects}; retain {} and run `arc rewrite sign` \
+                            "rewrite was not recorded; {effects}; retain {} and run `arc history rewrite sign` \
                              in a checkout of {} to finish", store.rewrite_intent_path().display(), intent.branch)));
                     }
                     Ok(true) => return Err(error.context(format!(

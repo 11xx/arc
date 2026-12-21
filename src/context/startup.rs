@@ -118,7 +118,7 @@ impl View {
                 Some(id) => Cow::Owned(format!("arc log {id}")),
                 None => Cow::Borrowed("arc log <CHANGE>"),
             },
-            "choose" => Cow::Borrowed("arc resume --startup <CHANGE>"),
+            "choose" => Cow::Borrowed("arc catchup --startup <CHANGE>"),
             "journal" => Cow::Borrowed("arc journal dir --explain"),
             "artifact" => match self.read_target.as_deref() {
                 Some(file) => Cow::Owned(format!("arc journal show {file}")),
@@ -133,10 +133,8 @@ impl View {
                 .get("recent_session")
                 .and_then(|s| s["session"].as_str())
             {
-                Some(id) => Cow::Owned(format!(
-                    "arc resume  (or arc catchup; arc rescue --session {id})"
-                )),
-                None => Cow::Borrowed("arc resume  (or arc catchup)"),
+                Some(id) => Cow::Owned(format!("arc catchup  (or arc catchup --session {id})")),
+                None => Cow::Borrowed("arc catchup"),
             },
             _ => Cow::Borrowed("arc guide orient"),
         };

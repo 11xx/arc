@@ -107,7 +107,7 @@ pub(super) fn ledger(report: &mut Report, linked: &Linked, project: usize, state
                 DebtStanding::Declared => "declared",
                 other => other.label(),
             },
-            "arc debt-list",
+            "arc list --debt",
         )
         .linked(linked)
         .allow_carry();

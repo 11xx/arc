@@ -100,7 +100,7 @@ fn catchup_caps_debt_surfaces_header_and_debt_owed_bucket_while_keeping_json_ful
     assert_eq!(default_body.len(), 11, "{default_body:#?}");
     assert_eq!(
         *default_body.last().unwrap(),
-        "  +2 more — arc debt-list",
+        "  +2 more: arc list --debt",
         "{default_body:#?}"
     );
 
@@ -114,7 +114,7 @@ fn catchup_caps_debt_surfaces_header_and_debt_owed_bucket_while_keeping_json_ful
     assert_eq!(limited_body.len(), 4, "{limited_body:#?}");
     assert_eq!(
         *limited_body.last().unwrap(),
-        "  +9 more — arc debt-list",
+        "  +9 more: arc list --debt",
         "{limited_body:#?}"
     );
 
@@ -127,7 +127,9 @@ fn catchup_caps_debt_surfaces_header_and_debt_owed_bucket_while_keeping_json_ful
     let full_body = section_body_lines(&full_text, "debt-owed (12):");
     assert_eq!(full_body.len(), 12, "{full_body:#?}");
     assert!(
-        !full_body.iter().any(|line| line.contains("arc debt-list")),
+        !full_body
+            .iter()
+            .any(|line| line.contains("arc list --debt")),
         "{full_body:#?}"
     );
 

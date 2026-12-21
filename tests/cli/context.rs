@@ -2879,8 +2879,8 @@ fn startup_subject_only_compares_fresh_flags_and_never_inherits_a_parent_claim()
             repo.arc(&work)
                 .env("CLAUDE_CODE_SESSION_ID", "nested-CANARY")
                 .env("CODEX_THREAD_ID", "parent-CANARY")
-                .args(["resume", "--startup", "--subject-only", &id, "--json"])
-                .args(flags),
+                .args(flags)
+                .args(["catchup", "--startup", "--subject-only", &id, "--json"]),
         )
     };
     for flags in [
@@ -3780,9 +3780,6 @@ pub(super) fn compared(
 ) -> serde_json::Value {
     let mut cmd = repo.arc(cwd);
     cmd.args([
-        "resume",
-        "--startup",
-        "--json",
         "--actor",
         "tester",
         "--harness",
@@ -3793,6 +3790,9 @@ pub(super) fn compared(
         },
         "--session",
         session,
+        "catchup",
+        "--startup",
+        "--json",
         "--startup-context",
         "generation-CANARY",
     ])
@@ -5080,7 +5080,7 @@ fn startup_text_compacts_zero_false_noise_omits_linked_item_state_and_interpolat
     let choose_text = stdout(repo.arc(&repo.root).args(["catchup", "--startup"]));
     assert_no_trailing_ws(&choose_text);
     assert!(
-        choose_text.contains("Inspect only: arc resume --startup <CHANGE>")
+        choose_text.contains("Inspect only: arc catchup --startup <CHANGE>")
             && choose_text.contains(&open_id)
             && !choose_text.contains("branch=false")
             && !choose_text.contains("worktree=false")
@@ -6115,7 +6115,7 @@ fn startup_planning_only_surfaces_open_items_questions_lanes_and_recent_session_
     );
     assert!(
         text.contains(&format!(
-            "Inspect only: arc resume  (or arc catchup; arc rescue --session {sess})"
+            "Inspect only: arc catchup  (or arc catchup --session {sess})"
         )),
         "{text}"
     );
@@ -6196,82 +6196,93 @@ fn resume_without_matching_change_falls_back_to_planning_context_and_keeps_expli
     ]));
 
     assert!(!repo.root.join(".git/arc").exists());
-    let md = stdout(repo.arc(&repo.root).arg("resume"));
+    let text = stdout(repo.arc(&repo.root).arg("catchup"));
     assert!(
         !repo.root.join(".git/arc").exists(),
-        "bare resume planning fallback must not create .git/arc"
+        "bare catchup must not create .git/arc"
     );
     for expected in [
-        "# Planning Context",
-        "## Active Series",
-        "Prep Series",
-        "## Open Workbenches",
+        "recent sessions",
+        "active series",
+        "prep-series",
+        "workbenches (1 open)",
         "Scratch exploration",
-        "## Open Journal Items",
         &disc,
-        "## Open Questions",
+        "questions awaiting settlement",
         &q_arch,
-        "## Lanes",
+        "lanes:",
         "prep-lane",
-        "## Recent Sessions",
     ] {
-        assert!(md.contains(expected), "missing `{expected}` in:\n{md}");
+        assert!(text.contains(expected), "missing `{expected}` in:\n{text}");
     }
 
-    let j = json_stdout(repo.arc(&repo.root).args(["resume", "--json"]));
-    assert_eq!(j["schema"], "arc-resume/8", "{j}");
-    assert_eq!(j["mode"], "planning", "{j}");
-    assert_eq!(j["open_changes"], serde_json::json!([]), "{j}");
+    let j = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    assert_eq!(j["schema"], "arc-catchup/12", "{j}");
     assert_eq!(j["active_series"].as_array().unwrap().len(), 1, "{j}");
-    assert_eq!(j["open_workbenches"].as_array().unwrap().len(), 1, "{j}");
-    assert_eq!(j["open_items"].as_array().unwrap().len(), 1, "{j}");
-    assert_eq!(j["open_questions"].as_array().unwrap().len(), 1, "{j}");
-    assert_eq!(j["lanes"].as_array().unwrap().len(), 1, "{j}");
+    assert_eq!(
+        j["journal"]["workbenches"].as_array().unwrap().len(),
+        1,
+        "{j}"
+    );
+    assert_eq!(j["journal"]["open"].as_array().unwrap().len(), 1, "{j}");
+    assert_eq!(
+        j["journal"]["open_questions"].as_array().unwrap().len(),
+        1,
+        "{j}"
+    );
+    assert_eq!(j["journal"]["lanes"].as_array().unwrap().len(), 1, "{j}");
     assert!(!j["recent_sessions"].as_array().unwrap().is_empty(), "{j}");
     assert_eq!(
-        stdout(repo.arc(&repo.root).args(["resume", "--get", "mode"]))
-            .trim()
-            .trim_matches('"'),
-        "planning"
+        stdout(
+            repo.arc(&repo.root)
+                .args(["catchup", "--json", "--get", "schema"])
+        )
+        .trim()
+        .trim_matches('"'),
+        "arc-catchup/12"
     );
 
-    // (b) Git repo with multiple open changes in other worktrees: bare `arc resume`
-    // from repo root succeeds and lists open_changes instead of failing.
+    // (b) Git repo with multiple open changes in other worktrees: bare `arc catchup`
+    // from repo root succeeds and lists open changes instead of failing.
     let c1 = begin_change(&repo, "alpha-work", None);
     let (c2, wt2, _) = change_with_patchset(&repo, "beta-work");
     stdout(
         repo.arc(&repo.root)
             .args(["progress", "link", "prep-series", "i1", &c1]),
     );
-    let root_md = stdout(repo.arc(&repo.root).arg("resume"));
-    assert!(root_md.contains("## Open Changes"), "{root_md}");
-    assert!(root_md.contains(&c1), "{root_md}");
-    assert!(root_md.contains(&c2), "{root_md}");
-    assert!(root_md.contains("no-patchset"), "{root_md}");
-    assert!(root_md.contains("snapshotted"), "{root_md}");
+    let root_text = stdout(repo.arc(&repo.root).arg("catchup"));
+    assert!(root_text.contains(&c1), "{root_text}");
+    assert!(root_text.contains(&c2), "{root_text}");
 
-    let root_json = json_stdout(repo.arc(&repo.root).args(["resume", "--json"]));
-    assert_eq!(root_json["schema"], "arc-resume/8", "{root_json}");
-    assert_eq!(root_json["mode"], "planning", "{root_json}");
+    let root_json = json_stdout(repo.arc(&repo.root).args(["catchup", "--json"]));
+    assert_eq!(root_json["schema"], "arc-catchup/12", "{root_json}");
     assert_eq!(
-        root_json["open_changes"].as_array().unwrap().len(),
-        2,
+        root_json["ledger"]["opened"].as_array().unwrap().len(),
+        1,
+        "{root_json}"
+    );
+    assert_eq!(
+        root_json["ledger"]["needs-review"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
         "{root_json}"
     );
 
-    // Inside a change worktree, `arc resume --json` still resolves that change.
-    let wt_json = json_stdout(repo.arc(&wt2).args(["resume", "--json"]));
+    // Inside a change worktree, `arc catchup <id> --json` returns the change view.
+    let wt_json = json_stdout(repo.arc(&wt2).args(["catchup", &c2, "--json"]));
     assert_eq!(wt_json["schema"], "arc-resume/8", "{wt_json}");
     assert_eq!(wt_json["mode"], "change", "{wt_json}");
     assert_eq!(wt_json["status"]["change_id"], c2, "{wt_json}");
 
     // (c) Explicit missing change still errors cleanly.
     repo.arc(&repo.root)
-        .args(["resume", "nonexistent-change"])
+        .args(["catchup", "nonexistent-change"])
         .assert()
         .failure();
 
-    // (d) Outside Git: bound local journal succeeds in planning mode; unbound fails.
+    // (d) Outside Git: bound local journal succeeds; unbound fails.
     let bound = repo.home.join("bound-planning");
     fs::create_dir(&bound).unwrap();
     stdout(repo.arc(&bound).args(["journal", "bind"]));
@@ -6284,18 +6295,25 @@ fn resume_without_matching_change_falls_back_to_planning_context_and_keeps_expli
         "--body-file",
         note_src.to_str().unwrap(),
     ]));
-    let bound_json = json_stdout(repo.arc(&bound).args(["resume", "--json"]));
-    assert_eq!(bound_json["schema"], "arc-resume/8", "{bound_json}");
-    assert_eq!(bound_json["mode"], "planning", "{bound_json}");
+    let bound_json = json_stdout(repo.arc(&bound).args(["catchup", "--json"]));
+    assert_eq!(bound_json["schema"], "arc-catchup/12", "{bound_json}");
     assert_eq!(
-        bound_json["open_items"].as_array().unwrap().len(),
+        bound_json["journal"]["open"].as_array().unwrap().len(),
         1,
         "{bound_json}"
     );
 
     let unbound = repo.home.join("unbound-planning");
     fs::create_dir(&unbound).unwrap();
-    repo.arc(&unbound).arg("resume").assert().failure();
+    repo.arc(&unbound).arg("catchup").assert().failure();
+
+    // Retired `arc resume` refuses with exit 2 and names `arc catchup`.
+    repo.arc(&repo.root)
+        .arg("resume")
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(predicates::str::contains("arc catchup"));
 }
 
 #[test]

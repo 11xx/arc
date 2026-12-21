@@ -770,7 +770,7 @@ fn bail_ambiguous(commit: &str, ids: &[&str]) -> anyhow::Error {
     sorted.sort_unstable();
     sorted.dedup();
     anyhow::anyhow!(
-        "commit {commit} belongs to several changes ({}); name one with `arc cost show <change>`",
+        "commit {commit} belongs to several changes ({}); name one with `arc run cost show <change>`",
         sorted.join(", ")
     )
 }

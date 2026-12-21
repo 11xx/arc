@@ -478,7 +478,7 @@ pub fn markdown(
     if let Some(attempt) = &report.pending_landing {
         let _ = writeln!(
             w,
-            "- **Pending landing** `{attempt}`: finish it with `arc land --recover {attempt}`"
+            "- **Pending landing** `{attempt}`: finish it with `arc integrate --recover {attempt}`"
         );
     }
     if let Some(lands_with) = &report.lands_with {
@@ -2004,7 +2004,7 @@ pub fn blocker_explanation(state: &ChangeState, report: &StatusReport) -> String
                 let attempt = report.pending_landing.as_deref().unwrap_or("?");
                 let _ = writeln!(
                     out,
-                    "  - landing {attempt} holds this change; finish it with `arc land --recover \
+                    "  - landing {attempt} holds this change; finish it with `arc integrate --recover \
                      {attempt}`"
                 );
             }
@@ -2327,7 +2327,7 @@ pub fn next_step(report: &StatusReport) -> String {
         return format!("{code}; ask a reviewer independent of the contributors to run: {review}");
     }
     let external = format!(
-        "arc external verdict {change} --verdict <verdict> --decided-by <who> --reference <ref> --revision <revision>"
+        "arc rounds external verdict {change} --verdict <verdict> --decided-by <who> --reference <ref> --revision <revision>"
     );
     let step = match code.split_once(':').unwrap_or((code, "")) {
         ("snapshot_replayed_head", _) => format!("arc snapshot {change} --verify; obtain fresh review or declare debt for the recorded patchset"),
@@ -2347,12 +2347,12 @@ pub fn next_step(report: &StatusReport) -> String {
         ("restore_target", target) => format!(
             "restore target branch {target}; the change is judged by the declarations on it"
         ),
-        ("recover_landing", attempt) => format!("arc land --recover {attempt}"),
+        ("recover_landing", attempt) => format!("arc integrate --recover {attempt}"),
         ("land_together", _) | ("withdraw_lands_with", _) => report
             .lands_with
             .as_ref()
             .map(|lands_with| lands_with.remedy(change))
-            .unwrap_or_else(|| format!("arc land {change}")),
+            .unwrap_or_else(|| format!("arc integrate --together {change}")),
         ("repair_blockers", _) => {
             let withdrawals: String = dependencies_with_status(report, "wedged")
                 .map(|dependency| format!(" --remove-blocked-by {dependency}"))
@@ -2368,7 +2368,7 @@ pub fn next_step(report: &StatusReport) -> String {
             } else {
                 open.join(", ")
             };
-            format!("wait for {waiting} to integrate; arc blocker-status {change} reports them")
+            format!("wait for {waiting} to integrate; arc is-blocked {change} --json reports them")
         }
         ("reauthor", commit) => format!(
             "commit {commit}: {}, then: arc snapshot {change}",
@@ -2378,7 +2378,7 @@ pub fn next_step(report: &StatusReport) -> String {
         ("snapshot", _) => format!("arc snapshot {change}"),
         ("triage_round_limit", _) => {
             let growth = if report.scope_growth_tripped() { " and scope growth threshold" } else { "" };
-            format!("review round limit{growth} reached. The lead should run arc findings {change} and decide whether to narrow the repair, defer findings or extend the limit with arc review-rounds {change} <N|unlimited>")
+            format!("review round limit{growth} reached. The lead should run arc findings {change} and decide whether to narrow the repair, defer findings or extend the limit with arc rounds limit {change} <N|unlimited>")
         }
         ("triage_scope_growth", _) => format!(
             "scope growth threshold reached. The lead should run arc findings {change}, inspect the diff and decide whether to narrow the repair or revise the brief and run arc snapshot {change}"
@@ -2392,7 +2392,7 @@ pub fn next_step(report: &StatusReport) -> String {
                 "address blocking finding {finding}, then: arc resolve {change} {finding} --status resolved"
             )
         }
-        ("release_hold", hold) => format!("arc release-hold {change} {hold}"),
+        ("release_hold", hold) => format!("arc hold {change} --release {hold}"),
         ("run_gate", gate) => format!("arc verify {change} --gate {gate}"),
         ("clean_worktree", gate) => format!(
             "commit or discard the worktree's uncommitted edits, then: arc verify {change} --gate {gate}"

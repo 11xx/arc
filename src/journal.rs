@@ -1089,25 +1089,9 @@ pub enum JournalCmd {
         #[arg(long = "scope", value_name = "TEXT")]
         operative_scope: Option<String>,
     },
-    /// Record something that went wrong in the running of work, not in the
-    /// code, so a decision's revisit trigger can fire on evidence
-    Incident {
-        #[command(flatten)]
-        write: KindWrite,
-    },
     /// Record a durable fact, surfaced by `catchup` every session.
     /// --global selects the operator journal; bodies are read with show.
     Memory {
-        #[command(flatten)]
-        write: KindWrite,
-    },
-    /// Park a proposal that is real but not now
-    Later {
-        #[command(flatten)]
-        write: KindWrite,
-    },
-    /// Record a review performed outside the ledger
-    Review {
         #[command(flatten)]
         write: KindWrite,
     },
@@ -1221,35 +1205,6 @@ pub enum JournalCmd {
     /// A standing distinct link to a whole file excludes only that pair from
     /// comparisons while both bodies match. Larger groups name excluded pairs.
     Reconcile(reconcile::Options),
-    /// Filed artifacts grouped by their writing session, with source references,
-    /// changes that took them up, and consumption outcomes (arc-journal-filed/1).
-    /// Direct writes and published transition successors retain their original writers,
-    /// including imported and spool-promoted artifacts. Successors name the
-    /// artifact they supersede. A successor must carry its supersedes link and
-    /// match the complete staged body or have its source's recorded retirement.
-    /// Unverified intents are omitted; journal doctor reports pending transitions.
-    /// Each item counts appended evidence and lists typed relations in JSON,
-    /// including withdrawals. Open actionable
-    /// items are stale after the threshold of recorded inactivity; active
-    /// claims and evidence suppress staleness, and a pinned item is never stale. Plain reads record no activity.
-    /// Records no events; ledger reads do not require a parseable append policy.
-    /// Ledger discovery or access errors prevent reporting fates and counts.
-    /// The operator journal and projects outside Git can report journal evidence alone.
-    /// Recorded models that are missing, placeholders or session ids print as
-    /// model not recorded, qualified by the harness when it is established.
-    /// JSON sessions retain raw models with model_recorded: false when no model
-    /// is recorded; valid models omit the flag.
-    Filed {
-        /// Filter by an exact writing or source session id, only when explicitly typed
-        #[arg(long)]
-        session: Option<String>,
-        /// Mark open actionable items stale beyond this many days
-        #[arg(long, default_value = "14")]
-        stale: u64,
-        /// Emit structured JSON instead of text
-        #[arg(long)]
-        json: bool,
-    },
     /// Add a position block to an artifact and emit a typed `position` event.
     /// `--stance` writes the `Position: for | against | amend` line above the
     /// body; without it, the body can provide that line itself. `--accepts
@@ -1842,35 +1797,6 @@ pub enum JournalCmd {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Newest-first artifacts plus the most recently appended journal tail (read-only)
-    /// Incomplete successors carry availability `pending-transition` in
-    /// arc-journal-catchup/9.
-    /// Open workbenches are listed beside the lanes, as `journal workbench
-    /// list` lists them; `--archived` lists none.
-    /// Text warns when the running build revision differs from an arc checkout.
-    /// Records no events; ledger reads do not require a parseable append policy.
-    /// Recorded models that are missing, placeholders or session ids print as
-    /// model not recorded, qualified by the harness when it is established.
-    /// JSON production identities retain raw models with model_recorded: false
-    /// when missing, placeholders or session ids; valid models omit the flag.
-    Catchup {
-        /// Cap the artifact list and journal tail (default 20)
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Emit structured JSON instead of text
-        #[arg(long)]
-        json: bool,
-        /// List cold archived artifacts (the journal tail remains hot)
-        #[arg(long)]
-        archived: bool,
-    },
-    /// List live shared project memories newest first
-    /// Records no events; ledger reads do not require a parseable append policy.
-    Memories {
-        /// Emit structured JSON instead of text
-        #[arg(long)]
-        json: bool,
-    },
     /// List actionable artifacts in primary, later, feature-request, and feedback tiers
     ///
     /// Incomplete successors appear separately as pending transitions; they
@@ -1908,11 +1834,11 @@ pub enum JournalCmd {
         /// Restrict to one kind (with `--inventory`, restricts to one actionable kind)
         #[arg(long, value_parser = parse_journal_kind_filter)]
         kind: Option<String>,
-        /// Exclude consumed artifacts (with `--kind memory`, matches `arc journal memories`)
+        /// Exclude consumed artifacts (with `--kind memory`, matches the active memory view)
         #[arg(long, conflicts_with_all = ["filed", "inventory", "archived"])]
         active: bool,
         /// Group filed artifacts by writing session with sources, changes, and
-        /// consumption outcomes (`arc-journal-filed/1`, matching `arc journal filed`)
+        /// consumption outcomes (`arc-journal-filed/1`)
         #[arg(long, conflicts_with_all = ["kind", "inventory", "archived", "file"])]
         filed: bool,
         /// Filter `--filed` by an exact writing or source session id, only when explicitly typed
@@ -1922,7 +1848,7 @@ pub enum JournalCmd {
         #[arg(long, requires = "filed")]
         stale: Option<u64>,
         /// Project orthogonal lifecycle facts and ledger coverage
-        /// (`arc-journal-inventory/6`, matching `arc journal inventory`)
+        /// (`arc-journal-inventory/6`)
         #[arg(long, conflicts_with = "filed")]
         inventory: bool,
         /// Inspect one exact artifact under `--inventory`
@@ -1932,27 +1858,6 @@ pub enum JournalCmd {
         #[arg(long, conflicts_with = "filed")]
         archived: bool,
         /// Emit structured JSON instead of text
-        #[arg(long)]
-        json: bool,
-    },
-    /// Project one observation of journal artifacts and their orthogonal
-    /// lifecycle facts. Hot storage is the default; `--archived` is explicit.
-    /// Incomplete successors have availability `pending-transition`.
-    /// Records no events; ledger reads do not require a parseable append policy.
-    /// Recorded models that are missing, placeholders or session ids print as
-    /// model not recorded, qualified by the harness when it is established.
-    /// JSON production identities retain raw models with model_recorded: false
-    /// when missing, placeholders or session ids; valid models omit the flag.
-    Inventory {
-        /// Inspect one exact artifact instead of the selected actionable set.
-        file: Option<String>,
-        /// Select the cold archive, including terminal and unresolved rows.
-        #[arg(long)]
-        archived: bool,
-        /// Restrict the selected set to one actionable kind.
-        #[arg(long)]
-        kind: Option<String>,
-        /// Emit the versioned JSON projection.
         #[arg(long)]
         json: bool,
     },
@@ -2000,7 +1905,7 @@ pub enum JournalCmd {
         /// An artifact or entry address, or a topic
         filename: String,
         /// Resolve the newest artifact filed under this exact topic (hot before
-        /// cold archive), matching `arc journal latest <topic>`. Inside one
+        /// cold archive). Inside one
         /// timestamp second a transition's terminal successor is preferred,
         /// then recording order, never the filename suffix. JSON emits
         /// `arc-journal-latest/1`
@@ -2033,25 +1938,6 @@ pub enum JournalCmd {
         /// `corrected` (field and value pairs in force), `retracted`,
         /// `retraction_note`, and `entry`: for a position or evidence, the
         /// object `arc-journal-artifact/3` lists for it; otherwise null.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Resolve the newest artifact filed under one topic and print it, so a
-    /// workflow that appends continuations under a stable topic can read its
-    /// own tail back without reproducing arc's ordering rules. The topic must
-    /// match exactly; a similarly prefixed topic never matches. The hot
-    /// journal wins over the cold archive whenever both hold a match. Inside
-    /// one timestamp second a transition's terminal successor is preferred,
-    /// and otherwise the order the event log recorded the artifacts in
-    /// decides; a numeric filename suffix is never an ordering of its own.
-    /// Records no events; ledger reads do not require a parseable append policy.
-    Latest {
-        /// Kebab-case topic slug, matched exactly
-        topic: String,
-        /// Restrict to one artifact kind, including kinds no longer written
-        #[arg(long)]
-        kind: Option<String>,
-        /// Emit the resolved identity alongside the body as JSON
         #[arg(long)]
         json: bool,
     },
@@ -2587,20 +2473,15 @@ impl JournalCmd {
             JournalCmd::Dir { .. }
             | JournalCmd::Doctor { .. }
             | JournalCmd::Source { .. }
-            | JournalCmd::Filed { .. }
             | JournalCmd::Reconcile(_)
             | JournalCmd::Scaffolds { .. }
             | JournalCmd::Questions { .. }
             | JournalCmd::Events { .. }
-            | JournalCmd::Catchup { .. }
-            | JournalCmd::Memories { .. }
             | JournalCmd::Pins { .. }
             | JournalCmd::Render { .. }
             | JournalCmd::Open { .. }
             | JournalCmd::List { .. }
-            | JournalCmd::Inventory { .. }
             | JournalCmd::Show { .. }
-            | JournalCmd::Latest { .. }
             | JournalCmd::Export { .. }
             | JournalCmd::Stamp => false,
             JournalCmd::Discussion { write, .. } => !write.topic.ends_with(".md"),
@@ -2794,10 +2675,7 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             rounds,
             operative_scope.as_deref(),
         ),
-        JournalCmd::Incident { write } => write_kind(ctx, JournalKind::Incident, write),
         JournalCmd::Memory { write } => write_kind(ctx, JournalKind::Memory, write),
-        JournalCmd::Later { write } => write_kind(ctx, JournalKind::Later, write),
-        JournalCmd::Review { write } => write_kind(ctx, JournalKind::Review, write),
         JournalCmd::Feedback { write } => write_kind(ctx, JournalKind::Feedback, write),
         JournalCmd::Log {
             topic,
@@ -2835,11 +2713,6 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             };
             source_report(ctx, &origin, item_key.as_deref(), json)
         }
-        JournalCmd::Filed {
-            session,
-            stale,
-            json,
-        } => filed(ctx, session.as_deref(), stale, json),
         JournalCmd::Reconcile(options) => reconcile::run(ctx, global, options),
         JournalCmd::Position {
             filename,
@@ -3034,12 +2907,6 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
             questions(ctx, handle.as_deref(), json, html_output)
         }
         JournalCmd::Events { limit } => events(ctx, limit),
-        JournalCmd::Catchup {
-            limit,
-            json,
-            archived,
-        } => catchup(ctx, limit.unwrap_or(20), json, archived),
-        JournalCmd::Memories { json } => memories(ctx, json),
         JournalCmd::Open { kind, json } => open(ctx, kind, json),
         JournalCmd::List {
             kind,
@@ -3064,12 +2931,6 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
                 list(ctx, kind, active, archived, json)
             }
         }
-        JournalCmd::Inventory {
-            file,
-            archived,
-            kind,
-            json,
-        } => inventory(ctx, file.as_deref(), archived, kind.as_deref(), json),
         JournalCmd::Show {
             filename,
             latest: is_latest,
@@ -3082,7 +2943,6 @@ pub fn run(ctx: &Ctx, cmd: JournalCmd, global: bool) -> Result<i32> {
                 show(ctx, &filename, json)
             }
         }
-        JournalCmd::Latest { topic, kind, json } => latest(ctx, &topic, kind.as_deref(), json),
         JournalCmd::Discussion { write, json } => {
             if write.topic.ends_with(".md") {
                 let flags = discussion_write_flags(&write);
@@ -9913,31 +9773,37 @@ pub(crate) fn recent_sessions_from(
         target.merge_models_from(&row);
         target.observe(row.last_activity, row.model.as_deref());
     }
-    let store = ctx.store()?;
-    let mut writers = match store.orientation_repository_writers() {
-        Ok(writers) => writers,
-        Err(error) => {
-            unavailable.push(format!("repository events: {error:#}"));
-            Vec::new()
-        }
+    let store = match Store::discover_existing_for_reading(&ctx.cwd) {
+        Ok(store) => store,
+        Err(error) if crate::context::not_inside_git_repository(&error) => None,
+        Err(error) => return Err(error),
     };
-    let read = store.read()?;
-    for change in read.change_ids()? {
-        match read.writers(&change) {
-            Ok(held) => writers.extend(held),
-            Err(error) => unavailable.push(format!("change {change}: {error:#}")),
+    if let Some(store) = store {
+        let mut writers = match store.orientation_repository_writers() {
+            Ok(writers) => writers,
+            Err(error) => {
+                unavailable.push(format!("repository events: {error:#}"));
+                Vec::new()
+            }
+        };
+        let read = store.read()?;
+        for change in read.change_ids()? {
+            match read.writers(&change) {
+                Ok(held) => writers.extend(held),
+                Err(error) => unavailable.push(format!("change {change}: {error:#}")),
+            }
         }
-    }
-    for writer in writers {
-        let (harness, session) = (writer.harness.as_str(), writer.session.as_str());
-        if present(session).is_none() || present(harness).is_none() {
-            continue;
+        for writer in writers {
+            let (harness, session) = (writer.harness.as_str(), writer.session.as_str());
+            if present(session).is_none() || present(harness).is_none() {
+                continue;
+            }
+            let row = rows
+                .entry((harness.to_string(), session.to_string()))
+                .or_insert_with(|| RecentSession::new(harness, session));
+            row.has_recorded_activity = true;
+            row.observe(Some(writer.created_at), writer.model.as_deref());
         }
-        let row = rows
-            .entry((harness.to_string(), session.to_string()))
-            .or_insert_with(|| RecentSession::new(harness, session));
-        row.has_recorded_activity = true;
-        row.observe(Some(writer.created_at), writer.model.as_deref());
     }
     let (dir, events) =
         match resolve_dir(&ctx.cwd).and_then(|dir| read_events(&dir).map(|events| (dir, events))) {
@@ -19237,7 +19103,7 @@ fn promote_memory(ctx: &Ctx, filename: &str) -> Result<i32> {
     let _destination_lock = lock_journal_transition(&global)?;
     let events = read_events(&project)?;
     if !open_artifact_claims(&events, filename).is_empty() {
-        bail!("{filename} carries open claims; release each with `arc release-claim {filename} --outcome paused|abandoned|expired` before promotion");
+        bail!("{filename} carries open claims; release each with `arc claim {filename} --release --outcome paused|abandoned|expired` before promotion");
     }
     if !unanswered_questions(&events, filename).is_empty() {
         bail!("cannot promote a memory with unanswered questions");
@@ -19354,26 +19220,8 @@ fn render_global_memories(memories: &[ArtifactEntry]) {
     }
 }
 
-fn memories(ctx: &Ctx, json: bool) -> Result<i32> {
-    let dir = resolve_dir(&ctx.cwd)?;
-    let memories = live_memories(&dir)?;
-    if json {
-        #[derive(Serialize)]
-        struct Memories {
-            dir: String,
-            memories: Vec<ArtifactEntry>,
-        }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&Memories {
-                dir: dir.display().to_string(),
-                memories,
-            })?
-        );
-    } else {
-        render_memories(&memories);
-    }
-    Ok(0)
+pub(crate) fn catchup_view(ctx: &Ctx, limit: usize, json: bool, archived: bool) -> Result<i32> {
+    catchup(ctx, limit, json, archived)
 }
 
 fn catchup(ctx: &Ctx, limit: usize, json: bool, archived: bool) -> Result<i32> {
@@ -19945,22 +19793,6 @@ impl OpenItems {
             .filter_map(|entry| entry.age_seconds)
             .max()
             .map(|seconds| seconds / 86_400)
-    }
-
-    /// The primary tier's newest entries as `(file, kind, heading-or-topic)`,
-    /// for callers that surface a pointer rather than the whole queue.
-    pub(crate) fn primary_preview(&self, limit: usize) -> Vec<(String, String, String)> {
-        self.open
-            .iter()
-            .take(limit)
-            .map(|entry| {
-                (
-                    entry.file.clone(),
-                    entry.kind.clone().unwrap_or_default(),
-                    entry.heading.clone().unwrap_or_else(|| entry.topic.clone()),
-                )
-            })
-            .collect()
     }
 }
 
@@ -22787,7 +22619,7 @@ fn show_topic(ctx: &Ctx, topic: &str, json: bool) -> Result<i32> {
         }
         bail!(
             "no live artifact under topic {topic:?}\n\
-             tip: `arc journal latest {topic}` also searches the cold archive, \
+             tip: `arc journal show --latest {topic}` also searches the cold archive, \
              `arc journal list` browses them all"
         );
     }

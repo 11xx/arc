@@ -445,7 +445,7 @@ fn the_table_total_is_the_json_union_and_direct_figure() {
         !text_line(&text, "unattributed shared (1 session)").is_empty(),
         "{text}"
     );
-    assert!(text.contains("arc cost show --detail"), "{text}");
+    assert!(text.contains("arc run cost show --detail"), "{text}");
     for line in text.lines() {
         assert!(line.chars().count() <= 120, "{line}");
     }

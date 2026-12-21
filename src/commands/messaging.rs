@@ -264,7 +264,7 @@ impl DebtSummary {
             }
             let omitted = self.entries.len().saturating_sub(limit);
             if omitted > 0 {
-                println!("  +{omitted} more — arc debt-list");
+                println!("  +{omitted} more: arc list --debt");
             }
         }
     }
@@ -1084,125 +1084,8 @@ pub(crate) fn render_deferred(deferred: &[crate::inbox::DeferredRow]) {
     }
 }
 
-pub fn inbox(ctx: &Ctx, assigned_to: Option<String>, json: bool) -> Result<()> {
-    let store = ctx.store()?;
-    let shared_states = store.readable_orientation_states_shared()?;
-    let all_readable = store.has_clean_shared_orientation_states();
-    let hint = Some(crate::journal::SharedStatesHint {
-        store_root: &store.root,
-        states: &shared_states,
-        all_readable,
-    });
-    let (inbox_res, unowned_res, journal) = std::thread::scope(|scope| {
-        let journal_handle = scope.spawn(|| journal_backlog(ctx, hint));
-        let unowned_handle = scope.spawn(|| {
-            let forks = crate::commands::fork::list_entries(ctx).unwrap_or_default();
-            crate::context::unowned_surface_with(ctx, &shared_states, &forks)
-        });
-        let inbox_res = collect_inbox(ctx, &store, assigned_to.as_deref());
-        let unowned_res = unowned_handle
-            .join()
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("unowned surface panicked")));
-        let journal = journal_handle.join().unwrap_or(None);
-        (inbox_res, unowned_res, journal)
-    });
-    let mut inbox = inbox_res?;
-    if let Ok(unowned) = unowned_res {
-        inbox.absorb_unowned(unowned);
-    }
-    inbox.journal = journal;
-
-    if json {
-        println!("{}", serde_json::to_string_pretty(&inbox)?);
-    } else {
-        for (name, rows) in inbox.sections() {
-            println!("## {name}");
-            if rows.is_empty() {
-                println!("  (none)");
-            }
-            if name == "debt-owed" && !inbox.debt_owed_by_kind.is_empty() {
-                println!(
-                    "  by kind: {}",
-                    crate::inbox::DebtKindCount::render(&inbox.debt_owed_by_kind)
-                );
-                if !inbox.debt_owed_by_importance.is_empty() {
-                    println!(
-                        "  by importance: {}",
-                        crate::inbox::DebtImportanceCount::render(&inbox.debt_owed_by_importance)
-                    );
-                }
-            }
-            for row in rows {
-                let claim_details = row
-                    .owner
-                    .as_ref()
-                    .zip(row.stage.as_deref())
-                    .zip(row.age_seconds)
-                    .map(|((owner, stage), age_seconds)| {
-                        format!(
-                            " [owner: {}/{}/{}; stage: {stage}; age: {age_seconds}s]",
-                            owner.actor, owner.harness, owner.session
-                        )
-                    })
-                    .unwrap_or_default();
-                let expanded = if row.scope_expanded {
-                    " [scope-expanded]"
-                } else {
-                    ""
-                };
-                println!(
-                    "  {}  {} → {}{}{}{expanded}",
-                    row.change_id,
-                    row.title,
-                    row.next_actor,
-                    claim_details,
-                    row.assigned_to
-                        .as_deref()
-                        .map(|a| format!(" [assigned: {a}]"))
-                        .unwrap_or_default()
-                );
-                if let Some(guards) = &row.review_guards {
-                    let summary = guards.summary();
-                    if !summary.is_empty() {
-                        println!("    {summary}");
-                    }
-                }
-                // A held row that cannot name its holds cannot be acted on:
-                // releasing one takes the event that set it.
-                for hold in &row.holds {
-                    println!(
-                        "    hold {} by {}: {}",
-                        hold.hold_event_id, hold.held_by, hold.reason
-                    );
-                }
-                if name == "debt-owed" {
-                    let importance = row
-                        .debt_importance
-                        .unwrap_or(DebtImportance::Normal)
-                        .as_str();
-                    println!(
-                        "    [{importance}] {}",
-                        crate::render::debt_line(
-                            row.debt_missing,
-                            row.debt_production.as_ref(),
-                            row.debt_coverage.as_deref(),
-                            row.debt_ineligible.as_ref(),
-                        )
-                    );
-                }
-            }
-        }
-        render_deferred(&inbox.deferred);
-        render_finding_deferrals(&inbox.finding_deferrals);
-        render_unowned(&inbox, None);
-        render_journal_backlog(inbox.journal.as_ref());
-    }
-    Ok(())
-}
-
-/// Branches and worktrees no owner names, so a session sees the work no queue
-/// could have reported. When `limit` is set, each section renders at most that
-/// many entries followed by a `(+N more)` count note.
+/// Display unowned branches, cleanup-candidate merged branches, and unowned
+/// worktrees, capping each section to `limit` entries with a `(+N more)` note.
 fn render_unowned(inbox: &crate::inbox::Inbox, limit: Option<usize>) {
     if !inbox.unowned_branches.is_empty() {
         println!("unowned branches ({}):", inbox.unowned_branches.len());
@@ -1276,51 +1159,6 @@ fn render_unowned(inbox: &crate::inbox::Inbox, limit: Option<usize>) {
 /// `limit` entries with a drill-down pointer when truncated.
 fn render_debts(summary: &DebtSummary, limit: usize, all: bool) {
     summary.render_summary(limit, all);
-}
-
-/// The journal's actionable queue, summarized for the inbox. A journal that
-/// cannot be resolved is not an error here: the inbox reports ledger state
-/// either way.
-pub(crate) fn journal_backlog(
-    ctx: &Ctx,
-    shared_states: Option<crate::journal::SharedStatesHint<'_>>,
-) -> Option<crate::inbox::JournalBacklog> {
-    let items = crate::journal::collect_open_with_states(ctx, None, false, shared_states).ok()?;
-    let (open, later, feature_requests) = items.tier_counts();
-    Some(crate::inbox::JournalBacklog {
-        dir: items.dir().to_string(),
-        open,
-        later,
-        feature_requests,
-        preview: items
-            .primary_preview(3)
-            .into_iter()
-            .map(|(file, kind, heading)| crate::inbox::JournalBacklogRow {
-                file,
-                kind,
-                heading,
-            })
-            .collect(),
-    })
-}
-
-pub(crate) fn render_journal_backlog(backlog: Option<&crate::inbox::JournalBacklog>) {
-    let Some(backlog) = backlog else {
-        return;
-    };
-    println!("## journal backlog");
-    if backlog.open == 0 && backlog.later == 0 && backlog.feature_requests == 0 {
-        println!("  (none)  {}", backlog.dir);
-        return;
-    }
-    println!(
-        "  {} open, {} later, {} feature-request  {}",
-        backlog.open, backlog.later, backlog.feature_requests, backlog.dir
-    );
-    for row in &backlog.preview {
-        println!("  {}  {}  {}", row.file, row.kind, row.heading);
-    }
-    println!("  full queue: arc journal open");
 }
 
 /// Forks this repository holds, from the journal's `fork-<slug>` markers
@@ -1517,10 +1355,7 @@ struct T3CheckoutResidue {
     hint: &'static str,
 }
 
-fn collect_t3_checkout_residue(
-    store: &crate::store::Store,
-    states: &BTreeMap<String, ChangeState>,
-) -> Vec<T3CheckoutResidue> {
+fn collect_t3_checkout_residue(states: &BTreeMap<String, ChangeState>) -> Vec<T3CheckoutResidue> {
     let mut residue = Vec::new();
     for state in states.values() {
         if state.closure.is_none() {
@@ -1533,26 +1368,20 @@ fn collect_t3_checkout_residue(
         if !wt_path.is_dir() {
             continue;
         }
-        // Orientation states load closed changes via CachedClosedSummary, which
-        // omits checkout_host and worktree_created. Re-load the full state only
-        // when a closed change's recorded worktree directory still exists.
-        let Ok(full) = store.state(&state.change_id) else {
-            continue;
-        };
-        let host_owned = full.checkout_host.as_deref() == Some("t3")
-            || (!full.worktree_created && crate::host::t3::is_linked_worktree(wt_path, wt_path));
+        let host_owned = state.checkout_host.as_deref() == Some("t3")
+            || (!state.worktree_created && crate::host::t3::is_linked_worktree(wt_path, wt_path));
         if !host_owned {
             continue;
         }
-        let outcome = match full.closure.as_ref().map(|c| c.outcome) {
+        let outcome = match state.closure.as_ref().map(|c| c.outcome) {
             Some(crate::model::Closure::Integrated) => "integrated",
             Some(crate::model::Closure::Abandoned) => "abandoned",
             Some(crate::model::Closure::Superseded) => "superseded",
             None => "closed",
         };
         residue.push(T3CheckoutResidue {
-            change_id: full.change_id,
-            branch: full.branch,
+            change_id: state.change_id.clone(),
+            branch: state.branch.clone(),
             path: wt_raw.to_string(),
             outcome,
             hint: "settle the T3 thread to release",
@@ -2405,10 +2234,11 @@ pub fn catchup(
             (Some(link), Ok(_)) => journal_files_matching_exact_link(&ctx.cwd, link),
             _ => BTreeSet::new(),
         };
-    let t3_checkout_residue = store
-        .as_ref()
-        .map(|store| collect_t3_checkout_residue(store, &states))
-        .unwrap_or_default();
+    let t3_checkout_residue = if store.is_some() {
+        collect_t3_checkout_residue(&states)
+    } else {
+        Vec::new()
+    };
     let provisional_integrations: Vec<_> = states
         .values()
         .flat_map(|state| crate::provisional::unresolved_at(state, chrono::Utc::now()))
@@ -2510,8 +2340,8 @@ pub fn catchup(
         );
     }
     crate::context::render_build_warning(&ctx.cwd);
-    if let Some(store) = &store {
-        if let Ok(Some(change_id)) = crate::context::infer_change(store, &ctx.cwd) {
+    if store.is_some() {
+        if let Ok(Some(change_id)) = crate::context::infer_change_in(&states, &ctx.cwd) {
             println!(
                 "hint: this worktree holds {change_id}; run `arc catchup {change_id}` for change summary"
             );
@@ -2774,7 +2604,7 @@ pub fn catchup(
     print!("{}", crate::guide::blocker_pointers(&instruction_blockers));
     match &filed {
         Ok(report) if report.stale_count > 0 => println!(
-            "{} filed items untouched for >14 days — arc journal filed --stale 14",
+            "{} filed items untouched for >14 days: arc journal list --filed --stale 14",
             report.stale_count
         ),
         Err(error) => println!("filed items: unavailable ({error:#})"),
@@ -2801,7 +2631,7 @@ pub fn catchup(
     .into_iter()
     .any(|n| n > unowned_limit)
     {
-        println!("Full branch and worktree lists: arc inbox");
+        println!("Full branch and worktree lists: arc catchup --all");
     }
     if all {
         render_journal(None);

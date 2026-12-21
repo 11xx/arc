@@ -238,8 +238,12 @@ fn plan_acceptance(
     if let Some(dir) = &args.custody_dir {
         preview_argv.extend(["--custody-dir".into(), dir.clone()]);
     }
-    let (bytes, bundle, sidecar, preview) =
-        step(result, ctx, "import-preview", preview_argv, || {
+    let (bytes, bundle, sidecar, preview) = step(
+        result,
+        ctx,
+        "import-preview",
+        preview_argv,
+        || {
             let bytes = if args.input == "-" {
                 let mut bytes = Vec::new();
                 std::io::stdin().read_to_end(&mut bytes)?;
@@ -274,7 +278,7 @@ fn plan_acceptance(
                     format!(
                         "missing {} object {}{extra}; fetch the delivery's Git objects before \
                          accepting (for non-branch objects such as evaluated-tree, keep, or \
-                         retained pins, export with `arc export {} --output <bundle> --git-bundle \
+                         retained pins, export with `arc replica bundle export {} --output <bundle> --git-bundle \
                          <objects.bundle>` on the sender and unpack with `git bundle unbundle \
                          <objects.bundle>` here)",
                         first.role, first.oid, validated.bundle.change_id
@@ -300,7 +304,8 @@ fn plan_acceptance(
                 );
             }
             Ok((bytes, validated, sidecar, preview.output))
-        })?;
+        },
+    )?;
     result.custody = preview.custody;
     if let (Some(binding), None) = (&bundle.bundle.custody, &sidecar) {
         result.next_steps.push(format!(
@@ -634,7 +639,7 @@ fn validate_recovery(
         || moved.old != expected
         || (head != moved.old && head != moved.new)
     {
-        return refuse(1, "pending rewrite does not prepare this delivered branch; inspect arc rewrite recovery before accepting");
+        return refuse(1, "pending rewrite does not prepare this delivered branch; inspect arc history rewrite recovery before accepting");
     }
     if intent
         .refs
@@ -715,6 +720,7 @@ fn replay(state: &ChangeState, branch: &str) -> String {
 
 fn acceptance_argv(args: &AcceptArgs) -> Vec<String> {
     let mut argv = command([
+        "replica",
         "accept",
         &args.input,
         "--branch",
@@ -1312,7 +1318,7 @@ fn execute_acceptance(
         if code != 0 {
             return refuse(
                 code,
-                "scoped signing refused; retry arc rewrite sign in the bound checkout",
+                "scoped signing refused; retry arc history rewrite sign in the bound checkout",
             );
         }
         Ok(())

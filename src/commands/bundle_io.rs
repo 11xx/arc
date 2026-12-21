@@ -575,7 +575,7 @@ fn import_events(
                 bail!(
                     "missing bundled Git objects:\n{report}\nfetch these objects (for non-branch \
                      objects such as evaluated-tree, keep, or retained pins, export with \
-                     `arc export {} --output <bundle> --git-bundle <objects.bundle>` and unpack \
+                     `arc replica bundle export {} --output <bundle> --git-bundle <objects.bundle>` and unpack \
                      with `git bundle unbundle <objects.bundle>`) or use --provenance-only; \
                      nothing was imported",
                     validated.bundle.change_id

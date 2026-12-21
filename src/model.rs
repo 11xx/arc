@@ -1294,7 +1294,7 @@ pub enum DebtMissing {
     MergeResolutionUnread,
     /// An approved patchset, then authored work nobody read.
     RepairUnread,
-    /// An approved patchset that `arc land` replayed without conflict onto a
+    /// An approved patchset that `arc integrate --together` replayed without conflict onto a
     /// base it was not reviewed on: the edit was read, the context it landed
     /// in was not. Derived, never declared.
     ReplayedUnread,

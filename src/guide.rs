@@ -123,7 +123,7 @@ SAY WHO YOU ARE (before the first write)
   history prefix. Change exports stop below unresolved reservations, so a
   prefix cannot cross an event awaiting publication. An import that changes
   that prefix requires a full export.
-  `messages --since` filters recording timestamps, which imports preserve;
+  `message --list --since` filters recording timestamps, which imports preserve;
   recover older imported messages by reading without that filter. Other
   timestamp views describe recorded clocks rather than local arrival order.
   `events --id ID` resolves one exact event ID across repository and change raw
@@ -235,7 +235,7 @@ SAY WHO YOU ARE (before the first write)
   exact parent and child (a parent result, a matching task notification
   including killed tasks, or finished metadata with a usable timestamped
   ending). Writes emit this diagnostic once on stderr when model attribution is
-  withheld, and `arc rescue --transcript` reports it under `Subagents:` and
+  withheld, and `arc catchup --transcript` reports it under `Subagents:` and
   `transcript.lineage_diagnostic`. For a corroborated Claude recording without a
   model selection, `arc env` and write-time model resolution re-read every
   50 ms for up to 1 second to allow the model-bearing record to reach disk.
@@ -273,7 +273,7 @@ FROM A WORKSPACE ROOT (outside a project)
   arc workspace inbox --here
                        Each project's count of open actionable filings untouched
                        for more than 14 days, including projects with no ledger.
-                       `arc journal filed --stale 14` lists their fates.
+                       `arc journal list --filed --stale 14` lists their fates.
                        Each registered project's predicate buckets, observed
                        from that project's own checkout; the same --under and
                        --here scope selects the same set as the backlog.
@@ -435,7 +435,7 @@ FROM A WORKSPACE ROOT (outside a project)
                        `arc journal unarchive`.
 
 ORIENT INSIDE A PROJECT (start here, in this order)
-  arc resume --startup [CHANGE] [--json]
+  arc catchup --startup [CHANGE] [--json]
     First read after a context switch or when onboarding a cold session. No
     handoff or recording required. CHANGE or --change selects a local change,
     including a closed one. If both appear they must resolve to the same ID. An
@@ -477,15 +477,15 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     evidence stays unknown. Each active guard reports its decision state,
     action, remaining prerequisite and event reference when known. Inspect
     review_guards in status for actor, rationale reference and history.
-    Use ordinary `arc resume` for the full brief and journal context; without
-    a matching change (or outside Git with a bound journal), bare `arc resume`
+    Use `arc catchup [CHANGE]` for the change summary and journal context; without
+    a matching change (or outside Git with a bound journal), bare `arc catchup`
     falls back to planning context (`mode: "planning"` on `arc-resume/8`).
 
     For advisory_handoff, inspect `arc journal show FILE`. --journal
     shows its reverse link even after archival. See arc guide ending.
 
-  arc resume --startup --journal FILE [--json]
-  arc resume --startup --item SERIES:ITEM [--json]
+  arc catchup --startup --journal FILE [--json]
+  arc catchup --startup --item SERIES:ITEM [--json]
     Inspect planning work without opening a change. Choose one bare local
     journal filename, or one progress series name or filename and exact
     item ID. These selectors exclude each other, CHANGE, --change and
@@ -494,7 +494,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     Without a selection, local events supply active series, open workbenches,
     four recent_retirements, and compact planning signals (`open_items`,
     `open_questions`, `active_lanes`, `recent_session`) with pointers to
-    `arc resume`, `arc catchup`, or `arc rescue --session <id>`.
+    `arc catchup`, or `arc catchup --session <id>`.
     Open rows can have consumed local sources (open_with_consumed_source).
     Retirement and source consumption are separate from completion. Foreign
     and missing links count as unknown on retired rows. Check arc progress.
@@ -529,10 +529,10 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     status. An exact local discussion also links the briefs citing its
     operator answers. Subject-only reads leave correction delivery unchecked.
     Activity totals include omitted runs. An ending gives no evidence of
-    delivery, approval or integration. Use `arc messages --change CHANGE`
+    delivery, approval or integration. Use `arc message --change CHANGE --list`
     and `arc status CHANGE` for local correspondence and proof.
 
-  arc resume --startup --subject-only CHANGE [--json]
+  arc catchup --startup --subject-only CHANGE [--json]
     Inspect a known exact ID, positional or --change. Supply the same literal
     if using both. No prefixes, inference or chooser. Refresh the subject
     binding each time the task, repository, checkout or context changes.
@@ -552,7 +552,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     also needs replay substitution. When either is unchecked, status is null.
     Live guards, references and recovery facts including the unproved item
     count can still be available. Repeat without --subject-only for routing.
-  arc resume --startup --startup-context GENERATION [--since FILE --since-sha256 HEX] [--json]
+  arc catchup --startup --startup-context GENERATION [--since FILE --since-sha256 HEX] [--json]
     Use any startup selector. Supply fresh --actor, --harness and --session
     flags together. Choose a distinct generation for each authorized scope.
     With --json a selected view includes a private observation. Save the
@@ -611,7 +611,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
     T] [--severity S] [--since TS] [--json]`.
   arc journal reconcile --help   Local filing cohorts, overlap and gaps. Pickup and landing leave acceptance open.
   arc journal reconcile FILE --history   Prior reasoning, typed evidence and withdrawals.
-  arc journal filed [--session ID] [--stale 14] [--json]
+  arc journal list --filed [--session ID] [--stale 14] [--json]
                          Filed artifacts grouped by writing session (direct
                          writes, published transition successors, imports, and
                          spool promotions with original writers). Unverified
@@ -648,7 +648,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          A row occupied by somebody reads `[claimed by <actor>
                          via <harness>: active|expired]`; `--json` carries the
                          same as `availability` and the claims themselves.
-  arc journal inventory --json
+  arc journal list --inventory --json
                          Shared artifact facts, claims, questions, promotions,
                          and explicit ledger coverage. --archived selects cold
                          storage; a filename inspects one exact artifact. A
@@ -756,7 +756,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                      when a path is required.
   arc claim <file.md>    Claim a journal artifact, the way a change is
                          claimed: a lease with a TTL, renewed by working it,
-                         released with `arc release-claim <file.md> --outcome
+                         released with `arc claim <file.md> --release --outcome
                          paused|abandoned|expired`. `arc stage <file.md>
                          <stage>` records typed progress against it.
                          For claim, stage, release-claim, watch, and rescue, a
@@ -778,7 +778,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          live item of any kind instead of filing a successor:
                          an append-only block under a heading naming its id,
                          writer, and time, recorded as an `evidence` event.
-                         `arc journal show` prints it, `arc journal filed`
+                         `arc journal show` prints it, `arc journal list --filed`
                          counts it per item, and it is recorded activity, so
                          it keeps an open item from going stale. It states no
                          stance and never enters a stance tally; argue a
@@ -807,7 +807,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          Record a source check at the head of the checkout it
                          was made in: the project anchor, or a fork's own
                          head recorded with the fork as its scope.
-  arc resume <change>    One change's brief, live state, and journal context.
+  arc catchup <change>   One change's summary, live state, and journal context.
   arc explain <change> [--at <event>]
                          What one change knew and what it was accepted on:
                          contract, supplied context, declared facts,
@@ -832,7 +832,7 @@ ORIENT INSIDE A PROJECT (start here, in this order)
                          basis; `--at` hides every other record made after
                          the event, or replays a change not integrated. It
                          writes nothing.
-  arc inbox              Lead-facing queue across open changes, unowned
+  arc catchup            Lead-facing queue across open changes, unowned
                          branches and worktrees, and the journal backlog.
                          The branches work integrates into are never unowned:
                          the default branch, every open change's target, and
@@ -1235,7 +1235,7 @@ RUN A CHANGE
                                      its holder is gone. `agent-status-absent`
                                      and `delegate-exit:<handle>` are the
                                      expected evidence; any text is accepted.
-  arc accept INPUT --branch LOCAL-BRANCH --publisher PRINCIPAL
+  arc replica accept INPUT --branch LOCAL-BRANCH --publisher PRINCIPAL
       --received-sha256 SHA256 [--worktree PATH] [--key KEY]
       [--contributors ACTOR,... | --solo] [--custody-dir DIR] [--dry-run]
       [--json]
@@ -1374,7 +1374,7 @@ RUN A CHANGE
   arc integrate <c>...               Guarded integration once the gates are green.
     --shape ff-only|no-ff            Resolved style; built-in ff-only.
     <c> <c> <c>, or --tag <t>        Land a queue, in dependency order.
-  arc export <change> --output <file|-> [--since <sha256>]
+  arc replica bundle export <change> --output <file|-> [--since <sha256>]
                                      Export a versioned event bundle and its
                                      Git objects, with a count by role.
     --objects-json <file>            Write an arc-bundle-objects/1 transport file.
@@ -1387,7 +1387,7 @@ RUN A CHANGE
                                      counts; requires --output <file>.
     --custody-dir <dir>              Also write an arc-custody-bundle/1 sidecar
                                      of the retained forge content.
-  arc import <file|-> [--dry-run]     Require every listed object locally before
+  arc replica bundle import <file|-> [--dry-run]     Require every listed object locally before
                                      writing any events or refs. Missing OIDs and
                                      roles are reported; transport the objects first.
     --provenance-only                Import events despite missing objects,
@@ -1398,7 +1398,7 @@ RUN A CHANGE
                                      Custody phase is planned, installed or
                                      not-supplied; installed counts in a planned
                                      summary describe the prospective effect.
-                                     arc accept --json carries the same custody
+                                     arc replica accept --json carries the same custody
                                      summary from its latest import step.
   For executing a bounded multi-slice plan across these verbs, see
   `arc guide bounded-plans`.
@@ -1424,7 +1424,7 @@ RUN A CHANGE
   listed only where the exporter holds it, so a commit never fetched here
   obliges no receiver). Unknown event payloads remain opaque. A transport
   publishes the listed objects and their Git reachability closure through scoped
-  refs or a companion Git bundle (`arc export --git-bundle <file>`, unpacked on
+  refs or a companion Git bundle (`arc replica bundle export --git-bundle <file>`, unpacked on
   the receiver with `git bundle unbundle <file>` or fetched with `git fetch
   <file> +refs/heads/<branch>:refs/heads/<branch>` before import or acceptance)
   before announcing the result. `--git-bundle` packs commits, evaluated trees,
@@ -1449,7 +1449,7 @@ RUN A CHANGE
   dry run creates none, and a bundle without an object list delivers
   nothing to hold.
 
-  By default (`--scope change-closure`), `arc export` carries only the verified
+  By default (`--scope change-closure`), `arc replica bundle export` carries only the verified
   transitive dependency closure of the selected change: its own events, required
   related changes (supersession, forge sources and predecessors, candidate
   briefs), and only repository events referenced by that closure (transitive
@@ -1462,11 +1462,11 @@ RUN A CHANGE
   anything, naming the blocking event ID and a remedy. Pass `--scope
   full-repository` for explicit full-repository event replication beside the
   change; `arc replica export` remains distinct for replica identity and
-  authority exchange. `arc export --json` (`arc-export/1`) reports `scope` and
+  authority exchange. `arc replica bundle export --json` (`arc-export/1`) reports `scope` and
   the deterministic read-only `inventory` (`root_change_id`,
   `related_change_ids`, `repository_event_ids`); object lists (`--objects-json`),
   custody sidecars (`--custody-dir`), and import/acceptance preflight all
-  consume this same dependency closure. On import and `arc accept`, an incoming
+  consume this same dependency closure. On import and `arc replica accept`, an incoming
   `history-rewritten` event contradicting a locally held rewrite is skipped with
   a warning when unrelated to the imported closure; required, unauthorized,
   incomplete, cyclic, or intra-bundle contradictions refuse atomically before
@@ -1474,7 +1474,7 @@ RUN A CHANGE
 
   Retained forge content, and the receipt file each read ingested from one
   cites by digest and length, travel beside the bundle as an optional sidecar,
-  never inside it. `arc export --custody-dir <dir>` writes
+  never inside it. `arc replica bundle export --custody-dir <dir>` writes
   `arc-custody-bundle/1` into a new or empty directory: one `sha256/<digest>`
   file per available digest, copied once however many references share it, and
   `manifest.json` listing every digest the exported events reference as
@@ -1482,7 +1482,7 @@ RUN A CHANGE
   `corrupt`). `complete` is true only when nothing is unavailable. Content
   that fails verification is never shipped. The bundle's `custody` member
   holds the manifest's SHA-256, and the export summary prints the entry
-  counts and `complete` or `incomplete`. `arc import --custody-dir <dir>`
+  counts and `complete` or `incomplete`. `arc replica bundle import --custody-dir <dir>`
   refuses, before any event, ref or file is written, a sidecar when the bundle
   binds none or another manifest; when the manifest names another change,
   lists other content than the bundled events reference, claims completeness
@@ -1498,7 +1498,7 @@ RUN A CHANGE
   importing with a repaired sidecar. Unavailable entries stay unavailable and
   the import says incomplete. Importing a bundle that binds a sidecar without
   one says how many references stay unavailable, which manifest digest the
-  bundle binds and that --custody-dir installs it; `arc accept` says the
+  bundle binds and that --custody-dir installs it; `arc replica accept` says the
   same. An
   export refuses, before writing anything, `--output`, `--objects-json`,
   `--git-bundle` and `--custody-dir` destinations that name one location or lie
@@ -1529,14 +1529,14 @@ RUN A CHANGE
   arc replica import <file> [--dry-run]
                                      Import pairing, offer, or authority events.
   arc replica bundle export <change> --output <file>
-                                     Grouped form of `arc export` (change
+                                     Bundle export (change
                                      closure bundle; distinct from replica
                                      pairing export).
   arc replica bundle import <file> [--dry-run]
-                                     Grouped form of `arc import` (change
+                                     Bundle import (change
                                      closure bundle).
   arc replica accept <input> --branch <branch> --publisher <p> --received-sha256 <s>
-                                     Grouped form of `arc accept` (lead only).
+                                     Accept delivered change (lead only).
   arc replica authority offer --to <name>
                                      Relinquish authority to a paired recipient.
   arc replica authority reclaim --because <reason>
@@ -1680,7 +1680,7 @@ RUN A CHANGE
   `verify --against` exit 0 without appending evidence or preparing
   worktrees, saying plainly that no gate is declared (pointing callers to
   `arc verify --command <cmd>` for ad hoc verification); `verify --gate`
-  still refuses undeclared gates and `arc land` keeps its empty-gate refusal.
+  still refuses undeclared gates and `arc integrate --together` keeps its empty-gate refusal.
   `arc verify --dry-run` (and `--json` for `arc-verify-preview/1`) previews
   the exact repository, change, profile, event, evaluated revision/tree,
   selected gates, and reuse vs. execute/forced-rerun disposition without
@@ -1884,7 +1884,7 @@ RUN A CHANGE
   is local-journal-only) and stored canonically as `<series-file>:<item>`.
   Bindings carry forward on `--probe` updates and undischargeable-probe
   redeclarations, and render as `for <topic>:<item>` on `arc brief`, `arc show`,
-  and `arc rescue` reads.
+  and `arc catchup --session` reads.
 
   Baseline test-file overlays let a new test written on the change branch run
   against the brief's base revision. On `arc brief`, repeatable
@@ -1945,7 +1945,7 @@ RUN A CHANGE
   repository sharing the object store without project configuration (no hooks,
   merge drivers, or filters), moves the branch via compare-and-swap, and
   updates the worktree without discarding local edits. Replayed commits carry
-  no signature regardless of repository config; use `arc rewrite sign` to sign
+  no signature regardless of repository config; use `arc history rewrite sign` to sign
   them. A clean replay retains the matching patchset's author coordinates, or
   completed bound-run attribution from before replay when no matching patchset
   exists (`arc guide debt-review`), keeping every contributor's model so the
@@ -2011,7 +2011,7 @@ RUN A CHANGE
   `Reviewed-by`, `Orchestrated-by`) over `target..head` via a `role_additions`
   rewrite applied atomically with the target ref move (no-op when nothing is
   missing; respects `commit.gpgsign`; refuses commits reachable from another
-  branch, tag, or stacked open change, naming `arc land` or `--no-trailers`,
+  branch, tag, or stacked open change, naming `arc integrate --together` or `--no-trailers`,
   and moves only the source branch, target, and required `refs/arc/*` pins),
   while `--shape no-ff` appends applicable missing trailers directly onto the
   merge commit message without rewriting branch commits (omitting `Reviewed-by`
@@ -2175,32 +2175,28 @@ RUN A CHANGE
   No integration path takes a member alone. `integrate`, a queue of `integrate
   a b` (its members are gated and moved one at a time), provisional
   integration, and `close --assert-integrated` refuse while another member is
-  open, with blocker `lands-with` (exit 19) and the remedy `arc land` naming
+  open, with blocker `lands-with` (exit 19) and the remedy `arc integrate --together` naming
   every open member. An integrated member satisfies its part. A member
   abandoned or superseded wedges the rest with the same blocker until the
   relation is withdrawn, and the remedy names that withdrawal.
 
-  `arc land <change>... [--target T] [--debt <why>] [--no-trailers] [--dry-run [--json]]`
-  (or `arc integrate --together --into T --cleanup`)
-  installs several changes in one guarded transition. Members land in
+  `arc integrate --together <change>... [--into T] [--debt <why>] [--no-trailers] [--dry-run [--json]]`
+  (or `--cleanup`) installs several changes in one guarded transition, in
   dependency order: each after every member it is `blocked_by`, ties in the
-  order given; a cycle refuses. An earlier member satisfies a prerequisite,
-  which the basis records as `landing <attempt>`. A member whose recorded
-  base is the revision before it (the target for the first, the previous
-  member's landed head after) lands as it is; by default (`[trailers] auto =
-  true`), each landed layer stamps its own applicable missing projected role
-  trailers bottom-to-top onto its commits while preserving trees and respecting
-  `commit.gpgsign` (unless `--no-trailers` or `[trailers] auto = false`, or
-  nothing is missing). When every member stands on the revision before it, the
-  landing is a stack and nothing is replayed. Otherwise it is composed:
-  every other member is replayed onto that revision with `git replay`, run
-  as `arc rebase` runs it, after the intent is written. The composed head is
-  pinned by `refs/arc/landing/<attempt>` until the target holds it or the
-  attempt ends. Each member's original commits and the commits they landed
-  as are recorded in the intent alone. No `history-rewritten` event is
-  written, so no revision resolution ever follows a member to a trial
-  commit. A replay that conflicts stops the attempt and closes nothing,
-  naming the member and `arc rebase <member>` (exit 11).
+  order given; a cycle refuses. Earlier members satisfy prerequisites, recorded
+  as `landing <attempt>`. A member whose base is the revision before it (the
+  target for the first, the previous member's landed head after) lands as it
+  is; with `[trailers] auto = true`, each layer stamps applicable missing role
+  trailers bottom-to-top while preserving trees and respecting `commit.gpgsign`
+  (unless `--no-trailers`, `[trailers] auto = false`, or none are missing).
+  When every member stands on the revision before it, it is a stack and nothing
+  is replayed; otherwise it is composed by replaying each other member with
+  `git replay`, as `arc rebase` does, after writing the intent. The composed
+  head is pinned by `refs/arc/landing/<attempt>` until the target holds it or
+  the attempt ends. Original and landed commits live in the intent alone; no
+  `history-rewritten` event is written, so revision resolution never follows a
+  trial commit. A replay conflict stops the attempt, closes nothing, and names
+  the member and `arc rebase <member>` (exit 11).
 
   Name every open member of each component. Arc judges each member under
   the destination's policy at the starting revision. An active external
@@ -2235,7 +2231,7 @@ RUN A CHANGE
   union, each gate with its binding and the members requiring it. A dry run
   produces no composed head. Execution prepares an attempt before replay.
 
-  `arc land --preview <change>... [--json]` computes the ordered trees in
+  `arc integrate --together --preview <change>... [--json]` computes the ordered trees in
   disposable Git storage. The same target, debt and trailer options apply.
   It checks replay identity and projects unsigned ancestry. It reports each
   plan, the before and after trees, gates still owed and the first failing
@@ -2249,7 +2245,7 @@ RUN A CHANGE
   Git drivers and checkout checks involving submodules can prevent an
   isolated comparison. Gate environments stay unobserved.
   Add `--diagnose GATE:TARGET:NAME --max-comparisons N` to compare supplied
-  check evidence for whole components. See `arc land --help`.
+  check evidence for whole components. See `arc integrate --help`.
 
   Across repositories, preview retains single-change integration preflight.
   It supports fast-forwards from the recorded base and refuses unsupported
@@ -2264,7 +2260,7 @@ RUN A CHANGE
   directory, and a `landing-prepared` event names the attempt. Until it
   finishes, its members show `pending landing <attempt>` (blocker
   `landing-pending`, exit 20) and refuse every other terminal transition,
-  naming `arc land --recover <attempt>`. The gates every member requires
+  naming `arc integrate --recover <attempt>`. The gates every member requires
   run once, with no ledger or change lock held, and their evidence carries
   `landing: <attempt>`. A stack runs the planned gate union at its top head,
   using the selected destination even when its recorded target differs;
@@ -2333,12 +2329,12 @@ RUN A CHANGE
   at most 2n-1 attempts. With a budget of 1, a failed landing names the
   option and that bound.
 
-  `arc land --recover <attempt>` finishes an interrupted attempt. It
+  `arc integrate --recover <attempt>` finishes an interrupted attempt. It
   publishes a saved `authorized` completion whose applied ref exists, after
   bringing a target checkout still at the old tree to the new one; it
   abandons an attempt whose applied ref is absent and whose target never
   moved; anything else it reports as movement arc did not authorize, and
-  closes nothing. Run again, it changes nothing. `arc land --abandon
+  closes nothing. Run again, it changes nothing. `arc integrate --abandon
   <attempt> --reason <why>` abandons an attempt whose target arc did not
   move. Once the attempt is finished, either frees each slot leased to it,
   leaving the checkout detached where it stands, and touches no other
@@ -2356,13 +2352,13 @@ RUN A CHANGE
   and still withdraws the local side by recorded project or `repository_id`
   when the partner repository is retired, unregistered, or unreachable.
   `status`, `check`, `integrate`, provisional integration, `close
-  --assert-integrated`, and single-repo `land` evaluate cross-repo partners:
+  --assert-integrated`, and single-repo `integrate --together` evaluate cross-repo partners:
   an `integrated` partner satisfies the edge; an `open` partner blocks solo
-  integration (exit 19) naming `arc land <local> <project>::<partner>`; an
+  integration (exit 19) naming `arc integrate --together <local> <project>::<partner>`; an
   `abandoned`, `superseded`, `missing`, or unreachable partner fails closed
   (exit 19) naming `--remove-lands-with`.
 
-  `arc land <local> <project>::<partner>...` coordinates 2+ repositories in
+  `arc integrate --together <local> <project>::<partner>...` coordinates 2+ repositories in
   two phases. Changes for each repository are grouped contiguously, and the
   set must close under all open same-repo and cross-repo `lands-with` edges.
   Phase 1 preflights every repository read-only (integration authority,
@@ -2573,10 +2569,10 @@ RUN A CHANGE
 
 PREPARE A DELIVERED CHANGE
   Fetch the delivery's Git objects and recorded branch through your transport,
-  then run `arc accept INPUT --branch LOCAL-BRANCH --publisher PRINCIPAL
+  then run `arc replica accept INPUT --branch LOCAL-BRANCH --publisher PRINCIPAL
   --received-sha256 SHA256`. When the change's closure cites non-branch objects
   (evaluated trees, keep commits, or retained commits under `refs/arc/*`),
-  export a companion Git bundle on the sender (`arc export <change> --output
+  export a companion Git bundle on the sender (`arc replica bundle export <change> --output
   <bundle> --git-bundle <objects.bundle>`) and unpack it on the receiver (`git
   bundle unbundle <objects.bundle>`) or fetch `refs/arc/*` before accepting.
   When a hub restricts worker pushes to a namespace such as `refs/heads/agent/*`,
@@ -2602,7 +2598,7 @@ PREPARE A DELIVERED CHANGE
   Provisional ancestry requires canonical prerequisites and explicit replay.
 
   A delivery whose bundle binds an arc-custody-bundle/1 sidecar installs it
-  with --custody-dir DIR, judged exactly as `arc import --custody-dir` judges
+  with --custody-dir DIR, judged exactly as `arc replica bundle import --custody-dir` judges
   it, in the import preview and before any effect; a refusal stops acceptance
   at import-preview. Without the flag, acceptance still imports, and the
   import-preview and import steps and next_steps say custody is unavailable,
@@ -2674,10 +2670,10 @@ PREPARE A DELIVERED CHANGE
 
 PAIR REPLICA STORES
   A change built on a paired worker moves in four steps: `arc snapshot` then
-  `arc export` (adding `--git-bundle` for `refs/arc/*` objects) on the worker;
-  carry the bundle and Git objects; `arc accept` on the authority (`arc guide
+  `arc replica bundle export` (adding `--git-bundle` for `refs/arc/*` objects) on the worker;
+  carry the bundle and Git objects; `arc replica accept` on the authority (`arc guide
   delivery`); then review and `arc integrate` there. Return the signed closure
-  via authority `arc export <change>` -> worker `arc import --publisher <auth>
+  via authority `arc replica bundle export <change>` -> worker `arc replica bundle import --publisher <auth>
   --received-sha256 <sha>` (enrolling `<auth>` for `facts, rewrite,
   review-input, debt-input, integration` with explicit `actors`;
   `--provenance-only` if skipping objects), not `close --assert-integrated`.
@@ -2925,7 +2921,7 @@ KEEP WHAT THE WORK DISCOVERS (mid-change, before it is lost)
 
   Compaction is lossy compression chosen by something that does not know what
   will be needed. The session doing the work does. A fact filed here is in the
-  ledger, so there is nothing for it to survive: `arc resume` hands it back to
+  ledger, so there is nothing for it to survive: `arc catchup` hands it back to
   a compacted or cold successor.
 
   File the moment a premise is checked or an approach is abandoned. A rejected
@@ -3189,7 +3185,7 @@ END A SESSION (what the next one reads)
   archived storage. Recovery preserves their storage and subsequent events.
   Changed prepared bodies, event logs or a different global journal refuse
   recovery. Open claims must be released with
-  `arc release-claim <file> --outcome paused|abandoned|expired`.
+  `arc claim <file> --release --outcome paused|abandoned|expired`.
 
   A trailing event line without its newline is a torn append. Readers refuse
   it; writers complete it from the shared prepared transaction. Without a
@@ -3266,7 +3262,7 @@ CHECKPOINTS (a revision handed over for testing)
   It holds the revision, its tree and branch, every open change with its
   patchset and head, every live, unconsumed journal todo of the project,
   the name of every todo filed by then (open or consumed), every outstanding
-  review debt (matching `arc query --debt`), and — when given `--milestone`
+  review debt (matching `arc list --debt`), and, when given `--milestone`
   and/or repeatable `--series` — a snapshot of each bound series' items and
   stages (also binding the checkpoint onto the milestone when it is open). Names are
   unique in a repository. `--tag` also writes the annotated tag
@@ -3526,7 +3522,7 @@ FORGE
   its response_id, or an item with its item_kind, node_id and generation_id.
   Provider-observed commits (observed head and base, merge commits, link,
   checks and lifecycle heads) are held by retention refs when this
-  repository has them, and `arc export` lists them as `observed-commit`.
+  repository has them, and `arc replica bundle export` lists them as `observed-commit`.
   Custody travels beside an export (see export and import above). `arc doctor`
   advises `custody-content-mismatch` for a custody file whose bytes do not hash
   to its name, which arc reads as corrupt, and `custody-temp-orphaned` for a
@@ -3837,7 +3833,7 @@ REVIEW COVERAGE AND DEBT
   Clearance requirements and the dated registry: `arc guide debt-clearance`.
 
   Work sent to a repository you do not own is decided by its receiver.
-  `arc external verdict <change> --verdict <v> --decided-by <who>
+  `arc rounds external verdict <change> --verdict <v> --decided-by <who>
   --reference <ref> --revision <rev>` records that decision beside, never as,
   a verdict arc witnessed: an approval gates only the revision it names and
   never alone on a dangerous path. An external approval never supersedes a
@@ -3848,7 +3844,7 @@ REVIEW COVERAGE AND DEBT
   than one commit. The event and projected state retain the effective
   destination branch, evaluated revision and authorization. Reuse requires
   matching patchset, destination branch and revision, contribution history
-  and authorization. `arc squash <change> -m <message>` makes that one commit as
+  and authorization. `arc snapshot <change> --squash -m <message>` makes that one commit as
   a new patchset with its own gates and verdict, attributed by `--contributors`
   or `--solo` as on `arc snapshot`. Over another actor's live claim an
   unattributed squash refuses before the branch moves, and the change stays
@@ -3902,7 +3898,7 @@ REVIEW COVERAGE AND DEBT
     merge-resolution-unread  approved, then a resolution nobody read
     repair-unread            approved, then authored work nobody read
     replayed-unread          approved, replayed onto a different parent
-                             with explicit `arc land --debt`
+                             with explicit `arc integrate --together --debt`
     contributor-only         verdicts on the shipped patchset, all its own
     ineligible-review        a read happened without supplying clearance
     independent-review       a read by somebody independent, unsupplied
@@ -3918,7 +3914,7 @@ REVIEW COVERAGE AND DEBT
   obligation. The finding and its named home remain tracked separately.
 
   `replayed-unread` is derived. Import refuses a ledger declaring it.
-  `arc land --debt` records it when an eligible approval covers the
+  `arc integrate --together --debt` records it when an eligible approval covers the
   original patchset and replay succeeds on a different parent, even for
   an identical edit. Without `--debt`, an eligible approval can carry as
   `replayed-identical` (`arc guide change-landing`). The debt names the
@@ -3949,14 +3945,14 @@ REVIEW COVERAGE AND DEBT
   assessed policy, arc refuses a declaration if the named read clears the
   declared scope under the destination's policy. An unestablished judgment
   leaves the obligation intact. Within the kind,
-  `arc query --debt`, the inbox, catchup and the workspace backlog put a
+  `arc list --debt`, the inbox, catchup and the workspace backlog put a
   `below-floor` read first.
 
   A later independent verdict on the shipped patchset or audit of its
   revision can discharge this debt. The clearance and coverage rules in
   `arc guide debt-clearance` and `arc guide debt-obligations` apply.
 
-  `arc query --debt`, `arc catchup --all`, `arc inbox`, the workspace backlog, the
+  `arc list --debt`, `arc catchup --all`, the workspace backlog, the
   debt advisory, `arc show` and `arc explain` show the qualifiers, the read's
   reviewer and model as recorded, and the later reads that left it open.
 
@@ -4051,15 +4047,15 @@ REVIEW COVERAGE AND DEBT
 
   Coming back to owed work:
 
-    arc inbox                       debt-owed bucket, including closed changes
+    arc catchup                     debt-owed bucket, including closed changes
     arc catchup                     summarize overlap with open changes
     arc catchup --all               expand the overlaps shown (see catchup --help)
-    arc debt-list                   owed reviews in inbox order
-    arc debt-list --packet          export the filtered queue for audit
-    arc query --debt                change IDs alone, for scripting
+    arc list --debt                 owed reviews in inbox order
+    arc list --debt --packet        export the filtered queue for audit
+    arc list --debt                 change IDs alone, for scripting
                                     (--importance <rank>... or
                                      --min-importance <rank> narrows by rank)
-    arc query --provisional         approvals still owed corroboration
+    arc list --provisional          approvals still owed corroboration
                                     (query filters on flags alone; the acting
                                      identity never narrows a read, so --debt
                                      lists every harness's obligations)
@@ -4067,10 +4063,10 @@ REVIEW COVERAGE AND DEBT
     arc audit <change> --verdict <v>          record a post-integration review
     arc findings <change> --audit             what an audit raised
 
-  Use `arc debt-list --help` for the filters. For example,
+  Use `arc list --help` for the filters. For example,
 
-    arc debt-list --min-importance high --kind nothing-read --json
-    arc debt-list --production-session <id> --author <model> --packet
+    arc list --debt --min-importance high --kind nothing-read --json
+    arc list --debt --production-session <id> --author <model> --packet
 
   Each filter applies to the change. A planner's session can select work by
   another author. Session evidence includes the shipped patchset's retained
@@ -4101,8 +4097,8 @@ REVIEW COVERAGE AND DEBT
   `arc chain --review --json` carry it as `debt_standing`, and every JSON
   view of the debt itself as `debt.standing`. `debt_outstanding`, the
   debt queues and the waiver keep their meaning: true, listed and binding
-  only for `owed`, which is why a declared debt is absent from `arc inbox`,
-  `arc query --debt` and the workspace backlog.
+  only for `owed`, which is why a declared debt is absent from `arc catchup`,
+  `arc list --debt` and the workspace backlog.
 
   When a guarded integration records an independent approval of the
   shipped patchset as its authorization, a waiver bound to an earlier
@@ -4112,7 +4108,7 @@ REVIEW COVERAGE AND DEBT
   current debt: `debt` is omitted from `arc show --json` and `arc status
   --json` (along with `debt_standing` on `status --json` and `chain
   --review --json`), `debt_outstanding` is `false`, and the change is
-  absent from `arc query --debt`, `arc inbox`, `arc catchup`, and the
+  absent from `arc list --debt`, `arc catchup`, and the
   workspace debt queues. A waiver used to authorize integration remains an
   obligation of the shipped patchset, with its declared extent.
 
@@ -4247,13 +4243,13 @@ IMPORTANCE
   underlying audit obligation or integration authorization. On bundle import,
   `debt-importance-declared` requires `debt-input` or `waiver` authority.
 
-  QUEUES AND FILTERING. `arc query --debt`, `arc inbox`, `arc catchup`,
+  QUEUES AND FILTERING. `arc list --debt`, `arc catchup`,
   `arc workspace backlog` and `arc workspace report` share one queue order.
   Sort by effective importance
   (`critical`..`low`), then deficit kind (`nothing-read`..`findings-deferred`),
   then `below-floor` reads within `ineligible-review`, then oldest declaration
   first, then `change_id`. Project breaks any remaining ties in the report.
-  Narrow `arc query --debt` with repeatable
+  Narrow `arc list --debt` with repeatable
   `--importance <rank>` or `--min-importance <rank>`. `arc show`, `arc
   status`, `arc check`, `arc explain`, and JSON views expose effective `rank`,
   `source` (`declared`, `danger`, `default`), `declared`, `danger`, and
@@ -4278,7 +4274,7 @@ REVIEW CLEARANCE
   local ladder authority for other changes: the receiver judges their reads
   with its accepted registry at their basis times.
 
-  Read-time debt projections (`show`, `status`, `catchup`, `query --debt`
+  Read-time debt projections (`show`, `status`, `catchup`, `list --debt`
   and the inbox) use assessed clearance when either the invoking checkout's
   policy or the applicable target registry requires it. A target registry
   under legacy policy cannot loosen an assessed checkout. Integration uses
@@ -4363,7 +4359,7 @@ REVIEW CLEARANCE
   Debt is rejudged by the receiver's registry; a recorded integration's
   authorization remains its recorded fact.
 
-  LADDER REGISTRY. `arc review-ladder import <file>` validates
+  LADDER REGISTRY. `arc rounds ladder import <file>` validates
   `arc-review-ladder/1` JSON or TOML and writes TOML at
   `.arc/review-ladder.toml` in the current open change's checkout. It never
   redirects a write into the target or another change's checkout; a linked
@@ -4401,7 +4397,7 @@ REVIEW CLEARANCE
     superseded = false
     efforts = [{ effort = "high", rank = 1, floor = 1 }]
 
-  `arc review-ladder show [--json]` prints the accepted registry from the
+  `arc rounds ladder show [--json]` prints the accepted registry from the
   target branch's current committed head. `--change` selects a change's
   target, including after closure; an integrated change uses its recorded
   integration destination. Otherwise its branch identifies the current
@@ -4488,12 +4484,12 @@ FINAL REVIEW ROUND
   and the repository policy; imported openings and briefs require `Role::Waiver`
   to override destination policy. Without a declaration the ordinary review
   route applies for integration authorization (`reviewed_with_findings` stays
-  opt-in), while `arc status` and `arc inbox` apply a built-in 2-round
+  opt-in), while `arc status` and `arc catchup` apply a built-in 2-round
   read-side routing loop brake (`routing_review_rounds = 2`) that hands open
   changes to `lead` after two distinct change-request patchsets rather than
   auto-dispatching another reviewer or implementer round. Override any cap
   for one change without editing config files via `arc begin --review-rounds
-  <N|unlimited>` or mid-change via `arc review-rounds <change> <N|unlimited>
+  <N|unlimited>` or mid-change via `arc rounds limit <change> <N|unlimited>
   [--reason TEXT]` (lead-only, requires `Role::Waiver` on import). A mid-change
   count adjusts both limits if an explicit count applies from opening, plan,
   milestone or repository policy. Otherwise it changes only routing.
@@ -4504,13 +4500,13 @@ FINAL REVIEW ROUND
   goes to the lead for triage (`next_action = triage_round_limit`) with or
   without open blocking findings. This takes precedence over
   `triage_scope_growth` when both apply. Earlier prerequisites such as a
-  missing snapshot keep their priority. `arc show` and `arc resume` give
+  missing snapshot keep their priority. `arc show` and `arc catchup` give
   the lead the next step. Triage leaves the verdict and blockers intact.
 
   `arc status CHANGE --get review_guards` shows both guards and their
   triggers. Supply each pending guard’s full token and the event ID of
   an `arc keep` rationale. Decide `round-limit` and `scope-growth` separately.
-    arc guard-decision CHANGE scope-growth narrow-repair --basis TOKEN --rationale-event ID
+    arc rounds guard CHANGE scope-growth narrow-repair --basis TOKEN --rationale-event ID
   Also under `arc rounds`: limit, ladder, guard, external, finding, comment, reply, pass.
 
   Arc rechecks the token under lock. Changes to the opening, brief,
@@ -4552,7 +4548,7 @@ FINAL REVIEW ROUND
   the finding to a live home, or take an ordinary review pass. At or past the
   declared round limit, `arc status` reports `review_rounds_completed` (and
   `next_action = triage_round_limit` when disqualified without another blocker)
-  and `arc inbox` suppresses `needs-review` once `reviewed_with_findings` is
+  and `arc catchup` suppresses `needs-review` once `reviewed_with_findings` is
   integrate-ready or routes remaining `needs-review` and `changes-requested`
   rows to `lead` rather than `reviewer` or `implementer`. A contested judgment
   or any other integration blocker still requires action. The request
@@ -4568,7 +4564,7 @@ FINAL REVIEW ROUND
   can tag a finding `data-safety`, covering loss, leaks and the wrong
   principal (`finding --tag data-safety` or `tags: ["data-safety"]`).
   The lead must also pass `--override-data-safety REASON` to defer it.
-  Arc records the reason beside the home. `check`, `status`, `inbox` and
+  Arc records the reason beside the home. `check`, `status`, `catchup` and
   `catchup` show the handoff. A later disposition can record the follow-up
   after integration without changing the recorded shipping disposition.
   Run-end deferrals can also name work outside change findings.
@@ -4796,12 +4792,12 @@ CONTRIBUTION TRAILERS
     orchestrators on subsequent commits (preserving commits that already
     declare valid `Orchestrated-by`), and omits unsupported post-final-patchset
     role assertions from `--shape no-ff` merge commits. By default (`[trailers]
-    auto = true`), `arc integrate` and `arc land` auto-stamp missing applicable
+    auto = true`), `arc integrate` and `arc integrate --together` auto-stamp missing applicable
     trailers at integration time (on `target..head` via `role_additions` for
-    fast-forward / `arc land`, or onto the merge commit message for `--shape
+    fast-forward / `arc integrate --together`, or onto the merge commit message for `--shape
     no-ff`; `--no-trailers` or `[trailers] auto = false` opts out). For PRs,
     contribution repos, or manual pre-integration stamping, the advisory names
-    `arc rewrite trailers --sync` (and `--from <rev> --append <line>` only
+    `arc history rewrite trailers --sync` (and `--from <rev> --append <line>` only
     when every advised line applies to every commit that bulk rewrite would
     touch); only fresh coordinates are advised, and advice, auto-stamping, and
     `--sync` share the same per-commit scoping and omit lines that would
@@ -4810,7 +4806,7 @@ CONTRIBUTION TRAILERS
     without an email, under placeholder-contribution-trailers, and when a
     commit's `Planned-by` or `Orchestrated-by` violates the single-participant
     rule under single-participant-contribution-trailers, naming each commit and
-    line and arc rewrite trailers --from <rev> --edits <file>, whose
+    line and arc history rewrite trailers --from <rev> --edits <file>, whose
     `arc-trailer-edits/1` lines drop or replace exactly those lines and leave
     the valid lines under the same key. None of these advisories block
     integration or change ready or the exit code. Appending complete role
@@ -4863,7 +4859,7 @@ CONTRIBUTION TRAILERS
                                   other value is refused
     Invalid, empty, multiline, mixed, or excessive (> 3 distinct) declarations
     refuse `arc verify`, `arc check` (raising `gates-not-green`, exit 5, in
-    `gate_declaration_errors`), `arc integrate`, and `arc land`, and report as
+    `gate_declaration_errors`), `arc integrate`, and `arc integrate --together`, and report as
     `gate-trailers-invalid` in `arc doctor`.
     Valid declarations bind into verification-reuse identity, so changing
     `Witness:` or `Change-size:` trailers invalidates prior passes even at an
@@ -4873,7 +4869,7 @@ CONTRIBUTION TRAILERS
     gate's `invariants` file are passed in `ARC_INVARIANTS` (unset when absent).
 
 HISTORY REWRITES
-    arc rewrite sign [--key <id>] [--from <rev>] [--include-shared]
+    arc history rewrite sign [--key <id>] [--from <rev>] [--include-shared]
                      [--dry-run] [--retag]
                        Recreate every commit from --from through the branch
                        head so one key signs them all, move the branch, arc's
@@ -4927,7 +4923,7 @@ HISTORY REWRITES
                        recreates the annotated tags whose targets were
                        rewritten, signed like the commits. Run again to
                        finish one that was interrupted.
-    arc rewrite trailers [--sync] [--from <rev>] [--drop <key>]
+    arc history rewrite trailers [--sync] [--from <rev>] [--drop <key>]
                          [--append <line>] [--edits <file>] [--include-shared]
                        Edit the trailer block of every commit message from
                        --from through the branch head, and carry the result
@@ -4971,8 +4967,7 @@ HISTORY REWRITES
     arc history rewrite --map <file> --reason <why>
                        Record a rewrite performed elsewhere, from its commit
                        map. `arc history rewrite sign` and `arc history rewrite
-                       trailers` are the grouped forms of `arc rewrite sign`
-                       and `arc rewrite trailers`.
+                       trailers` recreate commits and carry recorded revisions forward.
     arc history resolve <rev>     Follow active admitted maps. See
                                   `arc guide rewrites-evidence`.
     arc history withdraw <event-id> --reason <why>
@@ -5162,14 +5157,14 @@ HISTORY REWRITES
 
   - signature-only: the successor differs in nothing but its signature —
     same tree, author, committer, message and every other header, with
-    parents the map translates — which is what `arc rewrite sign` produces;
+    parents the map translates, which is what `arc history rewrite sign` produces;
   - role-addition: the successor's message is the old one with complete
     `Planned-by`, `Implemented-by`, `Reviewed-by` or `Orchestrated-by`
     entries (a line with a value and its continuation lines) appended to its
     final trailer block, or to a new block after one blank line when it had
     none; tree and every other header byte-identical, the signature aside,
     and parents reached only through rewrites of either kind. This is what
-    `arc rewrite trailers --sync` or `--append` with role lines produces.
+    `arc history rewrite trailers --sync` or `--append` with role lines produces.
 
   Any other successor leaves the approval stale in `arc status` and `arc
   check`: a replaced, removed or reordered role entry, `Assisted-by` or any
@@ -5177,7 +5172,7 @@ HISTORY REWRITES
   beneath the head whose content or message changed. Added role text is
   declared, not reread: it is no verdict, and the ledger's contributor,
   production and debt records stay what they recorded. Admitting a pending
-  signing (`arc accept`) still requires signature-only. To re-approve after
+  signing (`arc replica accept`) still requires signature-only. To re-approve after
   any other trailer edit, or a map naming different content, run `arc
   snapshot` and record a verdict on the fresh patchset, or use `arc review
   --snapshot --verdict approved` with the work's contributor attribution.
@@ -5342,7 +5337,7 @@ CANDIDATES
   leaves every recorded claim as it was. `--custody-dir DIR` copies each
   receipt's file from `DIR/sha256/<digest>` into custody after verifying its
   length and sha256, as `forge observe --custody-dir` does; a mismatch
-  refuses and records nothing. `arc export` lists the commits and trees the
+  refuses and records nothing. `arc replica bundle export` lists the commits and trees the
   evidence names that the exporter holds as `received-commit` and
   `received-tree`, and the receipts ride the custody sidecar; an exporter that
   never held a head leaves it as an external claim, subject to the receiver's
@@ -5436,8 +5431,8 @@ CANDIDATES
   explain` lists them under rejected alternatives.
 
   Candidate events, received evidence, evaluations, selections, and promotions
-  among them, are repository events, so every `arc export` carries them
-  and `arc import` judges them with the ledger they join before writing
+  among them, are repository events, so every `arc replica bundle export` carries them
+  and `arc replica bundle import` judges them with the ledger they join before writing
   anything. Every imported candidate event stamps store format 7, including
   an evaluation, selection, or promotion without its registration.
   An imported registration whose tree this object store lacks stays
@@ -5503,7 +5498,7 @@ CONTEXT
   read `at risk` unless its latest report is `pinned`.
 
   A change's relations are events on its ledger; a candidate's are repository
-  events, so every bundle carries them, and `arc import` judges both with the
+  events, so every bundle carries them, and `arc replica bundle import` judges both with the
   relations they join. `arc explain` shows a change's reads under observed
   reads and its declarations under declared facts; `arc candidate show`
   lists a candidate's.
@@ -5580,13 +5575,13 @@ RULES THAT CHANGE WHAT YOU DO
     included, or a snapshot under the claim restarts the clock; output, logs,
     and claim renewals do not, so an executor that works without reporting a
     stage reads as stalled exactly like a hung one. The reached line names the
-    stage, its age, and its budget. `arc rescue <change> --take` recovers it,
-    and `arc rescue <change> --transcript` reads the exact claimed session's
+    stage, its age, and its budget. `arc claim <change> --take` recovers it,
+    and `arc catchup <change> --transcript` reads the exact claimed session's
     latest operator turns through the linked tapes library, taking the newest
     4 MiB of a recording file as its window. It names the reader and the read
     bound, or the cause and reason when lookup or reading cannot finish; the
     reason is one bounded line, as an identity lookup's is. When a local T3
-    host projection holds delegates for the change's thread, `arc rescue`
+    host projection holds delegates for the change's thread, `arc catchup --session`
     adds a non-authoritative `t3_delegates` summary (`basis: "t3-projection"`,
     `authoritative: false`) with recorded status counts and a fixed
     `tapes exchange --delegates` drill-down command; absent or unreadable T3
@@ -5594,7 +5589,7 @@ RULES THAT CHANGE WHAT YOU DO
     or stop evidence.
   - `arc watch <file.md> --until stalled` arms the wait over an artifact
     claim, whose stages carry no budget, so it stalls when its lease runs out,
-    and `arc rescue <file.md> [--take]` reports where the work stopped and
+    and `arc catchup <file.md>` (`arc claim <file.md> --take`) reports where the work stopped and
     takes it over. An artifact answers only `stalled`; the rest of the
     vocabulary asks about patchsets and verdicts.
   - `arc watch <change> --until` accepts `snapshot`, `stalled`, `reviewed`,
@@ -5648,7 +5643,7 @@ RULES THAT CHANGE WHAT YOU DO
   - A snapshot records the context that framed the work. Each journal link
     names an artifact by filename with the body digest read at record time,
     and a `via` saying where it came from. With no `--journal-ref`, a
-    snapshot (`snapshot`, `done`, `rebase`, and the ones `squash` and `review
+    snapshot (`snapshot`, `done`, `rebase`, and the ones `snapshot --squash` and `review
     --snapshot` take) links the artifact the change was opened from (`via: begin`,
     whose digest `begin --from-journal` also records on the change) and the
     plan its brief names (`via: brief`), one link per file; a file named by
@@ -5660,7 +5655,7 @@ RULES THAT CHANGE WHAT YOU DO
     `--thread <scheme:id>` records an opaque external thread reference. A
     rerun at an unchanged head that supplies neither flag keeps the
     patchset's existing links. `arc show`, `arc log`, and `arc status
-    --json` render them, bundles carry them, and `arc journal inventory`
+    --json` render them, bundles carry them, and `arc journal list --inventory`
     names the patchsets that cite an artifact. Arc records identifiers only,
     never transcript text: retaining a recording is not arc's promise, and a
     remote recording is read on the machine that holds it.
@@ -5912,10 +5907,10 @@ RULES THAT CHANGE WHAT YOU DO
     `binding.parent_session` and `binding.role`. A resumed child is a further
     dispatch bound to the same child, so its runs are its spans. Binding
     still attributes by the ledger alone, never by timestamp proximity.
-  - `arc cost show <change|journal-file>... [--json]` reports what the executor
+  - `arc run cost show <change|journal-file>... [--json]` reports what the executor
     sessions bound to the selected runs, and the participants that act on the
     selected work, consumed, and records nothing. (`arc run cost` is the
-    grouped form of `arc cost`, exposing `show`, `evidence`, `note`, and
+    command, exposing `show`, `evidence`, `note`, and
     `retain` with the same contracts.) A
     change selects itself and the artifact it was begun from; an artifact
     selects its `supersedes` lineage and the changes begun from any name in
@@ -5979,7 +5974,7 @@ RULES THAT CHANGE WHAT YOU DO
     reason `no price table is loaded`; an invalid default table is reported
     and leaves it absent, and a named or environment table that cannot be read
     refuses.
-    When a local T3 store exists, `arc run cost` (and `arc cost`) checks
+    When a local T3 store exists, `arc run cost` checks
     host-projected delegates on the change or thread read-only
     (`authoritative: false`, `basis: "t3-projection"`). Any delegate whose
     child native session is neither bound by `RunBound` nor counted as a
@@ -6241,7 +6236,7 @@ RULES THAT CHANGE WHAT YOU DO
     request two recordings both hold leaves it, or `unestablished`), and
     carries the residual, the recorded total less that union: the parent's,
     no child's, and in no total.
-  - `arc cost show` selects the union of its positional targets, change ids
+  - `arc run cost show` selects the union of its positional targets, change ids
     and journal artifacts mixed, and its range selectors, and the union
     counts each session once. `--tag <t>`, repeatable with every tag
     required, selects each change carrying it as `begin --tag` and `arc metadata
@@ -6306,7 +6301,7 @@ RULES THAT CHANGE WHAT YOU DO
     parts under `sessions[].split`, each item's allocated figures under
     `work[].allocated`, the price table under `prices`, and a footprint under
     `footprint`.
-  - `arc cost retain <change|journal-file>` keeps, per bound or participating
+  - `arc run cost retain <change|journal-file>` keeps, per bound or participating
     session, the facts a fresh read gives: reader and calculation versions, source
     frontier, digest and opening boundary, counters with their basis,
     coverage and category-specific gaps, the disjoint categories with their
@@ -6335,7 +6330,7 @@ RULES THAT CHANGE WHAT YOU DO
     added to one another. A fresh read and retained facts at one frontier
     compare their segment figures when both cut the session alike, and a
     disagreement shows as a conflict.
-  - `arc cost show --commit <rev> [--json]` answers for a commit, which has
+  - `arc run cost show --commit <rev> [--json]` answers for a commit, which has
     no cost of its own. Git resolves the revision (or, when the revision is
     missing from Git, the admitted history rewrite map follows it to its
     surviving commit), and the commit maps to the one change that owns it by
@@ -6396,7 +6391,7 @@ RULES THAT CHANGE WHAT YOU DO
     emits `arc-cost-commit/1`, wrapping the embedded `arc-cost/1`. A price
     never enters a commit message: a figure is incomplete while a session
     runs, and no session's spend has a per-commit split.
-  - `arc cost note <change|commit> [--all]` writes that commit view as a Git
+  - `arc run cost note <change|commit> [--all]` writes that commit view as a Git
     note on each own commit of the change, under `refs/notes/arc-cost`, so
     `git log --notes=arc-cost` shows cost beside history. A note is a cache
     of one read, never a source: the ledger and its retained facts stay the
@@ -6423,7 +6418,7 @@ RULES THAT CHANGE WHAT YOU DO
     carries the same `may not be unique` line. The notes ref is local: arc
     never configures it for push, never adds it to a refspec and never pushes
     it. The command records no ledger event.
-  - `arc cost evidence <change|journal-file>... | --all` writes the evidence
+  - `arc run cost evidence <change|journal-file>... | --all` writes the evidence
     `cost show` divides its sessions by to standard output, as a
     `tapes-attribution-evidence/1` file (UTF-8 JSON Lines) that `tapes usage
     SESSION --evidence FILE` reads, or with `--output-dir DIR` into a
@@ -6485,13 +6480,13 @@ RULES THAT CHANGE WHAT YOU DO
     <o> --reviewed-head <sha> --raised-json <path|-> --deferred-json <path|->`.
     A deferral requires a `why` and gets a `def-<ulid>` when it names no id; a
     later round on the same subject discharges it with `--collects <id>`.
-    `arc inbox` and `arc catchup` carry the ones still open.
+    `arc catchup` carry the ones still open.
   - arc holds no routing opinion. It records the --actor and --harness
     it is given and resolves an undeclared model from the acting session.
     Who to delegate to is the caller's policy, not arc's.
   - A delegated session binds its boundary with `ARC_ROLE` or `--role`. An
     implementer may not record a verdict, an external verdict, `resolve`,
-    `hold`, `release-hold`, `audit`, `debt`, `close`, or `integrate`. A
+    `hold`, `audit`, `debt`, `close`, or `integrate`. A
     reviewer may not run `debt`, `close`, or `integrate`. Recording a brief
     or a guard decision, `run correction`, changing review rounds and
     suspending budgets (`arc gates suspend`) require the lead role. `arc gates resume`
@@ -6523,9 +6518,9 @@ EXIT CODES
       branch that cannot be resolved.
     `arc check` exits 7 while a prerequisite change is unresolved.
     `arc check` exits 19 while a must-land-together partner is open or
-      closed without integrating; the change lands only with `arc land`.
+      closed without integrating; the change lands only with `arc integrate --together`.
     `arc check` exits 20 while a pending landing attempt holds the change;
-      `arc land --recover <attempt>` finishes it.
+      `arc integrate --recover <attempt>` finishes it.
     `arc check` exits 21 when the patchset that would ship holds a commit
       with a reserved-domain address (`arc guide change-integration`).
     `arc check` exits 11 when the target conflicts or ff-only ancestry
@@ -6569,7 +6564,7 @@ EXIT CODES
   parentheses, as in `arc verify <change> --gate test (run_gate:test)`.
   Where no single command does it, the line says what to do and names the
   command that records it; an approval rejection prints the policy's reason
-  in place of a code. `status`, `show`, `review`, `resume`, and `rescue`
+  in place of a code. `status`, `show`, `review`, and `catchup`
   print the same line, and `--json` carries the code alone.
 
   Codes 1 and 2 are also reachable without a blocker at all: `arc` exits 1 on
@@ -6579,7 +6574,7 @@ EXIT CODES
 
   The other commands a script branches on:
 
-    `arc claim`, `arc stage`, and `arc release-claim` exit 8 on a claim or
+    `arc claim` and `arc stage` exit 8 on a claim or
       stage ownership conflict.
     arc exits 9 when the execution role refused the command, before it takes
       a lock or writes an event.
@@ -6598,14 +6593,14 @@ EXIT CODES
       Temporary batches are invisible. Receipts
       are private admission evidence and never exported as a trust grant.
       Retention failures after publication name the published admission.
-    `arc import` exits 1 and writes nothing when an event conflicts.
+    `arc replica bundle import` exits 1 and writes nothing when an event conflicts.
     `arc changelog --write` exits 1 and writes nothing when the renderer
       cannot perform the write, naming the target and the reason on stderr.
     `arc changelog` exits 1 and leaves the target byte-identical when a
       command renderer cannot start, exits non-zero, overruns its timeout,
       prints more than 16 MiB or output that is not UTF-8, or prints nothing
       for `--write`.
-    `arc import` refuses a delta bundle whose prefix this store does not
+    `arc replica bundle import` refuses a delta bundle whose prefix this store does not
       hold, and writes nothing.
     `arc forge link` exits 10 when the observed tuple or the declared policy
       does not match, appending no event.
@@ -7550,7 +7545,7 @@ GATE ROUNDS
      truth. Only when neither is possible, add the smallest witness that
      fails first.
   4. Record the escape, naming that layer, with
-     `arc journal incident <topic> --body-file <path>`, so the gate
+     `arc journal note --kind incident <topic> --body-file <path>`, so the gate
      decision's revisit trigger fires on evidence.
   5. Delete the checks the repair supersedes.
 
@@ -8033,7 +8028,7 @@ SLOTS
   landing. `arc slots release
   <slot> --token <t>` frees a lease whose change is closed or absent, or
   whose landing attempt is finished; both it and `arc slots recover` refuse
-  while the attempt is pending, naming `arc land --recover <attempt>`,
+  while the attempt is pending, naming `arc integrate --recover <attempt>`,
   which frees the slot itself.
   `arc slots recover <slot> --token <t>` resumes a phase: a begin whose
   change exists records the lease on it only when the owned, clean checkout
@@ -8053,7 +8048,7 @@ PROGRESS
   `arc progress`, and opt-in `proof = required` items in active local
   series surface in readiness as `items-unproved` until covered by a
   discriminating probe. The
-  journal's own history, read by name (`arc journal catchup` and
+  journal's own history, read by name (`arc catchup --journal` and
   `arc journal events`), lists item edits as the journal events they are.
 
   A series is a journal artifact of kind `progress`, written by
@@ -8699,7 +8694,7 @@ BOUNDED PLANS
     Record checked premises with `arc keep`, snapshot reviewable heads with
     `arc snapshot`, inspect readiness with `arc check`, record user-visible
     changes with `arc changelog`, and land with `arc integrate --cleanup` (or
-    `arc land` for atomic multi-change landings). Defer review-debt clearance
+    `arc integrate --together` for atomic multi-change landings). Defer review-debt clearance
     eligibility to Arc's clearance policy. Declare `arc debt` whenever independent
     review is skipped, deferred, or ineligible.
 
@@ -8724,27 +8719,27 @@ SCHEMAS
     `arc-trailers/1` arc trailers --json
     `arc-roles/1` arc roles --show --json
     `arc-status/27` arc status (review_guards, see repair)
-    `arc-debt-list/1` arc debt-list --json
-    `arc-audit-packet/1` arc debt-list --packet
+    `arc-debt-list/1` arc list --debt --json
+    `arc-audit-packet/1` arc list --debt --packet
     `arc-check/4` arc check --json
-    `arc-inbox/11` arc inbox --json
+    `arc-inbox/11` arc catchup --json
     `arc-catchup/12` arc catchup --json; git_health, opt. t3_delegates
-    `arc-journal-catchup/9` arc journal catchup --json
-    `arc-resume/8` arc resume --json
-    `arc-startup/1` + `arc-observation/1` arc resume --startup --json
+    `arc-journal-catchup/9` arc catchup --journal --json
+    `arc-resume/8` arc catchup <change> --json
+    `arc-startup/1` + `arc-observation/1` arc catchup --startup --json
     `arc-explain/2` arc explain --json
     `arc-watch/1` arc watch --json, stdin of arc watch --exec
     `arc-event/1` arc events --id <ID>
     `arc-ledger-status/1` arc ledger status --json
     `arc-config/1` arc config
-    `arc-accept/1` arc accept --json
-    `arc-export/1` arc export --json
-    `arc-import/1` arc import --json
+    `arc-accept/1` arc replica accept --json
+    `arc-export/1` arc replica bundle export --json
+    `arc-import/1` arc replica bundle import --json
     `arc-integration-plan/1` arc integrate --dry-run --json
-    `arc-landing-plan/1` arc land --dry-run --json
-    `arc-composition-preview/1` arc land --preview --json
-    `arc-composition-diagnosis/1` arc land --preview --diagnose --json
-    `arc-multi-repo-landing-plan/1` arc land <local> <proj>::<chg> --dry-run --json
+    `arc-landing-plan/1` arc integrate --together --dry-run --json
+    `arc-composition-preview/1` arc integrate --together --preview --json
+    `arc-composition-diagnosis/1` arc integrate --together --preview --diagnose --json
+    `arc-multi-repo-landing-plan/1` arc integrate --together <local> <proj>::<chg> --dry-run --json
     `arc-verify-preview/1` arc verify --dry-run --json
     `arc-check-timings/1` optional gate timings file; guide gate-costs
     `arc-gate-delta/1` gate selector stdin
@@ -8759,12 +8754,12 @@ SCHEMAS
     `arc-journal-pins/1` arc journal pins --json
     `arc-journal-workbenches/1` arc journal workbench list --json
     `arc-journal-render/1` arc journal render --json
-    `arc-journal-inventory/6` arc journal inventory --json
-    `arc-rescue/5` arc rescue --json (opt. `t3_delegates`)
+    `arc-journal-inventory/6` arc journal list --inventory --json
+    `arc-rescue/5` arc catchup --session --json (opt. `t3_delegates`)
     `arc-review/5` arc review --json
     `arc-receipt-result/1` arc review|audit --receipt --json (optional item `dropped_causes`, `warnings`)
     `arc-findings/3` arc findings --format json
-    `arc-blocker-status/1` arc blocker-status --json
+    `arc-blocker-status/1` arc is-blocked --json
     `arc-metadata/1` arc metadata --json
     `arc-chain/5` arc chain --json
     `arc-candidate/1` arc candidate show|list --json
@@ -8780,8 +8775,8 @@ SCHEMAS
     `arc-stats-reviews/1`            arc stats --reviews --json (lexical `(reviewer, author)` pairs + subtotals, `window`)
     `arc-stats-provenance/1`         arc stats --provenance --json
     `arc-stats-round-trip/1`         arc stats --round-trip --json
-    `arc-cost/1`                     arc cost show --json
-    `arc-cost-commit/1`              arc cost show --commit --json
+    `arc-cost/1`                     arc run cost show --json
+    `arc-cost-commit/1`              arc run cost show --commit --json
     `arc-changelog/1`                arc changelog --json
     `arc-changelog-render-request/1` stdin of a command changelog renderer
     `arc-forks/3`                    arc fork list --json
@@ -8812,9 +8807,9 @@ SCHEMAS
     `journal-discussion/5`           arc journal discussion --json; convergence & decision_basis
     `journal-source/2`               arc journal source --json
     `arc-journal-disposition/1` arc journal consume --disposition
-    `arc-journal-filed/1` arc journal filed --json
+    `arc-journal-filed/1` arc journal list --filed --json
     `arc-journal-reconcile/1`        arc journal reconcile --json
-    `arc-journal-latest/1` arc journal latest --json
+    `arc-journal-latest/1` arc journal show --latest --json
     `arc-journal-scaffolds/2` arc journal scaffolds --json
     `arc-checkpoint/1`               arc checkpoint show --json
     `arc-checkpoint-list/1`          arc checkpoint list --json
@@ -8855,20 +8850,18 @@ SCHEMAS
   `final_lines`, `post_review_growth_factor`, `post_review_new_files`,
   `brief_updated_after_review`).
 
-  The bypass fields in state, status, check and explain retain historical
-  judgements, including check.bypassed; gate authorization uses eligible passes.
+  Bypass fields in state, status, check and explain retain historical judgements,
+  including check.bypassed; gate authorization uses eligible passes.
 
-  Candidate evaluations and publication receipts carry optional command timing;
-  candidate views expose the evaluations' timing. Missing timing remains absent through replay and transport; current
-  budget acceptance is separate from the recorded outcome. These optional
-  receipt fields retain the stored-input versions. Publication's optional
-  budget_accepted records historical cost acceptance separately from raw
-  results; current acceptance rejudges timing.
+  Candidate evaluations and publication receipts carry optional command timing
+  (preserved through replay and transport; absent stays absent). Current budget
+  acceptance is judged separately from recorded outcomes and publication's
+  historical `budget_accepted`; stored-input versions are unchanged.
 
   Commitments, files:
-    `arc-bundle/6`                   arc export / arc import
-    `arc-bundle-objects/1`           arc export --objects-json
-    `arc-custody-bundle/1`           arc export / import --custody-dir
+    `arc-bundle/6` arc replica bundle export/import
+    `arc-bundle-objects/1` arc replica bundle export --objects-json
+    `arc-custody-bundle/1` arc replica bundle export/import --custody-dir
     `arc-forge-delivery/1`           arc message --delivery-file
     `arc-disclosure/1`               arc context declare --disclosure-file
     `arc-forge-observation/1`        arc forge observe --file; arc forge ingest
@@ -8882,13 +8875,13 @@ SCHEMAS
     `arc-workspace-feed/1`           <ai-home>/arc/feed/events.jsonl (arc guide workspace)
     `arc-journal-spool/2`            .arc/outbox/<ts>-<kind>-<topic>.json
     `arc-work-intent/1`  coordinate --help
-    `arc-trailer-edits/1`            arc rewrite trailers --edits
+    `arc-trailer-edits/1`            arc history rewrite trailers --edits
     `arc-workspace-watch-request/1`  arc workspace watch, one per stdin line
     `arc-correspondence/1`           arc close --correspondence
-    `arc-review-ladder/1`            .arc/review-ladder.toml; review-ladder import|show --json
+    `arc-review-ladder/1`            .arc/review-ladder.toml; rounds ladder import|show --json
     `arc-gate-trailers/1`            Witness: and Change-size: commit trailers (arc guide contributions)
 
-  `arc cost evidence` writes `tapes-attribution-evidence/1`, a format tapes
+  `arc run cost evidence` writes `tapes-attribution-evidence/1`, a format tapes
   owns and versions; this rule counts the shapes arc defines, so that file
   takes no arc schema string.
 
@@ -8971,7 +8964,7 @@ SCHEMAS
 WHAT ARC WILL NOT DO
   Ledger and repository:
     arc never deletes or rewrites a ledger event file.
-    arc rewrites a branch only through `arc rewrite`, which records the map
+    arc rewrites a branch only through `arc history rewrite`, which records the map
       it produced, and merges only through `arc integrate` when every
       required gate is green.
     arc never force-removes a checkout it did not create. Worktree removal
@@ -8997,7 +8990,7 @@ WHAT ARC WILL NOT DO
       than skipping lifecycle events it does not know. A journal import holds
       back each artifact carrying an unsupported event and reports its kind
       and schema, while admitting the understood reference closure.
-    `arc import` reads `arc-bundle/6` and `arc-bundle/5`.
+    `arc replica bundle import` reads `arc-bundle/6` and `arc-bundle/5`.
       Absent optional fields stay absent; other bundle schemas are refused.
     arc refuses a gate run only when the change's recorded worktree is
       missing or its HEAD is not the branch head. A run started from another
@@ -9258,7 +9251,6 @@ RUN A CHANGE
   arc verify --all               run the gates and record the evidence
   arc check                      preflight integration
   arc integrate                  queue mode; --together lands atomically by flag
-  arc land <change>...           legacy atomic alias; see change-landing
   arc close <change> --abandoned   stop without landing
   Readiness is computed, not declared: nothing marks a change ready.
 
@@ -9654,7 +9646,7 @@ pub fn show(
     println!("  Preflight integration   arc check --help");
     println!("  Claim work              arc claim --help");
     println!("  Project records         arc journal --help");
-    println!("  Review owed             arc debt-list --help, arc debt --help, arc audit --help");
+    println!("  Review owed             arc list --debt --help, arc debt --help, arc audit --help");
     println!("  Read findings           arc findings --help");
     println!("  Contribution rules      arc instructions git");
     println!("\nEverything at once: arc guide --all");

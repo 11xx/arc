@@ -364,7 +364,7 @@ pub(super) fn table_text(report: &Value) -> String {
     let qualifications = table["coverage"]["qualifications"].as_u64().unwrap_or(0);
     let _ = writeln!(
         out,
-        "coverage: {}; arc cost show --detail names each",
+        "coverage: {}; arc run cost show --detail names each",
         if qualifications == 0 {
             "no qualifications".to_string()
         } else {

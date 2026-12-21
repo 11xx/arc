@@ -10771,7 +10771,7 @@ fn integration_history_with_policy(
     )?;
     let count: usize = commits.trim().parse()?;
     if count > 1 {
-        bail!("integration history is squash and the change has {count} commits since {target_revision}; run `arc squash` to integrate one");
+        bail!("integration history is squash and the change has {count} commits since {target_revision}; run `arc snapshot --squash` to integrate one");
     }
     Ok(())
 }
@@ -10803,7 +10803,7 @@ fn contribution_shape(
     if history == crate::policy::History::Squash && count > 1 {
         bail!(
             "contribution history is squash and the change has {count} commits since \
-             {target}; run `arc squash` to send one"
+             {target}; run `arc snapshot --squash` to send one"
         );
     }
     Ok(())
@@ -10856,7 +10856,7 @@ fn record_ready_to_send(
     );
     println!(
         "Next: send {} to the receiver, then record its decision with \
-         `arc external verdict` or `arc close --assert-integrated`",
+         `arc rounds external verdict` or `arc close --assert-integrated`",
         st.branch
     );
     println!("event: {}", event.event_id);
@@ -11773,9 +11773,9 @@ pub fn close(ctx: &Ctx, reference: &str, args: CloseArgs) -> Result<()> {
                         if crate::replica::integration_refusal(&store)?.is_some() {
                             format!(
                             "; on a paired worker whose change was signed and integrated on the \
-                             authority, export the closed change from the authority (`arc export \
+                             authority, export the closed change from the authority (`arc replica bundle export \
                              {change_id} --output <bundle> [--git-bundle <objects.bundle>]`) and \
-                             import it here (`arc import <bundle> --publisher <authority> \
+                             import it here (`arc replica bundle import <bundle> --publisher <authority> \
                              --received-sha256 <sha256>`)"
                         )
                         } else {

@@ -1966,7 +1966,7 @@ fn unreadable_source_records_bounded_unavailable_cause_and_keeps_json_stdout_cle
         .env("ARC_HARNESS", "codex")
         .env("ARC_SESSION", codex_session)
         .env("CODEX_HOME", &non_ascii_home)
-        .args(["rescue", &change, "--take", "--json"])
+        .args(["claim", &change, "--take", "--json"])
         .output()
         .unwrap();
     let rescue_stderr = String::from_utf8_lossy(&rescue_out.stderr);

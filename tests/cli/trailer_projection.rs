@@ -593,7 +593,10 @@ fn pre_integration_approvals_project_reviewed_by_and_sync_across_commits() {
         detail.contains("Orchestrated-by: lead:coordinator#high"),
         "{detail}"
     );
-    assert!(detail.contains("arc rewrite trailers --sync"), "{detail}");
+    assert!(
+        detail.contains("arc history rewrite trailers --sync"),
+        "{detail}"
+    );
     assert!(
         detail.contains("preserves approvals, debt waivers, and gates"),
         "{detail}"
@@ -1181,7 +1184,10 @@ fn missing_advisory_omits_unsafe_bulk_append_on_mixed_range() {
         !detail.contains(&second_commit),
         "solo second commit must not be reported missing Planned-by/Orchestrated-by: {detail}"
     );
-    assert!(detail.contains("arc rewrite trailers --sync"), "{detail}");
+    assert!(
+        detail.contains("arc history rewrite trailers --sync"),
+        "{detail}"
+    );
     assert!(
         !detail.contains("--from") && !detail.contains("--append"),
         "advisory must omit unsafe bulk --from/--append when a later commit in the range is solo: {detail}"
@@ -1286,7 +1292,10 @@ fn missing_advisory_omits_unsafe_bulk_append_on_merged_solo_sibling() {
         !detail.contains(&older_sibling),
         "older solo sibling must not be reported missing Planned-by/Orchestrated-by: {detail}"
     );
-    assert!(detail.contains("arc rewrite trailers --sync"), "{detail}");
+    assert!(
+        detail.contains("arc history rewrite trailers --sync"),
+        "{detail}"
+    );
     assert!(
         !detail.contains("--from") && !detail.contains("--append"),
         "advisory must omit bulk --from/--append when commits_from includes a solo merged sibling: {detail}"
@@ -1426,7 +1435,10 @@ fn sync_and_advisory_never_introduce_single_participant_violation_on_existing_pl
         .unwrap_or_else(|| panic!("expected missing advisory on bare first commit: {mixed_check}"));
     assert!(detail.contains(&first_commit), "{detail}");
     assert!(!detail.contains(&second_commit), "{detail}");
-    assert!(detail.contains("arc rewrite trailers --sync"), "{detail}");
+    assert!(
+        detail.contains("arc history rewrite trailers --sync"),
+        "{detail}"
+    );
     assert!(
         !detail.contains("--from") && !detail.contains("--append"),
         "bulk --from/--append would violate single-participant on second commit: {detail}"
@@ -2674,7 +2686,10 @@ fn integrate_ff_auto_stamps_trailers_and_preserves_approvals_and_commit_gates() 
         detail.contains("auto-stamp them by default"),
         "advisory should explain default auto-stamping: {detail}"
     );
-    assert!(detail.contains("arc rewrite trailers --sync"), "{detail}");
+    assert!(
+        detail.contains("arc history rewrite trailers --sync"),
+        "{detail}"
+    );
 
     let master_before = repo.head(&repo.root);
     let events_before = event_count(&repo, &change);
@@ -2901,7 +2916,9 @@ fn integrate_respects_no_trailers_and_policy_trailers_auto_false() {
         .args(["integrate", &flag_skip, "--no-trailers", "--no-cleanup"])
         .assert()
         .success()
-        .stderr(predicates::str::contains("arc rewrite trailers --sync"));
+        .stderr(predicates::str::contains(
+            "arc history rewrite trailers --sync",
+        ));
     assert_eq!(repo.head(&repo.root), flag_head);
     assert_eq!(history_rewrite_count(&repo), 0);
 
@@ -3047,7 +3064,7 @@ fn integrate_ff_refuses_rewriting_commits_shared_with_stacked_change() {
             .failure()
             .stderr(predicates::str::contains("refs/heads/arc/stack-upper"))
             .stderr(predicates::str::contains(&upper))
-            .stderr(predicates::str::contains("arc land"))
+            .stderr(predicates::str::contains("arc integrate --together"))
             .stderr(predicates::str::contains("--no-trailers"));
     }
     assert_eq!(repo.head(&repo.root), master_before);
@@ -4023,7 +4040,7 @@ fn integrate_queue_dry_run_refuses_stacked_shared_commits_matching_live_queue() 
             .failure()
             .stdout(predicates::str::contains(format!("stopped: {lower}")))
             .stdout(predicates::str::contains("refs/heads/arc/q-upper"))
-            .stdout(predicates::str::contains("arc land"))
+            .stdout(predicates::str::contains("arc integrate --together"))
             .stdout(predicates::str::contains("--no-trailers"))
             .stdout(predicates::str::contains(format!("not attempted: {upper}")));
     }
@@ -4790,7 +4807,10 @@ fn multi_phase_credit_scopes_to_each_phase_and_advice_matches_stamping() {
         )),
         "qualifying pre-integration approval applies across change commits: {detail}"
     );
-    assert!(detail.contains("arc rewrite trailers --sync"), "{detail}");
+    assert!(
+        detail.contains("arc history rewrite trailers --sync"),
+        "{detail}"
+    );
     assert!(
         !detail.contains("--from") && !detail.contains("--append"),
         "mixed-phase advisory must never suggest a blanket --from/--append: {detail}"

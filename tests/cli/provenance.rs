@@ -1197,7 +1197,7 @@ fn squash_over_a_foreign_claim_refuses_before_the_branch_moves() {
         .assert()
         .failure()
         .stderr(predicates::str::contains(&claim_id))
-        .stderr(predicates::str::contains("`arc squash`"));
+        .stderr(predicates::str::contains("`arc snapshot --squash`"));
     assert_eq!(git_out(&worktree, &["rev-parse", "HEAD"]), head);
     assert_eq!(event_count(&repo, &change_id), before);
 

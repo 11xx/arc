@@ -89,7 +89,7 @@ fn a_change_with_an_open_partner_integrates_only_together() {
     assert_eq!(alone.status.code(), Some(19), "{}", stderr_of(&alone));
     let mut pair = [a.clone(), b.clone()];
     pair.sort();
-    let remedy = format!("arc land {} {}", pair[0], pair[1]);
+    let remedy = format!("arc integrate --together {} {}", pair[0], pair[1]);
     assert!(
         String::from_utf8_lossy(&alone.stderr).contains(&remedy),
         "{}",
@@ -1005,7 +1005,7 @@ fn recovery_after_every_crash_point_closes_exactly_what_landed() {
         let mut land = repo.arc_shell(
             &repo.root,
             &format!(
-                "echo $$ > \"$HOME/lander.pid\"; exec \"$ARC_UNDER_TEST\" land {lower} {upper}"
+                "echo $$ > \"$HOME/lander.pid\"; exec \"$ARC_UNDER_TEST\" integrate --together {lower} {upper}"
             ),
         );
         if point == "gate" {
@@ -1145,7 +1145,7 @@ fn a_target_moved_by_someone_else_is_never_published_as_the_landing() {
         .unwrap();
     assert!(!close.status.success());
     assert!(
-        stderr_of(&close).contains(&format!("arc land --recover {attempt}")),
+        stderr_of(&close).contains(&format!("arc integrate --recover {attempt}")),
         "{}",
         stderr_of(&close)
     );
@@ -3042,7 +3042,7 @@ fn a_slot_a_pending_landing_holds_is_not_released_under_it() {
         assert!(!refused.status.success(), "{verb}: {}", stderr_of(&refused));
         assert!(
             stderr_of(&refused).contains(&attempt)
-                && stderr_of(&refused).contains("arc land --recover"),
+                && stderr_of(&refused).contains("arc integrate --recover"),
             "{verb}: {}",
             stderr_of(&refused)
         );
@@ -3887,7 +3887,8 @@ fn cross_repo_lands_with_is_symmetric_blocks_both_repos_and_stamps_format_15() {
             "{}",
             stderr_of(&integrate)
         );
-        let expected_remedy = format!("arc land {local} {partner_proj}::{partner_chg}");
+        let expected_remedy =
+            format!("arc integrate --together {local} {partner_proj}::{partner_chg}");
         assert!(
             stderr_of(&integrate).contains(&expected_remedy),
             "expected remedy {expected_remedy:?} in:\n{}",

@@ -103,7 +103,7 @@ fn squash_history_needs_one_commit_and_squash_makes_it_a_new_patchset() {
         .args(["integrate", "squash-me"])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("arc squash"));
+        .stderr(predicates::str::contains("arc snapshot --squash"));
 
     repo.arc(&worktree)
         .args(["snapshot", "squash-me", "--squash", "-m", "feat: a and b"])
@@ -491,7 +491,7 @@ fn missing_contribution_trailers_do_not_block_integration() {
                     .args(args)
                     .assert()
                     .success()
-                    .stderr(predicates::str::contains("arc rewrite trailers"));
+                    .stderr(predicates::str::contains("arc history rewrite trailers"));
             }
         } else {
             // With `--no-trailers`, missing trailers remain advisory-only and never block.
@@ -499,7 +499,7 @@ fn missing_contribution_trailers_do_not_block_integration() {
                 .args(["integrate", "advisory-only", "--no-trailers", "--dry-run"])
                 .assert()
                 .success()
-                .stderr(predicates::str::contains("arc rewrite trailers"));
+                .stderr(predicates::str::contains("arc history rewrite trailers"));
             // By default (`[trailers] auto = true`), dry-run previews auto-stamping
             // and integration stamps the missing projected trailer automatically.
             repo.arc(&wt)

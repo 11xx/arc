@@ -808,73 +808,6 @@ enum Cmd {
         #[arg(long, value_enum, default_value = "default")]
         format: ListFormat,
     },
-    /// Filter changes and print matching IDs (or JSON)
-    ///
-    /// Unreadable changes are named with their errors on stderr; readable changes remain in
-    /// the output.
-    Query {
-        /// open | closed | integrated | abandoned | superseded
-        #[arg(long)]
-        status: Option<String>,
-        /// Only changes whose integration target is this branch
-        #[arg(long)]
-        target: Option<String>,
-        /// Only changes carrying every tag given (repeatable)
-        #[arg(long)]
-        tag: Vec<String>,
-        /// Only changes whose latest verdict is this
-        #[arg(long, value_enum)]
-        verdict: Option<Verdict>,
-        /// Only changes opened by this actor; filters only when explicitly typed
-        #[arg(long)]
-        actor: Option<String>,
-        /// Only changes opened from this harness; filters only when explicitly typed
-        #[arg(long)]
-        harness: Option<String>,
-        /// Report changes whose patchset, integration, or closure commit
-        /// matches this revision (unique prefix accepted). Each change whose
-        /// state cannot be read is named with its error on stderr, and a
-        /// closing line names them all: a match beside one may not be unique,
-        /// and no match beside one is not a no-match. With --json it prints
-        /// the rows `query --json` prints, `[]` when nothing matches
-        #[arg(long)]
-        commit: Option<String>,
-        /// Recorded identities and explicitly related acceptance/source changes,
-        /// including superseded links: PROVIDER:HOST/OWNER/REPO#NUMBER
-        #[arg(long, conflicts_with = "commit")]
-        forge: Option<String>,
-        /// Only changes that integrated owing a review nobody has recorded yet
-        #[arg(long = "debt")]
-        debt: bool,
-        /// With --debt, only owed obligations whose effective importance matches
-        /// one of these ranks (repeatable)
-        #[arg(
-            long = "importance",
-            value_enum,
-            value_name = "RANK",
-            requires = "debt",
-            conflicts_with = "min_importance"
-        )]
-        importance: Vec<DebtImportance>,
-        /// With --debt, only owed obligations whose effective importance is at
-        /// least this rank (`critical` > `high` > `normal` > `low`)
-        #[arg(
-            long = "min-importance",
-            value_enum,
-            value_name = "RANK",
-            requires = "debt",
-            conflicts_with = "importance"
-        )]
-        min_importance: Option<DebtImportance>,
-        /// Only changes whose gating approval was recorded as owed
-        /// corroboration and has not received it — from an independent
-        /// approval of the same patchset, or from an audit
-        #[arg(long)]
-        provisional: bool,
-        /// Emit the machine-readable JSON view instead of text
-        #[arg(long)]
-        json: bool,
-    },
     /// Render one change with offline forge reconstruction, freshness, custody availability
     /// and review drift (Markdown, or full state with --json)
     ///
@@ -1542,47 +1475,6 @@ enum Cmd {
         #[arg(long, requires = "list")]
         since: Option<String>,
     },
-    /// Scan messages across open and closed changes (newest first)
-    ///
-    /// Aggregate reads name unreadable changes with their errors on stderr and retain
-    /// readable changes; a selected unreadable change fails
-    Messages {
-        /// Only messages recorded against this change
-        #[arg(long, id = "change_flag")]
-        change: Option<String>,
-        /// Only announcements of this class
-        #[arg(long = "type", value_enum)]
-        message_type: Option<MessageType>,
-        /// Only announcements with this severity
-        #[arg(long, value_enum)]
-        severity: Option<MessageSeverity>,
-        /// Only messages created at or after this ISO 8601 instant. Imports
-        /// preserve origin timestamps; replay without this filter to recover
-        /// older imported messages
-        #[arg(long)]
-        since: Option<String>,
-        /// Emit the machine-readable JSON view instead of text
-        #[arg(long)]
-        json: bool,
-    },
-    /// Lead-facing queue rollup: open changes, active claims, and outstanding debt
-    /// (arc-inbox/11 schema)
-    ///
-    /// Aggregate reads name unreadable changes with their errors on stderr and retain
-    /// readable changes. A selected unreadable change fails. Each JSON
-    /// debt-owed row carries the same `debt` object as `arc status --json`
-    /// alongside the flat debt fields. Recorded producer models that
-    /// are missing, placeholders or session ids print as model not recorded. JSON
-    /// production identities and review coverage retain raw values with model_recorded:
-    /// false; valid models omit the flag.
-    Inbox {
-        /// Restrict to changes assigned to this harness
-        #[arg(long = "assigned-to")]
-        assigned_to: Option<String>,
-        /// Emit the machine-readable JSON view instead of text
-        #[arg(long)]
-        json: bool,
-    },
     /// Show a tagged program in dependency order (arc-chain/5 schema)
     ///
     /// With --review, each member's `debt_standing` is `declared` before it integrates,
@@ -1658,30 +1550,6 @@ enum Cmd {
         #[arg(long)]
         off: bool,
     },
-    /// Record a lead's intent for one active review guard
-    ///
-    /// Read review_guards from status for the exact pending token. This
-    /// lead-only decision needs a declared actor and an existing kept
-    /// rationale on the same change. It performs no action and grants no
-    /// permission. A changed basis needs a fresh decision.
-    GuardDecision(review_guards::Args),
-    /// Override the review-round limit for one open change without editing config files
-    ///
-    /// Lead-only. A positive count sets the routing limit. It also sets the
-    /// final-round integration threshold if an applicable count was declared
-    /// by `begin --review-rounds N`, a plan, a milestone or repository policy.
-    /// Without such a declaration it affects only routing. `unlimited` removes
-    /// the routing limit and disables final-round integration for this change.
-    ReviewRounds {
-        /// Open change whose review-round limit is updated
-        change: String,
-        /// New round limit: a positive integer (`3`, `4`, ...) or `unlimited`
-        #[arg(value_name = "N|unlimited")]
-        rounds: crate::model::ReviewRoundsArg,
-        /// Optional reason recorded beside the override
-        #[arg(long)]
-        reason: Option<String>,
-    },
     /// Machine-readable status report (the versioned arc-status/27 schema).
     ///
     /// `operator_corrections` links ruling references to dispatches and
@@ -1726,15 +1594,6 @@ enum Cmd {
         /// Replay state as of this event ID ("what did the actor see?")
         #[arg(long)]
         at: Option<String>,
-    },
-    /// Report whether declared prerequisite changes have integrated
-    ///
-    /// Aggregate reads name unreadable changes with their errors on stderr and retain
-    /// readable changes; a selected unreadable change fails
-    BlockerStatus {
-        /// Change to act on. Omitted, it is inferred from the current branch,
-        /// then from the worktree the command runs in
-        change: Option<String>,
     },
     /// Dependency probe: exit 0 ready, 1 blocked, 2 on lookup/ledger errors
     ///
@@ -1889,187 +1748,6 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Export one change as a deterministic, versioned JSON bundle.
-    ///
-    /// By default (`--scope change-closure`), exports the verified transitive
-    /// dependency closure of the selected change: its own events, required
-    /// related changes (supersession, forge sources and predecessors, candidate
-    /// briefs), and only repository events referenced by that closure
-    /// (transitive rewrites and withdrawals, candidate ancestry and reused
-    /// evaluations/reads, baselines, landings, dispatches, retained cost facts,
-    /// and disclosures). Unrelated repository events, unrelated rewrites, and
-    /// `blocked_by` scheduling prerequisites stay out of ordinary delivery;
-    /// cyclic, incomplete, or contradictory dependencies refuse before anything
-    /// is written. Pass `--scope full-repository` for explicit full-repository
-    /// event transport beside the change; `arc replica export` remains the
-    /// distinct command for replica pairing and authority exchange.
-    ///
-    /// History checksums hash compact JSON with recursively sorted object keys and a
-    /// newline after each event, independent of stored field order. Exporter/project
-    /// metadata is distinct from the preserved event origins. Includes a role-labelled Git
-    /// object list derived from the exported events, including a delta's suffix and
-    /// repository events. The summary counts objects by role; transports must deliver them
-    /// before import. The commits a recorded rewrite replaced and retained for this change
-    /// or in repository scope are listed with the role `retention-commit`. A commit a forge fact records as the
-    /// provider's own is listed with the role `observed-commit` only where this repository
-    /// holds it; an exporter that never fetched it does not oblige the receiver to. The
-    /// commits and trees the repository events' received candidate evidence names are
-    /// listed as `received-commit` and `received-tree` on the same terms. --custody-dir
-    /// writes an optional arc-custody-bundle/1 sidecar: the retained content the exported
-    /// forge observations and the repository events' received candidate evidence reference,
-    /// which ledger custody holds, copied once per digest beside a manifest.json. Content
-    /// absent or damaged here gets an explicit unavailable entry and the manifest and
-    /// summary say incomplete; no archive claims complete custody it does not hold. The
-    /// bundle binds the manifest's digest. The sidecar is finished beside its directory.
-    /// --output, --objects-json, --git-bundle and --custody-dir must name separate locations,
-    /// none inside another, and file destinations must not be directories; an overlap is
-    /// refused before anything is written. The sidecar is published first, then the object
-    /// list, Git bundle and event bundle; a failure removes what was published and restores
-    /// what it replaced, so a previous file keeps its bytes, an empty directory stays empty
-    /// and no bundle names a missing sidecar. Nonportable cost facts or bindings refuse
-    /// transport; recording locators and unclassified cost reasons are never emitted.
-    /// Recorded events are preserved. Records no events, initializes no replica and writes
-    /// nothing to the ledger or Git refs, so a read-only ledger exports; ledger reads do not
-    /// require a parseable append policy.
-    /// Export one change as a deterministic, versioned JSON bundle.
-    ///
-    /// By default (`--scope change-closure`), exports the verified transitive
-    /// dependency closure of the selected change: its own events, required
-    /// related changes (supersession, forge sources and predecessors, candidate
-    /// briefs), and only repository events referenced by that closure
-    /// (transitive rewrites and withdrawals, candidate ancestry and reused
-    /// evaluations/reads, baselines, landings, dispatches, retained cost facts,
-    /// and disclosures). Unrelated repository events, unrelated rewrites, and
-    /// `blocked_by` scheduling prerequisites stay out of ordinary delivery;
-    /// cyclic, incomplete, or contradictory dependencies refuse before anything
-    /// is written. Pass `--scope full-repository` for explicit full-repository
-    /// event transport beside the change; `arc replica export` remains the
-    /// distinct command for replica pairing and authority exchange.
-    ///
-    /// History checksums hash compact JSON with recursively sorted object keys and a
-    /// newline after each event, independent of stored field order. Exporter/project
-    /// metadata is distinct from the preserved event origins. Includes a role-labelled Git
-    /// object list derived from the exported events, including a delta's suffix and
-    /// repository events. The summary counts objects by role; transports must deliver them
-    /// before import. The commits a recorded rewrite replaced and retained for this change
-    /// or in repository scope are listed with the role `retention-commit`. A commit a forge fact records as the
-    /// provider's own is listed with the role `observed-commit` only where this repository
-    /// holds it; an exporter that never fetched it does not oblige the receiver to. The
-    /// commits and trees the repository events' received candidate evidence names are
-    /// listed as `received-commit` and `received-tree` on the same terms. --custody-dir
-    /// writes an optional arc-custody-bundle/1 sidecar: the retained content the exported
-    /// forge observations and the repository events' received candidate evidence reference,
-    /// which ledger custody holds, copied once per digest beside a manifest.json. Content
-    /// absent or damaged here gets an explicit unavailable entry and the manifest and
-    /// summary say incomplete; no archive claims complete custody it does not hold. The
-    /// bundle binds the manifest's digest. The sidecar is finished beside its directory.
-    /// --output, --objects-json, --git-bundle and --custody-dir must name separate locations,
-    /// none inside another, and file destinations must not be directories; an overlap is
-    /// refused before anything is written. The sidecar is published first, then the object
-    /// list, Git bundle and event bundle; a failure removes what was published and restores
-    /// what it replaced, so a previous file keeps its bytes, an empty directory stays empty
-    /// and no bundle names a missing sidecar. Nonportable cost facts or bindings refuse
-    /// transport; recording locators and unclassified cost reasons are never emitted.
-    /// Recorded events are preserved. Records no events, initializes no replica and writes
-    /// nothing to the ledger or Git refs, so a read-only ledger exports; ledger reads do not
-    /// require a parseable append policy.
-    Export(ExportCliArgs),
-    /// Import arc-bundle/6 or /5 into this repository's local store.
-    ///
-    /// Imported events retain their origin IDs, including IDs below a previously observed
-    /// cursor; subsequent local IDs follow the held floor. Received-byte digest,
-    /// dependency-closure completeness and acyclicity, object availability, and publishing
-    /// authorization are checked before publication; any refusal writes nothing. An
-    /// authorization refusal names the blocking event, its origin and missing capability,
-    /// whether it is required by or outside the change's dependency closure, and a bounded
-    /// remedy (re-export with a scoped bundle when outside; obtain an explicit grant or an
-    /// authority-native replacement when inside). Unless --provenance-only is selected,
-    /// every listed Git
-    /// object must exist locally before any events or refs are written. Availability checks
-    /// never fetch from a promisor remote. Bundles without an objects field retain advisory
-    /// commit checks. Received source/tested/report heads that are held must be raw commits
-    /// with their claimed trees; absent heads remain external claims. Tags are not peeled.
-    /// These checks precede event, ref and custody publication. Held received originals are
-    /// pinned under `refs/arc/retained/`. A candidate's optional original evidence-request
-    /// digest binds its received document and declarant. Records without that intent remain
-    /// readable and importable without establishing a registration retry. New rewrite
-    /// events discard sender judgments and establish dependency-consistent approval carry
-    /// against local objects (`arc guide rewrites-evidence`). Cyclic judgment states refuse
-    /// with "rewrite judgments do not stabilize; nothing was imported" before publication.
-    /// A rewrite event's retention refs are held under `refs/arc/retained/` for the imported
-    /// change, and in repository scope, where the commit is here; a name that is no retention
-    /// ref is refused, and events naming none import unchanged. Once the events are published,
-    /// every commit the ledger cites that the bundle's object list delivered, that is here,
-    /// and that no ref reaches is held under `refs/arc/retained/<change>/<subject>/<commit>`
-    /// once per commit, leaving every name that already stands, and printed as `retained:
-    /// <ref> <commit>`; --dry-run creates none (`arc guide change-bundles`). A projected
-    /// falsification revision requires an active, uncontradicted rewrite admitted with
-    /// rewrite authority. Legacy transport without an authorization receipt cannot move
-    /// a revision or prove identity. Full and delta histories replay with the same
-    /// admitted proof before publication. Paired stores and receivers
-    /// with enrollments require a transport-asserted publisher and exact received-byte
-    /// SHA256. Operator enrollment authorizes each introduced origin and capability; actor
-    /// strings remain claims. Admission and its private authorization receipt publish
-    /// atomically. Receipt permissions bind full canonical content and scope. Enrollment is
-    /// revalidated under the publication lock; unpublished failures leave the format stamp
-    /// unchanged. --provenance-only permits missing objects; it never bypasses
-    /// authorization. --custody-dir installs an arc-custody-bundle/1 sidecar into the
-    /// ledger's custody. The bundle must bind the manifest's digest; the manifest, its
-    /// change, its entries against the references of the bundled change and repository
-    /// events, every path, length and sha256, and the absence of symlinks are all checked
-    /// before any event, ref or file is written, and corrupt content or an unsafe path
-    /// refuses the whole import. Content already held is not copied again, and installation
-    /// is reported only after the events are published; a failure there says so and
-    /// repeating the import finishes it. A ledger `custody/` or `custody/sha256` directory
-    /// that is a symlink refuses the import before any event is published. Unavailable
-    /// entries stay unavailable and the summary says incomplete. A bundle that binds a
-    /// sidecar imported without one reports how many references stay unavailable, the
-    /// manifest it binds and the flag that installs it. Import initializes no replica. A
-    /// listed `observed-commit` held here is pinned under `refs/arc/retained/` for the
-    /// imported change. Candidate events stamp store format 7, including evaluations,
-    /// selections, and promotions without a registration in the bundle. Events without
-    /// model provenance retain that absence. Admitted map withdrawals apply even to maps
-    /// already held; invalid withdrawal targets are refused before anything is written. So
-    /// is a change history no command could have written: work after the change closed, an
-    /// audit or post-integration disposition before it integrated, or a post-integration
-    /// disposition on a finding that was resolved, accepted-risk, or obsolete when the
-    /// change shipped, or a landing completion naming a member at a patchset or source
-    /// head that member's ledger here does not hold. The bundled member and held
-    /// partners follow the same combined repository history, including admitted rewrites
-    /// arriving with the completion; a signature-only successor needs no newer
-    /// partner patchset. Nonportable cost facts or bindings
-    /// refuse transport: recording
-    /// locators and unclassified cost reasons are not admitted. A newly admitted candidate
-    /// evidence attachment requires its registration's original requested-evidence digest
-    /// and matching declarant. Already-held attachments without an intent stay readable as
-    /// unbound claims; their presence never implies producer consent
-    Import(ImportCliArgs),
-    /// Prepare a delivered change on the paired integration authority (lead only).
-    ///
-    /// Admission precedes local checkout binding, exclusive scoped signing, snapshotting at
-    /// the delivered base and bound brief, local gates, and baseline/final probes.
-    /// Execution or observation errors remain distinct from failed gates and probe
-    /// discrimination. Preparation records evidence and returns readiness; it records no
-    /// judgment. A local review still owed normally exits 3. JSON includes structured
-    /// custody counts from the latest import step, with phase planned, installed or
-    /// not-supplied. Moved authoritative history requires explicit rebase, snapshot, and
-    /// review. Stops at the first failure and reports refs, objects, events and pending
-    /// rewrite recovery state, including effects preceding event publication. Unpublished
-    /// bindings report administrative ownership and allocation proof; retry can finish a
-    /// locally owned, empty, index-free checkout after guarded identity checks. Unrelated
-    /// contents or changed ownership refuse recovery. Commands carry executable argv/cwd;
-    /// internal bindings and signature checks are identified separately. Local event IDs
-    /// follow admitted history even when the sender's clock is ahead. Retrying the same
-    /// delivery reuses admission, checkout binding, signature recovery, and snapshot.
-    /// Dry-run validates admission and local state without allocating, signing, executing
-    /// checks, creating objects, or recording evidence; future outcomes are conditional.
-    /// JSON emits one arc-accept/1 transcript. A delivery whose bundle binds an
-    /// arc-custody-bundle/1 sidecar installs it with --custody-dir, judged as `arc import
-    /// --custody-dir` judges it, in the import preview and before any effect. Without the
-    /// flag the transcript says custody is unavailable, names the bound manifest digest and
-    /// the flag. Populated checkouts use .arc/worktrees.toml preparation. Path-stable build
-    /// storage remains outside checkout cleanup and is leased while used.
-    Accept(AcceptCliArgs),
     /// Pair independent stores and move integration authority with files.
     ///
     /// Checkout paths and ownership belong to the recording replica. Local checkout
@@ -2091,9 +1769,9 @@ enum Cmd {
     /// Contribution-trailer advice never changes readiness or the exit code:
     /// a commit lacking an applicable projected role trailer (`Planned-by`,
     /// `Implemented-by`, `Reviewed-by`, `Orchestrated-by`) notes auto-stamping
-    /// by `arc integrate` and `arc land` when enabled and names `arc rewrite
+    /// by `arc integrate` and `arc integrate --together` when enabled and names `arc history rewrite
     /// trailers --sync` (plus `--from <rev> --append <line>` when bulk-safe),
-    /// and a role line carrying a placeholder or a session id names `arc
+    /// and a role line carrying a placeholder or a session id names `arc history
     /// rewrite trailers --from <rev> --edits <file>`, to run before
     /// integration.
     ///
@@ -2175,28 +1853,17 @@ enum Cmd {
         /// expected evidence, and any text is accepted)
         #[arg(long)]
         because: Option<String>,
-        /// Take over another session's stale or expired claim (same takeover as `rescue --take`)
+        /// Take over another session's stale or expired claim (same takeover as `catchup --session` / `claim --take`)
         #[arg(long, conflicts_with_all = ["ttl", "stage_budget", "takeover", "because", "release", "outcome"])]
         take: bool,
+        /// Emit arc-rescue/5 JSON output (with --take)
+        #[arg(long, requires = "take")]
+        json: bool,
         /// Release the advisory executor claim instead of acquiring one
-        #[arg(long, conflicts_with_all = ["ttl", "stage_budget", "takeover", "because", "take"])]
+        #[arg(long, conflicts_with_all = ["ttl", "stage_budget", "takeover", "because", "take", "json"])]
         release: bool,
         /// How work on a journal artifact stopped (with --release, artifacts only; default paused)
         #[arg(long, requires = "release", value_parser = ["paused", "abandoned", "expired"])]
-        outcome: Option<String>,
-    },
-    /// Release the advisory executor claim on a change or a journal artifact
-    ReleaseClaim {
-        /// A bare `.md` filename held only by another known journal is refused,
-        /// naming its owning journal and project.
-        /// Change to act on, or a journal artifact filename ending in `.md`.
-        /// Omitted, the change is inferred from the current branch, then from
-        /// the worktree the command runs in
-        change: Option<String>,
-        /// How work on an artifact stopped (artifacts only; default paused).
-        /// `paused` leaves it open for a successor, `abandoned` ends this
-        /// approach, `expired` closes a lease that has run out
-        #[arg(long, value_parser = ["paused", "abandoned", "expired"])]
         outcome: Option<String>,
     },
     /// Record typed executor progress (requires an owned live claim)
@@ -2223,27 +1890,6 @@ enum Cmd {
         /// Structured blocked-on referent: brief:vN, finding:ID, change:ID, or external
         #[arg(long)]
         blocker: Option<String>,
-    },
-    /// Rewrite a change as one commit on its base, with the same tree, and record it as a
-    /// new patchset.
-    ///
-    /// Evidence and verdicts on the earlier heads stay with those heads; the single commit
-    /// is gated and reviewed like any other patchset. A failed commit or hook-modified tree
-    /// restores the original head, index, and tracked files; untracked files are retained.
-    /// Obstructing paths are moved to a reported recovery directory under
-    /// <git-common-dir>/arc/squash-recovery/. Over another actor's live claim, a squash
-    /// without --contributors or --solo refuses before the branch moves. The change stays
-    /// locked from that check until the patchset is recorded, so a command acting on the
-    /// change while the commit is made reports the lock busy
-    Squash {
-        /// Change to act on. Omitted, it is inferred from the current branch,
-        /// then from the worktree the command runs in
-        change: Option<String>,
-        /// Message for the single commit
-        #[arg(long, short = 'm')]
-        message: String,
-        #[command(flatten)]
-        attribution: AttributionOpts,
     },
     /// Record the current branch head as a patchset with explicit base and brief binding.
     ///
@@ -2322,7 +1968,7 @@ enum Cmd {
         #[command(flatten)]
         links: LinkOpts,
     },
-    /// Keep a fact this work discovered, so `arc resume` hands it back to a
+    /// Keep a fact this work discovered, so `arc catchup` hands it back to a
     /// compacted or cold session instead of it being re-derived
     Keep {
         /// What kind of fact: a premise checked, an approach abandoned, a
@@ -2347,59 +1993,6 @@ enum Cmd {
         /// means what it means without one
         #[arg(long = "cites", value_name = "EVENT")]
         cites: Vec<String>,
-    },
-    /// Add a discussion comment
-    Comment {
-        /// Change to act on. Omitted, it is inferred from the current branch,
-        /// then from the worktree the command runs in
-        change: Option<String>,
-        #[command(flatten)]
-        body: BodyOpts,
-        /// Patchset the comment is about (defaults to the latest)
-        #[arg(long)]
-        patchset: Option<String>,
-        #[command(flatten)]
-        anchor: AnchorOpts,
-    },
-    /// Record a standalone review finding
-    Finding {
-        /// Change to act on. Omitted, it is inferred from the current branch,
-        /// then from the worktree the command runs in
-        change: Option<String>,
-        /// One-sentence statement of the defect
-        #[arg(long)]
-        summary: String,
-        #[command(flatten)]
-        body: BodyOpts,
-        /// Record it as blocking, so integration refuses until a disposition
-        /// releases it: resolved, accepted-risk, obsolete, or deferred
-        #[arg(long)]
-        blocking: bool,
-        /// Classify the finding (repeatable). Data-safety covers loss, leaks and actions under the wrong principal
-        #[arg(long = "tag", value_enum)]
-        tags: Vec<crate::model::FindingTag>,
-        /// Severity of the recorded finding
-        #[arg(long, value_enum, default_value = "major")]
-        severity: Severity,
-        /// Patchset the finding is against (defaults to the latest)
-        #[arg(long)]
-        patchset: Option<String>,
-        /// Exact observed content used by this finding (repeatable OBS:GENERATION)
-        #[arg(long)]
-        forge_source: Vec<String>,
-        #[command(flatten)]
-        anchor: AnchorOpts,
-    },
-    /// Reply to a comment or finding event
-    #[command(allow_missing_positional = true)]
-    Reply {
-        /// Change to act on. Omitted, it is inferred from the current branch,
-        /// then from the worktree the command runs in
-        change: Option<String>,
-        /// The comment or finding event being replied to
-        event_id: String,
-        #[command(flatten)]
-        body: BodyOpts,
     },
     /// Record a finding disposition (supersedes current tips automatically)
     ///
@@ -2605,7 +2198,7 @@ enum Cmd {
         /// Say this verdict is owed corroboration, and why. It gates like any
         /// other verdict — independence and staleness are unchanged — but the
         /// change carries a recorded obligation until somebody else supplies
-        /// a second judgment, and `arc query --provisional` finds it until
+        /// a second judgment, and `arc list --provisional` finds it until
         /// they do. Obligation selection follows approval's local-first
         /// verdict history; a trusted foreign claim cannot create one beside
         /// an authoritative local judgment. Use it when the reviewer's
@@ -2716,11 +2309,6 @@ enum Cmd {
     Receipt {
         #[command(subcommand)]
         cmd: Option<ReceiptCmd>,
-    },
-    /// Record a review decision made outside the local ledger
-    External {
-        #[command(subcommand)]
-        cmd: Option<ExternalCmd>,
     },
     /// Require publication gates at a local target branch's current head.
     ///
@@ -3039,7 +2627,7 @@ enum Cmd {
     /// alone, and writes the new tip to a ref arc reads. The replay runs in a temporary
     /// repository with no project configuration, sharing only the object store, so a merge
     /// driver or filter the project configures cannot run. The commits it creates carry no
-    /// signature, whatever the repository configures for commits it makes; `arc rewrite
+    /// signature, whatever the repository configures for commits it makes; `arc history rewrite
     /// sign` signs a replayed range. Such a replay carries a matching patchset's author
     /// coordinates, or completed bound-run attribution established at the original head
     /// before replay under `arc guide debt-review`, model included; the replaying session is
@@ -3207,96 +2795,6 @@ enum Cmd {
         /// Output directory (created if absent)
         out_dir: std::path::PathBuf,
     },
-    /// Resume one change with its brief, live state, and journal context
-    ///
-    /// See status.operator_corrections for assignment history and arc guide
-    /// orient for bounded startup references.
-    /// Records no events; ledger reads do not require a parseable append policy. Recorded
-    /// producer models that are missing, placeholders or session ids print as model not
-    /// recorded. JSON production identities and review coverage retain raw values with
-    /// model_recorded: false; valid models omit the flag.
-    Resume {
-        /// Read bounded startup context without a handoff. With no selector,
-        /// require agreement between branch and checkout. A chooser or an
-        /// incomplete result is a successful read. See arc guide orient.
-        #[arg(long, conflicts_with_all = ["get", "fields"])]
-        startup: bool,
-        #[command(flatten)]
-        comparison: context::startup::Comparison,
-        /// Inspect an exact CHANGE or --change without checking peers. Always
-        /// incomplete. Supply fresh --actor, --harness and --session together
-        /// to compare the claim. See arc guide orient for routing limits.
-        #[arg(long, requires = "startup")]
-        subject_only: bool,
-        /// Inspect one bare local journal filename, including archived evidence.
-        /// This read selects no change and transfers no authority.
-        #[arg(long, value_name = "FILE", requires = "startup", conflicts_with_all = ["change", "change_flag", "subject_only", "item"])]
-        journal: Option<String>,
-        /// Inspect one local progress item by series name or filename and item ID.
-        #[arg(long, value_name = "SERIES:ITEM", requires = "startup", conflicts_with_all = ["change", "change_flag", "subject_only"])]
-        item: Option<String>,
-        /// Change to inspect. Ordinary resume infers from the current branch,
-        /// then from the recorded worktree. See --startup for stricter selection
-        change: Option<String>,
-        /// Emit the machine-readable JSON view instead of text
-        #[arg(long)]
-        json: bool,
-    },
-    /// Recover work abandoned by another session
-    ///
-    /// Rescues an abandoned change, journal artifact, or interrupted planning
-    /// session. Pass `--session <ID>` (with optional `--harness <HARNESS>`) to
-    /// rescue a session directly without an open change; when invoked with no
-    /// positional change and no change can be inferred from cwd/branch, falls
-    /// back to rescuing the most recent interrupted/active planning session
-    /// when open workbenches, open journal artifacts, or recent sessions exist.
-    ///
-    /// When a local T3 host projection holds delegates for the rescued thread,
-    /// prints a non-authoritative `T3 Delegates` section (`t3_delegates` in
-    /// `--json`, `basis: "t3-projection"`, `authoritative: false`) with
-    /// recorded status counts and a `tapes exchange --delegates` drill-down
-    /// command. Absent or unreadable T3 stores are omitted silently.
-    Rescue {
-        /// A bare `.md` filename held only by another known journal is refused,
-        /// naming its owning journal and project.
-        /// Change to act on. Omitted, it is inferred from the current branch,
-        /// then from the worktree the command runs in; if none can be inferred
-        /// and planning context exists, falls back to session-level rescue
-        change: Option<String>,
-        /// Rescue an interrupted session directly without an open change
-        /// (session-level rescue mode; refuses `--take`)
-        #[arg(long, value_name = "ID", env = "ARC_SESSION")]
-        session: Option<String>,
-        /// Emit the machine-readable JSON view instead of text
-        #[arg(long)]
-        json: bool,
-        /// Include an exact claimed or rescued session's sensitive transcript
-        /// (supports `antigravity`, `claude`, `codex`, `opencode`, and `pi`),
-        /// or a cause and reason (one bounded line) when its recording cannot be
-        /// read; file reads take the newest 4 MiB. For Claude sessions with
-        /// unfinished children lacking stop evidence or unreadable lineage,
-        /// reports the diagnostic under `Subagents:` and
-        /// `transcript.lineage_diagnostic`
-        #[arg(long)]
-        transcript: bool,
-        /// Maximum operator turns to include from the operator projection
-        #[arg(long, default_value_t = 5, requires = "transcript")]
-        tail: usize,
-        /// Take over another session's stale or expired claim (change or artifact only)
-        #[arg(long)]
-        take: bool,
-        /// Populated by `parse_cli` when `--harness` was passed explicitly on the command line
-        #[arg(skip)]
-        target_harness: Option<String>,
-    },
-    /// Print one stable statusline summary for the current change
-    ///
-    /// Records no events; ledger reads do not require a parseable append policy.
-    Prompt {
-        /// Change to act on. Omitted, it is inferred from the current branch,
-        /// then from the worktree the command runs in
-        change: Option<String>,
-    },
     /// Leased fixed-path checkouts kept across changes, declared by [slots]
     /// in .arc/worktrees.toml (see arc guide slots).
     ///
@@ -3334,16 +2832,6 @@ enum Cmd {
         /// Read the hold or release reason from a file ('-' for stdin)
         #[arg(long, conflicts_with = "reason")]
         reason_file: Option<String>,
-    },
-    /// Release one hold by the event that set it (a unique prefix is enough)
-    ReleaseHold {
-        /// Change whose hold is released
-        change: String,
-        /// The hold event to release (a unique prefix is enough)
-        hold: String,
-        /// Why the hold is being released, recorded with the release
-        #[arg(long)]
-        reason: Option<String>,
     },
     /// Explicit --provisional prepares one unsigned no-ff merge into an unchecked staging ref
     /// under refs/heads/arc/provisional/<local-replica>/<recorded-target>. Canonical policy,
@@ -3394,7 +2882,7 @@ enum Cmd {
     /// `Orchestrated-by`; see `--no-trailers` and `arc guide contributions`);
     /// post-integration audits stay in the ledger. A role line carrying a
     /// placeholder or a session id remains advisory to fix with
-    /// `arc rewrite trailers --from <rev> --edits <file>` before integration.
+    /// `arc history rewrite trailers --from <rev> --edits <file>` before integration.
     /// Approval clearance and debt derivation use destination plus operator policy;
     /// the invoking checkout's unmerged clearance setting does not apply.
     /// Destination declarations are pinned to the transition's observed revision;
@@ -3618,7 +3106,7 @@ enum Cmd {
         /// list. Trailers never decide a role.
         /// Debt cannot override a standing request for changes on this patchset,
         /// even when contested (see `arc guide debt-obligations`). The obligation
-        /// survives closure and `arc query --debt` finds it; discharge it
+        /// survives closure and `arc list --debt` finds it; discharge it
         /// with `arc audit`. A refused integration keeps the debt it
         /// declared, and a retry with the same reason reuses it, including a debt
         /// held in an import batch. Reuse confirms its backing publication. Divergence
@@ -3651,7 +3139,7 @@ enum Cmd {
         /// under `review_clearance = "assessed"`, for an approval that finds
         /// without clearing.
         /// `findings-deferred` and `replayed-unread` are derived only:
-        /// final-round integration and `arc land` record them respectively, and
+        /// final-round integration and `arc integrate --together` record them respectively, and
         /// declaring it is refused
         #[arg(long = "kind", value_enum, requires = "debt")]
         debt_kind: Option<DebtMissing>,
@@ -3687,148 +3175,9 @@ enum Cmd {
         #[arg(long = "no-trailers")]
         no_trailers: bool,
     },
-    /// Land several changes on their target in one guarded transition
-    ///
-    /// The members land in dependency order: each after every member it is
-    /// `blocked_by`, ties in the order given; an earlier member satisfies a
-    /// prerequisite. A member whose recorded base is the revision before it
-    /// (the target for the first, the previous member's landed head after)
-    /// lands as it is; when every member does, the landing is a stack. Any
-    /// other member is replayed with `git replay` onto that revision, and the
-    /// landing is composed: its head is pinned by `refs/arc/landing/<attempt>`
-    /// and each member's original and landed commits are recorded in the
-    /// attempt's intent alone, never as a rewrite. A replay that conflicts
-    /// stops the attempt and names `arc rebase <member>`.
-    ///
-    /// A stack needs no replay debt. On replay, an eligible local approval
-    /// can carry as `replayed-identical` without debt for an identical edit.
-    /// A dry run names the approval. Preview and execution check the edit and
-    /// refuse a changed edit without `--debt` (exit 3), even on a clean replay.
-    ///
-    /// Name every open member of each must-land-together component. Arc judges
-    /// each member separately under the destination's policy at the revision
-    /// where the landing starts. Planning and execution refuse an empty
-    /// required-gate union (exit 5) before preparing either kind of attempt.
-    /// The gates every member requires run once: a stack's planned gate
-    /// union at its top head, using the selected destination even when the
-    /// recorded target differs; a composed landing's at its composed head in a
-    /// checkout the attempt owns (a leased slot when `[slots]` is declared, else a worktree
-    /// of its own), with the attempt on their evidence; a gate two members
-    /// declare differently refuses, and so, for a stack, does one the top head
-    /// does not declare the same way. Under the commit guards everything
-    /// pinned is read again and any difference refuses naming the field. The
-    /// target and `refs/arc/landing-applied/<attempt>` move in one ref
-    /// transaction, the target checkout follows, and one `landing-completed`
-    /// event closes every member: each reads integrated via the landing, with
-    /// its own range. Until then the members show `pending landing <attempt>`
-    /// and refuse every other terminal transition. See `arc guide
-    /// change-landing`
-    #[command(
-        group(clap::ArgGroup::new("land_diagnostic").args(["dry_run", "preview"])),
-        group(clap::ArgGroup::new("land_comparison")
-            .args(["diagnose", "max_comparisons", "evidence"]).multiple(true)
-            .conflicts_with_all(["dry_run", "recover", "abandon", "reason", "max_attempts"])),
-        after_help = "Exit status: 0 for a successful plan, landing, recovery or abandonment. A refusal before anything moved exits with its blocker's `arc check` code (3 no valid approval, including a changed replay without --debt, 7 prerequisite, 11 a replay that conflicts, 19 lands-with, 20 a pending landing, 5 no required gates or a gate failed). Other refusals exit 1, including a field that moved during the gate or an attempt recovery cannot finish. Exit 17 applies when a paired replica lacks integration authority."
-    )]
-    Land {
-        /// The changes to land (`<change>` for this repository, or
-        /// `<project>::<change>` for registered partner repositories). Within
-        /// one repository prerequisites come first; across repositories,
-        /// repositories integrate in declared command order after all pass
-        /// read-only preflight
-        #[arg(required_unless_present_any = ["recover", "abandon"])]
-        changes: Vec<String>,
-        /// The branch to land on, for every member, as `integrate --into`
-        /// names one; without it the members must share a recorded target
-        #[arg(long)]
-        target: Option<String>,
-        /// For an approved member replayed onto a different parent, select
-        /// `replayed-unread` even for an identical edit. Completion records
-        /// the approval, recorded base and landed parent. For a member without
-        /// approval, the ordinary `arc integrate --debt` rules apply. Debt
-        /// cannot override an external refusal on the member's recorded head
-        #[arg(long, value_name = "REASON")]
-        debt: Option<String>,
-        /// Print the plan without writing anything
-        #[arg(long = "dry-run")]
-        dry_run: bool,
-        /// Compute layer trees and replay obligations in disposable storage.
-        /// Runs no gates or environment probes and grants no permission to land.
-        #[arg(long, conflicts_with_all = ["recover", "abandon", "reason", "max_attempts"])]
-        preview: bool,
-        /// With --preview in one local repository (2–8 members), compare
-        /// one exact check (TARGET is cli or unit). The optional diagnosis
-        /// in the preview is `arc-composition-diagnosis/1`. A matching failure
-        /// needs the same scoped diagnostic. An interaction candidate needs
-        /// distinct, comparable passes for the target and every proper subset
-        /// of the observed group. No cause, permission or minimality is implied.
-        /// Runs no commands from the project, attempts or splits.
-        #[arg(long, value_name = "GATE:TARGET:NAME", requires_all = ["preview", "max_comparisons"])]
-        diagnose: Option<String>,
-        /// Bound diagnosis to 1–32 sets including the full selection, then
-        /// the baseline, then supplied subsets in argument order. At most
-        /// one missing legal comparison is suggested within the limit.
-        #[arg(long, value_name = "N", requires = "diagnose", value_parser = clap::value_parser!(u8).range(1..=32))]
-        max_comparisons: Option<u8>,
-        /// One explicit local terminal per set (up to 32). SET is full,
-        /// base, or comma-separated full change IDs in preview order.
-        /// CHANGE owns the receipt. STORE:RUN:EVENT:PATH follows
-        /// `arc gates compare --help` including private file and digest rules.
-        /// Full requires a failed check from the exact abandoned landing.
-        /// Controls must match the target, tree (exact projected revision
-        /// for commit gates), declaration, environment and check selection.
-        /// A missing or changed observation leaves the comparison open.
-        #[arg(
-            long,
-            value_name = "SET=CHANGE:STORE:RUN:EVENT:PATH",
-            requires = "diagnose"
-        )]
-        evidence: Vec<String>,
-        /// With --preview, print `arc-composition-preview/1`. With --dry-run,
-        /// print `arc-landing-plan/1` or `arc-multi-repo-landing-plan/1`.
-        #[arg(long, requires = "land_diagnostic")]
-        json: bool,
-        /// Finish an interrupted attempt: publish its saved completion when its
-        /// applied ref exists, abandon it when the target never moved, and
-        /// otherwise report the movement and close nothing. A finished
-        /// attempt frees the slot it leased, its checkout left detached.
-        /// Running it again changes nothing
-        #[arg(long, value_name = "ATTEMPT", conflicts_with_all = ["changes", "abandon", "debt", "dry_run"])]
-        recover: Option<String>,
-        /// Abandon an attempt whose target arc did not move, freeing the slot
-        /// it leased; needs --reason
-        #[arg(long, value_name = "ATTEMPT", requires = "reason", conflicts_with_all = ["changes", "debt", "dry_run"])]
-        abandon: Option<String>,
-        /// Why the attempt is abandoned
-        #[arg(long)]
-        reason: Option<String>,
-        /// How many attempts the landing may make, its first included. When
-        /// a gate fails and more remain, arc splits it between
-        /// must-land-together components: a prefix and a suffix of their
-        /// dependency order, each a new attempt naming its parent, the suffix
-        /// only once the prefix landed, and a failed child split again.
-        /// Finding every failing one of n components takes at most 2n-1
-        #[arg(long = "max-attempts", value_name = "N", default_value_t = 1, conflicts_with_all = ["recover", "abandon", "dry_run"])]
-        max_attempts: u32,
-        /// Skip automatic contribution trailer stamping for every member of
-        /// this landing. By default (`[trailers] auto = true`), each landed
-        /// layer stamps its own applicable missing projected role trailers
-        /// bottom-to-top onto its commits while preserving trees and
-        /// respecting `commit.gpgsign`. `--dry-run` previews per-member
-        /// trailers without mutating Git state or ledger events.
-        #[arg(long = "no-trailers", conflicts_with_all = ["recover", "abandon"])]
-        no_trailers: bool,
-    },
-    /// List owed reviews in inbox order or export a batch for audit
-    ///
-    /// Filters intersect. Repeat a filter to accept any of its values.
-    /// Unestablished session or model matches appear separately under
-    /// `unresolved`. An unreadable change refuses the listing.
-    /// See `arc guide debt-recovery` for packet contents and receipt use.
-    DebtList(commands::debt_list::Args),
     /// Record a review obligation this change carries, or set its triage importance rank
     ///
-    /// To list obligations or export an audit packet, use `arc debt-list`.
+    /// To list obligations or export an audit packet, use `arc list --debt`.
     ///
     /// Pass `--reason` to declare a debt (optionally alongside `--importance`
     /// and `--note`), or pass `--importance` alone to rank an in-force debt
@@ -3882,7 +3231,7 @@ enum Cmd {
         /// under `review_clearance = "assessed"`, for an approval that finds
         /// without clearing.
         /// `findings-deferred` and `replayed-unread` are derived only:
-        /// final-round integration and `arc land` record them respectively, and
+        /// final-round integration and `arc integrate --together` record them respectively, and
         /// declaring it is refused
         #[arg(long, value_enum, requires = "reason")]
         kind: Option<DebtMissing>,
@@ -4158,12 +3507,6 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<HistoryCmd>,
     },
-    /// Rewrite this repository's history, carrying every recorded revision
-    /// forward
-    Rewrite {
-        #[command(subcommand)]
-        cmd: Option<RewriteCmd>,
-    },
     /// Register, show, list, judge, and retire candidates: alternative
     /// answers to a brief, recorded without opening a change
     Candidate {
@@ -4176,11 +3519,6 @@ enum Cmd {
     Context {
         #[command(subcommand)]
         cmd: Option<ContextCmd>,
-    },
-    /// Record and list caller-declared review passes
-    Pass {
-        #[command(subcommand)]
-        cmd: Option<PassCmd>,
     },
     /// Name a revision somebody is testing, with the changes and todos open
     /// at it, and read what landed, closed or was filed since.
@@ -4196,23 +3534,6 @@ enum Cmd {
     Run {
         #[command(subcommand)]
         cmd: Option<RunCmd>,
-    },
-    /// Report what the executor sessions bound to a change's or a journal
-    /// artifact's runs consumed, retain the facts the report rests on, and
-    /// export the evidence its sessions are divided by
-    Cost {
-        #[command(subcommand)]
-        cmd: Option<CostCmd>,
-    },
-    /// Import or inspect the repository's dated review capability registry.
-    ///
-    /// `import` validates `arc-review-ladder/1` JSON or TOML and writes
-    /// `.arc/review-ladder.toml` only in the current open change's checkout.
-    /// `show` reads the target branch's committed registry, never the
-    /// candidate's file. See `arc guide debt-clearance` for the registry contract.
-    ReviewLadder {
-        #[command(subcommand)]
-        cmd: Option<ReviewLadderCmd>,
     },
     /// Cold review mechanics: limits, ladders, guards, external verdicts, notes and passes
     Rounds {
@@ -4389,7 +3710,7 @@ enum Cmd {
     /// The text debt summary lists up to 8 whole paths in rank order with `(+N more)`
     /// (512 bytes of paths and separators unless `--all`),
     /// reports age buckets (`<=7d`, `8-30d`, `>30d`), and caps `debt-owed` entries to
-    /// `--limit` with a `+N more — arc debt-list` pointer; unowned branches, merged
+    /// `--limit` with a `+N more: arc list --debt` pointer; unowned branches, merged
     /// branches with no owner, and unowned worktrees obey `--limit` with `(+N more)`.
     /// Default text puts recent sessions and the journal preview before ledger rows.
     /// The text journal queue reports exact tier counts with a compact preview of up to
@@ -4449,7 +3770,7 @@ enum Cmd {
         #[arg(long, requires = "thread")]
         with_delegates: bool,
         /// Without --startup, render the project journal orientation view (same
-        /// read-only view as `arc journal catchup`). With --startup, inspect one
+        /// read-only journal catchup view). With --startup, inspect one
         /// bare local journal filename including archived evidence
         #[arg(
             long,
@@ -4679,8 +4000,8 @@ enum ReplicaCmd {
     },
     /// Prepare a delivered change on the paired integration authority (lead only).
     ///
-    /// Canonical grouped form of `arc accept`; same admission, signing, gating,
-    /// custody, dry-run, and JSON contract. See `arc accept --help` for full details.
+    /// Canonical grouped form of replica accept; same admission, signing, gating,
+    /// custody, dry-run, and JSON contract.
     Accept(AcceptCliArgs),
     /// Show this store's replica, peers, and current authority
     ///
@@ -4701,13 +4022,13 @@ enum ReplicaCmd {
 enum ReplicaBundleCmd {
     /// Export one change as a deterministic, versioned JSON bundle.
     ///
-    /// Canonical grouped form of `arc export`; same closure, Git bundle, custody
-    /// sidecar, dry-run, and JSON contract. See `arc export --help` for full details.
+    /// Canonical grouped form of bundle export; same closure, Git bundle, custody
+    /// sidecar, dry-run, and JSON contract.
     Export(ExportCliArgs),
     /// Import arc-bundle/6 or /5 into this repository's local store.
     ///
-    /// Canonical grouped form of `arc import`; same admission, provenance, custody,
-    /// dry-run, and JSON contract. See `arc import --help` for full details.
+    /// Canonical grouped form of bundle import; same admission, provenance, custody,
+    /// dry-run, and JSON contract.
     Import(ImportCliArgs),
 }
 
@@ -4764,7 +4085,7 @@ enum SlotsCmd {
     },
     /// Free a slot whose holder is gone. Refuses an obsolete token, a lease
     /// whose change is still open (integrate or close it instead), a lease
-    /// held by a pending landing attempt (`arc land --recover` frees it), a
+    /// held by a pending landing attempt (`arc integrate --recover` frees it), a
     /// slot in use and a checkout with uncommitted or untracked work; leaves
     /// the checkout detached and records slot-released on a closed change
     Release {
@@ -4803,7 +4124,7 @@ enum SlotsCmd {
     /// change requires an owned, clean checkout holding its branch at its
     /// recorded worktree path, even when its lease event already exists.
     /// Refuses a busy slot, dirty or unowned checkout, an obsolete token and
-    /// a lease held by a pending landing attempt, which `arc land --recover` ends
+    /// a lease held by a pending landing attempt, which `arc integrate --recover` ends
     Recover {
         /// The slot: slot-NN, or its number
         slot: String,
@@ -5746,7 +5067,7 @@ enum HistoryCmd {
     ///
     /// Pass `--map` and `--reason` to record an external rewrite map (moves no
     /// refs; holds cited commits under `refs/arc/retained/`). Run `sign` or
-    /// `trailers` to recreate commits using the same contract as `arc rewrite`.
+    /// `trailers` to recreate commits and carry recorded revisions forward.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Rewrite {
         /// Commit map (`<old> <new>` per line, as git filter-repo writes), or
@@ -6449,7 +5770,7 @@ enum PassCmd {
     },
     /// Declare that a review pass ended successfully
     Complete {
-        /// Pass ID printed by arc pass open
+        /// Pass ID printed by arc rounds pass open
         pass_id: String,
         /// Optional note about the completed pass
         #[arg(long)]
@@ -6457,7 +5778,7 @@ enum PassCmd {
     },
     /// Declare that a review pass ended without completion
     Abandon {
-        /// Pass ID printed by arc pass open
+        /// Pass ID printed by arc rounds pass open
         pass_id: String,
         /// Why the pass was abandoned
         #[arg(long, required = true)]
@@ -7290,9 +6611,6 @@ fn role_refusal(
         ) {
             return Some(("run correction", "lead"));
         }
-        if matches!(command, Cmd::GuardDecision(_)) {
-            return Some(("guard-decision", "lead"));
-        }
         if matches!(
             command,
             Cmd::Rounds {
@@ -7300,9 +6618,6 @@ fn role_refusal(
             }
         ) {
             return Some(("rounds guard", "lead"));
-        }
-        if matches!(command, Cmd::ReviewRounds { .. }) {
-            return Some(("review-rounds", "lead"));
         }
         if matches!(
             command,
@@ -7342,12 +6657,10 @@ fn role_refusal(
             {
                 Some(("resolve --status deferred", "lead"))
             }
-            Cmd::Accept(_)
-            | Cmd::Replica {
+            Cmd::Replica {
                 cmd: Some(ReplicaCmd::Accept(_)),
             } => Some(("accept", "lead")),
             Cmd::Integrate { .. } => Some(("integrate", "lead")),
-            Cmd::Land { .. } => Some(("land", "lead")),
             Cmd::Replica {
                 cmd: Some(ReplicaCmd::Provisional { .. }),
             } => Some(("replica provisional resolve", "lead")),
@@ -7367,7 +6680,6 @@ fn role_refusal(
             Cmd::Review {
                 receipt: Some(_), ..
             } => Some(("review --receipt", "reviewer or lead")),
-            Cmd::External { .. } => Some(("external verdict", "reviewer or lead")),
             Cmd::Rounds {
                 cmd:
                     Some(RoundsCmd::External {
@@ -7377,16 +6689,13 @@ fn role_refusal(
             Cmd::Resolve { .. } => Some(("resolve", "reviewer or lead")),
             Cmd::Hold { release: false, .. } => Some(("hold", "reviewer or lead")),
             Cmd::Hold { release: true, .. } => Some(("hold --release", "reviewer or lead")),
-            Cmd::ReleaseHold { .. } => Some(("release-hold", "reviewer or lead")),
             Cmd::Audit { .. } => Some(("audit", "reviewer or lead")),
             Cmd::Debt { .. } => Some(("debt", "lead")),
             Cmd::Close { .. } => Some(("close", "lead")),
-            Cmd::Accept(_)
-            | Cmd::Replica {
+            Cmd::Replica {
                 cmd: Some(ReplicaCmd::Accept(_)),
             } => Some(("accept", "lead")),
             Cmd::Integrate { .. } => Some(("integrate", "lead")),
-            Cmd::Land { .. } => Some(("land", "lead")),
             Cmd::Replica {
                 cmd: Some(ReplicaCmd::Provisional { .. }),
             } => Some(("replica provisional resolve", "lead")),
@@ -7404,7 +6713,6 @@ fn nested_subcommand_path(typed: Option<&str>) -> Option<&'static str> {
         Some("dir") => Some("journal dir"),
         Some("note") => Some("journal note"),
         Some("append") => Some("journal append"),
-        Some("memories") => Some("journal memories"),
         Some("open") => Some("journal open"),
         Some("consume") => Some("journal consume"),
         Some("reopen") => Some("journal reopen"),
@@ -7425,7 +6733,6 @@ fn nested_subcommand_path(typed: Option<&str>) -> Option<&'static str> {
         Some("conclusion") => Some("journal conclusion"),
         Some("decision") => Some("journal decision"),
         Some("memory") => Some("journal memory"),
-        Some("later") => Some("journal later"),
         Some("question") => Some("journal question"),
         Some("questions") => Some("journal questions"),
         Some("answer") => Some("journal answer"),
@@ -7437,7 +6744,6 @@ fn nested_subcommand_path(typed: Option<&str>) -> Option<&'static str> {
         Some("pins") => Some("journal pins"),
         Some("render") => Some("journal render"),
         Some("published") => Some("journal published"),
-        Some("latest") => Some("journal latest"),
         Some("source") => Some("journal source"),
         Some("source-attach") => Some("journal source-attach"),
         Some("install") => Some("hooks install"),
@@ -7622,11 +6928,6 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
     // from the previous caller. Only a complete set of flags is a fresh
     // comparison input for exact subject inspection or a prior view.
     if let Some((subcommand, subject_only, comparison)) = match &cli.cmd {
-        Some(Cmd::Resume {
-            subject_only,
-            comparison,
-            ..
-        }) => Some(("resume", *subject_only, comparison)),
         Some(Cmd::Catchup {
             subject_only,
             comparison,
@@ -7645,14 +6946,6 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
             {
                 cli.harness = None;
                 cli.session = None;
-            }
-        }
-    }
-    if let Some(Cmd::Query { actor, harness, .. }) = cli.cmd.as_mut() {
-        let query = matches.subcommand_matches("query");
-        for (id, filter) in [("actor", actor), ("harness", harness)] {
-            if !typed_on_command_line(query, id) {
-                *filter = None;
             }
         }
     }
@@ -7691,7 +6984,7 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
         }
         if !typed_on_command_line(catchup, "session") {
             *session = None;
-        } else {
+        } else if !*startup {
             if typed_on_command_line(catchup, "harness") {
                 *target_harness = cli.harness.clone();
                 cli.harness = std::env::var("ARC_HARNESS")
@@ -7701,43 +6994,6 @@ fn parse_cli() -> Result<ParsedCli, clap::Error> {
             cli.session = std::env::var("ARC_SESSION")
                 .ok()
                 .filter(|value| !value.trim().is_empty());
-        }
-    }
-    if let Some(Cmd::Rescue {
-        change,
-        session,
-        target_harness,
-        ..
-    }) = cli.cmd.as_mut()
-    {
-        let rescue = matches.subcommand_matches("rescue");
-        let explicit_change = change.is_some() || cli.change.is_some();
-        if !typed_on_command_line(rescue, "session") || explicit_change {
-            *session = None;
-        } else {
-            // `--session` targets the rescued session rather than overriding the
-            // rescuing caller's acting identity from the environment.
-            if typed_on_command_line(rescue, "harness") {
-                *target_harness = cli.harness.clone();
-                cli.harness = std::env::var("ARC_HARNESS")
-                    .ok()
-                    .filter(|value| !value.trim().is_empty());
-            }
-            cli.session = std::env::var("ARC_SESSION")
-                .ok()
-                .filter(|value| !value.trim().is_empty());
-        }
-    }
-    if let Some(Cmd::Journal {
-        cmd: Some(journal::JournalCmd::Filed { session, .. }),
-        ..
-    }) = cli.cmd.as_mut()
-    {
-        let filed = matches
-            .subcommand_matches("journal")
-            .and_then(|journal| journal.subcommand_matches("filed"));
-        if !typed_on_command_line(filed, "session") {
-            *session = None;
         }
     }
     if let Some(Cmd::Journal {
@@ -8131,21 +7387,16 @@ fn bare_group_name(cmd: &Cmd) -> Option<&'static str> {
             cmd: Some(ReplicaCmd::Bundle { cmd: None }),
         } => Some("replica bundle"),
         Cmd::Receipt { cmd: None } => Some("receipt"),
-        Cmd::External { cmd: None } => Some("external"),
         Cmd::Slots { command: None } => Some("slots"),
         Cmd::Fork { command: None } => Some("fork"),
         Cmd::History { cmd: None } => Some("history"),
-        Cmd::Rewrite { cmd: None } => Some("rewrite"),
         Cmd::Candidate { cmd: None } => Some("candidate"),
         Cmd::Context { cmd: None } => Some("context"),
-        Cmd::Pass { cmd: None } => Some("pass"),
         Cmd::Checkpoint { cmd: None } => Some("checkpoint"),
         Cmd::Run { cmd: None } => Some("run"),
         Cmd::Run {
             cmd: Some(RunCmd::Cost { cmd: None }),
         } => Some("run cost"),
-        Cmd::Cost { cmd: None } => Some("cost"),
-        Cmd::ReviewLadder { cmd: None } => Some("review-ladder"),
         Cmd::Rounds { cmd: None } => Some("rounds"),
         Cmd::Rounds {
             cmd: Some(RoundsCmd::Ladder { cmd: None }),
@@ -8176,8 +7427,8 @@ fn render_group_map(group: &str) -> String {
             "",
             "  Setup        dir, bind, doctor, stamp, scaffolds",
             "  Write        note, feature-request, todo, handoff, link-handoff, plan,",
-            "               conclusion, decision, incident, memory, later, review, feedback, log, spool",
-            "  Read         catchup, open, list, inventory, show, latest, memories, filed, events, render",
+            "               conclusion, decision, memory, feedback, log, spool",
+            "  Read         open, list, show, events, render",
             "  Questions    discussion, question, questions, answer, suggest, position, delivered",
             "  Evidence     source, source-attach, evidence, verified, published, checkpoint, reconcile",
             "  Pins         pin, unpin, pins",
@@ -8267,7 +7518,6 @@ fn is_json_by_default(cmd: &Option<Cmd>) -> bool {
     matches!(
         cmd,
         Some(Cmd::Status { line: false, .. })
-            | Some(Cmd::Resume { .. })
             | Some(Cmd::Config {
                 check_writable: false,
                 ..
@@ -8440,6 +7690,186 @@ fn typed_on_command_line(matches: Option<&ArgMatches>, id: &str) -> bool {
     matches.and_then(|matches| matches.value_source(id)) == Some(ValueSource::CommandLine)
 }
 
+/// Teaching refusals for retired top-level verbs and `arc journal`
+/// subcommands, evaluated before clap parsing, repository discovery, locks,
+/// or actor checks so retired names fail immediately with exit status 2.
+fn retired_verb_refusal(args: &[std::ffi::OsString]) -> Option<String> {
+    const GLOBAL_VALUE_FLAGS: &[&str] = &[
+        "--actor",
+        "--harness",
+        "--session",
+        "--session-link",
+        "--model",
+        "--on-behalf-of",
+        "--role",
+        "--change",
+        "--sandbox",
+        "--get",
+        "--fields",
+    ];
+    const TOP_LEVEL: &[(&str, &str)] = &[
+        (
+            "resume",
+            "use `arc catchup [CHANGE]` (or `arc catchup --startup` for bounded startup context) (see `arc catchup -h`)",
+        ),
+        (
+            "rescue",
+            "use `arc catchup --session [ID] [--transcript]` or `arc catchup <CHANGE|ARTIFACT.md> --transcript`; use `arc claim <TARGET> --take` to take over a claim (see `arc catchup -h`)",
+        ),
+        (
+            "inbox",
+            "use `arc catchup` (`arc catchup --all` for full lists or `arc catchup --assigned-to <HARNESS>`) (see `arc catchup -h`)",
+        ),
+        (
+            "prompt",
+            "use `arc status [CHANGE] --line` (see `arc status -h`)",
+        ),
+        (
+            "blocker-status",
+            "use `arc is-blocked <CHANGE> --json` (or `arc check <CHANGE>`) (see `arc is-blocked -h`)",
+        ),
+        ("debt-list", "use `arc list --debt` (see `arc list -h`)"),
+        (
+            "query",
+            "use `arc list` (use `arc list --debt` for owed review debt) (see `arc list -h`)",
+        ),
+        (
+            "messages",
+            "use `arc message [CHANGE] --list` (see `arc message -h`)",
+        ),
+        (
+            "release-claim",
+            "use `arc claim <TARGET> --release` (see `arc claim -h`)",
+        ),
+        (
+            "release-hold",
+            "use `arc hold <CHANGE> --release <HOLD>` (see `arc hold -h`)",
+        ),
+        (
+            "export",
+            "use `arc replica bundle export` (see `arc replica bundle export -h`)",
+        ),
+        (
+            "import",
+            "use `arc replica bundle import` (see `arc replica bundle import -h`)",
+        ),
+        (
+            "accept",
+            "use `arc replica accept` (see `arc replica accept -h`)",
+        ),
+        (
+            "rewrite",
+            "use `arc history rewrite` (see `arc history rewrite -h`)",
+        ),
+        ("cost", "use `arc run cost` (see `arc run cost -h`)"),
+        (
+            "land",
+            "use `arc integrate --together` (use `arc integrate --recover <ATTEMPT>` or `--abandon <ATTEMPT> --reason <TEXT>` for recovery) (see `arc integrate -h`)",
+        ),
+        (
+            "squash",
+            "use `arc snapshot <CHANGE> --squash -m <MSG>` (see `arc snapshot -h`)",
+        ),
+        (
+            "review-rounds",
+            "use `arc rounds limit` (see `arc rounds limit -h`)",
+        ),
+        (
+            "review-ladder",
+            "use `arc rounds ladder` (see `arc rounds ladder -h`)",
+        ),
+        (
+            "guard-decision",
+            "use `arc rounds guard` (see `arc rounds guard -h`)",
+        ),
+        (
+            "external",
+            "use `arc rounds external` (see `arc rounds external -h`)",
+        ),
+        (
+            "finding",
+            "use `arc rounds finding` (see `arc rounds finding -h`)",
+        ),
+        (
+            "comment",
+            "use `arc rounds comment` (see `arc rounds comment -h`)",
+        ),
+        ("reply", "use `arc rounds reply` (see `arc rounds reply -h`)"),
+        ("pass", "use `arc rounds pass` (see `arc rounds pass -h`)"),
+    ];
+    const JOURNAL_SUBCOMMANDS: &[(&str, &str)] = &[
+        (
+            "catchup",
+            "use `arc catchup --journal` (or `arc catchup`) (see `arc catchup -h`)",
+        ),
+        (
+            "later",
+            "use `arc journal note --kind later` (see `arc journal note -h`)",
+        ),
+        (
+            "incident",
+            "use `arc journal note --kind incident` (see `arc journal note -h`)",
+        ),
+        (
+            "review",
+            "use `arc journal note --kind review` (see `arc journal note -h`)",
+        ),
+        (
+            "latest",
+            "use `arc journal show --latest <TOPIC>` (see `arc journal show -h`)",
+        ),
+        (
+            "memories",
+            "use `arc journal list --kind memory --active` (see `arc journal list -h`)",
+        ),
+        (
+            "filed",
+            "use `arc journal list --filed` (see `arc journal list -h`)",
+        ),
+        (
+            "inventory",
+            "use `arc journal list --inventory` (see `arc journal list -h`)",
+        ),
+    ];
+
+    fn next_positional(args: &[std::ffi::OsString], mut idx: usize) -> Option<(usize, &str)> {
+        while idx < args.len() {
+            let arg = args[idx].to_str()?;
+            if arg == "--" {
+                return None;
+            }
+            if arg == "--global" {
+                idx += 1;
+                continue;
+            }
+            if GLOBAL_VALUE_FLAGS.contains(&arg) {
+                idx += 2;
+                continue;
+            }
+            if let Some((flag, _)) = arg.split_once('=') {
+                if GLOBAL_VALUE_FLAGS.contains(&flag) {
+                    idx += 1;
+                    continue;
+                }
+            }
+            if arg.starts_with('-') {
+                return None;
+            }
+            return Some((idx, arg));
+        }
+        None
+    }
+
+    let (idx, top) = next_positional(args, 0)?;
+    if top == "journal" {
+        let (_, sub) = next_positional(args, idx + 1)?;
+        let (_, guidance) = JOURNAL_SUBCOMMANDS.iter().find(|(name, _)| *name == sub)?;
+        return Some(format!("`arc journal {sub}` was retired; {guidance}"));
+    }
+    let (_, guidance) = TOP_LEVEL.iter().find(|(name, _)| *name == top)?;
+    Some(format!("`arc {top}` was retired; {guidance}"))
+}
+
 fn main() {
     // Rust ignores SIGPIPE by default, so a downstream reader closing the
     // pipe (`arc list --format compact | head`) surfaces as a panic on the
@@ -8459,6 +7889,11 @@ fn main() {
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(exclusive::WAITER)) {
         exclusive::waiter_main();
+    }
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(message) = retired_verb_refusal(&raw_args) {
+        eprintln!("error: {message}");
+        std::process::exit(2);
     }
     gate_work::begin_invocation();
     perf::start();
@@ -8607,8 +8042,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
         _ => Vec::new(),
     };
     if let Some((command, required)) = role_refusal(role, &cmd, &batch) {
-        if let Cmd::Accept(args)
-        | Cmd::Replica {
+        if let Cmd::Replica {
             cmd: Some(ReplicaCmd::Accept(args)),
         } = &cmd
         {
@@ -8651,12 +8085,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
     };
     let needs_git_actor_fallback = !matches!(
         &cmd,
-        Cmd::List { .. }
-            | Cmd::DebtList(_)
-            | Cmd::Inbox { .. }
-            | Cmd::Catchup { .. }
-            | Cmd::Ledger { .. }
-            | Cmd::Events { .. }
+        Cmd::List { .. } | Cmd::Catchup { .. } | Cmd::Ledger { .. } | Cmd::Events { .. }
     );
     let (mut actor, mut actor_source) =
         match (cli.actor.filter(|value| !value.trim().is_empty()), from_env) {
@@ -8688,10 +8117,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
     let detect = (harness.is_none() || session.is_none())
         && !matches!(
             cmd,
-            Cmd::Env
-                | Cmd::Resume { startup: true, .. }
-                | Cmd::Catchup { startup: true, .. }
-                | Cmd::Ledger { .. }
+            Cmd::Env | Cmd::Catchup { startup: true, .. } | Cmd::Ledger { .. }
         )
         && match config::load() {
             Ok(config) => config.identity_detect,
@@ -9020,44 +8446,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 )?;
             } else {
                 commands::list(&ctx, open, json, format)?;
-            }
-            Ok(0)
-        }
-        Cmd::Query {
-            status,
-            target,
-            tag,
-            verdict,
-            actor,
-            harness,
-            commit,
-            forge,
-            debt,
-            importance,
-            min_importance,
-            provisional,
-            json,
-        } => {
-            if let Some(commit) = commit {
-                commands::query_commit(&ctx, &commit, json)?;
-            } else {
-                commands::query(
-                    &ctx,
-                    QueryArgs {
-                        forge,
-                        status,
-                        target,
-                        tags: tag,
-                        verdict,
-                        actor,
-                        harness,
-                        debt,
-                        debt_importance: importance,
-                        debt_min_importance: min_importance,
-                        provisional,
-                        json,
-                    },
-                )?;
             }
             Ok(0)
         }
@@ -9423,20 +8811,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             )?;
             Ok(0)
         }
-        Cmd::Messages {
-            change,
-            message_type,
-            severity,
-            since,
-            json,
-        } => {
-            commands::messages(&ctx, change.as_deref(), message_type, severity, since, json)?;
-            Ok(0)
-        }
-        Cmd::Inbox { assigned_to, json } => {
-            commands::inbox(&ctx, assigned_to, json)?;
-            Ok(0)
-        }
         Cmd::Chain { tag, json, review } => {
             commands::chain(&ctx, tag, json, review)?;
             Ok(0)
@@ -9501,18 +8875,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             commands::iterating(&ctx, &change, off)?;
             Ok(0)
         }
-        Cmd::GuardDecision(args) => {
-            commands::guard_decision(&ctx, args)?;
-            Ok(0)
-        }
-        Cmd::ReviewRounds {
-            change,
-            rounds,
-            reason,
-        } => {
-            commands::set_review_rounds(&ctx, &change, rounds, reason)?;
-            Ok(0)
-        }
         Cmd::Status {
             change,
             json: _,
@@ -9525,11 +8887,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 let change = infer(change.as_deref())?;
                 commands::status_cmd(&ctx, &change, None, None, at.as_deref())?;
             }
-            Ok(0)
-        }
-        Cmd::BlockerStatus { change } => {
-            let change = infer(change.as_deref())?;
-            commands::blocker_status_cmd(&ctx, &change)?;
             Ok(0)
         }
         Cmd::IsBlocked { change, json } => {
@@ -9598,9 +8955,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 },
             )
         }
-        Cmd::Export(args) => dispatch_export(&ctx, args),
-        Cmd::Accept(args) => dispatch_accept(&ctx, args),
-        Cmd::Import(args) => dispatch_import(&ctx, args),
         Cmd::Replica { cmd } => match cmd.expect("bare group returned earlier") {
             ReplicaCmd::Provisional {
                 cmd:
@@ -9703,6 +9057,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             takeover,
             because,
             take,
+            json,
             release,
             outcome,
         } => {
@@ -9727,7 +9082,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             }
             if take {
                 return match artifact(&ctx, change.as_deref())? {
-                    Some(file) => journal::rescue_artifact(&ctx, &file, false, true),
+                    Some(file) => journal::rescue_artifact(&ctx, &file, json, true),
                     None => {
                         let change = infer(change.as_deref())?;
                         commands::rescue(
@@ -9736,7 +9091,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                             None,
                             None,
                             None,
-                            false,
+                            json,
                             true,
                             false,
                             0,
@@ -9772,21 +9127,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 }
             }
         }
-        Cmd::ReleaseClaim { change, outcome } => match artifact(&ctx, change.as_deref())? {
-            Some(file) => {
-                journal::release_artifact_claim(&ctx, &file, outcome.as_deref().unwrap_or("paused"))
-            }
-            None => {
-                if outcome.is_some() {
-                    bail!(
-                        "--outcome applies to a journal artifact; a change claim is released \
-                         without one because the change records its own lifecycle"
-                    );
-                }
-                let change = infer(change.as_deref())?;
-                commands::release_claim(&ctx, &change)
-            }
-        },
         Cmd::Stage {
             change,
             stage,
@@ -9808,21 +9148,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                     commands::stage(&ctx, &change, stage, note, blocker, claim)
                 }
             }
-        }
-        Cmd::Squash {
-            change,
-            message,
-            attribution,
-        } => {
-            let change = infer(change.as_deref())?;
-            commands::squash(
-                &ctx,
-                &change,
-                &message,
-                attribution.contributors,
-                attribution.solo,
-            )?;
-            Ok(0)
         }
         Cmd::Snapshot {
             change,
@@ -9871,57 +9196,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             let change = infer(change.as_deref())?;
             let text = commands::read_body(body.body, body.body_file)?;
             commands::keep(&ctx, &change, kind.into(), text, evidence, cites)?;
-            Ok(0)
-        }
-        Cmd::Comment {
-            change,
-            body,
-            patchset,
-            anchor,
-        } => {
-            let change = infer(change.as_deref())?;
-            let text = commands::read_body(body.body, body.body_file)?;
-            commands::comment(&ctx, &change, text, patchset, &anchor.to_args())?;
-            Ok(0)
-        }
-        Cmd::Finding {
-            change,
-            summary,
-            body,
-            blocking,
-            tags,
-            severity,
-            patchset,
-            anchor,
-            forge_source,
-        } => {
-            let change = infer(change.as_deref())?;
-            let text = match (&body.body, &body.body_file) {
-                (None, None) => None,
-                _ => Some(commands::read_body(body.body, body.body_file)?),
-            };
-            commands::finding(
-                &ctx,
-                &change,
-                summary,
-                text,
-                blocking,
-                tags,
-                severity,
-                patchset,
-                &anchor.to_args(),
-                &forge_source,
-            )?;
-            Ok(0)
-        }
-        Cmd::Reply {
-            change,
-            event_id,
-            body,
-        } => {
-            let change = infer(change.as_deref())?;
-            let text = commands::read_body(body.body, body.body_file)?;
-            commands::reply(&ctx, &change, event_id, text)?;
             Ok(0)
         }
         Cmd::Resolve {
@@ -10029,29 +9303,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             Ok(0)
         }
         Cmd::Receipt { cmd: None } => unreachable!("bare group returned earlier"),
-        Cmd::External { cmd } => match cmd.expect("bare group returned earlier") {
-            ExternalCmd::Verdict {
-                change,
-                verdict,
-                decided_by,
-                reference,
-                revision,
-                findings_json,
-            } => {
-                commands::record_external_verdict(
-                    &ctx,
-                    &change,
-                    commands::ExternalVerdictArgs {
-                        verdict,
-                        decided_by,
-                        reference,
-                        revision,
-                        findings_json,
-                    },
-                )?;
-                Ok(0)
-            }
-        },
         Cmd::Publication {
             target,
             revision,
@@ -10184,82 +9435,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             println!("{}", path.display());
             Ok(0)
         }
-        Cmd::Resume {
-            startup: true,
-            comparison,
-            subject_only,
-            journal,
-            item,
-            change,
-            json,
-            ..
-        } => {
-            // A global flag before the subcommand can bypass clap's local
-            // conflict checks. Reject it before inspecting either subject.
-            if flag_change.is_some() && (journal.is_some() || item.is_some()) {
-                anyhow::bail!("--change conflicts with --journal and --item");
-            }
-            context::startup::print(
-                &ctx,
-                role,
-                (change.as_deref(), flag_change.as_deref()),
-                journal
-                    .as_deref()
-                    .map(context::startup::Anchor::Artifact)
-                    .or_else(|| item.as_deref().map(context::startup::Anchor::Item)),
-                subject_only,
-                json,
-                comparison,
-            );
-            Ok(0)
-        }
-        Cmd::Resume {
-            startup: false,
-            change,
-            json,
-            ..
-        } => {
-            context::resume(
-                &ctx,
-                select(change)?.as_deref(),
-                json || json_selected,
-                None,
-                None,
-            )?;
-            Ok(0)
-        }
-        Cmd::Rescue {
-            change,
-            session,
-            json,
-            transcript,
-            tail,
-            take,
-            target_harness,
-        } => {
-            let explicit = select(change)?;
-            if session.is_some() && explicit.is_none() {
-                commands::rescue(
-                    &ctx,
-                    None,
-                    session.as_deref(),
-                    target_harness.as_deref(),
-                    None,
-                    json,
-                    take,
-                    transcript,
-                    tail,
-                )
-            } else {
-                dispatch_rescue_subject(
-                    &ctx, explicit, take, transcript, tail, json, &artifact, &infer,
-                )
-            }
-        }
-        Cmd::Prompt { change } => {
-            context::prompt(&ctx, select(change)?.as_deref())?;
-            Ok(0)
-        }
         Cmd::Slots { command } => {
             match command.expect("bare group returned earlier") {
                 SlotsCmd::Status { json } => commands::slots::status(&ctx, json)?,
@@ -10310,50 +9485,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::ReleaseHold {
-            change,
-            hold,
-            reason,
-        } => {
-            commands::release_hold(&ctx, &change, &hold, reason)?;
-            Ok(0)
-        }
-        Cmd::Land {
-            changes,
-            target,
-            debt,
-            dry_run,
-            preview,
-            diagnose,
-            max_comparisons,
-            evidence,
-            json,
-            recover,
-            abandon,
-            reason,
-            max_attempts,
-            no_trailers,
-        } => commands::land::land(
-            &ctx,
-            commands::land::LandArgs {
-                changes,
-                target,
-                debt,
-                dry_run,
-                preview,
-                diagnose,
-                max_comparisons,
-                evidence,
-                json,
-                recover,
-                abandon,
-                reason,
-                max_attempts,
-                no_trailers,
-                cleanup: None,
-                discard: None,
-            },
-        ),
         Cmd::Integrate {
             together,
             preview,
@@ -10699,10 +9830,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 },
             )
         }
-        Cmd::DebtList(args) => {
-            commands::debt_list::run(&ctx, args)?;
-            Ok(0)
-        }
         Cmd::Debt {
             change,
             reason,
@@ -11035,7 +10162,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             },
             HistoryCmd::Resolve { revision } => commands::resolve_rewritten(&ctx, &revision),
         },
-        Cmd::Rewrite { cmd } => dispatch_rewrite(&ctx, cmd.expect("bare group returned earlier")),
         Cmd::Candidate { cmd } => match cmd.expect("bare group returned earlier") {
             CandidateCmd::Register {
                 tree,
@@ -11188,21 +10314,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
             )
             .map(|_| 0),
         },
-        Cmd::Pass { cmd } => match cmd.expect("bare group returned earlier") {
-            PassCmd::Open { member, note } => {
-                commands::open_pass(&ctx, member, note)?;
-                Ok(0)
-            }
-            PassCmd::Complete { pass_id, note } => {
-                commands::complete_pass(&ctx, pass_id, note)?;
-                Ok(0)
-            }
-            PassCmd::Abandon { pass_id, reason } => {
-                commands::abandon_pass(&ctx, pass_id, reason)?;
-                Ok(0)
-            }
-            PassCmd::List { json } => commands::list_passes(&ctx, json).map(|_| 0),
-        },
         Cmd::Checkpoint { cmd } => match cmd.expect("bare group returned earlier") {
             CheckpointCmd::Record {
                 name,
@@ -11300,15 +10411,6 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 Ok(0)
             }
             RunCmd::Cost { cmd } => dispatch_cost(&ctx, cmd.expect("bare group returned earlier")),
-        },
-        Cmd::Cost { cmd } => dispatch_cost(&ctx, cmd.expect("bare group returned earlier")),
-        Cmd::ReviewLadder { cmd } => match cmd.expect("bare group returned earlier") {
-            ReviewLadderCmd::Import { file } => {
-                commands::review_ladder_import(&ctx, &infer(None)?, &file)
-            }
-            ReviewLadderCmd::Show { json } => {
-                commands::review_ladder_show(&ctx, flag_change.as_deref(), json)
-            }
         },
         Cmd::Rounds { cmd } => match cmd.expect("bare group returned earlier") {
             RoundsCmd::Limit {
@@ -11741,15 +10843,7 @@ fn run(cli: Cli, reads_only: bool) -> Result<i32> {
                 );
                 Ok(0)
             } else if journal.is_some() {
-                journal::run(
-                    &ctx,
-                    journal::JournalCmd::Catchup {
-                        limit,
-                        json,
-                        archived: archived || all,
-                    },
-                    false,
-                )
+                journal::catchup_view(&ctx, limit.unwrap_or(20), json, archived || all)
             } else if let Some(target_thread) = thread {
                 commands::messaging::catchup_thread(&ctx, &target_thread, with_delegates, json)
             } else if let Some(target) = session {

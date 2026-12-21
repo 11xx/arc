@@ -695,7 +695,7 @@ fn queue_unresolved_projection_external_veto_requests_external_decision() {
         "{err}"
     );
     assert!(
-        err.contains(&format!("arc external verdict {second}")),
+        err.contains(&format!("arc rounds external verdict {second}")),
         "{err}"
     );
     assert!(!err.contains(&format!("arc review {second}")), "{err}");

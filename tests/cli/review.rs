@@ -1258,7 +1258,7 @@ fn assert_lead_handoff(repo: &Repo, cid: &str, finding: Option<&str>, action: &s
             "{step}"
         );
         if action == "triage_round_limit" {
-            assert!(step.contains(&format!("arc review-rounds {cid}")), "{step}");
+            assert!(step.contains(&format!("arc rounds limit {cid}")), "{step}");
         }
         if status["scope_drift"]["brief_advisory_triggers"].is_array() {
             assert!(step.contains("scope growth"), "{step}");

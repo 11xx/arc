@@ -2495,7 +2495,7 @@ fn accept_succeeds_under_facts_only_policy_despite_unrelated_untrusted_rewrites(
             outcome.contains("outside") && outcome.contains("dependency closure"),
             "{outcome}"
         );
-        assert!(outcome.contains("arc export"), "{outcome}");
+        assert!(outcome.contains("arc replica bundle export"), "{outcome}");
         assert!(!d.receiver.root.join(".git/arc/changes").exists());
         assert!(!d.receiver.root.join(".git/arc/imports").exists());
         assert_eq!(git_out(&d.receiver.root, &["show-ref"]), refs_before);
@@ -3081,8 +3081,8 @@ fn worker_to_authority_to_worker_round_trip_with_namespaced_hub_and_non_branch_o
         .failure()
         .stderr(
             predicates::str::contains("does not contain")
-                .and(predicates::str::contains("arc export"))
-                .and(predicates::str::contains("arc import")),
+                .and(predicates::str::contains("arc replica bundle export"))
+                .and(predicates::str::contains("arc replica bundle import")),
         );
 
     // Friction 2 & 3 positive return leg: authority exports closed change under

@@ -8921,7 +8921,7 @@ fn journal_show_given_a_topic_points_at_latest() {
         .assert()
         .failure()
         .stderr(predicates::prelude::predicate::str::contains(
-            "arc journal latest some-topic",
+            "arc journal show --latest some-topic",
         ));
     // A string that is neither keeps the grammar error, which is the useful
     // one when the argument was meant to be a filename.
@@ -11186,19 +11186,13 @@ const PROBE_SOURCE: &str = "harness=claude session=abc ts=2026-09-03T00:00:00Z";
 
 /// Write one artifact of `kind` under `topic`, declaring a source and key.
 fn source_write(repo: &Repo, kind: &str, topic: &str, spec: &str, item_key: &str) -> String {
-    stdout(repo.arc(&repo.root).args([
-        "journal",
-        kind,
-        topic,
-        "--title",
-        "T",
-        "--source",
-        spec,
-        "--item-key",
-        item_key,
-    ]))
-    .trim()
-    .to_string()
+    let mut args = if matches!(kind, "later" | "incident" | "review") {
+        vec!["journal", "note", "--kind", kind, topic]
+    } else {
+        vec!["journal", kind, topic]
+    };
+    args.extend(["--title", "T", "--source", spec, "--item-key", item_key]);
+    stdout(repo.arc(&repo.root).args(args)).trim().to_string()
 }
 
 fn file_of(printed: &str) -> String {
@@ -14111,9 +14105,14 @@ fn sibling_project(repo: &Repo, name: &str) -> PathBuf {
 }
 
 fn filed_artifact(repo: &Repo, kind: &str, topic: &str, body: &str) -> String {
+    let args = if matches!(kind, "later" | "incident" | "review") {
+        vec!["journal", "note", "--kind", kind, topic, "--body-file", "-"]
+    } else {
+        vec!["journal", kind, topic, "--body-file", "-"]
+    };
     let out = stdout(
         repo.arc(&repo.root)
-            .args(["journal", kind, topic, "--body-file", "-"])
+            .args(args)
             .write_stdin(body.to_string()),
     );
     Path::new(out.trim())
@@ -15456,7 +15455,7 @@ fn filed_distinguishes_missing_git_metadata_from_a_plain_or_global_journal() {
                 .env("GIT_CEILING_DIRECTORIES", &ceiling)
                 .arg("journal")
                 .args(scope)
-                .args(["filed", "--json"]),
+                .args(["list", "--filed", "--json"]),
         );
         assert_eq!(report["counts"]["open"], 1, "{report}");
         assert_eq!(report["stale_count"], 0);
@@ -15978,7 +15977,8 @@ fn global_memory_promotion_claim_hint_names_accepted_recovery() {
         .args(["journal", "promote", &file, "--global"])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("release-claim"))
+        .stderr(predicates::str::contains("arc claim "))
+        .stderr(predicates::str::contains("--release"))
         .stderr(predicates::str::contains("--acknowledge-claim").not());
     stdout(
         repo.arc(&repo.root)
@@ -26197,36 +26197,39 @@ fn journal_note_kind_parity_for_later_incident_review_and_log_stays_separate() {
                 .arg(&png)
                 .write_stdin("Body content\n"),
         );
-        let via_verb = stdout(
-            repo.arc(&repo.root)
-                .args([
-                    "journal",
-                    kind,
-                    &direct_topic,
-                    "--title",
-                    "Shared title",
-                    "--body-file",
-                    "-",
-                    "--source",
-                    spec,
-                    "--item-key",
-                    &format!("verb-{kind}"),
-                    "--attach",
-                ])
-                .arg(&png)
-                .write_stdin("Body content\n"),
+        let via_verb = repo
+            .arc(&repo.root)
+            .args([
+                "journal",
+                kind,
+                &direct_topic,
+                "--title",
+                "Shared title",
+                "--body-file",
+                "-",
+                "--source",
+                spec,
+                "--item-key",
+                &format!("verb-{kind}"),
+                "--attach",
+            ])
+            .arg(&png)
+            .write_stdin("Body content\n")
+            .output()
+            .unwrap();
+        assert_eq!(via_verb.status.code(), Some(2), "{via_verb:?}");
+        assert!(
+            String::from_utf8_lossy(&via_verb.stderr)
+                .contains(&format!("arc journal note --kind {kind}")),
+            "{via_verb:?}"
         );
         let note_path = PathBuf::from(via_note.trim());
-        let verb_path = PathBuf::from(via_verb.trim());
         assert!(note_path
             .file_name()
             .unwrap()
             .to_string_lossy()
             .ends_with(&format!("-{note_topic}-{kind}.md")));
-        assert_eq!(
-            fs::read_to_string(&note_path).unwrap(),
-            fs::read_to_string(&verb_path).unwrap()
-        );
+        assert!(note_path.is_file(), "{note_path:?}");
 
         let spooled = stdout(repo.arc(&repo.root).args([
             "journal",

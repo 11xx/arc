@@ -668,7 +668,7 @@ fn workspace_inbox(ctx: &Ctx, scope: WorkspaceScope, json: bool) -> Result<()> {
             println!("# {}", repo.repo);
             if let Some(count) = repo.stale_filed_count.filter(|count| *count > 0) {
                 println!(
-                    "  {count} filed items untouched for >14 days — arc journal filed --stale 14"
+                    "  {count} filed items untouched for >14 days: arc journal list --filed --stale 14"
                 );
             }
             if let Some(error) = &repo.filed_error {
@@ -2857,7 +2857,7 @@ fn workspace_backlog(
                 .checked_sub(debt_limit)
                 .filter(|omitted| *omitted > 0)
             {
-                println!("  debt-owed     (+{omitted} more — pass --all or arc debt-list)");
+                println!("  debt-owed     (+{omitted} more: pass --all or arc list --debt)");
             }
             // The text view is read to decide what to open next, so it names the
             // most-carried paths and counts the rest. `--json` carries them all.

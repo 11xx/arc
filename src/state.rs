@@ -8298,6 +8298,10 @@ mod closed_cache_codec {
         base: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<String>,
+        #[serde(default)]
+        worktree_created: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout_host: Option<String>,
         opened_by: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opened_on_behalf_of: Option<String>,
@@ -8430,6 +8434,8 @@ mod closed_cache_codec {
                 branch: state.branch.clone(),
                 base: state.base.clone(),
                 worktree: state.worktree.clone(),
+                worktree_created: state.worktree_created,
+                checkout_host: state.checkout_host.clone(),
                 opened_by: state.opened_by.clone(),
                 opened_on_behalf_of: state.opened_on_behalf_of.clone(),
                 opened_harness: state.opened_harness.clone(),
@@ -8498,10 +8504,10 @@ mod closed_cache_codec {
                 branch: self.branch,
                 base: self.base,
                 worktree: self.worktree,
-                worktree_created: false,
+                worktree_created: self.worktree_created,
                 worktree_owner_token: None,
                 branch_created: None,
-                checkout_host: None,
+                checkout_host: self.checkout_host,
                 slot: None,
                 opened_by: self.opened_by,
                 opened_on_behalf_of: self.opened_on_behalf_of,

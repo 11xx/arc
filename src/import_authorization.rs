@@ -338,7 +338,7 @@ impl ClosureRemedyContext<'_> {
         if scope == "repository" && !self.required_repository_event_ids.contains(event_id) {
             format!(
                 "; outside {}'s dependency closure; remedy: re-export {} with a scoped bundle \
-                 (`arc export {change} --output <file>`) rather than broadening replica \
+                 (`arc replica bundle export {change} --output <file>`) rather than broadening replica \
                  capabilities or withdrawing published events",
                 self.change_id, self.change_id
             )

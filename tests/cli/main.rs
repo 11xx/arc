@@ -141,6 +141,7 @@ mod relocate_redact;
 mod replicas;
 mod rescue;
 mod retention;
+mod retired_verbs;
 mod review;
 mod review3_fixes_cost;
 mod review4_fixes_cost;

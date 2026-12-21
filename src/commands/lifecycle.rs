@@ -2316,17 +2316,6 @@ fn status_output_with(
     })
 }
 
-pub fn blocker_status_cmd(ctx: &Ctx, reference: &str) -> Result<()> {
-    let store = ctx.store()?;
-    let (_, state) = ctx.load_state(&store, reference)?;
-    let states = store.readable_states()?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&dependency_status(&state, &states))?
-    );
-    Ok(())
-}
-
 pub fn is_blocked(ctx: &Ctx, reference: &str, json: bool) -> Result<i32> {
     let store = ctx.store()?;
     let (_, state) = ctx.load_state(&store, reference)?;
