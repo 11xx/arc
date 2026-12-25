@@ -113,6 +113,34 @@ pub fn git_command_for(cwd: &Path) -> Command {
     command
 }
 
+/// The settings matching `pattern` as the Git command that started this
+/// process reads them, its own `-c` settings last. Every other Git child runs
+/// without those, because they belong to the caller's command and not to
+/// arc's.
+pub(crate) fn invoking_config(cwd: &Path, pattern: &str) -> Option<String> {
+    let mut command = git_command_for(cwd);
+    for (name, value) in std::env::vars_os() {
+        let key = name.to_string_lossy();
+        if ["PARAMETERS", "COUNT", "KEY_", "VALUE_"]
+            .iter()
+            .any(|kind| {
+                key.strip_prefix("GIT_CONFIG_")
+                    .is_some_and(|rest| rest.starts_with(kind))
+            })
+        {
+            command.env(name, value);
+        }
+    }
+    command
+        .args(["config", "--get-regexp", pattern])
+        .current_dir(cwd);
+    let output = command_output(&mut command).ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 /// How many Git commands this process has built.
 pub fn processes() -> usize {
     PROCESSES.load(std::sync::atomic::Ordering::Relaxed)

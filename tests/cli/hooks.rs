@@ -172,3 +172,32 @@ fn query_commit_finds_change_by_patchset_head() {
     let out = stdout(repo.arc(&repo.root).args(["list", "--commit", &head[..12]]));
     assert!(out.contains("feat-x"), "{out}");
 }
+
+/// `git -c` reaches the hook through the environment. Its comment marker
+/// decides where the message ends as much as a configured one does.
+#[test]
+fn a_comment_marker_given_to_git_keeps_the_trailer_above_the_scissors() {
+    let repo = Repo::new();
+    stdout(
+        repo.arc(&repo.root)
+            .args(["begin", "marked", "--no-worktree"]),
+    );
+    let message = repo.root.join(".git/COMMIT_EDITMSG");
+    let scissors = "; ------------------------ >8 ------------------------\n";
+    fs::write(
+        &message,
+        format!("#1 fix\n\n{scissors}diff --git a/a b/a\n"),
+    )
+    .unwrap();
+    stdout(
+        repo.arc(&repo.root)
+            .env("GIT_CONFIG_PARAMETERS", "'core.commentchar'=';'")
+            .env("GIT_EDITOR", "vi")
+            .args(["hook-run", "prepare-commit-msg"])
+            .arg(&message),
+    );
+    let written = fs::read_to_string(&message).unwrap();
+    let trailer = written.find("Arc-Change:").expect(&written);
+    assert!(written.starts_with("#1 fix\n"), "{written}");
+    assert!(trailer < written.find(scissors).unwrap(), "{written}");
+}

@@ -182,16 +182,12 @@ fn comment_prefix(cwd: &Path, git_editor: Option<&str>, body: &str) -> Option<St
         return None;
     }
     // The two keys name one setting, so Git takes whichever it read last.
-    let configured = gitio::git(
-        cwd,
-        &["config", "--get-regexp", r"^core\.comment(char|string)$"],
-    )
-    .ok()
-    .and_then(|listed| {
-        let (_, value) = listed.lines().last()?.split_once(' ')?;
-        Some(value.trim().to_string())
-    })
-    .filter(|value| !value.is_empty());
+    let configured = gitio::invoking_config(cwd, r"^core\.comment(char|string)$")
+        .and_then(|listed| {
+            let (_, value) = listed.lines().last()?.split_once(' ')?;
+            Some(value.trim().to_string())
+        })
+        .filter(|value| !value.is_empty());
     match configured {
         Some(value) if value != "auto" => Some(value),
         Some(_) => Some(automatic_comment_prefix(body)),
