@@ -1096,32 +1096,28 @@ fn read_session_recording(
             resolved_last_activity: None,
         };
     };
-    if let Some(h) = harness {
-        if !session_store::has_store(h) {
-            return SessionRecordingInspection {
-                last_turn: None,
-                transcript: include_transcript.then(unknown_identity_transcript),
-                resolved_harness: None,
-                resolved_last_activity: None,
-            };
-        }
-    }
 
-    let backends: Vec<Box<dyn TapesBackend>> = if include_transcript {
-        tapes_backend::backends()
+    let read_bytes = if include_transcript {
+        tapes_backend::DEFAULT_READ_BYTES
     } else {
-        match tapes_backend::backends_with_read_bytes(SESSION_TAIL_READ_BYTES) {
+        SESSION_TAIL_READ_BYTES
+    };
+    let backends: Vec<Box<dyn TapesBackend>> =
+        match session_store::backends_for_read_bytes(read_bytes) {
             Ok(backends) => backends,
-            Err(_) => {
+            Err(error) => {
+                let transcript = include_transcript.then(|| {
+                    let reason = session_store::bounded_reason(&format!("{error:#}"));
+                    transcript_from_lookup_error(TranscriptCause::Unreadable, Some(reason), &[])
+                });
                 return SessionRecordingInspection {
                     last_turn: None,
-                    transcript: None,
+                    transcript,
                     resolved_harness: None,
                     resolved_last_activity: None,
                 };
             }
-        }
-    };
+        };
     let backends: Vec<Box<dyn TapesBackend>> = match harness {
         Some(h) => backends
             .into_iter()

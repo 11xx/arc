@@ -172,10 +172,79 @@ fn bounded_line(text: &str, limit: usize) -> String {
     kept
 }
 
+/// Return `Some(sandbox_opencode_dir)` when `ARC_SANDBOX` is active and the
+/// ambient OpenCode XDG data root does not already resolve inside the sandbox
+/// prefix.
+fn opencode_sandbox_override(prefix: &Path) -> Option<PathBuf> {
+    let resolved_prefix = crate::config::resolved(prefix);
+    let ambient = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/share"))
+        });
+    if ambient.is_some_and(|dir| crate::config::resolved(&dir).starts_with(&resolved_prefix)) {
+        return None;
+    }
+    Some(prefix.join(".local/share/opencode"))
+}
+
+/// Build installed session-store backends for `read_bytes` without mutating
+/// process-global environment variables. When `ARC_SANDBOX` is active and the
+/// ambient OpenCode XDG data root lies outside the sandbox prefix, OpenCode
+/// stores are rebound explicitly to `<sandbox>/.local/share/opencode` so child
+/// processes inherit the sandboxed `XDG_DATA_HOME` per command.
+pub(crate) fn backends_for_read_bytes(read_bytes: u64) -> anyhow::Result<Vec<Box<dyn Backend>>> {
+    backends_for_read_bytes_inner(read_bytes, false)
+}
+
+fn backends_for_discovery(read_bytes: u64) -> anyhow::Result<Vec<Box<dyn Backend>>> {
+    backends_for_read_bytes_inner(read_bytes, true)
+}
+
+fn backends_for_read_bytes_inner(
+    read_bytes: u64,
+    force_sandbox_opencode: bool,
+) -> anyhow::Result<Vec<Box<dyn Backend>>> {
+    let backends = backend::backends_with_read_bytes(read_bytes)?;
+    let Some(prefix) = crate::config::sandbox()? else {
+        return Ok(backends);
+    };
+    let opencode_dir = if force_sandbox_opencode {
+        prefix.join(".local/share/opencode")
+    } else if let Some(dir) = opencode_sandbox_override(&prefix) {
+        dir
+    } else {
+        return Ok(backends);
+    };
+    let mut out = Vec::with_capacity(backends.len());
+    for entry in backends {
+        if entry.harness() == "opencode" {
+            let store = match entry.store_label() {
+                Some("v2") => {
+                    agent_tapes_core::NativeStore::opencode_v2_at("opencode2", opencode_dir.clone())
+                }
+                _ => agent_tapes_core::NativeStore::opencode_stable_at(
+                    "opencode",
+                    opencode_dir.clone(),
+                ),
+            };
+            let mut replaced = backend::backends_from_stores([store], read_bytes)?;
+            out.append(&mut replaced);
+        } else {
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
 /// The backends of one harness. Asking only the harness a session belongs to
 /// keeps a lookup from reaching stores, or programs, of harnesses it does not.
 fn harness_backends(harness: &str) -> Vec<Box<dyn Backend>> {
-    backend::backends()
+    backends_for_read_bytes(backend::DEFAULT_READ_BYTES)
+        .unwrap_or_default()
         .into_iter()
         .filter(|backend| backend.harness() == harness)
         .collect()
@@ -726,38 +795,6 @@ impl RecentSession {
     }
 }
 
-/// Harness subprocesses inherit sandboxed XDG roots during discovery.
-struct DiscoveryEnvironment(Vec<(&'static str, Option<std::ffi::OsString>)>);
-
-impl DiscoveryEnvironment {
-    fn sandboxed() -> anyhow::Result<Self> {
-        let mut saved = Vec::new();
-        if let Some(prefix) = crate::config::sandbox()? {
-            for (name, directory) in [
-                ("XDG_DATA_HOME", ".local/share"),
-                ("XDG_CONFIG_HOME", ".config"),
-                ("XDG_CACHE_HOME", ".cache"),
-                ("XDG_STATE_HOME", ".local/state"),
-            ] {
-                saved.push((name, std::env::var_os(name)));
-                std::env::set_var(name, prefix.join(directory));
-            }
-        }
-        Ok(Self(saved))
-    }
-}
-
-impl Drop for DiscoveryEnvironment {
-    fn drop(&mut self) {
-        for (name, value) in &self.0 {
-            match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
-    }
-}
-
 static DISCOVERY_SCOPES: AtomicUsize = AtomicUsize::new(0);
 static DISCOVERY_BACKEND_SETS: AtomicUsize = AtomicUsize::new(0);
 
@@ -786,10 +823,7 @@ const FILE_DISCOVERY_CEILING_FACTOR: usize = 40;
 /// while preserving explicit `scan_truncated` coverage reporting.
 const ANTIGRAVITY_DISCOVERY_CEILING_MIN: usize = 40;
 const ANTIGRAVITY_DISCOVERY_CEILING_FACTOR: usize = 8;
-/// Maximum entries fingerprinted per harness store before treating the store as
-/// uncacheable and falling back to a live bounded scan.
-const MAX_FINGERPRINT_ENTRIES: usize = 50_000;
-const SESSION_DISCOVERY_CACHE_FORMAT: &str = "arc-session-discovery-cache/1";
+const SESSION_DISCOVERY_CACHE_FORMAT: &str = "arc-session-discovery-cache/2";
 const SESSION_DISCOVERY_CACHE_FILE: &str = "session-discovery-v1.json";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -993,484 +1027,101 @@ fn scope_cache_key(scope: &agent_tapes_core::scope::Scope) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn meta_stamp(meta: &std::fs::Metadata) -> (u8, u64, u64, u32) {
-    let tag = if meta.is_file() {
-        b'f'
-    } else if meta.is_dir() {
-        b'd'
-    } else if meta.file_type().is_symlink() {
-        b'l'
-    } else {
-        b'o'
-    };
-    let len = if meta.is_file() { meta.len() } else { 0 };
-    let (secs, nanos) = meta
-        .modified()
-        .ok()
-        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
-        .map(|d| (d.as_secs(), d.subsec_nanos()))
-        .unwrap_or((0, 0));
-    (tag, len, secs, nanos)
-}
-
-fn hash_file_meta(hasher: &mut Sha256, label: &str, path: &Path) {
-    hasher.update(label.as_bytes());
-    hasher.update(b"=");
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            let (tag, len, secs, nanos) = meta_stamp(&meta);
-            hasher.update([tag]);
-            hasher.update(len.to_le_bytes());
-            hasher.update(secs.to_le_bytes());
-            hasher.update(nanos.to_le_bytes());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            hasher.update(b"absent");
-        }
-        Err(_) => {
-            hasher.update(b"err");
-        }
+fn backend_coordinate(backend: &dyn Backend, occurrence: usize) -> String {
+    if let Some(descriptor) = backend.store_descriptor() {
+        return descriptor.coordinate;
     }
-    hasher.update(b"\0");
-}
-
-fn fingerprint_tree(hasher: &mut Sha256, root: &Path, max_entries: usize) -> Option<()> {
-    hasher.update(root.to_string_lossy().as_bytes());
-    hasher.update(b"\0");
-    let root_meta = match std::fs::symlink_metadata(root) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            hasher.update(b"absent\0");
-            return Some(());
-        }
-        Err(_) => return None,
-    };
-    let (tag, len, secs, nanos) = meta_stamp(&root_meta);
-    hasher.update([tag]);
-    hasher.update(len.to_le_bytes());
-    hasher.update(secs.to_le_bytes());
-    hasher.update(nanos.to_le_bytes());
-    if !root_meta.is_dir() {
-        return Some(());
+    if let Some(store) = backend.store() {
+        return store;
     }
-    let mut records: Vec<(String, u8, u64, u64, u32)> = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        let entries = std::fs::read_dir(&dir).ok()?;
-        for entry in entries {
-            let entry = entry.ok()?;
-            if records.len() >= max_entries {
-                return None;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let rel = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path).ok()?;
-            let (tag, len, secs, nanos) = meta_stamp(&meta);
-            records.push((rel.clone(), tag, len, secs, nanos));
-            if meta.is_dir() {
-                stack.push((path, rel));
-            }
-        }
-    }
-    records.sort_by(|a, b| a.0.cmp(&b.0));
-    for (rel, tag, len, secs, nanos) in records {
-        hasher.update(rel.as_bytes());
-        hasher.update([0, tag]);
-        hasher.update(len.to_le_bytes());
-        hasher.update(secs.to_le_bytes());
-        hasher.update(nanos.to_le_bytes());
-    }
-    Some(())
-}
-
-fn resolve_t3_home(cwd: &Path) -> Option<PathBuf> {
-    let home = || {
-        std::env::var("HOME")
-            .ok()
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from)
-    };
-    let configured = std::env::var("T3CODE_HOME").ok();
-    let configured = configured.as_deref().map(str::trim).unwrap_or_default();
-    if configured.is_empty() {
-        return Some(home()?.join(".t3"));
-    }
-    if configured == "~" {
-        return home();
-    }
-    if let Some(rest) = configured.strip_prefix("~/") {
-        return Some(home()?.join(rest));
-    }
-    let path = Path::new(configured);
-    if path.is_absolute() {
-        Some(path.to_path_buf())
-    } else {
-        Some(cwd.join(path))
+    match backend.store_label() {
+        Some(label) => format!("{}#{label}#{occurrence}", backend.harness()),
+        None => format!("{}#{occurrence}", backend.harness()),
     }
 }
 
-/// Fingerprint Claude's two-level project store (`<root>/<project>/*.jsonl`),
-/// matching `tapes-discovery` without walking nested `subagents/` or
-/// `tool-results/` trees that session listing ignores.
-fn fingerprint_claude_projects(hasher: &mut Sha256, root: &Path, max_entries: usize) -> Option<()> {
-    hasher.update(b"claude-v2\0");
-    hasher.update(root.to_string_lossy().as_bytes());
-    hasher.update(b"\0");
-    let root_meta = match std::fs::symlink_metadata(root) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            hasher.update(b"absent\0");
-            return Some(());
-        }
-        Err(_) => return None,
-    };
-    let (tag, len, secs, nanos) = meta_stamp(&root_meta);
-    hasher.update([tag]);
-    hasher.update(len.to_le_bytes());
-    hasher.update(secs.to_le_bytes());
-    hasher.update(nanos.to_le_bytes());
-    if !root_meta.is_dir() {
-        return Some(());
-    }
-    let mut records: Vec<(String, u8, u64, u64, u32)> = Vec::new();
-    let entries = std::fs::read_dir(root).ok()?;
-    for entry in entries {
-        let entry = entry.ok()?;
-        if records.len() >= max_entries {
-            return None;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        let (tag, len, secs, nanos) = meta_stamp(&meta);
-        records.push((name.clone(), tag, len, secs, nanos));
-        if meta.is_dir() {
-            let children = std::fs::read_dir(&path).ok()?;
-            for child in children {
-                let child = child.ok()?;
-                let child_name = child.file_name();
-                let child_str = child_name.to_string_lossy();
-                if !child_str.ends_with(".jsonl") {
-                    continue;
-                }
-                if records.len() >= max_entries {
-                    return None;
-                }
-                let child_path = child.path();
-                let child_meta = std::fs::symlink_metadata(&child_path).ok()?;
-                let (ctag, clen, csecs, cnanos) = meta_stamp(&child_meta);
-                records.push((format!("{name}/{child_str}"), ctag, clen, csecs, cnanos));
-            }
-        }
-    }
-    records.sort_by(|a, b| a.0.cmp(&b.0));
-    for (rel, tag, len, secs, nanos) in records {
-        hasher.update(rel.as_bytes());
-        hasher.update([0, tag]);
-        hasher.update(len.to_le_bytes());
-        hasher.update(secs.to_le_bytes());
-        hasher.update(nanos.to_le_bytes());
-    }
-    Some(())
+fn backend_entry_key(coordinate: &str, scope_key: &str) -> String {
+    format!("{coordinate}|{scope_key}")
 }
 
-fn is_antigravity_uuid_v4(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    bytes.len() == 36
-        && bytes[14] == b'4'
-        && matches!(bytes[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
-        && bytes.iter().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
+fn antigravity_candidate_cache_key(coordinate: &str, id: &str) -> String {
+    format!("{coordinate}:{id}")
 }
 
-struct ScannedAntigravityCandidate {
-    id: String,
-    stamp: String,
+fn backend_bound_label(backend: &dyn Backend, shared_harness: bool) -> String {
+    let harness = backend.harness();
+    let store_label = backend
+        .store_descriptor()
+        .and_then(|descriptor| descriptor.label)
+        .or_else(|| backend.store_label().map(str::to_owned));
+    match store_label {
+        Some(label) if shared_harness && !label.is_empty() => format!("{harness} ({label})"),
+        _ => harness.to_string(),
+    }
 }
 
-struct AntigravityScan {
-    total_valid_dbs: usize,
-    all_unique_ids: bool,
-    all_clean: bool,
-    top_candidates: Vec<ScannedAntigravityCandidate>,
+fn path_env_digest() -> String {
+    let mut hasher = Sha256::new();
+    if let Some(path_env) = std::env::var_os("PATH") {
+        hasher.update(path_env.to_string_lossy().as_bytes());
+    }
+    hex::encode(hasher.finalize())
 }
 
-fn fingerprint_antigravity(
-    hasher: &mut Sha256,
-    t3_home: &Path,
-    ceiling: usize,
-) -> Option<AntigravityScan> {
-    hasher.update(t3_home.to_string_lossy().as_bytes());
-    hasher.update(b"\0");
-    let path_env_str = std::env::var_os("PATH")
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    hasher.update(path_env_str.as_bytes());
-    hasher.update(b"\0");
-    let profiles = t3_home.join("userdata/providers/antigravity");
-    let entries = match std::fs::read_dir(&profiles) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            hasher.update(b"absent\0");
-            return Some(AntigravityScan {
-                total_valid_dbs: 0,
-                all_unique_ids: true,
-                all_clean: true,
-                top_candidates: Vec::new(),
-            });
-        }
-        Err(_) => return None,
-    };
-    struct AntigravityDbEntry {
-        modified: std::time::SystemTime,
-        id: String,
-        acp: PathBuf,
-        path: PathBuf,
-        len: u64,
-        secs: u64,
-        nanos: u32,
-        is_valid: bool,
-    }
-    let mut dbs: Vec<AntigravityDbEntry> = Vec::new();
-    let mut profile_dirs = Vec::new();
-    let mut visited_entries = 0usize;
-    let mut all_clean = true;
-    for entry in entries {
-        visited_entries += 1;
-        let entry = entry.ok()?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            profile_dirs.push((name, entry.path()));
-        }
-    }
-    profile_dirs.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut seen_ids = std::collections::HashSet::new();
-    let mut all_unique_ids = true;
-    for (profile_name, profile_path) in profile_dirs {
-        let acp = profile_path.join("antigravity-acp");
-        let conversations = acp.join("conversations");
-        hash_file_meta(hasher, &format!("conv:{profile_name}"), &conversations);
-        let Ok(conv_entries) = std::fs::read_dir(&conversations) else {
-            if conversations.exists() {
-                all_clean = false;
-            }
-            continue;
-        };
-        for entry in conv_entries {
-            visited_entries += 1;
-            let entry = entry.ok()?;
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            let Some(id) = file_name.strip_suffix(".db") else {
-                continue;
-            };
-            let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path).ok()?;
-            let is_valid = is_antigravity_uuid_v4(id);
-            if is_valid {
-                if !meta.is_file() {
-                    all_clean = false;
-                }
-                if !seen_ids.insert(id.to_string()) {
-                    all_unique_ids = false;
-                }
-            }
-            let (_, len, secs, nanos) = meta_stamp(&meta);
-            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-            dbs.push(AntigravityDbEntry {
-                modified,
-                id: id.to_string(),
-                acp: acp.clone(),
-                path,
-                len,
-                secs,
-                nanos,
-                is_valid,
-            });
-        }
-    }
-    if visited_entries >= 10_000 {
-        all_clean = false;
-    }
-    dbs.sort_by(|a, b| {
-        b.modified
-            .cmp(&a.modified)
-            .then_with(|| a.id.cmp(&b.id))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    for db in &dbs {
-        hasher.update(db.id.as_bytes());
-        hasher.update(b":");
-        hasher.update(db.path.to_string_lossy().as_bytes());
-        hasher.update(db.len.to_le_bytes());
-        hasher.update(db.secs.to_le_bytes());
-        hasher.update(db.nanos.to_le_bytes());
-        hasher.update(b"\0");
-    }
-    let inspect_count = ceiling.min(1_000);
-    let mut valid_total = 0usize;
-    let mut top_candidates = Vec::new();
-    for db in &dbs {
-        let id = &db.id;
-        let acp = &db.acp;
-        let path = &db.path;
-        let len = &db.len;
-        let secs = &db.secs;
-        let nanos = &db.nanos;
-        let is_valid = &db.is_valid;
-        if *is_valid {
-            valid_total += 1;
-        }
-        if top_candidates.len() < inspect_count && *is_valid {
-            let transcript = acp
-                .join("brain")
-                .join(id)
-                .join(".system_generated/logs/transcript_full.jsonl");
-            hash_file_meta(hasher, &format!("tx:{id}"), &transcript);
-            let mut cand_hasher = Sha256::new();
-            cand_hasher.update(b"ag-cand/1\0");
-            cand_hasher.update(DISCOVERY_READ_BYTES.to_le_bytes());
-            cand_hasher.update(path_env_str.as_bytes());
-            cand_hasher.update(b"\0");
-            cand_hasher.update(path.to_string_lossy().as_bytes());
-            cand_hasher.update(len.to_le_bytes());
-            cand_hasher.update(secs.to_le_bytes());
-            cand_hasher.update(nanos.to_le_bytes());
-            hash_file_meta(&mut cand_hasher, "tx", &transcript);
-            top_candidates.push(ScannedAntigravityCandidate {
-                id: id.clone(),
-                stamp: hex::encode(cand_hasher.finalize()),
-            });
-        }
-    }
-    Some(AntigravityScan {
-        total_valid_dbs: valid_total,
-        all_unique_ids,
-        all_clean,
-        top_candidates,
-    })
-}
-
-fn backend_store_fingerprint(
+fn wrap_store_fingerprint(
     harness: &str,
-    occurrence: usize,
+    coordinate: &str,
     ceiling: usize,
-    cwd: &Path,
-) -> Option<(String, Option<AntigravityScan>)> {
+    raw_fingerprint: &str,
+    path_digest: &str,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(SESSION_DISCOVERY_CACHE_FORMAT.as_bytes());
     hasher.update(b"\0");
     hasher.update(harness.as_bytes());
     hasher.update(b"\0");
-    hasher.update((occurrence as u64).to_le_bytes());
+    hasher.update(coordinate.as_bytes());
+    hasher.update(b"\0");
     hasher.update((ceiling as u64).to_le_bytes());
     hasher.update(DISCOVERY_READ_BYTES.to_le_bytes());
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut ag_scan = None;
-    match harness {
-        "claude" => {
-            let root = std::env::var_os("CLAUDE_CONFIG_DIR")
-                .map(PathBuf::from)
-                .map(|path| path.join("projects"))
-                .or_else(|| home.as_ref().map(|path| path.join(".claude/projects")))?;
-            fingerprint_claude_projects(&mut hasher, &root, MAX_FINGERPRINT_ENTRIES)?;
-        }
-        "codex" => {
-            let root = std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .map(|path| path.join("sessions"))
-                .or_else(|| home.as_ref().map(|path| path.join(".codex/sessions")))?;
-            fingerprint_tree(&mut hasher, &root, MAX_FINGERPRINT_ENTRIES)?;
-        }
-        "pi" => {
-            let pi_root = std::env::var_os("PI_CODING_AGENT_SESSION_DIR")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("PI_CODING_AGENT_DIR")
-                        .map(PathBuf::from)
-                        .map(|path| path.join("sessions"))
-                })
-                .or_else(|| home.as_ref().map(|path| path.join(".pi/agent/sessions")));
-            let pi_file = std::env::var_os("PI_SESSION_FILE")
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from);
-            if pi_root.is_none() && pi_file.is_none() {
-                return None;
-            }
-            if let Some(root) = &pi_root {
-                fingerprint_tree(&mut hasher, root, MAX_FINGERPRINT_ENTRIES)?;
-            }
-            if let Some(file) = &pi_file {
-                hash_file_meta(&mut hasher, "pi_file", file);
-            }
-        }
-        "opencode" => {
-            let data_dir = std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|| home.as_ref().map(|path| path.join(".local/share")))
-                .map(|path| path.join("opencode"))?;
-            if let Some(path_env) = std::env::var_os("PATH") {
-                hasher.update(path_env.to_string_lossy().as_bytes());
-            }
-            hasher.update(b"\0");
-            hasher.update(data_dir.to_string_lossy().as_bytes());
-            hasher.update(b"\0");
-            match std::fs::read_dir(&data_dir) {
-                Ok(entries) => {
-                    let mut names = Vec::new();
-                    for entry in entries {
-                        let entry = entry.ok()?;
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        names.push((name, entry.path()));
-                    }
-                    names.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (name, path) in names {
-                        hash_file_meta(&mut hasher, &name, &path);
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    hasher.update(b"absent\0");
-                }
-                Err(_) => return None,
-            }
-        }
-        "antigravity" => {
-            let t3_home = resolve_t3_home(cwd)?;
-            ag_scan = Some(fingerprint_antigravity(&mut hasher, &t3_home, ceiling)?);
-        }
-        _ => return None,
+    hasher.update(raw_fingerprint.as_bytes());
+    if harness == "antigravity" {
+        hasher.update(b"\0");
+        hasher.update(path_digest.as_bytes());
     }
-    Some((hex::encode(hasher.finalize()), ag_scan))
+    hex::encode(hasher.finalize())
+}
+
+struct AntigravityStoreContext<'a> {
+    coordinate: &'a str,
+    ceiling: usize,
+    fingerprint: &'a backend::StoreFingerprint,
+    path_digest: &'a str,
 }
 
 fn try_incremental_antigravity(
     backend: &dyn Backend,
     scope: &agent_tapes_core::scope::Scope,
-    ceiling: usize,
-    scan: &AntigravityScan,
+    store: &AntigravityStoreContext<'_>,
     cached_candidates: &BTreeMap<String, CachedAntigravityCandidate>,
 ) -> Option<(
     CachedBackendListing,
     Vec<(String, CachedAntigravityCandidate)>,
 )> {
-    if !scan.all_clean || !scan.all_unique_ids {
+    if !store.fingerprint.all_clean || !store.fingerprint.all_unique_ids {
         return None;
     }
-    let limit = ceiling.min(1_000);
-    let scan_truncated = scan.total_valid_dbs > limit;
-    let scanned = scan.top_candidates.len();
+    let limit = store.ceiling.min(1_000);
+    let scan_truncated = store.fingerprint.total_candidates > limit;
+    let scanned = store.fingerprint.candidates.len();
     let mut updated = Vec::new();
     let mut matched: Vec<CachedSession> = Vec::new();
-    for cand in &scan.top_candidates {
+    for cand in &store.fingerprint.candidates {
+        let cand_key = antigravity_candidate_cache_key(store.coordinate, &cand.id);
+        let cand_stamp = format!("{}:{}", cand.stamp, store.path_digest);
         let entry = if let Some(hit) = cached_candidates
-            .get(&cand.id)
-            .filter(|c| c.stamp == cand.stamp)
+            .get(&cand_key)
+            .filter(|c| c.stamp == cand_stamp)
         {
             hit.clone()
         } else {
@@ -1494,13 +1145,13 @@ fn try_incremental_antigravity(
             }
             probe.observe(session.last_activity_at, normalized_model.as_deref());
             let fresh = CachedAntigravityCandidate {
-                stamp: cand.stamp.clone(),
+                stamp: cand_stamp,
                 directory: session.directory,
                 model: normalized_model,
                 models: probe.models,
                 last_activity: session.last_activity_at,
             };
-            updated.push((cand.id.clone(), fresh.clone()));
+            updated.push((cand_key, fresh.clone()));
             fresh
         };
         if entry
@@ -1533,19 +1184,65 @@ fn try_incremental_antigravity(
     ))
 }
 
+fn prune_antigravity_candidate_cache(
+    candidates: &mut BTreeMap<String, CachedAntigravityCandidate>,
+) {
+    const MAX_PER_STORE: usize = 256;
+    const MAX_TOTAL: usize = 1024;
+    if candidates.len() <= MAX_PER_STORE {
+        return;
+    }
+    type StoreCandidateRow = (String, Option<chrono::DateTime<chrono::Utc>>);
+    let mut by_store: BTreeMap<String, Vec<StoreCandidateRow>> = BTreeMap::new();
+    for (key, entry) in candidates.iter() {
+        let store_prefix = key
+            .rsplit_once(':')
+            .map_or("", |(prefix, _)| prefix)
+            .to_string();
+        by_store
+            .entry(store_prefix)
+            .or_default()
+            .push((key.clone(), entry.last_activity));
+    }
+    let mut keep = std::collections::HashSet::new();
+    for mut entries in by_store.into_values() {
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (key, _) in entries.into_iter().take(MAX_PER_STORE) {
+            keep.insert(key);
+        }
+    }
+    candidates.retain(|key, _| keep.contains(key));
+    if candidates.len() > MAX_TOTAL {
+        let mut all: Vec<(String, Option<chrono::DateTime<chrono::Utc>>)> = candidates
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.last_activity))
+            .collect();
+        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let keep_total: std::collections::HashSet<String> = all
+            .into_iter()
+            .take(MAX_TOTAL)
+            .map(|(key, _)| key)
+            .collect();
+        candidates.retain(|key, _| keep_total.contains(key));
+    }
+}
+
 enum BackendDiscoveryOutcome {
     Hit {
         harness: &'static str,
+        bound_label: String,
         cached: CachedBackendListing,
     },
     IncrementalAntigravity {
         harness: &'static str,
+        bound_label: String,
         entry_key: String,
         cached: CachedBackendListing,
         updated_candidates: Vec<(String, CachedAntigravityCandidate)>,
     },
     Miss {
         harness: &'static str,
+        bound_label: String,
         cache_key: Option<(String, String)>,
         listing: anyhow::Result<backend::Listing>,
     },
@@ -1559,7 +1256,6 @@ pub(crate) fn project_sessions(
     limit: usize,
 ) -> anyhow::Result<(Vec<RecentSession>, Vec<String>)> {
     let _phase = crate::perf::phase("sessions");
-    let _environment = DiscoveryEnvironment::sandboxed()?;
     // A scope that cannot be read fails discovery as a whole. Each backend
     // then scans its own store at once through that one scope, so a
     // directory's repository is resolved once for all of them, and their
@@ -1567,47 +1263,70 @@ pub(crate) fn project_sessions(
     DISCOVERY_SCOPES.fetch_add(1, Ordering::Relaxed);
     let scope = agent_tapes_core::scope::Scope::at(cwd)?;
     DISCOVERY_BACKEND_SETS.fetch_add(1, Ordering::Relaxed);
-    let backends = backend::backends_with_read_bytes(DISCOVERY_READ_BYTES)
-        .unwrap_or_else(|_| backend::backends());
+    let backends = backends_for_discovery(DISCOVERY_READ_BYTES)?;
     let cache_path = session_discovery_cache_path(cwd);
-    let mut cache = cache_path
-        .as_deref()
-        .map(load_discovery_cache)
-        .unwrap_or_default();
-    let scope_key = scope_cache_key(&scope);
+    Ok(project_sessions_with_backends(
+        &scope,
+        limit,
+        &backends,
+        cache_path.as_deref(),
+    ))
+}
+
+fn project_sessions_with_backends(
+    scope: &agent_tapes_core::scope::Scope,
+    limit: usize,
+    backends: &[Box<dyn Backend>],
+    cache_path: Option<&Path>,
+) -> (Vec<RecentSession>, Vec<String>) {
+    let mut cache = cache_path.map(load_discovery_cache).unwrap_or_default();
+    let scope_key = scope_cache_key(scope);
+    let path_digest = path_env_digest();
     let mut occurrences: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let backend_plans: Vec<(&Box<dyn Backend>, usize, usize)> = backends
-        .iter()
-        .map(|backend| {
-            let harness = backend.harness();
-            let count = occurrences.entry(harness).or_default();
-            let occurrence = *count;
-            *count += 1;
-            let ceiling = discovery_ceiling(harness, limit);
-            (backend, occurrence, ceiling)
-        })
-        .collect();
+    let mut available_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut available_plans: Vec<(&dyn Backend, usize, usize)> = Vec::new();
+    for backend in backends {
+        let harness = backend.harness();
+        let count = occurrences.entry(harness).or_default();
+        let occurrence = *count;
+        *count += 1;
+        if !backend.available() {
+            continue;
+        }
+        *available_counts.entry(harness).or_default() += 1;
+        let ceiling = discovery_ceiling(harness, limit);
+        available_plans.push((backend.as_ref(), occurrence, ceiling));
+    }
     let cache_snapshot = &cache;
     let use_cache = cache_path.is_some();
     let outcomes: Vec<Option<BackendDiscoveryOutcome>> = std::thread::scope(|threads| {
-        let workers: Vec<_> = backend_plans
+        let workers: Vec<_> = available_plans
             .into_iter()
             .map(|(backend, occurrence, ceiling)| {
-                let scope = &scope;
                 let scope_key = &scope_key;
+                let path_digest = &path_digest;
+                let shared_harness = available_counts
+                    .get(backend.harness())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1;
                 threads.spawn(move || {
-                    if !backend.available() {
-                        return None;
-                    }
                     let harness = backend.harness();
-                    let entry_key = format!("{harness}#{occurrence}|{scope_key}");
-                    let fp_and_scan = use_cache
-                        .then(|| backend_store_fingerprint(harness, occurrence, ceiling, cwd))
+                    let coordinate = backend_coordinate(backend, occurrence);
+                    let entry_key = backend_entry_key(&coordinate, scope_key);
+                    let bound_label = backend_bound_label(backend, shared_harness);
+                    let store_fp = use_cache
+                        .then(|| backend.store_fingerprint(ceiling))
                         .flatten();
-                    let (fingerprint, ag_scan) = match fp_and_scan {
-                        Some((fp, scan)) => (Some(fp), scan),
-                        None => (None, None),
-                    };
+                    let fingerprint = store_fp.as_ref().map(|fp| {
+                        wrap_store_fingerprint(
+                            harness,
+                            &coordinate,
+                            ceiling,
+                            &fp.fingerprint,
+                            path_digest,
+                        )
+                    });
                     if let Some(ref fp) = fingerprint {
                         if let Some(cached) = cache_snapshot
                             .entries
@@ -1619,18 +1338,24 @@ pub(crate) fn project_sessions(
                             crate::perf::count("session_rows", cached.sessions.len() as u64);
                             return Some(BackendDiscoveryOutcome::Hit {
                                 harness,
+                                bound_label,
                                 cached: cached.clone(),
                             });
                         }
                         if harness == "antigravity" {
-                            if let Some(ref scan) = ag_scan {
+                            if let Some(ref raw_fp) = store_fp {
                                 let _phase = crate::perf::phase("listing");
+                                let store_ctx = AntigravityStoreContext {
+                                    coordinate: &coordinate,
+                                    ceiling,
+                                    fingerprint: raw_fp,
+                                    path_digest,
+                                };
                                 if let Some((mut cached, updated_candidates)) =
                                     try_incremental_antigravity(
-                                        backend.as_ref(),
+                                        backend,
                                         scope,
-                                        ceiling,
-                                        scan,
+                                        &store_ctx,
                                         &cache_snapshot.antigravity_candidates,
                                     )
                                 {
@@ -1643,6 +1368,7 @@ pub(crate) fn project_sessions(
                                     );
                                     return Some(BackendDiscoveryOutcome::IncrementalAntigravity {
                                         harness,
+                                        bound_label,
                                         entry_key,
                                         cached,
                                         updated_candidates,
@@ -1664,6 +1390,7 @@ pub(crate) fn project_sessions(
                     }
                     Some(BackendDiscoveryOutcome::Miss {
                         harness,
+                        bound_label,
                         cache_key: fingerprint.map(|fp| (entry_key, fp)),
                         listing,
                     })
@@ -1680,11 +1407,15 @@ pub(crate) fn project_sessions(
     let mut cache_dirty = false;
     for outcome in outcomes.into_iter().flatten() {
         match outcome {
-            BackendDiscoveryOutcome::Hit { harness, cached } => {
+            BackendDiscoveryOutcome::Hit {
+                harness,
+                bound_label,
+                cached,
+            } => {
                 if cached.scan_truncated {
                     unavailable.push(format!(
                         "{}: incomplete session coverage after {} candidates; ranking may omit sessions outside the backend scan bound",
-                        harness, cached.scanned
+                        bound_label, cached.scanned
                     ));
                 }
                 unavailable.extend(
@@ -1702,6 +1433,7 @@ pub(crate) fn project_sessions(
             }
             BackendDiscoveryOutcome::IncrementalAntigravity {
                 harness,
+                bound_label,
                 entry_key,
                 cached,
                 updated_candidates,
@@ -1709,7 +1441,7 @@ pub(crate) fn project_sessions(
                 if cached.scan_truncated {
                     unavailable.push(format!(
                         "{}: incomplete session coverage after {} candidates; ranking may omit sessions outside the backend scan bound",
-                        harness, cached.scanned
+                        bound_label, cached.scanned
                     ));
                 }
                 unavailable.extend(
@@ -1726,31 +1458,15 @@ pub(crate) fn project_sessions(
                     sessions.push(row);
                 }
                 cache.entries.insert(entry_key, cached);
-                for (id, entry) in updated_candidates {
-                    cache.antigravity_candidates.insert(id, entry);
+                for (key, entry) in updated_candidates {
+                    cache.antigravity_candidates.insert(key, entry);
                 }
-                // Keep per-conversation cache bounded.
-                const MAX_AG_CANDIDATE_CACHE: usize = 256;
-                if cache.antigravity_candidates.len() > MAX_AG_CANDIDATE_CACHE {
-                    let mut by_age: Vec<(String, Option<chrono::DateTime<chrono::Utc>>)> = cache
-                        .antigravity_candidates
-                        .iter()
-                        .map(|(id, c)| (id.clone(), c.last_activity))
-                        .collect();
-                    by_age.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    let keep: std::collections::HashSet<String> = by_age
-                        .into_iter()
-                        .take(MAX_AG_CANDIDATE_CACHE)
-                        .map(|(id, _)| id)
-                        .collect();
-                    cache
-                        .antigravity_candidates
-                        .retain(|id, _| keep.contains(id));
-                }
+                prune_antigravity_candidate_cache(&mut cache.antigravity_candidates);
                 cache_dirty = true;
             }
             BackendDiscoveryOutcome::Miss {
                 harness,
+                bound_label,
                 cache_key,
                 listing,
             } => match listing {
@@ -1758,7 +1474,7 @@ pub(crate) fn project_sessions(
                     if listing.scan_truncated {
                         unavailable.push(format!(
                             "{}: incomplete session coverage after {} candidates; ranking may omit sessions outside the backend scan bound",
-                            harness, listing.scanned
+                            bound_label, listing.scanned
                         ));
                     }
                     let mut cached_sessions = Vec::with_capacity(listing.sessions.len());
@@ -1808,16 +1524,16 @@ pub(crate) fn project_sessions(
                         cache_dirty = true;
                     }
                 }
-                Err(error) => unavailable.push(format!("{}: {error:#}", harness)),
+                Err(error) => unavailable.push(format!("{}: {error:#}", bound_label)),
             },
         }
     }
     if cache_dirty {
-        if let Some(path) = cache_path.as_deref() {
+        if let Some(path) = cache_path {
             save_discovery_cache(path, &cache);
         }
     }
-    Ok((sessions, unavailable))
+    (sessions, unavailable)
 }
 
 /// Retain genuine discovery failures while suppressing redundant bound-hit
@@ -1827,7 +1543,10 @@ fn keep_unavailable_line(harness: &str, scan_truncated: bool, line: &str) -> boo
     {
         return false;
     }
-    if harness == "antigravity" && line.contains("conversation has no recorded steps") {
+    if harness == "antigravity"
+        && (line.contains("conversation has no recorded steps")
+            || line.contains("has no readable native steps"))
+    {
         return false;
     }
     true
@@ -2160,6 +1879,14 @@ fn recording_identity(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LastConfirmedModel {
+    model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    source_revision: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct ModelCheckpoint {
     format: u32,
@@ -2167,12 +1894,122 @@ struct ModelCheckpoint {
     source_revision: String,
     cursor: Option<String>,
     selection: Option<CheckpointSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_confirmed_model: Option<LastConfirmedModel>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CheckpointSelection {
     model: String,
     timestamp: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+fn prior_confirmed_model(held: &ModelCheckpoint, session_id: &str) -> Option<LastConfirmedModel> {
+    if held.format != 1 || held.session != session_id {
+        return None;
+    }
+    let candidate = held.last_confirmed_model.clone().or_else(|| {
+        held.selection.as_ref().map(|sel| LastConfirmedModel {
+            model: sel.model.clone(),
+            timestamp: sel.timestamp,
+            source_revision: held.source_revision.clone(),
+        })
+    })?;
+    crate::coordinate::model_defect(&candidate.model, Some(session_id))
+        .is_none()
+        .then_some(candidate)
+}
+
+fn blocking_metadata_gaps(
+    page: &agent_tapes_core::history::Page,
+) -> Vec<&agent_tapes_core::model::ReadGap> {
+    page.read
+        .gaps
+        .iter()
+        .filter(|gap| gap.reason != "discarded-partial-record")
+        .collect()
+}
+
+/// Accept a model observation on a page that also skipped records only when
+/// every skipped record and skipped fragment byte on the page is bounded by an
+/// explicit gap span and the observation begins at or after the highest gap
+/// end byte.
+fn post_skip_authoritative_observation<'a>(
+    page: &'a agent_tapes_core::history::Page,
+    blocking_gaps: &[&agent_tapes_core::model::ReadGap],
+) -> Option<&'a agent_tapes_core::history::ModelObservation> {
+    if blocking_gaps.is_empty() {
+        return None;
+    }
+    let accounted_records = blocking_gaps
+        .iter()
+        .filter(|gap| {
+            !matches!(
+                gap.reason.as_str(),
+                "discarded-partial-suffix" | "oversized-record-fragment"
+            )
+        })
+        .count();
+    if accounted_records < page.skipped_records {
+        return None;
+    }
+    let accounted_fragment_bytes: u64 = blocking_gaps
+        .iter()
+        .filter(|gap| {
+            matches!(
+                gap.reason.as_str(),
+                "discarded-partial-suffix" | "oversized-record-fragment"
+            )
+        })
+        .map(|gap| gap.span.end.saturating_sub(gap.span.start))
+        .sum();
+    if accounted_fragment_bytes < page.skipped_fragment_bytes as u64 {
+        return None;
+    }
+    let max_skip_end = blocking_gaps.iter().map(|gap| gap.span.end).max()?;
+    let latest = page.models.last()?;
+    if latest.span.start >= max_skip_end && latest.span.end >= latest.span.start {
+        Some(latest)
+    } else {
+        None
+    }
+}
+
+fn format_codex_skip_diagnostic(
+    page_index: usize,
+    page: &agent_tapes_core::history::Page,
+    blocking_gaps: &[&agent_tapes_core::model::ReadGap],
+    last_confirmed: Option<&LastConfirmedModel>,
+) -> String {
+    const MAX_GAPS_SHOWN: usize = 2;
+    let gaps_summary = if blocking_gaps.is_empty() {
+        "none".to_string()
+    } else {
+        let mut parts: Vec<String> = blocking_gaps
+            .iter()
+            .take(MAX_GAPS_SHOWN)
+            .map(|gap| {
+                let reason = bounded_line(&gap.reason, 32);
+                format!("{}..{}:{}", gap.span.start, gap.span.end, reason)
+            })
+            .collect();
+        let remaining = blocking_gaps.len().saturating_sub(MAX_GAPS_SHOWN);
+        if remaining > 0 {
+            parts.push(format!("+{remaining} more"));
+        }
+        parts.join(", ")
+    };
+    let confirmed_suffix = match last_confirmed {
+        Some(confirmed) => format!(
+            "; last_confirmed={} (non-authoritative)",
+            bounded_line(&confirmed.model, 64)
+        ),
+        None => String::new(),
+    };
+    format!(
+        "page {page_index} (bytes {}..{}, skipped_records={}, skipped_fragment_bytes={}, gaps={gaps_summary}){confirmed_suffix}",
+        page.start, page.end, page.skipped_records, page.skipped_fragment_bytes
+    )
 }
 
 fn model_checkpoint_path(session: &agent_tapes_core::model::Session) -> Option<PathBuf> {
@@ -2254,6 +2091,10 @@ fn codex_model_identity_at(
     path: Option<&std::path::Path>,
 ) -> SessionIdentity {
     let result = (|| -> anyhow::Result<SessionIdentity> {
+        let mut prior_checkpoint = path.and_then(read_model_checkpoint);
+        let prior_confirmed = prior_checkpoint
+            .as_ref()
+            .and_then(|held| prior_confirmed_model(held, &session.id));
         let mut checkpoint: Option<ModelCheckpoint> = None;
         let mut cursor = None;
         for index in 0..pages {
@@ -2274,22 +2115,35 @@ fn codex_model_identity_at(
                     "recording changed between transcript and model metadata reads; retry"
                 );
             }
-            if page.skipped_records != 0
+            let blocking_gaps = blocking_metadata_gaps(&page);
+            let has_skips = page.skipped_records != 0
                 || page.skipped_fragment_bytes != 0
-                || page
-                    .read
-                    .gaps
-                    .iter()
-                    .any(|gap| gap.reason != "discarded-partial-record")
-            {
-                anyhow::bail!("model metadata read skipped records; selection remains unresolved");
-            }
-            let selected = page.models.last().map(|observed| CheckpointSelection {
-                model: model_name("codex", &observed.model),
-                timestamp: observed.timestamp,
-            });
+                || !blocking_gaps.is_empty();
+            let selected = if has_skips {
+                let Some(observed) = post_skip_authoritative_observation(&page, &blocking_gaps)
+                else {
+                    anyhow::bail!(
+                        "{}",
+                        format_codex_skip_diagnostic(
+                            index,
+                            &page,
+                            &blocking_gaps,
+                            prior_confirmed.as_ref(),
+                        )
+                    );
+                };
+                Some(CheckpointSelection {
+                    model: model_name("codex", &observed.model),
+                    timestamp: observed.timestamp,
+                })
+            } else {
+                page.models.last().map(|observed| CheckpointSelection {
+                    model: model_name("codex", &observed.model),
+                    timestamp: observed.timestamp,
+                })
+            };
             if index == 0 {
-                checkpoint = path.and_then(read_model_checkpoint).filter(|held| {
+                checkpoint = prior_checkpoint.take().filter(|held| {
                     held.format == 1
                         && held.session == session.id
                         && held.source_revision == revision
@@ -2301,19 +2155,28 @@ fn codex_model_identity_at(
                 source_revision: revision.clone(),
                 cursor: None,
                 selection: None,
+                last_confirmed_model: prior_confirmed.clone(),
             });
+            if held.last_confirmed_model.is_none() {
+                held.last_confirmed_model = prior_confirmed.clone();
+            }
             if held.source_revision != revision {
                 anyhow::bail!("recording changed during model lookup; retry");
             }
             if let Some(selected) = selected {
                 held.selection = Some(selected);
             }
-            if let Some(selection) = &held.selection {
+            if let Some(selection) = held.selection.clone() {
                 if let Some(defect) =
                     crate::coordinate::model_defect(&selection.model, Some(&session.id))
                 {
                     anyhow::bail!("recorded model {}", defect.reason());
                 }
+                held.last_confirmed_model = Some(LastConfirmedModel {
+                    model: selection.model.clone(),
+                    timestamp: selection.timestamp,
+                    source_revision: revision.clone(),
+                });
                 let operator = transcript
                     .turns
                     .iter()
@@ -2328,7 +2191,7 @@ fn codex_model_identity_at(
                 let identity = SessionIdentity::Named {
                     model: selection.model.clone(),
                     observation: Some(ModelObservation {
-                        observed: selection.model.clone(),
+                        observed: selection.model,
                         timestamp: selection.timestamp.map(|at| at.to_rfc3339()),
                         native_id: None,
                         head_read: false,
@@ -3659,6 +3522,7 @@ mod tests {
 
     #[test]
     fn discovery_cache_round_trips_invalidates_and_tolerates_readonly_dir() {
+        use agent_tapes_core::backend::codex::CodexBackend;
         use std::os::unix::fs::PermissionsExt;
 
         assert_eq!(discovery_ceiling("antigravity", 5), 40);
@@ -3671,7 +3535,7 @@ mod tests {
         let cache_file = dir.path().join("cache/session-discovery-v1.json");
         let mut cache = SessionDiscoveryCache::default();
         cache.entries.insert(
-            "claude#0|scope".to_string(),
+            "claude:/fixture/projects|scope".to_string(),
             CachedBackendListing {
                 fingerprint: "fp-1".to_string(),
                 scanned: 2,
@@ -3688,26 +3552,43 @@ mod tests {
         save_discovery_cache(&cache_file, &cache);
         let reloaded = load_discovery_cache(&cache_file);
         assert_eq!(reloaded.schema, SESSION_DISCOVERY_CACHE_FORMAT);
-        let entry = reloaded.entries.get("claude#0|scope").unwrap();
+        let entry = reloaded
+            .entries
+            .get("claude:/fixture/projects|scope")
+            .unwrap();
         assert_eq!(entry.fingerprint, "fp-1");
         assert!(entry.scan_truncated);
         assert_eq!(entry.sessions.len(), 1);
 
-        // Fingerprint changes when a recording is added or modified.
+        // Prior cache schema versions invalidate cleanly on load.
+        let legacy = json!({
+            "schema": "arc-session-discovery-cache/1",
+            "entries": {
+                "antigravity#0|scope": {
+                    "fingerprint": "legacy-fp",
+                    "scanned": 1,
+                    "scan_truncated": false,
+                    "unavailable": [],
+                    "sessions": []
+                }
+            },
+            "antigravity_candidates": {}
+        });
+        std::fs::write(&cache_file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let invalidated = load_discovery_cache(&cache_file);
+        assert_eq!(invalidated.schema, SESSION_DISCOVERY_CACHE_FORMAT);
+        assert!(invalidated.entries.is_empty());
+
+        // Stat-only store fingerprint changes when a recording is added or modified.
         let store_dir = dir.path().join("store");
         std::fs::create_dir_all(&store_dir).unwrap();
-        let mut h1 = Sha256::new();
-        fingerprint_tree(&mut h1, &store_dir, 100).unwrap();
-        let fp1 = hex::encode(h1.finalize());
+        let backend = CodexBackend::new(&store_dir);
+        let fp1 = backend.store_fingerprint(100).unwrap().fingerprint;
         std::fs::write(store_dir.join("a.jsonl"), "{}\n").unwrap();
-        let mut h2 = Sha256::new();
-        fingerprint_tree(&mut h2, &store_dir, 100).unwrap();
-        let fp2 = hex::encode(h2.finalize());
+        let fp2 = backend.store_fingerprint(100).unwrap().fingerprint;
         assert_ne!(fp1, fp2);
         std::fs::write(store_dir.join("a.jsonl"), "{\"x\":1}\n").unwrap();
-        let mut h3 = Sha256::new();
-        fingerprint_tree(&mut h3, &store_dir, 100).unwrap();
-        let fp3 = hex::encode(h3.finalize());
+        let fp3 = backend.store_fingerprint(100).unwrap().fingerprint;
         assert_ne!(fp2, fp3);
 
         // Read-only parent directory (simulating confinement) never panics or
@@ -3721,42 +3602,29 @@ mod tests {
         std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// Claim: Claude's depth-2 fingerprint ignores nested subagent/tool-result
-    /// subtrees while invalidating on top-level project `.jsonl` changes, and
-    /// discovery cache reads/writes reject symlinks without following them.
+    /// Claim: Claude's stat-only store fingerprint invalidates on `.jsonl`
+    /// additions and edits, and discovery cache reads/writes reject symlinks
+    /// without following them.
     #[test]
-    fn claude_depth_fingerprint_and_discovery_cache_symlink_safety() {
+    fn claude_store_fingerprint_and_discovery_cache_symlink_safety() {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
         let projects = dir.path().join("projects");
         let proj = projects.join("-home-user-repo");
-        let subagents = proj.join("session-1/subagents");
-        let tool_results = proj.join("session-1/tool-results");
-        std::fs::create_dir_all(&subagents).unwrap();
-        std::fs::create_dir_all(&tool_results).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
 
-        let fp = |root: &Path| {
-            let mut h = Sha256::new();
-            fingerprint_claude_projects(&mut h, root, 1000).unwrap();
-            hex::encode(h.finalize())
-        };
-
+        let backend = ClaudeBackend::new(&projects);
         std::fs::write(proj.join("session-1.jsonl"), "{}\n").unwrap();
-        let fp_base = fp(&projects);
+        let fp_base = backend.store_fingerprint(1000).unwrap().fingerprint;
 
-        // Nested subagent/tool-result churn must not disturb the fingerprint.
-        std::fs::write(subagents.join("agent-1.jsonl"), "{\"sub\":true}\n").unwrap();
-        std::fs::write(tool_results.join("out.txt"), "payload").unwrap();
-        assert_eq!(fp(&projects), fp_base);
-
-        // Adding or editing a depth-2 project session `.jsonl` invalidates it.
+        // Adding or editing a project session `.jsonl` invalidates the fingerprint.
         std::fs::write(proj.join("session-2.jsonl"), "{\"n\":2}\n").unwrap();
-        let fp_added = fp(&projects);
+        let fp_added = backend.store_fingerprint(1000).unwrap().fingerprint;
         assert_ne!(fp_added, fp_base);
 
         std::fs::write(proj.join("session-2.jsonl"), "{\"n\":222}\n").unwrap();
-        let fp_edited = fp(&projects);
+        let fp_edited = backend.store_fingerprint(1000).unwrap().fingerprint;
         assert_ne!(fp_edited, fp_added);
 
         // Symlinked discovery cache is never followed on read or write.
@@ -3764,7 +3632,7 @@ mod tests {
         let valid_json = serde_json::to_vec(&SessionDiscoveryCache {
             schema: SESSION_DISCOVERY_CACHE_FORMAT.to_string(),
             entries: BTreeMap::from([(
-                "claude#0|scope".to_string(),
+                "claude:/fixture/projects|scope".to_string(),
                 CachedBackendListing {
                     fingerprint: "fp-decoy".to_string(),
                     scanned: 1,
@@ -3788,7 +3656,7 @@ mod tests {
 
         let mut replacement = SessionDiscoveryCache::default();
         replacement.entries.insert(
-            "codex#0|scope".to_string(),
+            "codex:/fixture/sessions|scope".to_string(),
             CachedBackendListing {
                 fingerprint: "fp-new".to_string(),
                 scanned: 0,
@@ -3803,6 +3671,476 @@ mod tests {
             valid_json,
             "save must not overwrite symlink target"
         );
+    }
+
+    struct CountingAntigravityBackend {
+        inner: Box<dyn Backend>,
+        project_dir: PathBuf,
+        models: std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+        locate_calls: std::sync::Arc<AtomicUsize>,
+        list_calls: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl Backend for CountingAntigravityBackend {
+        fn harness(&self) -> &'static str {
+            self.inner.harness()
+        }
+        fn store(&self) -> Option<String> {
+            self.inner.store()
+        }
+        fn store_label(&self) -> Option<&str> {
+            self.inner.store_label()
+        }
+        fn store_descriptor(&self) -> Option<backend::StoreDescriptor> {
+            self.inner.store_descriptor()
+        }
+        fn store_fingerprint(&self, ceiling: usize) -> Option<backend::StoreFingerprint> {
+            self.inner.store_fingerprint(ceiling)
+        }
+        fn available(&self) -> bool {
+            self.inner.available()
+        }
+        fn list(&self, _query: &backend::Query) -> anyhow::Result<backend::Listing> {
+            self.list_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(backend::Listing::default())
+        }
+        fn locate(&self, id: &str) -> anyhow::Result<Option<agent_tapes_core::model::Session>> {
+            use chrono::{TimeZone, Utc};
+            self.locate_calls.fetch_add(1, Ordering::Relaxed);
+            let Some(model_id) = self.models.lock().unwrap().get(id).cloned() else {
+                return Ok(None);
+            };
+            let mut session = synthetic_session("antigravity", id);
+            session.directory = Some(self.project_dir.clone());
+            session.model = Some(agent_tapes_core::model::Model {
+                id: model_id,
+                variant: None,
+            });
+            session.last_activity_at = Some(Utc.with_ymd_and_hms(2026, 12, 25, 0, 0, 0).unwrap());
+            Ok(Some(session))
+        }
+        fn transcript(
+            &self,
+            _session: &agent_tapes_core::model::Session,
+            _tail: usize,
+        ) -> anyhow::Result<agent_tapes_core::model::Transcript> {
+            anyhow::bail!("unused in discovery cache test")
+        }
+        fn kinds(&self) -> agent_tapes_core::model::KindDeclaration {
+            self.inner.kinds()
+        }
+    }
+
+    #[test]
+    fn multi_store_antigravity_cache_keys_by_coordinate_and_isolates_wal_shm_updates() {
+        use std::sync::{Arc, Mutex};
+
+        const ID_SHARED: &str = "11111111-2222-4333-8444-555555555555";
+        const ID_B: &str = "aaaaaaaa-bbbb-4ccc-9ddd-eeeeeeeeeeee";
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let t3_home = dir.path().join("t3");
+        let cli_root = dir.path().join("antigravity-cli");
+        let prof_a = "a".repeat(64);
+        let prof_b = "b".repeat(64);
+
+        let root_a = t3_home
+            .join("userdata/providers/antigravity")
+            .join(&prof_a)
+            .join("antigravity-acp");
+        let root_b = t3_home
+            .join("userdata/providers/antigravity")
+            .join(&prof_b)
+            .join("antigravity-acp");
+
+        let seed_db = |store_root: &Path, id: &str| {
+            let conv = store_root.join("conversations");
+            let logs = store_root
+                .join("brain")
+                .join(id)
+                .join(".system_generated/logs");
+            fs::create_dir_all(&conv).unwrap();
+            fs::create_dir_all(&logs).unwrap();
+            fs::write(conv.join(format!("{id}.db")), b"db-v1").unwrap();
+            fs::write(logs.join("transcript_full.jsonl"), "{}\n").unwrap();
+        };
+        seed_db(&root_a, ID_SHARED);
+        seed_db(&root_b, ID_B);
+        seed_db(&cli_root, ID_SHARED);
+
+        let raw_backends = backend::backends_from_stores(
+            [
+                agent_tapes_core::NativeStore::antigravity_account(t3_home.clone(), prof_a.clone()),
+                agent_tapes_core::NativeStore::antigravity_account(t3_home.clone(), prof_b.clone()),
+                agent_tapes_core::NativeStore::antigravity_cli(cli_root.clone()),
+            ],
+            DISCOVERY_READ_BYTES,
+        )
+        .unwrap();
+        let mut iter = raw_backends.into_iter();
+        let inner_a = iter.next().unwrap();
+        let inner_b = iter.next().unwrap();
+        let inner_cli = iter.next().unwrap();
+
+        let coord_a = inner_a.store_descriptor().unwrap().coordinate;
+        let coord_b = inner_b.store_descriptor().unwrap().coordinate;
+        let coord_cli = inner_cli.store_descriptor().unwrap().coordinate;
+        assert_ne!(coord_a, coord_b);
+        assert_ne!(coord_a, coord_cli);
+        assert_ne!(coord_b, coord_cli);
+        assert_eq!(inner_a.store_label(), Some("t3:aaaaaaaa"));
+        assert_eq!(inner_b.store_label(), Some("t3:bbbbbbbb"));
+        assert_eq!(inner_cli.store_label(), Some("cli"));
+
+        let models_a = Arc::new(Mutex::new(BTreeMap::from([(
+            ID_SHARED.to_string(),
+            "gemini-4-neon-high".to_string(),
+        )])));
+        let models_b = Arc::new(Mutex::new(BTreeMap::from([(
+            ID_B.to_string(),
+            "gemini-4-carbon-medium".to_string(),
+        )])));
+        let models_cli = Arc::new(Mutex::new(BTreeMap::from([(
+            ID_SHARED.to_string(),
+            "gemini-4-helium-low".to_string(),
+        )])));
+
+        let loc_a = Arc::new(AtomicUsize::new(0));
+        let loc_b = Arc::new(AtomicUsize::new(0));
+        let loc_cli = Arc::new(AtomicUsize::new(0));
+        let list_a = Arc::new(AtomicUsize::new(0));
+        let list_b = Arc::new(AtomicUsize::new(0));
+        let list_cli = Arc::new(AtomicUsize::new(0));
+
+        let backends: Vec<Box<dyn Backend>> = vec![
+            Box::new(CountingAntigravityBackend {
+                inner: inner_a,
+                project_dir: project.clone(),
+                models: models_a.clone(),
+                locate_calls: loc_a.clone(),
+                list_calls: list_a.clone(),
+            }),
+            Box::new(CountingAntigravityBackend {
+                inner: inner_b,
+                project_dir: project.clone(),
+                models: models_b.clone(),
+                locate_calls: loc_b.clone(),
+                list_calls: list_b.clone(),
+            }),
+            Box::new(CountingAntigravityBackend {
+                inner: inner_cli,
+                project_dir: project.clone(),
+                models: models_cli.clone(),
+                locate_calls: loc_cli.clone(),
+                list_calls: list_cli.clone(),
+            }),
+        ];
+
+        let scope = agent_tapes_core::scope::Scope::at(&project).unwrap();
+        let scope_key = scope_cache_key(&scope);
+        let cache_file = dir.path().join("cache/session-discovery-v1.json");
+
+        // Cold discovery: each store locates its own candidates independently.
+        let (rows, errs) = project_sessions_with_backends(&scope, 5, &backends, Some(&cache_file));
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(rows.len(), 3);
+        let observed_models: Vec<Option<&str>> = rows.iter().map(|r| r.model.as_deref()).collect();
+        assert_eq!(
+            observed_models,
+            vec![
+                Some("gemini-4-neon#high"),
+                Some("gemini-4-carbon#medium"),
+                Some("gemini-4-helium#low"),
+            ]
+        );
+        assert_eq!(loc_a.load(Ordering::Relaxed), 1);
+        assert_eq!(loc_b.load(Ordering::Relaxed), 1);
+        assert_eq!(loc_cli.load(Ordering::Relaxed), 1);
+        assert_eq!(list_a.load(Ordering::Relaxed), 0);
+        assert_eq!(list_b.load(Ordering::Relaxed), 0);
+        assert_eq!(list_cli.load(Ordering::Relaxed), 0);
+
+        let saved = load_discovery_cache(&cache_file);
+        assert_eq!(saved.schema, SESSION_DISCOVERY_CACHE_FORMAT);
+        assert!(saved
+            .entries
+            .contains_key(&backend_entry_key(&coord_a, &scope_key)));
+        assert!(saved
+            .entries
+            .contains_key(&backend_entry_key(&coord_b, &scope_key)));
+        assert!(saved
+            .entries
+            .contains_key(&backend_entry_key(&coord_cli, &scope_key)));
+        assert!(saved
+            .antigravity_candidates
+            .contains_key(&antigravity_candidate_cache_key(&coord_a, ID_SHARED)));
+        assert!(saved
+            .antigravity_candidates
+            .contains_key(&antigravity_candidate_cache_key(&coord_b, ID_B)));
+        assert!(saved
+            .antigravity_candidates
+            .contains_key(&antigravity_candidate_cache_key(&coord_cli, ID_SHARED)));
+
+        // Warm discovery: all three stores hit cache with zero locate calls.
+        let (warm_rows, warm_errs) =
+            project_sessions_with_backends(&scope, 5, &backends, Some(&cache_file));
+        assert!(warm_errs.is_empty(), "{warm_errs:?}");
+        assert_eq!(warm_rows.len(), 3);
+        assert_eq!(loc_a.load(Ordering::Relaxed), 1);
+        assert_eq!(loc_b.load(Ordering::Relaxed), 1);
+        assert_eq!(loc_cli.load(Ordering::Relaxed), 1);
+
+        // Mutating Account A's WAL sidecar invalidates only Account A.
+        models_a
+            .lock()
+            .unwrap()
+            .insert(ID_SHARED.to_string(), "gemini-4-neon-xhigh".to_string());
+        fs::write(
+            root_a
+                .join("conversations")
+                .join(format!("{ID_SHARED}.db-wal")),
+            b"wal-frame-1",
+        )
+        .unwrap();
+        let (wal_rows, _) = project_sessions_with_backends(&scope, 5, &backends, Some(&cache_file));
+        let wal_models: Vec<Option<&str>> = wal_rows.iter().map(|r| r.model.as_deref()).collect();
+        assert_eq!(
+            wal_models,
+            vec![
+                Some("gemini-4-neon#xhigh"),
+                Some("gemini-4-carbon#medium"),
+                Some("gemini-4-helium#low"),
+            ]
+        );
+        assert_eq!(loc_a.load(Ordering::Relaxed), 2);
+        assert_eq!(loc_b.load(Ordering::Relaxed), 1);
+        assert_eq!(loc_cli.load(Ordering::Relaxed), 1);
+
+        // Mutating CLI's transcript_full.jsonl invalidates only CLI.
+        models_cli
+            .lock()
+            .unwrap()
+            .insert(ID_SHARED.to_string(), "gemini-4-helium-high".to_string());
+        fs::write(
+            cli_root
+                .join("brain")
+                .join(ID_SHARED)
+                .join(".system_generated/logs/transcript_full.jsonl"),
+            "{\"turn\":1}\n{\"turn\":2}\n",
+        )
+        .unwrap();
+        let (cli_rows, _) = project_sessions_with_backends(&scope, 5, &backends, Some(&cache_file));
+        let cli_models: Vec<Option<&str>> = cli_rows.iter().map(|r| r.model.as_deref()).collect();
+        assert_eq!(
+            cli_models,
+            vec![
+                Some("gemini-4-neon#xhigh"),
+                Some("gemini-4-carbon#medium"),
+                Some("gemini-4-helium#high"),
+            ]
+        );
+        assert_eq!(loc_a.load(Ordering::Relaxed), 2);
+        assert_eq!(loc_b.load(Ordering::Relaxed), 1);
+        assert_eq!(loc_cli.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn codex_post_skip_span_selection_and_fail_closed_diagnostics() {
+        use agent_tapes_core::backend::codex::CodexBackend;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root
+            .path()
+            .join(format!("rollout-2026-01-01T00-00-00-{SESSION}.jsonl"));
+        let padding_line = json!({
+            "type": "event_msg",
+            "timestamp": "2026-01-01T00:00:02Z",
+            "payload": {"type": "agent_message", "message": "p".repeat(80)}
+        })
+        .to_string();
+
+        // Build a rollout with a malformed line strictly before a newer
+        // turn_context, followed by clean padding that pushes both past the
+        // 1024-byte transcript window.
+        let mut file = std::fs::File::create(&path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"session_meta", "timestamp":"2026-01-01T00:00:00Z", "payload":{"id":SESSION, "cwd":"/fixture"}})
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"turn_context", "timestamp":"2026-01-01T00:00:01Z", "payload":{"model":"old-model", "effort":"low"}})
+        )
+        .unwrap();
+        for _ in 0..16 {
+            writeln!(file, "{padding_line}").unwrap();
+        }
+        writeln!(file, "{{malformed-before-selection").unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"turn_context", "timestamp":"2026-01-01T00:00:05Z", "payload":{"model":"post-skip-model", "effort":"high"}})
+        )
+        .unwrap();
+        for _ in 0..7 {
+            writeln!(file, "{padding_line}").unwrap();
+        }
+        drop(file);
+
+        let backend = CodexBackend::new(root.path()).with_read_bytes(1024);
+        let session = backend.locate(SESSION).unwrap().unwrap();
+        let transcript = backend.transcript(&session, usize::MAX).unwrap();
+        assert!(transcript.session.newest_model_selection().is_none());
+        let checkpoint = root.path().join("checkpoint.json");
+
+        // Page 0 (2048 bytes) contains both the malformed line and the later
+        // turn_context whose span starts strictly after the malformed gap.
+        let identity =
+            codex_model_identity_at(&backend, &session, &transcript, 8, 2048, Some(&checkpoint));
+        assert!(
+            matches!(identity, SessionIdentity::Named { ref model, .. } if model == "post-skip-model#high"),
+            "expected post-skip selection on page 0"
+        );
+        let saved = read_model_checkpoint(&checkpoint).unwrap();
+        assert_eq!(
+            saved
+                .last_confirmed_model
+                .as_ref()
+                .map(|c| c.model.as_str()),
+            Some("post-skip-model#high")
+        );
+
+        // With 1024-byte pages, page 0 has zero skips and page 1 carries the
+        // malformed line followed by the authoritative turn_context.
+        let paged_identity =
+            codex_model_identity_at(&backend, &session, &transcript, 8, 1024, None);
+        assert!(
+            matches!(paged_identity, SessionIdentity::Named { ref model, .. } if model == "post-skip-model#high"),
+            "expected post-skip selection on page 1 after clean page 0"
+        );
+
+        // Appending a malformed line after the latest turn_context must fail
+        // closed with non-private diagnostics and non-authoritative provenance
+        // both when the skip sits on page 0 alone (bytes=1024) and when it sits
+        // after turn_context on the same page (bytes=2048).
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{{malformed-secret-prompt-text").unwrap();
+        drop(file);
+        let session = backend.locate(SESSION).unwrap().unwrap();
+        let transcript = backend.transcript(&session, usize::MAX).unwrap();
+        let unresolved =
+            codex_model_identity_at(&backend, &session, &transcript, 8, 1024, Some(&checkpoint));
+        let SessionIdentity::Unresolved { reason, .. } = unresolved else {
+            panic!("skip after latest model selection must remain unresolved");
+        };
+        assert!(reason.contains("page 0"), "{reason}");
+        assert!(reason.contains("bytes "), "{reason}");
+        assert!(reason.contains("skipped_records=1"), "{reason}");
+        assert!(reason.contains("skipped_fragment_bytes=0"), "{reason}");
+        assert!(reason.contains("malformed-record"), "{reason}");
+        assert!(
+            reason.contains("last_confirmed=post-skip-model#high (non-authoritative)"),
+            "{reason}"
+        );
+        assert!(!reason.contains("secret-prompt-text"), "{reason}");
+        assert!(
+            !reason.contains(root.path().to_str().unwrap()),
+            "diagnostic must not leak local paths: {reason}"
+        );
+
+        let same_page_unresolved =
+            codex_model_identity_at(&backend, &session, &transcript, 8, 2048, Some(&checkpoint));
+        let SessionIdentity::Unresolved {
+            reason: same_page_reason,
+            ..
+        } = same_page_unresolved
+        else {
+            panic!("skip after model selection on the same page must remain unresolved");
+        };
+        assert!(same_page_reason.contains("page 0"), "{same_page_reason}");
+        assert!(
+            same_page_reason.contains("skipped_records=2"),
+            "{same_page_reason}"
+        );
+        assert!(
+            !same_page_reason.contains("secret-prompt-text"),
+            "{same_page_reason}"
+        );
+
+        // Oversized valid non-model line streams cleanly past turn_context,
+        // while an oversized malformed line fails closed with fragment gap details.
+        let root2 = tempfile::tempdir().unwrap();
+        let path2 = root2
+            .path()
+            .join(format!("rollout-2026-01-01T00-00-00-{SESSION}.jsonl"));
+        let mut file2 = std::fs::File::create(&path2).unwrap();
+        writeln!(
+            file2,
+            "{}",
+            json!({"type":"session_meta", "timestamp":"2026-01-01T00:00:00Z", "payload":{"id":SESSION, "cwd":"/fixture"}})
+        )
+        .unwrap();
+        writeln!(
+            file2,
+            "{}",
+            json!({"type":"turn_context", "timestamp":"2026-01-01T00:00:01Z", "payload":{"model":"streamed-ok", "effort":"xhigh"}})
+        )
+        .unwrap();
+        writeln!(
+            file2,
+            "{}",
+            json!({"type":"response_item", "payload":{"type":"function_call_output", "output":"x".repeat(2500)}})
+        )
+        .unwrap();
+        drop(file2);
+
+        let backend2 = CodexBackend::new(root2.path()).with_read_bytes(1024);
+        let session2 = backend2.locate(SESSION).unwrap().unwrap();
+        let transcript2 = backend2.transcript(&session2, usize::MAX).unwrap();
+        assert!(transcript2.session.newest_model_selection().is_none());
+        let checkpoint2 = root2.path().join("checkpoint2.json");
+        let ok_identity = codex_model_identity_at(
+            &backend2,
+            &session2,
+            &transcript2,
+            8,
+            1024,
+            Some(&checkpoint2),
+        );
+        assert!(
+            matches!(ok_identity, SessionIdentity::Named { ref model, .. } if model == "streamed-ok#xhigh"),
+            "valid oversized non-model record must not block model lookup"
+        );
+
+        let mut file2 = OpenOptions::new().append(true).open(&path2).unwrap();
+        writeln!(file2, "{{broken-oversized-{}", "z".repeat(2500)).unwrap();
+        drop(file2);
+        let session2 = backend2.locate(SESSION).unwrap().unwrap();
+        let transcript2 = backend2.transcript(&session2, usize::MAX).unwrap();
+        let frag_unresolved = codex_model_identity_at(
+            &backend2,
+            &session2,
+            &transcript2,
+            8,
+            1024,
+            Some(&checkpoint2),
+        );
+        let SessionIdentity::Unresolved { reason, .. } = frag_unresolved else {
+            panic!("malformed oversized fragment must fail closed");
+        };
+        assert!(reason.contains("page 0"), "{reason}");
+        assert!(reason.contains("skipped_fragment_bytes=1024"), "{reason}");
+        assert!(reason.contains("oversized-record-fragment"), "{reason}");
+        assert!(
+            reason.contains("last_confirmed=streamed-ok#xhigh (non-authoritative)"),
+            "{reason}"
+        );
+        assert!(!reason.contains("zzzz"), "{reason}");
     }
 
     fn write_claude_lines(path: &Path, rows: &[serde_json::Value]) {
