@@ -407,8 +407,7 @@ mod tests {
     fn state_with_base(
         branch: &str,
         base: &str,
-        latest_ps_base: Option<(&str, &str)>,
-        rebased: bool,
+        patchsets: &[(&str, &str, bool)],
     ) -> crate::state::ChangeState {
         let make_event = |payload: Payload| Event {
             schema_version: crate::model::SCHEMA_VERSION,
@@ -443,18 +442,17 @@ mod tests {
         }))
         .unwrap();
         let mut events = vec![make_event(opened)];
-        if let Some((ps_base, ps_head)) = latest_ps_base {
+        for (index, (ps_base, ps_head, rebased)) in patchsets.iter().enumerate() {
             let mut ps = serde_json::json!({
                 "event_type": "patchset-added",
-                "patchset_id": "ps-01",
+                "patchset_id": format!("ps-{:02}", index + 1),
                 "base": ps_base,
                 "head": ps_head,
             });
-            if rebased {
+            if *rebased {
                 ps["rebase_started_at"] = "2026-01-01T00:00:00Z".into();
             }
-            let ps: Payload = serde_json::from_value(ps).unwrap();
-            events.push(make_event(ps));
+            events.push(make_event(serde_json::from_value(ps).unwrap()));
         }
         crate::state::reduce(&events).unwrap()
     }
@@ -477,7 +475,7 @@ mod tests {
 
         // 1. Stacked opening base (`st.base == parent_head`) must be preserved as
         // the squash floor rather than flattening back to `master`.
-        let st_open = state_with_base("arc/child", &parent_head, None, false);
+        let st_open = state_with_base("arc/child", &parent_head, &[]);
         let (base, merge_base, head, range, count) = branch_range(dir.path(), &st_open).unwrap();
         assert_eq!(merge_base, master);
         assert_eq!(base, parent_head);
@@ -514,17 +512,28 @@ mod tests {
         // 2. When a child was stacked-rebased onto a newer parent commit recorded
         // on `latest_patchset.base`, that newer floor takes precedence over the
         // older opening `st.base`.
-        let st_rebased =
-            state_with_base("arc/child", &master, Some((&parent_head, &squashed)), true);
+        let st_rebased = state_with_base("arc/child", &master, &[(&parent_head, &squashed, true)]);
         let (rebased_base, _, _, _, rebased_count) = branch_range(dir.path(), &st_rebased).unwrap();
         assert_eq!(rebased_base, parent_head);
         assert_eq!(rebased_count, 1);
+
+        // A base named for one later patchset leaves the recorded parent alone.
+        let st_named = state_with_base(
+            "arc/child",
+            &master,
+            &[
+                (&parent_head, &squashed, true),
+                (&squashed, &squashed, false),
+            ],
+        );
+        let (named_base, _, _, _, _) = branch_range(dir.path(), &st_named).unwrap();
+        assert_eq!(named_base, parent_head);
 
         // 3. Non-stacked change (opened at master) uses master as base.
         gitio::git(dir.path(), &["checkout", "-q", "-b", "arc/plain", "master"]).unwrap();
         let plain_c1 = commit_file(dir.path(), "a.txt", "a\n", "feat: plain 1");
         let plain_head = commit_file(dir.path(), "b.txt", "b\n", "feat: plain 2");
-        let st_plain = state_with_base("arc/plain", &master, None, false);
+        let st_plain = state_with_base("arc/plain", &master, &[]);
         let (plain_base, plain_mb, plain_h, _, plain_count) =
             branch_range(dir.path(), &st_plain).unwrap();
         assert_eq!(plain_base, master);
@@ -534,7 +543,7 @@ mod tests {
 
         // 4. A base named for one patchset is not a stacked parent. The change's
         // own first commit stays in the range of every later patchset.
-        let st_named = state_with_base("arc/plain", &master, Some((&plain_c1, &plain_head)), false);
+        let st_named = state_with_base("arc/plain", &master, &[(&plain_c1, &plain_head, false)]);
         let (named_base, _, _, _, named_count) = branch_range(dir.path(), &st_named).unwrap();
         assert_eq!(named_base, master);
         assert_eq!(named_count, 2);

@@ -1143,8 +1143,8 @@ fn print_changes_requested_drift(report: &StatusReport) {
 }
 
 /// Resolve a stacked change's floor base when one lies strictly between
-/// `merge_base` (with the integration target) and `head`. The parent base that
-/// `arc rebase --parent` recorded comes first, then the change's opening base,
+/// `merge_base` (with the integration target) and `head`. The parent base the
+/// last `arc rebase` recorded comes first, then the change's opening base,
 /// falling back to `merge_base`. A base named with `snapshot --base` applies to
 /// that patchset alone: following it here would leave the change's own earlier
 /// commits out of every later patchset.
@@ -1155,13 +1155,11 @@ pub(super) fn stacked_floor_base(
     head: &str,
 ) -> Result<String> {
     let rebased_parent = st
-        .latest_patchset()
-        .map(|latest| latest.base.as_str())
-        .filter(|base| {
-            st.patchsets
-                .iter()
-                .any(|patchset| patchset.mechanical_rebase && patchset.base == *base)
-        });
+        .patchsets
+        .iter()
+        .rev()
+        .find(|patchset| patchset.mechanical_rebase)
+        .map(|patchset| patchset.base.as_str());
     let candidates = rebased_parent
         .into_iter()
         .chain(std::iter::once(st.base.as_str()));

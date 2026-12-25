@@ -1023,10 +1023,11 @@ fn fix_survives_in_head(cwd: &Path, fix_commit: &str, head: &str) -> FixSurvival
             }
             continue;
         }
-        // A regular file newly added by the fix and later emptied (or reduced to
-        // whitespace-only when the fix wrote non-whitespace content) fails
-        // closed as reverted rather than silently surviving.
-        if entry.old_mode == "000000"
+        // A regular file the fix added, or wrote in place of a symlink, and
+        // later emptied (or reduced to whitespace-only when the fix wrote
+        // non-whitespace content) fails closed as reverted rather than
+        // silently surviving.
+        if !is_regular_blob_mode(&entry.old_mode)
             && is_regular_blob_mode(&entry.new_mode)
             && is_regular_blob_mode(head_mode)
             && head_oid != entry.new_oid
@@ -7878,6 +7879,15 @@ mod tests {
                 FixSurvival::Unverified {
                     by: Some(sym_commit)
                 }
+            );
+
+            // 6. Symlink replaced with a regular file, later emptied.
+            std::fs::remove_file(root.join("sym.rs")).unwrap();
+            let fix_regular = commit_file(&root, "sym.rs", "fixed();\n", "fix: write sym");
+            let emptied = commit_file(&root, "sym.rs", "", "chore: empty sym");
+            assert_eq!(
+                fix_survives_in_head(&root, &fix_regular, &emptied),
+                FixSurvival::Reverted { by: Some(emptied) }
             );
         }
     }
