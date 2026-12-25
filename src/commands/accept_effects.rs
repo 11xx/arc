@@ -159,6 +159,10 @@ fn observe_odb(cwd: &Path) -> Result<OdbSnapshot> {
                 if path.extension().is_none_or(|ext| ext != "idx") {
                     continue;
                 }
+                // Git reads nothing through an index whose pack is missing.
+                if !path.with_extension("pack").is_file() {
+                    continue;
+                }
                 let meta = entry.metadata()?;
                 let stamp = PackIndexStamp {
                     len: meta.len(),
@@ -678,6 +682,33 @@ mod tests {
             diff_odb(&root, &before, &after).unwrap().is_empty(),
             "writing a loose copy of an already-packed object must report zero new objects"
         );
+    }
+
+    #[test]
+    fn odb_snapshot_counts_no_object_of_an_index_without_its_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init_repo(&root);
+        let blob = gitio::git(&root, &["rev-parse", "HEAD:seed.txt"]).unwrap();
+        let objects = objects_directory(&root).unwrap();
+        let loose = objects.join(&blob[..2]).join(&blob[2..]);
+        let raw = std::fs::read(&loose).unwrap();
+        gitio::git(&root, &["repack", "-ad"]).unwrap();
+        for entry in std::fs::read_dir(objects.join("pack")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "pack") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+
+        let before = observe_odb(&root).unwrap();
+        assert!(before.packs.is_empty());
+        std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
+        std::fs::write(&loose, &raw).unwrap();
+        let after = observe_odb(&root).unwrap();
+        let effects = diff_odb(&root, &before, &after).unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].oid, blob);
     }
 
     #[test]

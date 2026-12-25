@@ -864,6 +864,11 @@ pub fn reclaim(ctx: &Ctx, store: &Store, reason: &str) -> Result<()> {
         .filter(|offer| offer.from.repository_id == store.repository_id)
         .map(|offer| offer.offer_id.clone())
         .or_else(|| {
+            // An offer in flight from another replica already moved the grant
+            // on, so its previous holder has nothing left to return.
+            if current.authority.offer_in_flight.is_some() {
+                return None;
+            }
             events.iter().find_map(|event| match &event.payload {
                 ReplicaPayload::AuthorityAcquired { offer_id }
                     if event.event_id == current.authority_event_id =>

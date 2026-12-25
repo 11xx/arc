@@ -429,6 +429,61 @@ fn authority_moves_only_through_an_imported_offer() {
     );
 }
 
+/// Once the recipient forwards the grant, the first sender has nothing to ask
+/// back: the request is refused and no event is recorded.
+#[test]
+fn a_forwarded_grant_cannot_be_reclaimed_by_its_first_sender() {
+    let origin = Repo::new();
+    let peer = Repo::new();
+    let successor = Repo::new();
+    origin
+        .arc(&origin.root)
+        .args(["replica", "init", "origin"])
+        .assert()
+        .success();
+    for (name, repo) in [("peer", &peer), ("successor", &successor)] {
+        origin
+            .arc(&origin.root)
+            .args([
+                "replica",
+                "pair",
+                name,
+                "--repository-id",
+                &repository_id(repo),
+            ])
+            .assert()
+            .success();
+    }
+    let pairing = origin.home.join("pairing.json");
+    export_replica(&origin, &pairing);
+    import_replica(&peer, &pairing);
+    origin
+        .arc(&origin.root)
+        .args(["replica", "authority", "offer", "--to", "peer"])
+        .assert()
+        .success();
+    let offer = origin.home.join("offer.json");
+    export_replica(&origin, &offer);
+    import_replica(&peer, &offer);
+    peer.arc(&peer.root)
+        .args(["replica", "authority", "offer", "--to", "successor"])
+        .assert()
+        .success();
+    let forwarded = peer.home.join("forwarded.json");
+    export_replica(&peer, &forwarded);
+    import_replica(&origin, &forwarded);
+
+    let reclaim = ["replica", "authority", "reclaim", "--because", "return it"];
+    origin
+        .arc(&origin.root)
+        .args(reclaim)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no active authority offer"));
+    assert!(replica_status(&origin)["authority"]["reclaim_request"].is_null());
+    peer.arc(&peer.root).args(reclaim).assert().success();
+}
+
 #[test]
 fn forwarded_recipient_cannot_confirm_a_stale_return_request() {
     let origin = Repo::new();
